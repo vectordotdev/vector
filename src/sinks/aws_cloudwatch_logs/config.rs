@@ -180,6 +180,17 @@ pub struct CloudwatchLogsSinkConfig {
 
     #[serde(flatten)]
     pub confinement: ConfinementConfig,
+
+    /// The [log group class][log_group_class] of the target log group.
+    ///
+    /// Defaults to `standard` when creating the group without this optional configuration.
+    ///
+    /// Allowed values are `standard` and `infrequent_access`.
+    ///
+    /// [log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
+    #[configurable(derived)]
+    #[serde(default)]
+    pub log_group_class: Option<String>,
 }
 
 impl CloudwatchLogsSinkConfig {
@@ -299,17 +310,18 @@ fn default_config(encoding: EncodingConfig) -> CloudwatchLogsSinkConfig {
         region: RegionOrEndpoint::default(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Retention::default(),
-        compression: Compression::default(),
-        batch: BatchConfig::default(),
-        request: RequestConfig::default(),
-        tls: None,
-        assume_role: None,
-        auth: AwsAuthentication::default(),
-        acknowledgements: AcknowledgementsConfig::default(),
-        kms_key: None,
-        tags: None,
+        retention: Default::default(),
+        compression: Default::default(),
+        batch: Default::default(),
+        request: Default::default(),
+        tls: Default::default(),
+        assume_role: Default::default(),
+        auth: Default::default(),
+        acknowledgements: Default::default(),
+        kms_key: Default::default(),
+        tags: Default::default(),
         confinement: ConfinementConfig::default(),
+        log_group_class: Default::default(),
     }
 }
 
