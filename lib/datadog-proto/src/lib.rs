@@ -26,13 +26,21 @@ pub mod trace {
         include!(concat!(env!("OUT_DIR"), "/datadog.trace.idx.rs"));
 
         pub use crate::idx::{
-            InvalidStringRef, StringTable, format_sampling_mechanism, join_trace_id,
-            parse_sampling_mechanism, span_kind_from_name, span_kind_name, split_trace_id,
+            InvalidStringRef, StringTable, encode_u64_id_hex, format_sampling_mechanism,
+            join_trace_id, parse_sampling_mechanism, span_kind_from_name, span_kind_name,
+            split_trace_id,
         };
     }
 
+    /// Conversions between idx protobuf messages and Vector trace events.
+    #[cfg(feature = "vector-events")]
+    pub use crate::events;
+
     include!(concat!(env!("OUT_DIR"), "/datadog.trace.rs"));
 }
+
+#[cfg(feature = "vector-events")]
+pub mod events;
 
 mod idx;
 

@@ -1,0 +1,125 @@
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use ordered_float::NotNan;
+use vector_core::event::{ObjectMap, Value};
+
+use crate::trace::idx::{
+    AnyValue, ArrayValue, InvalidStringRef, KeyValue, KeyValueList, StringTable,
+    any_value::Value as IdxValue,
+};
+
+pub(super) fn to_value(
+    table: &StringTable<'_>,
+    value: &AnyValue,
+) -> Result<Value, InvalidStringRef> {
+    match &value.value {
+        None => Ok(Value::Null),
+        Some(IdxValue::StringValueRef(index)) => Ok(Value::from(table.get(*index)?)),
+        Some(IdxValue::BoolValue(bool_value)) => Ok(Value::from(*bool_value)),
+        Some(IdxValue::IntValue(int_value)) => Ok(Value::from(*int_value)),
+        Some(IdxValue::DoubleValue(double_value)) => Ok(float_value(*double_value)),
+        Some(IdxValue::BytesValue(bytes)) => Ok(Value::from(Bytes::copy_from_slice(bytes))),
+        Some(IdxValue::ArrayValue(array)) => Ok(Value::Array(
+            array
+                .values
+                .iter()
+                .map(|item| to_value(table, item))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        Some(IdxValue::KeyValueList(list)) => {
+            let mut object = ObjectMap::new();
+            for entry in &list.key_values {
+                let key = table.get(entry.key)?;
+                let item = entry
+                    .value
+                    .as_ref()
+                    .map(|item| to_value(table, item))
+                    .transpose()?
+                    .unwrap_or(Value::Null);
+                object.insert(key.into(), item);
+            }
+            Ok(Value::Object(object))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum UnsetAttribute {
+    /// Chunk, payload, and link tags. An unset value is an empty string, matching the legacy
+    /// tag conversion. A NaN double stays null so it still becomes the tag `"NaN"`.
+    EmptyString,
+    /// Span attributes. An unset value is omitted, so it does not block a promoted `env`,
+    /// `version`, `component`, or `span.kind`. A NaN double stays null, becomes a null metric,
+    /// and does block promotion.
+    Skip,
+    /// Span-event attributes. An unset value stays null, including array elements.
+    Null,
+}
+
+pub(super) fn attributes_to_object(
+    table: &StringTable<'_>,
+    attributes: &BTreeMap<u32, AnyValue>,
+    unset: UnsetAttribute,
+) -> Result<ObjectMap, InvalidStringRef> {
+    let mut object = ObjectMap::new();
+    for (key_ref, value) in attributes {
+        let item = match &value.value {
+            None => match unset {
+                UnsetAttribute::EmptyString => Value::from(""),
+                UnsetAttribute::Skip => continue,
+                UnsetAttribute::Null => Value::Null,
+            },
+            _ => to_value(table, value)?,
+        };
+        object.insert(table.get(*key_ref)?.into(), item);
+    }
+    Ok(object)
+}
+
+/// `NaN` is stored as [`Value::Null`]. Unset array elements and span-event attributes are also
+/// stored as null, and [`Value`] cannot tell those cases apart. Encoding null as a NaN double
+/// is the inverse for a double.
+pub(super) fn from_value(interner: &mut super::native::Interner, value: &Value) -> AnyValue {
+    let value = match value {
+        Value::String(text) => IdxValue::StringValueRef(interner.intern(text)),
+        Value::Bytes(bytes) => IdxValue::BytesValue(bytes.to_vec()),
+        Value::Boolean(bool_value) => IdxValue::BoolValue(*bool_value),
+        Value::Integer(int_value) => IdxValue::IntValue(*int_value),
+        Value::Float(float_value) => IdxValue::DoubleValue(float_value.into_inner()),
+        Value::Null => IdxValue::DoubleValue(f64::NAN),
+        Value::Array(items) => IdxValue::ArrayValue(ArrayValue {
+            values: items
+                .iter()
+                .map(|item| from_value(interner, item))
+                .collect(),
+        }),
+        Value::Object(entries) => IdxValue::KeyValueList(KeyValueList {
+            key_values: entries
+                .iter()
+                .map(|(key, item)| KeyValue {
+                    key: interner.intern(key),
+                    value: Some(from_value(interner, item)),
+                })
+                .collect(),
+        }),
+        Value::Timestamp(_) | Value::Regex(_) => {
+            IdxValue::StringValueRef(interner.intern(&value.to_string_lossy()))
+        }
+    };
+    AnyValue { value: Some(value) }
+}
+
+pub(super) fn object_to_attributes(
+    interner: &mut super::native::Interner,
+    object: &ObjectMap,
+) -> BTreeMap<u32, AnyValue> {
+    object
+        .iter()
+        .map(|(key, value)| (interner.intern(key), from_value(interner, value)))
+        .collect()
+}
+
+fn float_value(value: f64) -> Value {
+    NotNan::new(value).map_or(Value::Null, Value::Float)
+}

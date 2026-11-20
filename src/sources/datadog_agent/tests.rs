@@ -49,9 +49,9 @@ use crate::{
     schema::Definition,
     serde::{default_decoding, default_framing_message_based},
     sources::datadog_agent::{
-        APM_STATS, DatadogAgentConfig, DatadogAgentSource, LLMOBS, LOGS, LogMsg, METRICS, TRACES,
-        ddmetric_proto, ddmetric_v3_proto, ddtrace_proto, default_max_trace_expansion_bytes,
-        logs::decode_log_body, metrics::DatadogSeriesRequest,
+        APM_STATS, DatadogAgentConfig, DatadogAgentSource, IdxTracesLayout, LLMOBS, LOGS, LogMsg,
+        METRICS, TRACES, ddmetric_proto, ddmetric_v3_proto, ddtrace_proto,
+        default_max_trace_expansion_bytes, logs::decode_log_body, metrics::DatadogSeriesRequest,
     },
     test_util::{
         addr::{PortGuard, next_addr},
@@ -275,6 +275,7 @@ async fn source(
         store_api_key,
         multiple_outputs,
         split_metric_namespace,
+        "legacy",
     )
     .await;
     (recv, logs_output, metrics_output, address, guard)
@@ -306,6 +307,7 @@ async fn source_with_timeout(
         store_api_key,
         multiple_outputs,
         split_metric_namespace,
+        "legacy",
     )
     .await;
     let recv = recv.into_stream().flat_map(into_event_stream);
@@ -323,6 +325,7 @@ async fn source_with_sender(
     store_api_key: bool,
     multiple_outputs: bool,
     split_metric_namespace: bool,
+    idx_traces_layout: &str,
 ) -> (
     Option<impl Stream<Item = Event>>,
     Option<impl Stream<Item = Event>>,
@@ -353,8 +356,14 @@ async fn source_with_sender(
             multiple_outputs: {}
             split_metric_namespace: {}
             trace_proto: v1v2
+            idx_traces_layout: {}
         "#},
-        address, store_api_key, acknowledgements, multiple_outputs, split_metric_namespace
+        address,
+        store_api_key,
+        acknowledgements,
+        multiple_outputs,
+        split_metric_namespace,
+        idx_traces_layout
     ))
     .unwrap();
     let schema_definitions =
@@ -1716,39 +1725,76 @@ fn idx_only_agent_payload() -> ddtrace_proto::AgentPayload {
     }
 }
 
+/// Sends [`idx_only_agent_payload`] to a source configured with the given
+/// `idx_traces_layout` and returns the single event it produces.
+async fn collect_idx_only_event(idx_traces_layout: &str) -> Event {
+    let (sender, recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
+    let (_, _, addr, _guard) = source_with_sender(
+        sender,
+        EventStatus::Delivered,
+        true,
+        true,
+        false,
+        true,
+        idx_traces_layout,
+    )
+    .await;
+
+    let mut buf = Vec::new();
+    idx_only_agent_payload().encode(&mut buf).unwrap();
+    let events = spawn_collect_n(
+        async move {
+            assert_eq!(
+                200,
+                send_with_path(addr, buf.clone(), dd_api_key_headers(), DD_API_TRACES_PATH).await
+            );
+        },
+        recv,
+        1,
+    )
+    .await;
+    events.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn decode_traces_idx_native_layout() {
+    assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
+        let event = collect_idx_only_event("native").await;
+
+        let event = event.as_trace();
+        assert_eq!(
+            event.metadata().trace_layout(),
+            Some(TraceLayout::DatadogIdx)
+        );
+        let trace = event.as_map();
+        assert_eq!(trace.get("payload_version").unwrap(), &Value::from("idx"));
+        assert_eq!(trace.get("host").unwrap(), &Value::from("a_hostname"));
+        assert_eq!(trace.get("env").unwrap(), &Value::from("env"));
+        let span = trace.get("spans").unwrap().as_array().unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            span.get("span_id").unwrap(),
+            &Value::from("00000000000001c8")
+        );
+        assert_eq!(span.get("error").unwrap(), &Value::from(false));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn decode_traces_idx_only_payload() {
     assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
-        let (rx, _, _, addr, _guard) =
-            source(EventStatus::Delivered, true, true, false, true).await;
-
-        let mut buf = Vec::new();
-        idx_only_agent_payload().encode(&mut buf).unwrap();
-
-        let events = spawn_collect_n(
-            async move {
-                assert_eq!(
-                    200,
-                    send_with_path(addr, buf.clone(), dd_api_key_headers(), DD_API_TRACES_PATH)
-                        .await
-                );
-            },
-            rx,
-            1,
-        )
-        .await;
+        let event = collect_idx_only_event("legacy").await;
 
         let start = Value::from(Utc.timestamp_nanos(1_431_648_000_000_001));
+        assert_eq!(event.metadata().trace_layout(), Some(TraceLayout::Datadog));
         assert_eq!(
-            events[0].metadata().trace_layout(),
-            Some(TraceLayout::Datadog)
-        );
-        assert_eq!(
-            events[0].metadata().datadog_api_key().as_deref().unwrap(),
+            event.metadata().datadog_api_key().as_deref().unwrap(),
             DD_API_KEY
         );
         assert_eq!(
-            Value::Object(events[0].as_trace().as_map().clone()),
+            Value::Object(event.as_trace().as_map().clone()),
             value!({
                 "host": "a_hostname",
                 "env": "env",
@@ -2361,6 +2407,7 @@ fn test_config_outputs_with_disabled_data_types() {
             keepalive: KeepaliveConfig::default(),
             send_timeout_secs: None,
             max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
+            idx_traces_layout: IdxTracesLayout::Legacy,
         };
 
         let outputs: Vec<DataType> = config
@@ -2902,6 +2949,7 @@ fn test_config_outputs() {
             keepalive: KeepaliveConfig::default(),
             send_timeout_secs: None,
             max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
+            idx_traces_layout: IdxTracesLayout::Legacy,
         };
 
         let mut outputs = config
@@ -4266,6 +4314,7 @@ impl ValidatableComponent for DatadogAgentConfig {
             keepalive: KeepaliveConfig::default(),
             send_timeout_secs: None,
             max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
+            idx_traces_layout: IdxTracesLayout::Legacy,
         };
 
         let log_namespace: LogNamespace = config.log_namespace.unwrap_or_default().into();
