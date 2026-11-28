@@ -719,6 +719,79 @@ mod tests {
         crate::test_util::test_generate_config::<FileConfig>();
     }
 
+    #[tokio::test]
+    async fn file_build_rejects_invalid_globs_empty_include_and_invalid_multiline() {
+        let dir = tempdir().unwrap();
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_include = file::FileConfig {
+            include: vec![dir.path().join("[bad.log")],
+            ..test_default_file_config(&dir)
+        };
+        let error = invalid_include
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("invalid include glob must fail build");
+        assert!(error.to_string().contains("[bad.log"), "{error}");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_exclude = file::FileConfig {
+            include: vec![dir.path().join("*.log")],
+            exclude: vec![dir.path().join("[unclosed.log")],
+            ..test_default_file_config(&dir)
+        };
+        let error = invalid_exclude
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("invalid exclude glob must fail build");
+        assert!(error.to_string().contains("[unclosed.log"), "{error}");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let empty_include = file::FileConfig {
+            include: Vec::new(),
+            ..test_default_file_config(&dir)
+        };
+        let error = empty_include
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("empty include must fail build");
+        assert!(error.to_string().contains("`include`"), "{error}");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_multiline = file::FileConfig {
+            include: vec![dir.path().join("*.log")],
+            multiline: Some(MultilineConfig {
+                start_pattern: "[unclosed".to_owned(),
+                condition_pattern: ".*".to_owned(),
+                mode: line_agg::Mode::ContinueThrough,
+                timeout_ms: Duration::from_millis(25),
+            }),
+            ..test_default_file_config(&dir)
+        };
+        assert!(
+            invalid_multiline
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .is_err()
+        );
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_indicator = file::FileConfig {
+            include: vec![dir.path().join("*.log")],
+            message_start_indicator: Some("[unclosed".to_owned()),
+            ..test_default_file_config(&dir)
+        };
+        assert!(
+            invalid_indicator
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .is_err()
+        );
+    }
+
     fn test_default_file_config(dir: &tempfile::TempDir) -> file::FileConfig {
         // Store checkpoints in a subdirectory so they don't appear in the
         // glob-watched directory (which covers dir.path()/*).
