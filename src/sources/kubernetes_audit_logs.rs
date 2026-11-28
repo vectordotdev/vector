@@ -440,20 +440,43 @@ fn parse_audit_line(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs::{self, File},
+        future::Future,
+        io::Write,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
+    use futures::StreamExt;
     use indoc::indoc;
     use similar_asserts::assert_eq;
     use tempfile::tempdir;
+    use tokio::time::timeout;
     use vector_lib::{
+        event::MetricValue,
         event_test_util::{clear_recorded_events, contains_name_once},
         file_source::file_server::Line,
         file_source_common::FileFingerprint,
         lookup::OwnedTargetPath,
+        metrics::Controller,
     };
 
     use super::*;
-    use crate::SourceSender;
+    use crate::{
+        SourceSender,
+        event::EventStatus,
+        shutdown::ShutdownSignal,
+        test_util::{
+            components::{
+                COMPONENT_ERROR_TAGS, FILE_SOURCE_TAGS, assert_source_compliance,
+                assert_source_error,
+            },
+            wait_for_atomic_usize_timeout_ms,
+        },
+    };
 
     #[test]
     fn generate_config() {
@@ -701,6 +724,13 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum AckingMode {
+        NoAcks,
+        Unfinalized,
+        Acks,
+    }
+
     fn test_audit_config(
         dir: &tempfile::TempDir,
         log_namespace: LogNamespace,
@@ -718,5 +748,362 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    async fn run_audit_source(
+        config: &KubernetesAuditLogsConfig,
+        acking_mode: AckingMode,
+        event_counter: Option<Arc<AtomicUsize>>,
+        assert_compliance: bool,
+        inner: impl Future<Output = ()>,
+    ) -> Vec<Event> {
+        let run = async move {
+            let (tx, mut rx): (
+                SourceSender,
+                Box<dyn futures::Stream<Item = Event> + Send + Unpin>,
+            ) = match acking_mode {
+                AckingMode::Acks => {
+                    let (tx, rx) = SourceSender::new_test_finalize(EventStatus::Delivered);
+                    (tx, Box::new(rx))
+                }
+                AckingMode::Unfinalized => {
+                    let (tx, rx) = SourceSender::new_test_finalize(EventStatus::Rejected);
+                    (tx, Box::new(rx))
+                }
+                AckingMode::NoAcks => {
+                    let (tx, rx) = SourceSender::new_test();
+                    (tx, Box::new(rx))
+                }
+            };
+
+            let (trigger_shutdown, shutdown, _) = ShutdownSignal::new_wired();
+            let mut cx = SourceContext::new_test(tx, None);
+            cx.shutdown = shutdown;
+            cx.acknowledgements = !matches!(acking_mode, AckingMode::NoAcks);
+
+            let source_fut = config.build(cx).await.unwrap();
+            let source = tokio::spawn(source_fut);
+
+            let result = if let Some(counter) = event_counter {
+                let (relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+                tokio::spawn(async move {
+                    while let Some(event) = rx.next().await {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        relay_tx.send(event).ok();
+                    }
+                });
+
+                inner.await;
+                drop(trigger_shutdown);
+
+                timeout(Duration::from_secs(5), async move {
+                    let mut events = Vec::new();
+                    while let Some(event) = relay_rx.recv().await {
+                        events.push(event);
+                    }
+                    events
+                })
+                .await
+                .expect("Timed out waiting for audit events")
+            } else {
+                inner.await;
+                drop(trigger_shutdown);
+
+                timeout(Duration::from_secs(5), rx.collect::<Vec<_>>())
+                    .await
+                    .expect("Timed out waiting for audit stream to close")
+            };
+
+            timeout(Duration::from_secs(5), source)
+                .await
+                .expect("Audit source did not shut down")
+                .expect("Audit source panicked")
+                .expect("Audit source failed");
+
+            result
+        };
+
+        if assert_compliance {
+            assert_source_compliance(&FILE_SOURCE_TAGS, run).await
+        } else {
+            run.await
+        }
+    }
+
+    #[tokio::test]
+    async fn collects_audit_events_with_stage_and_fallback_timestamps() {
+        let dir = tempdir().unwrap();
+        let config = test_audit_config(&dir, LogNamespace::Legacy);
+        let audit_path = dir.path().join("audit.log");
+        let counter = Arc::new(AtomicUsize::new(0));
+
+        let received = run_audit_source(
+            &config,
+            AckingMode::NoAcks,
+            Some(Arc::clone(&counter)),
+            true,
+            async {
+            let mut file = File::create(&audit_path).unwrap();
+            writeln!(
+                file,
+                r#"{{"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"Metadata","auditID":"a1","stage":"ResponseComplete","verb":"list","requestReceivedTimestamp":"2026-01-01T10:00:00Z","stageTimestamp":"2026-01-01T10:00:02.500Z"}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"Metadata","auditID":"a2","stage":"RequestReceived","verb":"get","requestReceivedTimestamp":"2026-01-01T10:05:00Z"}}"#
+            )
+            .unwrap();
+            file.flush().unwrap();
+            wait_for_atomic_usize_timeout_ms(&counter, |v| v == 2, 5000).await;
+        })
+        .await;
+
+        assert_eq!(received.len(), 2);
+
+        let first = received[0].as_log();
+        assert_eq!(first["auditID"], "a1".into());
+        assert_eq!(first["verb"], "list".into());
+        assert_eq!(first["source_type"], "kubernetes_audit_logs".into());
+        assert_eq!(first["host"], "control-plane-1".into());
+        assert_eq!(first["file"], audit_path.to_string_lossy().as_ref().into());
+        assert_eq!(first["stageTimestamp"], "2026-01-01T10:00:02.500Z".into());
+        assert_eq!(
+            first["timestamp"],
+            DateTime::parse_from_rfc3339("2026-01-01T10:00:02.500Z")
+                .unwrap()
+                .with_timezone(&Utc)
+                .into()
+        );
+
+        let second = received[1].as_log();
+        assert_eq!(second["auditID"], "a2".into());
+        assert_eq!(
+            second["timestamp"],
+            DateTime::parse_from_rfc3339("2026-01-01T10:05:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+                .into()
+        );
+    }
+
+    async fn large_request_response_and_malformed_lines(acking_mode: AckingMode) {
+        let dir = tempdir().unwrap();
+        let config = test_audit_config(&dir, LogNamespace::Vector);
+        let audit_path = dir.path().join("audit.log");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let large_payload = "x".repeat(200 * 1024);
+
+        let audit_run = run_audit_source(
+            &config,
+            acking_mode,
+            Some(Arc::clone(&counter)),
+            true,
+            async {
+                let mut file = File::create(&audit_path).unwrap();
+                writeln!(file, "corrupt-line").unwrap();
+                writeln!(file, "[\"not-an-object\"]").unwrap();
+                file.write_all(b"{\"auditID\":\"\xff\"}\n").unwrap();
+                writeln!(file).unwrap();
+                writeln!(
+                    file,
+                    r#"{{"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"RequestResponse","auditID":"large-1","stageTimestamp":"2026-02-01T00:00:00Z","requestObject":{{"data":"{large_payload}"}}}}"#
+                )
+                .unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(&counter, |v| v == 1, 5000).await;
+            },
+        );
+        let received = assert_source_error(&COMPONENT_ERROR_TAGS, audit_run).await;
+
+        let metrics = Controller::get().unwrap().capture_metrics();
+        assert!(
+            metrics.iter().any(|metric| {
+                metric.name() == "component_errors_total"
+                    && matches!(metric.value(), MetricValue::Counter { value } if *value >= 3.0)
+                    && metric.tags().is_some_and(|tags| {
+                        tags.get("error_code") == Some("invalid_json")
+                            && tags.get("error_type") == Some("parser_failed")
+                            && tags.get("stage") == Some("processing")
+                            && tags.get("file").is_none()
+                    })
+            }),
+            "expected component_errors_total counter with error_code=invalid_json"
+        );
+
+        assert_eq!(received.len(), 1);
+        let log = received[0].as_log();
+        assert_eq!(log["auditID"], "large-1".into());
+        assert_eq!(log["requestObject.data"], large_payload.into());
+        assert_eq!(
+            log.get(&OwnedTargetPath::metadata(owned_value_path!(
+                "vector",
+                "source_type"
+            ))),
+            Some(&Value::from("kubernetes_audit_logs"))
+        );
+        assert!(
+            log.get(&OwnedTargetPath::metadata(owned_value_path!(
+                "vector",
+                "ingest_timestamp"
+            )))
+            .is_some()
+        );
+        assert_eq!(
+            log.get(&OwnedTargetPath::metadata(owned_value_path!(
+                "kubernetes_audit_logs",
+                "host"
+            ))),
+            Some(&Value::from("control-plane-1"))
+        );
+        assert_eq!(
+            log.get(&OwnedTargetPath::metadata(owned_value_path!(
+                "kubernetes_audit_logs",
+                "timestamp"
+            ))),
+            Some(&Value::from(
+                DateTime::parse_from_rfc3339("2026-02-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            ))
+        );
+
+        if acking_mode == AckingMode::Acks {
+            // Skipped malformed lines before `large-1` must have resolved as Delivered so the
+            // checkpoint advanced past them and restarting yields zero duplicates.
+            let restarted = run_audit_source(&config, AckingMode::Acks, None, false, async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            })
+            .await;
+            assert_eq!(restarted, [] as [Event; 0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn handles_large_request_response_and_malformed_lines() {
+        large_request_response_and_malformed_lines(AckingMode::NoAcks).await;
+    }
+
+    #[tokio::test]
+    async fn handles_large_request_response_and_malformed_lines_acknowledged() {
+        large_request_response_and_malformed_lines(AckingMode::Acks).await;
+    }
+
+    #[tokio::test]
+    async fn fingerprints_large_first_audit_record_across_restart() {
+        let dir = tempdir().unwrap();
+        let config = test_audit_config(&dir, LogNamespace::Legacy);
+        let audit_path = dir.path().join("audit.log");
+        let large_payload = "y".repeat(200 * 1024);
+
+        // First line exceeds AUDIT_FINGERPRINT_MAX_BYTES (4096) so the fingerprint is
+        // computed from its prefix containing auditID.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first_run = run_audit_source(
+            &config,
+            AckingMode::Acks,
+            Some(Arc::clone(&counter)),
+            true,
+            async {
+                let mut file = File::create(&audit_path).unwrap();
+                writeln!(
+                    file,
+                    r#"{{"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"RequestResponse","auditID":"first-large","stageTimestamp":"2026-02-01T00:00:00Z","requestObject":{{"data":"{large_payload}"}}}}"#
+                )
+                .unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(&counter, |v| v == 1, 5000).await;
+            },
+        )
+        .await;
+        assert_eq!(first_run.len(), 1);
+        assert_eq!(first_run[0].as_log()["auditID"], "first-large".into());
+
+        // Restarting and appending another event must resume from the checkpoint without
+        // re-reading the large first record.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let second_run = run_audit_source(
+            &config,
+            AckingMode::Acks,
+            Some(Arc::clone(&counter)),
+            true,
+            async {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&audit_path)
+                    .unwrap();
+                writeln!(
+                    file,
+                    r#"{{"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"Metadata","auditID":"second-small","stageTimestamp":"2026-02-01T00:01:00Z"}}"#
+                )
+                .unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(&counter, |v| v == 1, 5000).await;
+            },
+        )
+        .await;
+        assert_eq!(second_run.len(), 1);
+        assert_eq!(second_run[0].as_log()["auditID"], "second-small".into());
+    }
+
+    #[tokio::test]
+    async fn respects_acknowledgements_and_rotation_checkpoints() {
+        let dir = tempdir().unwrap();
+        let config = KubernetesAuditLogsConfig {
+            include: vec![dir.path().join("audit*.log")],
+            ..test_audit_config(&dir, LogNamespace::Legacy)
+        };
+        let active_path = dir.path().join("audit.log");
+        let rotated_path = dir.path().join("audit-2026-01-01.log");
+
+        // Rejected batch must not advance checkpoint.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first_run = run_audit_source(
+            &config,
+            AckingMode::Unfinalized,
+            Some(Arc::clone(&counter)),
+            true,
+            async {
+                let mut file = File::create(&active_path).unwrap();
+                writeln!(
+                    file,
+                    r#"{{"auditID":"retry-me","stageTimestamp":"2026-01-01T00:00:00Z"}}"#
+                )
+                .unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(&counter, |v| v == 1, 5000).await;
+            },
+        )
+        .await;
+        assert_eq!(first_run.len(), 1);
+
+        // Rotate file before restart; Delivered ack should replay and commit checkpoint.
+        fs::rename(&active_path, &rotated_path).unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let second_run = run_audit_source(
+            &config,
+            AckingMode::Acks,
+            Some(Arc::clone(&counter)),
+            true,
+            async {
+                let mut active = File::create(&active_path).unwrap();
+                writeln!(
+                    active,
+                    r#"{{"auditID":"after-rotate","stageTimestamp":"2026-01-01T00:01:00Z"}}"#
+                )
+                .unwrap();
+                active.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(&counter, |v| v == 2, 5000).await;
+            },
+        )
+        .await;
+        assert_eq!(second_run.len(), 2);
+
+        // Third run with Delivered checkpoint must yield zero duplicate events.
+        let third_run = run_audit_source(&config, AckingMode::Acks, None, false, async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        })
+        .await;
+        assert_eq!(third_run, [] as [Event; 0]);
     }
 }
