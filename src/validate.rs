@@ -14,6 +14,7 @@ use vector_lib::enrichment::{Case, IndexHandle, TableRegistry};
 use vector_vrl_metrics::MetricsStorage;
 use vrl::value::ObjectMap;
 
+use crate::cli::LogFormat;
 use crate::{
     config::{
         self, Config, ConfigDiff, DynValidatedSink, SinkContext, TransformContext,
@@ -181,8 +182,9 @@ pub async fn validate(
     opts: &Opts,
     signal_handler: &mut crate::signal::SignalHandler,
     color: bool,
+    log_format: LogFormat,
 ) -> ExitCode {
-    let mut fmt = Formatter::new(color);
+    let mut fmt = Formatter::new(color, log_format);
 
     let mut validated = true;
 
@@ -473,7 +475,118 @@ fn remove_tmp_directory(path: &Path) {
     }
 }
 
-pub struct Formatter {
+pub enum Formatter {
+    Text(TextFormatter),
+    Json,
+}
+
+impl Formatter {
+    fn new(color: bool, log_format: LogFormat) -> Self {
+        match log_format {
+            LogFormat::Text => Self::Text(TextFormatter::new(color)),
+            LogFormat::Json => Self::Json,
+        }
+    }
+
+    fn validated(&self) {
+        match self {
+            Self::Text(f) => f.validated(),
+            Self::Json => JsonFormatter::validated(),
+        }
+    }
+
+    fn success(&mut self, msg: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.success(msg),
+            Self::Json => JsonFormatter::success(msg),
+        }
+    }
+
+    fn warning(&mut self, warning: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.warning(warning),
+            Self::Json => JsonFormatter::warning(warning),
+        }
+    }
+
+    fn error(&mut self, error: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.error(error),
+            Self::Json => JsonFormatter::error(error),
+        }
+    }
+
+    fn title(&mut self, title: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.title(title),
+            Self::Json => JsonFormatter::title(title),
+        }
+    }
+
+    fn sub_warning<I: IntoIterator>(&mut self, warnings: I)
+    where
+        I::Item: fmt::Display,
+    {
+        match self {
+            Self::Text(f) => f.sub_warning(warnings),
+            Self::Json => JsonFormatter::sub_warning(warnings),
+        }
+    }
+
+    fn sub_error<I: IntoIterator>(&mut self, errors: I)
+    where
+        I::Item: fmt::Display,
+    {
+        match self {
+            Self::Text(f) => f.sub_error(errors),
+            Self::Json => JsonFormatter::sub_error(errors),
+        }
+    }
+}
+
+pub struct JsonFormatter;
+
+impl JsonFormatter {
+    fn validated() {
+        info!(message = "Validated", internal_log_rate_limit = false);
+    }
+
+    fn success(msg: impl AsRef<str>) {
+        info!(internal_log_rate_limit = false, "{}", msg.as_ref());
+    }
+
+    fn warning(warning: impl AsRef<str>) {
+        warn!(internal_log_rate_limit = false, "{}", warning.as_ref());
+    }
+
+    fn error(error: impl AsRef<str>) {
+        error!(internal_log_rate_limit = false, "{}", error.as_ref());
+    }
+
+    fn title(title: impl AsRef<str>) {
+        info!(internal_log_rate_limit = false, "{}", title.as_ref());
+    }
+
+    fn sub_warning<I: IntoIterator>(warnings: I)
+    where
+        I::Item: fmt::Display,
+    {
+        for warning in warnings {
+            warn!(internal_log_rate_limit = false, "{warning}");
+        }
+    }
+
+    fn sub_error<I: IntoIterator>(errors: I)
+    where
+        I::Item: fmt::Display,
+    {
+        for error in errors {
+            error!(internal_log_rate_limit = false, "{error}");
+        }
+    }
+}
+
+pub struct TextFormatter {
     /// Width of largest printed line
     max_line_width: usize,
     /// Can empty line be printed
@@ -485,9 +598,9 @@ pub struct Formatter {
     success_intro: String,
 }
 
-impl Formatter {
+impl TextFormatter {
     #[must_use]
-    pub fn new(color: bool) -> Self {
+    fn new(color: bool) -> Self {
         Self {
             max_line_width: 0,
             print_space: false,
