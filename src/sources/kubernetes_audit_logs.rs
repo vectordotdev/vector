@@ -437,3 +437,286 @@ fn parse_audit_line(
 
     Some(event)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use indoc::indoc;
+    use similar_asserts::assert_eq;
+    use tempfile::tempdir;
+    use vector_lib::{
+        event_test_util::{clear_recorded_events, contains_name_once},
+        file_source::file_server::Line,
+        file_source_common::FileFingerprint,
+        lookup::OwnedTargetPath,
+    };
+
+    use super::*;
+    use crate::SourceSender;
+
+    #[test]
+    fn generate_config() {
+        crate::test_util::test_generate_config::<KubernetesAuditLogsConfig>();
+    }
+
+    #[test]
+    fn yaml_deserialization() {
+        let parsed: KubernetesAuditLogsConfig = serde_yaml::from_str(indoc! {
+            r"
+            include:
+              - /custom/audit/*.log
+            ignore_older_secs: 3600
+            rotate_wait_secs: 5
+            self_node_name: control-plane-1
+            ",
+        })
+        .unwrap();
+        assert_eq!(
+            parsed,
+            KubernetesAuditLogsConfig {
+                include: vec![PathBuf::from("/custom/audit/*.log")],
+                ignore_older_secs: Some(3600),
+                rotate_wait: Duration::from_secs(5),
+                self_node_name: "control-plane-1".to_owned(),
+                ..KubernetesAuditLogsConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn resolves_self_node_name_with_hostname_fallback() {
+        assert_eq!(
+            resolve_node_name_with(
+                "explicit-node",
+                |_| Some("env-node".to_owned()),
+                || Some("host-fallback".to_owned())
+            ),
+            Some("explicit-node".to_owned())
+        );
+        assert_eq!(
+            resolve_node_name_with(
+                "${VECTOR_SELF_NODE_NAME}",
+                |_| Some("env-node".to_owned()),
+                || Some("host-fallback".to_owned())
+            ),
+            Some("env-node".to_owned())
+        );
+        assert_eq!(
+            resolve_node_name_with(
+                "${VECTOR_SELF_NODE_NAME}",
+                |_| Some(String::new()),
+                || Some("host-fallback".to_owned())
+            ),
+            Some("host-fallback".to_owned())
+        );
+        assert_eq!(
+            resolve_node_name_with("", |_| None, || Some("host-fallback".to_owned())),
+            Some("host-fallback".to_owned())
+        );
+    }
+
+    #[test]
+    fn output_schema_definition_legacy_and_vector_namespaces() {
+        let config = KubernetesAuditLogsConfig::default();
+
+        let legacy = config
+            .outputs(LogNamespace::Legacy)
+            .remove(0)
+            .schema_definition(true)
+            .unwrap();
+        assert_eq!(
+            legacy.event_kind().as_object().unwrap().unknown_kind(),
+            Kind::json().or_undefined()
+        );
+        assert_eq!(
+            legacy.kind_at(&OwnedTargetPath::event(owned_value_path!("timestamp"))),
+            Kind::timestamp()
+        );
+        assert_eq!(
+            legacy.kind_at(&OwnedTargetPath::event(owned_value_path!("host"))),
+            Kind::bytes().or_undefined()
+        );
+        assert_eq!(
+            legacy.kind_at(&OwnedTargetPath::event(owned_value_path!("file"))),
+            Kind::bytes()
+        );
+        assert_eq!(
+            legacy.meaning_path("timestamp"),
+            Some(&OwnedTargetPath::event(owned_value_path!("timestamp")))
+        );
+        assert_eq!(
+            legacy.meaning_path("host"),
+            Some(&OwnedTargetPath::event(owned_value_path!("host")))
+        );
+
+        let vector = config
+            .outputs(LogNamespace::Vector)
+            .remove(0)
+            .schema_definition(true)
+            .unwrap();
+        assert_eq!(
+            vector,
+            Definition::new_with_default_metadata(
+                Kind::object(Collection::empty().with_unknown(Kind::json())),
+                [LogNamespace::Vector]
+            )
+            .with_metadata_field(
+                &owned_value_path!("vector", "source_type"),
+                Kind::bytes(),
+                None
+            )
+            .with_metadata_field(
+                &owned_value_path!("vector", "ingest_timestamp"),
+                Kind::timestamp(),
+                None
+            )
+            .with_metadata_field(
+                &owned_value_path!("kubernetes_audit_logs", "timestamp"),
+                Kind::timestamp().or_undefined(),
+                Some("timestamp")
+            )
+            .with_metadata_field(
+                &owned_value_path!("kubernetes_audit_logs", "host"),
+                Kind::bytes().or_undefined(),
+                Some("host")
+            )
+            .with_metadata_field(
+                &owned_value_path!("kubernetes_audit_logs", "offset"),
+                Kind::integer(),
+                None
+            )
+            .with_metadata_field(
+                &owned_value_path!("kubernetes_audit_logs", "file"),
+                Kind::bytes(),
+                None
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn build_rejects_empty_include_and_invalid_glob() {
+        let dir = tempdir().unwrap();
+
+        let (tx, _rx) = SourceSender::new_test();
+        let empty_include = KubernetesAuditLogsConfig {
+            include: Vec::new(),
+            ..test_audit_config(&dir, LogNamespace::Legacy)
+        };
+        assert!(empty_include.can_acknowledge());
+        assert!(
+            empty_include
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .is_err()
+        );
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_include = KubernetesAuditLogsConfig {
+            include: vec![PathBuf::from("/var/log/kubernetes/audit/[unclosed.log")],
+            ..test_audit_config(&dir, LogNamespace::Legacy)
+        };
+        let error = invalid_include
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("invalid include glob must fail build");
+        assert!(error.to_string().contains("[unclosed.log"), "{error}");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_exclude = KubernetesAuditLogsConfig {
+            exclude: vec![PathBuf::from("/var/log/kubernetes/audit/[bad-exclude.log")],
+            ..test_audit_config(&dir, LogNamespace::Legacy)
+        };
+        let error = invalid_exclude
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("invalid exclude glob must fail build");
+        assert!(error.to_string().contains("[bad-exclude.log"), "{error}");
+    }
+
+    #[test]
+    fn rejects_empty_invalid_and_non_object_json_lines() {
+        let meta = AuditEventMetadata {
+            node_name: Some("control-plane-1".to_owned()),
+            host_key: Some(owned_value_path!("host")),
+            file_key: Some(owned_value_path!("file")),
+            offset_key: Some(owned_value_path!("offset")),
+        };
+
+        for ns in [LogNamespace::Legacy, LogNamespace::Vector] {
+            for blank_input in [b"".as_slice(), b"   \t\r"] {
+                clear_recorded_events();
+                let line = Line {
+                    text: Bytes::copy_from_slice(blank_input),
+                    filename: "/var/log/kubernetes/audit/audit.log".to_owned(),
+                    file_id: FileFingerprint::DevInode(1, 2),
+                    start_offset: 0,
+                    end_offset: blank_input.len() as u64,
+                };
+                assert!(
+                    parse_audit_line(&line, &meta, ns, false).is_none(),
+                    "expected blank line `{}` to be skipped in {ns:?}",
+                    String::from_utf8_lossy(blank_input)
+                );
+                let err = contains_name_once("")
+                    .expect_err("blank line must not emit any internal event");
+                assert!(
+                    err.starts_with("Missing event"),
+                    "expected no recorded events for blank line `{}` in {ns:?}, got: {err}",
+                    String::from_utf8_lossy(blank_input)
+                );
+            }
+
+            for bad_input in [
+                b"not valid json{".as_slice(),
+                b"{\"auditID\":\"\xff\"}",
+                b"[1, 2, 3]",
+                b"\"just a string\"",
+                b"42",
+                b"true",
+                b"null",
+            ] {
+                clear_recorded_events();
+                let line = Line {
+                    text: Bytes::copy_from_slice(bad_input),
+                    filename: "/var/log/kubernetes/audit/audit.log".to_owned(),
+                    file_id: FileFingerprint::DevInode(1, 2),
+                    start_offset: 0,
+                    end_offset: bad_input.len() as u64,
+                };
+                assert!(
+                    parse_audit_line(&line, &meta, ns, false).is_none(),
+                    "expected line `{}` to be rejected in {ns:?}",
+                    String::from_utf8_lossy(bad_input)
+                );
+                contains_name_once("KubernetesAuditLogsInvalidRecordError").unwrap_or_else(|err| {
+                    panic!(
+                        "expected invalid-record error for `{}` in {ns:?}: {err}",
+                        String::from_utf8_lossy(bad_input)
+                    )
+                });
+            }
+        }
+    }
+
+    fn test_audit_config(
+        dir: &tempfile::TempDir,
+        log_namespace: LogNamespace,
+    ) -> KubernetesAuditLogsConfig {
+        let data_dir = dir.path().join(".data");
+        fs::create_dir_all(&data_dir).unwrap();
+        KubernetesAuditLogsConfig {
+            include: vec![dir.path().join("*.log")],
+            self_node_name: "control-plane-1".to_owned(),
+            data_dir: Some(data_dir),
+            glob_minimum_cooldown_ms: Duration::from_millis(100),
+            log_namespace: Some(log_namespace == LogNamespace::Vector),
+            internal_metrics: FileInternalMetricsConfig {
+                include_file_tag: true,
+            },
+            ..Default::default()
+        }
+    }
+}
