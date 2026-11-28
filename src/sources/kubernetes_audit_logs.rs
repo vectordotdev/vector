@@ -1,0 +1,446 @@
+use std::{path::PathBuf, time::Duration};
+
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use serde_with::serde_as;
+use vector_lib::{
+    EstimatedJsonEncodedSizeOf,
+    config::{LegacyKey, LogNamespace},
+    configurable::configurable_component,
+    file_source_common::{FingerprintStrategy, ReadFrom, ReadFromConfig},
+    internal_event::emit,
+    lookup::{OwnedValuePath, event_path, lookup_v2::OptionalValuePath, owned_value_path, path},
+    schema::Definition,
+};
+use vrl::value::{Kind, Value, kind::Collection};
+
+use super::util::file_server::{FileServerOptions, build_file_source_with_stream};
+use crate::{
+    config::{
+        DataType, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
+        log_schema,
+    },
+    event::{Event, LogEvent},
+    internal_events::{
+        FileEventsReceived, FileInternalMetricsConfig, KubernetesAuditLogsInvalidRecordError,
+    },
+};
+
+/// Environment variable holding the current Kubernetes Node name.
+const SELF_NODE_NAME_ENV_KEY: &str = "VECTOR_SELF_NODE_NAME";
+
+/// Maximum number of bytes read from the beginning of an audit log file to compute its fingerprint.
+///
+/// Every Kubernetes audit record carries its `auditID` UUID within the first ~150 bytes, so a
+/// 4 KiB cap uniquely identifies active and rotated files without reading multi-megabyte buffers
+/// on each discovery tick.
+const AUDIT_FINGERPRINT_MAX_BYTES: usize = 4096;
+
+/// Configuration for the `kubernetes_audit_logs` source.
+#[serde_as]
+#[configurable_component(source(
+    "kubernetes_audit_logs",
+    "Collect audit logs from Kubernetes API servers."
+))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct KubernetesAuditLogsConfig {
+    /// Array of file patterns to include. Globbing is supported.
+    #[configurable(metadata(docs::examples = "/var/log/kubernetes/audit/*.log"))]
+    pub include: Vec<PathBuf>,
+
+    /// Array of file patterns to exclude. Globbing is supported.
+    ///
+    /// Takes precedence over the `include` option.
+    #[configurable(metadata(docs::examples = "**/excluded.log"))]
+    pub exclude: Vec<PathBuf>,
+
+    /// The name of the Kubernetes Node that is running.
+    ///
+    /// Configured to use an environment variable (`VECTOR_SELF_NODE_NAME`) by default,
+    /// falling back to the local hostname if unset or empty.
+    #[configurable(metadata(docs::examples = "control-plane-1"))]
+    pub self_node_name: String,
+
+    /// Overrides the name of the log field used to add the file path to each event.
+    ///
+    /// Set to `""` to suppress this key.
+    #[configurable(metadata(docs::examples = "path"))]
+    pub file_key: OptionalValuePath,
+
+    /// Overrides the name of the log field used to add the current host/node name to each event.
+    ///
+    /// By default, the global `log_schema.host_key` option is used.
+    /// Set to `""` to suppress this key.
+    #[configurable(metadata(docs::examples = "hostname"))]
+    pub host_key: Option<OptionalValuePath>,
+
+    /// Overrides the name of the log field used to add the file offset to each event.
+    ///
+    /// Off by default; the offset is only added if this option is set.
+    #[configurable(metadata(docs::examples = "offset"))]
+    pub offset_key: Option<OptionalValuePath>,
+
+    /// The directory used to persist file checkpoint positions.
+    ///
+    /// By default, the global `data_dir` option is used.
+    /// Make sure the running user has write permissions to this directory.
+    #[configurable(metadata(docs::examples = "/var/local/lib/vector/"))]
+    #[configurable(metadata(docs::human_name = "Data Directory"))]
+    pub data_dir: Option<PathBuf>,
+
+    /// Configures where to start reading from within newly discovered files.
+    pub read_from: ReadFromConfig,
+
+    /// Ignore files with a data modification date older than the specified number of seconds.
+    #[serde(alias = "ignore_older")]
+    #[configurable(metadata(docs::type_unit = "seconds"))]
+    #[configurable(metadata(docs::examples = 3600))]
+    #[configurable(metadata(docs::human_name = "Ignore Older Files"))]
+    pub ignore_older_secs: Option<u64>,
+
+    /// The maximum size of a line before it is discarded.
+    ///
+    /// Defaults to 3 MiB (`3_145_728` bytes) to accommodate most Kubernetes API objects logged at
+    /// `Request` and `RequestResponse` audit levels, though `RequestResponse` list calls can be
+    /// larger and lines over this limit are discarded (losing audit records) unless you raise it
+    /// or enable `kube-apiserver` truncation via `--audit-log-truncate-enabled` and
+    /// `--audit-log-truncate-max-event-size`.
+    #[configurable(metadata(docs::type_unit = "bytes"))]
+    pub max_line_bytes: usize,
+
+    /// Max amount of bytes to read from a single file before switching over to the next file.
+    #[configurable(metadata(docs::type_unit = "bytes"))]
+    pub max_read_bytes: usize,
+
+    /// Prioritize draining the oldest files before moving on to read data from more recent files.
+    pub oldest_first: bool,
+
+    /// The delay between file discovery calls.
+    #[serde(alias = "glob_minimum_cooldown")]
+    #[serde_as(as = "serde_with::DurationMilliSeconds<u64>")]
+    #[configurable(metadata(docs::type_unit = "milliseconds"))]
+    #[configurable(metadata(docs::human_name = "Glob Minimum Cooldown"))]
+    pub glob_minimum_cooldown_ms: Duration,
+
+    /// How long to keep an open handle to a rotated log file.
+    ///
+    /// The default value represents no limit.
+    #[serde_as(as = "serde_with::DurationSeconds<u64>")]
+    #[configurable(metadata(docs::type_unit = "seconds"))]
+    #[serde(rename = "rotate_wait_secs")]
+    pub rotate_wait: Duration,
+
+    /// The number of lines to read for generating the file checksum.
+    ///
+    /// Fingerprinting reads at most 4 KiB (`4096` bytes) from the start of each file regardless of
+    /// line length.
+    #[configurable(metadata(docs::type_unit = "lines"))]
+    pub fingerprint_lines: usize,
+
+    /// Ignore missing files when fingerprinting.
+    pub ignore_not_found: bool,
+
+    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
+    acknowledgements: SourceAcknowledgementsConfig,
+
+    /// The namespace to use for logs. This overrides the global setting.
+    #[configurable(metadata(docs::hidden))]
+    log_namespace: Option<bool>,
+
+    internal_metrics: FileInternalMetricsConfig,
+}
+
+fn default_self_node_name_env_template() -> String {
+    format!("${{{SELF_NODE_NAME_ENV_KEY}}}")
+}
+
+impl Default for KubernetesAuditLogsConfig {
+    fn default() -> Self {
+        Self {
+            include: vec![PathBuf::from("/var/log/kubernetes/audit/*.log")],
+            exclude: Vec::new(),
+            self_node_name: default_self_node_name_env_template(),
+            file_key: OptionalValuePath::from(owned_value_path!("file")),
+            host_key: None,
+            offset_key: None,
+            data_dir: None,
+            read_from: ReadFromConfig::Beginning,
+            ignore_older_secs: None,
+            max_line_bytes: 3 * 1024 * 1024,
+            max_read_bytes: 256 * 1024,
+            oldest_first: true,
+            glob_minimum_cooldown_ms: Duration::from_secs(1),
+            rotate_wait: Duration::from_secs(u64::MAX / 2),
+            fingerprint_lines: 1,
+            ignore_not_found: false,
+            acknowledgements: SourceAcknowledgementsConfig::default(),
+            log_namespace: None,
+            internal_metrics: FileInternalMetricsConfig::default(),
+        }
+    }
+}
+
+impl KubernetesAuditLogsConfig {
+    fn host_key(&self) -> Option<OwnedValuePath> {
+        self.host_key
+            .clone()
+            .unwrap_or_else(|| log_schema().host_key().cloned().into())
+            .path
+    }
+}
+
+impl_generate_config_from_default!(KubernetesAuditLogsConfig);
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "kubernetes_audit_logs")]
+impl SourceConfig for KubernetesAuditLogsConfig {
+    async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+        let data_dir = cx
+            .globals
+            .resolve_and_make_data_subdir(self.data_dir.as_ref(), cx.key.id())?;
+        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let log_namespace = cx.log_namespace(self.log_namespace);
+        let include_file_metric_tag = self.internal_metrics.include_file_tag;
+
+        let metadata = AuditEventMetadata {
+            node_name: resolve_node_name_with(
+                &self.self_node_name,
+                |key| std::env::var(key).ok(),
+                || crate::get_hostname().ok(),
+            ),
+            host_key: self.host_key(),
+            file_key: self.file_key.clone().path,
+            offset_key: self.offset_key.clone().and_then(|k| k.path),
+        };
+
+        let options = FileServerOptions {
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            ignore_checkpoints: false,
+            read_from: ReadFrom::from(self.read_from),
+            ignore_older_secs: self.ignore_older_secs,
+            max_line_bytes: self.max_line_bytes,
+            fingerprint_max_bytes: AUDIT_FINGERPRINT_MAX_BYTES,
+            max_read_bytes: self.max_read_bytes,
+            glob_minimum_cooldown: self.glob_minimum_cooldown_ms,
+            fingerprint: FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: self.fingerprint_lines,
+            },
+            ignore_not_found: self.ignore_not_found,
+            oldest_first: self.oldest_first,
+            remove_after_secs: None,
+            line_delimiter: Bytes::from_static(b"\n"),
+            rotate_wait: self.rotate_wait,
+            include_file_metric_tag,
+        };
+
+        build_file_source_with_stream(
+            options,
+            data_dir,
+            cx.shutdown,
+            cx.out,
+            acknowledgements,
+            |rx| rx,
+            move |line| parse_audit_line(&line, &metadata, log_namespace, include_file_metric_tag),
+        )
+    }
+
+    fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
+        let log_namespace = global_log_namespace.merge(self.log_namespace);
+        let file_key = self.file_key.clone().path.map(LegacyKey::Overwrite);
+        let host_key = self.host_key().map(LegacyKey::Overwrite);
+        let offset_key = self
+            .offset_key
+            .clone()
+            .and_then(|k| k.path)
+            .map(LegacyKey::Overwrite);
+        let (timestamp_key, timestamp_kind) = match log_namespace {
+            LogNamespace::Legacy => (
+                log_schema()
+                    .timestamp_key()
+                    .cloned()
+                    .map(LegacyKey::Overwrite),
+                Kind::timestamp(),
+            ),
+            LogNamespace::Vector => (None, Kind::timestamp().or_undefined()),
+        };
+
+        let base_definition = match log_namespace {
+            LogNamespace::Legacy => {
+                Definition::empty_legacy_namespace().unknown_fields(Kind::json())
+            }
+            LogNamespace::Vector => Definition::new_with_default_metadata(
+                Kind::object(Collection::empty().with_unknown(Kind::json())),
+                [log_namespace],
+            ),
+        };
+
+        let schema_definition = base_definition
+            .with_standard_vector_source_metadata()
+            .with_source_metadata(
+                Self::NAME,
+                timestamp_key,
+                &owned_value_path!("timestamp"),
+                timestamp_kind,
+                Some("timestamp"),
+            )
+            .with_source_metadata(
+                Self::NAME,
+                host_key,
+                &owned_value_path!("host"),
+                Kind::bytes().or_undefined(),
+                Some("host"),
+            )
+            .with_source_metadata(
+                Self::NAME,
+                offset_key,
+                &owned_value_path!("offset"),
+                Kind::integer(),
+                None,
+            )
+            .with_source_metadata(
+                Self::NAME,
+                file_key,
+                &owned_value_path!("file"),
+                Kind::bytes(),
+                None,
+            );
+
+        vec![SourceOutput::new_maybe_logs(
+            DataType::Log,
+            schema_definition,
+        )]
+    }
+
+    fn can_acknowledge(&self) -> bool {
+        true
+    }
+}
+
+struct AuditEventMetadata {
+    node_name: Option<String>,
+    host_key: Option<OwnedValuePath>,
+    file_key: Option<OwnedValuePath>,
+    offset_key: Option<OwnedValuePath>,
+}
+
+fn resolve_node_name_with<E, H>(
+    configured: &str,
+    env_lookup: E,
+    hostname_lookup: H,
+) -> Option<String>
+where
+    E: FnOnce(&str) -> Option<String>,
+    H: FnOnce() -> Option<String>,
+{
+    if configured.is_empty() || configured == default_self_node_name_env_template() {
+        env_lookup(SELF_NODE_NAME_ENV_KEY)
+            .filter(|value| !value.is_empty())
+            .or_else(hostname_lookup)
+    } else {
+        Some(configured.to_owned())
+    }
+}
+
+fn extract_audit_timestamp(event: &LogEvent) -> Option<DateTime<Utc>> {
+    for field in [
+        event_path!("stageTimestamp"),
+        event_path!("requestReceivedTimestamp"),
+    ] {
+        if let Some(ts_str) = event.get(field).and_then(Value::to_str)
+            && let Ok(dt) = DateTime::parse_from_rfc3339(ts_str)
+        {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
+fn parse_audit_line(
+    line: &vector_lib::file_source::file_server::Line,
+    meta: &AuditEventMetadata,
+    log_namespace: LogNamespace,
+    include_file_metric_tag: bool,
+) -> Option<LogEvent> {
+    if line.text.trim_ascii().is_empty() {
+        return None;
+    }
+
+    let event_result = serde_json::from_slice::<serde_json::Value>(&line.text)
+        .map_err(Into::into)
+        .and_then(|json| match json {
+            json @ serde_json::Value::Object(_) => Event::from_json_value(json, log_namespace),
+            _ => Err("Expected a JSON object for Kubernetes audit log record.".into()),
+        })
+        .map(Event::into_log);
+    let mut event = match event_result {
+        Ok(event) => event,
+        Err(error) => {
+            emit(KubernetesAuditLogsInvalidRecordError {
+                error: &error,
+                file: &line.filename,
+            });
+            return None;
+        }
+    };
+
+    log_namespace.insert_vector_metadata(
+        &mut event,
+        log_schema().source_type_key(),
+        path!("source_type"),
+        Value::from_static_str(KubernetesAuditLogsConfig::NAME),
+    );
+    log_namespace.insert_vector_metadata(
+        &mut event,
+        log_schema().timestamp_key(),
+        path!("ingest_timestamp"),
+        Utc::now(),
+    );
+
+    if let Some(ts) = extract_audit_timestamp(&event) {
+        log_namespace.insert_source_metadata(
+            KubernetesAuditLogsConfig::NAME,
+            &mut event,
+            log_schema().timestamp_key().map(LegacyKey::Overwrite),
+            path!("timestamp"),
+            ts,
+        );
+    }
+
+    if let Some(node_name) = &meta.node_name {
+        log_namespace.insert_source_metadata(
+            KubernetesAuditLogsConfig::NAME,
+            &mut event,
+            meta.host_key.as_ref().map(LegacyKey::Overwrite),
+            path!("host"),
+            node_name.clone(),
+        );
+    }
+
+    log_namespace.insert_source_metadata(
+        KubernetesAuditLogsConfig::NAME,
+        &mut event,
+        meta.offset_key.as_ref().map(LegacyKey::Overwrite),
+        path!("offset"),
+        line.start_offset,
+    );
+
+    log_namespace.insert_source_metadata(
+        KubernetesAuditLogsConfig::NAME,
+        &mut event,
+        meta.file_key.as_ref().map(LegacyKey::Overwrite),
+        path!("file"),
+        line.filename.as_str(),
+    );
+
+    emit(FileEventsReceived {
+        count: 1,
+        file: &line.filename,
+        byte_size: event.estimated_json_encoded_size_of(),
+        include_file_metric_tag,
+    });
+
+    Some(event)
+}
