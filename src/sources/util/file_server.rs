@@ -1,26 +1,63 @@
-use std::path::PathBuf;
+use std::{future, path::PathBuf, time::Duration};
 
-use futures::{FutureExt, StreamExt, future::BoxFuture};
+use bytes::Bytes;
+use futures::{FutureExt, Stream, StreamExt, TryFutureExt, future::BoxFuture};
 use tokio::sync::oneshot;
+use tracing::{Instrument, Span};
 use vector_lib::{
-    file_source::paths_provider::{Glob, MatchOptions},
-    file_source_common::{Checkpointer, FileFingerprint},
+    file_source::{
+        file_server::{FileServer, Line, calculate_ignore_before},
+        paths_provider::{Glob, MatchOptions},
+    },
+    file_source_common::{
+        Checkpointer, FileFingerprint, FingerprintStrategy, Fingerprinter, ReadFrom,
+    },
     finalizer::OrderedFinalizer,
+    internal_event::emit,
 };
 
 use crate::{
-    event::BatchStatus,
-    internal_events::FileSourceInternalEventsEmitter,
+    SourceSender,
+    event::{BatchNotifier, BatchStatus, LogEvent},
+    internal_events::{
+        FileBytesReceived, FileOpen, FileSourceInternalEventsEmitter, StreamClosedError,
+    },
     shutdown::ShutdownSignal,
 };
 
 #[derive(Debug)]
-pub(crate) struct FinalizerEntry {
-    pub(crate) file_id: FileFingerprint,
-    pub(crate) offset: u64,
+struct FinalizerEntry {
+    file_id: FileFingerprint,
+    offset: u64,
 }
 
-pub(crate) fn setup_acknowledgements(
+/// Configuration options shared by file-tailing sources built on [`FileServer`].
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Mirrors the shared file server configuration flags."
+)]
+pub(crate) struct FileServerOptions {
+    pub(crate) include: Vec<PathBuf>,
+    pub(crate) exclude: Vec<PathBuf>,
+    pub(crate) ignore_checkpoints: bool,
+    pub(crate) read_from: ReadFrom,
+    pub(crate) ignore_older_secs: Option<u64>,
+    pub(crate) max_line_bytes: usize,
+    pub(crate) fingerprint_max_bytes: usize,
+    pub(crate) max_read_bytes: usize,
+    pub(crate) glob_minimum_cooldown: Duration,
+    pub(crate) fingerprint: FingerprintStrategy,
+    pub(crate) ignore_not_found: bool,
+    pub(crate) oldest_first: bool,
+    pub(crate) remove_after_secs: Option<u64>,
+    pub(crate) line_delimiter: Bytes,
+    pub(crate) rotate_wait: Duration,
+    pub(crate) include_file_metric_tag: bool,
+}
+
+pub(crate) type LineStream = Box<dyn Stream<Item = Line> + Send + std::marker::Unpin>;
+
+fn setup_acknowledgements(
     acknowledgements: bool,
     checkpointer: &Checkpointer,
     shutdown: &ShutdownSignal,
@@ -56,18 +93,20 @@ pub(crate) fn setup_acknowledgements(
     }
 }
 
-pub(crate) fn build_glob_paths_provider(
-    include: &[PathBuf],
-    exclude: &[PathBuf],
+fn build_glob_paths_provider(
+    options: &FileServerOptions,
     emitter: FileSourceInternalEventsEmitter,
 ) -> crate::Result<Glob<FileSourceInternalEventsEmitter>> {
-    if include.is_empty() {
+    if options.include.is_empty() {
         return Err(
             "`include` configuration option must contain at least one file pattern.".into(),
         );
     }
 
-    for (field, patterns) in [("include", include), ("exclude", exclude)] {
+    for (field, patterns) in [
+        ("include", options.include.as_slice()),
+        ("exclude", options.exclude.as_slice()),
+    ] {
         for pattern in patterns {
             let pattern_str = pattern.to_str().ok_or_else(|| {
                 format!(
@@ -81,12 +120,145 @@ pub(crate) fn build_glob_paths_provider(
         }
     }
 
-    let exclude_patterns = exclude
+    let exclude_patterns = options
+        .exclude
         .iter()
         .map(|path_buf| path_buf.iter().collect::<PathBuf>())
         .collect::<Vec<PathBuf>>();
 
-    Glob::new(include, &exclude_patterns, MatchOptions::default(), emitter)
-        .ok_or("Invalid glob pattern in `include` or `exclude`.")
-        .map_err(Into::into)
+    Glob::new(
+        &options.include,
+        &exclude_patterns,
+        MatchOptions::default(),
+        emitter,
+    )
+    .ok_or("Invalid glob pattern in `include` or `exclude`.")
+    .map_err(Into::into)
+}
+
+/// Builds a file-tailing [`crate::sources::Source`] backed by [`FileServer`].
+///
+/// `map_line` returning `None` drops the line but still advances its checkpoint,
+/// with or without acknowledgements.
+///
+/// # Errors
+///
+/// Returns an error if `include` is empty or a glob pattern is invalid.
+pub(crate) fn build_file_source_with_stream<T, F>(
+    options: FileServerOptions,
+    data_dir: PathBuf,
+    shutdown: ShutdownSignal,
+    mut out: SourceSender,
+    acknowledgements: bool,
+    transform_stream: T,
+    mut map_line: F,
+) -> crate::Result<crate::sources::Source>
+where
+    T: FnOnce(LineStream) -> LineStream + Send + 'static,
+    F: FnMut(Line) -> Option<LogEvent> + Send + 'static,
+{
+    let emitter = FileSourceInternalEventsEmitter {
+        include_file_metric_tag: options.include_file_metric_tag,
+    };
+    let paths_provider = build_glob_paths_provider(&options, emitter.clone())?;
+
+    let checkpointer = Checkpointer::new(&data_dir);
+    let (finalizer, shutdown_checkpointer) =
+        setup_acknowledgements(acknowledgements, &checkpointer, &shutdown);
+    let checkpoints = checkpointer.view();
+
+    let include = options.include;
+    let exclude = options.exclude;
+    let include_file_metric_tag = options.include_file_metric_tag;
+
+    let file_server = FileServer {
+        paths_provider,
+        max_read_bytes: options.max_read_bytes,
+        ignore_checkpoints: options.ignore_checkpoints,
+        read_from: options.read_from,
+        ignore_before: calculate_ignore_before(options.ignore_older_secs),
+        max_line_bytes: options.max_line_bytes,
+        line_delimiter: options.line_delimiter,
+        data_dir,
+        glob_minimum_cooldown: options.glob_minimum_cooldown,
+        fingerprinter: Fingerprinter::new(
+            options.fingerprint,
+            options.fingerprint_max_bytes,
+            options.ignore_not_found,
+        ),
+        oldest_first: options.oldest_first,
+        remove_after: options.remove_after_secs.map(Duration::from_secs),
+        emitter,
+        rotate_wait: options.rotate_wait,
+    };
+
+    Ok(crate::sources::opaque_source(async move {
+        info!(message = "Starting file server.", include = ?include, exclude = ?exclude);
+
+        // sizing here is just a guess
+        let (tx, rx) = futures::channel::mpsc::channel::<Vec<Line>>(2);
+        let rx = rx.map(futures::stream::iter).flatten().map(move |line| {
+            emit(FileBytesReceived {
+                byte_size: line.text.len(),
+                file: &line.filename,
+                include_file_metric_tag,
+            });
+            line
+        });
+
+        let messages = transform_stream(Box::new(rx));
+
+        // Once file server ends this will run until it has finished processing remaining
+        // logs in the queue.
+        let span = Span::current();
+        let mut messages = messages.filter_map(move |line| {
+            let file_id = line.file_id;
+            let offset = line.end_offset;
+            let event = map_line(line);
+
+            let maybe_event = if let Some(finalizer) = &finalizer {
+                let (batch, receiver) = BatchNotifier::new_with_receiver();
+                // A notifier dropped with no attached events resolves as Delivered, so
+                // lines skipped by `map_line` still advance the checkpoint in order.
+                let event = event.map(|e| e.with_batch_notifier(&batch));
+                drop(batch);
+                let entry = FinalizerEntry { file_id, offset };
+                // checkpoints.update will be called from ack_stream's thread
+                finalizer.add(entry, receiver);
+                event
+            } else {
+                checkpoints.update(file_id, offset);
+                event
+            };
+
+            future::ready(maybe_event)
+        });
+        tokio::spawn(async move {
+            if let Ok(()) = out
+                .send_event_stream(&mut messages)
+                .instrument(span.or_current())
+                .await
+            {
+                debug!("Finished sending.");
+            } else {
+                let (count, _) = messages.size_hint();
+                emit(StreamClosedError { count });
+            }
+        });
+
+        let span = info_span!("file_server");
+        tokio::task::spawn_blocking(move || {
+            let _enter = span.enter();
+            let rt = tokio::runtime::Handle::current();
+            let result =
+                rt.block_on(file_server.run(tx, shutdown, shutdown_checkpointer, checkpointer));
+            emit(FileOpen { count: 0 });
+            // Panic if we encounter any error originating from the file server.
+            // We're at the `spawn_blocking` call, the panic will be caught and
+            // passed to the `JoinHandle` error, similar to the usual threads.
+            result.expect("file server exited with an error");
+        })
+        .map_err(|error| error!(message="File server unexpectedly stopped.", %error, internal_log_rate_limit = false))
+        .await
+    }))
 }
