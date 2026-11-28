@@ -2,11 +2,10 @@ use std::{convert::TryInto, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use chrono::Utc;
-use futures::{FutureExt, Stream, StreamExt, TryFutureExt};
+use futures::{Stream, StreamExt, TryFutureExt};
 use regex::bytes::Regex;
 use serde_with::serde_as;
 use snafu::{ResultExt, Snafu};
-use tokio::sync::oneshot;
 use tracing::{Instrument, Span};
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
@@ -15,20 +14,22 @@ use vector_lib::{
     configurable::configurable_component,
     file_source::file_server::{FileServer, Line, calculate_ignore_before},
     file_source_common::{
-        Checkpointer, FileFingerprint, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
+        Checkpointer, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
     },
-    finalizer::OrderedFinalizer,
     internal_event::emit,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
 };
 use vrl::value::{Kind, Value};
 
-use super::util::{EncodingConfig, MultilineConfig, file_server::build_glob_paths_provider};
+use super::util::{
+    EncodingConfig, MultilineConfig,
+    file_server::{FinalizerEntry, build_glob_paths_provider, setup_acknowledgements},
+};
 use crate::{
     SourceSender,
     config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
     encoding_transcode::{Decoder, Encoder},
-    event::{BatchNotifier, BatchStatus, LogEvent},
+    event::{BatchNotifier, LogEvent},
     internal_events::{
         FileBytesReceived, FileEventsReceived, FileInternalMetricsConfig, FileOpen,
         FileSourceInternalEventsEmitter, StreamClosedError,
@@ -337,12 +338,6 @@ impl From<FingerprintConfig> for FingerprintStrategy {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct FinalizerEntry {
-    pub(crate) file_id: FileFingerprint,
-    pub(crate) offset: u64,
-}
-
 impl Default for FileConfig {
     fn default() -> Self {
         Self {
@@ -544,32 +539,8 @@ pub fn file_source(
             None
         };
 
-    let (finalizer, shutdown_checkpointer) = if acknowledgements {
-        // The shutdown sent in to the finalizer is the global
-        // shutdown handle used to tell it to stop accepting new batch
-        // statuses and just wait for the remaining acks to come in.
-        let (finalizer, mut ack_stream) = OrderedFinalizer::<FinalizerEntry>::new(None);
-
-        // We set up a separate shutdown signal to tie together the
-        // finalizer and the checkpoint writer task in the file
-        // server, to make it continue to write out updated
-        // checkpoints until all the acks have come in.
-        let (send_shutdown, shutdown2) = oneshot::channel::<()>();
-        let checkpoints = checkpointer.view();
-        crate::spawn_in_current_span(async move {
-            while let Some((status, entry)) = ack_stream.next().await {
-                if status == BatchStatus::Delivered {
-                    checkpoints.update(entry.file_id, entry.offset);
-                }
-            }
-            send_shutdown.send(())
-        });
-        (Some(finalizer), shutdown2.map(|_| ()).boxed())
-    } else {
-        // When not dealing with end-to-end acknowledgements, just
-        // clone the global shutdown to stop the checkpoint writer.
-        (None, shutdown.clone().map(|_| ()).boxed())
-    };
+    let (finalizer, shutdown_checkpointer) =
+        setup_acknowledgements(acknowledgements, &checkpointer, &shutdown);
 
     let checkpoints = checkpointer.view();
     let include_file_metric_tag = config.internal_metrics.include_file_tag;
