@@ -1,8 +1,60 @@
 use std::path::PathBuf;
 
-use vector_lib::file_source::paths_provider::{Glob, MatchOptions};
+use futures::{FutureExt, StreamExt, future::BoxFuture};
+use tokio::sync::oneshot;
+use vector_lib::{
+    file_source::paths_provider::{Glob, MatchOptions},
+    file_source_common::{Checkpointer, FileFingerprint},
+    finalizer::OrderedFinalizer,
+};
 
-use crate::internal_events::FileSourceInternalEventsEmitter;
+use crate::{
+    event::BatchStatus,
+    internal_events::FileSourceInternalEventsEmitter,
+    shutdown::ShutdownSignal,
+};
+
+#[derive(Debug)]
+pub(crate) struct FinalizerEntry {
+    pub(crate) file_id: FileFingerprint,
+    pub(crate) offset: u64,
+}
+
+pub(crate) fn setup_acknowledgements(
+    acknowledgements: bool,
+    checkpointer: &Checkpointer,
+    shutdown: &ShutdownSignal,
+) -> (
+    Option<OrderedFinalizer<FinalizerEntry>>,
+    BoxFuture<'static, ()>,
+) {
+    if acknowledgements {
+        // The shutdown sent in to the finalizer is the global
+        // shutdown handle used to tell it to stop accepting new batch
+        // statuses and just wait for the remaining acks to come in.
+        let (finalizer, mut ack_stream) = OrderedFinalizer::<FinalizerEntry>::new(None);
+
+        // We set up a separate shutdown signal to tie together the
+        // finalizer and the checkpoint writer task in the file
+        // server, to make it continue to write out updated
+        // checkpoints until all the acks have come in.
+        let (send_shutdown, shutdown2) = oneshot::channel::<()>();
+        let checkpoints = checkpointer.view();
+        crate::spawn_in_current_span(async move {
+            while let Some((status, entry)) = ack_stream.next().await {
+                if status == BatchStatus::Delivered {
+                    checkpoints.update(entry.file_id, entry.offset);
+                }
+            }
+            send_shutdown.send(())
+        });
+        (Some(finalizer), shutdown2.map(|_| ()).boxed())
+    } else {
+        // When not dealing with end-to-end acknowledgements, just
+        // clone the global shutdown to stop the checkpoint writer.
+        (None, shutdown.clone().map(|_| ()).boxed())
+    }
+}
 
 pub(crate) fn build_glob_paths_provider(
     include: &[PathBuf],
