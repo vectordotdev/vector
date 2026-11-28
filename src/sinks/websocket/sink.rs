@@ -104,6 +104,7 @@ impl WebSocketSink {
         let bytes_sent = register(BytesSent::from(Protocol("websocket".into())));
         let events_sent = register(EventsSent::from(Output(None)));
         let encode_as_binary = self.encoder.serializer().is_binary();
+        let skips_empty_output = self.encoder.serializer().skips_events_with_empty_output();
 
         loop {
             let result = tokio::select! {
@@ -139,6 +140,13 @@ impl WebSocketSink {
 
                     let mut bytes = BytesMut::new();
                     if let Ok(()) = self.encoder.encode(event, &mut bytes) {
+                        if bytes.is_empty() && skips_empty_output {
+                            // The serializer skipped this event and already reported it as
+                            // discarded, so there is nothing to send.
+                            finalizers.update_status(EventStatus::Rejected);
+                            continue;
+                        }
+
                         finalizers.update_status(EventStatus::Delivered);
 
                         let message = if encode_as_binary {
@@ -220,7 +228,10 @@ mod tests {
             handshake::server::{Request, Response},
         },
     };
-    use vector_lib::codecs::JsonSerializerConfig;
+    use vector_lib::{
+        codecs::{InfluxLineProtocolSerializerConfig, JsonSerializerConfig},
+        event::{BatchNotifier, BatchStatus, Metric, MetricKind, MetricValue, StatisticKind},
+    };
 
     use super::*;
     use crate::{
@@ -352,6 +363,58 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_websocket_skips_empty_influxdb_payload() {
+        trace_init();
+
+        let (_guard, addr) = next_addr();
+        let config = WebSocketSinkConfig {
+            common: WebSocketCommonConfig {
+                uri: format!("ws://{addr}"),
+                tls: None,
+                ping_interval: None,
+                ping_timeout: None,
+                auth: None,
+            },
+            encoding: InfluxLineProtocolSerializerConfig::default().into(),
+            acknowledgements: AcknowledgementsConfig::default(),
+        };
+        let mut receiver = create_count_receiver(addr, MaybeTlsSettings::Raw(()), false, None);
+
+        let (sink, _healthcheck) = config.build(SinkContext::default()).await.unwrap();
+
+        // A distribution with no positive-rate samples has no fields, so the influxdb serializer
+        // skips it and writes nothing.
+        let (empty_batch, empty_receiver) = BatchNotifier::new_with_receiver();
+        let empty_distribution = Event::from(Metric::new(
+            "latency",
+            MetricKind::Absolute,
+            MetricValue::Distribution {
+                samples: vector_lib::samples![1.0 => 0],
+                statistic: StatisticKind::Summary,
+            },
+        ))
+        .with_batch_notifier(&empty_batch);
+        let (gauge_batch, gauge_receiver) = BatchNotifier::new_with_receiver();
+        let gauge = Event::from(Metric::new(
+            "cpu_usage",
+            MetricKind::Absolute,
+            MetricValue::Gauge { value: 42.0 },
+        ))
+        .with_batch_notifier(&gauge_batch);
+        drop((empty_batch, gauge_batch));
+
+        sink.run_events([empty_distribution, gauge]).await.unwrap();
+
+        receiver.connected().await;
+        let output = receiver.await;
+        assert_eq!(output.len(), 1, "only the gauge should be sent: {output:?}");
+        assert!(output[0].starts_with("cpu_usage,metric_type=gauge value=42 "));
+
+        assert_eq!(empty_receiver.await, BatchStatus::Rejected);
+        assert_eq!(gauge_receiver.await, BatchStatus::Delivered);
     }
 
     async fn send_events_and_assert(

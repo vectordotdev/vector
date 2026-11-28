@@ -575,6 +575,18 @@ impl Serializer {
             | Serializer::NativeJson(_) => false,
         }
     }
+
+    /// Returns whether empty output from this serializer means the event was skipped.
+    ///
+    /// Some serializers (currently only `influxdb`) write nothing for an event they cannot
+    /// represent, after reporting it as a discarded event themselves. For other serializers an
+    /// empty payload can be valid output (an empty `text` message, or a protobuf message with only
+    /// default values). Sinks that send one message per event can use this to avoid sending, and
+    /// counting as sent, an event that was skipped.
+    #[must_use]
+    pub const fn skips_events_with_empty_output(&self) -> bool {
+        matches!(self, Serializer::Influxdb(_))
+    }
 }
 
 impl From<AvroSerializer> for Serializer {
