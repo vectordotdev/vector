@@ -4,7 +4,7 @@ mod body_decoding;
 pub mod decompression;
 #[cfg(feature = "sources-file")]
 mod encoding_config;
-#[cfg(feature = "sources-file")]
+#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_audit_logs"))]
 pub(crate) mod file_server;
 #[cfg(all(unix, feature = "sources-dnstap"))]
 pub mod framestream;
