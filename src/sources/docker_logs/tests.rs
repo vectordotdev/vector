@@ -1,6 +1,190 @@
 use crate::sources::docker_logs::*;
 
 #[test]
+fn exit_discard_floor_does_not_skip_unread_records() {
+    let mut info = container_log_info();
+    let bytes_received = register(BytesReceived::from(Protocol::HTTP));
+    let event = |info: &mut ContainerLogInfo, state: &mut LogStreamState, message: &str| {
+        info.new_event(
+            LogOutput::StdOut {
+                message: message.to_owned().into(),
+            },
+            None,
+            true,
+            state,
+            &bytes_received,
+            LogNamespace::Legacy,
+        )
+    };
+    let mut state = LogStreamState::new(&info);
+    assert!(event(&mut info, &mut state, "2026-11-06T21:03:17Z unfinished").is_none());
+    let last_read = info.last_read;
+    let mut container = ContainerState::new_running();
+    container.exited(
+        DateTime::parse_from_rfc3339("2026-11-06T21:03:20Z")
+            .unwrap()
+            .timestamp_nanos_opt(),
+    );
+    assert!(!container.return_info(info));
+    container.running();
+    let mut info = container.take_info().unwrap();
+    assert_eq!(info.discard_before, last_read);
+    let mut state = LogStreamState::new(&info);
+    // Even a record before die must be accepted if it is beyond the read floor.
+    let log = event(&mut info, &mut state, "2026-11-06T21:03:19Z unread\n").unwrap();
+    assert_eq!(
+        log.get(vrl::event_path!("message"))
+            .unwrap()
+            .coerce_to_bytes()
+            .as_ref(),
+        b"unread"
+    );
+}
+
+#[rstest::rstest]
+#[case("reconnect")]
+#[case("pause")]
+#[case("exit_without_timestamp")]
+fn unconfirmed_exit_preserves_partial_reconstruction(#[case] transition: &str) {
+    let mut info = container_log_info();
+    let bytes_received = register(BytesReceived::from(Protocol::HTTP));
+    let event = |info: &mut ContainerLogInfo, state: &mut LogStreamState, message: &str| {
+        info.new_event(
+            LogOutput::StdOut {
+                message: format!("2026-11-06T21:03:17Z {message}").into(),
+            },
+            None,
+            true,
+            state,
+            &bytes_received,
+            LogNamespace::Legacy,
+        )
+    };
+    let original_since = info.log_since();
+    let mut state = LogStreamState::new(&info);
+    assert!(event(&mut info, &mut state, "prefix").is_none());
+    let mut container = ContainerState::new_running();
+    assert!(container.return_info(info));
+    match transition {
+        "pause" => {
+            container.stopped();
+            container.running();
+        }
+        "exit_without_timestamp" => {
+            container.exited(None);
+            container.running();
+        }
+        _ => {}
+    }
+    let mut info = container.take_info().unwrap();
+    assert!(info.discard_before.is_none());
+    assert_eq!(info.log_since(), original_since);
+    let mut state = LogStreamState::new(&info);
+    assert!(event(&mut info, &mut state, "prefix").is_none());
+    let log = event(&mut info, &mut state, "suffix\n").unwrap();
+    assert_eq!(
+        log.get(vrl::event_path!("message"))
+            .unwrap()
+            .coerce_to_bytes()
+            .as_ref(),
+        b"prefixsuffix",
+    );
+}
+
+#[tokio::test]
+async fn partial_only_restarts_bound_historical_replay() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers};
+
+    let server = MockServer::start().await;
+    let requested = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&requested);
+    let runs = AtomicUsize::new(0);
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(".*/containers/probe/logs"))
+        .respond_with(move |request: &Request| {
+            let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
+            let since: i64 = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "since")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            let mut body = Vec::new();
+            let mut count = 0;
+            // Emulate retained Docker history, honoring the real query floor.
+            for previous in 1..=run {
+                let timestamp = format!("2026-11-06T21:03:{:02}Z", 15 + previous * 3);
+                if DateTime::parse_from_rfc3339(&timestamp)
+                    .unwrap()
+                    .timestamp()
+                    < since
+                {
+                    continue;
+                }
+                let frame = format!("{timestamp} run-{previous}-partial");
+                body.extend_from_slice(&[1, 0, 0, 0]);
+                body.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_be_bytes());
+                body.extend_from_slice(frame.as_bytes());
+                count += 1;
+            }
+            captured.lock().unwrap().push((since, count));
+            ResponseTemplate::new(200).set_body_bytes(body)
+        })
+        .expect(8)
+        .mount(&server)
+        .await;
+
+    let mut info = container_log_info();
+    let core = Arc::new(DockerLogsSourceCore {
+        config: DockerLogsConfig::default(),
+        line_agg_config: None,
+        docker: Docker::connect_with_http(&server.uri(), 5, bollard::API_DEFAULT_VERSION).unwrap(),
+        now_timestamp: info.created,
+    });
+    let mut container = ContainerState::new_running();
+    for run in 1..=8 {
+        let (out, receiver) = SourceSender::new_test();
+        let (main_send, mut main_receive) = mpsc::unbounded_channel();
+        let builder = EventStreamBuilder {
+            host_key: OptionalValuePath::default(),
+            hostname: None,
+            core: Arc::clone(&core),
+            out,
+            main_send,
+            shutdown: ShutdownSignal::noop(),
+            log_namespace: LogNamespace::Legacy,
+        };
+        tokio::time::timeout(Duration::from_secs(5), builder.run_event_stream(info))
+            .await
+            .unwrap();
+        info = match main_receive.recv().await.unwrap() {
+            Ok(info) => info,
+            Err((id, persistence)) => {
+                panic!("log attachment failed for {}: {persistence:?}", id.as_str())
+            }
+        };
+        assert_eq!(receiver.collect::<Vec<_>>().await.len(), 0);
+        let exit = DateTime::parse_from_rfc3339(&format!("2026-11-06T21:03:{:02}Z", 16 + run * 3))
+            .unwrap();
+        container.exited(exit.timestamp_nanos_opt());
+        assert!(!container.return_info(info));
+        container.running();
+        info = container.take_info().unwrap();
+    }
+    let requested = requested.lock().unwrap();
+    let total: usize = requested.iter().map(|(_, count)| count).sum();
+    // Three-second-spaced runs need only the prior lookback plus the new frame.
+    assert_eq!(total, 15, "unexpected replay work: {requested:?}");
+    assert!(requested.windows(2).all(|pair| pair[1].0 > pair[0].0));
+}
+
+#[test]
 fn completed_only_attachment_does_not_guard_new_partials() {
     let mut info = container_log_info();
     let bytes_received = register(BytesReceived::from(Protocol::HTTP));
@@ -70,11 +254,13 @@ fn delayed_restart_events_preserve_current_run_partial_on_second_reattachment() 
 
     // The delayed events arrive after the replacement task buffers run 2's
     // prefix. They cannot clear it because the task still owns the information.
-    container.stopped();
+    let exit = DateTime::parse_from_rfc3339("2026-11-06T21:03:17.5Z").unwrap();
+    container.exited(exit.timestamp_nanos_opt());
     container.running();
     assert_eq!(container.generation, 1);
     assert!(container.return_info(info));
     let mut info = container.take_info().unwrap();
+    assert_eq!(info.discard_before, Some(exit));
     let mut state = LogStreamState::new(&info);
 
     // The second attachment rebuilds the prefix instead of suppressing it.

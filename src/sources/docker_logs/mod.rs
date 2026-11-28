@@ -643,7 +643,11 @@ impl DockerLogsSource {
                             match action.as_str() {
                                 "die" | "pause" => {
                                     if let Some(state) = self.containers.get_mut(&id) {
-                                        state.stopped();
+                                        if action == "die" {
+                                            state.exited(event.time_nano);
+                                        } else {
+                                            state.stopped();
+                                        }
                                     }
                                 }
                                 "start" | "unpause" => {
@@ -951,6 +955,8 @@ struct ContainerState {
     running: bool,
     /// Of running
     generation: u64,
+    /// Docker's exit time, not the time main happened to process the event.
+    last_exit: Option<DateTime<FixedOffset>>,
 }
 
 impl ContainerState {
@@ -960,6 +966,7 @@ impl ContainerState {
             info: None,
             running: true,
             generation: 0,
+            last_exit: None,
         }
     }
 
@@ -970,6 +977,14 @@ impl ContainerState {
 
     const fn stopped(&mut self) {
         self.running = false;
+    }
+
+    fn exited(&mut self, time_nano: Option<i64>) {
+        self.stopped();
+        if let Some(time_nano) = time_nano {
+            let timestamp = DateTime::<Utc>::from_timestamp_nanos(time_nano).fixed_offset();
+            self.last_exit = Some(self.last_exit.map_or(timestamp, |last| last.max(timestamp)));
+        }
     }
 
     const fn is_running(&self) -> bool {
@@ -989,6 +1004,14 @@ impl ContainerState {
 
     fn take_info(&mut self) -> Option<ContainerLogInfo> {
         self.info.take().map(|mut info| {
+            if let (Some(read), Some(exit)) = (info.last_read, self.last_exit) {
+                // Only discard unfinished data both read by the returned task
+                // and known to precede an actual die. Delayed events must not
+                // discard a new run's partial already read by that task.
+                let floor = read.min(exit);
+                info.discard_before =
+                    Some(info.discard_before.map_or(floor, |last| last.max(floor)));
+            }
             // Update info
             info.generation = self.generation;
             info
@@ -1006,6 +1029,8 @@ struct ContainerLogInfo {
     last_log: Option<(DateTime<FixedOffset>, usize)>,
     /// Highest frame timestamp read, including unfinished messages to replay.
     last_read: Option<DateTime<FixedOffset>>,
+    /// Already-read unfinished output confirmed to belong to exited runs.
+    discard_before: Option<DateTime<FixedOffset>>,
     /// generation of `ContainerState` at `event_stream` creation
     generation: u64,
     metadata: ContainerMetadata,
@@ -1041,6 +1066,7 @@ impl ContainerLogInfo {
             created,
             last_log: None,
             last_read: None,
+            discard_before: None,
             generation: 0,
             metadata,
         }
@@ -1048,9 +1074,12 @@ impl ContainerLogInfo {
 
     /// Only logs after or equal to this point need to be fetched
     fn log_since(&self) -> i64 {
-        self.last_log
+        let completed = self
+            .last_log
             .as_ref()
-            .map_or_else(|| self.created.timestamp(), |(d, _)| d.timestamp())
+            .map_or_else(|| self.created.timestamp(), |(d, _)| d.timestamp());
+        self.discard_before
+            .map_or(completed, |floor| completed.max(floor.timestamp()))
             - 1
     }
 
@@ -1083,6 +1112,9 @@ impl ContainerLogInfo {
         let timestamp_str = splitter.next()?;
         let timestamp = match DateTime::parse_from_rfc3339(timestamp_str) {
             Ok(timestamp) => {
+                if self.discard_before.is_some_and(|floor| timestamp <= floor) {
+                    return None;
+                }
                 // Skip only frames belonging to messages already completed by
                 // the previous attachment, not an unread equal-timestamp suffix.
                 if let Some(boundary) = stream_state.replay_boundary {
