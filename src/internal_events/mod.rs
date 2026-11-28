@@ -56,6 +56,7 @@ mod eventstoredb_metrics;
 mod exec;
 #[cfg(any(
     feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
     feature = "sources-kubernetes_logs",
     feature = "sinks-file",
 ))]
@@ -214,12 +215,14 @@ pub(crate) use self::exec::*;
 pub use self::expansion::*;
 #[cfg(any(
     feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
     feature = "sources-kubernetes_logs",
     feature = "sinks-file",
 ))]
 pub use self::file::FileInternalMetricsConfig;
 #[cfg(any(
     feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
     feature = "sources-kubernetes_logs",
     feature = "sinks-file",
 ))]
