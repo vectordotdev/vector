@@ -13,10 +13,7 @@ use vector_lib::{
     codecs::{BytesDeserializer, BytesDeserializerConfig},
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
-    file_source::{
-        file_server::{FileServer, Line, calculate_ignore_before},
-        paths_provider::{Glob, MatchOptions},
-    },
+    file_source::file_server::{FileServer, Line, calculate_ignore_before},
     file_source_common::{
         Checkpointer, FileFingerprint, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
     },
@@ -26,7 +23,7 @@ use vector_lib::{
 };
 use vrl::value::{Kind, Value};
 
-use super::util::{EncodingConfig, MultilineConfig};
+use super::util::{EncodingConfig, MultilineConfig, file_server::build_glob_paths_provider};
 use crate::{
     SourceSender,
     config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
@@ -462,12 +459,8 @@ impl SourceConfig for FileConfig {
 ///
 /// # Errors
 ///
-/// Returns an error if `include` is empty or the multiline or
-/// `message_start_indicator` configuration is invalid.
-///
-/// # Panics
-///
-/// Panics if an include or exclude glob pattern is invalid.
+/// Returns an error if `include` is empty, a glob pattern is invalid, or the
+/// multiline or `message_start_indicator` configuration is invalid.
 #[allow(
     clippy::too_many_lines,
     reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
@@ -480,18 +473,6 @@ pub fn file_source(
     acknowledgements: bool,
     log_namespace: LogNamespace,
 ) -> crate::Result<super::Source> {
-    // the include option must be specified but also must contain at least one entry.
-    if config.include.is_empty() {
-        return Err(
-            "`include` configuration option must contain at least one file pattern.".into(),
-        );
-    }
-
-    let exclude_patterns = config
-        .exclude
-        .iter()
-        .map(|path_buf| path_buf.iter().collect::<std::path::PathBuf>())
-        .collect::<Vec<PathBuf>>();
     let ignore_before = calculate_ignore_before(config.ignore_older_secs);
     let glob_minimum_cooldown = config.glob_minimum_cooldown_ms;
     let (ignore_checkpoints, read_from) = reconcile_position_options(
@@ -504,13 +485,8 @@ pub fn file_source(
         include_file_metric_tag: config.internal_metrics.include_file_tag,
     };
 
-    let paths_provider = Glob::new(
-        &config.include,
-        &exclude_patterns,
-        MatchOptions::default(),
-        emitter.clone(),
-    )
-    .expect("invalid glob patterns");
+    let paths_provider =
+        build_glob_paths_provider(&config.include, &config.exclude, emitter.clone())?;
 
     let encoding_charset = config.encoding.clone().map(|e| e.charset);
 
