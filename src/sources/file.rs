@@ -2,20 +2,17 @@ use std::{convert::TryInto, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use chrono::Utc;
-use futures::{Stream, StreamExt, TryFutureExt};
+use futures::{Stream, StreamExt};
 use regex::bytes::Regex;
 use serde_with::serde_as;
 use snafu::{ResultExt, Snafu};
-use tracing::{Instrument, Span};
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     codecs::{BytesDeserializer, BytesDeserializerConfig},
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
-    file_source::file_server::{FileServer, Line, calculate_ignore_before},
-    file_source_common::{
-        Checkpointer, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
-    },
+    file_source::file_server::Line,
+    file_source_common::{FingerprintStrategy, ReadFrom, ReadFromConfig},
     internal_event::emit,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
 };
@@ -23,17 +20,14 @@ use vrl::value::{Kind, Value};
 
 use super::util::{
     EncodingConfig, MultilineConfig,
-    file_server::{FinalizerEntry, build_glob_paths_provider, setup_acknowledgements},
+    file_server::{FileServerOptions, build_file_source_with_stream},
 };
 use crate::{
     SourceSender,
     config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
     encoding_transcode::{Decoder, Encoder},
-    event::{BatchNotifier, LogEvent},
-    internal_events::{
-        FileBytesReceived, FileEventsReceived, FileInternalMetricsConfig, FileOpen,
-        FileSourceInternalEventsEmitter, StreamClosedError,
-    },
+    event::LogEvent,
+    internal_events::{FileEventsReceived, FileInternalMetricsConfig},
     line_agg::{self, LineAgg},
     shutdown::ShutdownSignal,
 };
@@ -456,60 +450,45 @@ impl SourceConfig for FileConfig {
 ///
 /// Returns an error if `include` is empty, a glob pattern is invalid, or the
 /// multiline or `message_start_indicator` configuration is invalid.
-#[allow(
-    clippy::too_many_lines,
-    reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
-)]
 pub fn file_source(
     config: &FileConfig,
     data_dir: PathBuf,
     shutdown: ShutdownSignal,
-    mut out: SourceSender,
+    out: SourceSender,
     acknowledgements: bool,
     log_namespace: LogNamespace,
 ) -> crate::Result<super::Source> {
-    let ignore_before = calculate_ignore_before(config.ignore_older_secs);
-    let glob_minimum_cooldown = config.glob_minimum_cooldown_ms;
     let (ignore_checkpoints, read_from) = reconcile_position_options(
         config.start_at_beginning,
         config.ignore_checkpoints,
         Some(config.read_from),
     );
-
-    let emitter = FileSourceInternalEventsEmitter {
-        include_file_metric_tag: config.internal_metrics.include_file_tag,
-    };
-
-    let paths_provider =
-        build_glob_paths_provider(&config.include, &config.exclude, emitter.clone())?;
-
     let encoding_charset = config.encoding.clone().map(|e| e.charset);
-
     // if file encoding is specified, need to convert the line delimiter (present as utf8)
     // to the specified encoding, so that delimiter-based line splitting can work properly
-    let line_delimiter_as_bytes = match encoding_charset {
+    let line_delimiter = match encoding_charset {
         Some(e) => Encoder::new(e).encode_from_utf8(&config.line_delimiter),
         None => Bytes::from(config.line_delimiter.clone()),
     };
+    let include_file_metric_tag = config.internal_metrics.include_file_tag;
 
-    let checkpointer = Checkpointer::new(&data_dir);
-    let strategy = config.fingerprint.clone().into();
-
-    let file_server = FileServer {
-        paths_provider,
-        max_read_bytes: config.max_read_bytes,
+    let options = FileServerOptions {
+        include: config.include.clone(),
+        exclude: config.exclude.clone(),
         ignore_checkpoints,
         read_from,
-        ignore_before,
+        ignore_older_secs: config.ignore_older_secs,
         max_line_bytes: config.max_line_bytes,
-        line_delimiter: line_delimiter_as_bytes,
-        data_dir,
-        glob_minimum_cooldown,
-        fingerprinter: Fingerprinter::new(strategy, config.max_line_bytes, config.ignore_not_found),
+        fingerprint_max_bytes: config.max_line_bytes,
+        max_read_bytes: config.max_read_bytes,
+        glob_minimum_cooldown: config.glob_minimum_cooldown_ms,
+        fingerprint: config.fingerprint.clone().into(),
+        ignore_not_found: config.ignore_not_found,
         oldest_first: config.oldest_first,
-        remove_after: config.remove_after_secs.map(Duration::from_secs),
-        emitter,
+        remove_after_secs: config.remove_after_secs,
+        line_delimiter,
         rotate_wait: config.rotate_wait,
+        include_file_metric_tag,
     };
 
     let event_metadata = EventMetadata {
@@ -523,8 +502,6 @@ pub fn file_source(
         offset_key: config.offset_key.clone().and_then(|k| k.path),
     };
 
-    let include = config.include.clone();
-    let exclude = config.exclude.clone();
     let line_agg_config: Option<line_agg::Config> =
         if let Some(ref multiline_config) = config.multiline {
             Some(multiline_config.try_into()?)
@@ -539,27 +516,15 @@ pub fn file_source(
             None
         };
 
-    let (finalizer, shutdown_checkpointer) =
-        setup_acknowledgements(acknowledgements, &checkpointer, &shutdown);
-
-    let checkpoints = checkpointer.view();
-    let include_file_metric_tag = config.internal_metrics.include_file_tag;
-    Ok(crate::sources::opaque_source(async move {
-        info!(message = "Starting file server.", include = ?include, exclude = ?exclude);
-
-        let mut encoding_decoder = encoding_charset.map(Decoder::new);
-
-        // sizing here is just a guess
-        let (tx, rx) = futures::channel::mpsc::channel::<Vec<Line>>(2);
-        let rx = rx
-            .map(futures::stream::iter)
-            .flatten()
-            .map(move |mut line| {
-                emit(FileBytesReceived {
-                    byte_size: line.text.len(),
-                    file: &line.filename,
-                    include_file_metric_tag,
-                });
+    build_file_source_with_stream(
+        options,
+        data_dir,
+        shutdown,
+        out,
+        acknowledgements,
+        move |rx| {
+            let mut encoding_decoder = encoding_charset.map(Decoder::new);
+            let rx = rx.map(move |mut line| {
                 // transcode each line from the file's encoding charset to utf8
                 line.text = match encoding_decoder.as_mut() {
                     Some(d) => d.decode_to_utf8(&line.text),
@@ -568,68 +533,23 @@ pub fn file_source(
                 line
             });
 
-        let messages: Box<dyn Stream<Item = Line> + Send + std::marker::Unpin> =
             if let Some(config) = line_agg_config {
                 wrap_with_line_agg(rx, config)
             } else {
                 Box::new(rx)
-            };
-
-        // Once file server ends this will run until it has finished processing remaining
-        // logs in the queue.
-        let span = Span::current();
-        let mut messages = messages.map(move |line| {
-            let mut event = create_event(
+            }
+        },
+        move |line| {
+            Some(create_event(
                 line.text,
                 line.start_offset,
                 &line.filename,
                 &event_metadata,
                 log_namespace,
                 include_file_metric_tag,
-            );
-
-            if let Some(finalizer) = &finalizer {
-                let (batch, receiver) = BatchNotifier::new_with_receiver();
-                event = event.with_batch_notifier(&batch);
-                let entry = FinalizerEntry {
-                    file_id: line.file_id,
-                    offset: line.end_offset,
-                };
-                // checkpoints.update will be called from ack_stream's thread
-                finalizer.add(entry, receiver);
-            } else {
-                checkpoints.update(line.file_id, line.end_offset);
-            }
-            event
-        });
-        tokio::spawn(async move {
-            if let Ok(()) = out
-                .send_event_stream(&mut messages)
-                .instrument(span.or_current())
-                .await
-            {
-                debug!("Finished sending.");
-            } else {
-                let (count, _) = messages.size_hint();
-                emit(StreamClosedError { count });
-            }
-        });
-
-        let span = info_span!("file_server");
-        tokio::task::spawn_blocking(move || {
-            let _enter = span.enter();
-            let rt = tokio::runtime::Handle::current();
-            let result =
-                rt.block_on(file_server.run(tx, shutdown, shutdown_checkpointer, checkpointer));
-            emit(FileOpen { count: 0 });
-            // Panic if we encounter any error originating from the file server.
-            // We're at the `spawn_blocking` call, the panic will be caught and
-            // passed to the `JoinHandle` error, similar to the usual threads.
-            result.expect("file server exited with an error");
-        })
-        .map_err(|error| error!(message="File server unexpectedly stopped.", %error, internal_log_rate_limit = false))
-        .await
-    }))
+            ))
+        },
+    )
 }
 
 /// Emit deprecation warning if the old option is used, and take it into account when determining
