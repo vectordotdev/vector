@@ -1,4 +1,4 @@
-use std::{convert::TryInto, future, path::PathBuf, time::Duration};
+use std::{convert::TryInto, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -400,27 +400,18 @@ impl SourceConfig for FileConfig {
             // source are only global, name can be used for subdir
             .resolve_and_make_data_subdir(self.data_dir.as_ref(), cx.key.id())?;
 
-        if let Some(ref config) = self.multiline {
-            let _: line_agg::Config = config.try_into()?;
-        }
-
-        if let Some(ref indicator) = self.message_start_indicator {
-            Regex::new(indicator)
-                .with_context(|_| InvalidMessageStartIndicatorSnafu { indicator })?;
-        }
-
         let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
 
         let log_namespace = cx.log_namespace(self.log_namespace);
 
-        Ok(file_source(
+        file_source(
             self,
             data_dir,
             cx.shutdown,
             cx.out,
             acknowledgements,
             log_namespace,
-        ))
+        )
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -474,6 +465,12 @@ impl SourceConfig for FileConfig {
     }
 }
 
+/// Builds the `file` source.
+///
+/// # Errors
+///
+/// Returns an error if `include` is empty or the multiline or
+/// `message_start_indicator` configuration is invalid.
 ///
 /// # Panics
 ///
@@ -489,12 +486,12 @@ pub fn file_source(
     mut out: SourceSender,
     acknowledgements: bool,
     log_namespace: LogNamespace,
-) -> super::Source {
+) -> crate::Result<super::Source> {
     // the include option must be specified but also must contain at least one entry.
     if config.include.is_empty() {
-        let error = "`include` configuration option must contain at least one file pattern.";
-        error!(message = error, internal_log_rate_limit = false);
-        return Box::pin(future::ready(Err(error.into())));
+        return Err(
+            "`include` configuration option must contain at least one file pattern.".into(),
+        );
     }
 
     let exclude_patterns = config
@@ -564,9 +561,19 @@ pub fn file_source(
 
     let include = config.include.clone();
     let exclude = config.exclude.clone();
-    let multiline_config = config.multiline.clone();
-    let message_start_indicator = config.message_start_indicator.clone();
-    let multi_line_timeout = config.multi_line_timeout;
+    let line_agg_config: Option<line_agg::Config> =
+        if let Some(ref multiline_config) = config.multiline {
+            Some(multiline_config.try_into()?)
+        } else if let Some(ref indicator) = config.message_start_indicator {
+            let regex = Regex::new(indicator)
+                .with_context(|_| InvalidMessageStartIndicatorSnafu { indicator })?;
+            Some(line_agg::Config::for_legacy(
+                regex,
+                config.multi_line_timeout,
+            ))
+        } else {
+            None
+        };
 
     let (finalizer, shutdown_checkpointer) = if acknowledgements {
         // The shutdown sent in to the finalizer is the global
@@ -597,7 +604,7 @@ pub fn file_source(
 
     let checkpoints = checkpointer.view();
     let include_file_metric_tag = config.internal_metrics.include_file_tag;
-    crate::sources::opaque_source(async move {
+    Ok(crate::sources::opaque_source(async move {
         info!(message = "Starting file server.", include = ?include, exclude = ?exclude);
 
         let mut encoding_decoder = encoding_charset.map(Decoder::new);
@@ -622,19 +629,8 @@ pub fn file_source(
             });
 
         let messages: Box<dyn Stream<Item = Line> + Send + std::marker::Unpin> =
-            if let Some(ref multiline_config) = multiline_config {
-                wrap_with_line_agg(
-                    rx,
-                    multiline_config.try_into().unwrap(), // validated in build
-                )
-            } else if let Some(msi) = message_start_indicator {
-                wrap_with_line_agg(
-                    rx,
-                    line_agg::Config::for_legacy(
-                        Regex::new(&msi).unwrap(), // validated in build
-                        multi_line_timeout,
-                    ),
-                )
+            if let Some(config) = line_agg_config {
+                wrap_with_line_agg(rx, config)
             } else {
                 Box::new(rx)
             };
@@ -693,7 +689,7 @@ pub fn file_source(
         })
         .map_err(|error| error!(message="File server unexpectedly stopped.", %error, internal_log_rate_limit = false))
         .await
-    })
+    }))
 }
 
 /// Emit deprecation warning if the old option is used, and take it into account when determining
@@ -2550,14 +2546,9 @@ mod tests {
             let data_dir = config.data_dir.clone().unwrap();
             let acks = !matches!(acking_mode, NoAcks);
 
-            let source = tokio::spawn(file::file_source(
-                config,
-                data_dir,
-                shutdown,
-                tx,
-                acks,
-                log_namespace,
-            ));
+            let source_fut = file::file_source(config, data_dir, shutdown, tx, acks, log_namespace)
+                .expect("valid file source config");
+            let source = tokio::spawn(source_fut);
 
             let result = if let Some(counter) = event_counter {
                 // Relay mode: a background task forwards events and increments
