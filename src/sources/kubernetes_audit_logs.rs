@@ -152,7 +152,7 @@ pub struct KubernetesAuditLogsConfig {
 }
 
 fn default_self_node_name_env_template() -> String {
-    format!("${{{SELF_NODE_NAME_ENV_KEY}}}")
+    format!("${{{SELF_NODE_NAME_ENV_KEY}:-}}")
 }
 
 impl Default for KubernetesAuditLogsConfig {
@@ -453,6 +453,7 @@ fn parse_audit_line(
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         fs::{self, File},
         future::Future,
         io::Write,
@@ -470,7 +471,7 @@ mod tests {
     use vector_lib::{
         event::MetricValue,
         event_test_util::{clear_recorded_events, contains_name_once},
-        file_source::file_server::Line,
+        file_source::file_server::{CheckpointBarrier, Line},
         file_source_common::FileFingerprint,
         lookup::OwnedTargetPath,
         metrics::Controller,
@@ -479,6 +480,7 @@ mod tests {
     use super::*;
     use crate::{
         SourceSender,
+        config::{GenerateConfig, loading::interpolate_config_map_with_env_vars},
         event::EventStatus,
         shutdown::ShutdownSignal,
         test_util::{
@@ -531,7 +533,7 @@ mod tests {
         );
         assert_eq!(
             resolve_node_name_with(
-                "${VECTOR_SELF_NODE_NAME}",
+                "${VECTOR_SELF_NODE_NAME:-}",
                 |_| Some("env-node".to_owned()),
                 || Some("host-fallback".to_owned())
             ),
@@ -539,7 +541,7 @@ mod tests {
         );
         assert_eq!(
             resolve_node_name_with(
-                "${VECTOR_SELF_NODE_NAME}",
+                "${VECTOR_SELF_NODE_NAME:-}",
                 |_| Some(String::new()),
                 || Some("host-fallback".to_owned())
             ),
@@ -548,6 +550,44 @@ mod tests {
         assert_eq!(
             resolve_node_name_with("", |_| None, || Some("host-fallback".to_owned())),
             Some("host-fallback".to_owned())
+        );
+    }
+
+    #[test]
+    fn generated_config_interpolates_without_self_node_name_env() {
+        let generated = KubernetesAuditLogsConfig::generate_config();
+        let config_map = generated.as_object().unwrap();
+
+        let fallback_map = interpolate_config_map_with_env_vars(config_map, &HashMap::new())
+            .expect("generated config must interpolate when VECTOR_SELF_NODE_NAME is unset");
+        let fallback_config: KubernetesAuditLogsConfig =
+            serde_json::from_value(serde_json::Value::Object(fallback_map)).unwrap();
+        assert_eq!(fallback_config.self_node_name, "");
+        assert_eq!(
+            resolve_node_name_with(
+                &fallback_config.self_node_name,
+                |_| None,
+                || Some("host-fallback".to_owned()),
+            ),
+            Some("host-fallback".to_owned())
+        );
+
+        let env = HashMap::from([(
+            SELF_NODE_NAME_ENV_KEY.to_owned(),
+            "control-plane-1".to_owned(),
+        )]);
+        let env_map = interpolate_config_map_with_env_vars(config_map, &env)
+            .expect("generated config must interpolate when VECTOR_SELF_NODE_NAME is set");
+        let env_config: KubernetesAuditLogsConfig =
+            serde_json::from_value(serde_json::Value::Object(env_map)).unwrap();
+        assert_eq!(env_config.self_node_name, "control-plane-1");
+        assert_eq!(
+            resolve_node_name_with(
+                &env_config.self_node_name,
+                |_| None,
+                || Some("host-fallback".to_owned()),
+            ),
+            Some("control-plane-1".to_owned())
         );
     }
 
@@ -689,6 +729,7 @@ mod tests {
                     file_id: FileFingerprint::DevInode(1, 2),
                     start_offset: 0,
                     end_offset: blank_input.len() as u64,
+                    checkpoint_barrier: CheckpointBarrier::new(),
                 };
                 assert!(
                     parse_audit_line(&line, &meta, ns, false).is_none(),
@@ -720,6 +761,7 @@ mod tests {
                     file_id: FileFingerprint::DevInode(1, 2),
                     start_offset: 0,
                     end_offset: bad_input.len() as u64,
+                    checkpoint_barrier: CheckpointBarrier::new(),
                 };
                 assert!(
                     parse_audit_line(&line, &meta, ns, false).is_none(),
@@ -751,6 +793,7 @@ mod tests {
             filename: "/var/log/kubernetes/audit/audit.log".to_owned(),
             file_id: FileFingerprint::DevInode(1, 2),
             start_offset: 0,
+            checkpoint_barrier: CheckpointBarrier::new(),
         };
 
         let legacy = parse_audit_line(&line, &meta, LogNamespace::Legacy, false).unwrap();

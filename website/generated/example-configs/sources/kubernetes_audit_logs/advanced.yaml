@@ -17,4 +17,4 @@ sources:
     offset_key: offset
     oldest_first: true
     read_from: beginning
-    self_node_name: ${VECTOR_SELF_NODE_NAME}
+    self_node_name: ${VECTOR_SELF_NODE_NAME:-}
