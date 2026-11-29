@@ -11,7 +11,7 @@ use vector_lib::{
     codecs::{BytesDeserializer, BytesDeserializerConfig},
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
-    file_source::file_server::Line,
+    file_source::file_server::{CheckpointBarrier, Line},
     file_source_common::{FingerprintStrategy, ReadFrom, ReadFromConfig},
     internal_event::emit,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
@@ -584,41 +584,51 @@ fn reconcile_position_options(
     }
 }
 
+struct LineAggContext {
+    filename: String,
+    start_offset: u64,
+    end_offset: u64,
+    checkpoint_barrier: CheckpointBarrier,
+}
+
+fn same_line_generation(buffered: &LineAggContext, incoming: &LineAggContext) -> bool {
+    buffered
+        .checkpoint_barrier
+        .same_generation(&incoming.checkpoint_barrier)
+}
+
 fn wrap_with_line_agg(
     rx: impl Stream<Item = Line> + Send + std::marker::Unpin + 'static,
     config: line_agg::Config,
 ) -> Box<dyn Stream<Item = Line> + Send + std::marker::Unpin + 'static> {
-    let logic = line_agg::Logic::new(config);
+    let logic = line_agg::Logic::new(config).with_same_context(same_line_generation);
     Box::new(
         LineAgg::new(
             rx.map(|line| {
                 (
-                    line.filename,
+                    line.file_id,
                     line.text,
-                    (
-                        line.file_id,
-                        line.start_offset,
-                        line.end_offset,
-                        line.checkpoint_barrier,
-                    ),
+                    LineAggContext {
+                        filename: line.filename,
+                        start_offset: line.start_offset,
+                        end_offset: line.end_offset,
+                        checkpoint_barrier: line.checkpoint_barrier,
+                    },
                 )
             }),
             logic,
         )
         .map(|aggregated| {
-            let (file_id, start_offset, initial_end, checkpoint_barrier) =
-                aggregated.initial_context;
+            let initial = aggregated.initial_context;
             Line {
                 text: aggregated.line,
-                filename: aggregated.source,
-                file_id,
-                start_offset,
+                filename: initial.filename,
+                file_id: aggregated.source,
+                start_offset: initial.start_offset,
                 end_offset: aggregated
                     .last_context
-                    .map_or(initial_end, |(_, _, lastline_end_offset, _)| {
-                        lastline_end_offset
-                    }),
-                checkpoint_barrier,
+                    .map_or(initial.end_offset, |last| last.end_offset),
+                checkpoint_barrier: initial.checkpoint_barrier,
             }
         }),
     )
@@ -713,7 +723,7 @@ mod tests {
     use similar_asserts::assert_eq;
     use tempfile::tempdir;
     use tokio::time::{Duration, sleep, timeout};
-    use vector_lib::schema::Definition;
+    use vector_lib::{file_source_common::FileFingerprint, schema::Definition};
     use vrl::{value, value::kind::Collection};
 
     use super::*;
@@ -2061,6 +2071,87 @@ mod tests {
         );
         let lines = extract_messages_string(received_after_restart);
         assert_eq!(lines, vec!["INFO goodbye"]);
+    }
+
+    #[tokio::test]
+    async fn wrap_with_line_agg_separates_watcher_generations_and_keeps_barriers() {
+        let file_id = FileFingerprint::DevInode(1, 1);
+        let retired_barrier = CheckpointBarrier::new();
+        retired_barrier.block();
+        let replacement_barrier = CheckpointBarrier::new();
+
+        let config = line_agg::Config {
+            start_pattern: Regex::new("^START").unwrap(),
+            condition_pattern: Regex::new("^  ").unwrap(),
+            mode: line_agg::Mode::ContinueThrough,
+            timeout: Duration::from_secs(60),
+        };
+
+        let input = futures::stream::iter([
+            Line {
+                text: Bytes::from_static(b"START old"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 0,
+                end_offset: 10,
+                checkpoint_barrier: retired_barrier.clone(),
+            },
+            Line {
+                text: Bytes::from_static(b"  replacement-cont"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 0,
+                end_offset: 19,
+                checkpoint_barrier: replacement_barrier.clone(),
+            },
+            Line {
+                text: Bytes::from_static(b"START new"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 19,
+                end_offset: 29,
+                checkpoint_barrier: replacement_barrier.clone(),
+            },
+            Line {
+                text: Bytes::from_static(b"  new-cont"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 29,
+                end_offset: 40,
+                checkpoint_barrier: replacement_barrier.clone(),
+            },
+        ]);
+
+        let output = wrap_with_line_agg(input, config).collect::<Vec<_>>().await;
+        assert_eq!(output.len(), 3);
+
+        assert_eq!(output[0].text, Bytes::from_static(b"START old"));
+        assert_eq!(output[0].end_offset, 10);
+        assert!(
+            output[0]
+                .checkpoint_barrier
+                .same_generation(&retired_barrier)
+        );
+        assert!(output[0].checkpoint_barrier.is_blocked());
+
+        assert_eq!(output[1].text, Bytes::from_static(b"  replacement-cont"));
+        assert_eq!(output[1].end_offset, 19);
+        assert!(
+            output[1]
+                .checkpoint_barrier
+                .same_generation(&replacement_barrier)
+        );
+        assert!(!output[1].checkpoint_barrier.is_blocked());
+
+        assert_eq!(output[2].text, Bytes::from_static(b"START new\n  new-cont"));
+        assert_eq!(output[2].start_offset, 19);
+        assert_eq!(output[2].end_offset, 40);
+        assert!(
+            output[2]
+                .checkpoint_barrier
+                .same_generation(&replacement_barrier)
+        );
+        assert!(!output[2].checkpoint_barrier.is_blocked());
     }
 
     #[tokio::test]

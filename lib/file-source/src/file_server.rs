@@ -675,6 +675,12 @@ impl CheckpointBarrier {
     pub fn is_blocked(&self) -> bool {
         self.blocked.load(Ordering::Acquire)
     }
+
+    /// Returns `true` if `self` and `other` belong to the same watched file generation.
+    #[must_use]
+    pub fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.blocked, &other.blocked)
+    }
 }
 
 #[derive(Debug)]
