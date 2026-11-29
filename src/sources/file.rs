@@ -585,9 +585,10 @@ struct LineAggContext {
 }
 
 fn same_line_generation(buffered: &LineAggContext, incoming: &LineAggContext) -> bool {
-    buffered
-        .checkpoint_barrier
-        .same_generation(&incoming.checkpoint_barrier)
+    buffered.filename == incoming.filename
+        && buffered
+            .checkpoint_barrier
+            .same_generation(&incoming.checkpoint_barrier)
 }
 
 fn wrap_with_line_agg(
