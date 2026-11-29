@@ -379,6 +379,7 @@ fn parse_audit_line(
         }
     };
 
+    let now = Utc::now();
     log_namespace.insert_vector_metadata(
         &mut event,
         log_schema().source_type_key(),
@@ -389,10 +390,14 @@ fn parse_audit_line(
         &mut event,
         log_schema().timestamp_key(),
         path!("ingest_timestamp"),
-        Utc::now(),
+        now,
     );
 
-    if let Some(ts) = extract_audit_timestamp(&event) {
+    // The legacy `timestamp` field must always be a timestamp, so fall back to the ingest time
+    // and overwrite any non-timestamp `timestamp` field from the audit record.
+    if let Some(ts) = extract_audit_timestamp(&event)
+        .or_else(|| (log_namespace == LogNamespace::Legacy).then_some(now))
+    {
         log_namespace.insert_source_metadata(
             KubernetesAuditLogsConfig::NAME,
             &mut event,
@@ -722,6 +727,48 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn normalizes_legacy_fallback_timestamp_only_in_legacy_namespace() {
+        let meta = AuditEventMetadata {
+            node_name: None,
+            host_key: None,
+            file_key: None,
+            offset_key: None,
+        };
+        let text = Bytes::from_static(br#"{"auditID":"x","timestamp":123}"#);
+        let line = Line {
+            end_offset: text.len() as u64,
+            text,
+            filename: "/var/log/kubernetes/audit/audit.log".to_owned(),
+            file_id: FileFingerprint::DevInode(1, 2),
+            start_offset: 0,
+        };
+
+        let legacy = parse_audit_line(&line, &meta, LogNamespace::Legacy, false).unwrap();
+        assert!(
+            matches!(legacy["timestamp"], Value::Timestamp(_)),
+            "expected legacy `timestamp` to be normalized, got {:?}",
+            legacy["timestamp"]
+        );
+
+        let vector = parse_audit_line(&line, &meta, LogNamespace::Vector, false).unwrap();
+        assert_eq!(vector["timestamp"], Value::Integer(123));
+        assert_eq!(
+            vector.get(&OwnedTargetPath::metadata(owned_value_path!(
+                "kubernetes_audit_logs",
+                "timestamp"
+            ))),
+            None
+        );
+        assert!(matches!(
+            vector.get(&OwnedTargetPath::metadata(owned_value_path!(
+                "vector",
+                "ingest_timestamp"
+            ))),
+            Some(Value::Timestamp(_))
+        ));
     }
 
     #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1105,5 +1152,62 @@ mod tests {
         })
         .await;
         assert_eq!(third_run, [] as [Event; 0]);
+    }
+
+    #[tokio::test]
+    async fn rejected_audit_event_followed_by_skipped_lines_replays_after_restart() {
+        let dir = tempdir().unwrap();
+        let config = test_audit_config(&dir, LogNamespace::Legacy);
+        let audit_path = dir.path().join("audit.log");
+
+        // Skipped lines resolve as Delivered right away. They must not move the checkpoint past
+        // the rejected `retry-me` event. Waiting for both events ensures the skipped lines in
+        // between have been acknowledged too.
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first_run = run_audit_source(
+            &config,
+            AckingMode::Unfinalized,
+            Some(Arc::clone(&counter)),
+            false,
+            async {
+                let mut file = File::create(&audit_path).unwrap();
+                writeln!(
+                    file,
+                    r#"{{"auditID":"retry-me","stageTimestamp":"2026-01-01T00:00:00Z"}}"#
+                )
+                .unwrap();
+                writeln!(file).unwrap();
+                writeln!(file, "not valid json{{").unwrap();
+                writeln!(
+                    file,
+                    r#"{{"auditID":"after-skipped","stageTimestamp":"2026-01-01T00:01:00Z"}}"#
+                )
+                .unwrap();
+                file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(&counter, |v| v == 2, 5000).await;
+            },
+        )
+        .await;
+        assert_eq!(first_run.len(), 2);
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let second_run = run_audit_source(
+            &config,
+            AckingMode::Acks,
+            Some(Arc::clone(&counter)),
+            false,
+            async {
+                wait_for_atomic_usize_timeout_ms(&counter, |v| v == 2, 5000).await;
+            },
+        )
+        .await;
+        let audit_ids = second_run
+            .iter()
+            .map(|event| event.as_log()["auditID"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            audit_ids,
+            [Value::from("retry-me"), Value::from("after-skipped")]
+        );
     }
 }
