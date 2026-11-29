@@ -1,0 +1,8 @@
+sinks:
+  my_sink_id:
+    type: logstash
+    inputs:
+      - my-source-or-transform-id
+    routing:
+      endpoints:
+        - 127.0.0.1:5044

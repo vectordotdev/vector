@@ -945,6 +945,7 @@ sinks-logs = [
   "sinks-influxdb",
   "sinks-kafka",
   "sinks-keep",
+  "sinks-logstash",
   "sinks-loki",
   "sinks-mezmo",
   "sinks-mqtt",
@@ -1017,6 +1018,7 @@ sinks-humio = ["sinks-splunk_hec", "transforms-metric_to_log"]
 sinks-influxdb = []
 sinks-kafka = ["dep:rdkafka"]
 sinks-keep = []
+sinks-logstash = []
 sinks-mezmo = []
 sinks-loki = ["loki-logproto"]
 sinks-mqtt = ["dep:rumqttc"]
@@ -1141,7 +1143,7 @@ humio-integration-tests = ["sinks-humio"]
 http-client-integration-tests = ["sources-http_client", "vrl-functions-crypto"]
 influxdb-integration-tests = ["sinks-influxdb"]
 kafka-integration-tests = ["sinks-kafka", "sources-kafka"]
-logstash-integration-tests = ["docker", "sources-logstash"]
+logstash-integration-tests = ["docker", "sinks-logstash", "sources-logstash"]
 loki-integration-tests = ["sinks-loki"]
 mongodb_metrics-integration-tests = ["sources-mongodb_metrics"]
 mqtt-integration-tests = ["sinks-mqtt", "sources-mqtt"]

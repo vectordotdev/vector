@@ -76,6 +76,8 @@ pub mod influxdb;
 pub mod kafka;
 #[cfg(feature = "sinks-keep")]
 pub mod keep;
+#[cfg(feature = "sinks-logstash")]
+pub mod logstash;
 #[cfg(feature = "sinks-loki")]
 pub mod loki;
 #[cfg(feature = "sinks-mezmo")]

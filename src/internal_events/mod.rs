@@ -91,6 +91,8 @@ mod kubernetes_logs;
 mod log_to_metric;
 #[cfg(feature = "sources-heroku_logs")]
 mod logplex;
+#[cfg(feature = "sinks-logstash")]
+mod logstash;
 #[cfg(feature = "sinks-loki")]
 mod loki;
 #[cfg(feature = "transforms-lua")]
@@ -252,6 +254,8 @@ pub(crate) use self::kubernetes_logs::*;
 pub(crate) use self::log_to_metric::*;
 #[cfg(feature = "sources-heroku_logs")]
 pub(crate) use self::logplex::*;
+#[cfg(feature = "sinks-logstash")]
+pub(crate) use self::logstash::*;
 #[cfg(feature = "sinks-loki")]
 pub(crate) use self::loki::*;
 #[cfg(feature = "transforms-lua")]
