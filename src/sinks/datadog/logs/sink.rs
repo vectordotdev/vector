@@ -28,9 +28,13 @@ pub struct EventPartitioner;
 impl Partitioner for EventPartitioner {
     type Item = Event;
     type Key = Option<Arc<str>>;
+    type Error = std::convert::Infallible;
 
-    fn partition(&self, item: &Self::Item) -> Self::Key {
-        item.metadata().datadog_api_key()
+    fn partition(
+        &self,
+        item: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        Ok(PartitionDecision::Route(item.metadata().datadog_api_key()))
     }
 }
 
@@ -192,8 +196,8 @@ pub fn normalize_as_agent_event(event: &mut Event) {
         .cloned()
         .collect::<Vec<_>>();
     for key in keys_to_move {
-        if let Some((entry_k, entry_v)) = object_map.remove_entry(key.as_str()) {
-            local_root.insert(entry_k, entry_v);
+        if let Some(entry_v) = object_map.remove(key.as_str()) {
+            local_root.insert(key, entry_v);
         }
     }
     // .. nest this object at the root under the reserved key named 'message'
@@ -605,9 +609,11 @@ where
             truncation: self.truncation,
         });
 
-        let input = input.batched_partitioned(partitioner, batch_settings.timeout, |_| {
-            batch_settings.as_item_size_config(HttpJsonBatchSizer)
-        });
+        let input = input
+            .batched_partitioned(partitioner, batch_settings.timeout, |_| {
+                batch_settings.as_item_size_config(HttpJsonBatchSizer)
+            })
+            .unwrap_infallible();
         input
             .concurrent_map(default_request_builder_concurrency_limit(), move |input| {
                 let builder = Arc::clone(&builder);
@@ -922,10 +928,6 @@ mod tests {
     }
 
     // https://github.com/vectordotdev/vector/issues/23659
-    #[expect(
-        clippy::float_cmp,
-        reason = "A metric counter is integer-valued, so exact zero proves no events were dropped."
-    )]
     #[test]
     fn does_not_count_best_effort_log_as_dropped() {
         vector_lib::metrics::init_test();
@@ -1221,7 +1223,7 @@ mod tests {
         log.insert(event_path!("source"), "the_source");
         log.insert(event_path!("severity"), "the_severity");
 
-        assert!(log.namespace() == LogNamespace::Legacy);
+        assert_eq!(log.namespace(), LogNamespace::Legacy);
 
         let mut event = Event::Log(log);
         normalize_event(&mut event);
@@ -1269,7 +1271,7 @@ mod tests {
         log.insert(metadata_path!("datadog_agent", "source"), "the_source");
         log.insert(metadata_path!("datadog_agent", "severity"), "the_severity");
 
-        assert!(log.namespace() == LogNamespace::Vector);
+        assert_eq!(log.namespace(), LogNamespace::Vector);
         Event::Log(log)
     }
 
