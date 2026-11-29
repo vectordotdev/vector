@@ -168,7 +168,7 @@ generated: components: sources: kubernetes_audit_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default:  "${VECTOR_SELF_NODE_NAME}"
+			default:  "${VECTOR_SELF_NODE_NAME:-}"
 			examples: ["control-plane-1"]
 		}
 	}
