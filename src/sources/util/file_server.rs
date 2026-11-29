@@ -1,4 +1,4 @@
-use std::{future, path::PathBuf, time::Duration};
+use std::{collections::HashSet, future, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, future::BoxFuture};
@@ -78,8 +78,13 @@ fn setup_acknowledgements(
         let (send_shutdown, shutdown2) = oneshot::channel::<()>();
         let checkpoints = checkpointer.view();
         crate::spawn_in_current_span(async move {
+            // Once a batch for a file fails, later deliveries for that file must not
+            // advance its checkpoint past the failed offset.
+            let mut failed_files = HashSet::new();
             while let Some((status, entry)) = ack_stream.next().await {
-                if status == BatchStatus::Delivered {
+                if status != BatchStatus::Delivered {
+                    failed_files.insert(entry.file_id);
+                } else if !failed_files.contains(&entry.file_id) {
                     checkpoints.update(entry.file_id, entry.offset);
                 }
             }
@@ -261,4 +266,51 @@ where
         .map_err(|error| error!(message="File server unexpectedly stopped.", %error, internal_log_rate_limit = false))
         .await
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use vector_lib::file_source_common::{Checkpointer, FileFingerprint};
+
+    use super::{FinalizerEntry, setup_acknowledgements};
+    use crate::{
+        event::{BatchNotifier, EventFinalizer, EventStatus},
+        shutdown::ShutdownSignal,
+    };
+
+    #[tokio::test]
+    async fn acknowledgements_do_not_advance_checkpoint_past_failed_batch() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let checkpointer = Checkpointer::new(data_dir.path());
+        let (finalizer, shutdown_checkpointer) =
+            setup_acknowledgements(true, &checkpointer, &ShutdownSignal::noop());
+        let finalizer = finalizer.expect("acknowledgements are enabled");
+
+        let file_a = FileFingerprint::FirstLinesChecksum(1);
+        let file_b = FileFingerprint::FirstLinesChecksum(2);
+        let file_c = FileFingerprint::FirstLinesChecksum(3);
+
+        for (file_id, offset, status) in [
+            (file_a, 50, EventStatus::Delivered),
+            (file_b, 30, EventStatus::Errored),
+            (file_a, 100, EventStatus::Rejected),
+            (file_c, 80, EventStatus::Delivered),
+            (file_b, 60, EventStatus::Delivered),
+            (file_a, 120, EventStatus::Delivered),
+        ] {
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            finalizer.add(FinalizerEntry { file_id, offset }, receiver);
+            EventFinalizer::new(batch).update_status(status);
+        }
+
+        // Closing the finalizer lets the ack task drain every status and then
+        // resolve the checkpointer shutdown future.
+        drop(finalizer);
+        shutdown_checkpointer.await;
+
+        let checkpoints = checkpointer.view();
+        assert_eq!(checkpoints.get(file_a), Some(50));
+        assert_eq!(checkpoints.get(file_b), None);
+        assert_eq!(checkpoints.get(file_c), Some(80));
+    }
 }
