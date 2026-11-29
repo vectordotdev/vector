@@ -2,7 +2,10 @@ use std::{
     cmp,
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{self, Duration},
 };
 
@@ -109,7 +112,7 @@ where
         S1: Future + Unpin + Send + 'static,
         S2: Future + Unpin + Send + 'static,
     {
-        let mut fp_map: IndexMap<FileFingerprint, FileWatcher> = IndexMap::default();
+        let mut fp_map: IndexMap<FileFingerprint, WatchedFile> = IndexMap::default();
 
         let mut backoff_cap: usize = 1;
         let mut lines = Vec::new();
@@ -194,8 +197,8 @@ where
 
                 // Search (glob) for files to detect major file changes.
                 let start = time::Instant::now();
-                for (_file_id, watcher) in &mut fp_map {
-                    watcher.set_file_findable(false); // assume not findable until found
+                for watched in fp_map.values_mut() {
+                    watched.watcher.set_file_findable(false); // assume not findable until found
                 }
                 for path in self.paths_provider.paths() {
                     if let Some(file_id) = self
@@ -203,7 +206,8 @@ where
                         .fingerprint_or_emit(&path, &mut known_small_files, &self.emitter)
                         .await
                     {
-                        if let Some(watcher) = fp_map.get_mut(&file_id) {
+                        if let Some(watched) = fp_map.get_mut(&file_id) {
+                            let watcher = &mut watched.watcher;
                             // file fingerprint matches a watched file
                             let was_found_this_cycle = watcher.file_findable();
                             watcher.set_file_findable(true);
@@ -295,7 +299,11 @@ where
             // Collect lines by polling files.
             let mut global_bytes_read: usize = 0;
             let mut maxed_out_reading_single_file = false;
-            for (&file_id, watcher) in &mut fp_map {
+            for (&file_id, watched) in &mut fp_map {
+                let WatchedFile {
+                    watcher,
+                    checkpoint_barrier,
+                } = watched;
                 if !watcher.should_read() {
                     continue;
                 }
@@ -331,6 +339,7 @@ where
                         file_id,
                         start_offset: line.offset,
                         end_offset: watcher.get_file_position(),
+                        checkpoint_barrier: checkpoint_barrier.clone(),
                     });
 
                     if bytes_read > self.max_read_bytes {
@@ -367,7 +376,8 @@ where
                 }
             }
 
-            for (_, watcher) in &mut fp_map {
+            for watched in fp_map.values_mut() {
+                let watcher = &mut watched.watcher;
                 if !watcher.file_findable() && watcher.last_seen().elapsed() > self.rotate_wait {
                     watcher.set_dead();
                 }
@@ -378,13 +388,13 @@ where
             // First collect dead file IDs, then process them (get_unwatch_info is async).
             let dead_file_ids: Vec<_> = fp_map
                 .iter()
-                .filter(|(_, watcher)| watcher.dead())
+                .filter(|(_, watched)| watched.watcher.dead())
                 .map(|(file_id, _)| *file_id)
                 .collect();
 
             for file_id in dead_file_ids {
-                if let Some(watcher) = fp_map.shift_remove(&file_id) {
-                    let unwatch_info = watcher.get_unwatch_info().await;
+                if let Some(watched) = fp_map.shift_remove(&file_id) {
+                    let unwatch_info = watched.watcher.get_unwatch_info().await;
                     self.emitter.emit_file_unwatched(
                         &unwatch_info.path,
                         unwatch_info.reached_eof,
@@ -457,7 +467,7 @@ where
         &self,
         path: PathBuf,
         file_id: FileFingerprint,
-        fp_map: &mut IndexMap<FileFingerprint, FileWatcher>,
+        fp_map: &mut IndexMap<FileFingerprint, WatchedFile>,
         checkpoints: &CheckpointsView,
         startup: bool,
     ) {
@@ -502,7 +512,7 @@ where
                     self.emitter.emit_file_added(&path);
                 }
                 watcher.set_file_findable(true);
-                fp_map.insert(file_id, watcher);
+                fp_map.insert(file_id, WatchedFile::new(watcher));
             }
             Err(error) => self.emitter.emit_file_watch_error(&path, error),
         }
@@ -622,6 +632,51 @@ impl Default for TimingStats {
     }
 }
 
+struct WatchedFile {
+    watcher: FileWatcher,
+    checkpoint_barrier: CheckpointBarrier,
+}
+
+impl WatchedFile {
+    fn new(watcher: FileWatcher) -> Self {
+        Self {
+            watcher,
+            checkpoint_barrier: CheckpointBarrier::new(),
+        }
+    }
+}
+
+/// Shared checkpoint barrier scoped to a single watched file generation.
+///
+/// Each watcher created by [`FileServer`] owns a distinct barrier that is cloned onto
+/// every [`Line`] it emits. Blocking the barrier prevents later deliveries from that
+/// same watcher generation from advancing its checkpoint, without affecting a future
+/// watcher that reuses the same fingerprint. Once the watcher retires and all emitted
+/// lines and pending acknowledgements are dropped, the barrier is freed automatically.
+#[derive(Clone, Debug, Default)]
+pub struct CheckpointBarrier {
+    blocked: Arc<AtomicBool>,
+}
+
+impl CheckpointBarrier {
+    /// Creates a new unblocked barrier for a watched file generation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Blocks further checkpoint advancement for this watched file generation.
+    pub fn block(&self) {
+        self.blocked.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if checkpoint advancement has been blocked for this generation.
+    #[must_use]
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Debug)]
 pub struct Line {
     pub text: Bytes,
@@ -629,4 +684,234 @@ pub struct Line {
     pub file_id: FileFingerprint,
     pub start_offset: u64,
     pub end_offset: u64,
+    pub checkpoint_barrier: CheckpointBarrier,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self, File},
+        io::{self, Write},
+        path::{Path, PathBuf},
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use bytes::{Bytes, BytesMut};
+    use file_source_common::{
+        Checkpointer, FileSourceInternalEvents, FingerprintStrategy, Fingerprinter, ReadFrom,
+    };
+    use futures::Sink;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::{FileServer, Line};
+    use crate::paths_provider::{Glob, MatchOptions};
+
+    #[derive(Clone)]
+    struct TestEmitter;
+
+    impl FileSourceInternalEvents for TestEmitter {
+        fn emit_file_added(&self, _path: &Path) {}
+        fn emit_file_resumed(&self, _path: &Path, _file_position: u64) {}
+        fn emit_file_watch_error(&self, _path: &Path, _error: io::Error) {}
+        fn emit_file_unwatched(
+            &self,
+            _path: &Path,
+            _reached_eof: bool,
+            _bytes_unread: Option<u64>,
+        ) {
+        }
+        fn emit_file_deleted(&self, _path: &Path) {}
+        fn emit_file_delete_error(&self, _path: &Path, _error: io::Error) {}
+        fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: io::Error) {}
+        fn emit_file_checkpointed(&self, _count: usize, _duration: Duration) {}
+        fn emit_file_checksum_failed(&self, _path: &Path) {}
+        fn emit_file_checkpoint_write_error(&self, _error: io::Error) {}
+        fn emit_files_open(&self, _count: usize) {}
+        fn emit_path_globbing_failed(&self, _path: &Path, _error: &io::Error) {}
+        fn emit_file_line_too_long(
+            &self,
+            _truncated_bytes: &BytesMut,
+            _configured_limit: usize,
+            _encountered_size_so_far: usize,
+        ) {
+        }
+    }
+
+    struct ChannelSink(mpsc::UnboundedSender<Vec<Line>>);
+
+    impl Sink<Vec<Line>> for ChannelSink {
+        type Error = io::Error;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Vec<Line>) -> Result<(), Self::Error> {
+            self.0
+                .send(item)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "receiver dropped"))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn recv_lines(rx: &mut mpsc::UnboundedReceiver<Vec<Line>>, expected: usize) -> Vec<Line> {
+        let mut collected = Vec::with_capacity(expected);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while collected.len() < expected {
+                let batch = rx.recv().await.expect("file server channel closed");
+                collected.extend(batch);
+            }
+        })
+        .await
+        .expect("timed out waiting for lines from FileServer");
+        collected
+    }
+
+    fn test_file_server(
+        dir: &Path,
+        data_dir: PathBuf,
+    ) -> FileServer<Glob<TestEmitter>, TestEmitter> {
+        let paths_provider = Glob::new(
+            &[dir.join("*.log")],
+            &[],
+            MatchOptions::default(),
+            TestEmitter,
+        )
+        .unwrap();
+        FileServer {
+            paths_provider,
+            max_read_bytes: 2048,
+            ignore_checkpoints: false,
+            read_from: ReadFrom::Beginning,
+            ignore_before: None,
+            max_line_bytes: 1024,
+            line_delimiter: Bytes::from_static(b"\n"),
+            data_dir,
+            glob_minimum_cooldown: Duration::from_millis(20),
+            fingerprinter: Fingerprinter::new(
+                FingerprintStrategy::FirstLinesChecksum {
+                    ignored_header_bytes: 0,
+                    lines: 1,
+                },
+                1024,
+                false,
+            ),
+            oldest_first: false,
+            remove_after: None,
+            emitter: TestEmitter,
+            rotate_wait: Duration::from_millis(50),
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_generations_isolate_and_release_checkpoint_barriers() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let checkpointer = Checkpointer::new(&data_dir);
+        let file_server = test_file_server(dir.path(), data_dir);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (shutdown_data_tx, shutdown_data_rx) = oneshot::channel::<()>();
+        let (shutdown_cp_tx, shutdown_cp_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(file_server.run(
+            ChannelSink(tx),
+            shutdown_data_rx,
+            shutdown_cp_rx,
+            checkpointer,
+        ));
+
+        let file_a = dir.path().join("a.log");
+        {
+            let mut file = File::create(&file_a).unwrap();
+            writeln!(file, "same-first-line").unwrap();
+            writeln!(file, "line-2").unwrap();
+            file.flush().unwrap();
+        }
+
+        let batch1 = recv_lines(&mut rx, 2).await;
+        assert_eq!(batch1[0].file_id, batch1[1].file_id);
+        assert!(Arc::ptr_eq(
+            &batch1[0].checkpoint_barrier.blocked,
+            &batch1[1].checkpoint_barrier.blocked
+        ));
+        batch1[0].checkpoint_barrier.block();
+        assert!(batch1[1].checkpoint_barrier.is_blocked());
+
+        // Renaming a watched file keeps the same watcher generation and barrier.
+        let rotated = dir.path().join("a-rotated.log");
+        fs::rename(&file_a, &rotated).unwrap();
+        {
+            let mut file = fs::OpenOptions::new().append(true).open(&rotated).unwrap();
+            writeln!(file, "line-3").unwrap();
+            file.flush().unwrap();
+        }
+        let batch2 = recv_lines(&mut rx, 1).await;
+        assert_eq!(batch2[0].file_id, batch1[0].file_id);
+        assert!(Arc::ptr_eq(
+            &batch1[0].checkpoint_barrier.blocked,
+            &batch2[0].checkpoint_barrier.blocked
+        ));
+        assert!(batch2[0].checkpoint_barrier.is_blocked());
+
+        // Deleting the file retires the watcher and releases the barrier once all
+        // emitted lines are dropped.
+        let original_file_id = batch1[0].file_id;
+        let gen1_weak = Arc::downgrade(&batch1[0].checkpoint_barrier.blocked);
+        drop(batch1);
+        drop(batch2);
+        fs::remove_file(&rotated).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gen1_weak.strong_count() > 0 {
+                rx.recv().await.expect("file server channel closed");
+            }
+        })
+        .await
+        .expect("retired watcher did not release its checkpoint barrier");
+
+        // A new file reusing the exact same fingerprint gets a fresh, unblocked barrier.
+        let file_b = dir.path().join("b.log");
+        {
+            let mut file = File::create(&file_b).unwrap();
+            writeln!(file, "same-first-line").unwrap();
+            writeln!(file, "line-b").unwrap();
+            file.flush().unwrap();
+        }
+        let batch3 = recv_lines(&mut rx, 2).await;
+        assert_eq!(batch3[0].file_id, original_file_id);
+        assert!(!batch3[0].checkpoint_barrier.is_blocked());
+        assert!(Arc::ptr_eq(
+            &batch3[0].checkpoint_barrier.blocked,
+            &batch3[1].checkpoint_barrier.blocked
+        ));
+
+        shutdown_data_tx.send(()).unwrap();
+        shutdown_cp_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("file server did not shut down")
+            .expect("file server task panicked")
+            .expect("file server returned an error");
+    }
 }

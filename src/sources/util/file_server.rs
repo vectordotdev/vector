@@ -1,4 +1,4 @@
-use std::{collections::HashMap, future, path::PathBuf, time::Duration};
+use std::{future, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, future::BoxFuture};
@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use tracing::{Instrument, Span};
 use vector_lib::{
     file_source::{
-        file_server::{FileServer, Line, calculate_ignore_before},
+        file_server::{CheckpointBarrier, FileServer, Line, calculate_ignore_before},
         paths_provider::{Glob, MatchOptions},
     },
     file_source_common::{
@@ -28,8 +28,8 @@ use crate::{
 #[derive(Debug)]
 struct FinalizerEntry {
     file_id: FileFingerprint,
-    start_offset: u64,
     offset: u64,
+    checkpoint_barrier: CheckpointBarrier,
 }
 
 /// Configuration options shared by file-tailing sources built on [`FileServer`].
@@ -79,23 +79,12 @@ fn setup_acknowledgements(
         let (send_shutdown, shutdown2) = oneshot::channel::<()>();
         let checkpoints = checkpointer.view();
         crate::spawn_in_current_span(async move {
-            // Once a batch for a file fails, later deliveries for that file must not
-            // advance its checkpoint past the failed offset. Maps each failed file to the
-            // end offset of its first failed entry.
-            let mut failed_files: HashMap<FileFingerprint, u64> = HashMap::new();
+            // Once a batch for a watched file generation fails, later deliveries for that
+            // generation must not advance its checkpoint past the failed offset.
             while let Some((status, entry)) = ack_stream.next().await {
-                // Entries arrive in read order, and a watcher's offsets never go backwards.
-                // A start before the failed offset means a new file reused this fingerprint,
-                // and every entry of the failed file has already been handled.
-                if failed_files
-                    .get(&entry.file_id)
-                    .is_some_and(|&failed_offset| entry.start_offset < failed_offset)
-                {
-                    failed_files.remove(&entry.file_id);
-                }
                 if status != BatchStatus::Delivered {
-                    failed_files.entry(entry.file_id).or_insert(entry.offset);
-                } else if !failed_files.contains_key(&entry.file_id) {
+                    entry.checkpoint_barrier.block();
+                } else if !entry.checkpoint_barrier.is_blocked() {
                     checkpoints.update(entry.file_id, entry.offset);
                 }
             }
@@ -156,7 +145,7 @@ fn build_glob_paths_provider(
 ///
 /// `map_line` returning `None` drops the line but still advances its checkpoint,
 /// with or without acknowledgements, unless an earlier acknowledgement for the
-/// same file failed.
+/// same watched file failed.
 ///
 /// # Errors
 ///
@@ -230,11 +219,11 @@ where
         let span = Span::current();
         let mut messages = messages.filter_map(move |line| {
             let file_id = line.file_id;
-            let start_offset = line.start_offset;
             let offset = line.end_offset;
-            let event = map_line(line);
 
             let maybe_event = if let Some(finalizer) = &finalizer {
+                let checkpoint_barrier = line.checkpoint_barrier.clone();
+                let event = map_line(line);
                 let (batch, receiver) = BatchNotifier::new_with_receiver();
                 // A notifier dropped with no attached events resolves as Delivered, so
                 // lines skipped by `map_line` still advance the checkpoint in order.
@@ -242,13 +231,14 @@ where
                 drop(batch);
                 let entry = FinalizerEntry {
                     file_id,
-                    start_offset,
                     offset,
+                    checkpoint_barrier,
                 };
                 // checkpoints.update will be called from ack_stream's thread
                 finalizer.add(entry, receiver);
                 event
             } else {
+                let event = map_line(line);
                 checkpoints.update(file_id, offset);
                 event
             };
@@ -289,7 +279,10 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use vector_lib::file_source_common::{Checkpointer, CheckpointsView, FileFingerprint};
+    use vector_lib::{
+        file_source::file_server::CheckpointBarrier,
+        file_source_common::{Checkpointer, CheckpointsView, FileFingerprint},
+    };
 
     use super::{FinalizerEntry, setup_acknowledgements};
     use crate::{
@@ -297,10 +290,10 @@ mod tests {
         shutdown::ShutdownSignal,
     };
 
-    /// Runs `(file_id, start_offset, offset, status)` acknowledgements through the
+    /// Runs `(file_id, offset, checkpoint_barrier, status)` acknowledgements through the
     /// acknowledgement task in order and returns the resulting checkpoints.
     async fn checkpoints_after_acks(
-        acks: &[(FileFingerprint, u64, u64, EventStatus)],
+        acks: &[(FileFingerprint, u64, &CheckpointBarrier, EventStatus)],
     ) -> Arc<CheckpointsView> {
         let data_dir = tempfile::tempdir().unwrap();
         let checkpointer = Checkpointer::new(data_dir.path());
@@ -308,12 +301,12 @@ mod tests {
             setup_acknowledgements(true, &checkpointer, &ShutdownSignal::noop());
         let finalizer = finalizer.expect("acknowledgements are enabled");
 
-        for &(file_id, start_offset, offset, status) in acks {
+        for &(file_id, offset, checkpoint_barrier, status) in acks {
             let (batch, receiver) = BatchNotifier::new_with_receiver();
             let entry = FinalizerEntry {
                 file_id,
-                start_offset,
                 offset,
+                checkpoint_barrier: checkpoint_barrier.clone(),
             };
             finalizer.add(entry, receiver);
             EventFinalizer::new(batch).update_status(status);
@@ -332,14 +325,17 @@ mod tests {
         let file_a = FileFingerprint::FirstLinesChecksum(1);
         let file_b = FileFingerprint::FirstLinesChecksum(2);
         let file_c = FileFingerprint::FirstLinesChecksum(3);
+        let barrier_a = CheckpointBarrier::new();
+        let barrier_b = CheckpointBarrier::new();
+        let barrier_c = CheckpointBarrier::new();
 
         let checkpoints = checkpoints_after_acks(&[
-            (file_a, 0, 50, EventStatus::Delivered),
-            (file_b, 0, 30, EventStatus::Errored),
-            (file_a, 50, 100, EventStatus::Rejected),
-            (file_c, 0, 80, EventStatus::Delivered),
-            (file_b, 30, 60, EventStatus::Delivered),
-            (file_a, 100, 120, EventStatus::Delivered),
+            (file_a, 50, &barrier_a, EventStatus::Delivered),
+            (file_b, 30, &barrier_b, EventStatus::Errored),
+            (file_a, 100, &barrier_a, EventStatus::Rejected),
+            (file_c, 80, &barrier_c, EventStatus::Delivered),
+            (file_b, 60, &barrier_b, EventStatus::Delivered),
+            (file_a, 120, &barrier_a, EventStatus::Delivered),
         ])
         .await;
 
@@ -349,32 +345,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acknowledgements_reset_failure_barrier_for_new_file_generation() {
+    async fn acknowledgements_isolate_failure_barriers_by_watcher_generation() {
         let file_a = FileFingerprint::DevInode(1, 1);
         let file_b = FileFingerprint::DevInode(1, 2);
-        let file_c = FileFingerprint::DevInode(1, 3);
+        let first_gen1 = CheckpointBarrier::new();
+        let first_gen2 = CheckpointBarrier::new();
+        let second_gen1 = CheckpointBarrier::new();
+        let second_gen2 = CheckpointBarrier::new();
 
         let checkpoints = checkpoints_after_acks(&[
-            // The failed file stays blocked, then a new file reusing its fingerprint is
-            // read from the beginning and checkpoints normally.
-            (file_a, 0, 50, EventStatus::Delivered),
-            (file_a, 50, 100, EventStatus::Rejected),
-            (file_a, 100, 120, EventStatus::Delivered),
-            (file_a, 0, 30, EventStatus::Delivered),
-            (file_a, 30, 60, EventStatus::Delivered),
-            // A new file resuming from the stale checkpoint also starts a new generation.
-            (file_b, 0, 40, EventStatus::Delivered),
-            (file_b, 40, 80, EventStatus::Errored),
-            (file_b, 40, 70, EventStatus::Delivered),
-            // A failure in the new file sets a new barrier.
-            (file_c, 0, 10, EventStatus::Rejected),
-            (file_c, 0, 20, EventStatus::Rejected),
-            (file_c, 20, 30, EventStatus::Delivered),
+            // Generation 1 fails at offset 100 and stays blocked for later deliveries.
+            (file_a, 50, &first_gen1, EventStatus::Delivered),
+            (file_a, 100, &first_gen1, EventStatus::Rejected),
+            (file_a, 120, &first_gen1, EventStatus::Delivered),
+            // Generation 2 reuses the same fingerprint and starts past the old failed
+            // offset (e.g. after partial-line buffering); it must checkpoint normally.
+            (file_a, 210, &first_gen2, EventStatus::Delivered),
+            // A late delivery from generation 1 still cannot clobber generation 2.
+            (file_a, 150, &first_gen1, EventStatus::Delivered),
+            // A failure in a replacement generation sets its own barrier.
+            (file_b, 10, &second_gen1, EventStatus::Rejected),
+            (file_b, 20, &second_gen2, EventStatus::Rejected),
+            (file_b, 30, &second_gen2, EventStatus::Delivered),
         ])
         .await;
 
-        assert_eq!(checkpoints.get(file_a), Some(60));
-        assert_eq!(checkpoints.get(file_b), Some(70));
-        assert_eq!(checkpoints.get(file_c), None);
+        assert_eq!(checkpoints.get(file_a), Some(210));
+        assert_eq!(checkpoints.get(file_b), None);
     }
 }

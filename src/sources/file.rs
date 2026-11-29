@@ -595,13 +595,19 @@ fn wrap_with_line_agg(
                 (
                     line.filename,
                     line.text,
-                    (line.file_id, line.start_offset, line.end_offset),
+                    (
+                        line.file_id,
+                        line.start_offset,
+                        line.end_offset,
+                        line.checkpoint_barrier,
+                    ),
                 )
             }),
             logic,
         )
         .map(|aggregated| {
-            let (file_id, start_offset, initial_end) = aggregated.initial_context;
+            let (file_id, start_offset, initial_end, checkpoint_barrier) =
+                aggregated.initial_context;
             Line {
                 text: aggregated.line,
                 filename: aggregated.source,
@@ -609,9 +615,10 @@ fn wrap_with_line_agg(
                 start_offset,
                 end_offset: aggregated
                     .last_context
-                    .map_or(initial_end, |(_, _, lastline_end_offset)| {
+                    .map_or(initial_end, |(_, _, lastline_end_offset, _)| {
                         lastline_end_offset
                     }),
+                checkpoint_barrier,
             }
         }),
     )
