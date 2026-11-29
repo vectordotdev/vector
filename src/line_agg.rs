@@ -126,6 +126,10 @@ pub struct Logic<K, C> {
 
     /// A queue of key timeouts.
     timeouts: DelayQueue<K>,
+
+    /// Optional predicate checking whether an incoming line's context belongs
+    /// to the same stream as the currently buffered aggregate.
+    same_context: Option<fn(&C, &C) -> bool>,
 }
 
 impl<K, C> Logic<K, C> {
@@ -136,7 +140,16 @@ impl<K, C> Logic<K, C> {
             config,
             buffers: HashMap::new(),
             timeouts: DelayQueue::new(),
+            same_context: None,
         }
+    }
+
+    /// Flush an existing buffered aggregate before processing an incoming line
+    /// when `same_context` returns `false` for the buffered and incoming contexts.
+    #[must_use]
+    pub fn with_same_context(mut self, same_context: fn(&C, &C) -> bool) -> Self {
+        self.same_context = Some(same_context);
+        self
     }
 }
 
@@ -332,24 +345,31 @@ where
         // Check if we already have the buffered data for the source.
         match self.buffers.entry(src) {
             Entry::Occupied(mut entry) => {
-                let condition_matched = self.config.condition_pattern.is_match(line.as_ref());
-                let decision = match (self.config.mode, condition_matched) {
-                    // All consecutive lines matching this pattern are included in
-                    // the group.
-                    (Mode::ContinueThrough, true) => Decision::Continue,
-                    (Mode::ContinueThrough, false) => Decision::EndExclude,
-                    // All consecutive lines matching this pattern, plus one
-                    // additional line, are included in the group.
-                    (Mode::ContinuePast, true) => Decision::Continue,
-                    (Mode::ContinuePast, false) => Decision::EndInclude,
-                    // All consecutive lines not matching this pattern are included
-                    // in the group.
-                    (Mode::HaltBefore, true) => Decision::EndExclude,
-                    (Mode::HaltBefore, false) => Decision::Continue,
-                    // All consecutive lines, up to and including the first line
-                    // matching this pattern, are included in the group.
-                    (Mode::HaltWith, true) => Decision::EndInclude,
-                    (Mode::HaltWith, false) => Decision::Continue,
+                let decision = if self
+                    .same_context
+                    .is_some_and(|same| !same(&entry.get().1.initial_context, &context))
+                {
+                    Decision::EndExclude
+                } else {
+                    let condition_matched = self.config.condition_pattern.is_match(line.as_ref());
+                    match (self.config.mode, condition_matched) {
+                        // All consecutive lines matching this pattern are included in
+                        // the group.
+                        (Mode::ContinueThrough, true) => Decision::Continue,
+                        (Mode::ContinueThrough, false) => Decision::EndExclude,
+                        // All consecutive lines matching this pattern, plus one
+                        // additional line, are included in the group.
+                        (Mode::ContinuePast, true) => Decision::Continue,
+                        (Mode::ContinuePast, false) => Decision::EndInclude,
+                        // All consecutive lines not matching this pattern are included
+                        // in the group.
+                        (Mode::HaltBefore, true) => Decision::EndExclude,
+                        (Mode::HaltBefore, false) => Decision::Continue,
+                        // All consecutive lines, up to and including the first line
+                        // matching this pattern, are included in the group.
+                        (Mode::HaltWith, true) => Decision::EndInclude,
+                        (Mode::HaltWith, false) => Decision::Continue,
+                    }
                 };
 
                 match decision {
@@ -824,6 +844,60 @@ mod tests {
             &results.await.unwrap(),
             &[(expected.as_str(), 0, Some(lines.len() - 1))],
         );
+    }
+
+    #[tokio::test]
+    async fn flushes_buffered_aggregate_on_context_boundary() {
+        let start_pattern = Regex::new("^START").unwrap();
+        let condition_pattern = Regex::new("^  ").unwrap();
+        for mode in [Mode::ContinueThrough, Mode::ContinuePast] {
+            let config = Config {
+                start_pattern: start_pattern.clone(),
+                condition_pattern: condition_pattern.clone(),
+                mode,
+                timeout: Duration::from_secs(60),
+            };
+            let stream = futures::stream::iter([
+                (
+                    "app.log".to_owned(),
+                    Bytes::from_static(b"START old"),
+                    (1, 0),
+                ),
+                ("app.log".to_owned(), Bytes::from_static(b"  new"), (2, 1)),
+                (
+                    "app.log".to_owned(),
+                    Bytes::from_static(b"START next"),
+                    (2, 2),
+                ),
+                ("app.log".to_owned(), Bytes::from_static(b"  cont"), (2, 3)),
+            ]);
+            let logic = Logic::new(config).with_same_context(|a: &(u64, usize), b| a.0 == b.0);
+            let results = LineAgg::new(stream, logic).collect::<Vec<_>>().await;
+
+            assert_eq!(
+                results,
+                vec![
+                    AggregatedLine {
+                        source: "app.log".to_owned(),
+                        line: Bytes::from_static(b"START old"),
+                        initial_context: (1, 0),
+                        last_context: None,
+                    },
+                    AggregatedLine {
+                        source: "app.log".to_owned(),
+                        line: Bytes::from_static(b"  new"),
+                        initial_context: (2, 1),
+                        last_context: None,
+                    },
+                    AggregatedLine {
+                        source: "app.log".to_owned(),
+                        line: Bytes::from_static(b"START next\n  cont"),
+                        initial_context: (2, 2),
+                        last_context: Some((2, 3)),
+                    },
+                ]
+            );
+        }
     }
 
     // Test helpers.
