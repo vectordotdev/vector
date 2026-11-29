@@ -1029,7 +1029,7 @@ struct ContainerLogInfo {
     last_log: Option<(DateTime<FixedOffset>, usize)>,
     /// Highest frame timestamp read, including unfinished messages to replay.
     last_read: Option<DateTime<FixedOffset>>,
-    /// Already-read unfinished output confirmed to belong to exited runs.
+    /// Discard older exited-run output, but keep this timestamp for reconstruction.
     discard_before: Option<DateTime<FixedOffset>>,
     /// generation of `ContainerState` at `event_stream` creation
     generation: u64,
@@ -1112,7 +1112,9 @@ impl ContainerLogInfo {
         let timestamp_str = splitter.next()?;
         let timestamp = match DateTime::parse_from_rfc3339(timestamp_str) {
             Ok(timestamp) => {
-                if self.discard_before.is_some_and(|floor| timestamp <= floor) {
+                // A read timestamp does not mean every frame at that timestamp
+                // was read. Keep the boundary eligible for an unseen terminator.
+                if self.discard_before.is_some_and(|floor| timestamp < floor) {
                     return None;
                 }
                 // Skip only frames belonging to messages already completed by

@@ -1,5 +1,110 @@
 use crate::sources::docker_logs::*;
 
+#[tokio::test]
+async fn exited_run_rebuilds_same_timestamp_partial_after_repeated_attachments() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers};
+
+    let server = MockServer::start().await;
+    let attachments = AtomicUsize::new(0);
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(".*/containers/probe/logs"))
+        .respond_with(move |request: &Request| {
+            let attachment = attachments.fetch_add(1, Ordering::SeqCst);
+            let since: i64 = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "since")
+                .unwrap()
+                .1
+                .parse()
+                .unwrap();
+            let mut body = Vec::new();
+            // Keep the replay history intact. The first three attachments end
+            // after the prefix; later attachments also return its terminator.
+            let frames = ["done\n", "prefix", "suffix\n"];
+            let frame_count = if attachment < 3 { 2 } else { 3 };
+            for message in &frames[..frame_count] {
+                let frame = format!("2026-11-06T21:03:17Z {message}");
+                if DateTime::parse_from_rfc3339("2026-11-06T21:03:17Z")
+                    .unwrap()
+                    .timestamp()
+                    < since
+                {
+                    continue;
+                }
+                body.extend_from_slice(&[1, 0, 0, 0]);
+                body.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_be_bytes());
+                body.extend_from_slice(frame.as_bytes());
+            }
+            ResponseTemplate::new(200).set_body_bytes(body)
+        })
+        .expect(5)
+        .mount(&server)
+        .await;
+
+    let mut info = container_log_info();
+    let core = Arc::new(DockerLogsSourceCore {
+        config: DockerLogsConfig::default(),
+        line_agg_config: None,
+        docker: Docker::connect_with_http(&server.uri(), 5, bollard::API_DEFAULT_VERSION).unwrap(),
+        now_timestamp: info.created,
+    });
+    let mut container = ContainerState::new_running();
+    for (attachment, expected) in [vec!["done"], vec![], vec![], vec!["prefixsuffix"], vec![]]
+        .into_iter()
+        .enumerate()
+    {
+        let (out, receiver) = SourceSender::new_test();
+        let (main_send, mut main_receive) = mpsc::unbounded_channel();
+        let builder = EventStreamBuilder {
+            host_key: OptionalValuePath::default(),
+            hostname: None,
+            core: Arc::clone(&core),
+            out,
+            main_send,
+            shutdown: ShutdownSignal::noop(),
+            log_namespace: LogNamespace::Legacy,
+        };
+        tokio::time::timeout(Duration::from_secs(5), builder.run_event_stream(info))
+            .await
+            .unwrap();
+        info = match main_receive.recv().await.unwrap() {
+            Ok(info) => info,
+            Err((id, persistence)) => {
+                panic!("log attachment failed for {}: {persistence:?}", id.as_str())
+            }
+        };
+        let events = receiver.collect::<Vec<_>>().await;
+        let messages: Vec<_> = events
+            .iter()
+            .map(|event| event.as_log()["message"].coerce_to_bytes())
+            .collect();
+        assert_eq!(
+            messages,
+            expected
+                .iter()
+                .map(|message| message.as_bytes())
+                .collect::<Vec<_>>(),
+            "unexpected output from attachment {attachment}",
+        );
+
+        if attachment == 0 {
+            // Docker has exited and restarted before the first replacement.
+            // Subsequent clean reconnects do not change the generation, but
+            // last_exit remains available while old-run logs are drained.
+            container.exited(
+                DateTime::parse_from_rfc3339("2026-11-06T21:03:18Z")
+                    .unwrap()
+                    .timestamp_nanos_opt(),
+            );
+            container.running();
+        }
+        assert!(container.return_info(info));
+        info = container.take_info().unwrap();
+    }
+}
+
 #[test]
 fn exit_discard_floor_does_not_skip_unread_records() {
     let mut info = container_log_info();
