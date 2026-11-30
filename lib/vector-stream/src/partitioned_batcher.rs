@@ -280,7 +280,7 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
-        // While a hot key keeps the input ready, the loop never reads quiet keys' expirations.
+        // Check the timers each time a batch completes, not only when the input pauses.
         if let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx) {
             let mut batch = this
                 .batches
