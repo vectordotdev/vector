@@ -9,6 +9,21 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+test_shard="${K8S_TEST_SHARD:-full}"
+case "$test_shard" in
+  full) ;;
+  cargo-agent|cargo-rest|balanced-1|balanced-2)
+    if [[ -n "${TEST:-}" || -n "${SCOPE:-}" ]]; then
+      echo "K8S_TEST_SHARD requires the full Kubernetes test suite. Clear TEST and SCOPE." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Unknown Kubernetes test shard: $test_shard" >&2
+    exit 1
+    ;;
+esac
+
 random-string() {
   local CHARS="abcdefghijklmnopqrstuvwxyz0123456789"
   # shellcheck disable=SC2034
@@ -131,26 +146,69 @@ export CONTAINER_IMAGE
 KUBE_TEST_DEPLOY_COMMAND="$(pwd)/scripts/deploy-chart-test.sh"
 export KUBE_TEST_DEPLOY_COMMAND
 
-# Prepare args.
-CARGO_TEST_ARGS_CARGO=()
-CARGO_TEST_ARGS_PASSED=()
-if [[ -n "${SCOPE:-}" && "$SCOPE" != '""' ]]; then
-  CARGO_TEST_ARGS_PASSED+=("$SCOPE")
-fi
-if [[ -n "${TEST:-}" && "$TEST" != '""' ]]; then
-  CARGO_TEST_ARGS_CARGO+=(--test "$TEST")
-else
-  CARGO_TEST_ARGS_CARGO+=(--tests)
+cd lib/k8s-e2e-tests
+
+cargo_test() {
+  cargo test --no-fail-fast --no-default-features --features e2e-tests "$@"
+}
+
+if [[ "$test_shard" == "full" ]]; then
+  test_args=(--tests)
+  if [[ -n "${TEST:-}" && "$TEST" != '""' ]]; then
+    test_args=(--test "$TEST")
+  fi
+  harness_args=(--nocapture --test-threads 1)
+  if [[ -n "${SCOPE:-}" && "$SCOPE" != '""' ]]; then
+    harness_args+=("$SCOPE")
+  fi
+  cargo_test "${test_args[@]}" -- "${harness_args[@]}"
+  exit
 fi
 
-# Run the tests.
-cd lib/k8s-e2e-tests
-cargo test \
-  --no-fail-fast \
-  --no-default-features \
-  --features e2e-tests \
-  "${CARGO_TEST_ARGS_CARGO[@]}" \
-  -- \
-  --nocapture \
-  --test-threads 1 \
-  "${CARGO_TEST_ARGS_PASSED[@]}"
+if [[ "$test_shard" == "cargo-agent" ]]; then
+  cargo_test --test vector-agent -- --nocapture --test-threads 1
+  exit
+fi
+
+if [[ "$test_shard" == "cargo-rest" || "$test_shard" == "balanced-1" ]]; then
+  # Include the library tests and discover the remaining integration test targets.
+  other_targets=(--lib)
+  test_targets=$(
+    cargo metadata --no-deps --format-version 1 |
+      jq -r '.packages[] | select(.name == "k8s-e2e-tests") | .targets[]
+        | select(.kind == ["test"] and .name != "vector-agent") | .name'
+  )
+  while IFS= read -r test_target; do
+    if [[ -n "$test_target" ]]; then
+      other_targets+=(--test "$test_target")
+    fi
+  done <<< "$test_targets"
+fi
+
+if [[ "$test_shard" == "cargo-rest" ]]; then
+  cargo_test "${other_targets[@]}" -- --nocapture --test-threads 1
+  exit
+fi
+
+# These agent tests took about 7.5 minutes together in the baseline. Put them
+# with the smaller test targets and run the rest of vector-agent on shard 2.
+agent_tests=(custom_selectors multiple_ns pod_filtering)
+expected=$(printf '%s: test\n' "${agent_tests[@]}" | LC_ALL=C sort)
+selected=$(cargo_test --test vector-agent -- --list --format terse --exact "${agent_tests[@]}" | LC_ALL=C sort)
+if [[ "$selected" != "$expected" ]]; then
+  echo "The balanced shard's vector-agent selection does not match the current test inventory." >&2
+  exit 1
+fi
+
+if [[ "$test_shard" == "balanced-1" ]]; then
+  status=0
+  cargo_test "${other_targets[@]}" -- --nocapture --test-threads 1 || status=$?
+  cargo_test --test vector-agent -- --nocapture --test-threads 1 --exact "${agent_tests[@]}" || status=$?
+  exit "$status"
+fi
+
+skip_args=()
+for agent_test in "${agent_tests[@]}"; do
+  skip_args+=(--skip "$agent_test")
+done
+cargo_test --test vector-agent -- --nocapture --test-threads 1 --exact "${skip_args[@]}"

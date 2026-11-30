@@ -20,6 +20,10 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      benchmark-shards:
+        description: "Compare the full suite with Cargo-target and balanced shards on one cluster configuration"
+        type: boolean
+        default: false
       ref:
         description: "Git ref to checkout"
         required: false
@@ -78,7 +82,7 @@ jobs:
        github.repository == 'vectordotdev/vector')
     env:
       DISABLE_MOLD: true
-    steps:
+    steps: &build_deb_steps
       - name: Checkout branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,8 +101,18 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-test-deb-package
+          name: ${{ env.K8S_E2E_DEB_ARTIFACT || 'e2e-test-deb-package' }}
           path: target/artifacts/*
+
+  benchmark-build-8core:
+    name: Build - x86_64-unknown-linux-gnu (8-core)
+    if: github.repository == 'vectordotdev/vector' && github.event_name == 'workflow_dispatch' && inputs.benchmark-shards
+    runs-on: ubuntu-24.04-8core
+    timeout-minutes: 45
+    env:
+      DISABLE_MOLD: true
+      K8S_E2E_DEB_ARTIFACT: e2e-test-deb-package-8core
+    steps: *build_deb_steps
 
   # GitHub Actions don't support `matrix` at the job-level `if:` condition.
   # We apply this workaround - compute `matrix` in a preceding job, and assign
@@ -115,9 +129,12 @@ jobs:
     if: *run_k8s
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      helm-ref: ${{ steps.set-matrix.outputs.helm-ref }}
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: set-matrix
+        env:
+          BENCHMARK_SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.benchmark-shards }}
         with:
           script: |
             // Parameters.
@@ -144,7 +161,26 @@ jobs:
               // "crio",
             ]
 
-            // Run all versions if triggered by nightly schedule. Otherwise only run latest.
+            if (process.env.BENCHMARK_SHARDS === "true") {
+              // Use one chart revision for all jobs in the comparison.
+              const { data: chartBranch } = await github.rest.repos.getBranch({
+                owner: "vectordotdev",
+                repo: "helm-charts",
+                branch: "develop",
+              });
+              core.setOutput("helm-ref", chartBranch.commit.sha);
+              core.setOutput("matrix", {
+                include: ["full", "cargo-agent", "cargo-rest", "balanced-1", "balanced-2"].map(test_shard => ({
+                  minikube_version: minikube_version[0],
+                  kubernetes_version: { version: kubernetes_version[0].version, role: "benchmark" },
+                  container_runtime: "docker",
+                  test_shard,
+                })),
+              });
+              return;
+            }
+
+            // Run all versions if triggered by the schedule. Otherwise run the required versions.
             const run_all = context.eventName == "schedule";
             const filter_targets = array => array.filter(val => run_all || val.is_essential)
 
@@ -155,7 +191,8 @@ jobs:
                 role: e.is_essential ? "essential" : "extra",
               })),
               container_runtime,
-            }
+              test_shard: ["full"],
+            };
             core.setOutput('matrix', matrix)
       - name: Dump matrix context
         env:
@@ -163,7 +200,8 @@ jobs:
         run: echo "$MATRIX_CONTEXT"
 
   test-e2e-kubernetes:
-    name: K8s ${{ matrix.kubernetes_version.version }} / ${{ matrix.container_runtime }} (${{ matrix.kubernetes_version.role }})
+    name: >-
+      K8s ${{ matrix.kubernetes_version.version }} / ${{ matrix.container_runtime }} (${{ matrix.kubernetes_version.role }})${{ matrix.test_shard != 'full' && format(' / {0}', matrix.test_shard) || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs:
@@ -202,7 +240,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vectordotdev/helm-charts
-          ref: develop
+          ref: ${{ needs.compute-k8s-test-plan.outputs.helm-ref || 'develop' }}
           path: helm-charts
 
       # TODO: This job has been quite flakey. Need to investigate further and then remove the retries.
@@ -212,6 +250,7 @@ jobs:
           USE_MINIKUBE_CACHE: "true"
           SKIP_PACKAGE_DEB: "true"
           HELM_CHART_REPO: ${{ github.workspace }}/helm-charts/charts/vector
+          K8S_TEST_SHARD: ${{ matrix.test_shard }}
         with:
           timeout_minutes: 45
           max_attempts: 3
@@ -257,6 +296,7 @@ jobs:
       - build-x86_64-unknown-linux-gnu
       - compute-k8s-test-plan
       - test-e2e-kubernetes
+      - benchmark-build-8core
     if: always() && (github.event_name != 'schedule' || github.repository == 'vectordotdev/vector')
     env:
       FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
