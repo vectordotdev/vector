@@ -282,11 +282,12 @@ where
         let mut this = self.project();
         // Check the timers each time a batch completes, so a hot key can't keep a quiet key's batch
         // from ever expiring.
-        if this.closed_batches.is_empty()
-            && let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx)
-            && let Some(mut batch) = this.batches.remove(&item_key)
-        {
-            this.closed_batches.push((item_key, batch.take_batch()));
+        if let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx) {
+            let mut batch = this
+                .batches
+                .remove(&item_key)
+                .expect("batch should exist if it is set to expire");
+            return Poll::Ready(Some(Ok((item_key, batch.take_batch()))));
         }
         loop {
             if !this.closed_batches.is_empty() {
@@ -298,9 +299,11 @@ where
                     // here but still be usable later if more entries are added.
                     Poll::Pending | Poll::Ready(None) => return Poll::Pending,
                     Poll::Ready(Some(item_key)) => {
-                        if let Some(mut batch) = this.batches.remove(&item_key) {
-                            this.closed_batches.push((item_key, batch.take_batch()));
-                        }
+                        let mut batch = this
+                            .batches
+                            .remove(&item_key)
+                            .expect("batch should exist if it is set to expire");
+                        this.closed_batches.push((item_key, batch.take_batch()));
                     }
                 },
                 Poll::Ready(None) => {
