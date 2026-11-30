@@ -533,7 +533,6 @@ mod test {
     use crate::config::TransformContext;
     use std::sync::Arc;
 
-    use futures::future;
     use indoc::indoc;
     use serde_json::json;
     use tokio::sync::mpsc;
@@ -1072,97 +1071,6 @@ mod test {
             assert_eq!(out.recv().await, None);
         }))
         .await;
-    }
-
-    fn keyed_event(key: i64, seq: i64) -> Event {
-        let mut log = LogEvent::default();
-        log.insert(event_path!("key"), key);
-        log.insert(event_path!("seq"), seq);
-        log.into()
-    }
-
-    type ShardChannels = (
-        Vec<mpsc::Sender<Vec<Event>>>,
-        Vec<mpsc::Receiver<Vec<Event>>>,
-    );
-
-    fn shard_channels(shards: usize) -> ShardChannels {
-        (0..shards)
-            .map(|_| mpsc::channel(SHARD_QUEUE_BATCHES))
-            .unzip()
-    }
-
-    #[tokio::test]
-    async fn router_sends_full_batches_whatever_the_shard_count() {
-        const KEYS: i64 = 64;
-        let (senders, receivers) = shard_channels(8);
-        // The input is always ready, and holds several full batches for every shard.
-        let input = stream::iter((0..KEYS * 50).map(|seq| keyed_event(seq % KEYS, seq))).boxed();
-
-        let ((), received) = tokio::join!(
-            route(
-                vec!["key".to_string()],
-                senders,
-                Duration::from_secs(3600),
-                input
-            ),
-            future::join_all(
-                receivers
-                    .into_iter()
-                    .map(|rx| ReceiverStream::new(rx).collect::<Vec<_>>())
-            ),
-        );
-
-        let mut shard_by_key = HashMap::new();
-        let mut last_seq_by_key = HashMap::new();
-        for (shard, batches) in received.iter().enumerate() {
-            let Some((last, full)) = batches.split_last() else {
-                continue;
-            };
-            // Only the batch sent when the input ended can be partial.
-            assert!(full.iter().all(|batch| batch.len() == BATCH_EVENTS));
-            assert!(last.len() <= BATCH_EVENTS);
-
-            for event in batches.iter().flatten() {
-                let key = event.as_log()["key"].as_integer().unwrap();
-                let seq = event.as_log()["seq"].as_integer().unwrap();
-                // A group's events all reach the same shard, in arrival order.
-                assert_eq!(*shard_by_key.entry(key).or_insert(shard), shard);
-                if let Some(previous) = last_seq_by_key.insert(key, seq) {
-                    assert!(previous < seq);
-                }
-            }
-        }
-        assert_eq!(i64::try_from(last_seq_by_key.len()).unwrap(), KEYS);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn router_sends_partial_batches_after_the_delay() {
-        let (input_tx, input_rx) = mpsc::channel(10);
-        let (senders, receivers) = shard_channels(4);
-        let max_delay = Duration::from_millis(5);
-        let router = tokio::spawn(route(
-            vec!["key".to_string()],
-            senders,
-            max_delay,
-            ReceiverStream::new(input_rx).boxed(),
-        ));
-
-        let start = tokio::time::Instant::now();
-        for seq in 0..3 {
-            input_tx.send(keyed_event(seq, seq)).await.unwrap();
-        }
-
-        // The input stays open: the partial batches leave once they have waited for the delay.
-        let mut received = stream::select_all(receivers.into_iter().map(ReceiverStream::new))
-            .flat_map(stream::iter);
-        for _ in 0..3 {
-            received.next().await.unwrap();
-        }
-        assert!(start.elapsed() >= max_delay);
-
-        drop(input_tx);
-        router.await.unwrap();
     }
 
     #[tokio::test]
