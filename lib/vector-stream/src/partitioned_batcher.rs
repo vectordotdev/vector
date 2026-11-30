@@ -452,7 +452,6 @@ mod test {
                 Some(Poll::Pending) => unreachable!(),
                 None | Some(Poll::Ready(None)) => Poll::Ready(None),
                 Some(Poll::Ready(Some(k))) => {
-                    // Like `ExpirationQueue`, a key returned as expired is forgotten.
                     if self.valid_keys.remove(&k) {
                         Poll::Ready(Some(k))
                     } else {
