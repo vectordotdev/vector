@@ -258,26 +258,28 @@ impl GelfMessage {
         lossy: bool,
         validation: ValidationMode,
     ) -> Result<Self, serde_json::Error> {
-        match validation {
-            ValidationMode::Strict => {
-                if lossy {
-                    serde_json::from_str(&String::from_utf8_lossy(buffer))
-                } else {
-                    serde_json::from_slice(buffer)
-                }
-            }
-            ValidationMode::Relaxed => {
-                let mut value: serde_json::Value = if lossy {
-                    serde_json::from_str(&String::from_utf8_lossy(buffer))
-                } else {
-                    serde_json::from_slice(buffer)
-                }?;
-                if let serde_json::Value::Object(fields) = &mut value {
-                    coerce_numeric_string_fields(fields);
-                }
-                serde_json::from_value(value)
-            }
+        let direct: Result<Self, _> = deserialize_json(buffer, lossy);
+        if validation == ValidationMode::Strict {
+            return direct;
         }
+        direct.or_else(|_| {
+            let mut value: serde_json::Value = deserialize_json(buffer, lossy)?;
+            if let serde_json::Value::Object(fields) = &mut value {
+                coerce_numeric_string_fields(fields);
+            }
+            serde_json::from_value(value)
+        })
+    }
+}
+
+fn deserialize_json<T: serde::de::DeserializeOwned>(
+    buffer: &[u8],
+    lossy: bool,
+) -> Result<T, serde_json::Error> {
+    if lossy {
+        serde_json::from_str(&String::from_utf8_lossy(buffer))
+    } else {
+        serde_json::from_slice(buffer)
     }
 }
 
@@ -596,6 +598,29 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    /// Validates that only relaxed mode accepts duplicate JSON keys, keeping the last value.
+    #[test]
+    fn gelf_deserialize_duplicate_keys() {
+        let buffer = Bytes::from_static(
+            br#"{"version":"1.1","host":"example.org","short_message":"foobar","level":1,"level":2}"#,
+        );
+
+        assert!(
+            GelfDeserializer::new(false, ValidationMode::Strict)
+                .parse(buffer.clone(), LogNamespace::Legacy)
+                .is_err()
+        );
+
+        let events = GelfDeserializer::new(false, ValidationMode::Relaxed)
+            .parse(buffer, LogNamespace::Legacy)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].as_log().get(event_path!(LEVEL)),
+            Some(&Value::Integer(2))
         );
     }
 }
