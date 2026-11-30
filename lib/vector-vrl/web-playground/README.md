@@ -50,6 +50,28 @@ relative paths specified in `index.html` to work.
 We should also be able to open the `index.html` file in chrome, or use Live Server
 in VSCode to see `index.html` working.
 
+## Run with Docker
+
+From the root of a Vector Git checkout, build the image and run the playground.
+The build uses the workspace lockfile and Git revision from the checkout.
+
+```shell
+docker build -f lib/vector-vrl/web-playground/Dockerfile -t vector-vrl-web-playground .
+docker run --rm -p 127.0.0.1:8080:80 vector-vrl-web-playground
+```
+
+Open `http://localhost:8080` and run `.message = "hello from Docker"` against
+the event `{}`. The output should contain `"message": "hello from Docker"`.
+
+CI builds the image and runs this check in Chromium. After the check passes
+for a relevant push to `master`, CI publishes the image to GitHub Container
+Registry with the commit SHA as its tag. Set `IMAGE_TAG` to that SHA to run a
+published image.
+
+```shell
+docker run --rm -p 127.0.0.1:8080:80 "ghcr.io/vectordotdev/vector/vrl-playground:${IMAGE_TAG}"
+```
+
 ## Support
 
 Some functions of VRL are not supported or don't work as expected at the

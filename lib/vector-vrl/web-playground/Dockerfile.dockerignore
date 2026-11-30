@@ -1,0 +1,11 @@
+**/target
+**/node_modules
+lib/vector-vrl/web-playground/public/pkg
+
+# Exclude test symlinks that Docker cannot read from some Windows checkouts.
+lib/vector-core/tests/data/Multi_CA.crt
+lib/vector-core/tests/data/ca
+
+# Keep .git for the commit SHA embedded by build.rs.
+# Copy the root LICENSE into the served files during the build.
+lib/vector-vrl/web-playground/public/LICENSE
