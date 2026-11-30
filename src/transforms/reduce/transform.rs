@@ -50,7 +50,7 @@ fn is_covered_by_strategy(
 ) -> bool {
     let mut current = OwnedTargetPath::event_root();
     for component in &path.path.segments {
-        current = current.with_field_appended(&component.to_string());
+        current.path.push_segment(component.clone());
         if strategies.contains_key(&current) {
             return true;
         }
