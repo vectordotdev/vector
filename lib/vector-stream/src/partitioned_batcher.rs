@@ -282,11 +282,10 @@ where
         let mut this = self.project();
         // Check the timers each time a batch completes, so a hot key can't keep a quiet key's batch
         // from ever expiring.
-        if let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx) {
-            let mut batch = this
-                .batches
-                .remove(&item_key)
-                .expect("batch should exist if it is set to expire");
+        if this.closed_batches.is_empty()
+            && let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx)
+            && let Some(mut batch) = this.batches.remove(&item_key)
+        {
             this.closed_batches.push((item_key, batch.take_batch()));
         }
         loop {
@@ -299,11 +298,9 @@ where
                     // here but still be usable later if more entries are added.
                     Poll::Pending | Poll::Ready(None) => return Poll::Pending,
                     Poll::Ready(Some(item_key)) => {
-                        let mut batch = this
-                            .batches
-                            .remove(&item_key)
-                            .expect("batch should exist if it is set to expire");
-                        this.closed_batches.push((item_key, batch.take_batch()));
+                        if let Some(mut batch) = this.batches.remove(&item_key) {
+                            this.closed_batches.push((item_key, batch.take_batch()));
+                        }
                     }
                 },
                 Poll::Ready(None) => {
@@ -452,7 +449,8 @@ mod test {
                 Some(Poll::Pending) => unreachable!(),
                 None | Some(Poll::Ready(None)) => Poll::Ready(None),
                 Some(Poll::Ready(Some(k))) => {
-                    if self.valid_keys.contains(&k) {
+                    // Like `ExpirationQueue`, a key returned as expired is forgotten.
+                    if self.valid_keys.remove(&k) {
                         Poll::Ready(Some(k))
                     } else {
                         Poll::Ready(None)
