@@ -414,6 +414,56 @@ mod test {
     }
 
     #[test]
+    fn rejects_malformed_values_in_shadowed_legacy_metadata() {
+        let deserializer = NativeJsonDeserializerConfig::default().build();
+        for (kind, event) in [
+            ("log", json!({"value": {"map": {}}})),
+            ("metric", json!({"name": "test", "counter": {}})),
+            ("trace", json!({"fields": {}})),
+        ] {
+            for malformed in [json!({}), json!({"null": 99}), json!({"float": "NaN"})] {
+                let mut event = event.clone();
+                event["metadata"] = json!({"map": {"fields": {
+                    "nested": {"array": {"items": [malformed]}}
+                }}});
+                event["metadataFull"] = json!({"value": {"map": {}}});
+                let mut wrapper = json!({"event": {}});
+                wrapper["event"][kind] = event;
+                let input = Bytes::from(serde_json::to_vec(&wrapper).unwrap());
+
+                assert!(
+                    deserializer.parse(input, LogNamespace::Legacy).is_err(),
+                    "malformed shadowed metadata unexpectedly decoded: {wrapper}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn current_metadata_takes_precedence_over_valid_legacy_metadata() {
+        let deserializer = NativeJsonDeserializerConfig::default().build();
+        for (kind, mut event) in [
+            ("log", json!({"value": {"map": {}}})),
+            ("metric", json!({"name": "test", "counter": {}})),
+            ("trace", json!({"fields": {}})),
+        ] {
+            event["metadata"] = json!({"rawBytes": "bGVnYWN5"});
+            event["metadataFull"] = json!({"value": {"rawBytes": "Y3VycmVudA=="}});
+            let mut wrapper = json!({"event": {}});
+            wrapper["event"][kind] = event;
+            let input = Bytes::from(serde_json::to_vec(&wrapper).unwrap());
+
+            let events = deserializer.parse(input, LogNamespace::Legacy).unwrap();
+
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0].metadata().value(),
+                &vector_core::event::Value::from("current")
+            );
+        }
+    }
+
+    #[test]
     fn rejects_malformed_forwarded_datadog_api_keys() {
         let deserializer = NativeJsonDeserializerConfig::default().build();
         for (kind, event) in [
