@@ -280,6 +280,15 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
+        // Check the timers each time a batch completes, so a hot key can't keep a quiet key's batch
+        // from ever expiring.
+        if let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx) {
+            let mut batch = this
+                .batches
+                .remove(&item_key)
+                .expect("batch should exist if it is set to expire");
+            return Poll::Ready(Some(Ok((item_key, batch.take_batch()))));
+        }
         loop {
             if !this.closed_batches.is_empty() {
                 return Poll::Ready(this.closed_batches.pop().map(Ok));
@@ -443,7 +452,7 @@ mod test {
                 Some(Poll::Pending) => unreachable!(),
                 None | Some(Poll::Ready(None)) => Poll::Ready(None),
                 Some(Poll::Ready(Some(k))) => {
-                    if self.valid_keys.contains(&k) {
+                    if self.valid_keys.remove(&k) {
                         Poll::Ready(Some(k))
                     } else {
                         Poll::Ready(None)
@@ -763,6 +772,34 @@ mod test {
         drop(events);
         assert_eq!(routed_status.await, BatchStatus::Delivered);
         assert!(batches.next().await.is_none());
+    }
+
+    /// Under sustained input the stream never returns `Pending`: a partition that gets few items
+    /// must still have its batch flushed once it expires.
+    #[tokio::test(start_paused = true)]
+    async fn expires_batches_while_input_stays_ready() {
+        let timeout = Duration::from_secs(1);
+        let settings = BatcherSettings::new(
+            timeout,
+            NonZeroUsize::new(usize::MAX).unwrap(),
+            NonZeroUsize::new(100).unwrap(),
+        );
+        // One item for the cold key 1, then items for the hot key 0, all always ready.
+        let input = stream::iter(std::iter::once(1).chain(std::iter::repeat(0)).map(TestItem));
+        let partitioner = TestPartitioner {
+            key_space: NonZeroU8::new(2).unwrap(),
+        };
+        let mut batcher = PartitionedBatcher::new(input, partitioner, timeout, move |_: &u8| {
+            settings.as_byte_size_config()
+        });
+
+        let (key, batch) = batcher.next().await.unwrap().unwrap();
+        assert_eq!((key, batch.len()), (0, 100));
+
+        // The cold batch comes out once expired, before any more hot batches.
+        advance(timeout).await;
+        let (key, batch) = batcher.next().await.unwrap().unwrap();
+        assert_eq!((key, batch.len()), (1, 1));
     }
 
     #[tokio::test(start_paused = true)]
