@@ -12,7 +12,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 test_shard="${K8S_TEST_SHARD:-full}"
 case "$test_shard" in
   full) ;;
-  cargo-agent|cargo-rest|balanced-1|balanced-2)
+  balanced-1|balanced-2)
     if [[ -n "${TEST:-}" || -n "${SCOPE:-}" ]]; then
       echo "K8S_TEST_SHARD requires the full Kubernetes test suite. Clear TEST and SCOPE." >&2
       exit 1
@@ -165,12 +165,7 @@ if [[ "$test_shard" == "full" ]]; then
   exit
 fi
 
-if [[ "$test_shard" == "cargo-agent" ]]; then
-  cargo_test --test vector-agent -- --nocapture --test-threads 1
-  exit
-fi
-
-if [[ "$test_shard" == "cargo-rest" || "$test_shard" == "balanced-1" ]]; then
+if [[ "$test_shard" == "balanced-1" ]]; then
   # Include the library tests and discover the remaining integration test targets.
   other_targets=(--lib)
   test_targets=$(
@@ -183,11 +178,6 @@ if [[ "$test_shard" == "cargo-rest" || "$test_shard" == "balanced-1" ]]; then
       other_targets+=(--test "$test_target")
     fi
   done <<< "$test_targets"
-fi
-
-if [[ "$test_shard" == "cargo-rest" ]]; then
-  cargo_test "${other_targets[@]}" -- --nocapture --test-threads 1
-  exit
 fi
 
 # These agent tests took about 7.5 minutes together in the baseline. Put them

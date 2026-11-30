@@ -20,10 +20,6 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
-      benchmark-shards:
-        description: "Compare the full suite with Cargo-target and balanced shards on one cluster configuration"
-        type: boolean
-        default: false
       ref:
         description: "Git ref to checkout"
         required: false
@@ -69,7 +65,7 @@ jobs:
 
   build-x86_64-unknown-linux-gnu:
     name: Build - x86_64-unknown-linux-gnu
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.repository == 'vectordotdev/vector' && !inputs.ref && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     needs: changes
     # Run this job even if `changes` job is skipped.
@@ -82,7 +78,7 @@ jobs:
        github.repository == 'vectordotdev/vector')
     env:
       DISABLE_MOLD: true
-    steps: &build_deb_steps
+    steps:
       - name: Checkout branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,18 +97,8 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.K8S_E2E_DEB_ARTIFACT || 'e2e-test-deb-package' }}
+          name: e2e-test-deb-package
           path: target/artifacts/*
-
-  benchmark-build-8core:
-    name: Build - x86_64-unknown-linux-gnu (8-core)
-    if: github.repository == 'vectordotdev/vector' && github.event_name == 'workflow_dispatch' && inputs.benchmark-shards
-    runs-on: ubuntu-24.04-8core
-    timeout-minutes: 45
-    env:
-      DISABLE_MOLD: true
-      K8S_E2E_DEB_ARTIFACT: e2e-test-deb-package-8core
-    steps: *build_deb_steps
 
   # GitHub Actions don't support `matrix` at the job-level `if:` condition.
   # We apply this workaround - compute `matrix` in a preceding job, and assign
@@ -134,7 +120,8 @@ jobs:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: set-matrix
         env:
-          BENCHMARK_SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.benchmark-shards }}
+          # An explicit checkout ref can predate the shard launcher.
+          SHARD_TESTS: ${{ !inputs.ref && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') }}
         with:
           script: |
             // Parameters.
@@ -161,23 +148,15 @@ jobs:
               // "crio",
             ]
 
-            if (process.env.BENCHMARK_SHARDS === "true") {
-              // Use one chart revision for all jobs in the comparison.
+            const shard_tests = process.env.SHARD_TESTS === "true";
+            if (shard_tests) {
+              // Use one chart revision for both shards of every pair.
               const { data: chartBranch } = await github.rest.repos.getBranch({
                 owner: "vectordotdev",
                 repo: "helm-charts",
                 branch: "develop",
               });
               core.setOutput("helm-ref", chartBranch.commit.sha);
-              core.setOutput("matrix", {
-                include: ["full", "cargo-agent", "cargo-rest", "balanced-1", "balanced-2"].map(test_shard => ({
-                  minikube_version: minikube_version[0],
-                  kubernetes_version: { version: kubernetes_version[0].version, role: "benchmark" },
-                  container_runtime: "docker",
-                  test_shard,
-                })),
-              });
-              return;
             }
 
             // Run all versions if triggered by the schedule. Otherwise run the required versions.
@@ -191,7 +170,7 @@ jobs:
                 role: e.is_essential ? "essential" : "extra",
               })),
               container_runtime,
-              test_shard: ["full"],
+              test_shard: shard_tests ? ["balanced-1", "balanced-2"] : ["full"],
             };
             core.setOutput('matrix', matrix)
       - name: Dump matrix context
@@ -296,7 +275,6 @@ jobs:
       - build-x86_64-unknown-linux-gnu
       - compute-k8s-test-plan
       - test-e2e-kubernetes
-      - benchmark-build-8core
     if: always() && (github.event_name != 'schedule' || github.repository == 'vectordotdev/vector')
     env:
       FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
