@@ -473,9 +473,6 @@ async fn run_shard(
     }
 }
 
-/// Sends each event to the shard of its group, in batches of up to `BATCH_EVENTS` events per shard.
-///
-/// Each shard's batch fills across input arrays, so its size doesn't depend on the shard count.
 async fn route(
     group_by: Vec<String>,
     shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
@@ -505,7 +502,6 @@ async fn route(
     }
 }
 
-/// Picks the shard of an event's group: all the events of a group get the same one.
 struct ShardPartitioner {
     hasher: RandomState,
     group_by: Vec<String>,
