@@ -7,6 +7,7 @@ use std::{
 };
 
 use lookup::{OwnedTargetPath, OwnedValuePath, PathPrefix, lookup_v2::OwnedSegment};
+use smallvec::SmallVec;
 use snafu::Snafu;
 use vrl::{
     compiler::{ProgramInfo, SecretTarget, Target, value::VrlValueConvert},
@@ -45,10 +46,11 @@ const METRIC_VALUE_FIELDS: [&str; 7] = [
     "sketch",
 ];
 
-/// Metrics aren't interested in paths that have a length longer than 3.
+/// How many segments to look at in a path to a metric field other than its value.
 ///
-/// The longest path is 2, and we need to check that a third segment doesn't exist as we don't want
-/// fields such as `.tags.host.thing`.
+/// The longest of these paths is `.tags.<name>`, and the third segment is checked so that paths
+/// such as `.tags.host.thing` are rejected. Paths into the value, such as
+/// `.distribution.samples[0].value`, aren't limited.
 const MAX_METRIC_PATH_DEPTH: usize = 3;
 
 /// How metric tags are exposed to and accepted from VRL or Lua.
@@ -363,6 +365,77 @@ fn set_metric_type(metric: &mut Metric, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Sets `.counter.value`, `.gauge.value`, or `.distribution.samples` on a metric of that type.
+///
+/// Converts the new value before changing anything, so a rejected write leaves the metric and the
+/// cache unchanged. The cache gets the converted value, so an integer reads back as a float, like
+/// the output.
+fn set_metric_value(
+    metric: &mut Metric,
+    cached: &mut Value,
+    path: &OwnedValuePath,
+    part: &str,
+    value: &Value,
+) -> Result<(), String> {
+    match (metric.value_mut(), part) {
+        (
+            MetricValue::Counter { value: current } | MetricValue::Gauge { value: current },
+            "value",
+        ) => {
+            let new_value = value.try_into_f64().map_err(|e| e.to_string())?;
+            *current = new_value;
+            cached.insert(path, metric_float_to_vrl_value(new_value));
+        }
+        (MetricValue::Distribution { samples, .. }, "samples") => {
+            let new_samples = value
+                .as_array()
+                .ok_or("distribution samples must be an array")?
+                .iter()
+                .map(sample_from_vrl_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            // Statistics add up the rates as a `u32`, so the total must fit too.
+            new_samples
+                .iter()
+                .try_fold(0_u32, |total, sample| total.checked_add(sample.rate))
+                .ok_or("the sample rates must add up to at most 4294967295")?;
+            cached.insert(
+                path,
+                Value::Array(new_samples.iter().map(sample_to_vrl_value).collect()),
+            );
+            *samples = new_samples;
+        }
+        _ => {
+            return Err(MetricPathError::InvalidPath {
+                path: &path.to_string(),
+                expected: VALID_METRIC_PATHS_SET,
+            }
+            .to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Parses a sample that VRL assigns, which must have exactly a `value` and a `rate`.
+///
+/// The rate must be an integer of at least 1. A rate of 0 would be skipped by statistics but
+/// written as `@inf` by the StatsD encoder.
+fn sample_from_vrl_value(value: &Value) -> Result<Sample, String> {
+    const EXPECTED: &str = "a sample must be an object with exactly the `value` and `rate` fields";
+    let sample = value.as_object().ok_or(EXPECTED)?;
+    let (Some(sample_value), Some(rate), 2) =
+        (sample.get("value"), sample.get("rate"), sample.len())
+    else {
+        return Err(EXPECTED.to_owned());
+    };
+    let value = sample_value.try_into_f64().map_err(|e| e.to_string())?;
+    let rate = rate
+        .as_integer()
+        .and_then(|rate| u32::try_from(rate).ok())
+        .filter(|rate| *rate > 0)
+        .ok_or("a sample rate must be an integer from 1 to 4294967295")?;
+    Ok(Sample { value, rate })
+}
+
 impl Target for VrlTarget {
     fn target_insert(&mut self, target_path: &OwnedTargetPath, value: Value) -> Result<(), String> {
         let path = &target_path.path;
@@ -436,6 +509,11 @@ impl Target for VrlTarget {
                                 let previous_field = metric_value_field(metric.value());
                                 set_metric_type(metric, &value)?;
                                 refresh_cached_metric_value(metric, metric_value, previous_field);
+                            }
+                            // Only the value of the current type can be set. Returns early so that
+                            // the raw value isn't cached below.
+                            [field, part] if *field == metric_value_field(metric.value()) => {
+                                return set_metric_value(metric, metric_value, path, part, &value);
                             }
                             _ => {
                                 return Err(MetricPathError::InvalidPath {
@@ -575,18 +653,11 @@ impl SecretTarget for VrlTarget {
     }
 }
 
-/// Retrieves a value from a the provided metric using the path.
-/// Currently the root path and the following paths are supported:
-/// - `name`
-/// - `namespace`
-/// - `interval_ms`
-/// - `timestamp`
-/// - `kind`
-/// - `tags`
-/// - `tags.<tagname>`
-/// - `type`
+/// Retrieves a value from the provided metric using the path.
 ///
-/// Any other paths result in a `MetricPathError::InvalidPath` being returned.
+/// Supports the root path, the metric's fields (`name`, `namespace`, `interval_ms`, `timestamp`,
+/// `kind`, `tags`, `tags.<tagname>`, and `type`), and paths into its value, under the fields listed
+/// in `METRIC_VALUE_FIELDS`.
 fn target_get_metric<'a>(
     path: &OwnedValuePath,
     value: &'a Value,
@@ -803,94 +874,115 @@ fn quantile_to_vrl_value(quantile: &Quantile) -> Value {
     .into()
 }
 
-/// Only summary statistics are exposed. The bins are an internal representation and shouldn't
-/// become part of the VRL interface.
-fn sketch_to_vrl_value(sketch: &MetricSketch) -> ObjectMap {
-    let MetricSketch::AgentDDSketch(sketch) = sketch;
-    ObjectMap::from([
-        ("count".into(), Value::from(i64::from(sketch.count()))),
-        (
-            "min".into(),
-            optional_metric_float_to_vrl_value(sketch.min()),
-        ),
-        (
-            "max".into(),
-            optional_metric_float_to_vrl_value(sketch.max()),
-        ),
-        (
-            "sum".into(),
-            optional_metric_float_to_vrl_value(sketch.sum()),
-        ),
-        (
-            "avg".into(),
-            optional_metric_float_to_vrl_value(sketch.avg()),
-        ),
-    ])
-}
-
 /// Converts a metric's value to the object VRL reads under the field for its type.
 fn metric_value_to_vrl_value(value: &MetricValue) -> Value {
-    let map: ObjectMap = match value {
+    metric_value_subfields_to_vrl_value(value, |_| true).into()
+}
+
+/// Converts the subfields of a metric's value that `wanted` accepts, and leaves out the rest.
+///
+/// Whole-value reads, such as `get!(.aggregated_histogram, ["count"])`, and subfield reads, such
+/// as `.aggregated_histogram.count`, both use this function, so they can't disagree on which
+/// subfields exist. Only wanted subfields are converted, so reading `count` doesn't convert the
+/// buckets. A missing subfield, like the sum of a histogram that doesn't have one, is left out.
+fn metric_value_subfields_to_vrl_value(
+    value: &MetricValue,
+    wanted: impl Fn(&str) -> bool,
+) -> ObjectMap {
+    let mut map = ObjectMap::new();
+    let wanted = &wanted;
+    match value {
         MetricValue::Counter { value } | MetricValue::Gauge { value } => {
-            ObjectMap::from([("value".into(), metric_float_to_vrl_value(*value))])
+            insert_if_wanted(&mut map, wanted, "value", || {
+                metric_float_to_vrl_value(*value)
+            });
         }
-        MetricValue::Set { values } => ObjectMap::from([(
-            "values".into(),
-            Value::Array(values.iter().map(|value| value.as_str().into()).collect()),
-        )]),
-        MetricValue::Distribution { samples, statistic } => ObjectMap::from([
-            (
-                "samples".into(),
-                Value::Array(samples.iter().map(sample_to_vrl_value).collect()),
-            ),
-            (
-                "statistic".into(),
+        MetricValue::Set { values } => {
+            insert_if_wanted(&mut map, wanted, "values", || {
+                Value::Array(values.iter().map(|value| value.as_str().into()).collect())
+            });
+        }
+        MetricValue::Distribution { samples, statistic } => {
+            insert_if_wanted(&mut map, wanted, "samples", || {
+                Value::Array(samples.iter().map(sample_to_vrl_value).collect())
+            });
+            insert_if_wanted(&mut map, wanted, "statistic", || {
                 match statistic {
                     StatisticKind::Histogram => "histogram",
                     StatisticKind::Summary => "summary",
                 }
-                .into(),
-            ),
-        ]),
+                .into()
+            });
+        }
         MetricValue::AggregatedHistogram {
             buckets,
             count,
             sum,
         } => {
-            let mut map = ObjectMap::from([
-                (
-                    "buckets".into(),
-                    Value::Array(buckets.iter().map(bucket_to_vrl_value).collect()),
-                ),
-                ("count".into(), metric_count_to_vrl_value(*count)),
-            ]);
-            // Like the JSON encoding, a missing sum is left out, so `exists` can tell it
-            // apart from a sum of zero.
+            insert_if_wanted(&mut map, wanted, "buckets", || {
+                Value::Array(buckets.iter().map(bucket_to_vrl_value).collect())
+            });
+            insert_if_wanted(&mut map, wanted, "count", || {
+                metric_count_to_vrl_value(*count)
+            });
+            // Like the JSON encoding, a missing sum is left out, so `exists` can tell it apart
+            // from a sum of zero.
             if let Some(sum) = sum {
-                map.insert("sum".into(), metric_float_to_vrl_value(*sum));
+                insert_if_wanted(&mut map, wanted, "sum", || metric_float_to_vrl_value(*sum));
             }
-            map
         }
         MetricValue::AggregatedSummary {
             quantiles,
             count,
             sum,
-        } => ObjectMap::from([
-            (
-                "quantiles".into(),
-                Value::Array(quantiles.iter().map(quantile_to_vrl_value).collect()),
-            ),
-            ("count".into(), metric_count_to_vrl_value(*count)),
-            ("sum".into(), metric_float_to_vrl_value(*sum)),
-        ]),
-        MetricValue::Sketch { sketch } => sketch_to_vrl_value(sketch),
-    };
-    map.into()
+        } => {
+            insert_if_wanted(&mut map, wanted, "quantiles", || {
+                Value::Array(quantiles.iter().map(quantile_to_vrl_value).collect())
+            });
+            insert_if_wanted(&mut map, wanted, "count", || {
+                metric_count_to_vrl_value(*count)
+            });
+            insert_if_wanted(&mut map, wanted, "sum", || metric_float_to_vrl_value(*sum));
+        }
+        // Only summary statistics are exposed. The bins are an internal representation and
+        // shouldn't become part of the VRL interface.
+        MetricValue::Sketch {
+            sketch: MetricSketch::AgentDDSketch(sketch),
+        } => {
+            insert_if_wanted(&mut map, wanted, "count", || {
+                Value::from(i64::from(sketch.count()))
+            });
+            insert_if_wanted(&mut map, wanted, "min", || {
+                optional_metric_float_to_vrl_value(sketch.min())
+            });
+            insert_if_wanted(&mut map, wanted, "max", || {
+                optional_metric_float_to_vrl_value(sketch.max())
+            });
+            insert_if_wanted(&mut map, wanted, "sum", || {
+                optional_metric_float_to_vrl_value(sketch.sum())
+            });
+            insert_if_wanted(&mut map, wanted, "avg", || {
+                optional_metric_float_to_vrl_value(sketch.avg())
+            });
+        }
+    }
+    map
 }
 
-/// Updates the cached value after a metric's type changed from `previous_field`.
-///
-/// The value is only cached when the program reads it, so nothing is added otherwise.
+/// Inserts a subfield if `wanted` accepts it. The value is only converted then.
+fn insert_if_wanted(
+    map: &mut ObjectMap,
+    wanted: &impl Fn(&str) -> bool,
+    subfield: &str,
+    convert: impl FnOnce() -> Value,
+) {
+    if wanted(subfield) {
+        map.insert(subfield.into(), convert());
+    }
+}
+
+/// Moves the cached value to the field of the new type after a metric's type changed from
+/// `previous_field`. Nothing is added if the value wasn't cached.
 fn refresh_cached_metric_value(metric: &Metric, cached: &mut Value, previous_field: &str) {
     if let Value::Object(map) = cached
         && map.remove(previous_field).is_some()
@@ -908,60 +1000,6 @@ fn is_metric_type_path(target_path: &OwnedTargetPath) -> bool {
         && matches!(target_path.path.segments.as_slice(), [OwnedSegment::Field(field)] if field.as_ref() == "type")
 }
 
-/// What a path reads from the value of the metric's current type.
-enum MetricValueRead {
-    /// The whole value, or a field that is cheap to get only by converting the whole value, such
-    /// as an array.
-    Full,
-    /// A scalar field next to an array, converted on its own. `None` if the field is missing,
-    /// like the sum of a histogram that doesn't have one.
-    Scalar(&'static str, Option<Value>),
-    /// A field that this type of value doesn't have, which reads as `null`.
-    Nothing,
-}
-
-/// Classifies what the path, such as `.aggregated_histogram.count`, reads from the value.
-fn metric_value_read(value: &MetricValue, path: &OwnedValuePath) -> MetricValueRead {
-    let Some(segment) = path.segments.get(1) else {
-        return MetricValueRead::Full;
-    };
-    let OwnedSegment::Field(key) = segment else {
-        return MetricValueRead::Nothing;
-    };
-    match (value, key.as_ref()) {
-        (MetricValue::Distribution { statistic, .. }, "statistic") => MetricValueRead::Scalar(
-            "statistic",
-            Some(
-                match statistic {
-                    StatisticKind::Histogram => "histogram",
-                    StatisticKind::Summary => "summary",
-                }
-                .into(),
-            ),
-        ),
-        (
-            MetricValue::AggregatedHistogram { count, .. }
-            | MetricValue::AggregatedSummary { count, .. },
-            "count",
-        ) => MetricValueRead::Scalar("count", Some(metric_count_to_vrl_value(*count))),
-        (MetricValue::AggregatedHistogram { sum, .. }, "sum") => {
-            MetricValueRead::Scalar("sum", sum.map(metric_float_to_vrl_value))
-        }
-        (MetricValue::AggregatedSummary { sum, .. }, "sum") => {
-            MetricValueRead::Scalar("sum", Some(metric_float_to_vrl_value(*sum)))
-        }
-        (MetricValue::Counter { .. } | MetricValue::Gauge { .. }, "value")
-        | (MetricValue::Set { .. }, "values")
-        | (MetricValue::Distribution { .. }, "samples")
-        | (MetricValue::AggregatedHistogram { .. }, "buckets")
-        | (MetricValue::AggregatedSummary { .. }, "quantiles")
-        | (MetricValue::Sketch { .. }, "count" | "min" | "max" | "sum" | "avg") => {
-            MetricValueRead::Full
-        }
-        _ => MetricValueRead::Nothing,
-    }
-}
-
 /// pre-compute the `Value` structure of the metric.
 ///
 /// This structure is partially populated based on the fields accessed by
@@ -969,7 +1007,7 @@ fn metric_value_read(value: &MetricValue, path: &OwnedValuePath) -> MetricValueR
 fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: MetricTagMode) -> Value {
     let mut name = MetricProperty::new("name", |metric| Some(metric.name().to_owned().into()));
     let mut kind = MetricProperty::new("kind", |metric| Some(metric.kind().into()));
-    let mut type_ = MetricProperty::new("type", |metric| Some(metric.value().clone().into()));
+    let mut type_ = MetricProperty::new("type", |metric| Some(metric.value().as_name().into()));
     let mut namespace = MetricProperty::new("namespace", |metric| {
         metric.namespace().map(String::from).map(Into::into)
     });
@@ -994,10 +1032,10 @@ fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: Metric
         metric.value(),
         MetricValue::Counter { .. } | MetricValue::Gauge { .. }
     ) && info.target_assignments.iter().any(is_metric_type_path);
-    // Whether the program reads the whole value, or only some of its scalar fields.
+    // Whether the program reads the whole value, or only some of its subfields, such as `count`
+    // for `.aggregated_histogram.count`.
     let mut value_full = false;
-    let mut value_partial = false;
-    let mut value_scalars = ObjectMap::new();
+    let mut value_subfields: SmallVec<[&str; 4]> = SmallVec::new();
 
     for target_path in &info.target_queries {
         // Metadata paths, such as `%distribution`, don't read the event.
@@ -1035,15 +1073,17 @@ fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: Metric
             // read as `null`, so they don't, unless the type can be converted to them.
             if METRIC_VALUE_FIELDS.contains(&field.as_ref()) {
                 if field.as_ref() == value_field {
-                    match metric_value_read(metric.value(), &target_path.path) {
-                        MetricValueRead::Full => value_full = true,
-                        MetricValueRead::Scalar(key, scalar) => {
-                            value_partial = true;
-                            if let Some(scalar) = scalar {
-                                value_scalars.insert(key.into(), scalar);
+                    match target_path.path.segments.get(1) {
+                        None => value_full = true,
+                        // Each subfield is recorded once, however many paths read it, such
+                        // as several `.distribution.samples[i]`.
+                        Some(OwnedSegment::Field(subfield)) => {
+                            if !value_subfields.contains(&subfield.as_ref()) {
+                                value_subfields.push(subfield.as_ref());
                             }
                         }
-                        MetricValueRead::Nothing => {}
+                        // An index, such as `.distribution[0]`, reads as `null`.
+                        Some(_) => {}
                     }
                 } else if convertible && matches!(field.as_ref(), "counter" | "gauge") {
                     value_full = true;
@@ -1071,8 +1111,14 @@ fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: Metric
             value_field.into(),
             metric_value_to_vrl_value(metric.value()),
         );
-    } else if value_partial {
-        map.insert(value_field.into(), value_scalars.into());
+    } else if !value_subfields.is_empty() {
+        // Subfields that this type doesn't have, such as `.distribution.buckets`, convert nothing.
+        let subfields = metric_value_subfields_to_vrl_value(metric.value(), |subfield| {
+            value_subfields.contains(&subfield)
+        });
+        if !subfields.is_empty() {
+            map.insert(value_field.into(), subfields.into());
+        }
     }
 
     map.into()
@@ -1825,12 +1871,17 @@ mod test {
         );
     }
 
+    /// A program that sets `.type` and reads the value of either type afterwards.
     fn type_program_info() -> ProgramInfo {
         ProgramInfo {
             fallible: false,
             abortable: false,
-            target_queries: vec![OwnedTargetPath::event(owned_value_path!("type"))],
-            target_assignments: vec![],
+            target_queries: vec![
+                OwnedTargetPath::event(owned_value_path!("type")),
+                OwnedTargetPath::event(owned_value_path!("counter", "value")),
+                OwnedTargetPath::event(owned_value_path!("gauge", "value")),
+            ],
+            target_assignments: vec![OwnedTargetPath::event(owned_value_path!("type"))],
         }
     }
 
@@ -1884,10 +1935,14 @@ mod test {
                 let (target, result) = set_type(metric, new_type.into());
                 assert_eq!(result, Ok(()));
 
-                // Later reads in the same program see the new type.
+                // Later reads in the same program see the new type, with the value under it.
                 assert_eq!(
                     target.target_get(&OwnedTargetPath::event(owned_value_path!("type"))),
                     Ok(Some(&Value::from(new_type)))
+                );
+                assert_eq!(
+                    get(&target, owned_value_path!(new_type, "value")),
+                    Some(Value::from(4.5))
                 );
 
                 let metric = into_metric(target);
@@ -1919,6 +1974,11 @@ mod test {
                 target.target_get(&OwnedTargetPath::event(owned_value_path!("type"))),
                 Ok(Some(&Value::from("gauge"))),
                 "{new_type:?} should leave `.type` reading the original type"
+            );
+            assert_eq!(
+                get(&target, owned_value_path!("gauge", "value")),
+                Some(Value::from(1.0)),
+                "{new_type:?} should leave the value readable under the original type"
             );
             assert_eq!(
                 into_metric(target).value(),
@@ -2493,12 +2553,15 @@ mod test {
             .cloned()
     }
 
-    #[test]
-    fn metric_value_read_by_type() {
+    /// One metric of each type, with the VRL field for its value and the expected object.
+    ///
+    /// The expected objects are written by hand rather than built by the conversion code, so tests
+    /// catch a subfield that is missing or converted incorrectly.
+    fn metric_value_cases() -> Vec<(MetricValue, &'static str, Value)> {
         let mut sketch = AgentDDSketch::with_agent_defaults();
         sketch.insert_many(&[1.0, 3.0]);
 
-        let cases = [
+        vec![
             (
                 MetricValue::Counter { value: 1.5 },
                 "counter",
@@ -2575,10 +2638,16 @@ mod test {
                     "avg" => sketch.avg().unwrap(),
                 }),
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn metric_value_read_by_type() {
+        let cases = metric_value_cases();
+        let fields: Vec<_> = cases.iter().map(|(_, field, _)| *field).collect();
 
         for (value, field, expected) in cases {
-            let queries: Vec<_> = METRIC_VALUE_FIELDS
+            let queries: Vec<_> = fields
                 .iter()
                 .map(|field| OwnedTargetPath::event(owned_value_path!(*field)))
                 .collect();
@@ -2591,9 +2660,81 @@ mod test {
             );
 
             // The fields for other types are missing, so they read as `null`.
-            for other in METRIC_VALUE_FIELDS.iter().filter(|other| **other != field) {
+            for other in fields.iter().filter(|other| **other != field) {
                 assert_eq!(get(&target, owned_value_path!(*other)), None, "{field}");
             }
+        }
+    }
+
+    #[test]
+    fn metric_value_direct_and_dynamic_reads_match() {
+        // Each read runs in its own program. In one program, `get!(., ...)` would prepare the
+        // whole event and hide a subfield that the direct path misses.
+        for (value, field, expected) in metric_value_cases() {
+            let Value::Object(expected) = expected else {
+                panic!("expected an object for {field}");
+            };
+            for (subfield, expected) in expected {
+                for source in [
+                    format!(".{field}.{subfield}"),
+                    format!(r#"get!(.{field}, ["{subfield}"])"#),
+                    format!(r#"get!(., ["{field}", "{subfield}"])"#),
+                ] {
+                    let (_, result) = run_metric_program(value.clone(), &source);
+                    assert_eq!(result, expected, "{source}");
+                }
+                let source = format!("exists(.{field}.{subfield})");
+                let (_, result) = run_metric_program(value.clone(), &source);
+                assert_eq!(result, Value::from(true), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn metric_value_empty_sketch_statistics_are_null() {
+        // Unlike a missing histogram sum, the statistics of an empty sketch are present but
+        // `null`.
+        let empty = MetricValue::Sketch {
+            sketch: MetricSketch::AgentDDSketch(AgentDDSketch::with_agent_defaults()),
+        };
+        let (_, result) = run_metric_program(empty.clone(), ".sketch.min");
+        assert_eq!(result, Value::Null);
+        let (_, result) = run_metric_program(empty, "exists(.sketch.min)");
+        assert_eq!(result, Value::from(true));
+    }
+
+    #[test]
+    fn metric_value_merges_reads_of_the_same_array() {
+        let indexed = [
+            OwnedTargetPath::event(owned_value_path!("distribution", "samples", 0, "value")),
+            OwnedTargetPath::event(owned_value_path!("distribution", "samples", 1, "rate")),
+        ];
+        let whole = OwnedTargetPath::event(owned_value_path!("distribution"));
+
+        // Only the indexed reads: only the samples are prepared.
+        let target = metric_target_with_queries(distribution_with_samples(), &indexed);
+        let cached = cached_field(&target, "distribution").unwrap();
+        assert_eq!(
+            cached.get(&owned_value_path!("statistic")),
+            None,
+            "{cached:?}"
+        );
+        assert_eq!(
+            get(
+                &target,
+                owned_value_path!("distribution", "samples", 1, "rate")
+            ),
+            Some(Value::from(1))
+        );
+
+        // Mixed with a read of the whole value, in either order.
+        let full = metric_value_to_vrl_value(&distribution_with_samples());
+        for queries in [
+            vec![indexed[0].clone(), indexed[1].clone(), whole.clone()],
+            vec![whole, indexed[0].clone(), indexed[1].clone()],
+        ] {
+            let target = metric_target_with_queries(distribution_with_samples(), &queries);
+            assert_eq!(cached_field(&target, "distribution"), Some(full.clone()));
         }
     }
 
@@ -2678,35 +2819,6 @@ mod test {
     }
 
     #[test]
-    fn metric_value_read_root_includes_value() {
-        let target = metric_target_with_queries(
-            MetricValue::Counter { value: 1.0 },
-            &[OwnedTargetPath::event_root()],
-        );
-        let root = target
-            .target_get(&OwnedTargetPath::event_root())
-            .unwrap()
-            .cloned()
-            .unwrap();
-        assert_eq!(
-            root.get(&owned_value_path!("counter")).cloned(),
-            Some(Value::from(objectmap! { "value" => 1.0 }))
-        );
-    }
-
-    #[test]
-    fn metric_value_not_computed_unless_read() {
-        let target = metric_target_with_queries(
-            MetricValue::Counter { value: 1.0 },
-            &[OwnedTargetPath::event(owned_value_path!("name"))],
-        );
-        let VrlTarget::Metric { value, .. } = &target else {
-            panic!("must be a metric");
-        };
-        assert_eq!(value.get(&owned_value_path!("counter")), None);
-    }
-
-    #[test]
     fn metric_value_not_computed_for_other_types() {
         // `exists(.gauge)` on a large distribution shouldn't convert every sample.
         let target = metric_target_with_queries(
@@ -2759,7 +2871,7 @@ mod test {
             .cloned()
     }
 
-    fn big_distribution() -> MetricValue {
+    fn distribution_with_samples() -> MetricValue {
         MetricValue::Distribution {
             samples: crate::samples![1.0 => 1, 2.0 => 1, 3.0 => 1],
             statistic: StatisticKind::Histogram,
@@ -2806,19 +2918,10 @@ mod test {
             r#"get!(.tags, ["region"])"#,
             r#"tags = .tags; get!(tags, ["region"])"#,
         ] {
-            let (target, result) = run_metric_program(big_distribution(), source);
+            let (target, result) = run_metric_program(distribution_with_samples(), source);
             assert_eq!(result, Value::from("eu"), "{source}");
             assert_eq!(cached_field(&target, "distribution"), None, "{source}");
         }
-    }
-
-    #[test]
-    fn metric_value_runtime_missing_array_skips_value() {
-        // A distribution has no `buckets`, so nothing needs to be converted.
-        let (target, result) =
-            run_metric_program(big_distribution(), "exists(.distribution.buckets)");
-        assert_eq!(result, Value::from(false));
-        assert_eq!(cached_field(&target, "distribution"), None);
     }
 
     #[test]
@@ -2826,7 +2929,7 @@ mod test {
         // Unnesting a local copy of the tags reads only the tags, so the rows don't carry the
         // samples.
         let (target, result) = run_metric_program_with_tags(
-            big_distribution(),
+            distribution_with_samples(),
             metric_tags!("region" => "eu", "region" => "us"),
             MetricTagMode::Full,
             r#"tag_view = {"tags": .tags}; unnest!(tag_view.tags.region)"#,
@@ -2856,7 +2959,7 @@ mod test {
         );
 
         let (_, result) = run_metric_program(
-            big_distribution(),
+            distribution_with_samples(),
             "rows = unnest!(.distribution.samples); [rows[0].name, rows[0].type, rows[0].distribution.samples.value]",
         );
         assert_eq!(
@@ -2872,12 +2975,13 @@ mod test {
     #[test]
     fn metric_value_runtime_reads_only_what_the_program_reads() {
         // Only a metadata field: the samples aren't converted.
-        let (target, result) = run_metric_program(big_distribution(), r#".name == "m""#);
+        let (target, result) = run_metric_program(distribution_with_samples(), r#".name == "m""#);
         assert_eq!(result, Value::from(true));
         assert_eq!(cached_field(&target, "distribution"), None);
 
         // A metadata path with the same name as a value field.
-        let (target, result) = run_metric_program(big_distribution(), "exists(%distribution)");
+        let (target, result) =
+            run_metric_program(distribution_with_samples(), "exists(%distribution)");
         assert_eq!(result, Value::from(false));
         assert_eq!(cached_field(&target, "distribution"), None);
 
@@ -2898,7 +3002,7 @@ mod test {
 
         // A field that the type doesn't have: nothing is converted.
         let (target, result) =
-            run_metric_program(big_distribution(), "exists(.distribution.count)");
+            run_metric_program(distribution_with_samples(), "exists(.distribution.buckets)");
         assert_eq!(result, Value::from(false));
         assert_eq!(cached_field(&target, "distribution"), None);
 
@@ -2916,7 +3020,7 @@ mod test {
 
         // Reading `.` includes the value.
         let (_, result) = run_metric_program(
-            big_distribution(),
+            distribution_with_samples(),
             r#"contains(encode_json(.), "\"samples\"")"#,
         );
         assert_eq!(result, Value::from(true));
@@ -2930,7 +3034,7 @@ mod test {
     #[test]
     fn metric_value_scalar_reads_skip_arrays() {
         let target = metric_target_with_queries(
-            big_distribution(),
+            distribution_with_samples(),
             &[OwnedTargetPath::event(owned_value_path!(
                 "distribution",
                 "statistic"
@@ -2961,9 +3065,9 @@ mod test {
             Some(Value::from(5))
         );
 
-        // Reading an array as well converts the whole value.
+        // Reading the samples as well converts them next to the statistic.
         let target = metric_target_with_queries(
-            big_distribution(),
+            distribution_with_samples(),
             &[
                 OwnedTargetPath::event(owned_value_path!("distribution", "statistic")),
                 OwnedTargetPath::event(owned_value_path!("distribution", "samples")),
@@ -3027,29 +3131,268 @@ mod test {
     }
 
     #[test]
-    fn metric_value_write_still_rejected() {
-        let mut target = metric_target_with_queries(
-            MetricValue::Gauge { value: 1.0 },
-            &[OwnedTargetPath::event(owned_value_path!("gauge"))],
+    fn metric_value_write_sets_counter_value() {
+        // A negative value on an incremental counter: the metric changes, the next read sees the
+        // new float, and the kind is kept.
+        let metric = Metric::new(
+            "m",
+            MetricKind::Incremental,
+            MetricValue::Counter { value: 1.0 },
+        );
+        let mut target = VrlTarget::new(
+            Event::Metric(metric),
+            &type_program_info(),
+            MetricTagMode::Single,
         );
 
         target
             .target_insert(
-                &OwnedTargetPath::event(owned_value_path!("gauge", "value")),
-                2.0.into(),
+                &OwnedTargetPath::event(owned_value_path!("counter", "value")),
+                Value::from(-2.5),
             )
-            .unwrap_err();
-        target
-            .target_remove(&OwnedTargetPath::event(owned_value_path!("gauge")), false)
-            .unwrap_err();
+            .unwrap();
 
         assert_eq!(
-            get(&target, owned_value_path!("gauge", "value")),
-            Some(Value::from(1.0))
+            get(&target, owned_value_path!("counter", "value")),
+            Some(Value::from(-2.5))
         );
-        let VrlTarget::Metric { metric, .. } = &target else {
-            panic!("must be a metric");
+        let metric = into_metric(target);
+        assert_eq!(metric.value(), &MetricValue::Counter { value: -2.5 });
+        assert_eq!(metric.kind(), MetricKind::Incremental);
+    }
+
+    #[test]
+    fn metric_value_rejected_writes_keep_value() {
+        // Each write is checked before anything changes, so a rejected write leaves both the
+        // cached value and the metric as they were.
+        let mut target = metric_target_with_queries(
+            MetricValue::Gauge { value: 1.0 },
+            &[OwnedTargetPath::event(owned_value_path!("gauge"))],
+        );
+        for (path, value) in [
+            (owned_value_path!("gauge", "value"), Value::from("high")),
+            (
+                owned_value_path!("gauge"),
+                Value::from(objectmap! { "value" => 2.0 }),
+            ),
+            (owned_value_path!("gauge", "other"), Value::from(2.0)),
+            (owned_value_path!("counter", "value"), Value::from(2.0)),
+        ] {
+            target
+                .target_insert(&OwnedTargetPath::event(path.clone()), value)
+                .expect_err(&path.to_string());
+        }
+        for path in [
+            owned_value_path!("gauge"),
+            owned_value_path!("gauge", "value"),
+        ] {
+            target
+                .target_remove(&OwnedTargetPath::event(path.clone()), false)
+                .expect_err(&path.to_string());
+        }
+
+        assert_eq!(
+            get(&target, owned_value_path!("gauge")),
+            Some(Value::from(objectmap! { "value" => 1.0 }))
+        );
+        // Writing another type's field doesn't add it to the cache either.
+        assert_eq!(get(&target, owned_value_path!("counter")), None);
+        assert_eq!(
+            into_metric(target).value(),
+            &MetricValue::Gauge { value: 1.0 }
+        );
+
+        // Other types have no writable `value`, and histogram buckets stay read-only. Each input is
+        // valid for its path, so the write is rejected because of the path rather than the shape of
+        // the value.
+        let histogram = MetricValue::AggregatedHistogram {
+            buckets: crate::buckets![1.0 => 1],
+            count: 1,
+            sum: None,
         };
-        assert_eq!(metric.value(), &MetricValue::Gauge { value: 1.0 });
+        for (value, path, new_value) in [
+            (
+                distribution_with_samples(),
+                owned_value_path!("distribution", "value"),
+                Value::from(1.0),
+            ),
+            (
+                histogram,
+                owned_value_path!("aggregated_histogram", "buckets"),
+                Value::from(vec![Value::from(
+                    objectmap! { "upper_limit" => 2.0, "count" => 1 },
+                )]),
+            ),
+        ] {
+            let mut target = metric_target_with_queries(value.clone(), &[]);
+            target
+                .target_insert(&OwnedTargetPath::event(path.clone()), new_value)
+                .expect_err(&path.to_string());
+            assert_eq!(into_metric(target).value(), &value);
+        }
+    }
+
+    #[test]
+    fn metric_value_write_and_type_conversion() {
+        let new_target = || {
+            let metric = Metric::new("m", MetricKind::Absolute, MetricValue::Gauge { value: 1.0 });
+            VrlTarget::new(
+                Event::Metric(metric),
+                &type_program_info(),
+                MetricTagMode::Single,
+            )
+        };
+        let insert = |target: &mut VrlTarget, path: OwnedValuePath, value: Value| {
+            target.target_insert(&OwnedTargetPath::event(path), value)
+        };
+
+        // Written before converting: the counter carries the new value.
+        let mut target = new_target();
+        insert(&mut target, owned_value_path!("gauge", "value"), 5.0.into()).unwrap();
+        insert(&mut target, owned_value_path!("type"), "counter".into()).unwrap();
+        assert_eq!(
+            get(&target, owned_value_path!("counter", "value")),
+            Some(Value::from(5.0))
+        );
+        assert_eq!(get(&target, owned_value_path!("gauge")), None);
+        assert_eq!(
+            into_metric(target).value(),
+            &MetricValue::Counter { value: 5.0 }
+        );
+
+        // Converted before writing: the check uses the type at the time of the write, so
+        // `.counter.value` is writable and `.gauge.value` no longer is.
+        let mut target = new_target();
+        insert(&mut target, owned_value_path!("type"), "counter".into()).unwrap();
+        insert(
+            &mut target,
+            owned_value_path!("counter", "value"),
+            5.0.into(),
+        )
+        .unwrap();
+        insert(&mut target, owned_value_path!("gauge", "value"), 6.0.into()).unwrap_err();
+        assert_eq!(
+            get(&target, owned_value_path!("counter", "value")),
+            Some(Value::from(5.0))
+        );
+        assert_eq!(get(&target, owned_value_path!("gauge")), None);
+        assert_eq!(
+            into_metric(target).value(),
+            &MetricValue::Counter { value: 5.0 }
+        );
+    }
+
+    fn sample(value: impl Into<Value>, rate: impl Into<Value>) -> Value {
+        Value::from(objectmap! { "value" => value.into(), "rate" => rate.into() })
+    }
+
+    #[test]
+    fn metric_value_write_replaces_distribution_samples() {
+        let mut target = metric_target_with_queries(
+            MetricValue::Distribution {
+                samples: crate::samples![1.0 => 1],
+                statistic: StatisticKind::Summary,
+            },
+            &[
+                OwnedTargetPath::event(owned_value_path!("distribution", "samples")),
+                OwnedTargetPath::event(owned_value_path!("distribution", "statistic")),
+            ],
+        );
+        let samples = OwnedTargetPath::event(owned_value_path!("distribution", "samples"));
+
+        // An integer value reads back as a float, and rates that add up to exactly the largest
+        // total are accepted.
+        target
+            .target_insert(
+                &samples,
+                Value::from(vec![sample(2, 1), sample(4.5, i64::from(u32::MAX - 1))]),
+            )
+            .unwrap();
+        assert_eq!(
+            get(&target, owned_value_path!("distribution", "samples")),
+            Some(Value::from(vec![
+                sample(2.0, 1),
+                sample(4.5, i64::from(u32::MAX - 1))
+            ]))
+        );
+
+        // An empty array removes the samples and keeps the statistic.
+        target
+            .target_insert(&samples, Value::from(Vec::<Value>::new()))
+            .unwrap();
+        assert_eq!(
+            get(&target, owned_value_path!("distribution", "samples")),
+            Some(Value::from(Vec::<Value>::new()))
+        );
+        assert_eq!(
+            get(&target, owned_value_path!("distribution", "statistic")),
+            Some(Value::from("summary"))
+        );
+        assert_eq!(
+            into_metric(target).value(),
+            &MetricValue::Distribution {
+                samples: vec![],
+                statistic: StatisticKind::Summary,
+            }
+        );
+    }
+
+    #[test]
+    fn metric_value_rejected_samples_keep_value() {
+        // The first sample is valid and the second isn't, so a write that replaces samples while
+        // parsing them would change the value.
+        let mut target = metric_target_with_queries(
+            distribution_with_samples(),
+            &[OwnedTargetPath::event(owned_value_path!("distribution"))],
+        );
+        let cached = get(&target, owned_value_path!("distribution"));
+        let samples = OwnedTargetPath::event(owned_value_path!("distribution", "samples"));
+        for invalid in [
+            Value::from(2.0),
+            Value::from(objectmap! { "value" => 2.0 }),
+            Value::from(objectmap! { "rate" => 1 }),
+            Value::from(objectmap! { "value" => 2.0, "rate" => 1, "extra" => 1 }),
+            sample("high", 1),
+            sample(2.0, 1.0),
+            sample(2.0, 0),
+            sample(2.0, -1),
+            sample(2.0, i64::from(u32::MAX) + 1),
+            // Valid on its own, but the rates of both samples add up to more than a `u32`.
+            sample(2.0, i64::from(u32::MAX)),
+        ] {
+            target
+                .target_insert(&samples, Value::from(vec![sample(1.5, 1), invalid.clone()]))
+                .expect_err(&format!("{invalid:?}"));
+        }
+        target
+            .target_insert(&samples, Value::from(2.0))
+            .expect_err("not an array");
+
+        // Only the whole array can be replaced. Each input is valid for its path, so the write is
+        // rejected because of the path rather than the shape of the value.
+        for (path, value) in [
+            (
+                owned_value_path!("distribution", "samples", 0, "value"),
+                Value::from(1.0),
+            ),
+            (
+                owned_value_path!("distribution", "statistic"),
+                Value::from("summary"),
+            ),
+            (
+                owned_value_path!("distribution"),
+                Value::from(objectmap! {
+                    "samples" => vec![sample(1.5, 1)],
+                    "statistic" => "summary",
+                }),
+            ),
+        ] {
+            target
+                .target_insert(&OwnedTargetPath::event(path.clone()), value)
+                .expect_err(&path.to_string());
+        }
+
+        assert_eq!(get(&target, owned_value_path!("distribution")), cached);
+        assert_eq!(into_metric(target).value(), &distribution_with_samples());
     }
 }
