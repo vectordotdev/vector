@@ -799,7 +799,8 @@ impl Source {
                 ..Default::default()
             },
         )
-        .backoff(watcher::DefaultBackoff::default());
+        .backoff(watcher::DefaultBackoff::default())
+        .modify(pod_metadata_annotator::trim_pod);
 
         let pod_store_w = reflector::store::Writer::default();
         let pod_state = pod_store_w.as_reader();
