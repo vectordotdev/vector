@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -57,6 +58,9 @@ pub enum ValidationMode {
     ///
     /// This mode does not treat specification violations as errors, allowing the decoder
     /// to accept messages from sources that don't strictly follow the GELF spec.
+    /// Spec'd numeric fields (`level`, `line`, `timestamp`) sent as JSON strings with
+    /// numeric values (e.g. `"level": "6"`) are coerced to numbers, like the Graylog server.
+    /// Duplicate JSON keys are accepted, the last value winning.
     Relaxed,
 }
 
@@ -284,6 +288,49 @@ struct GelfMessage {
     additional_fields: Option<HashMap<String, serde_json::Value>>,
 }
 
+impl GelfMessage {
+    fn from_frame(
+        buffer: &[u8],
+        lossy: bool,
+        validation: ValidationMode,
+    ) -> Result<Self, serde_json::Error> {
+        let direct: Result<Self, _> = deserialize_json(buffer, lossy);
+        if validation == ValidationMode::Strict {
+            return direct;
+        }
+        direct.or_else(|_| {
+            let mut value: serde_json::Value = deserialize_json(buffer, lossy)?;
+            if let serde_json::Value::Object(fields) = &mut value {
+                coerce_numeric_string_fields(fields);
+            }
+            serde_json::from_value(value)
+        })
+    }
+}
+
+fn deserialize_json<T: serde::de::DeserializeOwned>(
+    buffer: &[u8],
+    lossy: bool,
+) -> Result<T, serde_json::Error> {
+    if lossy {
+        serde_json::from_str(&String::from_utf8_lossy(buffer))
+    } else {
+        serde_json::from_slice(buffer)
+    }
+}
+
+/// Only the spec'd numeric fields, as the Graylog server does; additional fields are
+/// left untouched.
+fn coerce_numeric_string_fields(fields: &mut serde_json::Map<String, serde_json::Value>) {
+    for field in [LEVEL, LINE, TIMESTAMP] {
+        if let Some(serde_json::Value::String(value)) = fields.get(field)
+            && let Ok(number) = serde_json::Number::from_str(value)
+        {
+            fields.insert(field.to_owned(), serde_json::Value::Number(number));
+        }
+    }
+}
+
 impl Deserializer for GelfDeserializer {
     fn parse(
         &self,
@@ -303,11 +350,7 @@ impl Deserializer for GelfDeserializer {
             },
         };
 
-        let parsed: GelfMessage = if self.lossy {
-            serde_json::from_str(&String::from_utf8_lossy(&bytes))
-        } else {
-            serde_json::from_slice(&bytes)
-        }?;
+        let parsed = GelfMessage::from_frame(&bytes, self.lossy, self.validation)?;
         let event = self.message_to_event(&parsed)?;
 
         Ok(smallvec![event])
@@ -488,6 +531,14 @@ mod tests {
             SHORT_MESSAGE: "foobar",
             LEVEL: "baz",
         }));
+
+        //  level is a numeric string, which only relaxed mode coerces
+        validate_err(&json!({
+            HOST: "example.org",
+            VERSION: "1.1",
+            SHORT_MESSAGE: "foobar",
+            LEVEL: "6",
+        }));
     }
 
     /// Validates the relaxed validation mode
@@ -661,6 +712,91 @@ mod tests {
         assert!(
             error.to_string().contains("expected value"),
             "unexpected error: {error}"
+        );
+    }
+
+    /// Validates the relaxed validation mode coerces numeric strings for numeric fields.
+    #[test]
+    fn gelf_deserialize_relaxed_numeric_strings() {
+        // level/line/timestamp are sent as JSON strings holding numeric values
+        let input = json!({
+            VERSION: "1.1",
+            HOST: "example.org",
+            SHORT_MESSAGE: "A short message that helps you identify what is going on",
+            TIMESTAMP: "1385053862.3072",
+            LEVEL: "6",
+            LINE: "42.5",
+            "_pid": "123",
+        });
+
+        let events = deserialize_gelf_input(
+            &input,
+            GelfDeserializerOptions {
+                validation: ValidationMode::Relaxed,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(events.len(), 1);
+
+        let log = events[0].as_log();
+
+        let dt = DateTime::from_timestamp(1_385_053_862, 307_200_000).expect("invalid timestamp");
+        assert_eq!(log.get(event_path!(TIMESTAMP)), Some(&Value::Timestamp(dt)));
+        assert_eq!(log.get(event_path!(LEVEL)), Some(&Value::Integer(6)));
+        assert_eq!(
+            log.get(event_path!(LINE)),
+            Some(&Value::Float(ordered_float::NotNan::new(42.5).unwrap()))
+        );
+
+        // additional fields are not coerced and keep their string values
+        assert_eq!(
+            log.get(event_path!("_pid")),
+            Some(&Value::from_static_str("123"))
+        );
+
+        // non-numeric strings are not coerced and still fail
+        assert!(
+            deserialize_gelf_input(
+                &json!({
+                    VERSION: "1.1",
+                    HOST: "example.org",
+                    SHORT_MESSAGE: "foobar",
+                    LEVEL: "baz",
+                }),
+                GelfDeserializerOptions {
+                    validation: ValidationMode::Relaxed,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+    }
+
+    /// Validates that only relaxed mode accepts duplicate JSON keys, keeping the last value.
+    #[test]
+    fn gelf_deserialize_duplicate_keys() {
+        let buffer = Bytes::from_static(
+            br#"{"version":"1.1","host":"example.org","short_message":"foobar","level":1,"level":2}"#,
+        );
+
+        let strict = GelfDeserializerConfig::new(GelfDeserializerOptions {
+            validation: ValidationMode::Strict,
+            ..Default::default()
+        })
+        .build();
+        assert!(strict.parse(buffer.clone(), LogNamespace::Legacy).is_err());
+
+        let relaxed = GelfDeserializerConfig::new(GelfDeserializerOptions {
+            validation: ValidationMode::Relaxed,
+            ..Default::default()
+        })
+        .build();
+        let events = relaxed.parse(buffer, LogNamespace::Legacy).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].as_log().get(event_path!(LEVEL)),
+            Some(&Value::Integer(2))
         );
     }
 }
