@@ -8,7 +8,7 @@ use std::{
 use vector_lib::internal_event::emit;
 
 use async_stream::stream;
-use futures::{Stream, StreamExt, TryFutureExt as _, TryStreamExt as _, future, stream};
+use futures::{Stream, StreamExt, stream};
 use indexmap::IndexMap;
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_stream::wrappers::ReceiverStream;
@@ -490,24 +490,17 @@ async fn route(
         NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
         NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
     );
-    let senders = &shard_senders;
+    let mut batches =
+        PartitionedBatcher::new(input, partitioner, max_batch_delay, move |_: &usize| {
+            settings.as_item_size_config(|_: &Event| 1)
+        });
 
-    // Fails only if a shard stopped after the output stream was dropped.
-    _ = PartitionedBatcher::new(input, partitioner, max_batch_delay, move |_: &usize| {
-        settings.as_item_size_config(|_: &Event| 1)
-    })
-    .map(|Ok(item)| item)
-    .ready_chunks(senders.len())
-    .map(Ok)
-    .try_for_each(|ready| {
-        future::try_join_all(
-            ready
-                .into_iter()
-                .map(|(shard, batch)| senders[shard].send(batch)),
-        )
-        .map_ok(drop)
-    })
-    .await;
+    while let Some(Ok((shard, batch))) = batches.next().await {
+        // Fails only if a shard stopped after the output stream was dropped.
+        if shard_senders[shard].send(batch).await.is_err() {
+            return;
+        }
+    }
 }
 
 struct ShardPartitioner {
