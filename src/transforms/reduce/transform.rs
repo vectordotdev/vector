@@ -8,13 +8,17 @@ use std::{
 use vector_lib::internal_event::emit;
 
 use async_stream::stream;
-use futures::{FutureExt as _, Stream, StreamExt, future, stream};
+use futures::{Stream, StreamExt, stream};
 use indexmap::IndexMap;
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_stream::wrappers::ReceiverStream;
 use vector_lib::{
     cpu_time::SpawnTimedExt,
-    stream::expiration_map::{Emitter, map_with_expiration},
+    partition::Partitioner,
+    stream::{
+        BatcherSettings, PartitionedBatcher,
+        expiration_map::{Emitter, map_with_expiration},
+    },
 };
 use vector_vrl_metrics::MetricsStorage;
 use vrl::{
@@ -367,12 +371,12 @@ const SHARD_QUEUE_BATCHES: usize = 4;
 /// output. It bounds each shard queue to `SHARD_QUEUE_BATCHES * BATCH_EVENTS` events.
 pub const BATCH_EVENTS: usize = 100;
 
-/// The longest the router keeps an event in a partial batch while its input stays ready.
+/// The longest the router keeps an event in a partial batch before sending it to its shard.
 ///
-/// The router sends every partial batch as soon as its input has nothing ready. Under sustained
-/// load the input may never pause, so this bounds the wait of the shards that get few events, such
-/// as next to a hot key. `expire_after_ms` and `end_every_period_ms` cap it, so that shards don't
-/// see events much later than a single task would.
+/// A shard's batch leaves as soon as it holds `BATCH_EVENTS` events; this only bounds the wait
+/// at low throughput, or for the shards that get few events, such as next to a hot key.
+/// `expire_after_ms` and `end_every_period_ms` cap it, so that shards don't see events much later
+/// than a single task would.
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(5);
 
 // All shards send into one shared output channel, which holds
@@ -476,120 +480,55 @@ async fn route(
     group_by: Vec<String>,
     shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
     max_batch_delay: Duration,
-    mut input: Pin<Box<dyn Stream<Item = Event> + Send>>,
+    input: Pin<Box<dyn Stream<Item = Event> + Send>>,
 ) {
-    let hasher = RandomState::new();
-    let shards = shard_senders.len();
-    let mut batches = ShardBatches::new(shard_senders, max_batch_delay);
+    let partitioner = ShardPartitioner {
+        hasher: RandomState::new(),
+        group_by,
+        shards: shard_senders.len(),
+    };
+    let settings = BatcherSettings::new(
+        max_batch_delay,
+        NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
+        NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
+    );
+    let mut batches =
+        PartitionedBatcher::new(input, partitioner, max_batch_delay, move |_: &usize| {
+            settings.as_item_size_config(|_: &Event| 1)
+        });
 
-    loop {
-        let event = if let Some(event) = input.next().now_or_never() {
-            event
-        } else {
-            // Nothing is ready: send the partial batches instead of holding them while waiting.
-            if batches.send_partial().await.is_err() {
-                return;
-            }
-            input.next().await
-        };
-        let Some(event) = event else {
-            break;
-        };
-
-        let shard = shard_of(&hasher, &group_by, &event, shards);
-        if batches.push(shard, event).await.is_err() {
+    while let Some((shard, batch)) = batches.next().await {
+        // Fails only if a shard stopped after the output stream was dropped.
+        if shard_senders[shard].send(batch).await.is_err() {
             return;
         }
     }
-
-    // The input ended: send what is left.
-    _ = batches.send_partial().await;
 }
 
-/// The shard of an event's group: all the events of a group get the same one.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "deterministic: the same hash always maps to the same shard, and the low bits stay uniform"
-)]
-fn shard_of(hasher: &RandomState, group_by: &[String], event: &Event, shards: usize) -> usize {
-    let log = event.as_log();
-    let mut state = hasher.build_hasher();
-    group_by
-        .iter()
-        .map(|field| log.parse_path_and_get_value(field).ok().flatten())
-        .for_each(|value| value.hash(&mut state));
-
-    (state.finish() as usize) % shards
+/// Picks the shard of an event's group: all the events of a group get the same one.
+struct ShardPartitioner {
+    hasher: RandomState,
+    group_by: Vec<String>,
+    shards: usize,
 }
 
-/// A shard stopped, which happens only after the topology dropped the output stream.
-#[derive(Debug)]
-struct ShardStopped;
+impl Partitioner for ShardPartitioner {
+    type Item = Event;
+    type Key = usize;
 
-/// The router's batch for each shard.
-struct ShardBatches {
-    senders: Vec<mpsc::Sender<Vec<Event>>>,
-    batches: Vec<Vec<Event>>,
-    max_delay: Duration,
-    /// When the router got its first event since it last sent the partial batches, so no event in a
-    /// partial batch is older.
-    oldest: Option<tokio::time::Instant>,
-}
-
-impl ShardBatches {
-    fn new(senders: Vec<mpsc::Sender<Vec<Event>>>, max_delay: Duration) -> Self {
-        let batches = senders.iter().map(|_| Vec::new()).collect();
-        Self {
-            senders,
-            batches,
-            max_delay,
-            oldest: None,
-        }
-    }
-
-    /// Adds an event to its shard's batch, and sends the batch once it is full.
-    async fn push(&mut self, shard: usize, event: Event) -> Result<(), ShardStopped> {
-        self.oldest.get_or_insert_with(tokio::time::Instant::now);
-
-        let batch = &mut self.batches[shard];
-        batch.push(event);
-        if batch.len() < BATCH_EVENTS {
-            return Ok(());
-        }
-
-        let full = std::mem::replace(batch, Vec::with_capacity(BATCH_EVENTS));
-        self.senders[shard]
-            .send(full)
-            .await
-            .map_err(|_| ShardStopped)?;
-
-        // `route` sends the partial batches only when its input pauses, which may not happen
-        // under sustained load.
-        if self
-            .oldest
-            .is_some_and(|oldest| oldest.elapsed() >= self.max_delay)
-        {
-            self.send_partial().await?;
-        }
-        Ok(())
-    }
-
-    /// Sends every partial batch, concurrently so that a full shard queue doesn't hold back the
-    /// others.
-    async fn send_partial(&mut self) -> Result<(), ShardStopped> {
-        self.oldest = None;
-
-        let sends = self
-            .senders
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "deterministic: the same hash always maps to the same shard, and the low bits stay uniform"
+    )]
+    fn partition(&self, event: &Event) -> usize {
+        let log = event.as_log();
+        let mut state = self.hasher.build_hasher();
+        self.group_by
             .iter()
-            .zip(&mut self.batches)
-            .filter(|(_, batch)| !batch.is_empty())
-            .map(|(sender, batch)| sender.send(std::mem::take(batch)));
+            .map(|field| log.parse_path_and_get_value(field).ok().flatten())
+            .for_each(|value| value.hash(&mut state));
 
-        future::try_join_all(sends)
-            .await
-            .map(drop)
-            .map_err(|_| ShardStopped)
+        (state.finish() as usize) % self.shards
     }
 }
 
@@ -598,6 +537,7 @@ mod test {
     use crate::config::TransformContext;
     use std::sync::Arc;
 
+    use futures::future;
     use indoc::indoc;
     use serde_json::json;
     use tokio::sync::mpsc;
@@ -1164,7 +1104,12 @@ mod test {
         let input = stream::iter((0..KEYS * 50).map(|seq| keyed_event(seq % KEYS, seq))).boxed();
 
         let ((), received) = tokio::join!(
-            route(vec!["key".to_string()], senders, Duration::MAX, input),
+            route(
+                vec!["key".to_string()],
+                senders,
+                Duration::from_secs(3600),
+                input
+            ),
             future::join_all(
                 receivers
                     .into_iter()
@@ -1195,58 +1140,33 @@ mod test {
         assert_eq!(i64::try_from(last_seq_by_key.len()).unwrap(), KEYS);
     }
 
-    #[tokio::test]
-    async fn router_sends_partial_batches_while_input_waits() {
+    #[tokio::test(start_paused = true)]
+    async fn router_sends_partial_batches_after_the_delay() {
         let (input_tx, input_rx) = mpsc::channel(10);
         let (senders, receivers) = shard_channels(4);
+        let max_delay = Duration::from_millis(5);
         let router = tokio::spawn(route(
             vec!["key".to_string()],
             senders,
-            Duration::MAX,
+            max_delay,
             ReceiverStream::new(input_rx).boxed(),
         ));
 
+        let start = tokio::time::Instant::now();
         for seq in 0..3 {
             input_tx.send(keyed_event(seq, seq)).await.unwrap();
         }
 
-        // The input stays open with nothing ready: the router must not wait to fill the batches.
+        // The input stays open: the partial batches leave once they have waited for the delay.
         let mut received = stream::select_all(receivers.into_iter().map(ReceiverStream::new))
             .flat_map(stream::iter);
         for _ in 0..3 {
-            tokio::time::timeout(Duration::from_secs(10), received.next())
-                .await
-                .expect("the router held an event back")
-                .unwrap();
+            received.next().await.unwrap();
         }
+        assert!(start.elapsed() >= max_delay);
 
         drop(input_tx);
         router.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn partial_batches_wait_at_most_the_max_delay() {
-        async fn fill_batch(batches: &mut ShardBatches, shard: usize) {
-            for _ in 0..BATCH_EVENTS {
-                batches.push(shard, keyed_event(0, 0)).await.unwrap();
-            }
-        }
-
-        let max_delay = Duration::from_millis(5);
-        let (senders, mut receivers) = shard_channels(2);
-        let mut batches = ShardBatches::new(senders, max_delay);
-        batches.push(1, keyed_event(1, 0)).await.unwrap();
-
-        // Under sustained load, shard 0 fills a batch before the delay: shard 1's event waits.
-        fill_batch(&mut batches, 0).await;
-        assert_eq!(receivers[0].try_recv().unwrap().len(), BATCH_EVENTS);
-        assert!(receivers[1].try_recv().is_err());
-
-        // Once it has waited for the delay, the next full batch sends it too.
-        tokio::time::advance(max_delay).await;
-        fill_batch(&mut batches, 0).await;
-        assert_eq!(receivers[0].try_recv().unwrap().len(), BATCH_EVENTS);
-        assert_eq!(receivers[1].try_recv().unwrap().len(), 1);
     }
 
     #[tokio::test]
