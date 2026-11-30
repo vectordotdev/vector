@@ -196,7 +196,6 @@ impl Reduce {
             .as_ref()
             .map(|c| c.build(enrichment_tables, metrics_storage))
             .transpose()?;
-        // A field that doesn't parse is missing from every event, so it can't tell groups apart.
         let group_by = config
             .group_by
             .iter()
