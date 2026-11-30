@@ -491,11 +491,11 @@ async fn route(
         NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
     );
     let senders = &shard_senders;
+
     // Fails only if a shard stopped after the output stream was dropped.
     _ = PartitionedBatcher::new(input, partitioner, max_batch_delay, move |_: &usize| {
         settings.as_item_size_config(|_: &Event| 1)
     })
-    // The partitioner never fails, so every item is `Ok`.
     .map(|Ok(item)| item)
     .ready_chunks(senders.len())
     .map(Ok)
