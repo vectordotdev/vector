@@ -29,10 +29,10 @@ mod filters;
 mod handlers;
 mod models;
 
-pub(super) const REQUEST_ID_KEY: &str = "request_id";
-pub(super) const SOURCE_ARN_KEY: &str = "source_arn";
-pub(super) const COMMON_ATTRIBUTES_KEY: &str = "common_attributes";
-pub(super) const TIMESTAMP_KEY: &str = "timestamp";
+const REQUEST_ID_KEY: &str = "request_id";
+const SOURCE_ARN_KEY: &str = "source_arn";
+const COMMON_ATTRIBUTES_KEY: &str = "common_attributes";
+const TIMESTAMP_KEY: &str = "timestamp";
 
 /// Configuration for the `aws_kinesis_firehose` source.
 #[configurable_component(source(
