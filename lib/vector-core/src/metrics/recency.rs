@@ -435,6 +435,8 @@ where
 
             if deleted {
                 entries.remove(key);
+                drop(guard);
+                self.per_set_timeouts.lock().per_key_timeouts.remove(key);
                 return false;
             }
         }
