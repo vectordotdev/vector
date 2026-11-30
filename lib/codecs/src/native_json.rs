@@ -41,8 +41,7 @@ pub(crate) fn to_json_value(event: Event) -> vector_common::Result<serde_json::V
     <proto::EventWrapper as prost::Message>::decode(encoded.as_slice())
         .map_err(|error| format!("Error encoding native JSON event: {error}"))?;
 
-    // The generated event types and prost-reflect currently use different prost
-    // versions, so bridge between them through their shared wire representation.
+    // Bridge the generated event types to prost-reflect through their shared wire representation.
     let mut dynamic = DynamicMessage::decode(EVENT_WRAPPER_DESCRIPTOR.clone(), encoded.as_slice())
         .map_err(|error| format!("Error encoding native JSON event: {error}"))?;
     omit_deprecated_fields(&mut dynamic);
