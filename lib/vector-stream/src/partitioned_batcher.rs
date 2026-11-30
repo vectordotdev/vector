@@ -280,9 +280,7 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
-        // The loop below reads the expirations only when the input is pending. Under sustained
-        // input that never happens, so a partition that gets few items would keep its batch past
-        // the timeout. Checking once per call is enough: a call returns as soon as any batch closes.
+        // While a hot key keeps the input ready, the loop never reads quiet keys' expirations.
         if let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx) {
             let mut batch = this
                 .batches
