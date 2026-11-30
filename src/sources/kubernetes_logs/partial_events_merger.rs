@@ -423,10 +423,7 @@ mod test {
                     .iter()
                     .map(|event| event.as_log().get(&message_path))
                     .collect::<Vec<_>>(),
-                vec![
-                    Some(&value!("restart")),
-                    Some(&value!("out-done"))
-                ]
+                vec![Some(&value!("restart")), Some(&value!("out-done"))]
             );
         }
     }
