@@ -59,6 +59,7 @@ pub enum ValidationMode {
     /// to accept messages from sources that don't strictly follow the GELF spec.
     /// Spec'd numeric fields (`level`, `line`, `timestamp`) sent as JSON strings with
     /// numeric values (e.g. `"level": "6"`) are coerced to numbers, like the Graylog server.
+    /// Duplicate JSON keys are accepted, the last value winning.
     Relaxed,
 }
 
@@ -253,7 +254,7 @@ struct GelfMessage {
 }
 
 impl GelfMessage {
-    fn parse(
+    fn from_frame(
         buffer: &[u8],
         lossy: bool,
         validation: ValidationMode,
@@ -301,7 +302,7 @@ impl Deserializer for GelfDeserializer {
         bytes: Bytes,
         _log_namespace: LogNamespace,
     ) -> vector_common::Result<SmallVec<[Event; 1]>> {
-        let parsed = GelfMessage::parse(&bytes, self.lossy, self.validation)?;
+        let parsed = GelfMessage::from_frame(&bytes, self.lossy, self.validation)?;
         let event = self.message_to_event(&parsed)?;
 
         Ok(smallvec![event])

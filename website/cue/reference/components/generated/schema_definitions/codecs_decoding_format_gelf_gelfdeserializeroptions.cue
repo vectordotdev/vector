@@ -25,6 +25,7 @@ _schemaDefinitions: "codecs::decoding::format::gelf::GelfDeserializerOptions": o
 					to accept messages from sources that don't strictly follow the GELF spec.
 					Spec'd numeric fields (`level`, `line`, `timestamp`) sent as JSON strings with
 					numeric values (e.g. `"level": "6"`) are coerced to numbers, like the Graylog server.
+					Duplicate JSON keys are accepted, the last value winning.
 					"""
 				strict: "Uses strict validation that closely follows the GELF spec."
 			}
