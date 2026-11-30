@@ -178,7 +178,7 @@ pub struct CloudwatchLogsSinkConfig {
     ))]
     pub tags: Option<HashMap<String, String>>,
 
-    /// The [Log group class][log_group_class] to be set on the log group when a new group gets created. Falls back to `LogGroupClass::Standard` if omitted.
+    /// The [Log group class][log_group_class] to be set on the log group when a new group gets created. Falls back to `CloudWatchLogGroupClass::Standard` if omitted.
     ///
     /// [log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
     #[serde(default)]
