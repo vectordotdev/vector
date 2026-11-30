@@ -14,7 +14,8 @@ use tokio::{sync::mpsc, task::JoinSet};
 use tokio_stream::wrappers::ReceiverStream;
 use vector_lib::{
     cpu_time::SpawnTimedExt,
-    partition::Partitioner,
+    partition::{PartitionDecision, Partitioner},
+    sink::PreparationError,
     stream::{
         BatcherSettings, PartitionedBatcher,
         expiration_map::{Emitter, map_with_expiration},
@@ -494,7 +495,8 @@ async fn route(
             settings.as_item_size_config(|_: &Event| 1)
         });
 
-    while let Some((shard, batch)) = batches.next().await {
+    // The partitioner never fails, so every item is `Ok`.
+    while let Some(Ok((shard, batch))) = batches.next().await {
         // Fails only if a shard stopped after the output stream was dropped.
         if shard_senders[shard].send(batch).await.is_err() {
             return;
@@ -511,12 +513,16 @@ struct ShardPartitioner {
 impl Partitioner for ShardPartitioner {
     type Item = Event;
     type Key = usize;
+    type Error = std::convert::Infallible;
 
     #[expect(
         clippy::cast_possible_truncation,
         reason = "deterministic: the same hash always maps to the same shard, and the low bits stay uniform"
     )]
-    fn partition(&self, event: &Event) -> usize {
+    fn partition(
+        &self,
+        event: &Event,
+    ) -> Result<PartitionDecision<usize>, PreparationError<Self::Error>> {
         let log = event.as_log();
         let mut state = self.hasher.build_hasher();
         self.group_by
@@ -524,7 +530,9 @@ impl Partitioner for ShardPartitioner {
             .map(|field| log.parse_path_and_get_value(field).ok().flatten())
             .for_each(|value| value.hash(&mut state));
 
-        (state.finish() as usize) % self.shards
+        Ok(PartitionDecision::Route(
+            (state.finish() as usize) % self.shards,
+        ))
     }
 }
 
