@@ -566,6 +566,10 @@ async fn writer_closed(file: &File) -> io::Result<bool> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unused_async,
+    reason = "Matches the Linux implementation's async interface."
+)]
 async fn writer_closed(_file: &File) -> io::Result<bool> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
