@@ -548,7 +548,7 @@ pub struct JsonFormatter;
 
 impl JsonFormatter {
     fn validated() {
-        info!(message = "Validated", internal_log_rate_limit = false);
+        info!(message = "Validated.", internal_log_rate_limit = false);
     }
 
     fn success(msg: impl AsRef<str>) {
