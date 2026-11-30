@@ -1,4 +1,5 @@
 use std::{
+    convert::Infallible,
     num::NonZeroU64,
     path::Path,
     sync::{Arc, Mutex},
@@ -16,8 +17,8 @@ use vector_lib::{
     event::{Event, LogEvent},
     finalization::{EventFinalizers, EventStatus, Finalizable as _},
     lookup::event_path,
-    partition::Partitioner,
-    sink::{StreamSink, VectorSink},
+    partition::{PartitionDecision, Partitioner},
+    sink::{PreparationError, StreamSink, VectorSink},
     stream::{BatcherSettings, PartitionedBatcher},
 };
 
@@ -90,13 +91,19 @@ struct TestPartitioner;
 impl Partitioner for TestPartitioner {
     type Item = Event;
     type Key = String;
+    type Error = Infallible;
 
-    fn partition(&self, item: &Event) -> String {
-        item.as_log()
+    fn partition(
+        &self,
+        item: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        let key = item
+            .as_log()
             .get(event_path!("partition"))
             .unwrap()
             .to_string_lossy()
-            .into_owned()
+            .into_owned();
+        Ok(PartitionDecision::Route(key))
     }
 }
 
@@ -115,7 +122,8 @@ impl StreamSink<Event> for ShutdownSink {
                     PartitionedBatcher::new(input, TestPartitioner, settings.timeout, move |_| {
                         settings.as_byte_size_config()
                     });
-                while let Some((key, mut batch)) = batches.next().await {
+                while let Some(batch) = batches.next().await {
+                    let (key, mut batch) = batch.unwrap();
                     for event in &mut batch {
                         event
                             .take_finalizers()
