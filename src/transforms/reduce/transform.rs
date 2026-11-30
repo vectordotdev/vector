@@ -491,7 +491,7 @@ async fn route(
         NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
     );
     let mut batches =
-        PartitionedBatcher::new(input, partitioner, max_batch_delay, move |_: &usize| {
+        PartitionedBatcher::new(input, partitioner, settings.timeout, move |_: &usize| {
             settings.as_item_size_config(|_: &Event| 1)
         });
 
