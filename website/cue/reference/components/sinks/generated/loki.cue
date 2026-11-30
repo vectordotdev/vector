@@ -10,7 +10,7 @@ generated: components: sinks: loki: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: """
@@ -123,6 +123,28 @@ generated: components: sinks: loki: configuration: {
 			"""
 		required: true
 		type: string: examples: ["http://localhost:3100"]
+	}
+	expanded_key_case: {
+		description: """
+			Case of label and structured metadata keys that are expanded from `*` or from a prefix ending
+			with `*`.
+
+			Loki label names and structured metadata keys are case-sensitive. Characters other than ASCII
+			letters, digits, and `_` are replaced with `_` in both modes. Keys that are not expanded are
+			never changed.
+			"""
+		required: false
+		type: string: {
+			default: "lowercase"
+			enum: {
+				lowercase: """
+					Lowercase expanded keys, for example `userId` becomes `userid`.
+
+					Keys that differ only by case collide, and only one of their values is kept.
+					"""
+				preserve: "Keep expanded keys in the case they have in the event, for example `userId` stays `userId`."
+			}
+		}
 	}
 	labels: {
 		description: """
