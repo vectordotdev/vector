@@ -1,7 +1,7 @@
-use std::{borrow::Cow, cmp::Ordering};
+use std::{borrow::Cow, cmp::Ordering, time::Duration};
 
 use bytes::Bytes;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use vector_core::{
     config::{LegacyKey, LogNamespace, LogSchema, log_schema},
     event::{Event, LogEvent},
@@ -223,13 +223,8 @@ impl ResourceLog {
         // According to log data model spec, if observed_time_unix_nano is missing, the collector
         // should set it to the current time.
         // https://github.com/vectordotdev/vector/issues/23659
-        #[allow(
-            clippy::cast_possible_wrap,
-            reason = "preserve existing unsigned OTLP timestamp conversion; out-of-range handling is deferred"
-        )]
         let observed_timestamp = if self.log_record.observed_time_unix_nano > 0 {
-            Utc.timestamp_nanos(self.log_record.observed_time_unix_nano as i64)
-                .into()
+            timestamp_from_nanos(self.log_record.observed_time_unix_nano).into()
         } else {
             Value::Timestamp(now)
         };
@@ -243,13 +238,8 @@ impl ResourceLog {
 
         // If time_unix_nano is not present (0 represents missing or unknown timestamp) use observed time
         // https://github.com/vectordotdev/vector/issues/23659
-        #[allow(
-            clippy::cast_possible_wrap,
-            reason = "preserve existing unsigned OTLP timestamp conversion; out-of-range handling is deferred"
-        )]
         let timestamp = if self.log_record.time_unix_nano > 0 {
-            Utc.timestamp_nanos(self.log_record.time_unix_nano as i64)
-                .into()
+            timestamp_from_nanos(self.log_record.time_unix_nano).into()
         } else {
             observed_timestamp
         };
@@ -318,12 +308,22 @@ pub fn log_event_to_export_request(log: LogEvent) -> ExportLogsServiceRequest {
 fn encode_log_event(log: LogEvent, schema: &LogSchema) -> ExportLogsServiceRequest {
     let mut record = LogRecord::default();
 
-    let mut fields = match log.namespace() {
+    let (mut fields, invalid_metadata_timestamp) = match log.namespace() {
         LogNamespace::Vector => {
-            let meaning_time = log
-                .get_timestamp()
+            let meaning_timestamp = log.get_timestamp();
+            let meaning_time = meaning_timestamp
                 .and_then(Value::as_timestamp)
                 .and_then(timestamp_nanos);
+            let invalid_meaning_timestamp = meaning_timestamp
+                .filter(|_| meaning_time.is_none())
+                .filter(|&value| {
+                    // An event field with this value is already preserved in the body.
+                    log.timestamp_path()
+                        .filter(|path| path.prefix == PathPrefix::Event)
+                        .and_then(|path| log.get(path))
+                        != Some(value)
+                })
+                .cloned();
             let (body, mut metadata) = log.into_parts();
             record.body = into_body(body);
             let ingest_time = metadata
@@ -338,6 +338,12 @@ fn encode_log_event(log: LogEvent, schema: &LogSchema) -> ExportLogsServiceReque
             record.time_unix_nano = take(&mut fields, path!(TIMESTAMP_KEY), into_timestamp_nanos)
                 .or(meaning_time)
                 .unwrap_or_default();
+            if record.time_unix_nano == 0
+                && let Some(value) = invalid_meaning_timestamp
+                && !fields.contains(path!(TIMESTAMP_KEY))
+            {
+                fields.insert(path!(TIMESTAMP_KEY), value);
+            }
             record.observed_time_unix_nano = take(
                 &mut fields,
                 path!(OBSERVED_TIMESTAMP_KEY),
@@ -345,12 +351,13 @@ fn encode_log_event(log: LogEvent, schema: &LogSchema) -> ExportLogsServiceReque
             )
             .or(ingest_time)
             .unwrap_or_default();
-            fields
+            (fields, None)
         }
         LogNamespace::Legacy => take_legacy_fields(log, schema, &mut record),
     };
 
-    let (resource, scope) = take_record_fields(&mut fields, &mut record);
+    let (resource, scope) =
+        take_record_fields(&mut fields, &mut record, invalid_metadata_timestamp);
     ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             resource: (!resource.attributes.is_empty()).then_some(resource),
@@ -365,7 +372,12 @@ fn encode_log_event(log: LogEvent, schema: &LogSchema) -> ExportLogsServiceReque
 }
 
 /// Move the body and timestamps of a Legacy event into `record` and return the other fields.
-fn take_legacy_fields(mut log: LogEvent, schema: &LogSchema, record: &mut LogRecord) -> Value {
+/// Return any invalid metadata timestamp separately so it can only become an attribute.
+fn take_legacy_fields<'a>(
+    mut log: LogEvent,
+    schema: &'a LogSchema,
+    record: &mut LogRecord,
+) -> (Value, Option<(&'a OwnedValuePath, Value)>) {
     // Read timestamps before removing a message that may contain them. The
     // opentelemetry source ignores the timestamp key's metadata prefix, so
     // prefer metadata but retain the event-root fallback.
@@ -460,12 +472,10 @@ fn take_legacy_fields(mut log: LogEvent, schema: &LogSchema, record: &mut LogRec
     }
     let (mut fields, _) = log.into_parts();
     // Existing event data at the path or at an ancestor of it is not replaced.
-    if let Some(value) = invalid_metadata_timestamp
-        && let Some(path) = schema.timestamp_key()
-        && is_vacant(&fields, path)
-    {
-        fields.insert(path, value);
-    }
+    let invalid_metadata_timestamp = schema
+        .timestamp_key()
+        .zip(invalid_metadata_timestamp)
+        .filter(|(path, _)| is_vacant(&fields, path));
     record.time_unix_nano = metadata_time.or(event_time).unwrap_or_default();
     record.observed_time_unix_nano = take(
         &mut fields,
@@ -473,7 +483,7 @@ fn take_legacy_fields(mut log: LogEvent, schema: &LogSchema, record: &mut LogRec
         into_timestamp_nanos,
     )
     .unwrap_or_default();
-    fields
+    (fields, invalid_metadata_timestamp)
 }
 
 /// Move the namespace-independent OTLP fields from `fields` into `record` and return the
@@ -481,10 +491,11 @@ fn take_legacy_fields(mut log: LogEvent, schema: &LogSchema, record: &mut LogRec
 fn take_record_fields(
     fields: &mut Value,
     record: &mut LogRecord,
+    invalid_metadata_timestamp: Option<(&OwnedValuePath, Value)>,
 ) -> (Resource, InstrumentationScope) {
     record.severity_text = take(fields, path!(SEVERITY_TEXT_KEY), into_string).unwrap_or_default();
     record.severity_number = take(fields, path!(SEVERITY_NUMBER_KEY), into_i32).unwrap_or_default();
-    record.flags = take(fields, path!(FLAGS_KEY), into_u32).unwrap_or_default();
+    record.flags = take(fields, path!(FLAGS_KEY), into_flags).unwrap_or_default();
     record.event_name = take(fields, path!(EVENT_NAME_KEY), into_string).unwrap_or_default();
     record.dropped_attributes_count =
         take(fields, path!(DROPPED_ATTRIBUTES_COUNT_KEY), into_u32).unwrap_or_default();
@@ -509,6 +520,9 @@ fn take_record_fields(
         .unwrap_or_default(),
     };
 
+    if let Some((path, value)) = invalid_metadata_timestamp {
+        fields.insert(path, value);
+    }
     let mut rest = match std::mem::replace(fields, Value::Null) {
         Value::Object(rest) => rest,
         // A Legacy event whose root is not an object has no message field; the root is the body.
@@ -716,6 +730,11 @@ fn into_body(value: Value) -> Option<AnyValue> {
     (!value.is_null()).then(|| value.into())
 }
 
+fn timestamp_from_nanos(nanos: u64) -> DateTime<Utc> {
+    // Even u64::MAX nanoseconds after the epoch falls in 2554, in Chrono's range.
+    DateTime::UNIX_EPOCH + Duration::from_nanos(nanos)
+}
+
 /// Not `timestamp_nanos_opt`, whose `i64` ends in 2262: the OTLP `uint64` ends in 2554.
 /// Zero represents an unknown or missing timestamp in OTLP, so it is not encodable.
 fn timestamp_nanos(timestamp: &DateTime<Utc>) -> Option<u64> {
@@ -756,6 +775,16 @@ fn into_u32(value: Value) -> Result<u32, Value> {
     }
 }
 
+fn into_flags(value: Value) -> Result<u32, Value> {
+    // OTLP's fixed32 flags field reserves the upper 24 bits.
+    match value {
+        Value::Integer(int) => u8::try_from(int)
+            .map(u32::from)
+            .map_err(|_| Value::Integer(int)),
+        other => Err(other),
+    }
+}
+
 /// Any `i32` is accepted, because the source keeps severity numbers that are newer than the
 /// vendored OTLP schema.
 fn into_i32(value: Value) -> Result<i32, Value> {
@@ -787,9 +816,12 @@ fn into_kv_list(value: Value) -> Result<Vec<KeyValue>, Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use chrono::{TimeZone, Utc};
     use prost::Message;
-    use vrl::{event_path, owned_value_path, path::OwnedTargetPath};
+    use vector_core::schema::Definition;
+    use vrl::{event_path, metadata_path, owned_value_path, path::OwnedTargetPath, value::Kind};
 
     use super::*;
     use crate::proto::common::v1::{ArrayValue, KeyValueList};
@@ -932,6 +964,22 @@ mod tests {
         assert_eq!(record.time_unix_nano, 10_000_000_000_000_000_005);
         assert_eq!(record.observed_time_unix_nano, 10_000_000_000_000_000_005);
         assert_eq!(record.attributes, Vec::<KeyValue>::new());
+    }
+
+    #[test]
+    fn decoded_log_timestamps_round_trip_across_the_full_unsigned_range() {
+        let expected = request(
+            None,
+            InstrumentationScope::default(),
+            LogRecord {
+                time_unix_nano: 10_000_000_000_000_000_005,
+                observed_time_unix_nano: u64::MAX,
+                ..Default::default()
+            },
+        );
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            assert_round_trip(&expected, namespace, &LogSchema::default());
+        }
     }
 
     #[test]
@@ -1149,6 +1197,32 @@ mod tests {
     }
 
     #[test]
+    fn native_legacy_log_keeps_invalid_metadata_timestamp_out_of_scope() {
+        let mut schema = LogSchema::default();
+        schema.set_timestamp_key(Some(OwnedTargetPath::metadata(owned_value_path!(
+            SCOPE_KEY, NAME_KEY
+        ))));
+        let mut log = LogEvent::default();
+        log.insert(metadata_path!(SCOPE_KEY, NAME_KEY), "bad timestamp");
+        log.insert(event_path!(SCOPE_KEY, VERSION_KEY), "1.2");
+
+        let request = encode_log_event(log, &schema);
+        let scope_logs = &request.resource_logs[0].scope_logs[0];
+        let scope = scope_logs.scope.as_ref().unwrap();
+        assert_eq!(scope.name, "");
+        assert_eq!(scope.version, "1.2");
+        assert_eq!(
+            scope_logs.log_records[0].attributes,
+            vec![kv(
+                SCOPE_KEY,
+                PBValue::KvlistValue(KeyValueList {
+                    values: vec![kv(NAME_KEY, string("bad timestamp"))],
+                }),
+            )]
+        );
+    }
+
+    #[test]
     fn decoded_legacy_log_with_metadata_timestamp_key_round_trips() {
         // The source writes the timestamp to the event root even with a metadata key.
         round_trip(LogNamespace::Legacy, &metadata_timestamp_key_schema());
@@ -1244,6 +1318,7 @@ mod tests {
         log.insert(event_path!("span_id"), "0102");
         // Larger than an OTLP `int32`.
         log.insert(event_path!("severity_number"), 1_i64 << 31);
+        log.insert(event_path!(FLAGS_KEY), 0x100);
         log.insert(event_path!("attributes", "host"), "from-attributes");
         log.insert(event_path!("host"), "from-root");
 
@@ -1252,11 +1327,13 @@ mod tests {
         assert_eq!(record.trace_id, Vec::<u8>::new());
         assert_eq!(record.span_id, Vec::<u8>::new());
         assert_eq!(record.severity_number, 0);
+        assert_eq!(record.flags, 0);
         // Keys from `attributes` come first and win over top-level fields with the same key.
         assert_eq!(
             record.attributes,
             vec![
                 kv("host", string("from-attributes")),
+                kv(FLAGS_KEY, PBValue::IntValue(0x100)),
                 kv("severity_number", PBValue::IntValue(1 << 31)),
                 kv("span_id", string("0102")),
                 kv("trace_id", string("not-hex")),
@@ -1499,6 +1576,37 @@ mod tests {
             },
         );
         assert_eq!(log_event_to_export_request(log), expected);
+    }
+
+    #[test]
+    fn native_vector_log_keeps_unencodable_timestamp_meaning_from_source_metadata() {
+        let timestamp_path = OwnedTargetPath::metadata(owned_value_path!("syslog", TIMESTAMP_KEY));
+        let definition =
+            Definition::new_with_default_metadata(Kind::bytes(), [LogNamespace::Vector])
+                .with_source_metadata(
+                    "syslog",
+                    None,
+                    &owned_value_path!(TIMESTAMP_KEY),
+                    Kind::timestamp(),
+                    Some(TIMESTAMP_KEY),
+                );
+        let mut log = LogEvent::from(Value::from("disk full"));
+        log.metadata_mut()
+            .set_schema_definition(&Arc::new(definition));
+        log.insert(&timestamp_path, Utc.timestamp_nanos(0));
+        log.insert(
+            metadata_path!("vector", "ingest_timestamp"),
+            Utc.timestamp_nanos(5),
+        );
+
+        let request = log_event_to_export_request(log);
+        let record = &request.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(record.time_unix_nano, 0);
+        assert_eq!(record.observed_time_unix_nano, 5);
+        assert_eq!(
+            record.attributes,
+            vec![kv(TIMESTAMP_KEY, string("1970-01-01T00:00:00Z"))]
+        );
     }
 
     #[test]
