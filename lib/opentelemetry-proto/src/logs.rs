@@ -931,7 +931,7 @@ mod tests {
         let record = &request.resource_logs[0].scope_logs[0].log_records[0];
         assert_eq!(record.time_unix_nano, 10_000_000_000_000_000_005);
         assert_eq!(record.observed_time_unix_nano, 10_000_000_000_000_000_005);
-        assert!(record.attributes.is_empty());
+        assert_eq!(record.attributes, Vec::<KeyValue>::new());
     }
 
     #[test]
@@ -993,7 +993,7 @@ mod tests {
             let request = encode_log_event(log, &LogSchema::default());
             let record = &request.resource_logs[0].scope_logs[0].log_records[0];
             assert_eq!(record.severity_number, severity_number);
-            assert!(record.attributes.is_empty());
+            assert_eq!(record.attributes, Vec::<KeyValue>::new());
         }
     }
 
@@ -1210,7 +1210,7 @@ mod tests {
                     })),
                 })
             );
-            assert!(record.attributes.is_empty());
+            assert_eq!(record.attributes, Vec::<KeyValue>::new());
         }
     }
 
@@ -1249,8 +1249,8 @@ mod tests {
 
         let request = log_event_to_export_request(log);
         let record = &request.resource_logs[0].scope_logs[0].log_records[0];
-        assert!(record.trace_id.is_empty());
-        assert!(record.span_id.is_empty());
+        assert_eq!(record.trace_id, Vec::<u8>::new());
+        assert_eq!(record.span_id, Vec::<u8>::new());
         assert_eq!(record.severity_number, 0);
         // Keys from `attributes` come first and win over top-level fields with the same key.
         assert_eq!(
