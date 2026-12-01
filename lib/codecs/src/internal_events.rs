@@ -1,6 +1,8 @@
 //! Internal events for codecs.
 
-use tracing::error;
+use std::net::SocketAddr;
+
+use tracing::{error, field};
 use vector_common::{
     counter,
     internal_event::{
@@ -15,6 +17,8 @@ use vector_common_macros::NamedInternalEvent;
 pub struct DecoderFramingError<E> {
     /// The framing error that occurred.
     pub error: E,
+    /// The remote socket address when known.
+    pub peer_addr: Option<SocketAddr>,
 }
 
 impl<E: std::fmt::Display> InternalEvent for DecoderFramingError<E> {
@@ -22,6 +26,7 @@ impl<E: std::fmt::Display> InternalEvent for DecoderFramingError<E> {
         error!(
             message = "Failed framing bytes.",
             error = %self.error,
+            peer_addr = self.peer_addr.map(field::display),
             error_code = "decoder_frame",
             error_type = error_type::PARSER_FAILED,
             stage = error_stage::PROCESSING,

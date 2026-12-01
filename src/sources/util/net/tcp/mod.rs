@@ -474,7 +474,10 @@ async fn handle_stream<T>(
                     }
                     Some(Err(error)) => {
                         if !<<T as TcpSource>::Error as StreamDecodingError>::can_continue(&error) {
-                            emit(DecoderFramingError { error });
+                            emit(DecoderFramingError {
+                                error,
+                                peer_addr: Some(peer_addr),
+                            });
                             break;
                         }
                     }
@@ -496,9 +499,12 @@ fn close_socket(socket: &MaybeTlsIncomingStream<TcpStream>) -> bool {
     // Close our write part of TCP socket to signal the other side
     // that it should stop writing and close the channel.
     if let Some(stream) = socket.get_ref() {
-        let socket = SockRef::from(stream);
-        if let Err(error) = socket.shutdown(std::net::Shutdown::Write) {
-            warn!(message = "Failed in signalling to the other side to close the TCP channel.", %error);
+        if let Err(error) = SockRef::from(stream).shutdown(std::net::Shutdown::Write) {
+            warn!(
+                message = "Failed in signalling to the other side to close the TCP channel.",
+                %error,
+                peer_addr = %socket.peer_addr(),
+            );
         }
         false
     } else {

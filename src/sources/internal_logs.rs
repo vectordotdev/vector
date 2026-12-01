@@ -231,6 +231,15 @@ mod tests {
         },
         trace,
     };
+    #[cfg(feature = "sources-socket")]
+    use {
+        crate::{
+            sources::socket::SocketConfig,
+            test_util::{addr::next_addr, wait_for_tcp},
+        },
+        socket2::SockRef,
+        tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout},
+    };
 
     #[test]
     fn generates_config() {
@@ -359,6 +368,51 @@ mod tests {
         sleep(Duration::from_millis(1)).await;
         trace::stop_early_buffering();
         rx
+    }
+
+    #[cfg(feature = "sources-socket")]
+    #[tokio::test]
+    #[serial]
+    async fn tcp_framing_error_includes_peer_addr() {
+        trace::init(false, false, "warn", 10, None);
+        trace::reset_early_buffer();
+        let logs = start_source().await;
+
+        let (guard, addr) = next_addr();
+        let (tx, mut events) = SourceSender::new_test();
+        let source = SocketConfig::make_basic_tcp_config(addr)
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(source);
+        wait_for_tcp(addr).await;
+        drop(guard);
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let peer_addr = client.local_addr().unwrap();
+        client.write_all(b"ready\npartial").await.unwrap();
+        timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Reset with an incomplete frame in the decoder so it reports a framing error.
+        SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+
+        let error_code = Value::from("decoder_frame");
+        let mut logs = logs.filter(|event| {
+            futures::future::ready(
+                event.as_log().get(event_path!("error_code")) == Some(&error_code),
+            )
+        });
+        let event = timeout(Duration::from_secs(5), logs.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.as_log()["peer_addr"], peer_addr.to_string().into());
     }
 
     // Register a span field through the same macro downstream crates would use, then verify
