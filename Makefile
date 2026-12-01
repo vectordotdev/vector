@@ -282,7 +282,7 @@ endif
 
 .PHONY: test-e2e-kubernetes
 test-e2e-kubernetes: ## Runs Kubernetes E2E tests
-	scripts/test-e2e-kubernetes.sh
+	$(VDEV) e2e kubernetes
 
 .PHONY: test-cli
 test-cli: ## Runs cli tests
