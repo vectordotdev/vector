@@ -1,6 +1,6 @@
 import { test, expect } from "./fixtures";
 
-for (const version of ["0.58.0", "0.59.0", "0.60.0", "0.61.0"]) {
+for (const version of ["0.58.0", "0.59.0", "0.60.0", "0.61.0", "0.63.0"]) {
   test(`generated description fills the listing and release page for ${version}`, async ({ page }) => {
     await page.goto("/releases/");
     const card = page.locator(`a[href="/releases/${version}/"]`).filter({ hasText: `Version ${version}` });
@@ -120,3 +120,20 @@ test("inline guide subheadings have scoped links", async ({ page }) => {
   await expect(page).toHaveURL(/#upgrade-guide-old$/);
   await expect(old).toBeInViewport();
 });
+
+for (const { version, count, description } of [
+  { version: "0.9.0", count: 5, description: "Lift the internal thread limit to enable full concurrency" },
+  { version: "0.14.0", count: 1, description: "Improve disk buffer compaction performance" },
+  { version: "0.47.0", count: 2, description: "Zlib compression and decompression are now more efficient" },
+  { version: "0.60.0", count: 2, description: "Share the default log schema definition across new events" },
+  { version: "0.61.0", count: 3, description: "Avoid storing a copy of the default schema definition on every event" },
+  { version: "0.63.0", count: 2, description: "Concurrent transforms now reuse their definitions across batches" }
+]) {
+  test(`performance improvements have a stable section for ${version}`, async ({ page }) => {
+    await page.goto(`/releases/${version}/#performance-improvements`);
+    const heading = page.locator("#performance-improvements");
+    await expect(heading).toHaveCount(1);
+    await expect(heading).toHaveText(`${count} performance improvement${count === 1 ? "" : "s"}`);
+    await expect(heading.locator("../..")).toContainText(description);
+  });
+}
