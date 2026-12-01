@@ -238,7 +238,11 @@ mod tests {
             test_util::{addr::next_addr, wait_for_tcp},
         },
         socket2::SockRef,
-        tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout},
+        tokio::{
+            io::AsyncWriteExt,
+            net::{TcpStream, UdpSocket},
+            time::timeout,
+        },
         tracing_subscriber::filter::LevelFilter,
     };
 
@@ -419,6 +423,69 @@ mod tests {
         let log = event.as_log();
         assert_eq!(log["peer_addr"], peer_addr.to_string().into());
         assert_eq!(log["metadata.target"], "codecs::internal_events".into());
+    }
+
+    #[cfg(feature = "sources-socket")]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn udp_datagram_logs_include_sender() {
+        let _subscriber = tracing::subscriber::set_default(trace::internal_logs_test_subscriber(
+            LevelFilter::INFO,
+        ));
+        trace::reset_early_buffer();
+        let mut logs = start_source().await.filter(|event| {
+            futures::future::ready(event.as_log().get(event_path!("message")).is_some_and(
+                |message| {
+                    matches!(
+                        message.to_string_lossy().as_ref(),
+                        "Listening."
+                            | "Failed deserializing frame."
+                            | "Discarding frame larger than max_length."
+                    )
+                },
+            ))
+        });
+
+        let (guard, addr) = next_addr();
+        let config: SocketConfig = serde_yaml::from_str(&format!(
+            "mode: udp\naddress: {addr}\nmax_length: 2\ndecoding:\n  codec: json"
+        ))
+        .unwrap();
+        let (tx, _events) = SourceSender::new_test();
+        let source = config
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(source);
+
+        let wait = Duration::from_secs(5);
+        let listening = timeout(wait, logs.next()).await.unwrap().unwrap();
+        let log = listening.as_log();
+        assert_eq!(log["message"], "Listening.".into());
+        assert_eq!(log["address"], addr.to_string().into());
+        assert!(log.get(event_path!("peer_addr")).is_none());
+        drop(guard);
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (sender, payload, message) in [
+            (&first, &b"x"[..], "Failed deserializing frame."),
+            (&second, &b"y"[..], "Failed deserializing frame."),
+            (
+                &second,
+                &b"{} "[..],
+                "Discarding frame larger than max_length.",
+            ),
+        ] {
+            sender.send_to(payload, addr).await.unwrap();
+            let event = timeout(wait, logs.next()).await.unwrap().unwrap();
+            let log = event.as_log();
+            assert_eq!(log["message"], message.into());
+            assert_eq!(
+                log["peer_addr"],
+                sender.local_addr().unwrap().to_string().into()
+            );
+        }
     }
 
     // Register a span field through the same macro downstream crates would use, then verify
