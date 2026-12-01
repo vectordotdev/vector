@@ -738,10 +738,16 @@ fn timestamp_from_nanos(nanos: u64) -> DateTime<Utc> {
 /// Not `timestamp_nanos_opt`, whose `i64` ends in 2262: the OTLP `uint64` ends in 2554.
 /// Zero represents an unknown or missing timestamp in OTLP, so it is not encodable.
 fn timestamp_nanos(timestamp: &DateTime<Utc>) -> Option<u64> {
+    const NANOS_PER_SECOND: u32 = 1_000_000_000;
+    let subsec_nanos = timestamp.timestamp_subsec_nanos();
+    // Chrono encodes a leap second in the subsecond component. Unix time has no distinct value.
+    if subsec_nanos >= NANOS_PER_SECOND {
+        return None;
+    }
     u64::try_from(timestamp.timestamp())
         .ok()?
-        .checked_mul(1_000_000_000)?
-        .checked_add(u64::from(timestamp.timestamp_subsec_nanos()))
+        .checked_mul(u64::from(NANOS_PER_SECOND))?
+        .checked_add(u64::from(subsec_nanos))
         .filter(|nanos| *nanos != 0)
 }
 
@@ -1047,6 +1053,21 @@ mod tests {
                 assert_eq!(record.attributes, expected, "{namespace:?}, {nanos}");
             }
         }
+    }
+
+    #[test]
+    fn native_legacy_log_keeps_leap_second_as_an_attribute() {
+        let mut log = LogEvent::from("message");
+        let timestamp = "2016-12-31T23:59:60Z".parse::<DateTime<Utc>>().unwrap();
+        log.insert(event_path!(TIMESTAMP_KEY), timestamp);
+
+        let request = log_event_to_export_request(log);
+        let record = &request.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(record.time_unix_nano, 0);
+        assert_eq!(
+            record.attributes,
+            vec![kv(TIMESTAMP_KEY, string("2016-12-31T23:59:60Z"))]
+        );
     }
 
     #[test]
