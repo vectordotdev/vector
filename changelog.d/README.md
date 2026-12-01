@@ -10,7 +10,7 @@ The changelog fragments are located in `changelog.d/`.
 ## Prerequisites
 
 Check whether [vdev](https://crates.io/crates/vdev) is installed, and that it is version
-0.3.15 or newer:
+0.3.47 or newer:
 
     vdev --version
 
@@ -40,6 +40,7 @@ Examples:
 
     vdev changelog new fix 42_kafka_ack_race
     vdev changelog new enhancement retry_backoff_config
+    vdev changelog new perf websocket_batch_processing
     vdev changelog new breaking env_var_interpolation
 
 ### When do I need a fragment?
@@ -100,6 +101,7 @@ The valid fragment types and their descriptions are defined by `vdev changelog t
     security     A change that has security implications.
     feature      A change that introduces a new feature.
     enhancement  A change that enhances existing functionality in a user perceivable way.
+    perf         A change that improves performance without changing behavior.
     fix          A change that fixes a bug.
 
 #### Fragment contents
@@ -134,7 +136,7 @@ Do not prefix usernames with `@`.
 
 ### Non-breaking
 
-`fix`, `feature`, `enhancement`, and `security` fragments are free-form markdown followed by an
+`fix`, `feature`, `enhancement`, `perf`, and `security` fragments are free-form markdown followed by an
 `authors:` line. The whole body becomes a single bullet in the release changelog list, so avoid
 markdown headings inside the body.
 

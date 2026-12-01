@@ -204,7 +204,7 @@ releases: "0.28.0": {
 			pr_numbers: [16194]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["reduce transform"]
 			description: """
 				The `reduce` transform performance improved by only flushing when events were ready

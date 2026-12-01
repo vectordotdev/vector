@@ -158,7 +158,7 @@ releases: "0.32.0": {
 			pr_numbers: [17941]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now scrapes configured targets in parallel.
