@@ -108,7 +108,7 @@ releases: "0.32.0": {
 			pr_numbers: [17943]
 		},
 		{
-			type: "perf"
+			type: "feat"
 			scopes: ["config"]
 			description: """
 				Configuration fields that are field lookups (such as `log_schema.timestamp_key`) are

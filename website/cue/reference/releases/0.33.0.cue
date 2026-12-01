@@ -101,7 +101,7 @@ releases: "0.33.0": {
 			pr_numbers: [18259]
 		},
 		{
-			type: "perf"
+			type: "enhancement"
 			scopes: ["config"]
 			description: """
 				Vector now parses more configuration fields that represent "event paths" (like the

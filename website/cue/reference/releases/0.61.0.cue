@@ -9,8 +9,8 @@ releases: "0.61.0": {
 		- [1 breaking change](/releases/0.61.0/#breaking-changes)
 		- [3 security changes](/releases/0.61.0/#security-changes)
 		- [2 new features](/releases/0.61.0/#new-features)
-		- [2 enhancements](/releases/0.61.0/#enhancements)
-		- [4 performance improvements](/releases/0.61.0/#performance-improvements)
+		- [3 enhancements](/releases/0.61.0/#enhancements)
+		- [3 performance improvements](/releases/0.61.0/#performance-improvements)
 		- [11 bug fixes](/releases/0.61.0/#bug-fixes)
 
 		Upgrading to 0.61? Read the [upgrade guide](/releases/0.61.0/#upgrade-guide).
@@ -55,7 +55,7 @@ releases: "0.61.0": {
 			contributors: ["patrickswedish"]
 		},
 		{
-			type: "perf"
+			type: "enhancement"
 			description: #"""
 				The VRL playground loads faster and keeps controls disabled until ready.
 				"""#

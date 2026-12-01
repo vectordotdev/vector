@@ -44,7 +44,7 @@ pub const FRAGMENT_TYPES: &[FragmentType] = &[
     },
     FragmentType {
         name: "perf",
-        description: "A change that improves throughput, latency, or resource efficiency of existing functionality.",
+        description: "A change that improves performance without changing behavior.",
         cue_type: "perf",
         breaking: false,
     },

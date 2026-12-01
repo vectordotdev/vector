@@ -206,7 +206,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "perf"
+			type: "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source has been updated to be less demanding on the

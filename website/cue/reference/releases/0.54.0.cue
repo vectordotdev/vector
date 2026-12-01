@@ -168,7 +168,7 @@ releases: "0.54.0": {
 			contributors: ["bruceg"]
 		},
 		{
-			type: "perf"
+			type: "enhancement"
 			description: """
 				The `datadog_logs` sink now defaults to `zstd` compression instead of no compression. This results in
 				better network efficiency and higher throughput. You can explicitly set `compression = "none"` to
@@ -193,7 +193,7 @@ releases: "0.54.0": {
 			contributors: ["pront"]
 		},
 		{
-			type: "perf"
+			type: "enhancement"
 			description: """
 				Small optimization to the `websocket` source performance by avoiding getting a new time for every event in an array.
 				"""

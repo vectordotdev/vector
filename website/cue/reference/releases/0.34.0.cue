@@ -111,7 +111,7 @@ releases: "0.34.0": {
 			pr_numbers: [18749]
 		},
 		{
-			type: "perf"
+			type: "chore"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now uses Datadog's `/api/v2/series` metrics endpoints to

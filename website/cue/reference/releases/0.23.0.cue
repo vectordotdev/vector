@@ -436,7 +436,7 @@ releases: "0.23.0": {
 			pr_numbers: [10463]
 		},
 		{
-			type: "perf"
+			type: "enhancement"
 			scopes: ["gcp_pubsub source"]
 			description: """
 				The performance of the `gcp_pubsub` source has been improved by automatically scaling up the number of

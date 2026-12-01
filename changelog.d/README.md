@@ -101,18 +101,8 @@ The valid fragment types and their descriptions are defined by `vdev changelog t
     security     A change that has security implications.
     feature      A change that introduces a new feature.
     enhancement  A change that enhances existing functionality in a user perceivable way.
-    perf         A change that improves throughput, latency, or resource efficiency of existing functionality.
+    perf         A change that improves performance without changing behavior.
     fix          A change that fixes a bug.
-
-Use `perf` for improvements to existing behavior, such as higher throughput, lower latency,
-or reduced CPU, memory, allocation, or I/O costs. Describe the affected components and workload;
-include measured gains and relevant conditions when available.
-
-Use `enhancement` or `feature` when the main change adds a capability or an opt-in tuning
-option. Automatic optimizations to existing behavior belong in `perf`, including changes that
-also provide a setting to tune the optimization or restore the previous behavior. Use `fix`
-for performance regressions and other bugs. Breaking and security changes take precedence
-over `perf`.
 
 #### Fragment contents
 
