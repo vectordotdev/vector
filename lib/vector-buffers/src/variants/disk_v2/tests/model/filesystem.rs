@@ -31,6 +31,7 @@ fn io_err_permission_denied() -> io::Error {
 
 struct FileInner {
     buf: Option<Vec<u8>>,
+    fail_flush: bool,
 }
 
 impl FileInner {
@@ -48,6 +49,7 @@ impl Default for FileInner {
     fn default() -> Self {
         Self {
             buf: Some(Vec::new()),
+            fail_flush: false,
         }
     }
 }
@@ -61,6 +63,7 @@ impl fmt::Debug for FileInner {
 
         f.debug_struct("FileInner")
             .field("buf", &buf_debug)
+            .field("fail_flush", &self.fail_flush)
             .finish()
     }
 }
@@ -143,7 +146,11 @@ impl ReadableMemoryMap for TestMmap {}
 
 impl WritableMemoryMap for TestMmap {
     fn flush(&self) -> io::Result<()> {
-        Ok(())
+        if self.inner.lock().expect("poisoned").fail_flush {
+            Err(io::Error::other("injected checkpoint failure"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -207,6 +214,10 @@ impl AsyncWrite for TestFile {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "Test files implement the async production interface"
+)]
 impl AsyncFile for TestFile {
     #[instrument(skip(self), level = "debug")]
     async fn metadata(&self) -> io::Result<Metadata> {
@@ -309,6 +320,15 @@ pub struct TestFilesystem {
     inner: Arc<Mutex<FilesystemInner>>,
 }
 
+impl TestFilesystem {
+    pub fn set_flush_error(&self, fail: bool) {
+        let inner = self.inner.lock().expect("poisoned");
+        for file in inner.files.values() {
+            file.inner.lock().expect("poisoned").fail_flush = fail;
+        }
+    }
+}
+
 impl fmt::Debug for TestFilesystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let inner = self.inner.lock().expect("poisoned");
@@ -332,6 +352,10 @@ impl Default for TestFilesystem {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "The test filesystem implements the async production interface"
+)]
 impl Filesystem for TestFilesystem {
     type File = TestFile;
     type MemoryMap = TestMmap;

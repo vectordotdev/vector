@@ -276,7 +276,7 @@ releases: "0.35.0": {
 			pr_numbers: [18929]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["performance"]
 			description: """
 				The `jemalloc` memory allocator, which Vector uses on Linux systems, is now also

@@ -21,7 +21,7 @@ use vector_lib::{
     source_sender::chunk_size_events,
 };
 
-use super::default_host_key;
+use super::{HOST, PORT, default_host_key};
 use crate::{
     SourceSender,
     codecs::Decoder,
@@ -123,7 +123,7 @@ pub struct UdpConfig {
 }
 
 fn default_port_key() -> OptionalValuePath {
-    OptionalValuePath::from(owned_value_path!("port"))
+    OptionalValuePath::from(owned_value_path!(PORT))
 }
 
 const fn default_max_length() -> usize {
@@ -347,14 +347,14 @@ pub(super) fn udp(
                                         SocketConfig::NAME,
                                         log,
                                         legacy_host_key.as_ref().map(LegacyKey::InsertIfEmpty),
-                                        path!("host"),
+                                        path!(HOST),
                                         source_host.clone(),
                                     );
                                     log_namespace.insert_source_metadata(
                                         SocketConfig::NAME,
                                         log,
                                         legacy_port_key.as_ref().map(LegacyKey::InsertIfEmpty),
-                                        path!("port"),
+                                        path!(PORT),
                                         address.port(),
                                     );
                                 }
