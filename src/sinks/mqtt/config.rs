@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    net::Ipv6Addr,
+    path::{Path, PathBuf},
+};
 
 use percent_encoding::percent_decode_str;
 use rand::RngExt;
@@ -251,23 +254,12 @@ impl MqttSinkConfig {
             warn!(message = "Ignoring `proxy_ca_file` because `use_proxy` is not enabled.");
         }
         if self.use_proxy {
-            let proxy_ca = self
-                .proxy_ca_file
-                .as_ref()
-                .map(|ca_file| {
-                    TlsSettings::from_options(Some(&TlsConfig {
-                        ca_file: Some(ca_file.clone()),
-                        ..Default::default()
-                    }))
-                })
-                .transpose()
-                .context(TlsSnafu)?;
             if let Some(proxy) = build_proxy(
                 proxy,
                 &self.common.host,
                 self.common.port,
                 tls.tls().is_some(),
-                proxy_ca.as_ref(),
+                self.proxy_ca_file.as_deref(),
             )
             .context(ConfigurationSnafu)?
             {
@@ -293,12 +285,15 @@ fn build_proxy(
     host: &str,
     port: u16,
     broker_tls: bool,
-    proxy_ca: Option<&TlsSettings>,
+    proxy_ca_file: Option<&Path>,
 ) -> Result<Option<Proxy>, ConfigurationError> {
-    if !proxy.enabled
-        || proxy.no_proxy.matches(host)
-        || proxy.no_proxy.matches(&format!("{host}:{port}"))
-    {
+    // Bracket IPv6 literals as in the `http` sink's URI authority, so `[::1]:1883` entries match.
+    let authority = if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    if !proxy.enabled || proxy.no_proxy.matches(host) || proxy.no_proxy.matches(&authority) {
         return Ok(None);
     }
     let Some(endpoint) = (if broker_tls {
@@ -315,9 +310,10 @@ fn build_proxy(
     let url = Url::parse(endpoint).map_err(|_| invalid("proxy endpoint is not a valid URL"))?;
     let ty = match url.scheme() {
         "http" => ProxyType::Http,
+        // `proxy_ca_file` is only read here, once an `https://` proxy actually applies.
         "https" => ProxyType::Https(
-            proxy_tls(proxy_ca)
-                .map_err(|()| invalid("could not load platform root certificates for the proxy"))?,
+            proxy_tls(proxy_ca_file)
+                .map_err(|reason| ConfigurationError::InvalidProxy { reason })?,
         ),
         _ => {
             return Err(invalid(
@@ -363,12 +359,21 @@ fn build_proxy(
 /// TLS to an `https://` proxy is verified against `proxy_ca_file` when set, the platform roots
 /// otherwise. Unlike the `http` sink, the sink's `tls` settings (CA and client certificate) are
 /// kept for the broker, since the proxy and the broker are often signed by different CAs.
-fn proxy_tls(proxy_ca: Option<&TlsSettings>) -> Result<TlsConfiguration, ()> {
-    let ca: Vec<u8> = proxy_ca
-        .map(|ca| ca.authorities_pem().flatten().collect())
-        .unwrap_or_default();
+fn proxy_tls(proxy_ca_file: Option<&Path>) -> Result<TlsConfiguration, String> {
+    let Some(ca_file) = proxy_ca_file else {
+        return TlsConfiguration::try_default_rustls()
+            .map_err(|_| "could not load platform root certificates for the proxy".to_owned());
+    };
+    let ca: Vec<u8> = TlsSettings::from_options(Some(&TlsConfig {
+        ca_file: Some(ca_file.to_owned()),
+        ..Default::default()
+    }))
+    .map_err(|error| format!("could not load `proxy_ca_file`: {error}"))?
+    .authorities_pem()
+    .flatten()
+    .collect();
     if ca.is_empty() {
-        return TlsConfiguration::try_default_rustls().map_err(|_| ());
+        return Err("`proxy_ca_file` contains no certificates".to_owned());
     }
     Ok(TlsConfiguration::Simple {
         ca,
@@ -779,6 +784,55 @@ mod test {
         );
         // An MQTT CONNECT packet.
         assert_eq!(tunneled.first(), Some(&0x10));
+    }
+
+    #[test]
+    fn proxy_ca_file_only_read_when_https_proxy_applies() {
+        let missing = Some("/nonexistent/proxy_ca.pem");
+        let connect = |proxy: ProxyConfig| {
+            MqttSinkConfig {
+                common: MqttCommonConfig {
+                    host: "localhost".into(),
+                    ..Default::default()
+                },
+                use_proxy: true,
+                proxy_ca_file: missing.map(Into::into),
+                ..Default::default()
+            }
+            .build_connector(&proxy)
+        };
+        // Bypassed, disabled, and `http://` proxies never need the CA.
+        let mut bypassed = proxy_config(Some("https://proxy:3129"), None);
+        bypassed.no_proxy = "localhost".into();
+        let mut disabled = proxy_config(Some("https://proxy:3129"), None);
+        disabled.enabled = false;
+        for proxy in [
+            bypassed,
+            disabled,
+            proxy_config(Some("http://proxy:3128"), None),
+        ] {
+            assert!(connect(proxy).is_ok());
+        }
+        let err = connect(proxy_config(Some("https://proxy:3129"), None))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("proxy_ca_file"), "{err}");
+    }
+
+    #[test]
+    fn no_proxy_matches_bracketed_ipv6_broker_with_port() {
+        let mut config = proxy_config(Some("http://proxy:3128"), None);
+        config.no_proxy = "[::1]:1883".into();
+        assert!(
+            build_proxy(&config, "::1", 1883, false, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            build_proxy(&config, "::1", 1884, false, None)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
