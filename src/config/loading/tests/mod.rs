@@ -1,6 +1,5 @@
 mod bool_or_struct;
 mod compatibility;
-mod ignored_fields;
 mod metric_tags;
 mod parse_first;
 

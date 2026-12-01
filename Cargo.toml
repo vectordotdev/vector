@@ -272,7 +272,6 @@ similar-asserts = "2.0.0"
 strum = { version = "0.28", features = ["derive"] }
 
 [dependencies]
-jsonschema.workspace = true
 cfg-if.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 clap.workspace = true
@@ -546,6 +545,7 @@ winresource = { version = "0.1.34", default-features = false }
 openssl-src = { version = "300", default-features = false, features = ["force-engine", "legacy"] }
 
 [dev-dependencies]
+jsonschema.workspace = true
 approx = "0.5.1"
 assert_cmd = { version = "2.0.17", default-features = false }
 base64.workspace = true

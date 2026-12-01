@@ -20,7 +20,9 @@ use super::visitors::{
     InlineSingleUseReferencesVisitor,
 };
 use crate::{
-    Configurable, ConfigurableRef, GenerateError, Metadata, ToValue, num::ConfigurableNumber,
+    Configurable, ConfigurableRef, GenerateError, Metadata, ToValue,
+    component::{ComponentSchemaFilter, ComponentSchemaFiltering},
+    num::ConfigurableNumber,
 };
 
 /// Applies metadata that is not associated with a configurable type to the given schema.
@@ -631,6 +633,22 @@ pub fn generate_root_schema<T>() -> Result<RootSchema, GenerateError>
 where
     T: Configurable + 'static,
 {
+    generate_root_schema_with_settings::<T>(default_schema_settings())
+}
+
+/// Generate a root schema using the default settings, including only the components that the
+/// given filter allows.
+///
+/// # Errors
+///
+/// Returns an error if metadata validation or schema generation fails.
+pub fn generate_root_schema_with_component_filter<T>(
+    filter: ComponentSchemaFilter,
+) -> Result<RootSchema, GenerateError>
+where
+    T: Configurable + 'static,
+{
+    let _filtering = ComponentSchemaFiltering::enable(filter);
     generate_root_schema_with_settings::<T>(default_schema_settings())
 }
 
