@@ -193,7 +193,7 @@ releases: "0.54.0": {
 			contributors: ["pront"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: """
 				Small optimization to the `websocket` source performance by avoiding getting a new time for every event in an array.
 				"""

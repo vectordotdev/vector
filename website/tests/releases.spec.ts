@@ -120,3 +120,17 @@ test("inline guide subheadings have scoped links", async ({ page }) => {
   await expect(page).toHaveURL(/#upgrade-guide-old$/);
   await expect(old).toBeInViewport();
 });
+
+for (const { version, count, description } of [
+  { version: "0.9.0", count: 6, description: "Increase default rate limit to allow for higher throughput" },
+  { version: "0.14.0", count: 1, description: "Improve disk buffer compaction performance" },
+  { version: "0.47.0", count: 2, description: "Zlib compression and decompression are now more efficient" }
+]) {
+  test(`performance improvements have a stable section for ${version}`, async ({ page }) => {
+    await page.goto(`/releases/${version}/#performance-improvements`);
+    const heading = page.locator("#performance-improvements");
+    await expect(heading).toHaveCount(1);
+    await expect(heading).toHaveText(`${count} performance improvement${count === 1 ? "" : "s"}`);
+    await expect(heading.locator("../..")).toContainText(description);
+  });
+}
