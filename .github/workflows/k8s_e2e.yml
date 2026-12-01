@@ -19,11 +19,6 @@ permissions:
 
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Git ref to checkout"
-        required: false
-        type: string
   workflow_call:
     inputs:
       ref:
@@ -119,9 +114,6 @@ jobs:
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: set-matrix
-        env:
-          # An explicit checkout ref can predate the shard launcher.
-          SHARD_TESTS: ${{ !inputs.ref && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') }}
         with:
           script: |
             // Parameters.
@@ -148,7 +140,7 @@ jobs:
               // "crio",
             ]
 
-            const shard_tests = process.env.SHARD_TESTS === "true";
+            const shard_tests = context.eventName === "merge_group" || context.eventName === "workflow_dispatch";
             if (shard_tests) {
               // Use one chart revision for both shards of every pair.
               const { data: chartBranch } = await github.rest.repos.getBranch({
