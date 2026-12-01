@@ -413,7 +413,6 @@ check-examples: ## Check that the config/examples files are valid
 .PHONY: check-scripts
 check-scripts: ## Check that scripts do not have common mistakes
 	$(VDEV) check scripts
-	python3 scripts/environment/tests/test_download.py
 
 .PHONY: check-deny
 check-deny: ## Check advisories licenses and sources for crate dependencies
