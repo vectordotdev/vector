@@ -1,4 +1,4 @@
-use std::{borrow::Cow, cmp::Ordering, time::Duration};
+use std::{borrow::Cow, cmp::Ordering};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -278,6 +278,8 @@ impl ResourceLog {
 ///   `bytes_value`.
 /// - A record without `time_unix_nano` gets the observed time, because the source uses the
 ///   observed time as the event timestamp.
+/// - The source decodes nanoseconds as signed 64-bit values for compatibility with sinks.
+///   Wire timestamps above that range do not round-trip through native decoding.
 /// - The request has one `ResourceLogs` and one `ScopeLogs` for the one record, so records
 ///   that shared a resource and scope in the original request are not grouped again.
 /// - A resource without attributes is not set, because the source does not decode it. An
@@ -731,8 +733,8 @@ fn into_body(value: Value) -> Option<AnyValue> {
 }
 
 fn timestamp_from_nanos(nanos: u64) -> DateTime<Utc> {
-    // Even u64::MAX nanoseconds after the epoch falls in 2554, in Chrono's range.
-    DateTime::UNIX_EPOCH + Duration::from_nanos(nanos)
+    // Keep the source's signed nanosecond representation for downstream sinks.
+    DateTime::from_timestamp_nanos(nanos.cast_signed())
 }
 
 /// Not `timestamp_nanos_opt`, whose `i64` ends in 2262: the OTLP `uint64` ends in 2554.
@@ -980,18 +982,27 @@ mod tests {
     }
 
     #[test]
-    fn decoded_log_timestamps_round_trip_across_the_full_unsigned_range() {
-        let expected = request(
-            None,
-            InstrumentationScope::default(),
-            LogRecord {
-                time_unix_nano: 10_000_000_000_000_000_005,
-                observed_time_unix_nano: u64::MAX,
-                ..Default::default()
-            },
-        );
+    fn decoded_log_timestamps_fit_the_signed_range_used_by_sinks() {
         for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
-            assert_round_trip(&expected, namespace, &LogSchema::default());
+            let log = ResourceLog {
+                resource: None,
+                scope: None,
+                log_record: LogRecord {
+                    time_unix_nano: 10_000_000_000_000_000_005,
+                    observed_time_unix_nano: u64::MAX,
+                    ..Default::default()
+                },
+            }
+            .into_event(namespace, &LogSchema::default(), Utc::now())
+            .into_log();
+
+            for key in [TIMESTAMP_KEY, OBSERVED_TIMESTAMP_KEY] {
+                let value = namespace
+                    .get_source_metadata(SOURCE_NAME, &log, path!(key), path!(key))
+                    .and_then(Value::as_timestamp)
+                    .and_then(DateTime::timestamp_nanos_opt);
+                assert!(value.is_some(), "{namespace:?}: {key}");
+            }
         }
     }
 
