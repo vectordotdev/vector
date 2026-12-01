@@ -95,6 +95,7 @@ rand_distr.workspace = true
 serde_yaml = { version = "0.9.34", default-features = false }
 serial_test.workspace = true
 mock_instant.workspace = true
+quanta = { version = "0.13.0", default-features = false, features = ["mock"] }
 vector-common = { path = "../vector-common", default-features = false, features = ["test"] }
 
 [features]
