@@ -65,7 +65,7 @@ jobs:
 
   build-x86_64-unknown-linux-gnu:
     name: Build - x86_64-unknown-linux-gnu
-    runs-on: ${{ github.repository == 'vectordotdev/vector' && !inputs.ref && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: changes
     # Run this job even if `changes` job is skipped.
