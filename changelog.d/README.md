@@ -116,7 +116,9 @@ A good fragment answers three questions:
 2. Which components are affected?
 3. Which config fields are introduced or affected?
 
-Finally, a good fragment is concise and avoids implementation details.
+Keep fragments concise. Use the names users see in configuration, queries, or output.
+Omit Rust type names, module paths, and other implementation details. For performance
+improvements, describe the operation and the cases that get faster.
 
 ### Breaking changes
 
