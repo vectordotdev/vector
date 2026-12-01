@@ -20,7 +20,7 @@ RUN update-ca-certificates --fresh
 
 # Common steps for all targets
 COPY scripts/cross/bootstrap-ubuntu.sh /
-COPY scripts/environment/install-protoc.sh /
+COPY scripts/environment/install-protoc.sh scripts/environment/download.sh /
 RUN /bootstrap-ubuntu.sh && bash /install-protoc.sh
 
 # Allow cmake to find pre-built dependencies (e.g. curl from curl-sys) that

@@ -3,6 +3,9 @@
 set -eux
 set -o pipefail
 
+# shellcheck source=scripts/environment/download.sh
+source "$(dirname "${BASH_SOURCE[0]}")/download.sh"
+
 BINSTALL_VERSION="v1.14.1"
 BINSTALL_SHA256SUM_X86_64_LINUX="e1d1231720e6ed497a4b0f8881b08f5df9ce1a938fb3ae6f2444e95eb601fe99"
 BINSTALL_SHA256SUM_AARCH64_LINUX="17d69bcc07a0e38c912e7f596ed71b1f5f59dc8980da59890c5bc86c07e8506a"
@@ -13,10 +16,6 @@ BINSTALL_SHA256SUM_X86_64_WINDOWS="a43fb6403e7286c08387c5d0f2780306da7a61c5f0a89
 pushd "$(mktemp -d)"
 
 base_url="https://github.com/cargo-bins/cargo-binstall/releases/download/${BINSTALL_VERSION}/cargo-binstall"
-
-download() {
-  curl --retry 3 --proto '=https' --tlsv1.2 -fsSL "$@"
-}
 
 os="$(uname -s)"
 machine="$(uname -m)"
@@ -33,7 +32,7 @@ if [ "$os" = "Darwin" ]; then
     exit 1
   fi
 
-  download -o output.zip "$url"
+  download_with_retry "$url" output.zip --retry 3 --proto '=https' --tlsv1.2
 elif [ "$os" = "Linux" ]; then
   if [ "$machine" = "armv7l" ]; then
     target="armv7-unknown-linux-musleabihf"
@@ -52,7 +51,7 @@ elif [ "$os" = "Linux" ]; then
 
   url="${base_url}-${target}.tgz"
 
-  download -o output.tgz "$url"
+  download_with_retry "$url" output.tgz --retry 3 --proto '=https' --tlsv1.2
 elif [[ "$os" == MINGW64_NT-* ]]; then
   if [ "$machine" = "x86_64" ]; then
     target="${machine}-pc-windows-msvc"
@@ -64,7 +63,7 @@ elif [[ "$os" == MINGW64_NT-* ]]; then
   fi
 
   url="${base_url}-${target}.zip"
-  download -o output.zip "$url"
+  download_with_retry "$url" output.zip --retry 3 --proto '=https' --tlsv1.2
 else
     echo "Unsupported OS ${os}"
     popd
