@@ -199,7 +199,7 @@ releases: "0.55.0": {
 			contributors: ["pront"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				The `datadog_metrics` sink now uses zstd compression when submitting metrics to the Series v2 (`/api/v2/series`) and Sketches endpoints. Series v1 continues to use zlib (deflate).
 				"""#
@@ -250,7 +250,7 @@ releases: "0.55.0": {
 			contributors: ["lisaqvu"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				The `datadog_metrics` sink now defaults to the Datadog series v2 endpoint (`/api/v2/series`) and
 				exposes a new `series_api_version` configuration option (`v1` or `v2`) to control which endpoint is

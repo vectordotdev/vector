@@ -11,7 +11,8 @@ releases: "0.63.0": {
 		- [1 breaking change](/releases/0.63.0/#breaking-changes)
 		- [1 security change](/releases/0.63.0/#security-changes)
 		- [4 new features](/releases/0.63.0/#new-features)
-		- [12 enhancements](/releases/0.63.0/#enhancements)
+		- [9 enhancements](/releases/0.63.0/#enhancements)
+		- [3 performance improvements](/releases/0.63.0/#performance-improvements)
 		- [14 bug fixes](/releases/0.63.0/#bug-fixes)
 
 		Upgrading to 0.63? Read the [upgrade guide](/releases/0.63.0/#upgrade-guide).
@@ -112,7 +113,7 @@ releases: "0.63.0": {
 			contributors: ["johannesfloriangeiger"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				The trace-level heartbeat message (`Beep.`) is now emitted at most once per minute instead of engaging the default 10-second internal log rate limiter, which cut its trace-mode log footprint ~4x while keeping the liveness marker visible.
 				"""#
@@ -295,7 +296,7 @@ releases: "0.63.0": {
 			contributors: ["JinchengCao"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Loading and reloading configurations with many or large `remap` transforms is now significantly
 				faster. Vector no longer compiles every `remap` program while building the configuration graph just
@@ -346,7 +347,7 @@ releases: "0.63.0": {
 			contributors: ["gwenaskell"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Concurrent transforms now reuse their definitions across batches, avoiding repeated deep copies of
 				large VRL programs and routing rules.

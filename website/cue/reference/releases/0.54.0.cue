@@ -168,7 +168,7 @@ releases: "0.54.0": {
 			contributors: ["bruceg"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: """
 				The `datadog_logs` sink now defaults to `zstd` compression instead of no compression. This results in
 				better network efficiency and higher throughput. You can explicitly set `compression = "none"` to

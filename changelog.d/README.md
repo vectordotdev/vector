@@ -108,9 +108,11 @@ Use `perf` for improvements to existing behavior, such as higher throughput, low
 or reduced CPU, memory, allocation, or I/O costs. Describe the affected components and workload;
 include measured gains and relevant conditions when available.
 
-Use `enhancement` or `feature` for new capabilities and configuration options, even when they
-enable better performance. Use `fix` for performance regressions and other bugs. Breaking and
-security changes take precedence over `perf`.
+Use `enhancement` or `feature` when the main change adds a capability or an opt-in tuning
+option. Automatic optimizations to existing behavior belong in `perf`, including changes that
+also provide a setting to tune the optimization or restore the previous behavior. Use `fix`
+for performance regressions and other bugs. Breaking and security changes take precedence
+over `perf`.
 
 #### Fragment contents
 

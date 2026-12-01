@@ -236,7 +236,7 @@ releases: "0.19.0": {
 			pr_numbers: [10261]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["statsd sink"]
 			description: """
 				The `statsd` sink now compresses histograms to result in smaller

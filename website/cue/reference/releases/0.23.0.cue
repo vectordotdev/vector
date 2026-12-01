@@ -136,7 +136,7 @@ releases: "0.23.0": {
 			pr_numbers: [12803]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now achieves a better compression ratio, when compression is enabled, due to
@@ -436,7 +436,7 @@ releases: "0.23.0": {
 			pr_numbers: [10463]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["gcp_pubsub source"]
 			description: """
 				The performance of the `gcp_pubsub` source has been improved by automatically scaling up the number of

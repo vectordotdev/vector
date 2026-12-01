@@ -108,7 +108,7 @@ releases: "0.32.0": {
 			pr_numbers: [17943]
 		},
 		{
-			type: "feat"
+			type: "perf"
 			scopes: ["config"]
 			description: """
 				Configuration fields that are field lookups (such as `log_schema.timestamp_key`) are
@@ -158,7 +158,7 @@ releases: "0.32.0": {
 			pr_numbers: [17941]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now scrapes configured targets in parallel.
