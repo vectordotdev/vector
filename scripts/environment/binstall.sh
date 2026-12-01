@@ -20,8 +20,10 @@ download() {
 
 os="$(uname -s)"
 machine="$(uname -m)"
+sha256_check=(sha256sum --check)
 
 if [ "$os" = "Darwin" ]; then
+  sha256_check=(shasum -a 256 -c)
   if [ "$machine" = "arm64" ]; then
     url="${base_url}-aarch64-apple-darwin.zip"
     download_sha256sum="${BINSTALL_SHA256SUM_AARCH64_DARWIN}"
@@ -69,7 +71,7 @@ else
     exit 1
 fi
 
-echo "${download_sha256sum} $(echo output.*)" | sha256sum --check
+printf '%s  %s\n' "${download_sha256sum}" "$(echo output.*)" | "${sha256_check[@]}"
 
 case "$(echo output.*)" in
     *.zip) unzip output.* ;;
