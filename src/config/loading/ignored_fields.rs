@@ -5,16 +5,17 @@
 //! fields of each input variant, including aliases and arbitrary maps. Evaluate a permissive
 //! copy of that schema to collect the fields belonging to matching variants.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use jsonschema::Validator;
 use serde_json::{Map, Value};
 use vector_config::{
+    component::{
+        ComponentMarker, ComponentSchemaFilter, EnrichmentTableComponent, SinkComponent,
+        SourceComponent, TransformComponent,
+    },
     constants::{METADATA, SERDE_ALIASES, SERDE_VARIANT_ALIASES},
-    schema::generate_root_schema,
+    schema::generate_root_schema_with_component_filter,
 };
 
 use super::ComponentHint;
@@ -26,12 +27,53 @@ const IGNORED_FIELD: &str = "x-vector-ignored-field";
 const SERDE_IGNORED: &str = "serde::ignored";
 pub(super) const SERDE_OPTIONAL_TAG: &str = "serde::optional_tag";
 
-static VALIDATOR: LazyLock<Option<Validator>> = LazyLock::new(|| {
-    let result = generate_root_schema::<ConfigBuilder>()
+pub(super) fn find(map: &Map<String, Value>, hint: Option<ComponentHint>) -> Vec<String> {
+    let value = match hint {
+        Some(ComponentHint::Test) => serde_json::json!({"tests": map.values().collect::<Vec<_>>()}),
+        Some(hint) => serde_json::json!({hint.as_component_field(): map}),
+        None => Value::Object(map.clone()),
+    };
+    // Unconfigured components cannot have ignored fields. Describing only the configured ones
+    // keeps the validator proportional to the configuration, and it is dropped after this call.
+    let Some(validator) = build_validator(component_filter(&value)) else {
+        return Vec::new();
+    };
+    ignored_paths(&validator, &value)
+}
+
+/// Restricts each component kind to the types configured in `value`.
+fn component_filter(value: &Value) -> ComponentSchemaFilter {
+    fn allow<T: ComponentMarker + 'static>(
+        filter: &mut ComponentSchemaFilter,
+        value: &Value,
+        field: &str,
+    ) {
+        // Entries without a string type contribute nothing; Serde reports them.
+        let types = value
+            .get(field)
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Map::values)
+            .filter_map(|component| component.get("type")?.as_str())
+            .map(str::to_owned);
+        filter.allow::<T>(types);
+    }
+
+    let mut filter = ComponentSchemaFilter::default();
+    allow::<SourceComponent>(&mut filter, value, "sources");
+    allow::<TransformComponent>(&mut filter, value, "transforms");
+    allow::<SinkComponent>(&mut filter, value, "sinks");
+    allow::<EnrichmentTableComponent>(&mut filter, value, "enrichment_tables");
+    filter
+}
+
+fn build_validator(filter: ComponentSchemaFilter) -> Option<Validator> {
+    let result = generate_root_schema_with_component_filter::<ConfigBuilder>(filter)
         .map_err(|error| format!("{error:?}"))
         .and_then(|schema| serde_json::to_value(schema).map_err(|error| error.to_string()))
         .and_then(|mut schema| {
             prepare_schema(&mut schema);
+            // The schema value is dropped as soon as the validator is compiled.
             jsonschema::validator_for(&schema).map_err(|error| error.to_string())
         });
     match result {
@@ -41,18 +83,6 @@ static VALIDATOR: LazyLock<Option<Validator>> = LazyLock::new(|| {
             None
         }
     }
-});
-
-pub(super) fn find(map: &Map<String, Value>, hint: Option<ComponentHint>) -> Vec<String> {
-    let Some(validator) = VALIDATOR.as_ref() else {
-        return Vec::new();
-    };
-    let value = match hint {
-        Some(ComponentHint::Test) => serde_json::json!({"tests": map.values().collect::<Vec<_>>()}),
-        Some(hint) => serde_json::json!({hint.as_component_field(): map}),
-        None => Value::Object(map.clone()),
-    };
-    ignored_paths(validator, &value)
 }
 
 pub(super) fn warnings(paths: &[String]) -> Vec<String> {

@@ -11,7 +11,7 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use indoc::indoc;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
-use crate::config::{ConfigBuilder, Format, loading::ConfigBuilderLoader};
+use crate::config::{ConfigBuilder, ConfigPath, Format, loading::ConfigBuilderLoader};
 
 const CONFIG: &str = indoc! {r#"
     sources:
@@ -80,6 +80,129 @@ fn supported_defaults_aliases_and_maps_do_not_warn() {
         .unwrap();
     let (_, warnings) = builder.build_with_warnings().unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+fn load_directory(files: &[(&str, &str)]) -> ConfigBuilder {
+    let directory = tempfile::tempdir().unwrap();
+    for (path, contents) in files {
+        let path = directory.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    ConfigBuilderLoader::default()
+        .interpolate_env(false)
+        .load_from_paths(&[ConfigPath::Dir(directory.path().to_owned())])
+        .unwrap()
+}
+
+fn ignored_field_paths(builder: ConfigBuilder) -> Vec<String> {
+    let (_, warnings) = builder.build_with_warnings().unwrap();
+    let mut paths: Vec<_> = warnings
+        .iter()
+        .filter_map(|warning| {
+            let (path, _) = warning
+                .strip_prefix("DEPRECATED: Configuration field `")?
+                .split_once('`')?;
+            Some(path.to_owned())
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn ignored_field_is_reported_among_several_component_types() {
+    const FILES: &str = indoc! {r#"
+        type: file
+        include: ["/tmp/vector-ignored-fields/*.log"]
+    "#};
+    const HTTP: &str = indoc! {r#"
+        type: http_server
+        address: "127.0.0.1:18080"
+        auth:
+          strategy: bearer
+          token: "BEARER_SECRET"
+          username: "UNUSED_USERNAME"
+    "#};
+    const OUT: &str = indoc! {r#"
+        type: http
+        inputs: [files, http]
+        uri: "http://127.0.0.1:18081/"
+        encoding:
+          codec: json
+    "#};
+    let root = format!(
+        "sources:\n  files:\n{}  http:\n{}sinks:\n  out:\n{}",
+        indent(FILES),
+        indent(HTTP),
+        indent(OUT)
+    );
+    let from_root = ConfigBuilderLoader::default()
+        .interpolate_env(false)
+        .load_from_input(root.as_bytes(), Format::Yaml)
+        .unwrap();
+    // Each component directory is checked as one map holding every type configured in it.
+    let from_directory = load_directory(&[
+        ("sources/files.yaml", FILES),
+        ("sources/http.yaml", HTTP),
+        ("sinks/out.yaml", OUT),
+    ]);
+    for builder in [from_root, from_directory] {
+        assert_eq!(
+            ignored_field_paths(builder),
+            ["/sources/http/auth/username"]
+        );
+    }
+}
+
+#[cfg(feature = "transforms-filter")]
+#[test]
+fn ignored_fields_are_reported_for_each_component_kind() {
+    const CONFIG: &str = indoc! {r#"
+        sources:
+          files:
+            type: file
+            include: ["/tmp/vector-ignored-fields/*.log"]
+            fingerprinting:
+              strategy: device_and_inode
+              unknown_option: 42
+        transforms:
+          keep:
+            type: filter
+            inputs: [files]
+            condition:
+              type: vrl
+              source: '.keep == true'
+              unknown_option: 42
+        sinks:
+          out:
+            type: http
+            inputs: [keep]
+            uri: "http://127.0.0.1:18081/"
+            encoding:
+              codec: json
+            request:
+              retry_atempts: 3
+    "#};
+    let builder = ConfigBuilderLoader::default()
+        .interpolate_env(false)
+        .load_from_input(CONFIG.as_bytes(), Format::Yaml)
+        .unwrap();
+    assert_eq!(
+        ignored_field_paths(builder),
+        [
+            "/sinks/out/request/retry_atempts",
+            "/sources/files/fingerprinting/unknown_option",
+            "/transforms/keep/condition/unknown_option",
+        ]
+    );
+}
+
+fn indent(component: &str) -> String {
+    component
+        .lines()
+        .flat_map(|line| ["    ", line, "\n"])
+        .collect()
 }
 
 fn with_logs<T>(f: impl FnOnce() -> T) -> (T, String) {

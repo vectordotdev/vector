@@ -4,7 +4,7 @@ use serde_json::Value;
 use snafu::Snafu;
 use vector_config_common::{attributes::CustomAttribute, constants};
 
-use super::{ComponentMarker, GenerateConfig};
+use super::{ComponentMarker, GenerateConfig, filter};
 use crate::{
     Configurable, ConfigurableRef, GenerateError, Metadata, schema,
     schema::{SchemaGenerator, SchemaObject},
@@ -88,13 +88,19 @@ where
 
     /// Generate a schema object covering all the descriptions of this type.
     ///
+    /// When a [`ComponentSchemaFilter`](super::ComponentSchemaFilter) is active on the current
+    /// thread, only the descriptions it allows are included.
+    ///
     /// # Errors
     ///
     /// Returns an error if generating a registered component schema fails.
     pub fn generate_schemas(
         generator: &RefCell<SchemaGenerator>,
     ) -> Result<SchemaObject, GenerateError> {
-        let mut descriptions: Vec<_> = inventory::iter::<Self>.into_iter().collect();
+        let mut descriptions: Vec<_> = inventory::iter::<Self>
+            .into_iter()
+            .filter(|desc| filter::is_allowed::<T>(desc.component_name))
+            .collect();
         descriptions.sort_unstable_by_key(|desc| desc.component_name);
         let subschemas: Vec<SchemaObject> = descriptions
             .into_iter()

@@ -1,9 +1,12 @@
 mod description;
+mod filter;
 mod generate;
 mod marker;
 
+pub(crate) use self::filter::ComponentSchemaFiltering;
 pub use self::{
     description::{ComponentDescription, ExampleError},
+    filter::ComponentSchemaFilter,
     generate::GenerateConfig,
     marker::{
         ApiComponent, ComponentMarker, EnrichmentTableComponent, GlobalOptionComponent,
