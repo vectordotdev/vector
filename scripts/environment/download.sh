@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# This helper can be removed once the curl baseline upgrade tracked in
+# https://github.com/vectordotdev/vector/issues/27389 is resolved.
+
 # GET a release asset, retrying GitHub's HTTP 618 (jwt:expired) by requesting
 # the original URL again. Let curl handle ordinary transient errors according
 # to each caller's retry flags, including the server's Retry-After header.
