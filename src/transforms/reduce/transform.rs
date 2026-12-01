@@ -456,7 +456,7 @@ async fn run_shard(
 }
 
 async fn route(
-    group_by: Vec<String>,
+    group_by: Vec<OwnedTargetPath>,
     shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
     input_rx: Pin<Box<dyn Stream<Item = Event> + Send>>,
 ) {
@@ -472,7 +472,7 @@ async fn route(
             let mut state = hasher.build_hasher();
             group_by
                 .iter()
-                .map(|field| log.parse_path_and_get_value(field).ok().flatten())
+                .map(|field| log.get(field))
                 .for_each(|value| value.hash(&mut state));
 
             #[expect(
