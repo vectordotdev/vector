@@ -948,7 +948,7 @@ mod tests {
 
 #[derive(Debug, Clone)]
 pub struct AzureBlobRequest {
-    pub(super) finalizers: EventFinalizers,
+    pub finalizers: EventFinalizers,
     pub blob_data: Bytes,
     pub content_encoding: Option<&'static str>,
     pub content_type: &'static str,
