@@ -479,7 +479,7 @@ async fn run_shard(
 }
 
 async fn route(
-    group_by: Vec<String>,
+    group_by: Vec<OwnedTargetPath>,
     shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
     max_batch_delay: Duration,
     input: Pin<Box<dyn Stream<Item = Event> + Send>>,
@@ -509,7 +509,7 @@ async fn route(
 
 struct ShardPartitioner {
     hasher: RandomState,
-    group_by: Vec<String>,
+    group_by: Vec<OwnedTargetPath>,
     shards: usize,
 }
 
@@ -530,7 +530,7 @@ impl Partitioner for ShardPartitioner {
         let mut state = self.hasher.build_hasher();
         self.group_by
             .iter()
-            .map(|field| log.parse_path_and_get_value(field).ok().flatten())
+            .map(|field| log.get(field))
             .for_each(|value| value.hash(&mut state));
 
         Ok(PartitionDecision::Route(
