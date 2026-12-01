@@ -28,7 +28,7 @@ _schemaDefinitions: "codecs::encoding::framing::framer::FramingConfig": object: 
 			length_delimited: """
 				Event data is prefixed with its length in bytes.
 
-				The prefix is a 32-bit unsigned integer, little endian.
+				The prefix is a 32-bit unsigned integer, big endian.
 				"""
 			newline_delimited: "Event data is delimited by a newline (LF) character."
 			varint_length_delimited: """
