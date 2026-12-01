@@ -26,7 +26,7 @@ use crate::{
     event::Event,
     internal_events::{
         SocketBindError, SocketEventsReceived, SocketMode, SocketMulticastGroupJoinError,
-        SocketReceiveError, SocketReceiveTaskFailed, StreamClosedError,
+        SocketReceiveError, SocketReceiveTaskError, StreamClosedError,
     },
     net,
     serde::default_decoding,
@@ -292,7 +292,7 @@ pub(super) fn udp(
                 Ok(Err(error)) => return Err(error),
                 Err(error) => {
                     let reason = error.to_string();
-                    emit(SocketReceiveTaskFailed {
+                    emit(SocketReceiveTaskError {
                         mode: SocketMode::Udp,
                         error,
                     });

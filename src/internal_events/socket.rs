@@ -208,26 +208,25 @@ impl<E: std::fmt::Display> InternalEvent for SocketReceiveError<E> {
 }
 
 #[derive(Debug, NamedInternalEvent)]
-pub struct SocketReceiveTaskFailed<E> {
+pub struct SocketReceiveTaskError<E> {
     pub mode: SocketMode,
     pub error: E,
 }
 
-impl<E: std::fmt::Display> InternalEvent for SocketReceiveTaskFailed<E> {
+impl<E: std::fmt::Display> InternalEvent for SocketReceiveTaskError<E> {
     fn emit(self) {
         let mode = self.mode.as_str();
-        let reason = "Socket receive task failed.";
         error!(
-            message = reason,
+            message = "Error in socket receive task.",
             error = %self.error,
-            error_code = "socket_receive_task_failed",
+            error_code = "socket_receive_task",
             error_type = error_type::READER_FAILED,
             stage = error_stage::RECEIVING,
             %mode,
         );
         counter!(
             CounterName::ComponentErrorsTotal,
-            "error_code" => "socket_receive_task_failed",
+            "error_code" => "socket_receive_task",
             "error_type" => error_type::READER_FAILED,
             "stage" => error_stage::RECEIVING,
             "mode" => mode,
