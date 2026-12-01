@@ -239,6 +239,7 @@ mod tests {
         },
         socket2::SockRef,
         tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout},
+        tracing_subscriber::filter::LevelFilter,
     };
 
     #[test]
@@ -371,10 +372,13 @@ mod tests {
     }
 
     #[cfg(feature = "sources-socket")]
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn tcp_framing_error_includes_peer_addr() {
-        trace::init(false, false, "warn", 10, None);
+        // Source and connection tasks share this test thread and its subscriber.
+        let _subscriber = tracing::subscriber::set_default(trace::internal_logs_test_subscriber(
+            LevelFilter::WARN,
+        ));
         trace::reset_early_buffer();
         let logs = start_source().await;
 
@@ -412,7 +416,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(event.as_log()["peer_addr"], peer_addr.to_string().into());
+        let log = event.as_log();
+        assert_eq!(log["peer_addr"], peer_addr.to_string().into());
+        assert_eq!(log["metadata.target"], "codecs::internal_events".into());
     }
 
     // Register a span field through the same macro downstream crates would use, then verify

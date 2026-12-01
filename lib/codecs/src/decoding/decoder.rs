@@ -74,10 +74,7 @@ impl Decoder {
         frame: Result<Option<Bytes>, BoxedFramingError>,
     ) -> Result<Option<DecodedFrame>, Error> {
         let frame = frame.map_err(|error| {
-            emit(DecoderFramingError {
-                error: &error,
-                peer_addr: None,
-            });
+            emit(DecoderFramingError { error: &error });
             Error::FramingError(error)
         })?;
 

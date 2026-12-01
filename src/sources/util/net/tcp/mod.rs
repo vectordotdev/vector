@@ -18,7 +18,7 @@ use tokio_util::codec::Decoder;
 use tracing::Instrument;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
-    codecs::{ReadyFrames, StreamDecodingError, internal_events::DecoderFramingError},
+    codecs::{ReadyFrames, StreamDecodingError},
     config::{LegacyKey, LogNamespace, SourceAcknowledgementsConfig},
     event::{BatchNotifier, BatchStatus, Event},
     finalization::AddBatchNotifier,
@@ -42,6 +42,7 @@ use crate::{
         ConnectionOpen, OpenGauge, SocketBindError, SocketEventsReceived, SocketMode,
         SocketReceiveError, StreamClosedError, TcpBytesReceived, TcpSendAckError,
         TcpSocketTlsConnectionError, TcpSocketTlsHandshakeTimeout, TcpSourceConnectionClosed,
+        TcpSourceFramingError,
     },
     net::is_graceful_tls_shutdown,
     sources::SourceError,
@@ -474,10 +475,7 @@ async fn handle_stream<T>(
                     }
                     Some(Err(error)) => {
                         if !<<T as TcpSource>::Error as StreamDecodingError>::can_continue(&error) {
-                            emit(DecoderFramingError {
-                                error,
-                                peer_addr: Some(peer_addr),
-                            });
+                            emit(TcpSourceFramingError { error, peer_addr });
                             break;
                         }
                     }

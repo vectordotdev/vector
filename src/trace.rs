@@ -152,6 +152,11 @@ pub fn reset_early_buffer() -> Option<Vec<LogEvent>> {
     get_early_buffer().replace(Vec::new())
 }
 
+#[cfg(all(test, feature = "sources-internal_logs", feature = "sources-socket"))]
+pub(crate) fn internal_logs_test_subscriber(level: LevelFilter) -> impl Subscriber {
+    tracing_subscriber::registry().with(BroadcastLayer::new().with_filter(level))
+}
+
 /// Gets a  mutable reference to the early buffer.
 fn get_early_buffer() -> MutexGuard<'static, Option<Vec<LogEvent>>> {
     BUFFER
