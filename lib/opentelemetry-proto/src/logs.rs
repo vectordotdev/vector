@@ -274,8 +274,8 @@ impl ResourceLog {
 ///
 /// - The source does not keep the resource and scope `schema_url` or the resource
 ///   `dropped_attributes_count`, so these fields are empty.
-/// - A `bytes_value` becomes a `string_value`, because the source decodes both to the same
-///   Vector value. Bytes that are not valid UTF-8 are replaced with U+FFFD.
+/// - A `bytes_value` containing valid UTF-8 becomes a `string_value`. Other bytes stay as
+///   `bytes_value`.
 /// - A record without `time_unix_nano` gets the observed time, because the source uses the
 ///   observed time as the event timestamp.
 /// - The request has one `ResourceLogs` and one `ScopeLogs` for the one record, so records
@@ -495,7 +495,7 @@ fn take_record_fields(
 ) -> (Resource, InstrumentationScope) {
     record.severity_text = take(fields, path!(SEVERITY_TEXT_KEY), into_string).unwrap_or_default();
     record.severity_number = take(fields, path!(SEVERITY_NUMBER_KEY), into_i32).unwrap_or_default();
-    record.flags = take(fields, path!(FLAGS_KEY), into_flags).unwrap_or_default();
+    record.flags = take_trace_flags(fields);
     record.event_name = take(fields, path!(EVENT_NAME_KEY), into_string).unwrap_or_default();
     record.dropped_attributes_count =
         take(fields, path!(DROPPED_ATTRIBUTES_COUNT_KEY), into_u32).unwrap_or_default();
@@ -775,14 +775,21 @@ fn into_u32(value: Value) -> Result<u32, Value> {
     }
 }
 
-fn into_flags(value: Value) -> Result<u32, Value> {
-    // OTLP's fixed32 flags field reserves the upper 24 bits.
-    match value {
-        Value::Integer(int) => u8::try_from(int)
-            .map(u32::from)
-            .map_err(|_| Value::Integer(int)),
-        other => Err(other),
+fn take_trace_flags(fields: &mut Value) -> u32 {
+    let path = path!(FLAGS_KEY);
+    let Some(flags) = fields
+        .get(path)
+        .and_then(Value::as_integer)
+        .and_then(|value| u32::try_from(value).ok())
+    else {
+        return 0;
+    };
+    // OTLP reserves the upper 24 bits. Keep the original as an attribute if any are set.
+    let trace_flags = flags & u32::from(u8::MAX);
+    if flags == trace_flags {
+        fields.remove(path, true);
     }
+    trace_flags
 }
 
 /// Any `i32` is accepted, because the source keeps severity numbers that are newer than the
@@ -974,6 +981,26 @@ mod tests {
             LogRecord {
                 time_unix_nano: 10_000_000_000_000_000_005,
                 observed_time_unix_nano: u64::MAX,
+                ..Default::default()
+            },
+        );
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            assert_round_trip(&expected, namespace, &LogSchema::default());
+        }
+    }
+
+    #[test]
+    fn decoded_log_binary_body_and_attribute_round_trip() {
+        let expected = request(
+            None,
+            InstrumentationScope::default(),
+            LogRecord {
+                time_unix_nano: 1,
+                observed_time_unix_nano: 2,
+                body: Some(AnyValue {
+                    value: Some(PBValue::BytesValue(vec![0xff, 0x00])),
+                }),
+                attributes: vec![kv("binary", PBValue::BytesValue(vec![0x80]))],
                 ..Default::default()
             },
         );
@@ -1318,7 +1345,8 @@ mod tests {
         log.insert(event_path!("span_id"), "0102");
         // Larger than an OTLP `int32`.
         log.insert(event_path!("severity_number"), 1_i64 << 31);
-        log.insert(event_path!(FLAGS_KEY), 0x100);
+        // The valid trace flag is retained, while the reserved bit makes this an attribute too.
+        log.insert(event_path!(FLAGS_KEY), 0x101);
         log.insert(event_path!("attributes", "host"), "from-attributes");
         log.insert(event_path!("host"), "from-root");
 
@@ -1327,13 +1355,13 @@ mod tests {
         assert_eq!(record.trace_id, Vec::<u8>::new());
         assert_eq!(record.span_id, Vec::<u8>::new());
         assert_eq!(record.severity_number, 0);
-        assert_eq!(record.flags, 0);
+        assert_eq!(record.flags, 1);
         // Keys from `attributes` come first and win over top-level fields with the same key.
         assert_eq!(
             record.attributes,
             vec![
                 kv("host", string("from-attributes")),
-                kv(FLAGS_KEY, PBValue::IntValue(0x100)),
+                kv(FLAGS_KEY, PBValue::IntValue(0x101)),
                 kv("severity_number", PBValue::IntValue(1 << 31)),
                 kv("span_id", string("0102")),
                 kv("trace_id", string("not-hex")),

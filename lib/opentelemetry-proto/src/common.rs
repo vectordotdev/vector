@@ -27,18 +27,16 @@ impl From<PBValue> for Value {
     }
 }
 
-/// Inverse of `From<PBValue> for Value`. Strings become `string_value`; byte strings become
-/// `string_value` with a lossy UTF-8 decode. Timestamps and regexes have no
-/// OTLP equivalent and are encoded as strings. `Null` becomes an empty `AnyValue`.
+/// Inverse of `From<PBValue> for Value`. Strings and valid UTF-8 bytes become `string_value`.
+/// Non-UTF-8 bytes become `bytes_value`. Timestamps and regexes have no OTLP equivalent and
+/// are encoded as strings. `Null` becomes an empty `AnyValue`.
 impl From<Value> for AnyValue {
     fn from(value: Value) -> Self {
         let value = match value {
-            Value::Bytes(_) => PBValue::StringValue(
-                value
-                    .to_str_lossy()
-                    .expect("`Value::Bytes` always converts to a string")
-                    .into_owned(),
-            ),
+            Value::Bytes(bytes) => match String::from_utf8(Vec::from(bytes)) {
+                Ok(string) => PBValue::StringValue(string),
+                Err(error) => PBValue::BytesValue(error.into_bytes()),
+            },
             Value::String(string) => PBValue::StringValue(string.into()),
             Value::Regex(regex) => PBValue::StringValue(regex.as_str().to_owned()),
             Value::Integer(int) => PBValue::IntValue(int),
