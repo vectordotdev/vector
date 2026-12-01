@@ -110,15 +110,9 @@ For this reason, when creating the content in a fragment, the format must be ren
 For example, avoid separating content with markdown header syntax, as it will render
 as a heading in the main changelog rather than a list item. Instead, separate content with newlines.
 
-A good fragment answers three questions:
-
-1. How does this change affect user-visible behavior?
-2. Which components are affected?
-3. Which config fields are introduced or affected?
-
-Keep fragments concise. Use the names users see in configuration, queries, or output.
-Omit Rust type names, module paths, and other implementation details. For performance
-improvements, describe the operation and the cases that get faster.
+Lead with a concise description of the change to user-facing behavior, configuration, or
+usage. Name the affected components and use the terms readers see in their configuration,
+queries, or output. Omit Rust type names, module paths, and other implementation details.
 
 ### Breaking changes
 
