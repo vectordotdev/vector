@@ -40,15 +40,13 @@ generated: components: sources: syslog: configuration: {
 	}
 	max_length: {
 		description: """
-			The maximum buffer size of incoming messages, in bytes.
+			The maximum length of an incoming message, in bytes.
 
-			Messages larger than this are truncated.
+			Messages larger than this limit are dropped. TCP and Unix stream default to 100 KiB.
+			UDP applies a limit only when this option is set.
 			"""
 		required: false
-		type: uint: {
-			default: 102400
-			unit:    "bytes"
-		}
+		type: uint: unit: "bytes"
 	}
 	mode: {
 		description: "The type of socket to use."
