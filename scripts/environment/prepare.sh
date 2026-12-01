@@ -302,7 +302,7 @@ install_cue() {
   mkdir -p "$install_dir"
 
   download_with_retry "https://github.com/cue-lang/cue/releases/download/v${CUE_VERSION}/${archive}" \
-    "${temp}/${archive}"
+    "${temp}/${archive}" --retry 5 --retry-delay 2
   tar -xzf "${temp}/${archive}" -C "$temp" cue
   install -m 0755 "${temp}/cue" "${install_dir}/cue"
   rm -rf "$temp"
@@ -330,7 +330,7 @@ install_mold() {
   mkdir -p "$install_dir"
 
   download_with_retry "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/${archive}" \
-    "${temp}/${archive}"
+    "${temp}/${archive}" --retry 5 --retry-delay 2
   tar -xzf "${temp}/${archive}" -C "$temp"
   install -m 0755 "${temp}/${target}/bin/mold" "${install_dir}/mold"
   install -m 0755 "${temp}/${target}/lib/mold/mold-wrapper.so" "${install_dir}/mold-wrapper.so"

@@ -119,7 +119,7 @@ install_protoc() {
   local download_path="${TMP_DIR}/${archive}"
 
   echo "Downloading ${url}"
-  download_with_retry "${url}" "${download_path}"
+  download_with_retry "${url}" "${download_path}" --retry 5 --retry-delay 10
 
   local actual_sha256
   actual_sha256="$(sha256_of "${download_path}")"

@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
 
-# GET a URL into a file, retrying failures including GitHub's HTTP 618
-# jwt:expired responses. Restart from the original URL to obtain a fresh
-# redirect, and use --output so partial downloads are overwritten each time.
-# A shell loop also works with curl < 7.71, without --retry-all-errors.
+# GET a release asset, retrying GitHub's HTTP 618 (jwt:expired) by requesting
+# the original URL again. Let curl handle ordinary transient errors according
+# to each caller's retry flags, including the server's Retry-After header.
+# The 618 retry also works with the older curl in the cross-build images.
 # Usage: download_with_retry <url> <output> [additional curl options...]
 download_with_retry() {
   local url=$1
   local output=$2
   shift 2
 
-  local attempt exit_code
+  local attempt exit_code http_status
   for attempt in 1 2 3 4 5 6; do
-    if curl --fail --silent --show-error --location \
-      --output "$output" "$@" "$url"; then
+    if http_status=$(curl --fail --silent --show-error --location \
+      --write-out '%{http_code}' --output "$output" "$@" "$url"); then
       return 0
     else
       exit_code=$?
     fi
 
-    if [[ "$attempt" == 6 ]]; then
+    if [[ "$exit_code" != 22 || "$http_status" != 618 || "$attempt" == 6 ]]; then
       return "$exit_code"
     fi
-    echo "Download failed; retrying in 2 seconds (attempt $((attempt + 1))/6): $url" >&2
+    echo "HTTP 618; retrying in 2 seconds (attempt $((attempt + 1))/6): $url" >&2
     sleep 2
   done
 }

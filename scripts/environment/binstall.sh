@@ -32,7 +32,7 @@ if [ "$os" = "Darwin" ]; then
     exit 1
   fi
 
-  download_with_retry "$url" output.zip --proto '=https' --tlsv1.2
+  download_with_retry "$url" output.zip --retry 3 --proto '=https' --tlsv1.2
 elif [ "$os" = "Linux" ]; then
   if [ "$machine" = "armv7l" ]; then
     target="armv7-unknown-linux-musleabihf"
@@ -51,7 +51,7 @@ elif [ "$os" = "Linux" ]; then
 
   url="${base_url}-${target}.tgz"
 
-  download_with_retry "$url" output.tgz --proto '=https' --tlsv1.2
+  download_with_retry "$url" output.tgz --retry 3 --proto '=https' --tlsv1.2
 elif [[ "$os" == MINGW64_NT-* ]]; then
   if [ "$machine" = "x86_64" ]; then
     target="${machine}-pc-windows-msvc"
@@ -63,7 +63,7 @@ elif [[ "$os" == MINGW64_NT-* ]]; then
   fi
 
   url="${base_url}-${target}.zip"
-  download_with_retry "$url" output.zip --proto '=https' --tlsv1.2
+  download_with_retry "$url" output.zip --retry 3 --proto '=https' --tlsv1.2
 else
     echo "Unsupported OS ${os}"
     popd
