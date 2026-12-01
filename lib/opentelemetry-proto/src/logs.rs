@@ -717,11 +717,13 @@ fn into_body(value: Value) -> Option<AnyValue> {
 }
 
 /// Not `timestamp_nanos_opt`, whose `i64` ends in 2262: the OTLP `uint64` ends in 2554.
+/// Zero represents an unknown or missing timestamp in OTLP, so it is not encodable.
 fn timestamp_nanos(timestamp: &DateTime<Utc>) -> Option<u64> {
     u64::try_from(timestamp.timestamp())
         .ok()?
         .checked_mul(1_000_000_000)?
         .checked_add(u64::from(timestamp.timestamp_subsec_nanos()))
+        .filter(|nanos| *nanos != 0)
 }
 
 fn into_timestamp_nanos(value: Value) -> Result<u64, Value> {
@@ -933,6 +935,46 @@ mod tests {
     }
 
     #[test]
+    fn native_log_keeps_epoch_timestamps_as_attributes() {
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            for nanos in [0, 1] {
+                let mut log = LogEvent::from("message");
+                if namespace == LogNamespace::Vector {
+                    log.metadata_mut()
+                        .value_mut()
+                        .insert(path!("vector", "source_type"), SOURCE_NAME);
+                }
+                for key in [TIMESTAMP_KEY, OBSERVED_TIMESTAMP_KEY] {
+                    namespace.insert_source_metadata(
+                        SOURCE_NAME,
+                        &mut log,
+                        Some(LegacyKey::Overwrite(path!(key))),
+                        path!(key),
+                        Utc.timestamp_nanos(nanos),
+                    );
+                }
+
+                let request = encode_log_event(log, &LogSchema::default());
+                let record = &request.resource_logs[0].scope_logs[0].log_records[0];
+                assert_eq!(record.time_unix_nano, u64::try_from(nanos).unwrap());
+                assert_eq!(
+                    record.observed_time_unix_nano,
+                    u64::try_from(nanos).unwrap()
+                );
+                let expected = if nanos == 0 {
+                    vec![
+                        kv(OBSERVED_TIMESTAMP_KEY, string("1970-01-01T00:00:00Z")),
+                        kv(TIMESTAMP_KEY, string("1970-01-01T00:00:00Z")),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(record.attributes, expected, "{namespace:?}, {nanos}");
+            }
+        }
+    }
+
+    #[test]
     fn decoded_log_with_unknown_severity_number_round_trips() {
         // A severity number that is newer than the vendored OTLP schema.
         let severity_number = 25;
@@ -1067,22 +1109,24 @@ mod tests {
     #[test]
     fn native_legacy_log_keeps_invalid_metadata_timestamp_as_attribute() {
         let schema = metadata_timestamp_key_schema();
-        let mut log = LogEvent::from("disk full");
-        // Before the epoch, so not in the OTLP `uint64` range.
-        log.insert(
-            schema.timestamp_key_target_path().unwrap(),
-            Utc.timestamp_nanos(-1),
-        );
-        log.insert(event_path!("timestamp"), Utc.timestamp_nanos(5));
+        for (nanos, expected) in [
+            (-1, "1969-12-31T23:59:59.999999999Z"),
+            (0, "1970-01-01T00:00:00Z"),
+        ] {
+            let mut log = LogEvent::from("disk full");
+            // Before the epoch or zero, which OTLP reserves for a missing timestamp.
+            log.insert(
+                schema.timestamp_key_target_path().unwrap(),
+                Utc.timestamp_nanos(nanos),
+            );
+            log.insert(event_path!("timestamp"), Utc.timestamp_nanos(5));
 
-        let request = encode_log_event(log, &schema);
-        let record = &request.resource_logs[0].scope_logs[0].log_records[0];
-        // The event-root fallback supplies `time_unix_nano`.
-        assert_eq!(record.time_unix_nano, 5);
-        assert_eq!(
-            record.attributes,
-            vec![kv("timestamp", string("1969-12-31T23:59:59.999999999Z"))]
-        );
+            let request = encode_log_event(log, &schema);
+            let record = &request.resource_logs[0].scope_logs[0].log_records[0];
+            // The event-root fallback supplies `time_unix_nano`.
+            assert_eq!(record.time_unix_nano, 5);
+            assert_eq!(record.attributes, vec![kv("timestamp", string(expected))]);
+        }
     }
 
     #[test]
