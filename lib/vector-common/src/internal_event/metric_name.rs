@@ -24,7 +24,6 @@ pub enum CounterName {
     BufferErrorsTotal,
     // Internal events from src/internal_events/
     AggregateEventsRecordedTotal,
-    AggregateFailedUpdates,
     AggregateFailedUpdatesTotal,
     AggregateFlushesTotal,
     ApiStartedTotal,
@@ -395,7 +394,6 @@ impl CounterName {
             Self::BufferDiscardedBytesTotal => "buffer_discarded_bytes_total",
             Self::BufferErrorsTotal => "buffer_errors_total",
             Self::AggregateEventsRecordedTotal => "aggregate_events_recorded_total",
-            Self::AggregateFailedUpdates => "aggregate_failed_updates",
             Self::AggregateFailedUpdatesTotal => "aggregate_failed_updates_total",
             Self::AggregateFlushesTotal => "aggregate_flushes_total",
             Self::ApiStartedTotal => "api_started_total",
@@ -557,7 +555,6 @@ mod tests {
             "memory_enrichment_table_failed_insertions",
             "memory_enrichment_table_failed_reads",
             "memory_enrichment_table_ttl_expirations",
-            "aggregate_failed_updates",
         ]);
 
         for variant in CounterName::iter() {
