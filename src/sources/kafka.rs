@@ -635,8 +635,7 @@ impl ConsumerStateInner<Consuming> {
         let chunk_size = self
             .config
             .chunk_size
-            .map(Into::into)
-            .unwrap_or(DEFAULT_CHUNK_SIZE_EVENTS);
+            .map_or(DEFAULT_CHUNK_SIZE_EVENTS, Into::into);
         let mut out = self.out.clone();
 
         let (end_tx, end_signal) = oneshot::channel::<()>();
@@ -1026,10 +1025,11 @@ async fn parse_message(
 ) {
     let streams = messages
         .into_iter()
-        .filter_map(|msg| {
+        .map(|msg| {
             let entry = FinalizerEntry::from(&msg);
-            parse_stream(msg, decoder.clone(), decompressor, keys, log_namespace)
-                .map(|(count, stream)| (entry, count, stream))
+            let (count, stream) =
+                parse_stream(msg, decoder.clone(), decompressor, keys, log_namespace);
+            (entry, count, stream)
         })
         .map(|(entry, count, s)| {
             let (batch, receiver) = BatchNotifier::new_with_receiver();
@@ -1051,15 +1051,12 @@ async fn parse_message(
         });
 
     for (entry, count, receiver, mut stream) in streams {
-        match out.send_event_stream(&mut stream).await {
-            Err(_) => {
-                emit(StreamClosedError { count });
-            }
-            Ok(_) => {
-                drop(stream);
-                if let Some(f) = finalizer.as_ref() {
-                    f.add(entry, receiver);
-                }
+        if out.send_event_stream(&mut stream).await.is_err() {
+            emit(StreamClosedError { count });
+        } else {
+            drop(stream);
+            if let Some(f) = finalizer.as_ref() {
+                f.add(entry, receiver);
             }
         }
     }
@@ -1072,7 +1069,7 @@ fn parse_stream<'a>(
     decompressor: Option<&Decompressor>,
     keys: &'a Keys,
     log_namespace: LogNamespace,
-) -> Option<(usize, impl Stream<Item = Event> + 'a + use<'a>)> {
+) -> (usize, impl Stream<Item = Event> + 'a + use<'a>) {
     let size = msg.payload.len();
     emit(KafkaBytesReceived {
         byte_size: size,
@@ -1094,7 +1091,7 @@ fn parse_stream<'a>(
                 });
                 // Skip messages that cannot be decompressed, but still return an (empty) stream to commit the offset.
                 // Decompression failures are generally deterministic, so redelivery doesn't help.
-                return Some((0, futures::stream::empty().boxed()));
+                return (0, futures::stream::empty().boxed());
             }
         },
         None => Bytes::from_owner(msg.payload),
@@ -1131,7 +1128,7 @@ fn parse_stream<'a>(
         }
     }
     .boxed();
-    Some((count, stream))
+    (count, stream)
 }
 
 #[derive(Clone, Debug)]
@@ -1195,7 +1192,7 @@ impl ReceivedMessage {
             timestamp,
             key,
             headers: headers_map,
-            topic: msg.topic.to_string(),
+            topic: msg.topic.clone(),
             partition: msg.partition,
             offset: msg.offset,
         }
@@ -1677,7 +1674,7 @@ mod test {
     }
 }
 
-/// Our implementation of [rdkafka::message::OwnedMessage].
+/// Our implementation of [`rdkafka::message::OwnedMessage`].
 ///
 /// Needed to be able to take the payload from it, without copying it again.
 #[derive(Debug, Clone)]
@@ -1699,7 +1696,7 @@ impl TryFrom<BorrowedMessage<'_>> for OwnedMessage {
         match payload {
             None => Err(()),
             Some(payload) => Ok(OwnedMessage {
-                key: value.key().map(|k| k.to_vec()),
+                key: value.key().map(<[u8]>::to_vec),
                 payload: payload.to_vec(),
                 topic: value.topic().to_owned(),
                 timestamp: value.timestamp(),
@@ -2096,6 +2093,10 @@ mod integration_test {
         assert_eq!(messages, expected);
     }
 
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     async fn test_advances_offset_past_poison_messages(
         topic: String,
         group_id: String,
@@ -2134,10 +2135,6 @@ mod integration_test {
         );
     }
 
-    #[allow(
-        clippy::cast_possible_wrap,
-        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
-    )]
     #[tokio::test]
     async fn advances_offset_past_poison_messages() {
         let topic = format!("test-topic-{}", random_string(10));
