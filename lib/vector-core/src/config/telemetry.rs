@@ -73,6 +73,53 @@ cfg_if! {
         }
     }
 }
+/// Default aggregation resolution (1 minute) for internal event drop tracking.
+pub const DEFAULT_DROP_RESOLUTION_SECS: u64 = 60;
+
+/// Default rolling retention window (15 minutes) for internal event drop tracking.
+pub const DEFAULT_DROP_RETENTION_SECS: u64 = 900;
+
+/// Configuration for internal component event drop tracking.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DropTrackingOptions {
+    /// Whether internal component event drop tracking is enabled.
+    #[serde(default = "default_drop_tracking_enabled")]
+    pub enabled: bool,
+
+    /// Aggregation bucket resolution in seconds.
+    #[serde(default = "default_drop_resolution_secs")]
+    #[configurable(validation(range(min = 1)))]
+    pub resolution_secs: u64,
+
+    /// Total rolling retention period in seconds.
+    #[serde(default = "default_drop_retention_secs")]
+    #[configurable(validation(range(min = 1)))]
+    pub retention_secs: u64,
+}
+
+impl Default for DropTrackingOptions {
+    fn default() -> Self {
+        Self {
+            enabled: default_drop_tracking_enabled(),
+            resolution_secs: default_drop_resolution_secs(),
+            retention_secs: default_drop_retention_secs(),
+        }
+    }
+}
+
+const fn default_drop_tracking_enabled() -> bool {
+    false
+}
+
+const fn default_drop_resolution_secs() -> u64 {
+    DEFAULT_DROP_RESOLUTION_SECS
+}
+
+const fn default_drop_retention_secs() -> u64 {
+    DEFAULT_DROP_RETENTION_SECS
+}
 
 /// Sets options for the telemetry that Vector emits.
 #[configurable_component]
@@ -80,13 +127,31 @@ cfg_if! {
 #[serde(default)]
 pub struct Telemetry {
     pub tags: Tags,
+    /// Configuration for internal component event drop tracking.
+    #[serde(default, skip_serializing_if = "crate::serde::is_default")]
+    pub drop_tracking: DropTrackingOptions,
 }
 
 impl Telemetry {
     /// Merge two `Telemetry` instances together.
-    pub fn merge(&mut self, other: &Telemetry) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if both sides set different non-default `drop_tracking` configurations.
+    pub fn merge(&mut self, other: &Telemetry) -> Result<(), String> {
         self.tags.emit_service = self.tags.emit_service || other.tags.emit_service;
         self.tags.emit_source = self.tags.emit_source || other.tags.emit_source;
+
+        let default_drop_tracking = DropTrackingOptions::default();
+        if self.drop_tracking == other.drop_tracking {
+            // Same value on both sides.
+        } else if self.drop_tracking == default_drop_tracking {
+            self.drop_tracking = other.drop_tracking;
+        } else if other.drop_tracking != default_drop_tracking {
+            return Err("conflicting values for 'telemetry.drop_tracking' found".to_owned());
+        }
+
+        Ok(())
     }
 
     /// Returns true if any of the tag options are true.

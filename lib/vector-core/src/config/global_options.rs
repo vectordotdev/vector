@@ -322,7 +322,9 @@ impl GlobalOptions {
         }
 
         let mut telemetry = self.telemetry.clone();
-        telemetry.merge(&with.telemetry);
+        if let Err(err) = telemetry.merge(&with.telemetry) {
+            errors.push(err);
+        }
 
         let merged_expire_metrics_per_metric_set = match (
             &self.expire_metrics_per_metric_set,

@@ -15,7 +15,10 @@ pub use log_schema::{LogSchema, init_log_schema, log_schema};
 use lookup::{PathPrefix, lookup_v2::ValuePath, path};
 pub use output_id::OutputId;
 use serde::{Deserialize, Serialize};
-pub use telemetry::{Tags, Telemetry, init_telemetry, telemetry};
+pub use telemetry::{
+    DEFAULT_DROP_RESOLUTION_SECS, DEFAULT_DROP_RETENTION_SECS, DropTrackingOptions, Tags,
+    Telemetry, init_telemetry, telemetry,
+};
 pub use vector_common::config::ComponentKey;
 use vector_config::configurable_component;
 use vrl::value::Value;
