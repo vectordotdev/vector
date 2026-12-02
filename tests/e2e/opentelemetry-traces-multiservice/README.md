@@ -49,8 +49,10 @@ The test runs twice: once with HTTP ingress and once with gRPC ingress.
 Before Rust validation, vdev runs the `lifecycle` steps in [test.yaml](config/test.yaml).
 They allow Kafka consumers to finish, stop the producers and input Collector, then
 gracefully stop Vector while the output Collector still accepts traces.
-[drain_check.py](data/drain_check.py) then waits up to 120 seconds for the expected
-span count before the output Collector stops. An unclean Vector exit fails the run.
+vdev's Rust `wait_for_otlp_drain` step then reads capture snapshots from the output
+Collector, waiting up to 120 seconds for the expected span count before it stops.
+On timeout, it writes `drain-timeout` so Rust validation can report incomplete captures
+alongside its comparison diagnostics. An unclean Vector exit fails the run.
 Rust reads the finalized files, so retries do not need a fresh environment.
 The idle `demo-ready` container keeps the environment active until harness cleanup.
 

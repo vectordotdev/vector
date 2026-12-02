@@ -192,6 +192,8 @@ pub enum LifecycleStep {
     Stop(StopGroup),
     /// Run a compose service, usually kept out of `up` with a profile, to completion.
     Run(RunService),
+    /// Wait for OTLP JSONL output to reach the frozen input's span count.
+    WaitForOtlpDrain(WaitForOtlpDrain),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -224,6 +226,17 @@ pub struct StopGroup {
 #[serde(deny_unknown_fields)]
 pub struct RunService {
     pub service: String,
+    pub timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WaitForOtlpDrain {
+    /// Existing compose service with the capture volume mounted.
+    pub service: String,
+    /// Container directory containing input.jsonl, output.jsonl and workload-complete.
+    /// Supports environment placeholders such as `${CONFIG_INGRESS_EXPORTER}`.
+    pub directory: String,
     pub timeout_secs: u64,
 }
 
@@ -392,7 +405,11 @@ mod tests {
                   services: [vector]
                   timeout_secs: 90
                   reject_log_messages: [Failed to gracefully shut down in time]
-              - run: {service: drain-check, timeout_secs: 180}
+              - run: {service: finalizer, timeout_secs: 180}
+              - wait_for_otlp_drain:
+                  service: collector
+                  directory: /output/${CONFIG_INGRESS_EXPORTER}
+                  timeout_secs: 120
         "})
         .unwrap();
         assert_eq!(
@@ -418,8 +435,13 @@ mod tests {
                     reject_log_messages: vec!["Failed to gracefully shut down in time".into()],
                 }),
                 LifecycleStep::Run(RunService {
-                    service: "drain-check".into(),
+                    service: "finalizer".into(),
                     timeout_secs: 180,
+                }),
+                LifecycleStep::WaitForOtlpDrain(WaitForOtlpDrain {
+                    service: "collector".into(),
+                    directory: "/output/${CONFIG_INGRESS_EXPORTER}".into(),
+                    timeout_secs: 120,
                 }),
             ]
         );
@@ -442,6 +464,14 @@ mod tests {
             ),
             (
                 "before_validation: [{run: {service: a, timeout_secs: 1, extra: 1}}]",
+                "unknown field",
+            ),
+            (
+                "before_validation: [{wait_for_otlp_drain: {service: a, timeout_secs: 1}}]",
+                "directory",
+            ),
+            (
+                "before_validation: [{wait_for_otlp_drain: {service: a, directory: /output, timeout_secs: 1, extra: 1}}]",
                 "unknown field",
             ),
         ] {

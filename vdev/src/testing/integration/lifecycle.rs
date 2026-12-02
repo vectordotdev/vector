@@ -12,17 +12,17 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use super::Compose;
+use super::{Compose, capture_drain};
 use crate::{
     app::{self, CommandExt as _},
     testing::{
-        config::{LifecycleStep, RunService, StopGroup, WaitForSuccess},
+        config::{LifecycleStep, RunService, StopGroup, WaitForOtlpDrain, WaitForSuccess},
         docker::docker_command,
     },
-    utils::environment::{Environment, extract_present},
+    utils::environment::{Environment, extract_present, resolve_placeholders},
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Records that every step succeeded, so `vdev e2e test` never validates an environment whose
 /// lifecycle failed or did not run.
@@ -58,6 +58,7 @@ pub(super) fn run(
             }
             LifecycleStep::Stop(group) => steps_runner.stop(group),
             LifecycleStep::Run(service) => steps_runner.run_service(service),
+            LifecycleStep::WaitForOtlpDrain(wait) => steps_runner.wait_for_otlp_drain(wait),
         }
         .with_context(|| format!("lifecycle step {} ({}) failed", index + 1, describe(step)))?;
     }
@@ -79,6 +80,7 @@ fn describe(step: &LifecycleStep) -> String {
             format!("stop {}", targets.cloned().collect::<Vec<_>>().join(", "))
         }
         LifecycleStep::Run(service) => format!("run {}", service.service),
+        LifecycleStep::WaitForOtlpDrain(wait) => format!("drain OTLP captures in {}", wait.service),
     }
 }
 
@@ -227,6 +229,42 @@ impl Steps<'_> {
         } else {
             bail!("{}", failures.join("; "))
         }
+    }
+
+    fn wait_for_otlp_drain(&self, wait: &WaitForOtlpDrain) -> Result<()> {
+        let containers = self.containers(&service_label(&wait.service))?;
+        let [container] = containers.as_slice() else {
+            bail!(
+                "expected one {} container, found {}",
+                wait.service,
+                containers.len()
+            );
+        };
+        let directory = resolve_placeholders(&wait.directory, self.environment);
+        let snapshot = tempfile::tempdir()?;
+        // Docker cp works with distroless Collectors and remote Docker daemons; no shell or
+        // direct access to the host's volume directory is needed.
+        let result = capture_drain::wait(
+            snapshot.path(),
+            Duration::from_secs(wait.timeout_secs),
+            || {
+                docker_command(["cp", &format!("{container}:{directory}/.")])
+                    .arg(snapshot.path())
+                    .check_output()?;
+                Ok(())
+            },
+        )?;
+        info!(
+            "Captures drained: {} input spans, {} output spans",
+            result.input_spans, result.output_spans,
+        );
+        if let Some(marker) = result.timeout_marker {
+            docker_command(["cp"])
+                .arg(marker)
+                .arg(format!("{container}:{directory}/drain-timeout"))
+                .check_output()?;
+        }
+        Ok(())
     }
 
     fn run_service(&self, service: &RunService) -> Result<()> {

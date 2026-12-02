@@ -24,6 +24,7 @@ use crate::{
     utils::environment::{Environment, extract_present, rename_environment_keys},
 };
 
+mod capture_drain;
 mod lifecycle;
 
 const NETWORK_ENV_VAR: &str = "VECTOR_NETWORK";

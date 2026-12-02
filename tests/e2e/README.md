@@ -43,6 +43,13 @@ to run against an environment whose lifecycle did not complete. Each step is a s
   `require_success: false`), or any of the rejected log messages.
 - `run: {service, timeout_secs}`: run a compose service, usually kept out of `up` with
   `profiles`, to a successful exit.
+- `wait_for_otlp_drain: {service, directory, timeout_secs}`: read OTLP JSONL captures from an
+  existing service using Docker's copy command. After `workload-complete` exists and the input
+  is frozen, wait until `output.jsonl` has at least as many spans as `input.jsonl`. On timeout,
+  write `drain-timeout` in the container directory and continue so validation can report the
+  incomplete captures. The directory supports environment placeholders such as
+  `${CONFIG_INGRESS_EXPORTER}`. Stop producers and flush Vector before this step, and stop the
+  output Collector afterward.
 
 See [datadog-traces](datadog-traces/config/test.yaml) and
 [opentelemetry-traces-multiservice](opentelemetry-traces-multiservice/config/test.yaml).
