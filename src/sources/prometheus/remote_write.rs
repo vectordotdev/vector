@@ -672,6 +672,8 @@ mod test {
         use vector_lib::prometheus::parser::proto;
 
         let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        // One timestamp for every sample, since the parser groups a histogram's series by timestamp.
+        let timestamp = chrono::Utc::now().timestamp_millis();
         let series = |name: &str, extra: &[(&str, &str)], value: f64| proto::TimeSeries {
             labels: std::iter::once(("__name__", name))
                 .chain(extra.iter().copied())
@@ -680,10 +682,7 @@ mod test {
                     value: value.into(),
                 })
                 .collect(),
-            samples: vec![proto::Sample {
-                value,
-                timestamp: chrono::Utc::now().timestamp_millis(),
-            }],
+            samples: vec![proto::Sample { value, timestamp }],
         };
         let histogram = |job: &str, bucket: f64, count: f64, sum: f64| {
             vec![
