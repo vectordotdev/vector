@@ -239,8 +239,11 @@ fn within_max_level(log: &LogEvent, max_level: Option<LogLevel>) -> bool {
     };
     match max_level {
         Some(max) => level <= tracing::Level::from(max),
+        // Records bridged from the `log` crate carry the `log` target in their metadata, and their
+        // original target in the `log.target` field.
         None => log
-            .get(event_path!("metadata", "target"))
+            .get(event_path!("log.target"))
+            .or_else(|| log.get(event_path!("metadata", "target")))
             .map(|value| value.to_string_lossy())
             .is_none_or(|target| crate::trace::startup_filter_enables(&target, level)),
     }
@@ -731,6 +734,26 @@ mod tests {
         assert_eq!(log["vector.component_id"], "foo".into());
         assert_eq!(log["vector.component_kind"], "source".into());
         assert_eq!(log["vector.component_type"], "file".into());
+    }
+
+    // Records bridged from the `log` crate must be filtered by their original target.
+    #[tokio::test]
+    #[serial]
+    async fn omitted_level_filters_bridged_records_by_original_target() {
+        trace::init(false, false, "off,internal_logs_test_dep=debug", 10, None);
+        trace::reset_early_buffer();
+
+        let rx = start_source().await;
+
+        let message = format!("Bridged record {}.", rand::random::<u64>());
+        tracing_log::log::debug!(target: "internal_logs_test_dep", "{message}");
+
+        sleep(Duration::from_millis(50)).await;
+        let matching = collect_ready(rx)
+            .into_iter()
+            .filter(|event| event.as_log()["message"] == message.as_str().into())
+            .count();
+        assert_eq!(matching, 1);
     }
 
     // Register a span field through the same macro downstream crates would use, then verify
