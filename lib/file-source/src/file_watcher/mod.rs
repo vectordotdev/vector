@@ -493,15 +493,11 @@ impl FileWatcher {
 
 async fn is_gzipped<R: AsyncRead + AsyncSeek + Unpin>(r: &mut BufReader<R>) -> io::Result<bool> {
     let mut magic = [0u8; GZIP_MAGIC.len()];
-    let mut read = 0;
-    while read < magic.len() {
-        match r.read(&mut magic[read..]).await {
-            Ok(0) => break,
-            Ok(n) => read += n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
+    let is_gzip = match r.read_exact(&mut magic).await {
+        Ok(_) => magic == GZIP_MAGIC,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(e),
+    };
     r.seek(SeekFrom::Start(0)).await?;
-    Ok(read == magic.len() && magic == GZIP_MAGIC)
+    Ok(is_gzip)
 }
