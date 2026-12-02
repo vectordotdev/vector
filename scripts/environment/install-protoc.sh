@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -o errexit -o verbose
 
+# shellcheck source=scripts/environment/download.sh
+source "$(dirname "${BASH_SOURCE[0]}")/download.sh"
+
 # A parameter can be optionally passed to this script to specify an alternative
 # location to install protoc. Default is /usr/bin.
 readonly INSTALL_PATH=${1:-"/usr/bin"}
@@ -116,10 +119,7 @@ install_protoc() {
   local download_path="${TMP_DIR}/${archive}"
 
   echo "Downloading ${url}"
-  # Stay compatible with the curl shipped by Ubuntu 20.04 focal (7.68.x) used
-  # in the ghcr.io/cross-rs/* base images: --retry-all-errors was only added
-  # in curl 7.71.0, so rely on the transport-level retry that --retry covers.
-  curl --retry 5 --retry-delay 10 -fsSL "${url}" -o "${download_path}"
+  download_with_retry "${url}" "${download_path}" --retry 5 --retry-delay 10
 
   local actual_sha256
   actual_sha256="$(sha256_of "${download_path}")"

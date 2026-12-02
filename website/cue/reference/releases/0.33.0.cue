@@ -393,7 +393,7 @@ releases: "0.33.0": {
 			pr_numbers: [18405]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["kafka sink"]
 			description: """
 				The `kafka` sink now builds requests concurrently which is expected to improve
