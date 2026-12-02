@@ -8,7 +8,7 @@ releases: "0.57.0": {
 	description: """
 		## Breaking Changes
 
-		See the [0.57 upgrade guide](/highlights/2026-07-14-0-57-0-upgrade-guide/) for full details
+		See the [0.57 upgrade guide](/releases/0.57.0/#upgrade-guide) for full details
 		and migration steps. At a glance, you are affected if you:
 
 		- rely on `${VAR}` interpolation in Vector configuration files: environment variable interpolation

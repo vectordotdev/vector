@@ -105,18 +105,59 @@ test("0.59 VRL changelog links to the inline migration", async ({ page }) => {
   ]);
 });
 
-test("0.59 legacy upgrade guide links keep their destinations", async ({ page }) => {
-  const oldGuide = "/highlights/2026-10-05-0-59-0-upgrade-guide/";
-  for (const [fragment, target] of [
-    ["", "#upgrade-guide"],
-    ["#avro-strict-schema-parsing", "#avro-strict-schema-parsing"],
-    ["#array", "#upgrade-guide-array"]
-  ]) {
-    await page.goto(oldGuide + fragment);
-    await expect(page).toHaveURL("/releases/0.59.0/" + target);
-    await expect(page.locator(target)).toBeInViewport();
+for (const { version, oldGuide, cards, migration, subheading } of [
+  {
+    version: "0.55.0",
+    oldGuide: "/highlights/2026-04-20-0-55-0-upgrade-guide/",
+    cards: 4,
+    migration: "http-headers-removed",
+    subheading: "action-needed-2"
+  },
+  {
+    version: "0.57.0",
+    oldGuide: "/highlights/2026-07-14-0-57-0-upgrade-guide/",
+    cards: 3,
+    migration: "template-confinement",
+    subheading: "action-needed-file-sink"
+  },
+  {
+    version: "0.58.0",
+    oldGuide: "/highlights/2026-08-26-0-58-0-upgrade-guide/",
+    cards: 7,
+    migration: "webhdfs-sink-defaults-endpoints-to-https",
+    subheading: "old-silently-dropped-events"
+  },
+  {
+    version: "0.59.0",
+    oldGuide: "/highlights/2026-10-05-0-59-0-upgrade-guide/",
+    cards: 7,
+    migration: "avro-strict-schema-parsing",
+    subheading: "array"
+  },
+  {
+    version: "0.60.0",
+    oldGuide: "/highlights/2026-10-19-0-60-0-upgrade-guide/",
+    cards: 2,
+    migration: "influxdb-version-required",
+    subheading: "new"
   }
-});
+]) {
+  test("legacy upgrade guide links keep their destinations for " + version, async ({ page }) => {
+    const release = "/releases/" + version + "/";
+    await page.goto(oldGuide);
+    await expect(page).toHaveURL(release + "#upgrade-guide");
+    await expect(page.locator(".upgrade-guide-entry")).toHaveCount(cards);
+
+    for (const [fragment, target] of [
+      [migration, migration],
+      [subheading, "upgrade-guide-" + subheading]
+    ]) {
+      await page.goto(oldGuide + "#" + fragment);
+      await expect(page).toHaveURL(release + "#" + target);
+      await expect(page.locator("#" + target)).toBeInViewport();
+    }
+  });
+}
 
 for (const { version, pulls } of [
   { version: "0.56.0", pulls: [1773, 1775] },

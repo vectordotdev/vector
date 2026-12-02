@@ -12,7 +12,7 @@ releases: "0.58.0": {
 		- [14 enhancements](/releases/0.58.0/#enhancements)
 		- [27 bug fixes](/releases/0.58.0/#bug-fixes)
 
-		Upgrading to 0.58? Read the [upgrade guide](/highlights/2026-08-26-0-58-0-upgrade-guide/).
+		Upgrading to 0.58? Read the [upgrade guide](/releases/0.58.0/#upgrade-guide).
 		"""#
 
 	date: "2026-08-26"

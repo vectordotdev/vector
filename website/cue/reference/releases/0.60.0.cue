@@ -13,7 +13,7 @@ releases: "0.60.0": {
 		- [2 performance improvements](/releases/0.60.0/#performance-improvements)
 		- [10 bug fixes](/releases/0.60.0/#bug-fixes)
 
-		Upgrading to 0.60? Read the [upgrade guide](/highlights/2026-10-19-0-60-0-upgrade-guide/).
+		Upgrading to 0.60? Read the [upgrade guide](/releases/0.60.0/#upgrade-guide).
 		"""#
 
 	date: "2026-10-19"
