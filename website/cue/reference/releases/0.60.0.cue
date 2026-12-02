@@ -9,7 +9,8 @@ releases: "0.60.0": {
 		- [2 breaking changes](/releases/0.60.0/#breaking-changes)
 		- [1 security change](/releases/0.60.0/#security-changes)
 		- [2 new features](/releases/0.60.0/#new-features)
-		- [6 enhancements](/releases/0.60.0/#enhancements)
+		- [4 enhancements](/releases/0.60.0/#enhancements)
+		- [2 performance improvements](/releases/0.60.0/#performance-improvements)
 		- [10 bug fixes](/releases/0.60.0/#bug-fixes)
 
 		Upgrading to 0.60? Read the [upgrade guide](/highlights/2026-10-19-0-60-0-upgrade-guide/).
@@ -175,7 +176,7 @@ releases: "0.60.0": {
 			contributors: ["thomasqueirozb"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Share the default log schema definition across new events instead of allocating
 				a separate copy for each event to improve log event ingestion performance.
@@ -200,7 +201,7 @@ releases: "0.60.0": {
 			contributors: ["arun.pidugu"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Improve VRL performance when reading variable subpaths and event or metadata fields.
 				"""#

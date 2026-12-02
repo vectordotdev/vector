@@ -9,7 +9,8 @@ releases: "0.61.0": {
 		- [1 breaking change](/releases/0.61.0/#breaking-changes)
 		- [3 security changes](/releases/0.61.0/#security-changes)
 		- [2 new features](/releases/0.61.0/#new-features)
-		- [6 enhancements](/releases/0.61.0/#enhancements)
+		- [3 enhancements](/releases/0.61.0/#enhancements)
+		- [3 performance improvements](/releases/0.61.0/#performance-improvements)
 		- [11 bug fixes](/releases/0.61.0/#bug-fixes)
 
 		Upgrading to 0.61? Read the [upgrade guide](/releases/0.61.0/#upgrade-guide).
@@ -158,7 +159,7 @@ releases: "0.61.0": {
 			contributors: ["thomasqueirozb"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Avoid storing a copy of the default schema definition on every event when the shared default applies, reducing allocation and reference-count overhead when creating events.
 				"""#
@@ -166,7 +167,7 @@ releases: "0.61.0": {
 			contributors: ["bruceg"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Optimized the log event estimated size cache to eliminate locked operations on
 				its value while building events, improving ingestion performance.
@@ -221,7 +222,7 @@ releases: "0.61.0": {
 			contributors: ["thomasqueirozb"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Configuration reloads on Windows no longer wait an extra 200 milliseconds after the changed components stop.
 				"""#
