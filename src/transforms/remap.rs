@@ -1380,6 +1380,64 @@ mod tests {
     }
 
     #[test]
+    fn check_remap_metric_value_write() {
+        // An integer is stored as a float. `assert_eq!` tells `100` apart from `100.0`, unlike
+        // `==`, so it fails if the next read sees the assigned integer instead of the stored value.
+        let tform = remap(RemapConfig {
+            source: Some(
+                indoc! {r"
+                    .gauge.value = 100
+                    assert_eq!(.gauge.value, 100.0)
+                "}
+                .to_string(),
+            ),
+            drop_on_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut state = tform.new_state();
+        let result = transform_one(&tform, &mut state, gauge(0.5)).unwrap();
+        assert_eq!(
+            result.as_metric().value(),
+            &MetricValue::Gauge { value: 100.0 }
+        );
+    }
+
+    #[test]
+    fn check_remap_metric_value_samples_write() {
+        // Use `assert_eq!` to distinguish integers from floats.
+        let tform = remap(RemapConfig {
+            source: Some(
+                indoc! {r#"
+                    .distribution.samples = [{"value": 2, "rate": 1}, {"value": 4.5, "rate": 3}]
+                    assert_eq!(.distribution.samples, [{"value": 2.0, "rate": 1}, {"value": 4.5, "rate": 3}])
+                "#}
+                .to_string(),
+            ),
+            drop_on_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let distribution = Event::Metric(Metric::new(
+            "observations",
+            MetricKind::Incremental,
+            MetricValue::Distribution {
+                samples: vector_lib::samples![1.0 => 1],
+                statistic: StatisticKind::Summary,
+            },
+        ));
+        let mut state = tform.new_state();
+        let result = transform_one(&tform, &mut state, distribution).unwrap();
+        assert_eq!(
+            result.as_metric().value(),
+            &MetricValue::Distribution {
+                samples: vector_lib::samples![2.0 => 1, 4.5 => 3],
+                statistic: StatisticKind::Summary,
+            }
+        );
+    }
+
+    #[test]
     fn check_remap_metric_value_special_values() {
         // Reads of special values, and of the fields for other types.
         let tform = remap(RemapConfig {
