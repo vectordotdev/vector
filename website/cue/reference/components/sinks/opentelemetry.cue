@@ -129,12 +129,15 @@ components: sinks: opentelemetry: {
 				`attributes` is used.
 
 				Vector's source type marker identifies the source component type that produced the
-				event, for example `source_type: file`. Its location is configured with
-				`log_schema.source_type_key` (default: `.source_type`). The codec omits this internal
-				field. If the configured path points to metadata and that field exists (for example,
-				`%source_type`), the matching payload field (`.source_type`) is kept as an attribute.
-				Otherwise, the matching event field is omitted, because some Legacy sources still
-				write the marker there.
+				event, for example `source_type: file`. In the Legacy namespace, its configured location
+				is `log_schema.source_type_key` (default: `.source_type`). The codec uses these rules:
+
+				- If the path points to an existing metadata field (for example, `%source_type`), the
+				  codec omits the metadata field. It sends the matching event field (`.source_type`) as
+				  a log record attribute unless that field is part of the message body.
+				- If the path points to an event field, the codec omits that field. If the path points to
+				  a metadata field that does not exist, the codec applies the same rule to the matching
+				  event field.
 
 				With `log_namespace: true` (Vector namespace), the entire event payload becomes the
 				OTLP `body`. A payload field named `.source_type` is preserved in the body, not sent
