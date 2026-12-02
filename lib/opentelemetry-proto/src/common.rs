@@ -1,8 +1,7 @@
 use bytes::Bytes;
-use chrono::SecondsFormat;
 use ordered_float::NotNan;
 use vector_core::event::metric::{TagValue, TagValueSet};
-use vrl::value::{ObjectMap, Value};
+use vrl::value::{ObjectMap, Value, value::timestamp_to_string};
 
 use super::proto::common::v1::{
     AnyValue, ArrayValue, KeyValue, KeyValueList, any_value::Value as PBValue,
@@ -42,9 +41,7 @@ impl From<Value> for AnyValue {
             Value::Integer(int) => PBValue::IntValue(int),
             Value::Float(float) => PBValue::DoubleValue(float.into_inner()),
             Value::Boolean(boolean) => PBValue::BoolValue(boolean),
-            Value::Timestamp(timestamp) => {
-                PBValue::StringValue(timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true))
-            }
+            Value::Timestamp(timestamp) => PBValue::StringValue(timestamp_to_string(&timestamp)),
             Value::Object(object) => PBValue::KvlistValue(KeyValueList {
                 values: object_into_kv_list(object),
             }),
