@@ -5,7 +5,7 @@ use vector_lib::internal_event::emit;
 
 use crate::sinks::util::partitioner::render_partition_value;
 
-use super::{batch::HttpBatchSizer, request_builder::HttpRequestBuilder};
+use super::{batch::HttpBatchConfig, request_builder::HttpRequestBuilder};
 use crate::sinks::{prelude::*, util::http::HttpRequest};
 use crate::template::ConfinedUriTemplate;
 
@@ -42,15 +42,14 @@ where
     }
 
     async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
-        let batch_sizer = HttpBatchSizer {
-            encoder: self.request_builder.encoder.encoder.clone(),
-        };
+        let encoder = self.request_builder.encoder.encoder.clone();
+        let cache_encoding = self.request_builder.encoder.can_cache_encoding();
         input
             // Batch the input stream with size calculation based on the configured codec
             .batched_partitioned(
                 KeyPartitioner::new(self.uri, self.headers),
                 self.batch_settings.timeout,
-                |_| self.batch_settings.as_item_size_config(batch_sizer.clone()),
+                |_| HttpBatchConfig::new(self.batch_settings, encoder.clone(), cache_encoding),
             )
             .filter_map(|result| async move { result.ok() })
             // Build requests with default concurrency limit.

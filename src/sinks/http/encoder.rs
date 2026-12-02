@@ -9,17 +9,16 @@ use vector_lib::codecs::{
     encoding::{
         Framer,
         Framer::{CharacterDelimited, NewlineDelimited},
-        Serializer::Json,
+        Serializer::{Json, NativeJson},
     },
 };
 
-use crate::{
-    event::Event,
-    sinks::{
-        prelude::*,
-        util::encoding::{Encoder as SinkEncoder, write_all},
-    },
+use crate::sinks::{
+    prelude::*,
+    util::encoding::{Encoder as SinkEncoder, write_all},
 };
+
+use super::batch::{HttpBatch, HttpBatchItem};
 
 #[derive(Clone, Debug)]
 pub(super) struct HttpEncoder {
@@ -30,6 +29,20 @@ pub(super) struct HttpEncoder {
 }
 
 impl HttpEncoder {
+    /// Returns whether encoding an event here would reproduce the frame from batch sizing.
+    ///
+    /// Reuse requires that nothing mutates the event on the way to the request, and that
+    /// framing a single event does not depend on the rest of the batch. The latter holds
+    /// for every `Framer`, each of which only wraps the bytes it is given. The payload
+    /// wrapper only applies to JSON arrays, but is checked so that extending it cannot
+    /// silently invalidate retained frames.
+    pub(super) fn can_cache_encoding(&self) -> bool {
+        matches!(self.encoder.serializer(), NativeJson(_))
+            && self.transformer == Transformer::default()
+            && self.payload_prefix.is_empty()
+            && self.payload_suffix.is_empty()
+    }
+
     /// Creates a new `HttpEncoder`.
     pub(super) const fn new(
         encoder: Encoder<Framer>,
@@ -46,16 +59,17 @@ impl HttpEncoder {
     }
 }
 
-impl SinkEncoder<Vec<Event>> for HttpEncoder {
+impl SinkEncoder<HttpBatch> for HttpEncoder {
     fn encode_input(
         &self,
-        events: Vec<Event>,
+        batch: HttpBatch,
         writer: &mut dyn io::Write,
     ) -> io::Result<(usize, GroupedCountByteSize)> {
         let mut encoder = self.encoder.clone();
-        let mut byte_size = telemetry().create_request_count_byte_size();
+        // Events released at batch time are already accounted for.
+        let mut byte_size = batch.json_size;
         let mut body = BytesMut::new();
-        let n_events = events.len();
+        let n_events = batch.items.len();
 
         if let (Json(_), CharacterDelimited(CharacterDelimitedEncoder { delimiter: b',' })) =
             (self.encoder.serializer(), self.encoder.framer())
@@ -64,14 +78,20 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             body.put_u8(b'[');
         }
 
-        for mut event in events {
-            self.transformer.transform(&mut event);
+        for item in batch.items {
+            match item {
+                HttpBatchItem::Encoded(frame) => body.extend_from_slice(&frame),
+                HttpBatchItem::Event(event) => {
+                    let mut event = *event;
+                    self.transformer.transform(&mut event);
 
-            byte_size.add_event(&event, event.estimated_json_encoded_size_of());
+                    byte_size.add_event(&event, event.estimated_json_encoded_size_of());
 
-            encoder
-                .encode(event, &mut body)
-                .map_err(|_| io::Error::other("unable to encode event"))?;
+                    encoder
+                        .encode(event, &mut body)
+                        .map_err(|_| io::Error::other("unable to encode event"))?;
+                }
+            }
         }
 
         match (self.encoder.serializer(), self.encoder.framer()) {
