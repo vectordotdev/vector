@@ -693,7 +693,17 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn captures_span_fields_created_before_source_started() {
-        trace::init(false, false, "info", 10, None);
+        assert_captures_span_fields_created_before_source_started("info").await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn captures_span_fields_created_before_source_started_when_logging_is_off() {
+        assert_captures_span_fields_created_before_source_started("off").await;
+    }
+
+    async fn assert_captures_span_fields_created_before_source_started(levels: &str) {
+        trace::init(false, false, levels, 10, None);
         trace::reset_early_buffer();
         trace::stop_early_buffering();
 

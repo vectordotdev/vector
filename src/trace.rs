@@ -217,15 +217,17 @@ impl Drop for BroadcastLevelRegistration {
 /// A level filter for the broadcast layer that reads [`BROADCAST_MAX_LEVEL`] on every check,
 /// so that it can be raised at runtime, after the subscriber has been installed.
 ///
-/// Spans follow the startup log filter regardless of the event levels: their fields are captured
-/// when they are created, so a component spawned while no `internal_logs` source is running would
-/// otherwise lack them if such a source were added by a later reload.
+/// Spans follow the startup log filter regardless of the event levels, and `ERROR` spans, which
+/// include the component spans, are always enabled: their fields are captured when they are
+/// created, so a component spawned while no `internal_logs` source is running would otherwise lack
+/// them if such a source were added by a later reload.
 struct BroadcastFilter;
 
 impl<S: Subscriber> Filter<S> for BroadcastFilter {
     fn enabled(&self, metadata: &Metadata<'_>, _cx: &Context<'_, S>) -> bool {
         let level = *metadata.level();
-        broadcast_max_level() >= level
+        (metadata.is_span() && level == tracing::Level::ERROR)
+            || broadcast_max_level() >= level
             || (inherit_level() >= level && startup_filter_enables(metadata.target(), level))
             || (metadata.is_span()
                 && startup_filter_level() >= level
@@ -236,7 +238,8 @@ impl<S: Subscriber> Filter<S> for BroadcastFilter {
         Some(
             broadcast_max_level()
                 .max(inherit_level())
-                .max(startup_filter_level()),
+                .max(startup_filter_level())
+                .max(LevelFilter::ERROR),
         )
     }
 }
