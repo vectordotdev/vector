@@ -141,9 +141,11 @@ components: sinks: opentelemetry: {
 				as an attribute. The internal marker is stored separately in `%vector.source_type`
 				metadata and is not sent.
 
-				The other OTLP fields are read from the `opentelemetry` source metadata. If that
-				metadata is missing, the field with the `timestamp` meaning gives `timeUnixNano`,
-				and the Vector ingest timestamp gives `observedTimeUnixNano`.
+				When using the Vector namespace, the codec reads the other OTLP fields from the
+				`%opentelemetry` event metadata that the `opentelemetry` source writes. If either
+				timestamp is missing or cannot be represented in OTLP, the codec uses the corresponding
+				fallback: the field with the `timestamp` semantic meaning for `timeUnixNano`, or the
+				Vector ingest timestamp for `observedTimeUnixNano`.
 				"""
 		}
 		quickstart: {
