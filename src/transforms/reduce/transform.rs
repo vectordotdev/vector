@@ -477,7 +477,8 @@ async fn route(
         });
 
     while let Some(Ok((shard, batch))) = batches.next().await {
-        // Fails only if a shard stopped after the output stream was dropped.
+        // Fails if the shard is gone: it panicked, or the output stream was dropped. Returning
+        // ends every shard's input, so the other shards drain and a panic reaches `join_next`.
         if shard_senders[shard].send(batch).await.is_err() {
             return;
         }
