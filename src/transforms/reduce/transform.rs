@@ -1026,37 +1026,96 @@ mod test {
             let (tx, rx) = mpsc::channel(1);
             let (topology, mut out) = create_topology(ReceiverStream::new(rx), reduce_config).await;
 
-            for (foo, request_id, end) in [
-                (1, "1", false),
-                (2, "2", false),
-                (3, "1", false),
-                (4, "2", false),
-                (5, "1", true),
-                (6, "2", true),
-            ] {
-                let mut event = LogEvent::from(format!("test message {foo}"));
-                event.insert(event_path!("foo"), foo);
-                event.insert(event_path!("request_id"), request_id);
-                if end {
-                    event.insert(event_path!("test_end"), "yep");
+            // 8 groups of 3 events, interleaved: the chance that they all land on the same shard
+            // is 4^-7, so the test almost always spans several shards.
+            const GROUPS: i64 = 8;
+            for round in 0..3 {
+                for group in 0..GROUPS {
+                    let foo = round * GROUPS + group;
+                    let mut event = LogEvent::from(format!("test message {foo}"));
+                    event.insert(event_path!("foo"), foo);
+                    event.insert(event_path!("request_id"), group.to_string());
+                    if round == 2 {
+                        event.insert(event_path!("test_end"), "yep");
+                    }
+                    tx.send(event.into()).await.unwrap();
                 }
-                tx.send(event.into()).await.unwrap();
             }
 
-            // Groups may reach different shards, so either group can come out first.
-            let mut outputs = [
-                out.recv().await.unwrap().into_log(),
-                out.recv().await.unwrap().into_log(),
-            ];
+            // Groups may reach different shards, so they can come out in any order.
+            let mut outputs = Vec::new();
+            for _ in 0..GROUPS {
+                outputs.push(out.recv().await.unwrap().into_log());
+            }
             outputs.sort_by_key(|output| output["request_id"].to_string());
 
-            assert_eq!(outputs[0]["message"], "test message 1".into());
-            assert_eq!(outputs[0]["foo"], json!([1, 3, 5]).into());
-            assert_eq!(outputs[1]["message"], "test message 2".into());
-            assert_eq!(outputs[1]["foo"], json!([2, 4, 6]).into());
+            for (group, output) in (0..GROUPS).zip(&outputs) {
+                assert_eq!(output["message"], format!("test message {group}").into());
+                assert_eq!(
+                    output["foo"],
+                    json!([group, GROUPS + group, 2 * GROUPS + group]).into()
+                );
+            }
 
             drop(tx);
             topology.stop().await;
+            assert_eq!(out.recv().await, None);
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sharded_flushes_every_group_on_shutdown() {
+        let reduce_config = serde_yaml::from_str::<ReduceConfig>(indoc! {"
+            group_by:
+              - request_id
+            shards: 4
+            expire_after_ms: 600000
+            merge_strategies:
+              foo: array
+        "})
+        .unwrap();
+
+        Box::pin(assert_transform_compliance(async move {
+            let (tx, rx) = mpsc::channel(1);
+            let (topology, mut out) = create_topology(ReceiverStream::new(rx), reduce_config).await;
+
+            // No `ends_when` and a long expiration: only the shutdown flush can emit these groups.
+            const GROUPS: i64 = 16;
+            for round in 0..3 {
+                for group in 0..GROUPS {
+                    let mut event = LogEvent::from("test message");
+                    event.insert(event_path!("foo"), round * GROUPS + group);
+                    event.insert(event_path!("request_id"), group.to_string());
+                    tx.send(event.into()).await.unwrap();
+                }
+            }
+
+            // The test source keeps the reduce's input open until the topology stops, so stop it
+            // while reading: the groups only come out of the shutdown flush.
+            drop(tx);
+            let stopping = tokio::spawn(topology.stop());
+
+            let mut outputs = Vec::new();
+            for _ in 0..GROUPS {
+                outputs.push(out.recv().await.unwrap().into_log());
+            }
+            outputs.sort_by_key(|output| {
+                output["request_id"]
+                    .to_string_lossy()
+                    .parse::<i64>()
+                    .unwrap()
+            });
+
+            for (group, output) in (0..GROUPS).zip(&outputs) {
+                assert_eq!(output["request_id"], group.to_string().into());
+                assert_eq!(
+                    output["foo"],
+                    json!([group, GROUPS + group, 2 * GROUPS + group]).into()
+                );
+            }
+
+            stopping.await.unwrap();
             assert_eq!(out.recv().await, None);
         }))
         .await;
