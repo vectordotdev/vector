@@ -1,13 +1,6 @@
-use std::{collections::BTreeMap, process::Command};
+use std::{collections::BTreeMap, process::Command, sync::OnceLock};
 
-use cfg_if::cfg_if;
-
-cfg_if! {
-    if #[cfg(unix)] {
-        use std::sync::OnceLock;
-        use regex::{Captures, Regex};
-    }
-}
+use regex::{Captures, Regex};
 
 pub type Environment = BTreeMap<String, Option<String>>;
 
@@ -40,35 +33,54 @@ pub(crate) fn append_environment_variables(command: &mut Command, environment: &
     }
 }
 
-cfg_if! {
-if #[cfg(unix)] {
-    /// Resolve all environment variable placeholders. If the variable is not found or is `None`, it is left unchanged.
-    pub fn resolve_placeholders(input: &str, environment: &Environment) -> String {
-        static BRACED: OnceLock<Regex> = OnceLock::new();
-        static BARE: OnceLock<Regex> = OnceLock::new();
+/// Resolve all environment variable placeholders. If the variable is not found or is `None`, it is left unchanged.
+pub fn resolve_placeholders(input: &str, environment: &Environment) -> String {
+    static BRACED: OnceLock<Regex> = OnceLock::new();
+    static BARE: OnceLock<Regex> = OnceLock::new();
 
-        let braced =
-            BRACED.get_or_init(|| Regex::new(r"\$\{([A-Za-z0-9_]+)\}").expect("cannot build regex"));
-        let bare = BARE.get_or_init(|| Regex::new(r"\$([A-Za-z0-9_]+)").expect("cannot build regex"));
+    let braced =
+        BRACED.get_or_init(|| Regex::new(r"\$\{([A-Za-z0-9_]+)\}").expect("cannot build regex"));
+    let bare = BARE.get_or_init(|| Regex::new(r"\$([A-Za-z0-9_]+)").expect("cannot build regex"));
 
-        // First replace ${VAR}
-        let step1 = braced.replace_all(input, |captures: &Captures| {
-            resolve_or_keep(&captures[0], &captures[1], environment)
-        });
+    // First replace ${VAR}
+    let step1 = braced.replace_all(input, |captures: &Captures| {
+        resolve_or_keep(&captures[0], &captures[1], environment)
+    });
 
-        // Then replace $VAR
-        bare.replace_all(&step1, |captures: &Captures| {
-            resolve_or_keep(&captures[0], &captures[1], environment)
-        })
-        .into_owned()
-    }
-
-    #[cfg(unix)]
-    fn resolve_or_keep(full: &str, name: &str, env: &Environment) -> String {
-        env.get(name)
-            .and_then(Clone::clone)
-            .or_else(|| std::env::var(name).ok())
-            .unwrap_or_else(|| full.to_string())
-    }
+    // Then replace $VAR
+    bare.replace_all(&step1, |captures: &Captures| {
+        resolve_or_keep(&captures[0], &captures[1], environment)
+    })
+    .into_owned()
 }
+
+fn resolve_or_keep(full: &str, name: &str, env: &Environment) -> String {
+    env.get(name)
+        .and_then(Clone::clone)
+        .or_else(|| std::env::var(name).ok())
+        .unwrap_or_else(|| full.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_configured_and_preserves_unknown_placeholders() {
+        let environment = Environment::from([("CONFIG_TEST_EXPORTER".into(), Some("otlp".into()))]);
+        assert_eq!(
+            resolve_placeholders(
+                "/output/${CONFIG_TEST_EXPORTER}/$CONFIG_TEST_EXPORTER",
+                &environment
+            ),
+            "/output/otlp/otlp",
+        );
+        // Choose an absent name without modifying this process's environment.
+        let unknown = (0..=std::env::vars_os().count())
+            .map(|index| format!("VDEV_TEST_UNKNOWN_{index}"))
+            .find(|name| std::env::var_os(name).is_none())
+            .unwrap();
+        let input = format!("/output/${{{unknown}}}/${unknown}");
+        assert_eq!(resolve_placeholders(&input, &environment), input);
+    }
 }
