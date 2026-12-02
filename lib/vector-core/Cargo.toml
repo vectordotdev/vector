@@ -73,6 +73,7 @@ schannel = "0.1.29"
 prost-build.workspace = true
 
 [dev-dependencies]
+tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 # Test delivery to older Vector receivers independently of SDK Prost features.
 vector-core-proto-013 = { path = "../vector-core-proto-013" }
 strum.workspace = true

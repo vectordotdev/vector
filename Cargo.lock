@@ -13654,6 +13654,7 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tonic",
  "tracing 0.1.44",
+ "tracing-subscriber",
  "uuid",
  "vector-buffers",
  "vector-common",

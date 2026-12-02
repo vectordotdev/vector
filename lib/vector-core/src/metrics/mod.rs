@@ -3,6 +3,7 @@ mod label_filter;
 mod metric_matcher;
 mod recency;
 mod recorder;
+mod span_labels;
 mod storage;
 
 use std::{sync::OnceLock, time::Duration};
@@ -16,6 +17,7 @@ use snafu::Snafu;
 
 pub use self::ddsketch::{AgentDDSketch, BinMap, Config};
 pub use self::label_filter::{LABELS, MetricLabel};
+pub use self::span_labels::current_span_labels;
 use self::{
     label_filter::VectorLabelFilter,
     recorder::{Registry, VectorRecorder},
