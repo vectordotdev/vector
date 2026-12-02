@@ -361,7 +361,7 @@ releases: "0.56.0": {
 			contributors: ["kaarolch"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Reduced the memory usage of the `tag_cardinality_limit` transform when running in `exact` mode by allocating less unused memory on initialization.
 				"""#
