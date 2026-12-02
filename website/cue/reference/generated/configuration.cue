@@ -1212,29 +1212,52 @@ generated: configuration: {
 			group:    "global_options"
 		}
 		telemetry: {
-			type: object: options: tags: {
-				type: object: options: {
-					emit_service: {
-						type: bool: default: false
-						description: """
+			type: object: options: {
+				drop_tracking: {
+					type: object: options: {
+						enabled: {
+							type: bool: default: true
+							description: "Whether internal component event drop tracking is enabled."
+							required:    false
+						}
+						resolution_secs: {
+							type: uint: default: 60
+							description: "Aggregation bucket resolution in seconds."
+							required:    false
+						}
+						retention_secs: {
+							type: uint: default: 900
+							description: "Total rolling retention period in seconds."
+							required:    false
+						}
+					}
+					description: "Configuration for internal component event drop tracking."
+					required:    false
+				}
+				tags: {
+					type: object: options: {
+						emit_service: {
+							type: bool: default: false
+							description: """
 														True if the `service` tag should be emitted
 														in the `component_received_*` and `component_sent_*`
 														telemetry.
 														"""
-						required: false
-					}
-					emit_source: {
-						type: bool: default: false
-						description: """
+							required: false
+						}
+						emit_source: {
+							type: bool: default: false
+							description: """
 														True if the `source` tag should be emitted
 														in the `component_received_*` and `component_sent_*`
 														telemetry.
 														"""
-						required: false
+							required: false
+						}
 					}
+					description: "Configures whether to emit certain tags"
+					required:    false
 				}
-				description: "Configures whether to emit certain tags"
-				required:    false
 			}
 			description: """
 				Telemetry options.
