@@ -46,6 +46,10 @@ data_model: schema: {
 			conglomeration of various metric types found in the wild, such as
 			Prometheus and StatsD. This	ensures metric data is _correctly_
 			interoperable between systems.
+
+			Each metric has exactly one value field, named after its type:
+			`counter`, `gauge`, `set`, `distribution`, `aggregated_histogram`,
+			`aggregated_summary`, or `sketch`.
 			"""
 		required: false
 		type: object: {
@@ -97,11 +101,8 @@ data_model: schema: {
 										value: {
 											description: "The value being sampled."
 											required:    true
-											// FIXME: making this float, as it should be, makes cue blow up
-											type: uint: {
-												// FIXME: Adding even empty examples makes cue blow up
-												// examples: [12.0, 43.3, 25.2]
-												unit: null
+											type: float: {
+												examples: [12.0, 43.3, 25.2]
 											}
 										}
 									}
@@ -145,13 +146,14 @@ data_model: schema: {
 					}
 				}
 
-				histogram: {
+				aggregated_histogram: {
 					description: """
 						Also called a **timer**. A histogram samples
 						observations (usually things like request
 						durations or response sizes) and counts them
-						in configurable buckets. It also provides a
-						sum of all observed values.
+						in configurable buckets. It also provides the
+						total number of observed values and, when the
+						source reports one, their sum.
 						"""
 					required: false
 					type: object: {
@@ -172,13 +174,10 @@ data_model: schema: {
 											}
 										}
 										upper_limit: {
-											description: "The upper limit of the samples within the bucket."
+											description: "The upper limit of the samples within the bucket. In JSON, infinite and NaN limits are written as the strings `inf`, `-inf`, and `NaN`."
 											required:    true
-											// FIXME: making this float, as it should be, makes cue blow up
-											type: uint: {
-												// FIXME: Adding even empty examples makes cue blow up
-												// examples: [12.0, 43.3, 25.2]
-												unit: null
+											type: float: {
+												examples: [12.0, 43.3, 25.2]
 											}
 										}
 									}
@@ -193,8 +192,8 @@ data_model: schema: {
 								}
 							}
 							sum: {
-								description: "The sum of all values contained within the histogram."
-								required:    true
+								description: "The sum of all values contained within the histogram. Not every source reports a sum, so it can be missing. A missing sum isn't the same as a sum of zero."
+								required:    false
 								type: float: {
 									examples: [1.0, 10.0, 25.0, 100.0]
 								}
@@ -255,7 +254,88 @@ data_model: schema: {
 					}
 				}
 
-				summary: {
+				sketch: {
+					description: """
+						A sketch is a compact summary of observed values
+						that can answer quantile queries with bounded
+						error. Vector uses the DDSketch format of the
+						Datadog Agent.
+						"""
+					required: false
+					type: object: {
+						examples: []
+						options: {
+							sketch: {
+								description: "The sketch, keyed by its format. `AgentDDSketch` is the only format."
+								required:    true
+								type: object: {
+									examples: []
+									options: {
+										AgentDDSketch: {
+											description: "A DDSketch in the format used by the Datadog Agent."
+											required:    true
+											type: object: {
+												examples: []
+												options: {
+													avg: {
+														description: "The average of the observed values."
+														required:    true
+														type: float: {}
+													}
+													bins: {
+														description: "The bins of the sketch, as two arrays of the same length."
+														required:    true
+														type: object: {
+															examples: []
+															options: {
+																k: {
+																	description: "The key of each bin."
+																	required:    true
+																	type: array: items: type: int: {}
+																}
+																n: {
+																	description: "The number of values in each bin."
+																	required:    true
+																	type: array: items: type: uint: {
+																		unit: null
+																	}
+																}
+															}
+														}
+													}
+													count: {
+														description: "The number of observed values."
+														required:    true
+														type: uint: {
+															unit: null
+														}
+													}
+													max: {
+														description: "The largest observed value."
+														required:    true
+														type: float: {}
+													}
+													min: {
+														description: "The smallest observed value."
+														required:    true
+														type: float: {}
+													}
+													sum: {
+														description: "The sum of the observed values."
+														required:    true
+														type: float: {}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+
+				aggregated_summary: {
 					description: """
 						Similar to a histogram, a summary samples
 						observations (usually things like request
@@ -283,31 +363,25 @@ data_model: schema: {
 								type: array: items: type: object: {
 									examples: []
 									options: {
-										value: {
-											description: "The value of this quantile range."
+										quantile: {
+											description: "The quantile, where 0 ≤ quantile ≤ 1."
 											required:    true
-											// FIXME: making this float, as it should be, makes cue blow up
-											type: uint: {
-												// FIXME: Adding even empty examples makes cue blow up
-												// examples: [2.1, 4.68, 23.02, 120.1]
-												unit: null
+											type: float: {
+												examples: [0.1, 0.5, 0.75, 1.0]
 											}
 										}
-										upper_limit: {
-											description: "The upper limit for this quantile range, where 0 ≤ upper_limit ≤ 1."
+										value: {
+											description: "The value at this quantile."
 											required:    true
-											// FIXME: making this float, as it should be, makes cue blow up
-											type: uint: {
-												// FIXME: Adding even empty examples makes cue blow up
-												// examples: [0.1, 0.5, 0.75, 1.0]
-												unit: null
+											type: float: {
+												examples: [2.1, 4.68, 23.02, 120.1]
 											}
 										}
 									}
 								}
 							}
 							sum: {
-								description: "The sum of all values contained within the histogram."
+								description: "The sum of all values contained within the summary."
 								required:    true
 								type: float: {
 									examples: [1.0, 10.0, 25.0, 100.0]
@@ -319,7 +393,7 @@ data_model: schema: {
 
 				tags: {
 					description: "The metric tags, represented as a mapping of tag names to either a single value or a list of values, where each value is either a string or `null`."
-					required:    true
+					required:    false
 					type: object: {
 						examples: [
 							{
@@ -339,7 +413,7 @@ data_model: schema: {
 
 				"timestamp": {
 					description: "The metric timestamp; when the metric was created."
-					required:    true
+					required:    false
 					type: timestamp: {}
 				}
 			}
