@@ -304,13 +304,6 @@ impl Application {
             signals,
         } = self;
 
-        let drop_tracking = config.topology.config().global.telemetry.drop_tracking;
-        crate::internal_telemetry::drops::init(
-            drop_tracking.enabled,
-            drop_tracking.resolution_secs,
-            drop_tracking.retention_secs,
-        );
-
         #[cfg(feature = "api")]
         let api_server = config.setup_api(handle);
 
@@ -739,6 +732,12 @@ pub async fn load_configs(
 
     config::init_log_schema(config.global.log_schema.clone(), true);
     config::init_telemetry(config.global.telemetry.clone(), true);
+    let drop_tracking = config.global.telemetry.drop_tracking;
+    crate::internal_telemetry::drops::init(
+        drop_tracking.enabled,
+        drop_tracking.resolution_secs,
+        drop_tracking.retention_secs,
+    );
 
     if !config.healthchecks.enabled {
         info!("Health checks are disabled.");

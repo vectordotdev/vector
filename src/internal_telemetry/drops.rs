@@ -34,6 +34,9 @@ static GLOBAL_DROP_TRACKER: LazyLock<Mutex<DropTracker>> = LazyLock::new(|| {
     ))
 });
 
+#[cfg(test)]
+pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Returns the `component_id` of the innermost entered component span on the current thread,
 /// or `"unknown"` if no component span is active.
 fn current_component_id() -> Arc<str> {
@@ -66,18 +69,32 @@ fn record_drop_from_hook(count: u64, intentional: bool) {
 
 /// Initializes or reconfigures the global drop tracker and registers the drop hook when enabled.
 pub fn init(enabled: bool, resolution_secs: u64, retention_secs: u64) {
-    DROP_TRACKING_ENABLED.store(enabled, Ordering::Release);
     if !enabled {
+        DROP_TRACKING_ENABLED.store(false, Ordering::Release);
         if let Ok(mut tracker) = GLOBAL_DROP_TRACKER.lock() {
+            tracker.reconfigure(resolution_secs, retention_secs);
             tracker.clear();
         }
         return;
     }
 
-    if let Ok(mut tracker) = GLOBAL_DROP_TRACKER.lock() {
-        tracker.reconfigure(resolution_secs, retention_secs);
-    }
+    // Register the hook before enabling tracking so no drops can be observed as
+    // enabled without a hook in place.
     vector_common::internal_event::set_drop_hook(record_drop_from_hook);
+
+    match GLOBAL_DROP_TRACKER.lock() {
+        Ok(mut tracker) => {
+            tracker.reconfigure(resolution_secs, retention_secs);
+            // Publish `enabled` only once the tracker dimensions are up to date, so
+            // concurrent readers never observe `enabled == true` with stale dimensions.
+            DROP_TRACKING_ENABLED.store(true, Ordering::Release);
+        }
+        Err(_) => {
+            // The tracker lock is poisoned; still enable tracking so behavior is not
+            // silently stuck off. Readers fall back to an empty snapshot on lock errors.
+            DROP_TRACKING_ENABLED.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Captures a snapshot of all active buckets within the current rolling window.
@@ -520,5 +537,144 @@ mod tests {
             assert_eq!(current_component_id().as_ref(), "source_1");
         });
         assert_eq!(current_component_id().as_ref(), "unknown");
+    }
+
+    #[test]
+    fn hook_records_intentional_and_unintentional_drops_per_component() {
+        use vector_common::internal_event::{
+            ComponentEventsDropped, INTENTIONAL, UNINTENTIONAL, emit,
+        };
+
+        let _guard = TEST_LOCK.blocking_lock();
+        init(true, 60, 900);
+        let subscriber = tracing_subscriber::registry().with(ComponentContextLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let id_int = "e2e_drop_intentional";
+            let span_int = tracing::info_span!("transform", component_id = %id_int);
+            {
+                let _guard = span_int.enter();
+                emit(ComponentEventsDropped::<INTENTIONAL> {
+                    count: 5,
+                    reason: "filtered",
+                });
+            }
+
+            let id_unint = "e2e_drop_unintentional";
+            let span_unint = tracing::info_span!("transform", component_id = %id_unint);
+            {
+                let _guard = span_unint.enter();
+                emit(ComponentEventsDropped::<UNINTENTIONAL> {
+                    count: 3,
+                    reason: "parse failed",
+                });
+            }
+        });
+
+        let snap_int = snapshot(Some("e2e_drop_intentional"));
+        assert_eq!(snap_int.components.len(), 1);
+        assert_eq!(snap_int.components[0].buckets[0].intentional, 5);
+        assert_eq!(snap_int.components[0].buckets[0].unintentional, 0);
+
+        let snap_unint = snapshot(Some("e2e_drop_unintentional"));
+        assert_eq!(snap_unint.components.len(), 1);
+        assert_eq!(snap_unint.components[0].buckets[0].intentional, 0);
+        assert_eq!(snap_unint.components[0].buckets[0].unintentional, 3);
+    }
+
+    /// Emits a single unintentional drop event attributed to `component_id` under a
+    /// `ComponentContextLayer` so the drop hook can resolve the component.
+    fn emit_unintentional_drop(component_id: &str, count: u64) {
+        use vector_common::internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit};
+
+        let subscriber = tracing_subscriber::registry().with(ComponentContextLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("transform", component_id = %component_id);
+            let _guard = span.enter();
+            emit(ComponentEventsDropped::<UNINTENTIONAL> {
+                count,
+                reason: "test",
+            });
+        });
+    }
+
+    #[test]
+    fn init_reconfigures_resolution_and_retention_on_reload() {
+        let _guard = TEST_LOCK.blocking_lock();
+        init(true, 60, 900);
+
+        emit_unintentional_drop("reload_reconfig", 4);
+
+        let snap = snapshot(Some("reload_reconfig"));
+        assert_eq!(snap.resolution_secs, 60);
+        assert_eq!(snap.retention_secs, 900);
+        assert_eq!(snap.components.len(), 1);
+        assert_eq!(snap.components[0].buckets.len(), 1);
+        assert_eq!(snap.components[0].buckets[0].duration_secs, 60);
+        assert_eq!(snap.components[0].buckets[0].unintentional, 4);
+
+        // Reloading with new dimensions resets previously recorded buckets.
+        init(true, 30, 300);
+
+        let snap_reloaded = snapshot(Some("reload_reconfig"));
+        assert_eq!(snap_reloaded.resolution_secs, 30);
+        assert_eq!(snap_reloaded.retention_secs, 300);
+        assert!(snap_reloaded.components.is_empty());
+
+        emit_unintentional_drop("reload_reconfig", 7);
+
+        let snap_new = snapshot(Some("reload_reconfig"));
+        assert_eq!(snap_new.components.len(), 1);
+        assert_eq!(snap_new.components[0].buckets.len(), 1);
+        assert_eq!(snap_new.components[0].buckets[0].duration_secs, 30);
+        assert_eq!(snap_new.components[0].buckets[0].unintentional, 7);
+    }
+
+    #[test]
+    fn init_disable_and_reenable_clears_and_resumes_tracking() {
+        let _guard = TEST_LOCK.blocking_lock();
+        init(true, 60, 900);
+
+        emit_unintentional_drop("toggle_component", 5);
+        assert_eq!(snapshot(Some("toggle_component")).components.len(), 1);
+
+        init(false, 60, 900);
+        assert!(snapshot(Some("toggle_component")).components.is_empty());
+
+        // Drops emitted while disabled are ignored.
+        emit_unintentional_drop("toggle_component", 9);
+        assert!(snapshot(Some("toggle_component")).components.is_empty());
+
+        init(true, 15, 120);
+
+        let snap = snapshot(Some("toggle_component"));
+        assert_eq!(snap.resolution_secs, 15);
+        assert_eq!(snap.retention_secs, 120);
+        assert!(snap.components.is_empty());
+
+        emit_unintentional_drop("toggle_component", 3);
+
+        let snap_new = snapshot(Some("toggle_component"));
+        assert_eq!(snap_new.components.len(), 1);
+        assert_eq!(snap_new.components[0].buckets.len(), 1);
+        assert_eq!(snap_new.components[0].buckets[0].duration_secs, 15);
+        assert_eq!(snap_new.components[0].buckets[0].unintentional, 3);
+    }
+
+    #[test]
+    fn init_same_settings_preserves_recorded_drops() {
+        let _guard = TEST_LOCK.blocking_lock();
+        init(true, 60, 900);
+
+        emit_unintentional_drop("preserve_component", 6);
+        assert_eq!(snapshot(Some("preserve_component")).components.len(), 1);
+
+        // Reinitializing with identical settings must not discard existing data.
+        init(true, 60, 900);
+
+        let snap = snapshot(Some("preserve_component"));
+        assert_eq!(snap.resolution_secs, 60);
+        assert_eq!(snap.retention_secs, 900);
+        assert_eq!(snap.components.len(), 1);
+        assert_eq!(snap.components[0].buckets[0].unintentional, 6);
     }
 }
