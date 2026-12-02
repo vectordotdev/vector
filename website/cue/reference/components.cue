@@ -1204,7 +1204,7 @@ components: {
 					}
 
 					_passthrough_histogram: {
-						description: data_model.schema.metric.type.object.options.histogram.description
+						description: data_model.schema.metric.type.object.options.aggregated_histogram.description
 						tags: {
 							"*": {
 								description: "Any tags present on the metric."
@@ -1230,7 +1230,7 @@ components: {
 					}
 
 					_passthrough_summary: {
-						description: data_model.schema.metric.type.object.options.summary.description
+						description: data_model.schema.metric.type.object.options.aggregated_summary.description
 						tags: {
 							"*": {
 								description: "Any tags present on the metric."
