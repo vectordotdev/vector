@@ -70,7 +70,7 @@ impl SupportedCompressionAlgorithms {
         vec![SupportedCompressionAlgorithms::Gzip]
     }
 
-    fn magic_header_bytes(&self) -> &'static [u8] {
+    fn magic_header_bytes(self) -> &'static [u8] {
         match self {
             SupportedCompressionAlgorithms::Gzip => GZIP_MAGIC,
         }
@@ -156,6 +156,7 @@ async fn skip_first_n_bytes<R: AsyncBufRead + Unpin + Send>(
 }
 
 impl Fingerprinter {
+    #[must_use]
     pub fn new(
         strategy: FingerprintStrategy,
         max_line_length: usize,
@@ -191,7 +192,7 @@ impl Fingerprinter {
         want_prefix: PrefixWanted,
         capture_identity: bool,
     ) -> Result<FileFingerprint> {
-        use FileFingerprint::*;
+        use FileFingerprint::{DevInode, FirstLinesChecksum};
 
         match self.strategy {
             FingerprintStrategy::DevInode => {
@@ -281,6 +282,10 @@ impl Fingerprinter {
             .await
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Small-file bookkeeping for each outcome must stay next to the read that produced it."
+    )]
     async fn fingerprint_or_emit_detailed_inner(
         &mut self,
         path: &Path,
@@ -430,7 +435,7 @@ impl Fingerprinter {
                     _ => {
                         emitter.emit_file_fingerprint_read_error(path, error);
                     }
-                };
+                }
                 // For scenarios other than UnexpectedEOF, remove the path from the small files map.
                 known_small_files.remove(&key, path);
                 if absent {
@@ -509,6 +514,7 @@ impl PartialPrefix {
     /// that is not an extension is different content. It cannot be conclusive: a second rewrite
     /// beginning with the same bytes -- a shared log header -- is indistinguishable from growth by
     /// content alone, which is why the caller also treats a shrink as a rewrite.
+    #[must_use]
     pub fn continues(&self, earlier: &Self) -> bool {
         self.0.starts_with(&earlier.0)
     }
@@ -533,6 +539,7 @@ pub enum FingerprintOutcome {
 }
 
 impl FingerprintOutcome {
+    #[must_use]
     pub fn fingerprint(&self) -> Option<FileFingerprint> {
         match self {
             Self::Fingerprinted(fingerprint, _) => Some(*fingerprint),
@@ -540,22 +547,24 @@ impl FingerprintOutcome {
         }
     }
 
+    #[must_use]
     pub fn is_incomplete(&self) -> bool {
         matches!(self, Self::Incomplete(_))
     }
 
     /// The partial prefix read from a file too short to fingerprint, which identifies *which*
     /// rewrite is in progress.
+    #[must_use]
     pub fn partial_prefix(&self) -> Option<&PartialPrefix> {
         match self {
-            Self::Incomplete(prefix) => prefix.as_ref(),
-            Self::Fingerprinted(_, prefix) => prefix.as_ref(),
+            Self::Incomplete(prefix) | Self::Fingerprinted(_, prefix) => prefix.as_ref(),
             Self::Absent | Self::Failed => None,
         }
     }
 
     /// Whether the path is gone or is no longer a regular file, so a watcher on it must stay
     /// unfindable rather than being kept alive on a dead inode.
+    #[must_use]
     pub fn is_absent(&self) -> bool {
         matches!(self, Self::Absent)
     }
@@ -634,9 +643,8 @@ async fn fingerprinter_read_until(
                 if count <= 1 {
                     total_read += pos + 1;
                     break 'main;
-                } else {
-                    count -= 1;
                 }
+                count -= 1;
             }
         }
         total_read += read;
@@ -976,7 +984,7 @@ mod test {
                 file,
                 b"hello world "
                     .iter()
-                    .cloned()
+                    .copied()
                     .cycle()
                     .clone()
                     .take(amount)
@@ -1146,6 +1154,42 @@ mod test {
         assert_ne!(
             read_byte_content(&target_dir, "two_lines_continued.log"),
             read_byte_content(&target_dir, "two_lines_continued_compressed.log")
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_header_can_be_retried_after_append() {
+        use std::io::Write;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("input.log");
+        let mut fingerprinter = Fingerprinter::new(
+            FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 4,
+                lines: 1,
+            },
+            64,
+            false,
+        );
+
+        for contents in [b"".as_slice(), b"hdr"] {
+            fs::write(&path, contents).unwrap();
+            assert_eq!(
+                fingerprinter.fingerprint(&path).await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+
+        // Finish the header and append a complete record to the same file.
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"!record\n").unwrap();
+        let fingerprint = fingerprinter.fingerprint(&path).await.unwrap();
+        // The expected checksum includes only the record, not its header.
+        assert_eq!(
+            fingerprint,
+            super::FileFingerprint::FirstLinesChecksum(
+                super::FINGERPRINT_CRC.checksum(b"record\n")
+            )
         );
     }
 
@@ -1337,7 +1381,7 @@ mod test {
             panic!();
         }
 
-        fn emit_file_unwatched(&self, _: &Path, _: bool) {}
+        fn emit_file_unwatched(&self, _: &Path, _: bool, _: Option<u64>) {}
 
         fn emit_file_deleted(&self, _: &Path) {}
 
@@ -1390,8 +1434,8 @@ mod test {
         fn emit_file_watch_error(&self, path: &Path, error: Error) {
             NoErrors.emit_file_watch_error(path, error);
         }
-        fn emit_file_unwatched(&self, path: &Path, reached_eof: bool) {
-            NoErrors.emit_file_unwatched(path, reached_eof);
+        fn emit_file_unwatched(&self, path: &Path, reached_eof: bool, bytes_unread: Option<u64>) {
+            NoErrors.emit_file_unwatched(path, reached_eof, bytes_unread);
         }
         fn emit_file_deleted(&self, path: &Path) {
             NoErrors.emit_file_deleted(path);

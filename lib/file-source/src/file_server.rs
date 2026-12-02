@@ -21,10 +21,10 @@ use futures::{
 use futures_util::future::join_all;
 use tokio::{
     fs::{self, remove_file},
-    task::{Id, JoinSet},
     time::sleep,
 };
 
+use tokio_util::task::JoinMap;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
@@ -934,11 +934,24 @@ where
         Ok(())
     }
 
-    // The first `shutdown_data` signal here is to stop this file
-    // server from outputting new data; the second
-    // `shutdown_checkpointer` is for finishing the background
-    // checkpoint writer task, which has to wait for all
-    // acknowledgements to be completed.
+    /// Read watched files until shutdown, forwarding their lines to the output sink.
+    ///
+    /// `shutdown_data` stops output; `shutdown_checkpointer` stops the background
+    /// checkpoint writer after all acknowledgements have completed.
+    ///
+    /// # Errors
+    /// Returns the output sink's error if sending a batch of lines fails.
+    ///
+    /// # Panics
+    /// Panics if the polling deadline overflows, a file path is not UTF-8,
+    /// closing the output sink fails, or the checkpoint writer task fails.
+    /// Creating a watcher can also panic as described by [`FileWatcher::new`].
+    /// Requires a Tokio runtime with timers enabled.
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep the existing polling and shutdown flow together during the lint rollout."
+    )]
     pub async fn run<C, S1, S2>(
         mut self,
         mut chans: C,
@@ -952,7 +965,7 @@ where
         S1: Future + Unpin + Send + 'static,
         S2: Future + Unpin + Send + 'static,
     {
-        let mut fp_map: ReaderRegistry = Default::default();
+        let mut fp_map = ReaderRegistry::default();
 
         let mut backoff_cap: usize = 1;
         let mut lines = Vec::new();
@@ -1002,7 +1015,7 @@ where
         };
 
         let mut existing_files = Vec::new();
-        for path in self.paths_provider.paths().into_iter() {
+        for path in self.paths_provider.paths() {
             if let Some(file_id) = self
                 .fingerprinter
                 .fingerprint_or_emit(&path, &mut known_small_files, &self.emitter)
@@ -1021,8 +1034,7 @@ where
 
         let created = metadata.into_iter().map(|m| {
             m.and_then(|m| m.created())
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_else(|_| Utc::now())
+                .map_or_else(|_| Utc::now(), DateTime::<Utc>::from)
         });
 
         let mut existing_files: Vec<(DateTime<Utc>, PathBuf, FileFingerprint)> = existing_files
@@ -1215,28 +1227,21 @@ where
 
             // Cleanup the known_small_files
             if let Some(grace_period) = self.remove_after {
-                let mut set = JoinSet::new();
+                let mut set = JoinMap::new();
 
                 // Entries are keyed by canonical identity but unlinked by the path the
                 // configuration named: removing a symlink's canonical target would delete a file
-                // outside the watched path. The identity travels with the task so the entry can be
+                // outside the watched path. The identity is the task key so the entry can be
                 // dropped once the unlink succeeds.
-                let remove_file_tasks: HashMap<Id, PathBuf> = known_small_files
-                    .expired(grace_period)
-                    .into_iter()
-                    .map(|(identity, removal_path)| {
-                        let task_path = removal_path.clone();
-                        let abort_handle =
-                            set.spawn(async move { (identity, remove_file(&task_path).await) });
-                        (abort_handle.id(), removal_path)
-                    })
-                    .collect();
+                for (identity, removal_path) in known_small_files.expired(grace_period) {
+                    set.spawn(identity, async move { remove_file(&removal_path).await });
+                }
 
-                while let Some(res) = set.join_next().await {
-                    match res {
-                        // The task reports the map *key* (a canonical identity); the event carries
-                        // the path that was actually unlinked, which is what the user configured.
-                        Ok((identity, Ok(()))) => {
+                while let Some((identity, result)) = set.join_next().await {
+                    // The task is keyed by the map *key* (a canonical identity); the event carries
+                    // the path that was actually unlinked, which is what the user configured.
+                    match result.map_err(std::io::Error::other).flatten() {
+                        Ok(()) => {
                             if let Some(removal_path) = known_small_files
                                 .removal_path(&identity)
                                 .map(Path::to_path_buf)
@@ -1245,24 +1250,15 @@ where
                                 self.emitter.emit_file_deleted(&removal_path);
                             }
                         }
-                        Ok((identity, Err(err))) => {
+                        Err(err) => {
                             let path = known_small_files
                                 .removal_path(&identity)
-                                .map(Path::to_path_buf)
-                                .unwrap_or_else(|| identity.clone());
+                                .map_or_else(|| identity.clone(), Path::to_path_buf);
                             // A gone spelling must not be chosen again (see `forget_missing_spelling`).
                             if err.kind() == std::io::ErrorKind::NotFound {
                                 known_small_files.forget_missing_spelling(&identity, &path);
                             }
                             self.emitter.emit_file_delete_error(&path, err);
-                        }
-                        Err(join_err) => {
-                            self.emitter.emit_file_delete_error(
-                                remove_file_tasks
-                                    .get(&join_err.id())
-                                    .expect("panicked/cancelled task id not in task id pool"),
-                                std::io::Error::other(join_err),
-                            );
                         }
                     }
                 }
@@ -1315,10 +1311,7 @@ where
                     if let Some(grace_period) = self.remove_after
                         && watcher.last_read_success().elapsed() >= grace_period
                     {
-                        if !watcher.removal_is_authorized() {
-                            salvage_final_partial_line(watcher, file_id, &mut lines);
-                            watcher.set_dead();
-                        } else {
+                        if watcher.removal_is_authorized() {
                             // Try to remove
                             match remove_file(&watcher.path).await {
                                 Ok(()) => {
@@ -1331,6 +1324,9 @@ where
                                     self.emitter.emit_file_delete_error(&watcher.path, error);
                                 }
                             }
+                        } else {
+                            salvage_final_partial_line(watcher, file_id, &mut lines);
+                            watcher.set_dead();
                         }
                     }
 
@@ -1376,10 +1372,23 @@ where
             // A FileWatcher is dead when the underlying file has disappeared.
             // If the FileWatcher is dead we don't retain it; it will be deallocated.
             checkpoints.record_emitted(lines.iter().map(|line| (line.generation, line.end_offset)));
+            // Report every dead reader (displaced inodes included) before dropping it:
+            // `get_unwatch_info` is async, so it cannot run inside `retain`.
+            let mut unwatched = Vec::new();
+            for watcher in fp_map.all_values() {
+                if watcher.dead() {
+                    unwatched.push(watcher.get_unwatch_info().await);
+                }
+            }
+            for unwatch_info in unwatched {
+                self.emitter.emit_file_unwatched(
+                    &unwatch_info.path,
+                    unwatch_info.reached_eof,
+                    unwatch_info.bytes_unread,
+                );
+            }
             fp_map.retain(|_file_id, watcher| {
                 if watcher.dead() {
-                    self.emitter
-                        .emit_file_unwatched(&watcher.path, watcher.reached_eof());
                     checkpoints.finish_reader(watcher.generation(), watcher.get_file_position());
                     false
                 } else {
@@ -1509,7 +1518,7 @@ where
                         }
                         pending_notify_wakeup.retry_canonical_paths().await;
                     }
-                    _ = &mut sleep_fut => {}
+                    () = &mut sleep_fut => {}
                 }
                 if disable_notify {
                     warn!(
@@ -1554,7 +1563,7 @@ where
                     // _shutdown_token is dropped here, after checkpoints are written,
                     // which signals shutdown_done to the caller.
                 }
-                Either::Right((_, future)) => shutdown_data = future,
+                Either::Right(((), future)) => shutdown_data = future,
             }
             stats.record("sleeping", start.elapsed());
         }
@@ -1657,6 +1666,10 @@ where
     /// O(N) sweep per event under a large `include`. Matching also compares canonical paths, so a
     /// symlink alias keeps the low-latency nudge; canonicalization happens once per event path.
     /// Discovery opens and registers readers but never emits their contents.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Discovery keeps rename, rotation and rewrite handling in one pass."
+    )]
     #[must_use]
     async fn discover(
         &mut self,
@@ -1732,7 +1745,7 @@ where
         } else {
             PrefixWanted::No
         };
-        for path in self.paths_provider.paths().into_iter() {
+        for path in self.paths_provider.paths() {
             let has_retired_identities = fp_map.has_retired_identities();
             let (outcome, fingerprint_identity) = if has_retired_identities {
                 self.fingerprinter
@@ -2157,6 +2170,10 @@ where
     /// so that path may be an untracked file that belongs to the `include` set -- only the glob pass
     /// can decide that, and the caller must run one rather than leave the file unread until the
     /// reconciliation backstop.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Rotation handling keeps each discovery outcome next to its checkpoint update."
+    )]
     async fn discover_changed_paths(
         &mut self,
         paths: &HashSet<PathBuf>,
@@ -2409,36 +2426,34 @@ where
                         // full pass, leaving an active watcher attached to the old inode until the
                         // backstop; removal and replacement recovery are the full pass's job.
                         all_paths_accounted_for = false;
-                    } else {
-                        if !watcher.path_has_tracked_identity().await {
-                            // A targeted pass has no room to drain a different inode. Defer to the
-                            // full pass, which can drain the old descriptor before opening a short or
-                            // fully fingerprintable replacement.
-                            all_paths_accounted_for = false;
-                        } else if rewrite_suspected {
-                            // Same inode, yet its prefix no longer hashes: an in-place rewrite, so
-                            // the reader's offset and buffered bytes describe vanished content.
-                            // `rewrite_suspected` is required: a transient read error says nothing
-                            // about the content, and rewinding on one replays what was emitted.
-                            //
-                            // No size check: with a multi-line or header-skipping strategy the
-                            // partially rewritten prefix can already be *longer* than the reader's
-                            // offset while still being too short to hash, so requiring a shrink
-                            // missed exactly those rewrites and spliced the new content onto a
-                            // stale tail.
-                            if let Err(error) = watcher
-                                .reconcile_rewrite(false, outcome.partial_prefix())
-                                .await
-                            {
-                                self.emitter.emit_file_watch_error(&watcher.path, error);
-                            }
-                            // The full pass re-fingerprints this file once its prefix is complete,
-                            // which is what rekeys it.
-                            all_paths_accounted_for = false;
-                        } else {
-                            watcher.mark_found();
-                            watcher.mark_ready_to_read();
+                    } else if !watcher.path_has_tracked_identity().await {
+                        // A targeted pass has no room to drain a different inode. Defer to the
+                        // full pass, which can drain the old descriptor before opening a short or
+                        // fully fingerprintable replacement.
+                        all_paths_accounted_for = false;
+                    } else if rewrite_suspected {
+                        // Same inode, yet its prefix no longer hashes: an in-place rewrite, so
+                        // the reader's offset and buffered bytes describe vanished content.
+                        // `rewrite_suspected` is required: a transient read error says nothing
+                        // about the content, and rewinding on one replays what was emitted.
+                        //
+                        // No size check: with a multi-line or header-skipping strategy the
+                        // partially rewritten prefix can already be *longer* than the reader's
+                        // offset while still being too short to hash, so requiring a shrink
+                        // missed exactly those rewrites and spliced the new content onto a
+                        // stale tail.
+                        if let Err(error) = watcher
+                            .reconcile_rewrite(false, outcome.partial_prefix())
+                            .await
+                        {
+                            self.emitter.emit_file_watch_error(&watcher.path, error);
                         }
+                        // The full pass re-fingerprints this file once its prefix is complete,
+                        // which is what rekeys it.
+                        all_paths_accounted_for = false;
+                    } else {
+                        watcher.mark_found();
+                        watcher.mark_ready_to_read();
                     }
                 } else {
                     // An unfingerprintable path nothing tracks: could be a short brand-new file.
@@ -2690,6 +2705,10 @@ where
     /// watcher when there is no precise rename candidate (polling, overflow, or an empty event)
     /// or when the candidate set was truncated. Once the path is identity-verified, it is safe to
     /// continue polling, preserving data appended after rotation.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Shutdown draining keeps its ordering rules in one place."
+    )]
     async fn poll_idle_watchers(
         &self,
         fp_map: &mut ReaderRegistry,
@@ -2960,13 +2979,12 @@ where
         // `kubernetes_logs` source returns the files well after start-up, once it has populated
         // them from the k8s metadata, so we now just always use the checkpoints unless opted out.
         // https://github.com/vectordotdev/vector/issues/7139
-        let read_from = if !self.ignore_checkpoints {
+        let read_from = if self.ignore_checkpoints {
+            fallback
+        } else {
             checkpoints
                 .get(file_id)
-                .map(ReadFrom::Checkpoint)
-                .unwrap_or(fallback)
-        } else {
-            fallback
+                .map_or(fallback, ReadFrom::Checkpoint)
         };
 
         match FileWatcher::new(
@@ -3019,7 +3037,7 @@ where
                 fp_map.insert(file_id, watcher);
             }
             Err(error) => self.emitter.emit_file_watch_error(&path, error),
-        };
+        }
     }
 }
 
@@ -3034,7 +3052,7 @@ async fn checkpoint_writer(
         let sleep = sleep(sleep_duration);
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = sleep => {},
+            () = sleep => {},
         }
 
         let emitter = emitter.clone();
@@ -3043,11 +3061,17 @@ async fn checkpoint_writer(
         match checkpointer.write_checkpoints().await {
             Ok(count) => emitter.emit_file_checkpointed(count, start.elapsed()),
             Err(error) => emitter.emit_file_checkpoint_write_error(error),
-        };
+        }
     }
     checkpointer
 }
 
+#[must_use]
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "Preserve the existing duration conversion until overflow handling is audited."
+)]
 pub fn calculate_ignore_before(ignore_older_secs: Option<u64>) -> Option<DateTime<Utc>> {
     ignore_older_secs.map(|secs| Utc::now() - chrono::Duration::seconds(secs as i64))
 }
@@ -3103,6 +3127,11 @@ impl TimingStats {
     }
 }
 
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Preserve the existing floating-point precision of diagnostic throughput formatting."
+)]
 fn scale(bytes: u64) -> String {
     let units = ["", "k", "m", "g"];
     let mut bytes = bytes as f32;
@@ -3118,7 +3147,7 @@ impl Default for TimingStats {
     fn default() -> Self {
         Self {
             started_at: time::Instant::now(),
-            segments: Default::default(),
+            segments: BTreeMap::default(),
             events: Default::default(),
             bytes: Default::default(),
         }
@@ -3140,6 +3169,8 @@ pub struct Line {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
 
     #[test]
@@ -3398,7 +3429,9 @@ mod tests {
             !should_reap_unfindable_watcher(
                 true,
                 false,
-                discovery_interval - Duration::from_millis(1),
+                discovery_interval
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap(),
                 discovery_interval,
                 rotate_wait,
                 false,
@@ -3459,7 +3492,7 @@ mod tests {
         assert!(!should_reap_unfindable_watcher(
             true,
             true,
-            rotate_wait - Duration::from_millis(1),
+            rotate_wait.checked_sub(Duration::from_millis(1)).unwrap(),
             discovery_interval,
             rotate_wait,
             false,
@@ -3858,7 +3891,13 @@ mod tests {
         fn emit_file_added(&self, _path: &Path) {}
         fn emit_file_resumed(&self, _path: &Path, _file_position: u64) {}
         fn emit_file_watch_error(&self, _path: &Path, _error: std::io::Error) {}
-        fn emit_file_unwatched(&self, _path: &Path, _reached_eof: bool) {}
+        fn emit_file_unwatched(
+            &self,
+            _path: &Path,
+            _reached_eof: bool,
+            _bytes_unread: Option<u64>,
+        ) {
+        }
         fn emit_file_deleted(&self, _path: &Path) {}
         fn emit_file_delete_error(&self, _path: &Path, _error: std::io::Error) {}
         fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: std::io::Error) {}
@@ -3993,6 +4032,10 @@ mod tests {
 
     /// A replacement can remain too short for fingerprinting for several passes. That must not
     /// take the active reader's old descriptor away before the fingerprint becomes available.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Scenario tests keep setup, actions and assertions in one place."
+    )]
     #[tokio::test]
     async fn a_short_replacement_drains_the_old_inode_before_repointing() {
         let directory = tempfile::tempdir().unwrap();
@@ -4447,7 +4490,7 @@ mod tests {
             "remove_after must not unlink a path outside the include patterns"
         );
         assert!(
-            fp_map.values().all(|watcher| watcher.dead()),
+            fp_map.values().all(crate::file_watcher::FileWatcher::dead),
             "the watcher must still retire, or the path is reconsidered forever"
         );
     }
@@ -4973,7 +5016,6 @@ mod tests {
             "the idle watcher must not be reaped on a short read"
         );
 
-        use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
@@ -5725,6 +5767,10 @@ mod tests {
     /// takes the old watcher after its descriptor is drained, while the archive is then a new path
     /// under the old fingerprint. It must resume at the drained offset rather than replaying the
     /// tail that was already emitted during the handoff.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Scenario tests keep setup, actions and assertions in one place."
+    )]
     #[tokio::test]
     async fn a_rotated_archive_resumes_after_the_drain_without_duplicate_lines() {
         let directory = tempfile::tempdir().unwrap();
@@ -6809,7 +6855,6 @@ mod tests {
             "test setup requires the watcher to be mid-EOF-backoff"
         );
 
-        use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&real)
@@ -7023,7 +7068,13 @@ mod tests {
         fn emit_file_added(&self, _path: &Path) {}
         fn emit_file_resumed(&self, _path: &Path, _file_position: u64) {}
         fn emit_file_watch_error(&self, _path: &Path, _error: std::io::Error) {}
-        fn emit_file_unwatched(&self, _path: &Path, _reached_eof: bool) {}
+        fn emit_file_unwatched(
+            &self,
+            _path: &Path,
+            _reached_eof: bool,
+            _bytes_unread: Option<u64>,
+        ) {
+        }
         fn emit_file_deleted(&self, _path: &Path) {}
         fn emit_file_delete_error(&self, _path: &Path, _error: std::io::Error) {}
         fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: std::io::Error) {}
@@ -7737,6 +7788,10 @@ mod tests {
         );
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Scenario tests keep setup, actions and assertions in one place."
+    )]
     #[tokio::test]
     async fn a_retired_short_reader_can_finish_its_fingerprint_at_an_archive_path() {
         let directory = tempfile::tempdir().unwrap();
@@ -8347,6 +8402,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Scenario tests keep setup, actions and assertions in one place."
+    )]
     #[tokio::test]
     async fn idle_gzip_watcher_resumes_appended_member_after_idle_close() {
         // End-to-end regression test: a gzip watcher reads member 1, goes idle (handle closed)

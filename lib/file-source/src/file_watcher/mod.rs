@@ -4,11 +4,13 @@ use std::{
     collections::{HashMap, HashSet},
     io::{self, SeekFrom},
     path::{Path, PathBuf},
+    pin::Pin,
+    task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 use tokio::{
     fs::File,
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncSeekExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncSeekExt, BufReader, ReadBuf},
     time::Instant,
 };
 use tracing::debug;
@@ -29,6 +31,74 @@ const QUIET_FILE_THROTTLE: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests;
+
+/// Enum-based reader that preserves type information for metadata access.
+///
+/// We use an enum instead of `Box<dyn AsyncBufRead>` to preserve type information,
+/// allowing us to call `BufReader::get_ref()` on the `Plain` variant to access the
+/// underlying `File` for metadata (e.g., current file size via `file.metadata()`).
+///
+/// Alternative approaches considered:
+/// - `Box<dyn AsyncBufRead>`: Erases type info, can't call `get_ref()` to access File
+/// - `try_clone()` to store separate File handle: Doubles fd usage via `dup()` syscall
+/// - Raw fd with `fstat()`: Works but requires unsafe code
+///
+/// The enum approach has zero extra fd overhead - we access the same File owned by
+/// `BufReader` through `get_ref()`. This is critical for accurately tracking
+/// `bytes_unread` even after file deletion (the fd remains valid).
+enum FileReader {
+    /// Plain file reader - we can access the File via `get_ref()` for metadata
+    Plain(BufReader<File>),
+    /// Gzipped file reader - no meaningful file position tracking. Boxed (and type-erased) to keep
+    /// the enum small and to admit the decoder stacks used when resuming a gzip file mid-stream.
+    Gzipped(Box<dyn AsyncBufRead + Send + Sync + Unpin>),
+    /// Null reader for skipped files
+    Null(io::Cursor<Vec<u8>>),
+}
+
+impl FileReader {
+    /// Get the current file size by accessing the underlying File.
+    /// Returns None for metadata errors, or gzipped or null readers where file size isn't meaningful.
+    /// This works even after the file has been deleted (on Unix) since the fd is still open.
+    async fn file_size(&self) -> Option<u64> {
+        match self {
+            FileReader::Plain(reader) => reader.get_ref().metadata().await.ok().map(|m| m.len()),
+            FileReader::Gzipped(_) | FileReader::Null(_) => None,
+        }
+    }
+}
+
+impl AsyncRead for FileReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            FileReader::Plain(r) => Pin::new(r).poll_read(cx, buf),
+            FileReader::Gzipped(r) => Pin::new(r).poll_read(cx, buf),
+            FileReader::Null(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncBufRead for FileReader {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        match self.get_mut() {
+            FileReader::Plain(r) => Pin::new(r).poll_fill_buf(cx),
+            FileReader::Gzipped(r) => Pin::new(r).poll_fill_buf(cx),
+            FileReader::Null(r) => Pin::new(r).poll_fill_buf(cx),
+        }
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        match self.get_mut() {
+            FileReader::Plain(r) => Pin::new(r).consume(amt),
+            FileReader::Gzipped(r) => Pin::new(r).consume(amt),
+            FileReader::Null(r) => Pin::new(r).consume(amt),
+        }
+    }
+}
 
 /// The `RawLine` struct is a thin wrapper around the bytes that have been read
 /// in order to retain the context of where in the file they have been read from.
@@ -73,7 +143,7 @@ pub struct RawLineResult {
 /// (reopening the file and seeking to `file_position`) when new data shows up.
 enum WatcherState {
     Active {
-        reader: Box<dyn AsyncBufRead + Send + Unpin>,
+        reader: FileReader,
         reached_eof: bool,
         last_read_attempt: Instant,
         last_read_success: Instant,
@@ -149,6 +219,22 @@ enum WatcherState {
     },
 }
 
+/// Information about a file when it is unwatched.
+/// Used for metric emission when Vector stops watching a file for any reason:
+/// - File deleted
+/// - File rotated and old file removed
+/// - Inode changed (file replaced)
+/// - `rotate_wait` timeout
+#[derive(Debug, Clone)]
+pub struct FileUnwatchInfo {
+    /// The path of the file
+    pub path: PathBuf,
+    /// Number of unread bytes, or None when the count cannot be determined.
+    pub bytes_unread: Option<u64>,
+    /// Whether the file reached EOF before being unwatched
+    pub reached_eof: bool,
+}
+
 /// The `FileWatcher` struct defines the polling based state machine which reads
 /// from a file path, transparently updating the underlying file descriptor when
 /// the file has been rolled over, as is common for logs.
@@ -156,6 +242,10 @@ enum WatcherState {
 /// The `FileWatcher` is expected to live for the lifetime of the file
 /// path. `FileServer` is responsible for clearing away `FileWatchers` which no
 /// longer exist.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent state flags; folding them into an enum would not remove any states."
+)]
 pub struct FileWatcher {
     pub path: PathBuf,
     /// Canonical form of `path`, cached when the watcher is created or moved. Notify backends
@@ -245,6 +335,10 @@ struct ActivePathReconciliation<'a> {
     snapshot: Option<ActivePathSnapshot>,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Mirrors the FileWatcher flags it restores."
+)]
 struct ActivePathSnapshot {
     path: PathBuf,
     canonical_path: Option<PathBuf>,
@@ -346,7 +440,7 @@ impl FileWatcher {
     ///
     /// The input path will be used by `FileWatcher` to prime its state
     /// machine. A `FileWatcher` tracks _only one_ file. This function returns
-    /// None if the path does not exist or is not readable by the current process.
+    /// an error if the path does not exist or is not readable by the current process.
     ///
     /// A file excluded by `ignore_before` whose size already matches the resume position starts
     /// `Idle`, opened only briefly for a gzip/identity probe and holding no handle. This is the core
@@ -356,6 +450,17 @@ impl FileWatcher {
     /// `idle_on_startup` must be `false` when `FileServer::idle_timeout` is `None`: this startup path
     /// is separate from the runtime `deactivate()` transition, so without the gate `idle_timeout:
     /// null` would not restore the documented always-open behaviour.
+    ///
+    /// # Errors
+    /// Returns an error if opening the file, reading its metadata, or checking
+    /// its compression header fails.
+    ///
+    /// # Panics
+    /// Panics if seeking to the initial position in an uncompressed file fails.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Startup keeps the idle fast path next to the regular reader setup."
+    )]
     pub async fn new(
         path: PathBuf,
         read_from: ReadFrom,
@@ -459,59 +564,52 @@ impl FileWatcher {
         let gzip_raw_metadata = gzipped.then(|| (metadata.len(), metadata.modified().ok()));
 
         // Determine the actual position at which we should start reading
-        let (reader, file_position, gzip_read_skipped): (
-            Box<dyn AsyncBufRead + Send + Unpin>,
-            FilePosition,
-            bool,
-        ) = match (gzipped, too_old, read_from) {
-            (true, true, _) => {
-                debug!(
-                    message = "Not reading gzipped file older than `ignore_older`.",
-                    ?path,
-                );
-                (Box::new(null_reader()), 0, true)
-            }
-            (true, _, ReadFrom::Checkpoint(file_position)) => {
-                debug!(
-                    message = "Not re-reading gzipped file with existing stored offset.",
-                    ?path,
-                    %file_position
-                );
-                (Box::new(null_reader()), file_position, true)
-            }
-            // TODO: This may become the default, leading us to stop reading gzipped files that
-            // we were reading before. Should we merge this and the next branch to read
-            // compressed file from the beginning even when `read_from = "end"` (implicitly via
-            // default or explicitly via config)?
-            (true, _, ReadFrom::End) => {
-                debug!(
-                    message = "Can't read from the end of already-compressed file.",
-                    ?path,
-                );
-                (Box::new(null_reader()), 0, true)
-            }
-            (true, false, ReadFrom::Beginning) => (
-                Box::new(BufReader::new(gzip_multiple_decoder(reader))),
-                0,
-                false,
-            ),
-            (false, true, _) => {
-                let pos = reader.seek(SeekFrom::End(0)).await.unwrap();
-                (Box::new(reader), pos, false)
-            }
-            (false, false, ReadFrom::Checkpoint(file_position)) => {
-                let pos = reader.seek(SeekFrom::Start(file_position)).await.unwrap();
-                (Box::new(reader), pos, false)
-            }
-            (false, false, ReadFrom::Beginning) => {
-                let pos = reader.seek(SeekFrom::Start(0)).await.unwrap();
-                (Box::new(reader), pos, false)
-            }
-            (false, false, ReadFrom::End) => {
-                let pos = reader.seek(SeekFrom::End(0)).await.unwrap();
-                (Box::new(reader), pos, false)
-            }
-        };
+        let (reader, file_position, gzip_read_skipped): (FileReader, FilePosition, bool) =
+            match (gzipped, too_old, read_from) {
+                (true, true, _) => {
+                    debug!(
+                        message = "Not reading gzipped file older than `ignore_older`.",
+                        ?path,
+                    );
+                    (null_reader(), 0, true)
+                }
+                (true, _, ReadFrom::Checkpoint(file_position)) => {
+                    debug!(
+                        message = "Not re-reading gzipped file with existing stored offset.",
+                        ?path,
+                        %file_position
+                    );
+                    (null_reader(), file_position, true)
+                }
+                // TODO: This may become the default, leading us to stop reading gzipped files that
+                // we were reading before. Should we merge this and the next branch to read
+                // compressed file from the beginning even when `read_from = "end"` (implicitly via
+                // default or explicitly via config)?
+                (true, _, ReadFrom::End) => {
+                    debug!(
+                        message = "Can't read from the end of already-compressed file.",
+                        ?path,
+                    );
+                    (null_reader(), 0, true)
+                }
+                (true, false, ReadFrom::Beginning) => (
+                    FileReader::Gzipped(Box::new(BufReader::new(gzip_multiple_decoder(reader)))),
+                    0,
+                    false,
+                ),
+                (false, true, _) | (false, false, ReadFrom::End) => {
+                    let pos = reader.seek(SeekFrom::End(0)).await.unwrap();
+                    (FileReader::Plain(reader), pos, false)
+                }
+                (false, false, ReadFrom::Checkpoint(file_position)) => {
+                    let pos = reader.seek(SeekFrom::Start(file_position)).await.unwrap();
+                    (FileReader::Plain(reader), pos, false)
+                }
+                (false, false, ReadFrom::Beginning) => {
+                    let pos = reader.seek(SeekFrom::Start(0)).await.unwrap();
+                    (FileReader::Plain(reader), pos, false)
+                }
+            };
 
         let ts = instant_from_system_time(metadata.modified().ok());
         let canonical_path = tokio::fs::canonicalize(&path).await.ok();
@@ -573,6 +671,10 @@ impl FileWatcher {
     ///
     /// The inode is unchanged, so the offset survives while the contents do not: resuming at it
     /// either seeks past EOF or splices new bytes onto the tail of the old content.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying I/O fails.
     pub async fn restart_after_rewrite(&mut self) -> io::Result<()> {
         self.restart_after_rewrite_for(None, false).await
     }
@@ -580,6 +682,10 @@ impl FileWatcher {
     /// [`Self::restart_after_rewrite`], told which rewrite discovery is currently looking at.
     ///
     /// `observed` is the partial prefix from this pass's fingerprint attempt, when there was one.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Rewrite restarts keep gzip and plain handling in one place."
+    )]
     async fn restart_after_rewrite_for(
         &mut self,
         observed: Option<&PartialPrefix>,
@@ -702,18 +808,18 @@ impl FileWatcher {
 
         let mut reader = BufReader::new(file_handle);
         let gzipped = is_gzipped(&mut reader).await?;
-        let reader: Box<dyn AsyncBufRead + Send + Unpin> = if gzipped {
-            Box::new(BufReader::new(gzip_multiple_decoder(reader)))
+        let reader: FileReader = if gzipped {
+            FileReader::Gzipped(Box::new(BufReader::new(gzip_multiple_decoder(reader))))
         } else {
             reader.seek(io::SeekFrom::Start(0)).await?;
-            Box::new(reader)
+            FileReader::Plain(reader)
         };
 
         self.gzip_read_skipped = false;
         self.is_gzip = gzipped;
         // From the descriptor just read, not a fresh stat of the path: this is the length the reader
         // actually restarted on.
-        let rewound_at_len = raw_metadata.as_ref().map(|metadata| metadata.len());
+        let rewound_at_len = raw_metadata.as_ref().map(std::fs::Metadata::len);
         // Rebase the compressed-size baseline, or every later append that stays below the
         // *pre-rewrite* size is misread as another rewrite and re-emits the records in between.
         self.gzip_raw_metadata = gzipped
@@ -736,17 +842,31 @@ impl FileWatcher {
         Ok(())
     }
 
-    pub async fn update_path(&mut self, path: PathBuf) -> io::Result<()> {
+    /// Update the path being watched.
+    ///
+    /// If the file at the new path has a different identity, the file was replaced rather than
+    /// renamed: the reader restarts at the start of the replacement, and the returned
+    /// [`FileUnwatchInfo`] describes the file it stopped reading so the caller can report it.
+    ///
+    /// # Errors
+    /// Returns an error if opening the replacement file, reading its metadata or compression
+    /// header, or positioning the new reader fails.
+    pub async fn update_path(&mut self, path: PathBuf) -> io::Result<Option<FileUnwatchInfo>> {
         self.update_path_checked(path, false).await
     }
 
     /// A rename must keep the opened inode. Check the descriptor, not a preceding path stat,
     /// so a racing replacement cannot silently discard this reader's remaining records.
     pub(crate) async fn update_path_if_same_identity(&mut self, path: PathBuf) -> io::Result<()> {
-        self.update_path_checked(path, true).await
+        // With `same_identity` a replacement is an error, so there is never an old file to report.
+        self.update_path_checked(path, true).await.map(drop)
     }
 
-    async fn update_path_checked(&mut self, path: PathBuf, same_identity: bool) -> io::Result<()> {
+    async fn update_path_checked(
+        &mut self,
+        path: PathBuf,
+        same_identity: bool,
+    ) -> io::Result<Option<FileUnwatchInfo>> {
         let was_idle = self.is_idle();
 
         let file_handle = open_regular_file(&path).await?;
@@ -760,7 +880,10 @@ impl FileWatcher {
         }
         let raw_metadata = file_handle.metadata().await.ok();
         let canonical_path = tokio::fs::canonicalize(&path).await.ok();
+        let mut unwatched = None;
         if Some(new_identity) != self.identity {
+            // Capture the old file's metrics before its reader is replaced.
+            unwatched = Some(self.get_unwatch_info().await);
             // Keep identity and reader tied to the same descriptor. Opening the path a second
             // time would allow a rotation between the two opens to pair the first file's
             // identity with the replacement file's contents.
@@ -771,16 +894,15 @@ impl FileWatcher {
                     .as_ref()
                     .map(|metadata| (metadata.len(), metadata.modified().ok()))
             });
-            let (new_reader, new_gzip_read_skipped): (Box<dyn AsyncBufRead + Send + Unpin>, bool) =
-                if gzipped {
-                    (
-                        Box::new(BufReader::new(gzip_multiple_decoder(reader))),
-                        false,
-                    )
-                } else {
-                    reader.seek(io::SeekFrom::Start(0)).await?;
-                    (Box::new(reader), false)
-                };
+            let (new_reader, new_gzip_read_skipped): (FileReader, bool) = if gzipped {
+                (
+                    FileReader::Gzipped(Box::new(BufReader::new(gzip_multiple_decoder(reader)))),
+                    false,
+                )
+            } else {
+                reader.seek(io::SeekFrom::Start(0)).await?;
+                (FileReader::Plain(reader), false)
+            };
 
             self.identity = Some(new_identity);
             self.gzip_read_skipped = new_gzip_read_skipped;
@@ -818,7 +940,7 @@ impl FileWatcher {
                     raw_metadata.map(|metadata| (metadata.len(), metadata.modified().ok()));
             }
             self.deactivate().await;
-            return Ok(());
+            return Ok(None);
         } else if let WatcherState::Active {
             reached_eof,
             read_retry_delay,
@@ -834,7 +956,7 @@ impl FileWatcher {
         }
         self.path = path;
         self.canonical_path = canonical_path;
-        Ok(())
+        Ok(unwatched)
     }
 
     /// Whether this watcher is in the active read state.
@@ -1266,6 +1388,10 @@ impl FileWatcher {
     /// Callers no longer test [`Self::rewind_pending`] first. That test is an early exit *inside*
     /// the rewind, where it can also see that the content changed again; hoisting it into the
     /// callers made the second-rewrite check unreachable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying I/O fails.
     pub async fn reconcile_rewrite(
         &mut self,
         fingerprint_complete: bool,
@@ -1313,6 +1439,10 @@ impl FileWatcher {
     /// needs to handle the "the file was replaced by a same-named different
     /// file" case, which is otherwise already handled by the fingerprint-based
     /// rename detection in `FileServer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying I/O fails.
     pub async fn check_for_new_data(&mut self) -> io::Result<bool> {
         let WatcherState::Idle {
             last_known_size,
@@ -1406,6 +1536,10 @@ impl FileWatcher {
     /// fingerprints identically, so growth is assumed. And a truncate *and* regrowth landing between
     /// two polls leaves nothing on disk to detect afterwards -- `polling` mode has the same blind
     /// spot for active files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying I/O fails.
     pub async fn reactivate(&mut self) -> io::Result<()> {
         self.reactivate_with_identity(None).await
     }
@@ -1453,6 +1587,10 @@ impl FileWatcher {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Reactivation keeps identity, truncation and gzip checks in one place."
+    )]
     async fn reactivate_with_identity(
         &mut self,
         expected_identity: Option<FileIdentity>,
@@ -1529,40 +1667,39 @@ impl FileWatcher {
             self.rewound_for_prefix = None;
         }
 
-        let (reader, file_position, gzip_read_skipped): (
-            Box<dyn AsyncBufRead + Send + Unpin>,
-            FilePosition,
-            bool,
-        ) = if gzipped {
-            if gzip_read_skipped {
-                // Deliberately unread (e.g. `read_from: end`): no decoded prefix to resume from.
-                (Box::new(null_reader()), file_position, true)
-            } else if file_position == 0 {
-                (
-                    Box::new(BufReader::new(gzip_multiple_decoder(reader))),
-                    0,
-                    false,
-                )
-            } else {
-                // `GzipDecoder` can't seek to a decompressed offset, so resume by redecoding from
-                // the start and discarding the already-emitted prefix via `SkipPrefixReader`.
-                // This also naturally picks up any member appended after `file_position`.
-                let skip = file_position;
-                (
-                    Box::new(BufReader::new(SkipPrefixReader::new(
-                        gzip_multiple_decoder(reader),
+        let (reader, file_position, gzip_read_skipped): (FileReader, FilePosition, bool) =
+            if gzipped {
+                if gzip_read_skipped {
+                    // Deliberately unread (e.g. `read_from: end`): no decoded prefix to resume from.
+                    (null_reader(), file_position, true)
+                } else if file_position == 0 {
+                    (
+                        FileReader::Gzipped(Box::new(BufReader::new(gzip_multiple_decoder(
+                            reader,
+                        )))),
+                        0,
+                        false,
+                    )
+                } else {
+                    // `GzipDecoder` can't seek to a decompressed offset, so resume by redecoding from
+                    // the start and discarding the already-emitted prefix via `SkipPrefixReader`.
+                    // This also naturally picks up any member appended after `file_position`.
+                    let skip = file_position;
+                    (
+                        FileReader::Gzipped(Box::new(BufReader::new(SkipPrefixReader::new(
+                            gzip_multiple_decoder(reader),
+                            skip,
+                        )))),
                         skip,
-                    ))),
-                    skip,
-                    false,
-                )
-            }
-        } else {
-            // Propagate seek errors instead of guessing the position; the caller retries from
-            // `Idle` on `Err`, which is safer than reading from an unknown offset.
-            let pos = reader.seek(SeekFrom::Start(file_position)).await?;
-            (Box::new(reader), pos, false)
-        };
+                        false,
+                    )
+                }
+            } else {
+                // Propagate seek errors instead of guessing the position; the caller retries from
+                // `Idle` on `Err`, which is safer than reading from an unknown offset.
+                let pos = reader.seek(SeekFrom::Start(file_position)).await?;
+                (FileReader::Plain(reader), pos, false)
+            };
         self.identity = Some(new_identity);
         self.canonical_path = canonical_path;
         self.gzip_read_skipped = gzip_read_skipped;
@@ -1649,7 +1786,7 @@ impl FileWatcher {
         // For a plain file the stat is a trustworthy raw-size baseline once it has not raced past
         // the pre-rewind position. Gzip's decoded position cannot be compared with raw size, so
         // force a re-check only if its raw metadata changed while the reader was active.
-        let last_known_size = metadata.as_ref().map(|stat| stat.len());
+        let last_known_size = metadata.as_ref().map(std::fs::Metadata::len);
         let force_recheck = self.is_gzip
             && !self.gzip_read_skipped
             && match (self.gzip_raw_metadata, metadata.as_ref()) {
@@ -1683,6 +1820,39 @@ impl FileWatcher {
         };
     }
 
+    /// Returns the number of bytes that were not read.
+    ///
+    /// An `Active` reader measures the file through the descriptor it already holds, so this works
+    /// even after the file was deleted. An `Idle` watcher holds no descriptor; it reports against the
+    /// size from its last metadata poll rather than re-stat-ing a path that may now name a
+    /// replacement. Returns `None` for metadata errors, gzip files (whose `file_position` counts
+    /// decompressed bytes, so the subtraction would be meaningless), and skipped readers.
+    /// `Some(0)` means the size is known and no bytes remain unread at measurement time.
+    pub async fn get_bytes_unread(&self) -> Option<u64> {
+        match &self.state {
+            WatcherState::Active { reader, .. } => reader
+                .file_size()
+                .await
+                .map(|current_size| current_size.saturating_sub(self.file_position)),
+            WatcherState::Idle {
+                last_known_size, ..
+            } => (!self.is_gzip)
+                .then_some(*last_known_size)
+                .flatten()
+                .map(|size| size.saturating_sub(self.file_position)),
+        }
+    }
+
+    /// Returns information about this file for metric emission when unwatching.
+    /// This provides a consistent interface for all unwatch scenarios.
+    pub async fn get_unwatch_info(&self) -> FileUnwatchInfo {
+        FileUnwatchInfo {
+            path: self.path.clone(),
+            bytes_unread: self.get_bytes_unread().await,
+            reached_eof: self.reached_eof(),
+        }
+    }
+
     /// Read a single line from the underlying file
     ///
     /// This function will attempt to read a new line from its file, blocking,
@@ -1702,7 +1872,7 @@ impl FileWatcher {
 
         let initial_position = self.file_position;
         let read_result = read_until_with_max_size_or_discard(
-            reader.as_mut(),
+            reader,
             &mut self.file_position,
             self.line_delimiter.as_ref(),
             buf,
@@ -1748,7 +1918,13 @@ impl FileWatcher {
                 successfully_read: None,
                 discarded_for_size_and_truncated,
             }) => {
-                if !self.file_findable() && !self.path_outside_glob {
+                if self.file_findable() || self.path_outside_glob {
+                    self.track_read_eof();
+                    Ok(RawLineResult {
+                        raw_line: None,
+                        discarded_for_size_and_truncated,
+                    })
+                } else {
                     self.set_dead();
                     // File has been deleted, so return what we have in the buffer, even though it
                     // didn't end with a newline. This is not a perfect signal for when we should
@@ -1776,12 +1952,6 @@ impl FileWatcher {
                             discarded_for_size_and_truncated,
                         })
                     }
-                } else {
-                    self.track_read_eof();
-                    Ok(RawLineResult {
-                        raw_line: None,
-                        discarded_for_size_and_truncated,
-                    })
                 }
             }
             Err(e) => {
@@ -1931,8 +2101,9 @@ impl FileWatcher {
     #[inline]
     pub fn reached_eof(&self) -> bool {
         match &self.state {
-            WatcherState::Active { reached_eof, .. } => *reached_eof,
-            WatcherState::Idle { reached_eof, .. } => *reached_eof,
+            WatcherState::Active { reached_eof, .. } | WatcherState::Idle { reached_eof, .. } => {
+                *reached_eof
+            }
         }
     }
 
@@ -2080,7 +2251,9 @@ async fn is_gzipped_for_identity(path: &Path, expected_identity: FileIdentity) -
 }
 
 /// Resolve the identities of notify rename candidates once per reconciliation pass.
-pub async fn identify_event_paths(paths: &HashSet<PathBuf>) -> HashMap<FileIdentity, Vec<PathBuf>> {
+pub async fn identify_event_paths<S: std::hash::BuildHasher>(
+    paths: &HashSet<PathBuf, S>,
+) -> HashMap<FileIdentity, Vec<PathBuf>> {
     let mut identities = HashMap::new();
     for path in paths {
         if let Some(identity) = path_identity(path).await {
@@ -2106,10 +2279,8 @@ pub async fn identify_paths_in_tree(root: &Path) -> HashMap<FileIdentity, Vec<Pa
             continue;
         };
         loop {
-            let entry = match entries.next_entry().await {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break,
-                Err(_) => break,
+            let Ok(Some(entry)) = entries.next_entry().await else {
+                break;
             };
             let candidate = entry.path();
             let Ok(file_type) = entry.file_type().await else {
@@ -2141,7 +2312,7 @@ pub async fn identify_paths_in_tree(root: &Path) -> HashMap<FileIdentity, Vec<Pa
     identities
 }
 
-async fn is_gzipped(r: &mut BufReader<File>) -> io::Result<bool> {
+async fn is_gzipped<R: AsyncRead + Unpin>(r: &mut BufReader<R>) -> io::Result<bool> {
     let header_bytes = r.fill_buf().await?;
     // WARN: The paired `BufReader::consume` is not called intentionally. If we
     // do we'll chop a decent part of the potential gzip stream off.
@@ -2188,8 +2359,8 @@ fn instant_from_system_time(system_time: Option<SystemTime>) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
-fn null_reader() -> impl AsyncBufRead {
-    io::Cursor::new(Vec::new())
+fn null_reader() -> FileReader {
+    FileReader::Null(io::Cursor::new(Vec::new()))
 }
 
 /// Scratch chunk size for discarding skipped bytes, and also the max bytes discarded per
@@ -2201,7 +2372,7 @@ const SKIP_CHUNK_BYTES: usize = 64 * 1024;
 struct SkipPrefixReader<R> {
     inner: R,
     remaining_to_skip: u64,
-    scratch: Option<Box<[u8; SKIP_CHUNK_BYTES]>>,
+    scratch: Option<Box<[u8]>>,
 }
 
 impl<R> SkipPrefixReader<R> {
@@ -2209,7 +2380,7 @@ impl<R> SkipPrefixReader<R> {
         Self {
             inner,
             remaining_to_skip: skip,
-            scratch: (skip > 0).then(|| Box::new([0u8; SKIP_CHUNK_BYTES])),
+            scratch: (skip > 0).then(|| vec![0u8; SKIP_CHUNK_BYTES].into_boxed_slice()),
         }
     }
 }
@@ -2240,7 +2411,8 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for SkipPrefixReader<
             }
             budget -= 1;
 
-            let chunk = self.remaining_to_skip.min(SKIP_CHUNK_BYTES as u64) as usize;
+            let chunk = usize::try_from(self.remaining_to_skip)
+                .map_or(SKIP_CHUNK_BYTES, |n| n.min(SKIP_CHUNK_BYTES));
             let (result, filled) = {
                 let this = &mut *self;
                 let scratch = this

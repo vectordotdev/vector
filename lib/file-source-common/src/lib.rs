@@ -28,6 +28,7 @@ pub type FilePosition = u64;
 /// wherever a path from a glob-based `PathsProvider`/`include` pattern (which can be relative) is
 /// compared against a path `notify` reports in an event (always absolute). `cwd` is `None` only
 /// if `std::env::current_dir()` itself failed, in which case `path` is returned unchanged.
+#[must_use]
 pub fn absolutize(path: &std::path::Path, cwd: Option<&std::path::Path>) -> std::path::PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
@@ -294,6 +295,7 @@ impl KnownSmallFiles {
 
     /// Whether this exact configured spelling has a stale small-file entry. A caller can use this
     /// to reserve canonicalization for a path whose old entry might belong to a replaced inode.
+    #[must_use]
     pub fn contains_path(&self, path: &std::path::Path) -> bool {
         self.owner_by_path.contains_key(path)
     }
@@ -315,6 +317,7 @@ impl KnownSmallFiles {
     }
 
     /// Entries older than `grace_period`, as `(identity, removal path)` pairs.
+    #[must_use]
     pub fn expired(
         &self,
         grace_period: std::time::Duration,
@@ -330,6 +333,7 @@ impl KnownSmallFiles {
     }
 
     /// A path `remove_after` may unlink for `identity`, if it is still recorded.
+    #[must_use]
     pub fn removal_path(&self, identity: &std::path::Path) -> Option<&std::path::Path> {
         self.by_identity
             .get(identity)
@@ -354,14 +358,17 @@ impl KnownSmallFiles {
     }
 
     /// Whether a file is recorded under `identity`.
+    #[must_use]
     pub fn contains_identity(&self, identity: &std::path::Path) -> bool {
         self.by_identity.contains_key(identity)
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_identity.is_empty()
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.by_identity.len()
     }
@@ -373,6 +380,7 @@ impl KnownSmallFiles {
 /// `logs/app.log` with the `.` gone, while `logs/../logs/*.log` yields `logs/../logs/app.log` with
 /// the `..` intact. Reconstructing the spelling `paths()` would have produced -- which is what the
 /// raw exclusion patterns are compared against -- therefore has to drop one and keep the other.
+#[must_use]
 pub fn strip_current_dir_components(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
 
@@ -394,6 +402,7 @@ pub fn strip_current_dir_components(path: &std::path::Path) -> std::path::PathBu
 /// (verified), and a legitimate `./logs/*.log` include would silently stop matching its own files.
 /// Resolving `..` lexically rather than via `canonicalize` keeps this usable for paths that do not
 /// exist yet, and keeps it free of syscalls on a per-event path.
+#[must_use]
 pub fn lexically_normalize(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
 
@@ -426,6 +435,7 @@ pub fn lexically_normalize(path: &std::path::Path) -> std::path::PathBuf {
 /// Normalize a path used as a key in maps shared between glob-driven and notify-driven discovery
 /// (for example `known_small_files`). The glob may yield a relative path while notify always
 /// reports an absolute one, so the same file must not produce two distinct keys.
+#[must_use]
 pub fn normalize_path_key(path: &std::path::Path) -> std::path::PathBuf {
     // `.` and `..` are resolved too, not just made absolute: a glob pass under an include such as
     // `./logs/*.log` inserts `<cwd>/./logs/file.log` while notify reports `<cwd>/logs/file.log`, and
@@ -500,7 +510,7 @@ mod known_small_files_tests {
         let identity = PathBuf::from("/logs/app.log");
         let path = PathBuf::from("/logs/app.log");
 
-        let first_seen = Instant::now() - Duration::from_secs(60);
+        let first_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
         assert!(
             known.insert(identity.clone(), &path, first_seen, None),
             "the first sighting is newly recorded"
@@ -527,7 +537,7 @@ mod known_small_files_tests {
         let mut known = KnownSmallFiles::default();
         let identity = PathBuf::from("/logs/app.log");
 
-        let first_seen = Instant::now() - Duration::from_secs(60);
+        let first_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
         known.insert(identity.clone(), &identity, first_seen, Some((1, 10)));
         assert_eq!(
             known.expired(Duration::from_secs(30)).len(),
@@ -564,7 +574,7 @@ mod known_small_files_tests {
         let identity = PathBuf::from("/logs/canonical.log");
         let first_alias = PathBuf::from("/logs/a.log");
         let second_alias = PathBuf::from("/logs/b.log");
-        let first_seen = Instant::now() - Duration::from_secs(60);
+        let first_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
 
         // The same canonical file, observed through two configured spellings.
         known.insert(identity.clone(), &first_alias, first_seen, None);
@@ -597,7 +607,7 @@ mod known_small_files_tests {
         // pick the target -- which is the unsafe answer.
         let identity = PathBuf::from("/a-shared/target.log");
         let configured_link = PathBuf::from("/logs/app.log");
-        let first_seen = Instant::now() - Duration::from_secs(60);
+        let first_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
 
         // Discovered through the configured symlink. The link sorts *after* the target, so a
         // "lowest path wins" tie-break would pick the target and this test would pass for the wrong
@@ -633,7 +643,7 @@ mod known_small_files_tests {
         let retained = PathBuf::from("/logs/canonical.log");
         let first_alias = PathBuf::from("/logs/a.log");
         let second_alias = PathBuf::from("/logs/b.log");
-        let first_seen = Instant::now() - Duration::from_secs(60);
+        let first_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
 
         // One short file reachable through two configured spellings; `a.log` recorded it.
         known.insert(retained.clone(), &first_alias, first_seen, None);
@@ -668,7 +678,7 @@ mod known_small_files_tests {
         let identity = PathBuf::from("/logs/canonical.log");
         let renamed_away = PathBuf::from("/logs/a.log");
         let live = PathBuf::from("/logs/b.log");
-        let first_seen = Instant::now() - Duration::from_secs(60);
+        let first_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
 
         known.insert(identity.clone(), &renamed_away, first_seen, None);
         known.insert(identity.clone(), &live, first_seen, None);
@@ -729,7 +739,7 @@ mod known_small_files_tests {
         let mut known = KnownSmallFiles::default();
         let target = PathBuf::from("/var/shared/target.log");
         let alias = PathBuf::from("/logs/app.log");
-        let first_seen = Instant::now() - Duration::from_secs(60);
+        let first_seen = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
 
         // Seen through the configured alias, and also named directly by a notify event.
         known.insert(target.clone(), &alias, first_seen, None);

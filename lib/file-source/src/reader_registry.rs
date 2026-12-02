@@ -40,6 +40,10 @@ fn pair_mut(reader: &mut TrackedReader) -> (&FileFingerprint, &mut FileWatcher) 
     (&reader.fingerprint, &mut reader.watcher)
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Used as an `Iterator::filter` predicate, which takes `&&TrackedReader`."
+)]
 fn discoverable(reader: &&TrackedReader) -> bool {
     !reader.watcher.retired
 }
@@ -95,15 +99,14 @@ impl ReaderRegistry {
         // explicit reader lifecycle operations rather than treating this index as ownership.
         let position = self
             .reader_id(&fingerprint)
-            .map(|old_id| {
+            .map_or(self.readers.len(), |old_id| {
                 let position = self
                     .readers
                     .get_index_of(&old_id)
                     .expect("indexed reader exists");
                 self.forget(old_id);
                 position
-            })
-            .unwrap_or(self.readers.len());
+            });
         let id = ReaderId(self.next_id);
         self.next_id = self
             .next_id
@@ -452,6 +455,6 @@ mod tests {
         registry.get_by_id_mut(second_id).unwrap().set_dead();
         registry.retain(|_, watcher| !watcher.dead());
         assert_eq!(registry.reader_id(&second), Some(replacement_id));
-        assert!(registry.retired_ids().is_empty());
+        assert_eq!(registry.retired_ids(), Vec::<ReaderId>::new());
     }
 }

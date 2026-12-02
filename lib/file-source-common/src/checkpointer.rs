@@ -19,6 +19,7 @@ use super::{FilePosition, fingerprinter::FileFingerprint};
 
 const TMP_FILE_NAME: &str = "checkpoints.new.json";
 pub const CHECKPOINT_FILE_NAME: &str = "checkpoints.json";
+const EXPIRATION_GRACE_DURATION: chrono::Duration = chrono::Duration::seconds(60);
 
 /// This enum represents the file format of checkpoints persisted to disk. Right
 /// now there is only one variant, but any incompatible changes will require and
@@ -105,6 +106,10 @@ pub struct CheckpointsView {
 impl CheckpointsView {
     /// Acknowledge only the reader captured when the record was emitted. Unknown generations
     /// are expired or invalidated; they must never fall back to fingerprint ownership.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn acknowledge_reader(&self, generation: OwnerGeneration, position: FilePosition) {
         let mut readers = self.readers.write().expect("reader checkpoints poisoned");
         if let Some(reader) = readers.get_mut(&generation) {
@@ -113,6 +118,10 @@ impl CheckpointsView {
         }
     }
 
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    #[must_use]
     pub fn get(&self, fng: FileFingerprint) -> Option<FilePosition> {
         let readers = self.readers.read().expect("reader checkpoints poisoned");
         let index = self
@@ -132,6 +141,10 @@ impl CheckpointsView {
 
     /// Return the last position that is safe to persist, excluding a rotation drain that is still
     /// waiting for acknowledgements. This is used before repointing the old watcher.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn get_acknowledged(&self, fng: FileFingerprint) -> Option<FilePosition> {
         let readers = self.readers.read().expect("reader checkpoints poisoned");
         let index = self
@@ -175,6 +188,9 @@ impl CheckpointsView {
         }
     }
 
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn register_reader(
         &self,
         fingerprint: Option<FileFingerprint>,
@@ -209,6 +225,10 @@ impl CheckpointsView {
 
     /// Publish both sides of a rotation in one snapshot transaction. An incomplete replacement
     /// reserves the former key at zero until its actual fingerprint is known.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn replace_reader(
         &self,
         previous: ReaderCheckpoint,
@@ -245,6 +265,10 @@ impl CheckpointsView {
 
     /// Bind a completed fingerprint without changing the reader's identity or invalidating lines
     /// already travelling downstream with that generation and its former provisional key.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn bind_reader(&self, generation: OwnerGeneration, fingerprint: FileFingerprint) -> bool {
         let mut readers = self.readers.write().expect("reader checkpoints poisoned");
         let Some(reader) = readers.get_mut(&generation) else {
@@ -260,6 +284,10 @@ impl CheckpointsView {
     }
 
     /// A short replacement may finish its fingerprint only after becoming an archive.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn reader_needs_fingerprint(&self, generation: OwnerGeneration) -> bool {
         self.readers
             .read()
@@ -268,6 +296,9 @@ impl CheckpointsView {
             .is_some_and(|reader| reader.fingerprint.is_none())
     }
 
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn finish_reader(&self, generation: OwnerGeneration, read_position: FilePosition) {
         if let Some(reader) = self
             .readers
@@ -282,6 +313,10 @@ impl CheckpointsView {
 
     /// Track consumed bytes and the last emitted record separately: discarded oversized lines
     /// advance the reader but can never produce a downstream acknowledgement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn record_read(
         &self,
         generation: OwnerGeneration,
@@ -302,6 +337,10 @@ impl CheckpointsView {
     }
 
     /// Include final fragments emitted outside the regular read loop, for example during removal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
     pub fn record_emitted(
         &self,
         positions: impl IntoIterator<Item = (OwnerGeneration, FilePosition)>,
@@ -386,7 +425,7 @@ impl CheckpointsView {
                 let keep = reader.acknowledged < reader.acknowledgement_target
                     || reader
                         .completed_at
-                        .is_none_or(|completed| now - completed < chrono::Duration::seconds(60));
+                        .is_none_or(|completed| now - completed < EXPIRATION_GRACE_DURATION);
                 if !keep {
                     self.index_reader(*generation, reader.fingerprint, None);
                 }
@@ -394,9 +433,10 @@ impl CheckpointsView {
             });
     }
 
-    fn load(&self, checkpoint: Checkpoint) {
+    fn load(&self, checkpoint: &Checkpoint) {
         let _readers = self.readers.write().expect("reader checkpoints poisoned");
-        self.loaded.insert(checkpoint.fingerprint, checkpoint);
+        self.loaded
+            .insert(checkpoint.fingerprint, checkpoint.clone());
     }
 
     fn set_state(&self, state: State, ignore_before: Option<DateTime<Utc>>) {
@@ -408,7 +448,7 @@ impl CheckpointsView {
                     {
                         continue;
                     }
-                    self.load(checkpoint);
+                    self.load(&checkpoint);
                 }
             }
         }
@@ -447,6 +487,7 @@ impl CheckpointsView {
 }
 
 impl Checkpointer {
+    #[must_use]
     pub fn new(data_dir: &Path) -> Checkpointer {
         let tmp_file_path = data_dir.join(TMP_FILE_NAME);
         let stable_file_path = data_dir.join(CHECKPOINT_FILE_NAME);
@@ -465,7 +506,7 @@ impl Checkpointer {
 
     #[cfg(test)]
     pub fn update_checkpoint(&mut self, fng: FileFingerprint, pos: FilePosition) {
-        self.checkpoints.load(Checkpoint {
+        self.checkpoints.load(&Checkpoint {
             fingerprint: fng,
             position: pos,
             modified: Utc::now(),
@@ -480,6 +521,11 @@ impl Checkpointer {
     /// Persist the current checkpoints state to disk, making our best effort to
     /// do so in an atomic way that allow for recovering the previous state in
     /// the event of a crash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serializing, writing, syncing, or renaming the
+    /// checkpoint file fails, or if the blocking write task fails to complete.
     pub async fn write_checkpoints(&self) -> Result<usize, io::Error> {
         // First drop any checkpoints for files that were removed more than 60
         // seconds ago. This keeps our working set as small as possible and
@@ -620,7 +666,7 @@ mod test {
             let new = FileFingerprint::FirstLinesChecksum(2);
             let first = next_owner_generation();
             let second = next_owner_generation();
-            view.load(Checkpoint {
+            view.load(&Checkpoint {
                 fingerprint: new,
                 position: 5,
                 modified: Utc::now(),
@@ -845,7 +891,7 @@ mod test {
     fn a_registered_reader_consumes_its_loaded_checkpoint() {
         let view = CheckpointsView::default();
         let key = FileFingerprint::FirstLinesChecksum(1);
-        view.load(Checkpoint {
+        view.load(&Checkpoint {
             fingerprint: key,
             position: 40,
             modified: Utc::now(),
@@ -978,7 +1024,7 @@ mod test {
         let view = chkptr.view();
         let fng = FileFingerprint::FirstLinesChecksum(7);
 
-        view.load(Checkpoint {
+        view.load(&Checkpoint {
             fingerprint: fng,
             position: 500,
             modified: Utc::now(),
@@ -1036,7 +1082,7 @@ mod test {
             let chkptr = Checkpointer::new(data_dir.path());
 
             for (fingerprint, modified) in &[&newer, &oldish, &older] {
-                chkptr.checkpoints.load(Checkpoint {
+                chkptr.checkpoints.load(&Checkpoint {
                     fingerprint: *fingerprint,
                     position,
                     modified: *modified,
@@ -1135,7 +1181,7 @@ mod test {
             (FileFingerprint::FirstLinesChecksum(123), 0, 30),
             (FileFingerprint::FirstLinesChecksum(456), 1, 60),
             (FileFingerprint::FirstLinesChecksum(789), 2, 90),
-            (FileFingerprint::FirstLinesChecksum(101112), 3, 120),
+            (FileFingerprint::FirstLinesChecksum(101_112), 3, 120),
         ];
 
         let data_dir = tempdir().unwrap();
@@ -1288,7 +1334,124 @@ mod test {
         chkptr.read_checkpoints(None).await;
 
         for fingerprint in fingerprints {
-            assert_eq!(chkptr.get_checkpoint(fingerprint), Some(1234))
+            assert_eq!(chkptr.get_checkpoint(fingerprint), Some(1234));
         }
+    }
+
+    #[tokio::test]
+    async fn test_checkpointer_expiration_inode() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let position: FilePosition = 1234;
+        let data_dir = tempdir().unwrap();
+        let chkptr = Checkpointer::new(data_dir.path());
+
+        let generation = next_owner_generation();
+        chkptr
+            .checkpoints
+            .register_reader(Some(fingerprint), generation, position);
+        assert_eq!(chkptr.get_checkpoint(fingerprint), Some(position));
+
+        chkptr.checkpoints.finish_reader(generation, position);
+        chkptr.checkpoints.remove_expired();
+        assert_eq!(chkptr.get_checkpoint(fingerprint), Some(position));
+
+        // Hack the timestamp to be in the past
+        let past = Utc::now() - Duration::seconds(61);
+        chkptr
+            .checkpoints
+            .readers
+            .write()
+            .unwrap()
+            .get_mut(&generation)
+            .unwrap()
+            .completed_at = Some(past);
+
+        chkptr.checkpoints.remove_expired();
+        assert_eq!(chkptr.get_checkpoint(fingerprint), None);
+    }
+
+    #[tokio::test]
+    async fn test_checkpointer_serialization_inode() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let position: FilePosition = 1234;
+        let data_dir = tempdir().unwrap();
+        let mut chkptr = Checkpointer::new(data_dir.path());
+
+        chkptr.update_checkpoint(fingerprint, position);
+        assert_eq!(chkptr.get_checkpoint(fingerprint), Some(position));
+
+        chkptr.write_checkpoints().await.unwrap();
+        assert!(data_dir.path().join(CHECKPOINT_FILE_NAME).exists());
+        assert!(!data_dir.path().join(TMP_FILE_NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn test_checkpointer_deserialization_inode() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let position: u64 = 1234;
+        let data_dir = tempdir().unwrap();
+
+        // load and persist the checkpoints
+        {
+            let mut chkptr = Checkpointer::new(data_dir.path());
+            chkptr.update_checkpoint(fingerprint, position);
+            chkptr.write_checkpoints().await.unwrap();
+        }
+
+        // read them back
+        {
+            let mut chkptr = Checkpointer::new(data_dir.path());
+            chkptr.read_checkpoints(None).await;
+            assert_eq!(chkptr.get_checkpoint(fingerprint), Some(position));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_checkpointer_restart_inode() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let position: u64 = 1234;
+        let data_dir = tempdir().unwrap();
+
+        // load and persist the checkpoints
+        {
+            let mut chkptr = Checkpointer::new(data_dir.path());
+            chkptr.update_checkpoint(fingerprint, position);
+            chkptr.write_checkpoints().await.unwrap();
+        }
+
+        // simulate a crash by writing to the tmp file
+        {
+            let mut chkptr = Checkpointer::new(data_dir.path());
+            chkptr.update_checkpoint(fingerprint, position + 1);
+            let current = chkptr.checkpoints.get_state();
+            let f = std::io::BufWriter::new(std::fs::File::create(&chkptr.tmp_file_path).unwrap());
+            serde_json::to_writer(f, &current).unwrap();
+        }
+
+        // read them back and assert we get the tmp file
+        {
+            let mut chkptr = Checkpointer::new(data_dir.path());
+            chkptr.read_checkpoints(None).await;
+            assert_eq!(chkptr.get_checkpoint(fingerprint), Some(position + 1));
+        }
+    }
+
+    #[test]
+    fn test_checkpointer_file_upgrades_inode() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let position: u64 = 1234;
+        let data_dir = tempdir().unwrap();
+        let chkptr = Checkpointer::new(data_dir.path());
+
+        let generation = next_owner_generation();
+        chkptr
+            .checkpoints
+            .register_reader(Some(fingerprint), generation, position);
+        assert_eq!(chkptr.get_checkpoint(fingerprint), Some(position));
+
+        let fingerprint2 = FileFingerprint::DevInode(3, 4);
+        assert!(chkptr.checkpoints.bind_reader(generation, fingerprint2));
+        assert_eq!(chkptr.get_checkpoint(fingerprint), None);
+        assert_eq!(chkptr.get_checkpoint(fingerprint2), Some(position));
     }
 }

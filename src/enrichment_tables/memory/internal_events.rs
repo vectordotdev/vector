@@ -85,6 +85,11 @@ pub(crate) struct MemoryEnrichmentTableFlushed {
 }
 
 impl InternalEvent for MemoryEnrichmentTableFlushed {
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Preserve the existing numeric conversion and precision until its bounds are audited."
+    )]
     fn emit(self) {
         counter!(CounterName::MemoryEnrichmentTableFlushesTotal,).increment(1);
         gauge!(GaugeName::MemoryEnrichmentTableObjectsCount,).set(self.new_objects_count as f64);
@@ -106,14 +111,8 @@ impl InternalEvent for MemoryEnrichmentTableTtlExpired<'_> {
                 "key" => self.key.to_owned()
             )
             .increment(1);
-            counter!(
-                CounterName::MemoryEnrichmentTableTtlExpirations,
-                "key" => self.key.to_owned()
-            )
-            .increment(1);
         } else {
             counter!(CounterName::MemoryEnrichmentTableTtlExpirationsTotal,).increment(1);
-            counter!(CounterName::MemoryEnrichmentTableTtlExpirations,).increment(1);
         }
     }
 }
@@ -125,7 +124,7 @@ pub(crate) struct MemoryEnrichmentTableTtlExpiredCount {
 
 impl InternalEvent for MemoryEnrichmentTableTtlExpiredCount {
     fn emit(self) {
-        counter!(CounterName::MemoryEnrichmentTableTtlExpirations,).increment(self.count);
+        counter!(CounterName::MemoryEnrichmentTableTtlExpirationsTotal,).increment(self.count);
     }
 }
 
@@ -143,14 +142,8 @@ impl InternalEvent for MemoryEnrichmentTableReadFailed<'_> {
                 "key" => self.key.to_owned()
             )
             .increment(1);
-            counter!(
-                CounterName::MemoryEnrichmentTableFailedReads,
-                "key" => self.key.to_owned()
-            )
-            .increment(1);
         } else {
             counter!(CounterName::MemoryEnrichmentTableFailedReadsTotal,).increment(1);
-            counter!(CounterName::MemoryEnrichmentTableFailedReads,).increment(1);
         }
     }
 }
@@ -169,14 +162,8 @@ impl InternalEvent for MemoryEnrichmentTableInsertFailed<'_> {
                 "key" => self.key.to_owned()
             )
             .increment(1);
-            counter!(
-                CounterName::MemoryEnrichmentTableFailedInsertions,
-                "key" => self.key.to_owned()
-            )
-            .increment(1);
         } else {
             counter!(CounterName::MemoryEnrichmentTableFailedInsertionsTotal,).increment(1);
-            counter!(CounterName::MemoryEnrichmentTableFailedInsertions,).increment(1);
         }
     }
 }
@@ -214,6 +201,10 @@ mod tests {
     }
 
     /// Validate a retrieved metric's type, tags, and value.
+    #[expect(
+        clippy::float_cmp,
+        reason = "These assertions check exact counter and gauge values."
+    )]
     fn assert_counter(metric: &Metric, key: Option<&str>) {
         assert!(matches!(metric.value(), MetricValue::Counter { value } if *value == 1.0));
         assert_eq!(metric.tag_value("key").as_deref(), key);
@@ -250,7 +241,7 @@ mod tests {
             .emit();
         },
     )]
-    fn emits_total_and_legacy_counters(
+    fn emits_only_total_counters(
         #[case] base_name: &str,
         #[case] emit: fn(bool),
         #[values(false, true)] include_key_metric_tag: bool,
@@ -258,12 +249,38 @@ mod tests {
         let total_name = format!("{base_name}_total");
         let metrics = capture_metrics(|| emit(include_key_metric_tag));
 
-        // Identify the expected metrics by name, then validate each in turn.
         let total = assert_single_metric(&metrics, &total_name);
-        let legacy = assert_single_metric(&metrics, base_name);
+        assert_counter(total, include_key_metric_tag.then_some(KEY));
+        assert!(
+            metrics.iter().all(|metric| metric.name() != base_name),
+            "legacy counter {base_name} must not be emitted",
+        );
+    }
 
-        let key = include_key_metric_tag.then_some(KEY);
-        assert_counter(total, key);
-        assert_counter(legacy, key);
+    #[test]
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Preserve the existing numeric conversion and precision until its bounds are audited."
+    )]
+    #[expect(
+        clippy::float_cmp,
+        reason = "These assertions check exact counter and gauge values."
+    )]
+    fn ttl_expired_count_emits_only_total() {
+        let count = 7;
+        let metrics = capture_metrics(|| {
+            MemoryEnrichmentTableTtlExpiredCount { count }.emit();
+        });
+
+        let total = assert_single_metric(&metrics, "memory_enrichment_table_ttl_expirations_total");
+        assert!(matches!(total.value(), MetricValue::Counter { value } if *value == count as f64));
+        assert_eq!(total.tag_value("key"), None);
+        assert!(
+            metrics
+                .iter()
+                .all(|metric| metric.name() != "memory_enrichment_table_ttl_expirations"),
+            "legacy TTL expiration counter must not be emitted",
+        );
     }
 }

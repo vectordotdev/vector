@@ -1,16 +1,24 @@
+mod bytes_unread;
 mod experiment;
 mod experiment_no_truncations;
 
 use std::{collections::HashSet, io::Write, path::PathBuf, str, thread};
 
+use async_compression::tokio::bufread::GzipEncoder;
 use bytes::{Bytes, BytesMut};
 use quickcheck::{Arbitrary, Gen};
-use tokio::time::Instant;
+use tokio::{io::AsyncReadExt as _, time::Instant};
 
 use super::{
     EOF_READ_BACKOFF_MAX, EOF_READ_BACKOFF_MIN, FileWatcher, SKIP_CHUNK_BYTES, SkipPrefixReader,
     WatcherState, identify_event_paths, null_reader,
 };
+
+async fn gzip_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
+    out
+}
 
 // Welcome.
 //
@@ -61,7 +69,7 @@ impl FileWatcherFile {
     }
 
     pub fn reset(&mut self) {
-        self.contents.truncate(0);
+        self.contents.clear();
         self.read_idx = 0;
         self.previous_read_size = 0;
         self.reads_available = 0;
@@ -69,7 +77,7 @@ impl FileWatcherFile {
 
     pub fn truncate(&mut self) {
         self.reads_available = 0;
-        self.contents.truncate(0);
+        self.contents.clear();
     }
 
     pub fn write_line(&mut self, input: &str) {
@@ -139,10 +147,10 @@ impl FileWatcherFile {
         // newline character. Well, that'll happen when truncations
         // cause trimmed reads and the only remaining character in the
         // line is the newline. Womp womp
-        if !ret.is_empty() {
-            Some(ret.to_string())
-        } else {
+        if ret.is_empty() {
             None
+        } else {
+            Some(ret.to_string())
         }
     }
 }
@@ -180,22 +188,12 @@ impl Arbitrary for FileWatcherAction {
 
 #[tokio::test]
 async fn gzip_multi_stream_reads_all_members() {
-    use async_compression::tokio::bufread::GzipEncoder;
-    use std::fs;
-    use tokio::io::AsyncReadExt as _;
-
     let dir = tempfile::TempDir::new().expect("could not create tempdir");
     let path = dir.path().join("multi.gz");
 
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
-
     // Write two separate gzip members into one file — the bug dropped the second.
-    let mut bytes = encode(b"first\n").await;
-    bytes.extend(encode(b"second\n").await);
+    let mut bytes = gzip_encode(b"first\n").await;
+    bytes.extend(gzip_encode(b"second\n").await);
     fs::write(&path, &bytes).unwrap();
 
     let mut fw = FileWatcher::new(
@@ -358,7 +356,7 @@ fn watcher_for_timing() -> FileWatcher {
         findable: true,
         path_outside_glob: false,
         state: WatcherState::Active {
-            reader: Box::new(null_reader()),
+            reader: null_reader(),
             reached_eof: false,
             last_read_attempt: now,
             last_read_success: now,
@@ -444,19 +442,11 @@ async fn restart_after_rewrite_rebases_the_gzip_size_baseline() {
     // recorded when the decoder was opened, and `restart_after_rewrite` left that baseline at the
     // *pre-rewrite* size. Every later append that stayed below it then looked like another rewrite,
     // restarting from byte zero and re-emitting the records in between.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("app.log.gz");
     let big = "a".repeat(8192) + "\n";
-    fs::write(&path, encode(big.as_bytes()).await).unwrap();
+    fs::write(&path, gzip_encode(big.as_bytes()).await).unwrap();
 
     let mut watcher = FileWatcher::new(
         path.clone(),
@@ -472,7 +462,7 @@ async fn restart_after_rewrite_rebases_the_gzip_size_baseline() {
     while watcher.read_line().await.unwrap().raw_line.is_some() {}
 
     // Rewrite smaller: a genuine rewrite, which the watcher must notice and restart for.
-    fs::write(&path, encode(b"small\n").await).unwrap();
+    fs::write(&path, gzip_encode(b"small\n").await).unwrap();
     assert!(watcher.shrank_below_reader().await.shrank);
     watcher
         .restart_after_rewrite()
@@ -493,18 +483,9 @@ async fn restart_after_rewrite_rebases_the_gzip_size_baseline() {
 /// leaving the decoder positioned past EOF and losing the rewritten records.
 #[tokio::test]
 async fn the_gzip_baseline_rises_with_consumed_appends() {
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
-
     let dir = tempdir().unwrap();
     let path = dir.path().join("app.log.gz");
-    let first = encode(b"first\n").await;
+    let first = gzip_encode(b"first\n").await;
     fs::write(&path, &first).unwrap();
 
     let mut watcher = FileWatcher::new(
@@ -522,7 +503,7 @@ async fn the_gzip_baseline_rises_with_consumed_appends() {
 
     // A second member is appended and consumed. The file is now larger than when it was opened.
     let mut grown = first.clone();
-    grown.extend_from_slice(&encode(b"second\n").await);
+    grown.extend_from_slice(&gzip_encode(b"second\n").await);
     fs::write(&path, &grown).unwrap();
     while watcher.read_line().await.unwrap().raw_line.is_some() {}
     let check = watcher.shrank_below_reader().await;
@@ -531,7 +512,7 @@ async fn the_gzip_baseline_rises_with_consumed_appends() {
 
     // Rewritten to a size between the original and the grown one. Against the opening baseline this
     // looks like growth; against what was actually read it is a truncation.
-    let rewritten = encode(b"rewritten-to-a-middling-length\n").await;
+    let rewritten = gzip_encode(b"rewritten-to-a-middling-length\n").await;
     assert!(
         rewritten.len() > first.len() && rewritten.len() < grown.len(),
         "the rewrite must land between the two sizes for this test to mean anything"
@@ -551,18 +532,10 @@ async fn restart_after_rewrite_reprobes_a_skipped_gzip_watcher() {
     // re-probing the format. If the rewrite replaced it with a *plain* file, the watcher kept
     // `gzip_read_skipped` and its null reader, so it never consumed the new contents -- forever, when
     // `idle_timeout` is disabled.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("app.log.gz");
-    fs::write(&path, encode(b"backlog\n").await).unwrap();
+    fs::write(&path, gzip_encode(b"backlog\n").await).unwrap();
 
     // `ReadFrom::End` is what makes a gzip watcher skip its backlog.
     let mut watcher = FileWatcher::new(
@@ -581,7 +554,7 @@ async fn restart_after_rewrite_reprobes_a_skipped_gzip_watcher() {
     );
 
     // Still gzip: the skip must be preserved, or the backlog gets replayed.
-    fs::write(&path, encode(b"still gzip\n").await).unwrap();
+    fs::write(&path, gzip_encode(b"still gzip\n").await).unwrap();
     watcher.restart_after_rewrite().await.expect("restart");
     assert!(
         watcher.gzip_read_skipped,
@@ -600,15 +573,6 @@ async fn restart_after_rewrite_reprobes_a_skipped_gzip_watcher() {
 
 #[tokio::test]
 async fn active_retired_reader_restarts_when_gzip_format_changes_without_shrinking() {
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
-
     let dir = tempdir().unwrap();
     let path = dir.path().join("active.log");
     let archive = dir.path().join("active.log.1");
@@ -635,7 +599,7 @@ async fn active_retired_reader_restarts_when_gzip_format_changes_without_shrinki
     // First rewrite the same inode from plain to gzip. The gzip header/trailer make this larger
     // than the four-byte plain file, so size alone does not trigger a restart.
     fs::rename(&path, &archive).unwrap();
-    let compressed = encode(b"gzip generation\n").await;
+    let compressed = gzip_encode(b"gzip generation\n").await;
     assert!(compressed.len() as u64 > old_position);
     fs::write(&archive, &compressed).unwrap();
     watcher
@@ -675,20 +639,11 @@ async fn active_retired_reader_restarts_when_gzip_format_changes_without_shrinki
 
 #[tokio::test]
 async fn forced_rewrite_of_skipped_gzip_reader_resets_checkpoint_but_keeps_skip() {
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
-
     let dir = tempdir().unwrap();
     let path = dir.path().join("checkpointed.log.gz");
     let archive = dir.path().join("checkpointed.log.gz.1");
-    let original = encode(&b"old backlog\n".repeat(4096)).await;
-    let replacement = encode(b"new gzip generation\n").await;
+    let original = gzip_encode(&b"old backlog\n".repeat(4096)).await;
+    let replacement = gzip_encode(b"new gzip generation\n").await;
     assert!(replacement.len() < original.len());
     fs::write(&path, original).unwrap();
 
@@ -783,21 +738,13 @@ async fn shrank_below_reader_uses_compressed_size_for_gzip() {
     // the false positive on compressible files but disabled rewrite detection for gzip entirely, so
     // an in-place rewrite of a gzip file left the decoder at the old compressed EOF and the new
     // content was lost. The recorded raw (compressed) size is the right baseline.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("app.log.gz");
     // Highly compressible, so the decoded position far exceeds the compressed size -- the shape
     // that made a naive comparison report a phantom truncation.
     let big = "a".repeat(8192) + "\n";
-    fs::write(&path, encode(big.as_bytes()).await).unwrap();
+    fs::write(&path, gzip_encode(big.as_bytes()).await).unwrap();
 
     let mut watcher = FileWatcher::new(
         path.clone(),
@@ -821,7 +768,7 @@ async fn shrank_below_reader_uses_compressed_size_for_gzip() {
     );
 
     // Rewrite in place with *less* compressed data: this is a genuine rewrite.
-    fs::write(&path, encode(b"small\n").await).unwrap();
+    fs::write(&path, gzip_encode(b"small\n").await).unwrap();
     assert!(
         watcher.shrank_below_reader().await.shrank,
         "a gzip file whose compressed size shrank has been rewritten and must be detected"
@@ -1518,7 +1465,6 @@ async fn new_old_uncompressed_file_without_checkpoint_starts_idle() {
         .append(true)
         .open(&path)
         .unwrap();
-    use std::io::Write as _;
     writeln!(f, "line three").unwrap();
     f.flush().unwrap();
     drop(f);
@@ -1554,8 +1500,6 @@ async fn new_old_gzip_file_without_checkpoint_starts_active() {
     // "too old" handling starts back at position 0 (not EOF, unlike the
     // uncompressed case), which requires actually decoding the gzip header,
     // so it must go through the full open path.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("old.log.gz");
@@ -1892,7 +1836,6 @@ async fn deactivate_rewinds_past_unterminated_partial_line() {
         .append(true)
         .open(&path)
         .unwrap();
-    use std::io::Write as _;
     writeln!(file).unwrap(); // just the trailing newline
     drop(file);
 
@@ -2045,7 +1988,6 @@ async fn idle_watcher_detects_new_data_and_resumes_from_correct_offset() {
     assert!(watcher.is_idle());
 
     // Now append new data while idle (no handle held).
-    use std::io::Write;
     let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(f, "second").unwrap();
     f.flush().unwrap();
@@ -2626,17 +2568,8 @@ fn watcher_identity(watcher: &FileWatcher) -> Option<(u64, u64)> {
 
 #[tokio::test]
 async fn idle_gzip_file_detected_correctly_on_reactivation() {
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
     let dir = tempdir().unwrap();
     let path = dir.path().join("idle.gz");
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     // Start with an empty file (so the watcher, if it were to open it,
     // wouldn't see gzip magic yet), matching a plausible "log rotated to a
@@ -2660,7 +2593,7 @@ async fn idle_gzip_file_detected_correctly_on_reactivation() {
 
     // Now replace the empty file's content with a gzip stream (simulating
     // a log manager compressing a rotated-in file in place).
-    let gz = encode(b"compressed line\n").await;
+    let gz = gzip_encode(b"compressed line\n").await;
     fs::write(&path, &gz).unwrap();
 
     let changed = watcher.check_for_new_data().await.unwrap();
@@ -2680,18 +2613,9 @@ async fn idle_gzip_file_detected_correctly_on_reactivation() {
 
 #[tokio::test]
 async fn idle_reactivation_resets_position_when_compression_format_changes() {
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
     let dir = tempdir().unwrap();
     let path = dir.path().join("format-change.log");
     fs::write(&path, b"old\n").unwrap();
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     let mut watcher = FileWatcher::new(
         path.clone(),
@@ -2707,7 +2631,7 @@ async fn idle_reactivation_resets_position_when_compression_format_changes() {
     assert!(watcher.read_line().await.unwrap().raw_line.is_none());
     watcher.deactivate().await;
 
-    fs::write(&path, encode(b"new compressed content\n").await).unwrap();
+    fs::write(&path, gzip_encode(b"new compressed content\n").await).unwrap();
     assert!(watcher.check_for_new_data().await.unwrap());
     watcher.reactivate().await.expect("reactivate failed");
 
@@ -2732,18 +2656,10 @@ async fn idle_gzip_read_from_end_stays_skipped_on_reactivation() {
     // indistinguishable from "never started decoding, safe to start from the beginning" -- so
     // without tracking that this stream was deliberately skipped, reactivation would install a
     // real gzip decoder and emit the entire backlog `read_from: end` was supposed to skip.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("skip_from_end.gz");
-    let gz = encode(b"backlog line that should stay skipped\n").await;
+    let gz = gzip_encode(b"backlog line that should stay skipped\n").await;
     fs::write(&path, &gz).unwrap();
 
     let mut watcher = FileWatcher::new(
@@ -2774,7 +2690,7 @@ async fn idle_gzip_read_from_end_stays_skipped_on_reactivation() {
     // Simulate the file being touched (e.g. the log manager appending another compressed
     // member, or just an mtime bump) without changing the fact that this stream was skipped.
     let mut gz_touched = gz.clone();
-    gz_touched.extend_from_slice(&encode(b"appended after going idle\n").await);
+    gz_touched.extend_from_slice(&gzip_encode(b"appended after going idle\n").await);
     fs::write(&path, &gz_touched).unwrap();
 
     let changed = watcher.check_for_new_data().await.unwrap();
@@ -2799,20 +2715,12 @@ async fn idle_gzip_reactivation_does_not_misdetect_truncation_from_compressed_si
     // For any reasonably compressible content, decompressed size quickly exceeds the compressed
     // file size, so this comparison would misfire as "truncated" on ordinary content, resetting
     // file_position to 0 and replaying the entire backlog on every reactivation.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("compressible.gz");
     // Highly compressible content so decompressed size >> compressed on-disk size.
     let decompressed = "the quick brown fox jumps over the lazy dog\n".repeat(200);
-    let gz = encode(decompressed.as_bytes()).await;
+    let gz = gzip_encode(decompressed.as_bytes()).await;
     assert!(
         (gz.len() as u64) < decompressed.len() as u64,
         "sanity check: the test content must actually compress smaller than its decompressed size"
@@ -2851,7 +2759,7 @@ async fn idle_gzip_reactivation_does_not_misdetect_truncation_from_compressed_si
 
     // Touch the file (e.g. an mtime bump from an unrelated append) without truncating it.
     let mut gz_touched = gz.clone();
-    gz_touched.extend_from_slice(&encode(b"more\n").await);
+    gz_touched.extend_from_slice(&gzip_encode(b"more\n").await);
     fs::write(&path, &gz_touched).unwrap();
 
     let changed = watcher.check_for_new_data().await.unwrap();
@@ -2872,8 +2780,6 @@ async fn idle_gzip_with_unknown_raw_size_baseline_does_not_reset_position() {
     // If metadata fails while entering Idle, the fallback must not use gzip's decompressed
     // file_position as a raw on-disk size. Otherwise the next successful stat appears to be a
     // truncation whenever the compressed file is smaller than its decoded content.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
 
     let mut compressed = Vec::new();
     let decompressed = b"compressible line\n".repeat(200);
@@ -2921,18 +2827,10 @@ async fn idle_gzip_with_unknown_raw_size_baseline_does_not_reset_position() {
 async fn reactivate_resumes_gzip_member_appended_after_idle() {
     // A gzip watcher that already decoded member 1, went idle, and then had member 2 appended
     // must emit only member 2 on reactivate -- not a duplicate of member 1, not nothing.
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
-    async fn encode(data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
-        out
-    }
 
     let dir = tempdir().unwrap();
     let path = dir.path().join("multi.gz");
-    let member1 = encode(b"first\n").await;
+    let member1 = gzip_encode(b"first\n").await;
     fs::write(&path, &member1).unwrap();
 
     let mut watcher = FileWatcher::new(
@@ -2956,7 +2854,7 @@ async fn reactivate_resumes_gzip_member_appended_after_idle() {
     watcher.deactivate().await;
     assert!(watcher.is_idle());
 
-    let member2 = encode(b"second\n").await;
+    let member2 = gzip_encode(b"second\n").await;
     let mut combined = member1;
     combined.extend_from_slice(&member2);
     fs::write(&path, &combined).unwrap();
@@ -2974,9 +2872,6 @@ async fn reactivate_resumes_gzip_member_appended_after_idle() {
 
 #[tokio::test]
 async fn unchanged_gzip_does_not_force_reactivation_after_idle_transition() {
-    use async_compression::tokio::bufread::GzipEncoder;
-    use tokio::io::AsyncReadExt as _;
-
     let mut encoded = Vec::new();
     GzipEncoder::new(&b"quiet\n"[..])
         .read_to_end(&mut encoded)
@@ -3052,7 +2947,7 @@ fn skip_prefix_reader_yields_instead_of_blocking_on_a_large_skip() {
             "skip never completed after {polls} polls; each poll should make bounded progress"
         );
         match Pin::new(&mut reader).poll_read(&mut cx, &mut read_buf) {
-            Poll::Pending => continue,
+            Poll::Pending => {}
             Poll::Ready(Ok(())) => break,
             Poll::Ready(Err(e)) => panic!("unexpected error: {e}"),
         }
@@ -3092,9 +2987,50 @@ fn skip_prefix_reader_stays_at_eof_after_short_input() {
     ));
 }
 
+#[tokio::test]
+async fn updating_path_resets_eof_backoff() {
+    for replace_file in [false, true] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let old_path = dir.path().join("old.log");
+        let new_path = dir.path().join("new.log");
+        std::fs::write(&old_path, b"first\n").unwrap();
+        let mut watcher = FileWatcher::new(
+            old_path.clone(),
+            file_source_common::ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        for _ in 0..16 {
+            watcher.track_read_attempt();
+            watcher.track_read_eof();
+        }
+        assert_eq!(read_retry_delay(&watcher), EOF_READ_BACKOFF_MAX);
+
+        if replace_file {
+            std::fs::write(&new_path, b"second\n").unwrap();
+        } else {
+            std::fs::rename(&old_path, &new_path).unwrap();
+        }
+        let old_info = watcher.update_path(new_path).await.unwrap();
+        assert_eq!(old_info.is_some(), replace_file);
+        if let Some(old_info) = old_info {
+            assert!(old_info.reached_eof);
+        }
+        assert!(!watcher.reached_eof());
+        assert_eq!(read_retry_delay(&watcher), EOF_READ_BACKOFF_MIN);
+        let line = watcher.read_line().await.unwrap().raw_line.unwrap();
+        let expected: &[u8] = if replace_file { b"second" } else { b"first" };
+        assert_eq!(line.bytes.as_ref(), expected);
+    }
+}
+
 #[inline]
 pub fn delay(attempts: u32) {
-    let delay = match attempts {
+    let delay: u64 = match attempts {
         0 => return,
         1 => 1,
         2 => 4,
@@ -3106,6 +3042,6 @@ pub fn delay(attempts: u32) {
         8 => 256,
         _ => 512,
     };
-    let sleep_time = std::time::Duration::from_millis(delay as u64);
+    let sleep_time = std::time::Duration::from_millis(delay);
     std::thread::sleep(sleep_time);
 }

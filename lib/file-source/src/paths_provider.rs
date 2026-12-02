@@ -62,7 +62,7 @@ pub trait PathsProvider {
 pub struct Glob<E: FileSourceInternalEvents> {
     include_patterns: Vec<String>,
     exclude_patterns: Vec<Pattern>,
-    glob_match_options: MatchOptions,
+    match_options: MatchOptions,
     emitter: E,
 }
 
@@ -73,7 +73,7 @@ impl<E: FileSourceInternalEvents> Glob<E> {
     pub fn new(
         include_patterns: &[PathBuf],
         exclude_patterns: &[PathBuf],
-        glob_match_options: MatchOptions,
+        match_options: MatchOptions,
         emitter: E,
     ) -> Option<Self> {
         let include_patterns = include_patterns
@@ -89,7 +89,7 @@ impl<E: FileSourceInternalEvents> Glob<E> {
         Some(Self {
             include_patterns,
             exclude_patterns,
-            glob_match_options,
+            match_options,
             emitter,
         })
     }
@@ -275,7 +275,7 @@ impl<E: FileSourceInternalEvents> PathsProvider for Glob<E> {
         // glob's docs), so `*` must not cross a separator here either.
         let include_options = MatchOptions {
             require_literal_separator: true,
-            ..self.glob_match_options
+            ..self.match_options
         };
 
         let excluded_in = |candidate: &str| {
@@ -328,12 +328,12 @@ impl<E: FileSourceInternalEvents> PathsProvider for Glob<E> {
         self.include_patterns
             .iter()
             .flat_map(|include_pattern| {
-                glob::glob_with(include_pattern.as_str(), self.glob_match_options)
+                glob::glob_with(include_pattern.as_str(), self.match_options)
                     .expect("failed to read glob pattern")
                     .filter_map(|val| {
                         val.map_err(|error| {
                             self.emitter
-                                .emit_path_globbing_failed(error.path(), error.error())
+                                .emit_path_globbing_failed(error.path(), error.error());
                         })
                         .ok()
                     })
@@ -360,7 +360,13 @@ mod tests {
         fn emit_file_added(&self, _path: &Path) {}
         fn emit_file_resumed(&self, _path: &Path, _file_position: u64) {}
         fn emit_file_watch_error(&self, _path: &Path, _error: std::io::Error) {}
-        fn emit_file_unwatched(&self, _path: &Path, _reached_eof: bool) {}
+        fn emit_file_unwatched(
+            &self,
+            _path: &Path,
+            _reached_eof: bool,
+            _bytes_unread: Option<u64>,
+        ) {
+        }
         fn emit_file_deleted(&self, _path: &Path) {}
         fn emit_file_delete_error(&self, _path: &Path, _error: std::io::Error) {}
         fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: std::io::Error) {}
@@ -552,15 +558,6 @@ mod tests {
     /// or unterminated, `remove_after` then deletes it.
     #[test]
     fn is_included_applies_exclusions_to_a_bare_pattern() {
-        let cwd = std::env::current_dir().unwrap();
-        let dir = tempfile::tempdir_in(&cwd).unwrap();
-        // The provider's patterns are relative to the process CWD, so run the comparison against
-        // files placed directly in it.
-        let unique = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
-        let included = cwd.join(format!("{unique}-app.log"));
-        let excluded = cwd.join(format!("{unique}-secret.log"));
-        std::fs::write(&included, b"x\n").unwrap();
-        std::fs::write(&excluded, b"x\n").unwrap();
         // Clean up even if an assertion fails.
         struct Cleanup(Vec<std::path::PathBuf>);
         impl Drop for Cleanup {
@@ -570,6 +567,15 @@ mod tests {
                 }
             }
         }
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        // The provider's patterns are relative to the process CWD, so run the comparison against
+        // files placed directly in it.
+        let unique = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+        let included = cwd.join(format!("{unique}-app.log"));
+        let excluded = cwd.join(format!("{unique}-secret.log"));
+        std::fs::write(&included, b"x\n").unwrap();
+        std::fs::write(&excluded, b"x\n").unwrap();
         let _cleanup = Cleanup(vec![included.clone(), excluded.clone()]);
 
         let provider = glob_for(

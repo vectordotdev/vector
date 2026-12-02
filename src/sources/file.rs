@@ -21,9 +21,10 @@ use vector_lib::{
         Checkpointer, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
     },
     finalizer::OrderedFinalizer,
+    internal_event::emit,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
 };
-use vrl::value::Kind;
+use vrl::value::{Kind, Value};
 
 use super::util::{EncodingConfig, MultilineConfig};
 use crate::{
@@ -39,7 +40,6 @@ use crate::{
         FileSourceInternalEventsEmitter, FilesIdle, StreamClosedError,
     },
     line_agg::{self, LineAgg},
-    serde::bool_or_struct,
     shutdown::ShutdownSignal,
 };
 
@@ -220,7 +220,7 @@ pub struct FileConfig {
     #[serde(default)]
     pub encoding: Option<EncodingConfig>,
 
-    #[serde(default, deserialize_with = "bool_or_struct")]
+    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
     acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -245,7 +245,7 @@ pub struct FileConfig {
     /// (`glob_minimum_cooldown_ms`). This is simple and works identically everywhere, but can be
     /// expensive when a very large number of files match `include`.
     ///
-    /// `notify` uses OS-level file system event notifications (inotify on Linux, FSEvents on
+    /// `notify` uses OS-level file system event notifications (inotify on Linux, `FSEvents` on
     /// macOS, `ReadDirectoryChangesW` on Windows) to discover files and wake up reads promptly.
     /// A much less frequent periodic reconciliation pass (`reconcile_interval_secs`) still runs as
     /// a correctness backstop, since OS-level notification queues can silently overflow. This mode
@@ -326,6 +326,10 @@ impl From<FileDiscoveryModeConfig> for FileDiscoveryMode {
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+)]
 fn default_max_line_bytes() -> usize {
     bytesize::kib(100u64) as usize
 }
@@ -339,7 +343,7 @@ const fn default_read_from() -> ReadFromConfig {
 }
 
 const fn default_glob_minimum_cooldown_ms() -> Duration {
-    Duration::from_millis(1000)
+    Duration::from_secs(1)
 }
 
 const fn default_multi_line_timeout() -> u64 {
@@ -485,9 +489,9 @@ impl Default for FileConfig {
             remove_after_secs: None,
             line_delimiter: default_line_delimiter(),
             encoding: None,
-            acknowledgements: Default::default(),
+            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
-            internal_metrics: Default::default(),
+            internal_metrics: FileInternalMetricsConfig::default(),
             rotate_wait: default_rotate_wait(),
             file_discovery_mode: FileDiscoveryModeConfig::default(),
             reconcile_interval: default_reconcile_interval_secs(),
@@ -585,6 +589,14 @@ impl SourceConfig for FileConfig {
     }
 }
 
+///
+/// # Panics
+///
+/// Panics if an include or exclude glob pattern is invalid.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+)]
 pub fn file_source(
     config: &FileConfig,
     data_dir: PathBuf,
@@ -595,11 +607,9 @@ pub fn file_source(
 ) -> super::Source {
     // the include option must be specified but also must contain at least one entry.
     if config.include.is_empty() {
-        error!(
-            message = "`include` configuration option must contain at least one file pattern.",
-            internal_log_rate_limit = false
-        );
-        return Box::pin(future::ready(Err(())));
+        let error = "`include` configuration option must contain at least one file pattern.";
+        error!(message = error, internal_log_rate_limit = false);
+        return Box::pin(future::ready(Err(error.into())));
     }
 
     let exclude_patterns = config
@@ -705,7 +715,7 @@ pub fn file_source(
 
     let checkpoints = checkpointer.view();
     let include_file_metric_tag = config.internal_metrics.include_file_tag;
-    Box::pin(async move {
+    crate::sources::opaque_source(async move {
         info!(message = "Starting file server.", include = ?include, exclude = ?exclude);
 
         let mut encoding_decoder = encoding_charset.map(Decoder::new);
@@ -716,14 +726,14 @@ pub fn file_source(
             .map(futures::stream::iter)
             .flatten()
             .map(move |mut line| {
-                emit!(FileBytesReceived {
+                emit(FileBytesReceived {
                     byte_size: line.text.len(),
                     file: &line.filename,
                     include_file_metric_tag,
                 });
                 // transcode each line from the file's encoding charset to utf8
                 line.text = match encoding_decoder.as_mut() {
-                    Some(d) => d.decode_to_utf8(line.text),
+                    Some(d) => d.decode_to_utf8(&line.text),
                     None => line.text,
                 };
                 line
@@ -775,18 +785,15 @@ pub fn file_source(
             event
         });
         tokio::spawn(async move {
-            match out
+            if let Ok(()) = out
                 .send_event_stream(&mut messages)
                 .instrument(span.or_current())
                 .await
             {
-                Ok(()) => {
-                    debug!("Finished sending.");
-                }
-                Err(_) => {
-                    let (count, _) = messages.size_hint();
-                    emit!(StreamClosedError { count });
-                }
+                debug!("Finished sending.");
+            } else {
+                let (count, _) = messages.size_hint();
+                emit(StreamClosedError { count });
             }
         });
 
@@ -796,8 +803,8 @@ pub fn file_source(
             let rt = tokio::runtime::Handle::current();
             let result =
                 rt.block_on(file_server.run(tx, shutdown, shutdown_checkpointer, checkpointer));
-            emit!(FileOpen { count: 0 });
-            emit!(FilesIdle { count: 0 });
+            emit(FileOpen { count: 0 });
+            emit(FilesIdle { count: 0 });
             // Panic if we encounter any error originating from the file server.
             // We're at the `spawn_blocking` call, the panic will be caught and
             // passed to the `JoinHandle` error, similar to the usual threads.
@@ -818,13 +825,13 @@ fn reconcile_position_options(
     if start_at_beginning.is_some() {
         warn!(
             message = "Use of deprecated option `start_at_beginning`. Please use `ignore_checkpoints` and `read_from` options instead."
-        )
+        );
     }
 
     match start_at_beginning {
         Some(true) => (
             ignore_checkpoints.unwrap_or(true),
-            read_from.map(Into::into).unwrap_or(ReadFrom::Beginning),
+            read_from.map_or(ReadFrom::Beginning, Into::into),
         ),
         _ => (
             ignore_checkpoints.unwrap_or(false),
@@ -853,26 +860,23 @@ fn wrap_with_line_agg(
             }),
             logic,
         )
-        .map(
-            |(
-                (filename, file_id, generation),
-                text,
-                (start_offset, initial_end),
-                lastline_context,
-            )| {
-                // The key already guarantees that all contexts in this aggregate have one owner;
-                // use the last line's offset when a record contains multiple physical lines.
-                let end_offset = lastline_context.map_or(initial_end, |(_, end_offset)| end_offset);
-                Line {
-                    text,
-                    filename,
-                    file_id,
-                    generation,
-                    start_offset,
-                    end_offset,
-                }
-            },
-        ),
+        .map(|aggregated| {
+            // The key already guarantees that all contexts in this aggregate have one owner;
+            // use the last line's offset when a record contains multiple physical lines.
+            let (filename, file_id, generation) = aggregated.source;
+            let (start_offset, initial_end) = aggregated.initial_context;
+            let end_offset = aggregated
+                .last_context
+                .map_or(initial_end, |(_, end_offset)| end_offset);
+            Line {
+                text: aggregated.line,
+                filename,
+                file_id,
+                generation,
+                start_offset,
+                end_offset,
+            }
+        }),
     )
 }
 
@@ -898,7 +902,7 @@ fn create_event(
         &mut event,
         log_schema().source_type_key(),
         path!("source_type"),
-        Bytes::from_static(FileConfig::NAME.as_bytes()),
+        Value::from_static_str(FileConfig::NAME),
     );
     log_namespace.insert_vector_metadata(
         &mut event,
@@ -937,7 +941,7 @@ fn create_event(
         file,
     );
 
-    emit!(FileEventsReceived {
+    emit(FileEventsReceived {
         count: 1,
         file,
         byte_size: event.estimated_json_encoded_size_of(),
@@ -1032,25 +1036,25 @@ mod tests {
         );
 
         let config: FileConfig = serde_yaml::from_str(indoc! {
-            r#"
+            r"
             include:
               - /var/log/**/*.log
             fingerprint:
               strategy: device_and_inode
-            "#,
+            ",
         })
         .unwrap();
         assert_eq!(config.fingerprint, FingerprintConfig::DevInode);
 
         let config: FileConfig = serde_yaml::from_str(indoc! {
-            r#"
+            r"
             include:
               - /var/log/**/*.log
             fingerprint:
               strategy: checksum
               bytes: 128
               ignored_header_bytes: 512
-            "#,
+            ",
         })
         .unwrap();
         assert_eq!(
@@ -1062,32 +1066,32 @@ mod tests {
         );
 
         let config: FileConfig = serde_yaml::from_str(indoc! {
-            r#"
+            r"
             include:
               - /var/log/**/*.log
             encoding:
               charset: utf-16le
-            "#,
+            ",
         })
         .unwrap();
         assert_eq!(config.encoding, Some(EncodingConfig { charset: UTF_16LE }));
 
         let config: FileConfig = serde_yaml::from_str(indoc! {
-            r#"
+            r"
             include:
               - /var/log/**/*.log
             read_from: beginning
-            "#,
+            ",
         })
         .unwrap();
         assert_eq!(config.read_from, ReadFromConfig::Beginning);
 
         let config: FileConfig = serde_yaml::from_str(indoc! {
-            r#"
+            r"
             include:
               - /var/log/**/*.log
             read_from: end
-            "#,
+            ",
         })
         .unwrap();
         assert_eq!(config.read_from, ReadFromConfig::End);
@@ -1099,7 +1103,7 @@ mod tests {
         let local_dir = tempdir().unwrap();
 
         let mut config = Config::default();
-        config.global.data_dir = global_dir.keep().into();
+        config.global.data_dir = Some(global_dir.path().to_path_buf());
 
         // local path given -- local should win
         let local_data_dir = Some(local_dir.path().to_path_buf());
@@ -1148,7 +1152,7 @@ mod tests {
                     )
                     .with_metadata_field(&owned_value_path!("file", "path"), Kind::bytes(), None)
             )
-        )
+        );
     }
 
     #[test]
@@ -1180,7 +1184,7 @@ mod tests {
                 .with_event_field(&owned_value_path!("offset"), Kind::undefined(), None)
                 .with_event_field(&owned_value_path!("file"), Kind::bytes(), None)
             )
-        )
+        );
     }
 
     #[test]
@@ -1294,7 +1298,7 @@ mod tests {
         let path1 = dir.path().join("file1");
         let path2 = dir.path().join("file2");
 
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file1 = File::create(&path1).unwrap();
             let mut file2 = File::create(&path2).unwrap();
 
@@ -1349,7 +1353,7 @@ mod tests {
 
         let path = dir.path().join("file");
 
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file = File::create(&path).unwrap();
 
             writeln!(&mut file, "line for checkpointing").unwrap();
@@ -1375,7 +1379,7 @@ mod tests {
             ..test_default_file_config(&dir)
         };
         let path = dir.path().join("file");
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file = File::create(&path).unwrap();
 
             for i in 0..n {
@@ -1438,7 +1442,7 @@ mod tests {
 
         let path = dir.path().join("file");
         let archive_path = dir.path().join("file");
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file = File::create(&path).unwrap();
 
             for i in 0..n {
@@ -1491,6 +1495,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[tokio::test]
     async fn file_multiple_paths() {
         let n = 5;
@@ -1506,7 +1514,7 @@ mod tests {
         let path2 = dir.path().join("b.txt");
         let path3 = dir.path().join("a.log");
         let path4 = dir.path().join("a.ignore.txt");
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file1 = File::create(&path1).unwrap();
             let mut file2 = File::create(&path2).unwrap();
             let mut file3 = File::create(&path3).unwrap();
@@ -1544,6 +1552,10 @@ mod tests {
         assert_eq!(is, [n as usize; 3]);
     }
 
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[tokio::test]
     async fn file_exclude_paths() {
         let n = 5;
@@ -1557,7 +1569,7 @@ mod tests {
 
         let path1 = dir.path().join("a//b/a.log.1");
         let path2 = dir.path().join("a//b/test.log.1");
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
             let mut file1 = File::create(&path1).unwrap();
             let mut file2 = File::create(&path2).unwrap();
@@ -1592,12 +1604,12 @@ mod tests {
 
     #[tokio::test]
     async fn file_key_acknowledged() {
-        file_key(Acks).await
+        file_key(Acks).await;
     }
 
     #[tokio::test]
     async fn file_key_no_acknowledge() {
-        file_key(NoAcks).await
+        file_key(NoAcks).await;
     }
 
     async fn file_key(acks: AckingMode) {
@@ -1610,16 +1622,15 @@ mod tests {
             };
 
             let path = dir.path().join("file");
-            let received =
-                run_file_source(&config, true, acks, LogNamespace::Legacy, None, async {
-                    let mut file = File::create(&path).unwrap();
+            let received = run_file_source(&config, acks, LogNamespace::Legacy, None, async {
+                let mut file = File::create(&path).unwrap();
 
-                    writeln!(&mut file, "hello there").unwrap();
-                    file.flush().unwrap();
+                writeln!(&mut file, "hello there").unwrap();
+                file.flush().unwrap();
 
-                    sleep_500_millis().await;
-                })
-                .await;
+                sleep_500_millis().await;
+            })
+            .await;
 
             assert_eq!(received.len(), 1);
             assert_eq!(
@@ -1638,16 +1649,15 @@ mod tests {
             };
 
             let path = dir.path().join("file");
-            let received =
-                run_file_source(&config, true, acks, LogNamespace::Legacy, None, async {
-                    let mut file = File::create(&path).unwrap();
+            let received = run_file_source(&config, acks, LogNamespace::Legacy, None, async {
+                let mut file = File::create(&path).unwrap();
 
-                    writeln!(&mut file, "hello there").unwrap();
-                    file.flush().unwrap();
+                writeln!(&mut file, "hello there").unwrap();
+                file.flush().unwrap();
 
-                    sleep_500_millis().await;
-                })
-                .await;
+                sleep_500_millis().await;
+            })
+            .await;
 
             assert_eq!(received.len(), 1);
             assert_eq!(
@@ -1665,16 +1675,15 @@ mod tests {
             };
 
             let path = dir.path().join("file");
-            let received =
-                run_file_source(&config, true, acks, LogNamespace::Legacy, None, async {
-                    let mut file = File::create(&path).unwrap();
+            let received = run_file_source(&config, acks, LogNamespace::Legacy, None, async {
+                let mut file = File::create(&path).unwrap();
 
-                    writeln!(&mut file, "hello there").unwrap();
+                writeln!(&mut file, "hello there").unwrap();
 
-                    file.flush().unwrap();
-                    sleep_500_millis().await;
-                })
-                .await;
+                file.flush().unwrap();
+                sleep_500_millis().await;
+            })
+            .await;
 
             assert_eq!(received.len(), 1);
             assert_eq!(
@@ -1698,12 +1707,12 @@ mod tests {
 
     #[tokio::test]
     async fn file_start_position_server_restart_acknowledged() {
-        file_start_position_server_restart(Acks).await
+        file_start_position_server_restart(Acks).await;
     }
 
     #[tokio::test]
     async fn file_start_position_server_restart_no_acknowledge() {
-        file_start_position_server_restart(NoAcks).await
+        file_start_position_server_restart(NoAcks).await;
     }
 
     async fn file_start_position_server_restart(acking: AckingMode) {
@@ -1720,28 +1729,26 @@ mod tests {
 
         // First time server runs it picks up existing lines.
         {
-            let received =
-                run_file_source(&config, true, acking, LogNamespace::Legacy, None, async {
-                    sleep_500_millis().await;
-                    writeln!(&mut file, "first line").unwrap();
-                    file.flush().unwrap();
-                    sleep_500_millis().await;
-                })
-                .await;
+            let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
+                sleep_500_millis().await;
+                writeln!(&mut file, "first line").unwrap();
+                file.flush().unwrap();
+                sleep_500_millis().await;
+            })
+            .await;
 
             let lines = extract_messages_string(received);
             assert_eq!(lines, vec!["zeroth line", "first line"]);
         }
         // Restart server, read file from checkpoint.
         {
-            let received =
-                run_file_source(&config, true, acking, LogNamespace::Legacy, None, async {
-                    sleep_500_millis().await;
-                    writeln!(&mut file, "second line").unwrap();
-                    file.flush().unwrap();
-                    sleep_500_millis().await;
-                })
-                .await;
+            let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
+                sleep_500_millis().await;
+                writeln!(&mut file, "second line").unwrap();
+                file.flush().unwrap();
+                sleep_500_millis().await;
+            })
+            .await;
 
             let lines = extract_messages_string(received);
             assert_eq!(lines, vec!["second line"]);
@@ -1754,14 +1761,13 @@ mod tests {
                 read_from: ReadFromConfig::Beginning,
                 ..test_default_file_config(&dir)
             };
-            let received =
-                run_file_source(&config, false, acking, LogNamespace::Legacy, None, async {
-                    sleep_500_millis().await;
-                    writeln!(&mut file, "third line").unwrap();
-                    file.flush().unwrap();
-                    sleep_500_millis().await;
-                })
-                .await;
+            let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
+                sleep_500_millis().await;
+                writeln!(&mut file, "third line").unwrap();
+                file.flush().unwrap();
+                sleep_500_millis().await;
+            })
+            .await;
 
             let lines = extract_messages_string(received);
             assert_eq!(
@@ -1787,7 +1793,6 @@ mod tests {
         // First time server runs it picks up existing lines.
         let received = run_file_source(
             &config,
-            false,
             Unfinalized,
             LogNamespace::Legacy,
             None,
@@ -1800,7 +1805,6 @@ mod tests {
         // Restart server, it re-reads file since the events were not acknowledged before shutdown
         let received = run_file_source(
             &config,
-            false,
             Unfinalized,
             LogNamespace::Legacy,
             None,
@@ -1831,7 +1835,6 @@ mod tests {
         // First time server runs it should pick up a bunch of lines
         let received = run_file_source(
             &config,
-            true,
             Acks,
             LogNamespace::Legacy,
             None,
@@ -1853,7 +1856,6 @@ mod tests {
         let event_count = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            true,
             Acks,
             LogNamespace::Legacy,
             Some(Arc::clone(&event_count)),
@@ -1875,12 +1877,12 @@ mod tests {
 
     #[tokio::test]
     async fn file_start_position_server_restart_with_file_rotation_acknowledged() {
-        file_start_position_server_restart_with_file_rotation(Acks).await
+        file_start_position_server_restart_with_file_rotation(Acks).await;
     }
 
     #[tokio::test]
     async fn file_start_position_server_restart_with_file_rotation_no_acknowledge() {
-        file_start_position_server_restart_with_file_rotation(NoAcks).await
+        file_start_position_server_restart_with_file_rotation(NoAcks).await;
     }
 
     async fn file_start_position_server_restart_with_file_rotation(acking: AckingMode) {
@@ -1894,14 +1896,13 @@ mod tests {
         let path_for_old_file = dir.path().join("file.old");
         // Run server first time, collect some lines.
         {
-            let received =
-                run_file_source(&config, true, acking, LogNamespace::Legacy, None, async {
-                    let mut file = File::create(&path).unwrap();
-                    writeln!(&mut file, "first line").unwrap();
-                    file.flush().unwrap();
-                    sleep_500_millis().await;
-                })
-                .await;
+            let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
+                let mut file = File::create(&path).unwrap();
+                writeln!(&mut file, "first line").unwrap();
+                file.flush().unwrap();
+                sleep_500_millis().await;
+            })
+            .await;
 
             let lines = extract_messages_string(received);
             assert_eq!(lines, vec!["first line"]);
@@ -1911,20 +1912,23 @@ mod tests {
         // Restart the server and make sure it does not re-read the old file
         // even though it has a new name.
         {
-            let received =
-                run_file_source(&config, false, acking, LogNamespace::Legacy, None, async {
-                    let mut file = File::create(&path).unwrap();
-                    writeln!(&mut file, "second line").unwrap();
-                    file.flush().unwrap();
-                    sleep_500_millis().await;
-                })
-                .await;
+            let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
+                let mut file = File::create(&path).unwrap();
+                writeln!(&mut file, "second line").unwrap();
+                file.flush().unwrap();
+                sleep_500_millis().await;
+            })
+            .await;
 
             let lines = extract_messages_string(received);
             assert_eq!(lines, vec!["second line"]);
         }
     }
 
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[cfg(unix)] // this test uses unix-specific function `futimes` during test time
     #[tokio::test]
     async fn file_start_position_ignore_old_files() {
@@ -1981,7 +1985,7 @@ mod tests {
         before_file.sync_all().unwrap();
         after_file.sync_all().unwrap();
 
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             sleep_500_millis().await;
             writeln!(&mut before_file, "second line").unwrap();
             writeln!(&mut after_file, "_second line").unwrap();
@@ -2020,7 +2024,7 @@ mod tests {
         };
 
         let path = dir.path().join("file");
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file = File::create(&path).unwrap();
 
             writeln!(&mut file, "short").unwrap();
@@ -2065,7 +2069,6 @@ mod tests {
         let event_count = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             Some(Arc::clone(&event_count)),
@@ -2136,7 +2139,6 @@ mod tests {
         let event_count = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             Some(Arc::clone(&event_count)),
@@ -2256,11 +2258,10 @@ mod tests {
 
         file.sync_all().unwrap();
 
-        // Read and aggregate existing lines. wait_shutdown=true ensures the
-        // checkpoint is fully written to disk before the second run reads it.
+        // Read and aggregate existing lines. The helper waits for the checkpoint
+        // to be fully written before the second run reads it.
         let received = run_file_source(
             &config,
-            true,
             Acks,
             LogNamespace::Legacy,
             None,
@@ -2275,7 +2276,7 @@ mod tests {
 
         // After restart, we should not see any part of the previously aggregated lines
         let received_after_restart =
-            run_file_source(&config, false, Acks, LogNamespace::Legacy, None, async {
+            run_file_source(&config, Acks, LogNamespace::Legacy, None, async {
                 writeln!(&mut file, "INFO goodbye").unwrap();
                 file.flush().unwrap();
                 sleep_500_millis().await;
@@ -2309,7 +2310,7 @@ mod tests {
 
         // Read the original, then rotate it away and write a replacement while the source is still
         // running, so the tail of the old inode and the head of the new one are both in flight.
-        let received = run_file_source(&config, true, Acks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, Acks, LogNamespace::Legacy, None, async {
             sleep_500_millis().await;
             writeln!(&mut file, "last line of the old inode").unwrap();
             file.sync_all().unwrap();
@@ -2346,17 +2347,16 @@ mod tests {
         );
 
         // Everything above was acknowledged before shutdown, so a restart must not replay it.
-        let after_restart =
-            run_file_source(&config, false, Acks, LogNamespace::Legacy, None, async {
-                let mut replacement = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&path)
-                    .unwrap();
-                writeln!(&mut replacement, "after restart").unwrap();
-                replacement.sync_all().unwrap();
-                sleep_500_millis().await;
-            })
-            .await;
+        let after_restart = run_file_source(&config, Acks, LogNamespace::Legacy, None, async {
+            let mut replacement = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(&mut replacement, "after restart").unwrap();
+            replacement.sync_all().unwrap();
+            sleep_500_millis().await;
+        })
+        .await;
 
         let replayed = extract_messages_string(after_restart);
         assert_eq!(
@@ -2394,7 +2394,6 @@ mod tests {
 
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             None,
@@ -2457,7 +2456,6 @@ mod tests {
 
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             None,
@@ -2495,7 +2493,7 @@ mod tests {
         writeln!(&mut file, "hello i am a normal line").unwrap();
         file.sync_all().unwrap();
 
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             sleep_500_millis().await;
 
             write!(&mut file, "i am not a full line").unwrap();
@@ -2539,7 +2537,6 @@ mod tests {
 
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             None,
@@ -2572,7 +2569,6 @@ mod tests {
 
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             None,
@@ -2604,7 +2600,7 @@ mod tests {
         };
 
         let path = dir.path().join("file");
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file = File::create(&path).unwrap();
 
             write!(&mut file, "hello i am a line\r\n").unwrap();
@@ -2643,7 +2639,7 @@ mod tests {
         };
 
         let path = dir.path().join("file");
-        let received = run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
             let mut file = File::create(&path).unwrap();
 
             sleep_500_millis().await;
@@ -2728,7 +2724,7 @@ mod tests {
         };
 
         let path = dir.path().join("file");
-        let received = run_file_source(&config, false, Acks, LogNamespace::Legacy, None, async {
+        let received = run_file_source(&config, Acks, LogNamespace::Legacy, None, async {
             let mut file = File::create(&path).unwrap();
 
             for i in 0..n {
@@ -2791,7 +2787,6 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             Some(Arc::clone(&counter)),
@@ -2828,11 +2823,12 @@ mod tests {
 
         let lines = extract_messages_string(received);
         assert_eq!(lines.len(), 2 * n);
-        for i in 0..n {
-            assert_eq!(lines[i], format!("first-batch {i}"));
+        let (first, second) = lines.split_at(n);
+        for (i, line) in first.iter().enumerate() {
+            assert_eq!(*line, format!("first-batch {i}"));
         }
-        for i in 0..n {
-            assert_eq!(lines[n + i], format!("second-batch {i}"));
+        for (i, line) in second.iter().enumerate() {
+            assert_eq!(*line, format!("second-batch {i}"));
         }
     }
 
@@ -2857,11 +2853,10 @@ mod tests {
 
         // First run: read the one line and checkpoint it.
         {
-            let received =
-                run_file_source(&config, true, Acks, LogNamespace::Legacy, None, async {
-                    sleep_500_millis().await;
-                })
-                .await;
+            let received = run_file_source(&config, Acks, LogNamespace::Legacy, None, async {
+                sleep_500_millis().await;
+            })
+            .await;
             let lines = extract_messages_string(received);
             assert_eq!(lines, vec!["only line"]);
         }
@@ -2887,7 +2882,6 @@ mod tests {
             let counter = Arc::new(AtomicUsize::new(0));
             let received = run_file_source(
                 &config,
-                true,
                 Acks,
                 LogNamespace::Legacy,
                 Some(Arc::clone(&counter)),
@@ -2925,7 +2919,6 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             Some(Arc::clone(&counter)),
@@ -2975,7 +2968,6 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             Some(Arc::clone(&counter)),
@@ -3025,7 +3017,6 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             Some(Arc::clone(&counter)),
@@ -3095,7 +3086,6 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let received = run_file_source(
             &config,
-            false,
             NoAcks,
             LogNamespace::Legacy,
             Some(Arc::clone(&counter)),
@@ -3140,7 +3130,7 @@ mod tests {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum AckingMode {
         NoAcks,      // No acknowledgement handling and no finalization
-        Unfinalized, // Acknowledgement handling but no finalization
+        Unfinalized, // Acknowledgement handling with rejected events
         Acks,        // Full acknowledgements and proper finalization
     }
     use AckingMode::*;
@@ -3148,7 +3138,6 @@ mod tests {
 
     async fn run_file_source(
         config: &FileConfig,
-        wait_shutdown: bool,
         acking_mode: AckingMode,
         log_namespace: LogNamespace,
         // When `Some`, events are relayed through an unbounded channel and the
@@ -3178,11 +3167,11 @@ mod tests {
                 }
             };
 
-            let (trigger_shutdown, shutdown, shutdown_done) = ShutdownSignal::new_wired();
+            let (trigger_shutdown, shutdown, _shutdown_done) = ShutdownSignal::new_wired();
             let data_dir = config.data_dir.clone().unwrap();
             let acks = !matches!(acking_mode, NoAcks);
 
-            tokio::spawn(file::file_source(
+            let source = tokio::spawn(file::file_source(
                 config,
                 data_dir,
                 shutdown,
@@ -3219,22 +3208,20 @@ mod tests {
                 inner.await;
                 drop(trigger_shutdown);
 
-                if acking_mode == Unfinalized {
-                    rx.take_until(tokio::time::sleep(Duration::from_secs(5)))
-                        .collect::<Vec<_>>()
-                        .await
-                } else {
-                    timeout(Duration::from_secs(5), rx.collect::<Vec<_>>())
-                        .await
-                        .expect(
-                            "Unclosed channel: may indicate file-server could not shutdown gracefully.",
-                        )
-                }
+                timeout(Duration::from_secs(5), rx.collect::<Vec<_>>())
+                    .await
+                    .expect(
+                        "Unclosed channel: may indicate file-server could not shutdown gracefully.",
+                    )
             };
 
-            if wait_shutdown {
-                shutdown_done.await;
-            }
+            // Closing the output precedes the final checkpoint write. Wait for the
+            // source task before allowing the caller to reuse or remove its directory.
+            timeout(Duration::from_secs(5), source)
+                .await
+                .expect("File source did not shut down")
+                .expect("File source panicked")
+                .expect("File source failed");
 
             result
         })
@@ -3299,7 +3286,6 @@ mod tests {
             let event_count = Arc::new(AtomicUsize::new(0));
             let received = run_file_source(
                 &config,
-                false,
                 NoAcks,
                 LogNamespace::Legacy,
                 Some(Arc::clone(&event_count)),
@@ -3336,7 +3322,6 @@ mod tests {
             let event_count = Arc::new(AtomicUsize::new(0));
             let received = run_file_source(
                 &config,
-                false,
                 NoAcks,
                 LogNamespace::Legacy,
                 Some(Arc::clone(&event_count)),
@@ -3376,29 +3361,28 @@ mod tests {
 
             let path = dir.path().join("file");
             let archive_path = dir.path().join("file.old");
-            let received =
-                run_file_source(&config, false, NoAcks, LogNamespace::Legacy, None, async {
-                    let mut file = File::create(&path).unwrap();
-                    for i in 0..n {
-                        writeln!(&mut file, "prerot {i}").unwrap();
-                    }
-                    file.flush().unwrap();
-                    sleep(Duration::from_millis(500)).await;
+            let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
+                let mut file = File::create(&path).unwrap();
+                for i in 0..n {
+                    writeln!(&mut file, "prerot {i}").unwrap();
+                }
+                file.flush().unwrap();
+                sleep(Duration::from_millis(500)).await;
 
-                    fs::rename(&path, &archive_path).expect("could not rename");
-                    file.sync_all().unwrap();
+                fs::rename(&path, &archive_path).expect("could not rename");
+                file.sync_all().unwrap();
 
-                    let mut file = File::create(&path).unwrap();
-                    file.sync_all().unwrap();
-                    sleep(Duration::from_millis(500)).await;
+                let mut file = File::create(&path).unwrap();
+                file.sync_all().unwrap();
+                sleep(Duration::from_millis(500)).await;
 
-                    for i in 0..n {
-                        writeln!(&mut file, "postrot {i}").unwrap();
-                    }
-                    file.flush().unwrap();
-                    sleep(Duration::from_millis(500)).await;
-                })
-                .await;
+                for i in 0..n {
+                    writeln!(&mut file, "postrot {i}").unwrap();
+                }
+                file.flush().unwrap();
+                sleep(Duration::from_millis(500)).await;
+            })
+            .await;
 
             let mut i = 0;
             let mut pre_rot = true;
@@ -3452,7 +3436,6 @@ mod tests {
             let event_count = Arc::new(AtomicUsize::new(0));
             let received = run_file_source(
                 &config,
-                false,
                 NoAcks,
                 LogNamespace::Legacy,
                 Some(Arc::clone(&event_count)),

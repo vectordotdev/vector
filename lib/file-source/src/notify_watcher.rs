@@ -8,7 +8,7 @@
 //! each keeps an open handle for its whole lifetime, even when `ignore_older` excludes it from
 //! reading.
 //!
-//! This module watches the *parent directories* instead, via [`notify`] (inotify, FSEvents,
+//! This module watches the *parent directories* instead, via [`notify`] (inotify, `FSEvents`,
 //! `ReadDirectoryChangesW`), turning OS events into [`NotifyMessage`]s. A much rarer reconciliation
 //! pass remains as a correctness backstop: notification queues can overflow silently, and there is a
 //! TOCTOU gap between scanning a directory and establishing its watch.
@@ -119,7 +119,7 @@ pub struct NotifyDiscovery {
     /// registrations. It is generation-local for the same reason as `backend_error_pending`.
     overflow_pending: Arc<AtomicBool>,
     /// Maps logical paths stored in `watched_dirs` to their canonical aliases used by backends
-    /// such as FSEvents. There can be multiple logical aliases for one canonical path, so this is
+    /// such as `FSEvents`. There can be multiple logical aliases for one canonical path, so this is
     /// intentionally keyed by the logical path rather than the other way around.
     watched_dir_aliases: HashMap<PathBuf, PathBuf>,
     /// Reverse index for `watched_dir_aliases`, so paths reported by notify can be matched to a
@@ -194,7 +194,7 @@ const WATCHER_INVARIANT: &str = "NotifyDiscovery::watcher must be Some outside f
 #[must_use]
 fn spawn_teardown<T: Send + 'static>(value: T) -> bool {
     let acquired = IN_FLIGHT_TEARDOWNS
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < MAX_IN_FLIGHT_TEARDOWNS).then_some(count + 1)
         })
         .is_ok();
@@ -203,8 +203,8 @@ fn spawn_teardown<T: Send + 'static>(value: T) -> bool {
         // dedicated reaper instead; the false return still disables notify recovery while the
         // old resource is waiting to be released.
         let task: TeardownTask = Box::new(move || drop(value));
-        match fallback_teardown_sender() {
-            Some(sender) => match sender.try_send(task) {
+        if let Some(sender) = fallback_teardown_sender() {
+            match sender.try_send(task) {
                 Ok(()) => warn!(
                     message = "File watcher teardown thread limit reached; queued teardown and falling back to polling.",
                     limit = MAX_IN_FLIGHT_TEARDOWNS,
@@ -225,13 +225,12 @@ fn spawn_teardown<T: Send + 'static>(value: T) -> bool {
                         message = "File watcher teardown reaper is unavailable; leaking watcher."
                     );
                 }
-            },
-            None => {
-                // There is no safe place left to run a potentially blocking Drop under process
-                // resource exhaustion. Preserve caller liveness and report failure to polling.
-                std::mem::forget(task);
-                warn!(message = "Failed to start file watcher teardown reaper; leaking watcher.");
             }
+        } else {
+            // There is no safe place left to run a potentially blocking Drop under process
+            // resource exhaustion. Preserve caller liveness and report failure to polling.
+            std::mem::forget(task);
+            warn!(message = "Failed to start file watcher teardown reaper; leaking watcher.");
         }
         return false;
     }
@@ -357,6 +356,10 @@ impl NotifyDiscovery {
     /// as "notify-based discovery is unavailable" and fall back to relying solely on the
     /// periodic reconciliation pass -- they should NOT treat it as fatal to the file source as a
     /// whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying I/O fails.
     pub async fn new<E: FileSourceInternalEvents>(
         include_patterns: &[PathBuf],
         emitter: &E,
@@ -410,6 +413,10 @@ impl NotifyDiscovery {
     /// should then stop using notify-based discovery entirely and fall back to polling. A root
     /// registration that fails while the watcher itself remains healthy is reported through
     /// `has_uncovered_roots`, so callers can use the shorter polling cadence and retry it here.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Watch registration keeps fallback and recursive modes in one place."
+    )]
     #[must_use]
     pub async fn resync_watches<E: FileSourceInternalEvents>(
         &mut self,
@@ -567,23 +574,14 @@ impl NotifyDiscovery {
                 }
                 Err(error) => {
                     if is_missing_watch_path(&error, path).await {
-                        match find_existing_ancestor(path).await {
-                            Some(ancestor) => {
-                                self.watch_fallback_ancestor(
-                                    path,
-                                    ancestor,
-                                    &fallback_modes,
-                                    emitter,
-                                )
-                                .await
-                            }
-                            None => {
-                                self.uncovered_roots = true;
-                                warn!(message = "Failed to watch directory.", path = ?path, %error);
-                                emitter.emit_file_watch_backend_error(&std::io::Error::other(
-                                    error.to_string(),
-                                ));
-                            }
+                        if let Some(ancestor) = find_existing_ancestor(path).await {
+                            self.watch_fallback_ancestor(path, ancestor, &fallback_modes, emitter);
+                        } else {
+                            self.uncovered_roots = true;
+                            warn!(message = "Failed to watch directory.", path = ?path, %error);
+                            emitter.emit_file_watch_backend_error(&std::io::Error::other(
+                                error.to_string(),
+                            ));
                         }
                     } else {
                         // Do not widen a permission or resource-limit failure to a recursive
@@ -726,7 +724,7 @@ impl NotifyDiscovery {
     /// Watch `ancestor` as a stand-in for the not-yet-existing `wanted` directory. A creation event
     /// under it triggers a resync, which then watches `wanted` directly. See [`fallback_watch_mode`]
     /// for why the mode depends on how many levels are missing.
-    async fn watch_fallback_ancestor<E: FileSourceInternalEvents>(
+    fn watch_fallback_ancestor<E: FileSourceInternalEvents>(
         &mut self,
         wanted: &Path,
         ancestor: PathBuf,
@@ -865,6 +863,7 @@ impl NotifyDiscovery {
     /// Whether a full glob/fingerprint pass is owed, without consuming the demand. Used by the main
     /// loop to schedule that pass immediately; `take_full_scan_required` then consumes it inside
     /// `discover`.
+    #[must_use]
     pub fn full_scan_required(&self) -> bool {
         self.full_scan_required
     }
@@ -878,6 +877,7 @@ impl NotifyDiscovery {
 
     /// Whether some configured directory is not being watched, so events do not cover the whole
     /// configuration and reconciliation must keep to the polling cadence until one does.
+    #[must_use]
     pub fn has_uncovered_roots(&self) -> bool {
         self.uncovered_roots
     }
@@ -885,6 +885,7 @@ impl NotifyDiscovery {
     /// Whether `path` is currently believed to be a watched directory (as opposed to, say, a file
     /// inside one). Used to decide whether a [`NotifyMessage::PathsRemoved`] path warrants
     /// `forget_watch`.
+    #[must_use]
     pub fn is_watched_dir(&self, path: &Path) -> bool {
         self.watched_dirs.contains_key(path)
             || self.watched_dir_aliases_by_canonical.contains_key(path)
@@ -962,17 +963,15 @@ async fn find_symlink_parents(path: &Path) -> Vec<PathBuf> {
     let mut prefix = PathBuf::new();
     for component in path.components() {
         prefix.push(component.as_os_str());
-        let metadata = match fs::symlink_metadata(&prefix).await {
-            Ok(metadata) => metadata,
-            Err(_) => break,
+        let Ok(metadata) = fs::symlink_metadata(&prefix).await else {
+            break;
         };
         if metadata.file_type().is_symlink() {
             parents.push(
                 prefix
                     .parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from(".")),
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
             );
         }
     }
@@ -981,7 +980,7 @@ async fn find_symlink_parents(path: &Path) -> Vec<PathBuf> {
 
 /// Canonicalize a watched directory when it exists, while preserving the unresolved suffix for a
 /// path whose final components have not been created yet. This mirrors the path representation
-/// used by FSEvents without preventing fallback watches for not-yet-created directories.
+/// used by `FSEvents` without preventing fallback watches for not-yet-created directories.
 async fn canonicalize_watch_path(path: &Path) -> PathBuf {
     let mut unresolved = Vec::new();
     let mut candidate = path.to_path_buf();
@@ -1078,8 +1077,7 @@ fn compute_watch_directories(include_patterns: &[PathBuf]) -> WantedDirs {
             let dir = literal_prefix
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
             insert_merging_mode(&mut result, dir, WatchMode::NonRecursive);
             continue;
         }
@@ -1155,8 +1153,9 @@ fn classify_event(event: Event) -> Option<NotifyMessage> {
         // A rename can leave an inotify watch attached to the moved inode instead of the
         // configured path. Preserve the paths in the removal variant so FileServer can invalidate
         // any matching watched-root bookkeeping before the next resync.
-        EventKind::Modify(ModifyKind::Name(_)) => Some(NotifyMessage::PathsRemoved(event.paths)),
-        EventKind::Remove(_) => Some(NotifyMessage::PathsRemoved(event.paths)),
+        EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_) => {
+            Some(NotifyMessage::PathsRemoved(event.paths))
+        }
         EventKind::Modify(ModifyKind::Other) => Some(NotifyMessage::PathsChanged(event.paths)),
         EventKind::Any | EventKind::Other => {
             // Deliberately conservative: an event we can't classify might still be relevant
@@ -1450,7 +1449,13 @@ mod tests {
         fn emit_file_added(&self, _path: &std::path::Path) {}
         fn emit_file_resumed(&self, _path: &std::path::Path, _file_position: u64) {}
         fn emit_file_watch_error(&self, _path: &std::path::Path, _error: std::io::Error) {}
-        fn emit_file_unwatched(&self, _path: &std::path::Path, _reached_eof: bool) {}
+        fn emit_file_unwatched(
+            &self,
+            _path: &std::path::Path,
+            _reached_eof: bool,
+            _bytes_unread: Option<u64>,
+        ) {
+        }
         fn emit_file_deleted(&self, _path: &std::path::Path) {}
         fn emit_file_delete_error(&self, _path: &std::path::Path, _error: std::io::Error) {}
         fn emit_file_fingerprint_read_error(
