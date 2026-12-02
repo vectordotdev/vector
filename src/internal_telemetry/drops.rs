@@ -11,7 +11,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tracing::Subscriber;
 use tracing_core::{Field, span};
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
@@ -24,8 +24,59 @@ pub use vector_lib::config::{
 /// Number of drop hook calls buffered per active span frame before flushing to the shared buffer.
 const BATCH_FLUSH_THRESHOLD: u64 = 64;
 
+/// Compact `Copy` handle for an interned component ID string.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ComponentSymbol(u32);
+
+const UNKNOWN_COMPONENT_SYMBOL: ComponentSymbol = ComponentSymbol(0);
+
+struct ComponentInterner {
+    to_symbol: DashMap<Arc<str>, ComponentSymbol>,
+    to_name: RwLock<Vec<Arc<str>>>,
+}
+
+impl ComponentInterner {
+    fn new() -> Self {
+        let unknown: Arc<str> = Arc::from("unknown");
+        let to_symbol = DashMap::new();
+        to_symbol.insert(Arc::clone(&unknown), UNKNOWN_COMPONENT_SYMBOL);
+        Self {
+            to_symbol,
+            to_name: RwLock::new(vec![unknown]),
+        }
+    }
+
+    fn intern(&self, name: &str) -> ComponentSymbol {
+        if let Some(entry) = self.to_symbol.get(name) {
+            return *entry;
+        }
+        let mut names = self.to_name.write();
+        if let Some(entry) = self.to_symbol.get(name) {
+            return *entry;
+        }
+        let symbol = ComponentSymbol(
+            u32::try_from(names.len()).expect("component interner exceeded u32::MAX entries"),
+        );
+        let arc: Arc<str> = Arc::from(name);
+        names.push(Arc::clone(&arc));
+        self.to_symbol.insert(arc, symbol);
+        symbol
+    }
+
+    fn lookup(&self, name: &str) -> Option<ComponentSymbol> {
+        self.to_symbol.get(name).map(|entry| *entry)
+    }
+
+    fn resolve(&self, symbol: ComponentSymbol) -> Option<Arc<str>> {
+        self.to_name.read().get(symbol.0 as usize).cloned()
+    }
+}
+
+static COMPONENT_INTERNER: LazyLock<ComponentInterner> = LazyLock::new(ComponentInterner::new);
+
 struct SpanDropFrame {
-    component_id: Arc<str>,
+    span_id: span::Id,
+    component_id: ComponentSymbol,
     generation: u64,
     intentional: u64,
     unintentional: u64,
@@ -33,8 +84,9 @@ struct SpanDropFrame {
 }
 
 impl SpanDropFrame {
-    const fn new(component_id: Arc<str>) -> Self {
+    const fn new(span_id: span::Id, component_id: ComponentSymbol) -> Self {
         Self {
+            span_id,
             component_id,
             generation: 0,
             intentional: 0,
@@ -46,7 +98,7 @@ impl SpanDropFrame {
 
 struct ThreadLocalBufferCache {
     generation: u64,
-    component_id: Arc<str>,
+    component_id: ComponentSymbol,
     buffer: Arc<ComponentDropBuffer>,
 }
 
@@ -54,8 +106,6 @@ thread_local! {
     static COMPONENT_ID_STACK: RefCell<Vec<SpanDropFrame>> = const { RefCell::new(Vec::new()) };
     static BUFFER_CACHE: RefCell<Option<ThreadLocalBufferCache>> = const { RefCell::new(None) };
 }
-
-static UNKNOWN_COMPONENT_ID: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("unknown"));
 
 static DROP_TRACKING_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -90,12 +140,15 @@ pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 /// or `"unknown"` if no component span is active.
 #[cfg(test)]
 fn current_component_id() -> Arc<str> {
-    COMPONENT_ID_STACK.with(|stack| {
-        stack.borrow().last().map_or_else(
-            || Arc::clone(&UNKNOWN_COMPONENT_ID),
-            |frame| Arc::clone(&frame.component_id),
-        )
-    })
+    let symbol = COMPONENT_ID_STACK.with(|stack| {
+        stack
+            .borrow()
+            .last()
+            .map_or(UNKNOWN_COMPONENT_SYMBOL, |frame| frame.component_id)
+    });
+    COMPONENT_INTERNER
+        .resolve(symbol)
+        .unwrap_or_else(|| Arc::from("unknown"))
 }
 
 fn now_epoch_secs() -> u64 {
@@ -107,7 +160,7 @@ fn now_epoch_secs() -> u64 {
 
 fn flush_to_tracker(
     tracker: &DropTracker,
-    component_id: &Arc<str>,
+    component_id: ComponentSymbol,
     intentional: u64,
     unintentional: u64,
 ) {
@@ -119,7 +172,7 @@ fn flush_to_tracker(
         let cache = cache.borrow();
         if let Some(entry) = cache.as_ref()
             && entry.generation == tracker.generation
-            && Arc::ptr_eq(&entry.component_id, component_id)
+            && entry.component_id == component_id
         {
             entry
                 .buffer
@@ -135,7 +188,7 @@ fn flush_to_tracker(
         BUFFER_CACHE.with(|cache| {
             *cache.borrow_mut() = Some(ThreadLocalBufferCache {
                 generation: tracker.generation,
-                component_id: Arc::clone(component_id),
+                component_id,
                 buffer,
             });
         });
@@ -143,7 +196,7 @@ fn flush_to_tracker(
 }
 
 fn flush_frame_counts(
-    component_id: &Arc<str>,
+    component_id: ComponentSymbol,
     generation: u64,
     intentional: u64,
     unintentional: u64,
@@ -167,7 +220,7 @@ fn flush_current_thread_frames() {
                 let intentional = std::mem::take(&mut frame.intentional);
                 let unintentional = std::mem::take(&mut frame.unintentional);
                 frame.pending_calls = 0;
-                flush_frame_counts(&frame.component_id, generation, intentional, unintentional);
+                flush_frame_counts(frame.component_id, generation, intentional, unintentional);
             }
         }
     });
@@ -200,7 +253,7 @@ fn record_drop_from_hook(count: u64, intentional: bool) {
             let pending_unintentional = std::mem::take(&mut frame.unintentional);
             frame.pending_calls = 0;
             flush_frame_counts(
-                &frame.component_id,
+                frame.component_id,
                 generation,
                 pending_intentional,
                 pending_unintentional,
@@ -212,9 +265,9 @@ fn record_drop_from_hook(count: u64, intentional: bool) {
     if !recorded_in_frame {
         let tracker = GLOBAL_DROP_TRACKER.load();
         if intentional {
-            flush_to_tracker(&tracker, &UNKNOWN_COMPONENT_ID, count, 0);
+            flush_to_tracker(&tracker, UNKNOWN_COMPONENT_SYMBOL, count, 0);
         } else {
-            flush_to_tracker(&tracker, &UNKNOWN_COMPONENT_ID, 0, count);
+            flush_to_tracker(&tracker, UNKNOWN_COMPONENT_SYMBOL, 0, count);
         }
     }
 }
@@ -275,15 +328,15 @@ pub fn snapshot(component_id_filter: Option<&str>) -> DropSnapshot {
 #[derive(Default)]
 pub(crate) struct ComponentContextLayer;
 
-struct ComponentIdExt(Arc<str>);
+struct ComponentIdExt(ComponentSymbol);
 
 #[derive(Default)]
-struct ComponentIdVisitor(Option<Arc<str>>);
+struct ComponentIdVisitor(Option<ComponentSymbol>);
 
 impl tracing::field::Visit for ComponentIdVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "component_id" {
-            self.0 = Some(Arc::from(value));
+            self.0 = Some(COMPONENT_INTERNER.intern(value));
         }
     }
 
@@ -291,7 +344,7 @@ impl tracing::field::Visit for ComponentIdVisitor {
         if field.name() == "component_id" {
             let formatted = format!("{value:?}");
             let trimmed = formatted.trim_matches('"');
-            self.0 = Some(Arc::from(trimmed));
+            self.0 = Some(COMPONENT_INTERNER.intern(trimmed));
         }
     }
 }
@@ -311,32 +364,39 @@ where
     }
 
     fn on_enter(&self, id: &span::Id, ctx: Context<'_, S>) {
+        if !DROP_TRACKING_ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(span) = ctx.span(id)
             && let Some(ext) = span.extensions().get::<ComponentIdExt>()
         {
+            let component_id = ext.0;
             COMPONENT_ID_STACK.with(|stack| {
                 stack
                     .borrow_mut()
-                    .push(SpanDropFrame::new(Arc::clone(&ext.0)));
+                    .push(SpanDropFrame::new(id.clone(), component_id));
             });
         }
     }
 
-    fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
-        if let Some(span) = ctx.span(id)
-            && span.extensions().get::<ComponentIdExt>().is_some()
-        {
-            let popped = COMPONENT_ID_STACK.with(|stack| stack.borrow_mut().pop());
-            if let Some(frame) = popped
-                && frame.pending_calls > 0
-            {
-                flush_frame_counts(
-                    &frame.component_id,
-                    frame.generation,
-                    frame.intentional,
-                    frame.unintentional,
-                );
+    fn on_exit(&self, id: &span::Id, _ctx: Context<'_, S>) {
+        let popped = COMPONENT_ID_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.last().is_some_and(|frame| frame.span_id == *id) {
+                stack.pop()
+            } else {
+                None
             }
+        });
+        if let Some(frame) = popped
+            && frame.pending_calls > 0
+        {
+            flush_frame_counts(
+                frame.component_id,
+                frame.generation,
+                frame.intentional,
+                frame.unintentional,
+            );
         }
     }
 }
@@ -451,7 +511,7 @@ pub struct DropTracker {
     resolution_secs: u64,
     retention_secs: u64,
     num_buckets: usize,
-    components: DashMap<Arc<str>, Arc<ComponentDropBuffer>>,
+    components: DashMap<ComponentSymbol, Arc<ComponentDropBuffer>>,
 }
 
 impl DropTracker {
@@ -491,13 +551,13 @@ impl DropTracker {
         self.generation = next_generation();
     }
 
-    fn get_or_create_buffer(&self, component_id: &Arc<str>) -> Arc<ComponentDropBuffer> {
-        if let Some(entry) = self.components.get(component_id.as_ref()) {
+    fn get_or_create_buffer(&self, component_id: ComponentSymbol) -> Arc<ComponentDropBuffer> {
+        if let Some(entry) = self.components.get(&component_id) {
             return Arc::clone(entry.value());
         }
         Arc::clone(
             self.components
-                .entry(Arc::clone(component_id))
+                .entry(component_id)
                 .or_insert_with(|| Arc::new(ComponentDropBuffer::new(self.num_buckets)))
                 .value(),
         )
@@ -509,8 +569,9 @@ impl DropTracker {
             return;
         }
 
+        let symbol = COMPONENT_INTERNER.intern(component_id);
         let bucket_start = (now_secs / self.resolution_secs) * self.resolution_secs;
-        let buffer = self.get_or_create_buffer(component_id);
+        let buffer = self.get_or_create_buffer(symbol);
         if intentional {
             buffer.record_counts(bucket_start, self.resolution_secs, count, 0);
         } else {
@@ -526,8 +587,9 @@ impl DropTracker {
         let min_bucket_start = current_bucket_start.saturating_sub(window_span);
 
         let mut components: Vec<ComponentDropSnapshot> = if let Some(filter) = component_id_filter {
-            self.components
-                .get(filter)
+            COMPONENT_INTERNER
+                .lookup(filter)
+                .and_then(|symbol| self.components.get(&symbol))
                 .and_then(|entry| {
                     let buckets = entry.value().snapshot_at(
                         min_bucket_start,
@@ -538,7 +600,7 @@ impl DropTracker {
                         None
                     } else {
                         Some(ComponentDropSnapshot {
-                            component_id: entry.key().to_string(),
+                            component_id: filter.to_string(),
                             buckets,
                         })
                     }
@@ -557,15 +619,17 @@ impl DropTracker {
                     if buckets.is_empty() {
                         None
                     } else {
+                        let component_id = COMPONENT_INTERNER
+                            .resolve(*entry.key())
+                            .map_or_else(|| "unknown".to_string(), |name| name.to_string());
                         Some(ComponentDropSnapshot {
-                            component_id: entry.key().to_string(),
+                            component_id,
                             buckets,
                         })
                     }
                 })
                 .collect()
         };
-
         components.sort_unstable_by(|a, b| a.component_id.cmp(&b.component_id));
 
         DropSnapshot {
@@ -681,6 +745,8 @@ mod tests {
 
     #[test]
     fn component_context_layer_tracks_nested_spans() {
+        let _guard = TEST_LOCK.blocking_lock();
+        init(true, 60, 900);
         let subscriber = tracing_subscriber::registry().with(ComponentContextLayer);
         tracing::subscriber::with_default(subscriber, || {
             assert_eq!(current_component_id().as_ref(), "unknown");
@@ -997,5 +1063,40 @@ mod tests {
         assert_eq!(snap.resolution_secs, 30);
         assert_eq!(snap.retention_secs, 300);
         assert_eq!(snap.components.len(), 0);
+    }
+
+    #[test]
+    fn disabled_tracking_skips_span_stack_and_toggling_keeps_stack_balanced() {
+        let _guard = TEST_LOCK.blocking_lock();
+        init(false, 60, 900);
+        let subscriber = tracing_subscriber::registry().with(ComponentContextLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let span_disabled = tracing::info_span!("disabled", component_id = "disabled_comp");
+            {
+                let _enter = span_disabled.enter();
+                // Tracking is disabled, so on_enter must not push onto the stack.
+                assert_eq!(current_component_id().as_ref(), "unknown");
+                init(true, 60, 900);
+            }
+            assert_eq!(current_component_id().as_ref(), "unknown");
+
+            let outer = tracing::info_span!("outer", component_id = "outer_comp");
+            {
+                let _outer = outer.enter();
+                assert_eq!(current_component_id().as_ref(), "outer_comp");
+
+                init(false, 60, 900);
+                let inner = tracing::info_span!("inner", component_id = "inner_comp");
+                {
+                    let _inner = inner.enter();
+                    // Inner span was entered while disabled, so outer stays active.
+                    assert_eq!(current_component_id().as_ref(), "outer_comp");
+                    init(true, 60, 900);
+                }
+                // Exiting the unpushed inner span must not pop the outer frame.
+                assert_eq!(current_component_id().as_ref(), "outer_comp");
+            }
+            assert_eq!(current_component_id().as_ref(), "unknown");
+        });
     }
 }
