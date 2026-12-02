@@ -38,12 +38,24 @@ generated: components: sources: syslog: configuration: {
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tcp::TcpKeepaliveConfig>"]
 	}
+	max_batch_bytes: {
+		description: """
+			Maximum memory used for payload buffers in one `recvmmsg` batch.
+
+			The event count remains capped at 256. If omitted, payload buffers
+			are capped at 16 MiB per source.
+			"""
+		relevant_when: "mode = \"unix_datagram\""
+		required:      false
+		type: uint: unit: "bytes"
+	}
 	max_length: {
 		description: """
 			The maximum length of an incoming message, in bytes.
 
-			Messages larger than this limit are dropped. TCP and Unix stream default to 100 KiB.
-			UDP applies a limit only when this option is set.
+			Messages larger than this limit are dropped. TCP, Unix stream, and Unix datagram
+			default to 100 KiB. UDP uses the same default for its receive buffer and applies a
+			message limit only when this option is set.
 			"""
 		required: false
 		type: uint: unit: "bytes"
@@ -55,10 +67,11 @@ generated: components: sources: syslog: configuration: {
 			tcp: "Listen on TCP."
 			udp: "Listen on UDP."
 			unix: """
-				Listen on UDS (Unix domain socket). This only supports Unix stream sockets.
+				Listen on a Unix domain stream socket.
 
-				For Unix datagram sockets, use the `socket` source instead.
+				For Unix datagram sockets, use `unix_datagram` mode.
 				"""
+			unix_datagram: "Listen on a Unix domain datagram socket."
 		}
 	}
 	path: {
@@ -67,7 +80,7 @@ generated: components: sources: syslog: configuration: {
 
 			This should be an absolute path.
 			"""
-		relevant_when: "mode = \"unix\""
+		relevant_when: "mode = \"unix\" or mode = \"unix_datagram\""
 		required:      true
 		type: string: examples: ["/path/to/socket"]
 	}
@@ -83,7 +96,7 @@ generated: components: sources: syslog: configuration: {
 
 			This should not typically needed to be changed.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: "mode = \"tcp\" or mode = \"udp\" or mode = \"unix_datagram\""
 		required:      false
 		type: uint: unit: "bytes"
 	}
@@ -94,7 +107,7 @@ generated: components: sources: syslog: configuration: {
 			The file mode value can be specified in any numeric format supported by your configuration
 			language, but it is most intuitive to use an octal number.
 			"""
-		relevant_when: "mode = \"unix\""
+		relevant_when: "mode = \"unix\" or mode = \"unix_datagram\""
 		required:      false
 		type: uint: {}
 	}
