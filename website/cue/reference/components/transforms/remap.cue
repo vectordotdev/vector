@@ -100,14 +100,8 @@ components: transforms: "remap": {
 				which means that the transform has access to the whole event and no restrictions on how the event can be
 				modified.
 
-				With [metric events](\(urls.vector_metric)), VRL is much more restrictive:
-
-				* Reading a missing or unsupported path, such as `.foo` or `.counter` on a gauge, returns `null`.
-				* When the metric rejects an assignment or deletion, such as `.gauge.value = "abc"` or `del(.type)`,
-				  Vector doesn't abort the VRL program or throw an error. The program keeps running and the metric is left
-				  unchanged. The right-hand side of an assignment can still fail as usual.
-
-				Below is a field-by-field breakdown of VRL's access to metrics:
+				With [metric events](\(urls.vector_metric)), VRL is much more restrictive. Below is a field-by-field
+				breakdown of VRL's access to metrics:
 
 				Field | Access | Details
 				:-----|:-------|:------------------------------
@@ -126,6 +120,10 @@ components: transforms: "remap": {
 				`aggregated_histogram` | Read | `.aggregated_histogram.buckets`, an array of `{upper_limit, count}` objects, plus `.aggregated_histogram.count` and `.aggregated_histogram.sum`. `sum` is left out when it isn't set, so it reads as `null` and `exists(.aggregated_histogram.sum)` is `false`.
 				`aggregated_summary` | Read | `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus `.aggregated_summary.count` and `.aggregated_summary.sum`.
 				`sketch` | Read | Summary statistics only: `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`.
+
+				It's important to note that if you try to perform a disallowed action, such as deleting the `type`
+				field using `del(.type)`, Vector doesn't abort the VRL program or throw an error. Instead, it ignores
+				the disallowed action.
 				"""
 		}
 		metric_values: {
