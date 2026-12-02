@@ -236,7 +236,7 @@ releases: "0.19.0": {
 			pr_numbers: [10261]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["statsd sink"]
 			description: """
 				The `statsd` sink now compresses histograms to result in smaller
@@ -245,7 +245,7 @@ releases: "0.19.0": {
 			pr_numbers: [10279]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["topology", "performance"]
 			description: """
 				Vector's CPU utilization has improved by running eligible
@@ -280,7 +280,7 @@ releases: "0.19.0": {
 			pr_numbers: [10425]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["performance"]
 			description: """
 				We have improved Vector's performance for most use-cases by

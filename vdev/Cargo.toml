@@ -1,6 +1,6 @@
 [package]
 name = "vdev"
-version = "0.3.46"
+version = "0.3.48"
 edition = "2024"
 authors = ["Vector Contributors <vector@datadoghq.com>"]
 license = "MPL-2.0"
@@ -85,3 +85,6 @@ quote.workspace = true
 
 [package.metadata.binstall]
 pkg-url = "https://install.datadoghq.com/vector/vdev/{ version }/{ name }-{ target }-v{ version }.tgz"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"

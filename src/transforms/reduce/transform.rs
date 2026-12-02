@@ -145,7 +145,7 @@ pub struct Reduce {
     expire_after: Duration,
     flush_period: Duration,
     end_every_period: Option<Duration>,
-    group_by: Vec<String>,
+    group_by: Vec<OwnedTargetPath>,
     merge_strategies: IndexMap<OwnedTargetPath, MergeStrategy>,
     merge_states: HashMap<Discriminant, ReduceState>,
     ends_when: Option<Condition>,
@@ -196,7 +196,11 @@ impl Reduce {
             .as_ref()
             .map(|c| c.build(enrichment_tables, metrics_storage))
             .transpose()?;
-        let group_by = config.group_by.clone().into_iter().collect();
+        let group_by = config
+            .group_by
+            .iter()
+            .filter_map(|field| parse_target_path(field).ok())
+            .collect();
         let max_events = config.max_events.map(std::convert::Into::into);
 
         validate_merge_strategies(&config.merge_strategies)?;
