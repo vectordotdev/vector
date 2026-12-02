@@ -324,7 +324,7 @@ mod test {
         assert_eq!(config(128).validate_structure(), Ok(()));
         assert_eq!(
             config(129).validate_structure(),
-            Err(vec!["`concurrency` must be at most 128".to_string()])
+            Err(vec!["`shards` must be at most 128".to_string()])
         );
     }
 }
