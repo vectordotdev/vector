@@ -119,7 +119,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    false
 		type: string: {
 			examples: ["mydatabase"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	date_time_best_effort: {
@@ -248,7 +248,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    true
 		type: string: {
 			examples: ["mytable"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {

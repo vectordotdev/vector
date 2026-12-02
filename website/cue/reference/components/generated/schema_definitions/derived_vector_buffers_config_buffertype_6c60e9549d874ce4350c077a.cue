@@ -3,7 +3,7 @@ package metadata
 _schemaDefinitions: "derived::vector_buffers::config::BufferType::6c60e9549d874ce4350c077a": object: options: {
 	max_events: {
 		description:   "The maximum number of events allowed in the buffer."
-		relevant_when: "type = \"memory\""
+		relevant_when: #"type = "memory""#
 		required:      false
 		type: uint: default: 500
 	}

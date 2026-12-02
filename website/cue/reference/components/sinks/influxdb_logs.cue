@@ -4,11 +4,11 @@ components: sinks: influxdb_logs: {
 	title: "InfluxDB Logs"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["InfluxData"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -37,7 +37,7 @@ components: sinks: influxdb_logs: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.influxdb_logs.configuration
@@ -51,7 +51,7 @@ components: sinks: influxdb_logs: {
 	how_it_works: {
 		mapping: {
 			title: "Mapping Log Fields"
-			body:  """
+			body: """
 				InfluxDB uses [line protocol](\(urls.influxdb_line_protocol)) to write data points. It is a text-based format that provides the measurement, tag set, field set, and timestamp of a data point.
 
 				A `Log Event` event contains an arbitrary set of fields (key/value pairs) that describe the event.

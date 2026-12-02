@@ -21,7 +21,7 @@ components: transforms: aggregate: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.aggregate.configuration

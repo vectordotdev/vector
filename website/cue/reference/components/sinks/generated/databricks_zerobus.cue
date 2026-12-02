@@ -57,7 +57,10 @@ generated: components: sinks: databricks_zerobus: configuration: {
 			[zerobus_endpoint]: https://docs.databricks.com/aws/en/ingestion/zerobus-ingest#get-your-workspace-url-and-zerobus-ingest-endpoint
 			"""
 		required: true
-		type: string: examples: ["https://1234567890123456.zerobus.us-west-2.cloud.databricks.com", "https://6543210987654321.zerobus.us-east-1.cloud.databricks.com"]
+		type: string: examples: [
+			"https://1234567890123456.zerobus.us-west-2.cloud.databricks.com",
+			"https://6543210987654321.zerobus.us-east-1.cloud.databricks.com",
+		]
 	}
 	request: {
 		description: """
@@ -95,7 +98,7 @@ generated: components: sinks: databricks_zerobus: configuration: {
 				description: "Timeout in milliseconds for flush operations."
 				required:    false
 				type: uint: {
-					default: 30000
+					default:  30000
 					examples: [30000]
 				}
 			}
@@ -103,7 +106,7 @@ generated: components: sinks: databricks_zerobus: configuration: {
 				description: "Timeout in milliseconds for server acknowledgements."
 				required:    false
 				type: uint: {
-					default: 60000
+					default:  60000
 					examples: [60000]
 				}
 			}
@@ -135,7 +138,10 @@ generated: components: sinks: databricks_zerobus: configuration: {
 			[zerobus_endpoint]: https://docs.databricks.com/aws/en/ingestion/zerobus-ingest#get-your-workspace-url-and-zerobus-ingest-endpoint
 			"""
 		required: true
-		type: string: examples: ["https://dbc-a1b2c3d4-e5f6.cloud.databricks.com", "https://dbc-f6e5d4c3-b2a1.cloud.databricks.com"]
+		type: string: examples: [
+			"https://dbc-a1b2c3d4-e5f6.cloud.databricks.com",
+			"https://dbc-f6e5d4c3-b2a1.cloud.databricks.com",
+		]
 	}
 	user_agent: {
 		description: """
