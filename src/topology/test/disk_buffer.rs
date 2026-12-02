@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     convert::Infallible,
     num::NonZeroU64,
     path::Path,
@@ -8,13 +9,17 @@ use std::{
 
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream::BoxStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use tokio_test::{assert_pending, task::spawn};
 use vector_lib::{
     buffers::{BufferConfig, BufferType, WhenFull},
     config::{AcknowledgementsConfig, Input},
     configurable::configurable_component,
     event::{Event, LogEvent},
+    extra_context::ExtraContext,
     finalization::{EventFinalizers, EventStatus, Finalizable as _},
     lookup::event_path,
     partition::{PartitionDecision, Partitioner},
@@ -27,7 +32,13 @@ use crate::{
     SourceSender,
     config::{Config, SinkConfig, SinkContext, SinkOuter, ValidatedSink},
     sinks::Healthcheck,
-    test_util::{mock::basic_source, start_topology},
+    test_util::{
+        mock::{
+            basic_sink, basic_source,
+            transforms::{NoopTransformConfig, TransformType},
+        },
+        start_topology,
+    },
     topology::RunningTopology,
 };
 
@@ -150,8 +161,14 @@ async fn start_disk_topology(dir: &Path, sink: ShutdownSink) -> (SourceSender, R
     config.set_data_dir(dir);
     config.graceful_shutdown_duration = Some(Duration::from_secs(2));
     config.add_source("in", source);
+    config.add_sink_outer("out", disk_buffered_sink("in", sink));
+    let (topology, _) = start_topology(config.build().unwrap(), false).await;
+    (input, topology)
+}
+
+fn disk_buffered_sink(input: &str, sink: ShutdownSink) -> SinkOuter<String> {
     let mut sink = SinkOuter::new(
-        vec![String::from("in")],
+        vec![String::from(input)],
         ShutdownSinkConfig {
             sink: Arc::new(Mutex::new(Some(sink))),
         },
@@ -160,9 +177,7 @@ async fn start_disk_topology(dir: &Path, sink: ShutdownSink) -> (SourceSender, R
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
     });
-    config.add_sink_outer("out", sink);
-    let (topology, _) = start_topology(config.build().unwrap(), false).await;
-    (input, topology)
+    sink
 }
 
 #[tokio::test]
@@ -250,4 +265,107 @@ async fn topology_disk_buffer_waits_for_acknowledgements_after_sink_returns() {
             release_before_deadline
         );
     }
+}
+
+#[tokio::test]
+async fn topology_removed_sink_behind_idle_function_transform_ends() {
+    assert_removed_sink_behind_idle_transform_ends(TransformType::Function.into()).await;
+}
+
+#[tokio::test]
+async fn topology_removed_sink_behind_idle_concurrent_transform_ends() {
+    assert_removed_sink_behind_idle_transform_ends(
+        NoopTransformConfig::from(TransformType::Function).with_concurrency(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn topology_removed_sink_behind_idle_task_transform_ends() {
+    assert_removed_sink_behind_idle_transform_ends(TransformType::Task.into()).await;
+}
+
+/// Changes the buffer size of a disk-buffered sink fed by a transform that receives no further
+/// events.
+///
+/// The reload can reopen the buffer only once the transform drops its paused writer.
+#[tokio::test]
+async fn topology_changes_disk_buffer_sink_behind_idle_function_transform() {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (_input, source) = basic_source();
+    let (_kept_events, kept_sink) = basic_sink(16);
+    let mut base = Config::builder();
+    base.set_data_dir(dir.path());
+    base.add_source("in", source);
+    base.add_transform(
+        "transform",
+        &["in"],
+        NoopTransformConfig::from(TransformType::Function),
+    );
+    base.add_sink("kept", &["transform"], kept_sink);
+    let held = RefCell::new(Vec::new());
+    let with_sink = |max_size: u64| {
+        let (finalizers, finalizers_rx) = mpsc::unbounded_channel();
+        let (eof, eof_rx) = oneshot::channel();
+        // The sink fails if its channels are closed when its input ends.
+        held.borrow_mut().push((finalizers_rx, eof_rx));
+        let mut sink = disk_buffered_sink(
+            "transform",
+            ShutdownSink::HoldFinalizers { finalizers, eof },
+        );
+        sink.buffer = BufferConfig::Single(BufferType::DiskV2 {
+            max_size: NonZeroU64::new(max_size).unwrap(),
+            when_full: WhenFull::Block,
+        });
+        let mut config = base.clone();
+        config.add_sink_outer("out", sink);
+        config.build().unwrap()
+    };
+    let (mut topology, _) = start_topology(with_sink(268_435_488), false).await;
+
+    timeout(
+        Duration::from_secs(5),
+        topology.reload_config_and_respawn(with_sink(536_870_976), ExtraContext::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    topology.stop().await;
+}
+
+/// Removes a disk-buffered sink fed by a transform that receives no further events.
+///
+/// The sink's input ends only once the transform drops its writer, which also releases the buffer.
+async fn assert_removed_sink_behind_idle_transform_ends(transform: NoopTransformConfig) {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (_input, source) = basic_source();
+    let (_kept_events, kept_sink) = basic_sink(16);
+    let mut without_out = Config::builder();
+    without_out.set_data_dir(dir.path());
+    without_out.add_source("in", source);
+    without_out.add_transform("transform", &["in"], transform);
+    without_out.add_sink("kept", &["transform"], kept_sink);
+    let mut with_out = without_out.clone();
+    let (finalizers, _held_finalizers) = mpsc::unbounded_channel();
+    let (eof_tx, eof) = oneshot::channel();
+    with_out.add_sink_outer(
+        "out",
+        disk_buffered_sink(
+            "transform",
+            ShutdownSink::HoldFinalizers {
+                finalizers,
+                eof: eof_tx,
+            },
+        ),
+    );
+    let (mut topology, _) = start_topology(with_out.build().unwrap(), false).await;
+
+    topology
+        .reload_config_and_respawn(without_out.build().unwrap(), ExtraContext::default())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), eof).await.unwrap().unwrap();
+    topology.stop().await;
 }
