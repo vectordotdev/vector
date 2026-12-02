@@ -53,6 +53,7 @@ use crate::{
 };
 
 const UNIX_DATAGRAM_BATCH_SIZE: usize = 256;
+#[cfg(target_os = "linux")]
 const DEFAULT_UNIX_DATAGRAM_MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
@@ -789,7 +790,16 @@ async fn append_events(
     out: &mut SourceSender,
     max_events: usize,
 ) -> bool {
-    handle_events(events.as_mut(), received_from);
+    let received_events = events.as_mut();
+    emit(SocketEventsReceived {
+        mode: SocketMode::Unix,
+        byte_size: received_events
+            .iter()
+            .map(EstimatedJsonEncodedSizeOf::estimated_json_encoded_size_of)
+            .sum(),
+        count: received_events.len(),
+    });
+    handle_events(received_events, received_from);
     // Consume each decoded frame once, filling only the current output chunk. Repeatedly
     // splitting a large frame would copy its remaining events on every send.
     let mut events = events.into_iter();
@@ -809,11 +819,6 @@ async fn send_buffered_events(out: &mut SourceSender, output: &mut Vec<Event>) -
     let count = events.len();
     debug_assert!(count > 0);
 
-    emit(SocketEventsReceived {
-        mode: SocketMode::Unix,
-        byte_size: events.estimated_json_encoded_size_of(),
-        count,
-    });
     // Drain decoded events during graceful shutdown. The topology enforces the deadline.
     if out.send_batch(events).await.is_err() {
         emit(StreamClosedError { count });
@@ -1135,5 +1140,94 @@ mod tests {
             result,
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput
         ));
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use futures::StreamExt as _;
+    use vector_lib::{
+        EstimatedJsonEncodedSizeOf as _,
+        event::{EventContainer as _, LogEvent, MetricValue},
+        metrics::Controller,
+    };
+    use vrl::event_path;
+
+    use super::{append_events, send_buffered_events};
+    use crate::{SourceSender, event::Event};
+
+    #[tokio::test]
+    async fn received_metrics_exclude_enrichment_across_output_chunks() {
+        crate::test_util::trace_init();
+        let events: Vec<Event> = (0..5)
+            .map(|index| LogEvent::from(format!("event-{index}")).into())
+            .collect();
+        let expected_bytes: u32 = events
+            .iter()
+            .map(|event| event.estimated_json_encoded_size_of().get())
+            .sum::<usize>()
+            .try_into()
+            .unwrap();
+        let peer = "peer".repeat(128);
+        let (mut out, receiver) = SourceSender::new_test_sender_with_options(10, None);
+        let mut output = Vec::new();
+
+        assert!(
+            append_events(
+                events,
+                Some(peer.clone()),
+                &|events, received_from| {
+                    let peer = received_from.unwrap();
+                    for event in events {
+                        event.as_mut_log().insert(event_path!("host"), peer.clone());
+                    }
+                },
+                &mut output,
+                &mut out,
+                2,
+            )
+            .await
+        );
+        assert_eq!(output.len(), 1);
+
+        let assert_received_metrics = || {
+            let metrics = Controller::get().unwrap().capture_metrics();
+            for (name, expected) in [
+                ("component_received_events_total", 5.0),
+                (
+                    "component_received_event_bytes_total",
+                    f64::from(expected_bytes),
+                ),
+            ] {
+                let metric = metrics
+                    .iter()
+                    .find(|metric| {
+                        metric.name() == name && metric.tag_value("mode").as_deref() == Some("unix")
+                    })
+                    .unwrap_or_else(|| panic!("missing {name} metric"));
+                assert_eq!(metric.value(), &MetricValue::Counter { value: expected });
+            }
+        };
+        assert_received_metrics();
+        assert!(send_buffered_events(&mut out, &mut output).await);
+        assert_received_metrics();
+        drop(out);
+
+        let batches = receiver.into_stream().collect::<Vec<_>>().await;
+        assert_eq!(
+            batches
+                .iter()
+                .map(|batch| batch.events.len())
+                .collect::<Vec<_>>(),
+            [2, 2, 1]
+        );
+        for (index, event) in batches
+            .into_iter()
+            .flat_map(|batch| batch.events.into_events())
+            .enumerate()
+        {
+            assert_eq!(event.as_log()["message"], format!("event-{index}").into());
+            assert_eq!(event.as_log()["host"], peer.clone().into());
+        }
     }
 }
