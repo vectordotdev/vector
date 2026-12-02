@@ -67,12 +67,6 @@ jobs:
     name: Build Vector for ${{ matrix.target }} (native)
     if: github.repository == 'vectordotdev/vector'
     runs-on: ${{ matrix.runner }}
-    container:
-      image: almalinux:8@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b
-      # Align HOME with the container's root user so rustup/sudo don't warn
-      # about $HOME (/github/home) differing from the euid-obtained home (/root).
-      env:
-        HOME: /root
     timeout-minutes: 90
     needs: generate-publish-metadata
     env:
@@ -90,34 +84,9 @@ jobs:
     steps:
       - name: Install system dependencies
         run: |
-          dnf install -y --setopt=install_weak_deps=False \
-            gcc gcc-c++ make cmake perl perl-IPC-Cmd \
-            openssl-devel cyrus-sasl-devel zlib-devel \
-            pkgconfig clang \
-            rpm-build sudo \
-            git tar gzip xz which findutils \
-            curl unzip
-      # TODO: generate the .deb description once in generate-publish-metadata and consume as an artifact, so all builders share the same output and this source build can go away.
-      - name: Build cmark-gfm from source
-        env:
-          CMARK_GFM_TAG: "0.29.0.gfm.13"
-          CMARK_GFM_SHA: "587a12bb54d95ac37241377e6ddc93ea0e45439b"
-        run: |
-          git clone --depth 1 --branch "$CMARK_GFM_TAG" https://github.com/github/cmark-gfm.git /tmp/cmark-gfm
-          actual_sha="$(git -C /tmp/cmark-gfm rev-parse HEAD)"
-          if [ "$actual_sha" != "$CMARK_GFM_SHA" ]; then
-            echo "::error::cmark-gfm tag $CMARK_GFM_TAG resolved to $actual_sha, expected $CMARK_GFM_SHA"
-            exit 1
-          fi
-          cmake -S /tmp/cmark-gfm -B /tmp/cmark-gfm/build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/usr \
-            -DCMAKE_INSTALL_LIBDIR=lib64
-          cmake --build /tmp/cmark-gfm/build -j "$(nproc)"
-          cmake --install /tmp/cmark-gfm/build
-          ldconfig
-          rm -rf /tmp/cmark-gfm
-          cmark-gfm --version
+          sudo apt-get -o Acquire::Retries=5 update --error-on=any
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            build-essential clang cmake cmark-gfm libclang-dev pkg-config rpm
       - name: Checkout Vector
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,7 +103,16 @@ jobs:
           # configure link check fail, and Cyrus SASL silently drops its GSSAPI plugin.
           # https://github.com/vectordotdev/vector/issues/26568
           ac_cv_header_keyutils_h: "no"
-        run: make NATIVE=true package-${{ matrix.target }}-all
+        run: bash scripts/packaging/with-gnu-sysroot.sh "${{ matrix.target }}" make NATIVE=true "package-${{ matrix.target }}-all"
+      - name: Verify glibc requirements
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          required=$(readelf --wide --version-info "target/$TARGET/release/vector" |
+            sed -nE 's/.*Name: GLIBC_([0-9]+(\.[0-9]+)+).*/\1/p' | sort -V | tail -1)
+          echo "Highest required glibc version for $TARGET is $required"
+          test -n "$required" && test "$(printf '%s\n' "$required" 2.28 | sort -V | tail -1)" = 2.28
       - name: Verify GSSAPI support
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
