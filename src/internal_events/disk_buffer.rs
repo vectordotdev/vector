@@ -101,6 +101,61 @@ impl InternalEvent for TopologyDiskBufferReplacementUnreferenced<'_> {
     }
 }
 
+/// How a reload stopped a removed sink that was still draining a disk buffer.
+#[derive(Debug)]
+pub(crate) enum DiskBufferDrainStop {
+    /// The sink stopped and its acknowledgements were persisted.
+    Graceful,
+    /// The sink, or the acknowledgements it was waiting for, did not finish before the deadline.
+    TimedOut,
+    /// The sink stopped, but its acknowledgements could not be persisted.
+    Failed(std::io::Error),
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct TopologyDiskBufferDrainStopped<'a> {
+    pub component_id: &'a ComponentKey,
+    pub buffer_dirs: &'a [PathBuf],
+    pub stop: DiskBufferDrainStop,
+}
+
+impl InternalEvent for TopologyDiskBufferDrainStopped<'_> {
+    fn emit(self) {
+        let event = match self.stop {
+            DiskBufferDrainStop::Graceful => {
+                info!(
+                    component_id = %self.component_id,
+                    buffer_dirs = ?self.buffer_dirs,
+                    message = "Stopped removed sink that was draining a disk buffer that a new sink uses.",
+                );
+                "drain_stopped"
+            }
+            DiskBufferDrainStop::TimedOut => {
+                warn!(
+                    component_id = %self.component_id,
+                    buffer_dirs = ?self.buffer_dirs,
+                    message = "Removed sink draining a disk buffer that a new sink uses did not stop within the graceful shutdown limit. Stopped it forcefully; events it had not finished will be redelivered.",
+                );
+                "drain_aborted"
+            }
+            DiskBufferDrainStop::Failed(error) => {
+                warn!(
+                    component_id = %self.component_id,
+                    buffer_dirs = ?self.buffer_dirs,
+                    %error,
+                    message = "Failed to persist acknowledgements of removed sink that was draining a disk buffer that a new sink uses. Acknowledged events may be redelivered.",
+                );
+                "drain_stop_failed"
+            }
+        };
+        counter!(
+            CounterName::TopologyDiskBufferLifecycleEventsTotal,
+            "event" => event,
+        )
+        .increment(1);
+    }
+}
+
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct TopologyDiskBufferUnreferenced<'a> {
     pub buffer_id: &'a Path,

@@ -1,4 +1,5 @@
 use std::{
+    future::poll_fn,
     io, mem,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -64,6 +65,10 @@ where
     }
 }
 
+/// An item with the index of the buffer stage that produced it, where the base stage is 0 and each
+/// overflow stage adds 1.
+type StagedItem<T> = (T, usize);
+
 /// A buffer receiver.
 ///
 /// The receiver handles retrieving events from the buffer, regardless of the overall buffer configuration.
@@ -112,8 +117,12 @@ impl<T: Bufferable> BufferReceiver<T> {
         self.instrumentation = Some(handle);
     }
 
-    #[async_recursion]
     pub async fn next(&mut self) -> Option<T> {
+        self.next_with_stage().await.map(|(item, _)| item)
+    }
+
+    #[async_recursion]
+    pub(super) async fn next_with_stage(&mut self) -> Option<StagedItem<T>> {
         // We want to poll both our base and overflow receivers without waiting for one or the
         // other to entirely drain before checking the other.  This ensures that we're fairly
         // servicing both receivers, and avoiding stalls in one or the other.
@@ -124,15 +133,15 @@ impl<T: Bufferable> BufferReceiver<T> {
         // attached to the base receiver.
         let overflow = self.overflow.as_mut().map(Pin::new);
 
-        let (item, from_base) = match overflow {
+        let (item, stage) = match overflow {
             None => match self.base.next().await {
-                Some(item) => (item, true),
+                Some(item) => (item, 0),
                 None => return None,
             },
             Some(mut overflow) => {
                 select! {
-                    Some(item) = overflow.next() => (item, false),
-                    Some(item) = self.base.next() => (item, true),
+                    Some((item, stage)) = overflow.next_with_stage() => (item, stage + 1),
+                    Some(item) = self.base.next() => (item, 0),
                     else => return None,
                 }
             }
@@ -141,7 +150,7 @@ impl<T: Bufferable> BufferReceiver<T> {
         // If instrumentation is enabled, and we got the item from the base receiver, then and only
         // then do we track sending the event out.
         if let Some(handle) = self.instrumentation.as_ref()
-            && from_base
+            && stage == 0
         {
             handle.increment_sent_event_count_and_byte_size(
                 item.event_count() as u64,
@@ -149,7 +158,7 @@ impl<T: Bufferable> BufferReceiver<T> {
             );
         }
 
-        Some(item)
+        Some((item, stage))
     }
 
     pub fn into_stream(self) -> BufferReceiverStream<T> {
@@ -173,6 +182,25 @@ impl<T: Bufferable> BufferReceiver<T> {
         }
         Ok(())
     }
+
+    /// Persists acknowledgements for every item already returned, in all disk stages.
+    ///
+    /// `unreturned` names the stage and event count of an item that was read but never returned.
+    pub(super) async fn close(&mut self, unreturned: Option<(usize, u64)>) -> io::Result<()> {
+        let mut receiver = Some(self);
+        let mut index = 0;
+        while let Some(stage) = receiver {
+            if let ReceiverAdapter::DiskV2(reader) = &mut stage.base {
+                let unreturned_events = unreturned
+                    .filter(|(unreturned_stage, _)| *unreturned_stage == index)
+                    .map_or(0, |(_, events)| events);
+                reader.close(unreturned_events).await?;
+            }
+            receiver = stage.overflow.as_deref_mut();
+            index += 1;
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -184,7 +212,7 @@ enum StreamState<T: Bufferable> {
 
 pub struct BufferReceiverStream<T: Bufferable> {
     state: StreamState<T>,
-    recv_fut: ReusableBoxFuture<'static, (Option<T>, BufferReceiver<T>)>,
+    recv_fut: ReusableBoxFuture<'static, (Option<StagedItem<T>>, BufferReceiver<T>)>,
 }
 
 impl<T: Bufferable> BufferReceiverStream<T> {
@@ -207,6 +235,39 @@ impl<T: Bufferable> BufferReceiverStream<T> {
             receiver.finish().await?;
         }
         Ok(())
+    }
+
+    /// Stops reading and persists acknowledgements for every item already returned.
+    ///
+    /// Unlike [`Self::finish`], this does not require EOF. Disk reads cannot be cancelled without
+    /// losing their position, so a read still in progress is completed first, which waits until a
+    /// record arrives or every writer is closed. Its item is never returned, and is replayed when
+    /// the buffer is reopened, though buffer instrumentation has already counted it as sent.
+    /// Dropping the returned future drops the buffer without persisting acknowledgements that have
+    /// not been applied yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a disk stage's checkpoint cannot be persisted.
+    pub async fn close(mut self) -> io::Result<()> {
+        let (mut receiver, unreturned) = match mem::replace(&mut self.state, StreamState::Polling) {
+            StreamState::Idle(receiver) | StreamState::Closed(receiver) => (receiver, None),
+            StreamState::Polling => {
+                let (unreturned, receiver) = poll_fn(|cx| self.recv_fut.poll(cx)).await;
+                (receiver, unreturned)
+            }
+        };
+        let result = receiver
+            .close(
+                unreturned
+                    .as_ref()
+                    .map(|(item, stage)| (*stage, item.event_count() as u64)),
+            )
+            .await;
+        // Drop the buffer before the unreturned item so that its acknowledgement is never applied.
+        drop(receiver);
+        drop(unreturned);
+        result
     }
 }
 
@@ -231,7 +292,7 @@ impl<T: Bufferable> Stream for BufferReceiverStream<T> {
                         StreamState::Idle(receiver)
                     };
 
-                    return Poll::Ready(result);
+                    return Poll::Ready(result.map(|(item, _)| item));
                 }
             }
         }
@@ -240,11 +301,11 @@ impl<T: Bufferable> Stream for BufferReceiverStream<T> {
 
 async fn make_recv_future<T: Bufferable>(
     receiver: Option<BufferReceiver<T>>,
-) -> (Option<T>, BufferReceiver<T>) {
+) -> (Option<StagedItem<T>>, BufferReceiver<T>) {
     match receiver {
         None => panic!("invalid to poll future in uninitialized state"),
         Some(mut receiver) => {
-            let result = receiver.next().await;
+            let result = receiver.next_with_stage().await;
             (result, receiver)
         }
     }
