@@ -4,11 +4,17 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::Path,
 };
+use vector_lib::internal_event::emit;
 
 use crate::internal_events::UnixSocketFileDeleteError;
 
 pub const UNNAMED_SOCKET_HOST: &str = "(unnamed)";
 
+/// Changes the owner and/or group of the socket file at `path`, removing it on failure.
+///
+/// # Errors
+///
+/// Returns an error if the socket ownership cannot be changed.
 pub fn change_socket_ownership(
     path: &Path,
     uid: Option<u32>,
@@ -32,18 +38,22 @@ pub fn change_socket_ownership(
 
     let error = std::io::Error::last_os_error();
     if let Err(error) = remove_file(path) {
-        emit!(UnixSocketFileDeleteError { path, error });
+        emit(UnixSocketFileDeleteError { path, error });
     }
     Err(Box::new(error))
 }
 
+///
+/// # Errors
+///
+/// Returns an error if the socket permissions cannot be changed.
 pub fn change_socket_permissions(path: &Path, perms: Option<u32>) -> crate::Result<()> {
     if let Some(mode) = perms {
         match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-            Ok(_) => debug!(message = "Socket permissions updated.", permission = mode),
+            Ok(()) => debug!(message = "Socket permissions updated.", permission = mode),
             Err(e) => {
                 if let Err(error) = remove_file(path) {
-                    emit!(UnixSocketFileDeleteError { path, error });
+                    emit(UnixSocketFileDeleteError { path, error });
                 }
                 return Err(Box::new(e));
             }

@@ -19,11 +19,6 @@ permissions:
 
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Git ref to checkout"
-        required: false
-        type: string
   workflow_call:
     inputs:
       ref:
@@ -68,13 +63,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: changes
-    # Run this job even if `changes` job is skipped
-    if: ${{ !failure() && !cancelled() && github.event_name != 'pull_request' && needs.changes.outputs.website_only != 'true' && needs.changes.outputs.k8s != 'false' }}
+    # Run this job even if `changes` job is skipped.
+    if: &run_k8s >-
+      !failure() && !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.changes.outputs.website_only != 'true' &&
+      needs.changes.outputs.k8s != 'false' &&
+      (github.event_name != 'schedule' ||
+       github.repository == 'vectordotdev/vector')
     env:
       DISABLE_MOLD: true
     steps:
       - name: Checkout branch
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
       - run: sudo -E bash scripts/ci-free-disk-space.sh
@@ -89,7 +90,7 @@ jobs:
 
       - run: VECTOR_VERSION="$(vdev version)" make package-deb-x86_64-unknown-linux-gnu
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-test-deb-package
           path: target/artifacts/*
@@ -105,10 +106,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: changes
-    # Run this job even if `changes` job is skipped
-    if: ${{ !failure() && !cancelled() && github.event_name != 'pull_request' && needs.changes.outputs.website_only != 'true' && needs.changes.outputs.k8s != 'false' }}
+    # Run this job even if `changes` job is skipped.
+    if: *run_k8s
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      helm-ref: ${{ steps.set-matrix.outputs.helm-ref }}
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: set-matrix
@@ -124,11 +126,12 @@ jobs:
             // https://cloud.google.com/kubernetes-engine/docs/release-notes
             // https://docs.microsoft.com/en-us/azure/aks/supported-kubernetes-versions?tabs=azure-cli#aks-kubernetes-release-calendar
             const kubernetes_version = [
+              { version: "v1.37.1",  is_essential: true  }, // Latest stable (Sep 23, 2026)
+              { version: "v1.36.5",  is_essential: true  }, // Latest stable (Apr 22, 2026)
               { version: "v1.35.1",  is_essential: true  }, // Latest stable (Feb 10, 2026)
               { version: "v1.34.4",  is_essential: true  }, // Current patch (Feb 10, 2026)
               { version: "v1.33.0",  is_essential: false }, // Widely supported
               { version: "v1.32.0",  is_essential: false }, // EOL Feb 28 2026
-              { version: "v1.31.0",  is_essential: false }, // Extended support on cloud providers
             ]
             const container_runtime = [
               "docker",
@@ -137,7 +140,18 @@ jobs:
               // "crio",
             ]
 
-            // Run all versions if triggered by nightly schedule. Otherwise only run latest.
+            const shard_tests = context.eventName === "merge_group" || context.eventName === "workflow_dispatch";
+            if (shard_tests) {
+              // Use one chart revision for both shards of every pair.
+              const { data: chartBranch } = await github.rest.repos.getBranch({
+                owner: "vectordotdev",
+                repo: "helm-charts",
+                branch: "develop",
+              });
+              core.setOutput("helm-ref", chartBranch.commit.sha);
+            }
+
+            // Run all versions if triggered by the schedule. Otherwise run the required versions.
             const run_all = context.eventName == "schedule";
             const filter_targets = array => array.filter(val => run_all || val.is_essential)
 
@@ -148,7 +162,8 @@ jobs:
                 role: e.is_essential ? "essential" : "extra",
               })),
               container_runtime,
-            }
+              test_shard: shard_tests ? ["balanced-1", "balanced-2"] : ["full"],
+            };
             core.setOutput('matrix', matrix)
       - name: Dump matrix context
         env:
@@ -156,7 +171,8 @@ jobs:
         run: echo "$MATRIX_CONTEXT"
 
   test-e2e-kubernetes:
-    name: K8s ${{ matrix.kubernetes_version.version }} / ${{ matrix.container_runtime }} (${{ matrix.kubernetes_version.role }})
+    name: >-
+      K8s ${{ matrix.kubernetes_version.version }} / ${{ matrix.container_runtime }} (${{ matrix.kubernetes_version.role }})${{ matrix.test_shard != 'full' && format(' / {0}', matrix.test_shard) || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs:
@@ -169,7 +185,7 @@ jobs:
       fail-fast: false
     steps:
       - name: Checkout branch
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
 
@@ -178,7 +194,7 @@ jobs:
           vdev: true
           mold: false
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-test-deb-package
           path: target/artifacts
@@ -189,12 +205,13 @@ jobs:
           KUBERNETES_VERSION: ${{ matrix.kubernetes_version.version }}
           MINIKUBE_VERSION: ${{ matrix.minikube_version }}
           CONTAINER_RUNTIME: ${{ matrix.container_runtime }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Checkout helm-charts
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vectordotdev/helm-charts
-          ref: develop
+          ref: ${{ needs.compute-k8s-test-plan.outputs.helm-ref || 'develop' }}
           path: helm-charts
 
       # TODO: This job has been quite flakey. Need to investigate further and then remove the retries.
@@ -204,6 +221,7 @@ jobs:
           USE_MINIKUBE_CACHE: "true"
           SKIP_PACKAGE_DEB: "true"
           HELM_CHART_REPO: ${{ github.workspace }}/helm-charts/charts/vector
+          K8S_TEST_SHARD: ${{ matrix.test_shard }}
         with:
           timeout_minutes: 45
           max_attempts: 3
@@ -249,7 +267,7 @@ jobs:
       - build-x86_64-unknown-linux-gnu
       - compute-k8s-test-plan
       - test-e2e-kubernetes
-    if: always()
+    if: always() && (github.event_name != 'schedule' || github.repository == 'vectordotdev/vector')
     env:
       FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
     steps:

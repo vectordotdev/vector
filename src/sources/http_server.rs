@@ -21,13 +21,17 @@ use crate::{
     config::{Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
     event::Event,
     http::KeepaliveConfig,
-    serde::{bool_or_struct, default_decoding},
+    serde::default_decoding,
     sources::util::{
         HttpSource,
         http::{HttpMethod, UnixSocketConfig, add_headers, add_query_parameters},
     },
-    tls::TlsEnableableConfig,
+    tls::{TlsAcceptorReloader, TlsEnableableConfig},
 };
+const PATH: &str = "path";
+const HEADERS: &str = "headers";
+const QUERY_PARAMETERS: &str = "query_parameters";
+const HOST: &str = "host";
 
 /// Configuration for the `http_server` source.
 #[configurable_component(source("http_server", "Host an HTTP endpoint to receive logs."))]
@@ -128,7 +132,7 @@ pub struct SimpleHttpConfig {
 
     decoding: Option<DeserializerConfig>,
 
-    #[serde(default, deserialize_with = "bool_or_struct")]
+    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
     acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -169,7 +173,7 @@ impl SimpleHttpConfig {
             .with_source_metadata(
                 SimpleHttpConfig::NAME,
                 self.path_key.path.clone().map(LegacyKey::InsertIfEmpty),
-                &owned_value_path!("path"),
+                &owned_value_path!(PATH),
                 Kind::bytes(),
                 None,
             )
@@ -177,7 +181,7 @@ impl SimpleHttpConfig {
             .with_source_metadata(
                 SimpleHttpConfig::NAME,
                 None,
-                &owned_value_path!("headers"),
+                &owned_value_path!(HEADERS),
                 Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
                 None,
             )
@@ -185,14 +189,14 @@ impl SimpleHttpConfig {
             .with_source_metadata(
                 SimpleHttpConfig::NAME,
                 None,
-                &owned_value_path!("query_parameters"),
+                &owned_value_path!(QUERY_PARAMETERS),
                 Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
                 None,
             )
             .with_source_metadata(
                 SimpleHttpConfig::NAME,
                 self.host_key.path.clone().map(LegacyKey::Overwrite),
-                &owned_value_path!("host"),
+                &owned_value_path!(HOST),
                 Kind::bytes().or_undefined(),
                 None,
             )
@@ -213,18 +217,18 @@ impl SimpleHttpConfig {
         schema_definition
     }
 
-    fn get_decoding_config(&self) -> crate::Result<DecodingConfig> {
+    fn get_decoding_config(&self) -> DecodingConfig {
         let decoding = self.decoding.clone().unwrap_or_else(default_decoding);
         let framing = self
             .framing
             .clone()
             .unwrap_or_else(|| decoding.default_stream_framing());
 
-        Ok(DecodingConfig::new(
+        DecodingConfig::new(
             framing,
             decoding,
             self.log_namespace.unwrap_or(false).into(),
-        ))
+        )
     }
 }
 
@@ -267,7 +271,7 @@ fn default_path() -> String {
 }
 
 fn default_path_key() -> OptionalValuePath {
-    OptionalValuePath::from(owned_value_path!("path"))
+    OptionalValuePath::from(owned_value_path!(PATH))
 }
 
 fn default_host_key() -> OptionalValuePath {
@@ -309,22 +313,44 @@ pub enum HttpConfigParamKind {
     Exact(String),
 }
 
+///
+/// # Errors
+///
+/// Returns an error if a wildcard parameter is not a valid glob pattern.
 pub fn build_param_matcher(list: &[String]) -> crate::Result<Vec<HttpConfigParamKind>> {
     list.iter()
-        .map(|s| match s.contains('*') {
-            true => Ok(HttpConfigParamKind::Glob(glob::Pattern::new(s)?)),
-            false => Ok(HttpConfigParamKind::Exact(s.to_string())),
+        .map(|s| {
+            if s.contains('*') {
+                Ok(HttpConfigParamKind::Glob(glob::Pattern::new(s)?))
+            } else {
+                Ok(HttpConfigParamKind::Exact(s.clone()))
+            }
         })
         .collect::<crate::Result<Vec<HttpConfigParamKind>>>()
 }
 
-#[async_trait::async_trait]
-#[typetag::serde(name = "http_server")]
-impl SourceConfig for SimpleHttpConfig {
-    async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+impl SimpleHttpConfig {
+    /// The source's TLS configuration, if any. Exposed so a wrapping source can build a
+    /// [`TlsAcceptorReloader`] and watch the certificate files for rotation.
+    #[must_use]
+    pub const fn tls_config(&self) -> Option<&TlsEnableableConfig> {
+        self.tls.as_ref()
+    }
+
+    /// Build the source serving a runtime-swappable TLS acceptor when `tls_reloader` is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decoder, TLS, or authentication cannot be built, or if `tls_reloader`
+    /// is set but TLS is disabled.
+    pub fn build_with_tls_reloader(
+        &self,
+        cx: SourceContext,
+        tls_reloader: Option<TlsAcceptorReloader>,
+    ) -> crate::Result<super::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
         let decoder = self
-            .get_decoding_config()?
+            .get_decoding_config()
             .build()?
             .with_log_namespace(log_namespace);
 
@@ -350,11 +376,20 @@ impl SourceConfig for SimpleHttpConfig {
             self.response_code,
             self.strict_path,
             self.tls.as_ref(),
+            tls_reloader,
             self.auth.as_ref(),
             cx,
             self.acknowledgements,
             self.keepalive.clone(),
         )
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "http_server")]
+impl SourceConfig for SimpleHttpConfig {
+    async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+        self.build_with_tls_reloader(cx, None)
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -367,8 +402,7 @@ impl SourceConfig for SimpleHttpConfig {
         vec![SourceOutput::new_maybe_logs(
             self.decoding
                 .as_ref()
-                .map(|d| d.output_type())
-                .unwrap_or(DataType::Log),
+                .map_or(DataType::Log, DeserializerConfig::output_type),
             schema_definition,
         )]
     }
@@ -418,35 +452,30 @@ impl HttpSource for SimpleHttpSource {
     ) {
         let now = Utc::now();
         for event in events.iter_mut() {
-            match event {
-                Event::Log(log) => {
-                    // add request_path to each event
+            if let Event::Log(log) = event {
+                // add request_path to each event
+                self.log_namespace.insert_source_metadata(
+                    SimpleHttpConfig::NAME,
+                    log,
+                    self.path_key.path.as_ref().map(LegacyKey::InsertIfEmpty),
+                    path!(PATH),
+                    request_path.to_owned(),
+                );
+
+                self.log_namespace.insert_standard_vector_source_metadata(
+                    log,
+                    SimpleHttpConfig::NAME,
+                    now,
+                );
+
+                if let Some(addr) = source_ip {
                     self.log_namespace.insert_source_metadata(
                         SimpleHttpConfig::NAME,
                         log,
-                        self.path_key.path.as_ref().map(LegacyKey::InsertIfEmpty),
-                        path!("path"),
-                        request_path.to_owned(),
+                        self.host_key.path.as_ref().map(LegacyKey::Overwrite),
+                        path!(HOST),
+                        socket_addr_to_ip_string(addr),
                     );
-
-                    self.log_namespace.insert_standard_vector_source_metadata(
-                        log,
-                        SimpleHttpConfig::NAME,
-                        now,
-                    );
-
-                    if let Some(addr) = source_ip {
-                        self.log_namespace.insert_source_metadata(
-                            SimpleHttpConfig::NAME,
-                            log,
-                            self.host_key.path.as_ref().map(LegacyKey::Overwrite),
-                            path!("host"),
-                            socket_addr_to_ip_string(addr),
-                        );
-                    }
-                }
-                _ => {
-                    continue;
                 }
             }
         }
@@ -507,7 +536,7 @@ impl HttpSource for SimpleHttpSource {
 
 #[cfg(test)]
 mod tests {
-
+    use crate::http::KeepaliveConfig;
     use std::{io::Write, net::SocketAddr, str::FromStr};
 
     use flate2::{
@@ -516,7 +545,7 @@ mod tests {
     };
     use futures::Stream;
     use headers::{Authorization, authorization::Credentials};
-    use http::{HeaderMap, Method, StatusCode, Uri, header::AUTHORIZATION};
+    use http::{HeaderMap, Method, StatusCode, header::AUTHORIZATION};
     use similar_asserts::assert_eq;
     #[cfg(unix)]
     use tokio::net::UnixStream;
@@ -532,6 +561,7 @@ mod tests {
             owned_value_path, path,
         },
         schema::Definition,
+        tls::{MaybeTlsSettings, TlsEnableableConfig, TlsError},
     };
     use vrl::{
         path::ValuePath as _,
@@ -584,7 +614,6 @@ mod tests {
         let context = SourceContext::new_test(sender, None);
         let method = match Method::from_str(method).unwrap() {
             Method::GET => HttpMethod::Get,
-            Method::POST => HttpMethod::Post,
             _ => HttpMethod::Post,
         };
 
@@ -606,7 +635,7 @@ mod tests {
                 decoding,
                 acknowledgements: acknowledgements.into(),
                 log_namespace: None,
-                keepalive: Default::default(),
+                keepalive: KeepaliveConfig::default(),
             }
             .build(context)
             .await
@@ -690,7 +719,10 @@ mod tests {
     #[cfg(unix)]
     async fn send_unix(path: std::path::PathBuf, body: &str) -> u16 {
         let stream = UnixStream::connect(&path).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(stream).await.unwrap();
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
         tokio::spawn(async move {
             if let Err(error) = connection.await {
                 panic!("Unix HTTP connection failed: {error}");
@@ -699,9 +731,11 @@ mod tests {
 
         sender
             .send_request(
-                hyper::Request::post("/")
-                    .header(hyper::header::HOST, "localhost")
-                    .body(hyper::Body::from(body.to_string()))
+                http::Request::post("/")
+                    .header(http::header::HOST, "localhost")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(
+                        body.to_owned(),
+                    )))
                     .unwrap(),
             )
             .await
@@ -1139,7 +1173,7 @@ mod tests {
         let source_type_key_value = log
             .get((PathPrefix::Event, log_schema().source_type_key().unwrap()))
             .unwrap()
-            .as_str()
+            .to_str_lossy()
             .unwrap();
         assert_eq!(source_type_key_value, SimpleHttpConfig::NAME);
         assert_eq!(log["http_path"], "/".into());
@@ -1836,6 +1870,25 @@ mod tests {
         assert_eq!(200, send_with_headers(addr, "", headers).await);
     }
 
+    #[tokio::test]
+    async fn tls_reloader_requires_tls() {
+        let reloader =
+            MaybeTlsSettings::from_config(Some(&TlsEnableableConfig::test_config()), true)
+                .unwrap()
+                .reloadable_acceptor()
+                .unwrap();
+        assert!(reloader.is_some());
+
+        let (sender, _recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
+        let result = SimpleHttpConfig::default()
+            .build_with_tls_reloader(SourceContext::new_test(sender, None), reloader);
+        let error = result.err().expect("must not silently serve plaintext");
+        assert!(
+            matches!(error.downcast_ref(), Some(TlsError::ReloaderWithoutTls)),
+            "unexpected error: {error}"
+        );
+    }
+
     #[test]
     fn output_schema_definition_vector_namespace() {
         let config = SimpleHttpConfig {
@@ -1882,7 +1935,7 @@ mod tests {
                     None,
                 );
 
-        assert_eq!(definitions, Some(expected_definition))
+        assert_eq!(definitions, Some(expected_definition));
     }
 
     #[test]
@@ -1913,7 +1966,7 @@ mod tests {
         )
         .unknown_fields(Kind::bytes());
 
-        assert_eq!(definitions, Some(expected_definition))
+        assert_eq!(definitions, Some(expected_definition));
     }
 
     #[test]
@@ -2120,7 +2173,7 @@ mod tests {
     impl ValidatableComponent for SimpleHttpConfig {
         fn validation_configuration() -> ValidationConfiguration {
             let config = Self {
-                decoding: Some(DeserializerConfig::Json(Default::default())),
+                decoding: Some(DeserializerConfig::Json(JsonDeserializerConfig::default())),
                 ..Default::default()
             };
 
@@ -2132,14 +2185,12 @@ mod tests {
                     .address
                     .expect("default config should have a TCP address")
             );
-            let uri = Uri::try_from(&listen_addr_http).expect("should not fail to parse URI");
+            let uri = http::Uri::try_from(&listen_addr_http).expect("should not fail to parse URI");
 
             let external_resource = ExternalResource::new(
                 ResourceDirection::Push,
                 HttpResourceConfig::from_parts(uri, Some(config.method.into())),
-                config
-                    .get_decoding_config()
-                    .expect("should not fail to get decoding config"),
+                config.get_decoding_config(),
             );
 
             ValidationConfiguration::from_source(

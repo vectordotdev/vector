@@ -139,7 +139,7 @@ releases: "0.22.0": {
 			contributors: ["@Sh4d1"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source now processes data more efficiently by continuing to read new data while waiting
@@ -218,7 +218,7 @@ releases: "0.22.0": {
 
 				For example:
 
-				```coffeescript
+				```vrl
 				foo = 1
 				{ foo = "bar" }
 				upcase(foo)
@@ -365,7 +365,7 @@ releases: "0.22.0": {
 
 				For example:
 
-				```coffeescript
+				```vrl
 				parse_json!("{\"1\": {\"2\": {\"3\": {\"4\": {\"5\": {\"6\": \"finish\"}}}}}}", max_depth: 5)
 				```
 
