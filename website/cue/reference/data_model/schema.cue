@@ -85,7 +85,7 @@ data_model: schema: {
 						examples: []
 						options: {
 							samples: {
-								description: "The set of sampled values."
+								description: "The set of sampled values. Each sample is an object with a `value` (float) and a `rate` (unsigned integer), the rate at which the value was sampled."
 								required:    true
 								type: array: items: type: object: {
 									examples: []
@@ -160,7 +160,7 @@ data_model: schema: {
 						examples: []
 						options: {
 							buckets: {
-								description: "The set of buckets containing the histogram values."
+								description: "The set of buckets containing the histogram values. Each bucket is an object with an `upper_limit` (float) and the `count` (unsigned integer), the number of values in that bucket. In JSON, infinite and NaN limits are written as the strings `inf`, `-inf`, and `NaN`."
 								required:    true
 								type: array: items: type: object: {
 									examples: []
@@ -266,7 +266,7 @@ data_model: schema: {
 						examples: []
 						options: {
 							sketch: {
-								description: "The sketch, keyed by its format. `AgentDDSketch` is the only format."
+								description: "The sketch, keyed by its format. `AgentDDSketch` is the only format. Its object has the fields `count` (unsigned integer), `min`, `max`, `sum`, and `avg` (floats), and `bins`, an object with two arrays of the same length: `k` (integer bin keys) and `n` (unsigned integer bin counts)."
 								required:    true
 								type: object: {
 									examples: []
@@ -358,7 +358,7 @@ data_model: schema: {
 								}
 							}
 							quantiles: {
-								description: "The set of observations."
+								description: "The set of observations. Each observation is an object with a `quantile` (float, where 0 ≤ quantile ≤ 1) and the `value` (float) at that quantile."
 								required:    true
 								type: array: items: type: object: {
 									examples: []
