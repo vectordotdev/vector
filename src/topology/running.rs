@@ -320,8 +320,12 @@ impl RunningTopology {
     ) -> Result<(), ReloadError> {
         info!("Reloading running topology with new configuration.");
 
-        if self.config.global != new_config.global {
-            return match self.config.global.diff(&new_config.global) {
+        if self
+            .config
+            .global
+            .has_non_reloadable_changes(&new_config.global)
+        {
+            return match self.config.global.diff_non_reloadable(&new_config.global) {
                 Ok(changed_fields) => Err(ReloadError::GlobalOptionsChanged { changed_fields }),
                 Err(source) => Err(ReloadError::GlobalDiffFailed { source }),
             };
@@ -358,6 +362,16 @@ impl RunningTopology {
                 let previous_disk_buffer_paths = referenced_disk_buffer_directories(&self.config);
                 self.orphaned_disk_buffer_scanner
                     .scan(&new_config, previous_disk_buffer_paths);
+                if self.config.global.telemetry.drop_tracking
+                    != new_config.global.telemetry.drop_tracking
+                {
+                    let drop_tracking = new_config.global.telemetry.drop_tracking;
+                    crate::internal_telemetry::drops::init(
+                        drop_tracking.enabled,
+                        drop_tracking.resolution_secs,
+                        drop_tracking.retention_secs,
+                    );
+                }
                 self.config = new_config;
                 self.refresh_confinement_gauges();
 

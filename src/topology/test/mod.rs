@@ -44,6 +44,7 @@ mod crash;
 mod crypto_provider;
 mod disk_buffer;
 mod doesnt_reload;
+mod drop_tracking_reload;
 #[cfg(all(feature = "sources-http_server", feature = "sinks-http"))]
 mod end_to_end;
 mod latency_metrics;
