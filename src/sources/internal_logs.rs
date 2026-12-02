@@ -246,6 +246,24 @@ fn within_max_level(log: &LogEvent, max_level: Option<LogLevel>) -> bool {
     }
 }
 
+/// Checks whether a log event is TRACE instrumentation emitted under an `internal_logs` source's
+/// own span, such as the output's `EventsSent` or the buffer's per-item logs. Forwarding an event
+/// emits more of these, so at `trace` verbosity they would be forwarded indefinitely.
+fn is_own_trace_instrumentation(log: &LogEvent) -> bool {
+    let is_trace = log
+        .get(event_path!("metadata", "level"))
+        .and_then(|value| value.as_bytes())
+        .is_some_and(|level| level.as_ref() == b"TRACE");
+
+    is_trace
+        && log
+            .get(event_path!("vector", "component_type"))
+            .and_then(|value| value.as_bytes())
+            .is_some_and(|component_type| {
+                component_type.as_ref() == InternalLogsConfig::NAME.as_bytes()
+            })
+}
+
 async fn run(
     host_key: Option<OwnedValuePath>,
     pid_key: Option<OwnedValuePath>,
@@ -273,7 +291,7 @@ async fn run(
     while let Some(mut log) = rx.next().await {
         // The broadcast channel is shared by all `internal_logs` sources and carries events for
         // the most verbose of them, so events below this source's level must be dropped here.
-        if !within_max_level(&log, max_level) {
+        if !within_max_level(&log, max_level) || is_own_trace_instrumentation(&log) {
             continue;
         }
 
@@ -621,6 +639,50 @@ mod tests {
 
         assert_eq!(messages_for(inherit_rx, test_id).await, ["Info."]);
         assert_eq!(messages_for(debug_rx, test_id).await, ["Debug.", "Info."]);
+    }
+
+    // Forwarding an event emits TRACE logs from within the source's own span; at `level: trace`
+    // those must not be forwarded again, or the source feeds itself indefinitely.
+    #[tokio::test]
+    #[serial]
+    async fn trace_level_does_not_forward_its_own_instrumentation() {
+        use tracing::Instrument;
+
+        trace::init(false, false, "info", 10, None);
+        trace::reset_early_buffer();
+
+        let (tx, rx) = SourceSender::new_test();
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Trace),
+            ..Default::default()
+        };
+        let source = config
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        let span = error_span!(
+            "source",
+            component_kind = "source",
+            component_id = "internal_logs_self_loop",
+            component_type = "internal_logs",
+        );
+        tokio::spawn(source.instrument(span));
+        sleep(Duration::from_millis(1)).await;
+        trace::stop_early_buffering();
+
+        let test_id: u8 = rand::random();
+        info!(message = "Trigger.", %test_id);
+
+        sleep(Duration::from_millis(200)).await;
+        let events = collect_ready(rx);
+        let own: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.as_log().get(event_path!("vector", "component_id"))
+                    == Some(&Value::from("internal_logs_self_loop"))
+            })
+            .collect();
+        assert!(own.is_empty(), "forwarded own events: {own:?}");
     }
 
     // Register a span field through the same macro downstream crates would use, then verify
