@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use vector_core::config::LogNamespace;
 
-use crate::decoding::{Decoder, DeserializerConfig, FramingConfig};
+use crate::decoding::{
+    Decoder, DeserializerConfig, FramingConfig, GelfDecompressionMode, GelfDeserializerConfig,
+};
 
 /// Config used to build a `Decoder`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -52,8 +54,17 @@ impl DecodingConfig {
         // Build the framer.
         let framer = self.framing.build();
 
-        // Build the deserializer.
-        let deserializer = self.decoding.build()?;
+        // Build the deserializer. `chunked_gelf` framing decompresses by itself, so the decoder
+        // must not override its `None` setting.
+        let decoding = match (&self.framing, &self.decoding) {
+            (FramingConfig::ChunkedGelf(_), DeserializerConfig::Gelf(config)) => {
+                let mut options = config.gelf.clone();
+                options.decompression = GelfDecompressionMode::None;
+                DeserializerConfig::Gelf(GelfDeserializerConfig { gelf: options })
+            }
+            _ => self.decoding.clone(),
+        };
+        let deserializer = decoding.build()?;
 
         Ok(Decoder::new(framer, deserializer).with_log_namespace(self.log_namespace))
     }

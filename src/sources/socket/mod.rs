@@ -663,7 +663,7 @@ mod test {
         encoder.finish().unwrap()
     }
 
-    /// A zlib-compressed GELF frame received over NUL-delimited TCP decodes into an event.
+    /// A zlib-compressed frame without NUL bytes decodes over the default NUL-delimited TCP framing.
     #[tokio::test]
     async fn tcp_gelf_decodes_compressed_frame() {
         assert_source_compliance(&SOCKET_PUSH_SOURCE_TAGS, async {
@@ -706,6 +706,73 @@ mod test {
                 events[0].as_log()[log_schema().message_key().unwrap().to_string()],
                 message.into()
             );
+        })
+        .await;
+    }
+
+    fn compress_gzip(payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Compressed GELF frames that contain NUL bytes decode over length-delimited TCP framing.
+    #[tokio::test]
+    async fn tcp_gelf_decodes_compressed_frame_with_nul_bytes() {
+        assert_source_compliance(&SOCKET_PUSH_SOURCE_TAGS, async {
+            let (tx, mut rx) = SourceSender::new_test();
+            let (guard, addr) = next_addr();
+
+            // flate2 writes a zero timestamp into the gzip header, so it always holds NUL bytes.
+            let (message, zlib) = (0..100)
+                .map(|i| {
+                    let message = format!("compressed {i}");
+                    let compressed = compress_zlib(get_gelf_payload(&message).as_bytes());
+                    (message, compressed)
+                })
+                .find(|(_, compressed)| compressed.contains(&0))
+                .expect("some payload must compress with NUL bytes");
+            let gzip = compress_gzip(get_gelf_payload(&message).as_bytes());
+            assert!(gzip.contains(&0));
+
+            let mut config = TcpConfig::from_address(addr.into());
+            config
+                .set_framing(Some(LengthDelimitedDecoderConfig::default().into()))
+                .set_decoding(GelfDeserializerConfig::default().into());
+            let server = SocketConfig::from(config)
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .unwrap();
+            tokio::spawn(server);
+
+            wait_for_tcp_and_release(guard, addr).await;
+
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            for compressed in [&zlib, &gzip] {
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    &u32::try_from(compressed.len()).unwrap().to_be_bytes(),
+                )
+                .await
+                .unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut stream, compressed)
+                    .await
+                    .unwrap();
+            }
+
+            // The events arrive while the connection is still open.
+            for _ in 0..2 {
+                let event = timeout(Duration::from_secs(5), rx.next())
+                    .await
+                    .expect("compressed GELF frame must decode")
+                    .unwrap();
+                assert_eq!(
+                    event.as_log()[log_schema().message_key().unwrap().to_string()],
+                    message.as_str().into()
+                );
+            }
+
+            drop(stream);
         })
         .await;
     }

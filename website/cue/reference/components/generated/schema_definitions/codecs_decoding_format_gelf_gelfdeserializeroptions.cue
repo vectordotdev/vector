@@ -3,11 +3,11 @@ package metadata
 _schemaDefinitions: "codecs::decoding::format::gelf::GelfDeserializerOptions": object: options: {
 	decompression: {
 		description: """
-			Configures the decompression of compressed messages.
+			Configures the decompression of compressed frames on stream transports.
 
-			Compressed messages are decompressed before parsing. Set this to `None` to reject
-			them. For datagram inputs, also set `framing.chunked_gelf.decompression` to `None`
-			to disable decompression in the framing.
+			Compressed frames are decompressed before parsing; set this to `None` to reject
+			them. Does not apply with the `chunked_gelf` framing, which follows its own
+			`framing.chunked_gelf.decompression` setting.
 			"""
 		required: false
 		type: string: {

@@ -64,11 +64,10 @@ pub enum ValidationMode {
     Relaxed,
 }
 
-/// Configures the decompression of compressed messages in the GELF decoder.
+/// Configures the decompression of compressed frames in the GELF decoder.
 ///
-/// Unlike the framing option (`framing.chunked_gelf.decompression`), forced modes are not
-/// offered here: datagram framings already decompress by default, and a forced mode would
-/// try to decompress their plain JSON output.
+/// Has no effect with the `chunked_gelf` framing: there, decompression is controlled by
+/// `framing.chunked_gelf.decompression` alone.
 #[configurable_component]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GelfDecompressionMode {
@@ -146,11 +145,11 @@ pub struct GelfDeserializerOptions {
     #[serde(default, skip_serializing_if = "vector_core::serde::is_default")]
     pub validation: ValidationMode,
 
-    /// Configures the decompression of compressed messages.
+    /// Configures the decompression of compressed frames on stream transports.
     ///
-    /// Compressed messages are decompressed before parsing. Set this to `None` to reject
-    /// them. For datagram inputs, also set `framing.chunked_gelf.decompression` to `None`
-    /// to disable decompression in the framing.
+    /// Compressed frames are decompressed before parsing; set this to `None` to reject
+    /// them. Does not apply with the `chunked_gelf` framing, which follows its own
+    /// `framing.chunked_gelf.decompression` setting.
     #[serde(default, skip_serializing_if = "vector_core::serde::is_default")]
     pub decompression: GelfDecompressionMode,
 }
@@ -681,11 +680,14 @@ mod tests {
         );
     }
 
-    /// Validates the full decoder path with decompression disabled: the framing passes
-    /// the compressed message through and the deserializer rejects it as invalid JSON.
+    /// With `chunked_gelf` framing, its setting alone decides: `None` rejects, `Auto` accepts.
     #[test]
-    fn gelf_decode_compressed_disabled_full_decoder() {
-        use crate::decoding::framing::{ChunkedGelfDecoder, ChunkedGelfDecompressionConfig};
+    fn gelf_chunked_framing_owns_decompression() {
+        use crate::decoding::framing::{
+            ChunkedGelfDecoderConfig, ChunkedGelfDecoderOptions, ChunkedGelfDecompressionConfig,
+        };
+        use crate::decoding::{DecodingConfig, FramingConfig};
+        use tokio_util::codec::Decoder as _;
 
         let input = json!({
             VERSION: "1.1",
@@ -694,25 +696,31 @@ mod tests {
         });
         let compressed = compress_zlib(&serde_json::to_vec(&input).unwrap());
 
-        let mut decoder =
-            ChunkedGelfDecoder::new(5.0, None, None, ChunkedGelfDecompressionConfig::None);
-        let frame = decoder
-            .decode_message(Bytes::from(compressed))
-            .unwrap()
-            .expect("unchunked message must pass the framing through");
+        for (framing, accepted) in [
+            (ChunkedGelfDecompressionConfig::None, false),
+            (ChunkedGelfDecompressionConfig::Auto, true),
+        ] {
+            let options = ChunkedGelfDecoderOptions {
+                decompression: framing,
+                ..Default::default()
+            };
+            let mut decoder = DecodingConfig::new(
+                FramingConfig::ChunkedGelf(ChunkedGelfDecoderConfig {
+                    chunked_gelf: options,
+                }),
+                GelfDeserializerConfig::default().into(),
+                LogNamespace::Legacy,
+            )
+            .build()
+            .unwrap();
 
-        let deserializer = GelfDeserializerConfig::new(GelfDeserializerOptions {
-            decompression: GelfDecompressionMode::None,
-            ..Default::default()
-        })
-        .build();
-        let error = deserializer
-            .parse(frame, LogNamespace::Legacy)
-            .expect_err("compressed frame must fail without decompression");
-        assert!(
-            error.to_string().contains("expected value"),
-            "unexpected error: {error}"
-        );
+            let result = decoder.decode_eof(&mut bytes::BytesMut::from(compressed.as_slice()));
+            assert_eq!(
+                result.ok().flatten().is_some(),
+                accepted,
+                "framing.chunked_gelf.decompression: {framing:?}"
+            );
+        }
     }
 
     /// Validates the relaxed validation mode coerces numeric strings for numeric fields.
