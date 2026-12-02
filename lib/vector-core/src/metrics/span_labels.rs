@@ -24,15 +24,14 @@ pub fn current_span_labels() -> Vec<Label> {
     let registered = Arc::new(Mutex::new(None));
     // `metrics-tracing-context` only exposes span labels by adding them to keys as they're
     // registered, so register one through it and read the labels back.
-    let _ = TracingContextLayer::new(VectorLabelFilter)
+    let _counter = TracingContextLayer::new(VectorLabelFilter)
         .layer(KeyCapture(Arc::clone(&registered)))
         .register_counter(&Key::from_static_name("span_labels"), &METADATA);
     let key = registered
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    key.map(|key| key.labels().cloned().collect())
-        .unwrap_or_default()
+    key.map_or_else(Vec::new, |key| key.labels().cloned().collect())
 }
 
 /// A recorder that keeps the key it's asked to register.
