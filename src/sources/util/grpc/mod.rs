@@ -40,7 +40,7 @@ pub struct GrpcKeepaliveConfig {
     #[configurable(metadata(docs::human_name = "Maximum Connection Age"))]
     pub max_connection_age_secs: Option<u64>,
 
-    /// The grace period added to `max_connection_age_secs` before the server starts the graceful close.
+    /// Extra time added to `max_connection_age_secs`.
     ///
     /// This setting only applies when `max_connection_age_secs` is set.
     #[serde(default)]

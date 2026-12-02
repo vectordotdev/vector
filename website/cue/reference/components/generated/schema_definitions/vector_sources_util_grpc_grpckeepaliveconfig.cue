@@ -3,7 +3,7 @@ package metadata
 _schemaDefinitions: "vector::sources::util::grpc::GrpcKeepaliveConfig": object: options: {
 	max_connection_age_grace_secs: {
 		description: """
-			The grace period added to `max_connection_age_secs` before the server starts the graceful close.
+			Extra time added to `max_connection_age_secs`.
 
 			This setting only applies when `max_connection_age_secs` is set.
 			"""
