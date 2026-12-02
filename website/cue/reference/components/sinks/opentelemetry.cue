@@ -33,7 +33,7 @@ components: sinks: opentelemetry: {
 		requirements: ["""
 			With `encoding.codec: otlp`, native Vector logs and metrics are converted to the
 			[OTEL proto format](\(urls.opentelemetry_proto)), and events that already have the OTLP
-			structure (for example from the `opentelemetry` source with `use_otlp_decoding`) are sent as
+			structure (for example, from the `opentelemetry` source with `use_otlp_decoding`) are sent as
 			they are. Trace events must already have the OTLP structure. With other codecs, you can use
 			[Remap](\(urls.vector_remap_transform)) to prepare events for ingestion.
 			"""]
@@ -65,11 +65,12 @@ components: sinks: opentelemetry: {
 				| `resourceSpans` | `ExportTraceServiceRequest` |
 
 				If an event has more than one of these fields, the first field in the table is used.
-				Only the fields of that request are encoded, and all other event fields are not sent.
+				Only the fields of that request are encoded. Other event fields are not sent.
 				If the value does not have the OTLP structure, the encoding fails.
 
-				Vector does not examine the value to find if it is OTLP data. For example, this event
-				is sent as an empty OTLP logs request, and `message` is not sent:
+				Vector checks only whether the root field exists, not whether the event is meant to be
+				OTLP data. For example, this event is sent as an empty OTLP logs request, and `message`
+				is not sent:
 
 				```yaml
 				message: finished checking resources
@@ -85,7 +86,7 @@ components: sinks: opentelemetry: {
 			body: """
 				With `encoding.codec: otlp`, a log event without a `resourceLogs`, `resourceMetrics`,
 				or `resourceSpans` root field is converted to one OTLP log record. The conversion is
-				the inverse of the `opentelemetry` source decoding, so logs that the source decodes
+				the inverse of the `opentelemetry` source decoding. Logs that the source decodes
 				without `use_otlp_decoding` are sent back with the same log record, resource
 				attributes, and scope, with these exceptions:
 
@@ -124,7 +125,7 @@ components: sinks: opentelemetry: {
 
 				All other event fields are sent as log record attributes. This includes a mapped field
 				that does not have the type OTLP requires, for example a `trace_id` that is not 32 hex
-				characters. If a key is both in `attributes` and at the top level, the value from
+				characters. If a key exists both in `attributes` and at the top level, the value from
 				`attributes` is used.
 
 				Vector's source type marker identifies the source component type that produced the
