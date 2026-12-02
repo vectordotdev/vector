@@ -463,6 +463,7 @@ pub trait SpawnTimedExt<T> {
 }
 
 impl<T: Send + 'static> SpawnTimedExt<T> for tokio::task::JoinSet<T> {
+    #[track_caller]
     fn spawn_timed<F>(&mut self, future: F) -> tokio::task::AbortHandle
     where
         F: Future<Output = T> + Send + 'static,
