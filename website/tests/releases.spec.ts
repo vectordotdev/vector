@@ -83,15 +83,44 @@ for (const width of [1280, 390]) {
   });
 }
 
-test("older VRL migration notes and attribution formats retain their content", async ({ page }) => {
+test("0.59 VRL changelog links to the inline migration and groups performance changes", async ({ page }) => {
   await page.goto("/releases/0.59.0/");
-  const migration = page.locator(".vrl-changelog-entry").filter({
-    has: page.locator('a[href="https://github.com/vectordotdev/vrl/pull/1861"]')
-  });
-  await expect(migration.locator("pre")).toHaveCount(2);
-  await expect(migration).toContainText("join");
-  await expect(page.locator(".vrl-changelog-entry")).toHaveCount(8);
+  const changelog = page.locator(".vrl-changelog");
+  const attribution = page.getByRole("link", { name: "#1861", exact: true });
+  const entry = changelog.locator(".vrl-changelog-entry").filter({ has: attribution });
+  await expect(changelog.locator(".vrl-changelog-entry")).toHaveCount(8);
+  await expect(entry.locator("pre")).toHaveCount(0);
 
+  const enhancements = changelog.locator("#vrl-enhancements + ul");
+  await expect(enhancements.getByRole("link", { name: "#1953", exact: true })).toBeVisible();
+  const performance = changelog.locator("#vrl-performance-improvements ~ ul:not(#vrl-fixes ~ ul)");
+  await expect(performance.locator('a[href*="/pull/"]')).toHaveText(["#1930", "#1932", "#1961", "#1951"]);
+
+  await entry.getByRole("link", { name: "upgrade guide", exact: true }).click();
+  await expect(page).toHaveURL("/releases/0.59.0/#vrl-array-element-type-constraints");
+  const guide = page.locator(".upgrade-guide");
+  await expect(guide.locator(".upgrade-guide-entry")).toHaveCount(7);
+  const migration = guide.locator(".upgrade-guide-entry").filter({ has: attribution });
+  await expect(migration.locator("pre")).toHaveText([
+    'join!(["sources", "transforms", "sinks"], separator: ", ")',
+    'join(["sources", "transforms", "sinks"], separator: ", ")'
+  ]);
+});
+
+test("0.59 legacy upgrade guide links keep their destinations", async ({ page }) => {
+  const oldGuide = "/highlights/2026-10-05-0-59-0-upgrade-guide/";
+  for (const [fragment, target] of [
+    ["", "#upgrade-guide"],
+    ["#avro-strict-schema-parsing", "#avro-strict-schema-parsing"],
+    ["#array", "#upgrade-guide-array"]
+  ]) {
+    await page.goto(oldGuide + fragment);
+    await expect(page).toHaveURL("/releases/0.59.0/" + target);
+    await expect(page.locator(target)).toBeInViewport();
+  }
+});
+
+test("older VRL changelogs retain their attribution formats", async ({ page }) => {
   await page.goto("/releases/0.56.0/");
   await expect(page.locator(".vrl-changelog-entry")).toHaveCount(14);
   await expect(page.locator('.vrl-changelog-entry del a[href$="/pull/1774"]')).toBeVisible();

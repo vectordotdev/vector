@@ -1,5 +1,19 @@
-{{ $hash := cond (.Page.Params.inline_upgrade_guide | default false) "#upgrade-guide" "" }}<!doctype html><html><head><meta charset="utf-8">
+{{ $inlineGuide := .Page.Params.inline_upgrade_guide | default false }}
+{{ $hash := cond $inlineGuide "#upgrade-guide" "" }}<!doctype html><html><head><meta charset="utf-8">
 <meta name="robots" content="noindex">
 <title>{{ .Permalink }}</title><link rel="canonical" href="{{ .Permalink }}">
 <meta http-equiv="refresh" content="0; url={{ .Permalink }}{{ $hash }}">
-<script>location.replace({{ .Permalink }} + (location.hash || {{ $hash }}))</script></head></html>
+{{/* Inline guides prefix nested heading IDs. Map legacy standalone fragments to those IDs. */}}
+{{ $subheadings := slice }}
+{{ if $inlineGuide }}
+  {{ range findRESubmatch "<h[3-6][^>]*[[:space:]]id=\"([^\"]+)\"" .Page.Content }}
+    {{ $subheadings = $subheadings | append (index . 1) }}
+  {{ end }}
+{{ end }}
+<script>
+  const fragment = location.hash.slice(1);
+  const subheadings = {{ $subheadings }};
+  const isSubheading = subheadings.some(id => id === fragment || encodeURIComponent(id) === fragment);
+  const hash = isSubheading ? "#upgrade-guide-" + fragment : location.hash;
+  location.replace({{ .Permalink }} + (hash || {{ $hash }}));
+</script></head></html>
