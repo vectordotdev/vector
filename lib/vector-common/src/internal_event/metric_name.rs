@@ -99,15 +99,12 @@ pub enum CounterName {
     SqsS3EventRecordIgnoredTotal,
     ComponentAllocatedBytesTotal,
     ComponentDeallocatedBytesTotal,
-    MemoryEnrichmentTableFailedInsertions,
     MemoryEnrichmentTableFailedInsertionsTotal,
-    MemoryEnrichmentTableFailedReads,
     MemoryEnrichmentTableFailedReadsTotal,
     MemoryEnrichmentTableFlushesTotal,
     MemoryEnrichmentTableInsertionsTotal,
     MemoryEnrichmentTableReadsTotal,
     MemoryEnrichmentTableRemovedTotal,
-    MemoryEnrichmentTableTtlExpirations,
     MemoryEnrichmentTableTtlExpirationsTotal,
     ComponentCpuUsageNsTotal,
     DatadogLogsEventsTruncatedTotal,
@@ -478,13 +475,9 @@ impl CounterName {
             Self::SqsS3EventRecordIgnoredTotal => "sqs_s3_event_record_ignored_total",
             Self::ComponentAllocatedBytesTotal => "component_allocated_bytes_total",
             Self::ComponentDeallocatedBytesTotal => "component_deallocated_bytes_total",
-            Self::MemoryEnrichmentTableFailedInsertions => {
-                "memory_enrichment_table_failed_insertions"
-            }
             Self::MemoryEnrichmentTableFailedInsertionsTotal => {
                 "memory_enrichment_table_failed_insertions_total"
             }
-            Self::MemoryEnrichmentTableFailedReads => "memory_enrichment_table_failed_reads",
             Self::MemoryEnrichmentTableFailedReadsTotal => {
                 "memory_enrichment_table_failed_reads_total"
             }
@@ -494,7 +487,6 @@ impl CounterName {
             }
             Self::MemoryEnrichmentTableReadsTotal => "memory_enrichment_table_reads_total",
             Self::MemoryEnrichmentTableRemovedTotal => "memory_enrichment_table_removed_total",
-            Self::MemoryEnrichmentTableTtlExpirations => "memory_enrichment_table_ttl_expirations",
             Self::MemoryEnrichmentTableTtlExpirationsTotal => {
                 "memory_enrichment_table_ttl_expirations_total"
             }
@@ -553,12 +545,7 @@ mod tests {
     fn counters_end_in_total_except_deprecated() {
         // Deprecated legacy aliases of `_total` successors, still emitted for
         // backward compatibility.
-        let mut exempt = HashSet::from([
-            "memory_enrichment_table_failed_insertions",
-            "memory_enrichment_table_failed_reads",
-            "memory_enrichment_table_ttl_expirations",
-            "aggregate_failed_updates",
-        ]);
+        let mut exempt = HashSet::from(["aggregate_failed_updates"]);
 
         for variant in CounterName::iter() {
             let name = CounterName::as_str(variant);
