@@ -336,7 +336,6 @@ impl GlobalOptions {
             (None, None) => None,
         };
 
-
         if errors.is_empty() {
             Ok(Self {
                 data_dir,

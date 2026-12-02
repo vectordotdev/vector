@@ -121,7 +121,6 @@ const fn default_drop_retention_secs() -> u64 {
     DEFAULT_DROP_RETENTION_SECS
 }
 
-
 /// Sets options for the telemetry that Vector emits.
 #[configurable_component]
 #[derive(Clone, Debug, Eq, PartialEq, Default)]

@@ -244,7 +244,13 @@ impl ComponentDropBuffer {
         }
     }
 
-    fn record_at(&mut self, bucket_start: u64, bucket_duration_secs: u64, intentional: bool, count: u64) {
+    fn record_at(
+        &mut self,
+        bucket_start: u64,
+        bucket_duration_secs: u64,
+        intentional: bool,
+        count: u64,
+    ) {
         self.advance_to(bucket_start, bucket_duration_secs);
 
         let bucket = &mut self.buckets[self.current_idx];
@@ -428,7 +434,10 @@ mod tests {
         let num_buckets = (DEFAULT_RETENTION_SECS / DEFAULT_RESOLUTION_SECS) as usize;
         let bucket_bytes = num_buckets * std::mem::size_of::<DropBucket>();
         let total_bytes = std::mem::size_of::<ComponentDropBuffer>() + bucket_bytes;
-        assert!(total_bytes < 500, "per-component buffer is {total_bytes} bytes");
+        assert!(
+            total_bytes < 500,
+            "per-component buffer is {total_bytes} bytes"
+        );
     }
 
     #[test]

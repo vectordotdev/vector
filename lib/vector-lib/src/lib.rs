@@ -35,9 +35,8 @@ pub mod config {
     pub use vector_common::config::ComponentKey;
     pub use vector_core::config::{
         AcknowledgementsConfig, DEFAULT_DROP_RESOLUTION_SECS, DEFAULT_DROP_RETENTION_SECS,
-        DataType, DropTrackingOptions, GlobalOptions, Input,
-        LegacyKey, LogNamespace, LogSchema, MEMORY_BUFFER_DEFAULT_MAX_EVENTS, OutputId,
-        SourceAcknowledgementsConfig, SourceOutput,
+        DataType, DropTrackingOptions, GlobalOptions, Input, LegacyKey, LogNamespace, LogSchema,
+        MEMORY_BUFFER_DEFAULT_MAX_EVENTS, OutputId, SourceAcknowledgementsConfig, SourceOutput,
         Tags, Telemetry, TransformOutput, WildcardMatching, clone_input_definitions,
         init_log_schema, init_telemetry, log_schema, proxy, telemetry,
     };
