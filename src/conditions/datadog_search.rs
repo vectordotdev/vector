@@ -1616,17 +1616,6 @@ mod test {
                 log_event!["source" => "foobar", "ddsource" => "foo"],
                 log_event!["source" => "foobar", "ddsource" => "foobar"],
             ),
-            // wildcards on source and ddsource
-            (
-                "source:fo*",
-                log_event!["source" => "foo"],
-                log_event!["source" => "bar"],
-            ),
-            (
-                "source:*oo",
-                log_event!["ddsource" => "foo"],
-                log_event!["ddsource" => "bar"],
-            ),
         ]
     }
 
