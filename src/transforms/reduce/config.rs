@@ -322,10 +322,10 @@ mod test {
             serde_yaml::from_str::<ReduceConfig>(&format!("shards: {shards}\n")).unwrap()
         };
 
-        assert_eq!(config(MAX_SHARDS).validate_structure(), Ok(()));
+        assert_eq!(config(128).validate_structure(), Ok(()));
         assert_eq!(
-            config(MAX_SHARDS + 1).validate_structure(),
-            Err(vec![format!("`shards` must be at most {MAX_SHARDS}")])
+            config(129).validate_structure(),
+            Err(vec!["`concurrency` must be at most 128".to_string()])
         );
     }
 }
