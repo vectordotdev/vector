@@ -756,6 +756,31 @@ mod tests {
         assert_eq!(matching, 1);
     }
 
+    // An explicit `level` more verbose than the startup filter must also raise the `log` crate's
+    // ceiling, or bridged records are discarded before reaching `tracing`.
+    #[tokio::test]
+    #[serial]
+    async fn explicit_level_raises_log_crate_ceiling() {
+        trace::init(false, false, "info", 10, None);
+        trace::reset_early_buffer();
+
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Debug),
+            ..Default::default()
+        };
+        let rx = start_source_with_config(config).await;
+
+        let message = format!("Bridged debug record {}.", rand::random::<u64>());
+        tracing_log::log::debug!(target: "internal_logs_test_dep", "{message}");
+
+        sleep(Duration::from_millis(50)).await;
+        let matching = collect_ready(rx)
+            .into_iter()
+            .filter(|event| event.as_log()["message"] == message.as_str().into())
+            .count();
+        assert_eq!(matching, 1);
+    }
+
     // Register a span field through the same macro downstream crates would use, then verify
     // that emitting a log inside a span carrying that field captures it onto the log event.
     // This is the regression check for `register_extra_span_field!` extending the

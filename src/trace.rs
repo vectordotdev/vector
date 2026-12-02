@@ -18,6 +18,7 @@ use tokio::sync::{
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{Event, Metadata, Subscriber};
 use tracing_limit::RateLimitedLayer;
+use tracing_log::AsLog;
 use tracing_subscriber::{
     Layer, Registry,
     filter::{LevelFilter, Targets},
@@ -175,6 +176,9 @@ fn recompute_broadcast_max_level(registry: &[usize; 7]) {
     let old_inherit = INHERIT_LEVEL.swap(inherit, Ordering::SeqCst);
     if new != old || inherit != old_inherit {
         tracing_core::callsite::rebuild_interest_cache();
+        // `log` records are discarded below `log::max_level` before reaching `tracing`, and that
+        // ceiling is only set once, when the subscriber is installed.
+        tracing_log::log::set_max_level(LevelFilter::current().as_log());
     }
 }
 
