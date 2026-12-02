@@ -98,6 +98,7 @@ pub fn init(
     );
 
     let subscriber = tracing_subscriber::registry()
+        .with(crate::internal_telemetry::drops::ComponentContextLayer)
         .with(metrics_layer)
         .with(rate_limited_broadcast)
         .with(unlimited_broadcast);

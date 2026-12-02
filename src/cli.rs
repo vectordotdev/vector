@@ -345,6 +345,11 @@ impl RootOpts {
         }
 
         crate::metrics::init_global().expect("metrics initialization failed");
+        crate::internal_telemetry::drops::init(
+            true,
+            crate::internal_telemetry::drops::DEFAULT_RESOLUTION_SECS,
+            crate::internal_telemetry::drops::DEFAULT_RETENTION_SECS,
+        );
     }
 }
 

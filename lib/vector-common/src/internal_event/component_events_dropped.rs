@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use metrics::{Counter, Label};
 
 use crate::counter;
@@ -7,6 +9,20 @@ use crate::NamedInternalEvent;
 
 pub const INTENTIONAL: bool = true;
 pub const UNINTENTIONAL: bool = false;
+
+/// Callback invoked whenever [`ComponentEventsDropped`] is emitted.
+///
+/// Arguments are `(count, intentional)`.
+pub type DropHook = fn(u64, bool);
+
+static DROP_HOOK: OnceLock<DropHook> = OnceLock::new();
+
+/// Registers a global hook to observe component event drops.
+///
+/// Only the first registration takes effect; subsequent calls are ignored.
+pub fn set_drop_hook(hook: DropHook) {
+    DROP_HOOK.set(hook).ok();
+}
 
 #[derive(Debug, NamedInternalEvent)]
 pub struct ComponentEventsDropped<'a, const INTENTIONAL: bool> {
@@ -91,5 +107,10 @@ impl<const INTENDED: bool> InternalEventHandle for DroppedHandle<'_, INTENDED> {
             );
         }
         self.discarded_events.increment(data.0 as u64);
+        if data.0 > 0
+            && let Some(hook) = DROP_HOOK.get()
+        {
+            hook(data.0 as u64, INTENDED);
+        }
     }
 }

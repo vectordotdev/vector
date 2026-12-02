@@ -304,6 +304,13 @@ impl Application {
             signals,
         } = self;
 
+        let drop_tracking = config.topology.config().global.telemetry.drop_tracking;
+        crate::internal_telemetry::drops::init(
+            drop_tracking.enabled,
+            drop_tracking.resolution_secs,
+            drop_tracking.retention_secs,
+        );
+
         #[cfg(feature = "api")]
         let api_server = config.setup_api(handle);
 
