@@ -469,6 +469,7 @@ lru = { version = "0.18.2", default-features = false }
 maxminddb = { version = "0.28.1", default-features = false, optional = true, features = ["simdutf8"] }
 md-5 = { version = "0.10", default-features = false, optional = true }
 mongodb = { version = "3.7.0", default-features = false, optional = true, features = ["compat-3-0-0", "dns-resolver", "rustls-tls"] }
+native-tls = { version = "0.2.18", default-features = false, optional = true }
 async-nats = { version = "0.49.0", default-features = false, optional = true, features = ["ring", "websockets", "jetstream", "nkeys"] }
 nkeys = { version = "0.4.5", default-features = false, optional = true }
 nom = { workspace = true, optional = true }
@@ -497,6 +498,7 @@ stream-cancel = { version = "0.8.2", default-features = false }
 strip-ansi-escapes = { version = "0.2.1", default-features = false }
 syslog = { version = "6.1.1", default-features = false, optional = true }
 tempfile = { workspace = true, optional = true }
+tokio-native-tls = { version = "0.3.1", default-features = false, optional = true }
 tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime", "with-chrono-0_4"], optional = true }
 tokio-tungstenite = { workspace = true, features = ["connect"], optional = true }
 toml.workspace = true
@@ -831,7 +833,7 @@ sources-prometheus_scrape = ["sinks-prometheus", "sources-utils-http-client", "v
 sources-prometheus_remote_write = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-prometheus_pushgateway = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-pulsar = ["dep:pulsar"]
-sources-redis = ["dep:redis"]
+sources-redis = ["dep:redis", "dep:native-tls", "dep:tokio-native-tls"]
 sources-socket = ["sources-utils-net", "tokio-util/net"]
 sources-splunk_hec = ["dep:roaring", "sources-utils-http-encoding"]
 sources-statsd = ["sources-utils-net", "tokio-util/net"]

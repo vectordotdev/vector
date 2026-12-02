@@ -2,13 +2,14 @@ use std::{num::NonZeroUsize, time::Duration};
 use vector_lib::internal_event::emit;
 
 use futures::FutureExt;
-use redis::{
-    AsyncCommands, ErrorKind, FromRedisValue, RedisError, RedisResult, Value,
-    aio::ConnectionManager,
-};
+use redis::{AsyncCommands, ErrorKind, FromRedisValue, RedisError, RedisResult, Value};
 use snafu::{ResultExt, Snafu};
+use tokio::time::Instant;
 
-use super::{InputHandler, ListOption, Method};
+use super::{
+    InputHandler, ListOption, Method,
+    connection::{ProgressConnection, ReadProgress},
+};
 use crate::{
     common::backoff::ExponentialBackoff, internal_events::RedisReceiveEventError,
     shutdown::ShutdownSignal, sources::Source,
@@ -22,11 +23,10 @@ enum BuildError {
 
 impl InputHandler {
     pub(super) async fn watch(mut self, list: ListOption) -> crate::Result<Source> {
-        let mut conn = self
-            .client
-            .get_connection_manager()
+        let mut conn = ProgressConnection::connect(self.client.get_connection_info().clone())
             .await
             .context(ConnectionSnafu {})?;
+        let progress = conn.progress().clone();
         let mut popper = ListPopper::new(self.key.clone(), list.method, list.batch_size);
 
         Ok(Box::pin(async move {
@@ -42,7 +42,7 @@ impl InputHandler {
 
             loop {
                 let (res, mut stopping) =
-                    read_or_shutdown(popper.pop_first(&mut conn), &mut shutdown).await;
+                    read_or_shutdown(popper.pop_first(&mut conn), &mut shutdown, &progress).await;
                 let first = match res {
                     // Shutdown was signalled and the pop did not return in time, e.g. because
                     // the connection is half-open.
@@ -82,10 +82,8 @@ impl InputHandler {
                 let mut drain_error = None;
                 // No more entries are read once shutdown has been signalled.
                 if !stopping {
-                    // The counted pop's reply grows with `batch_size`, so it is not cut off by the
-                    // blocking pop's grace period.
                     let (res, drain_stopping) =
-                        read_or_shutdown_within(popper.drain(&mut conn), &mut shutdown, None).await;
+                        read_or_shutdown(popper.drain(&mut conn), &mut shutdown, &progress).await;
                     stopping = drain_stopping;
                     match res {
                         Some(Ok(rest)) => {
@@ -94,7 +92,8 @@ impl InputHandler {
                             }
                         }
                         Some(Err(error)) => drain_error = Some(error),
-                        // Shutdown had already been signalled, so the drain was not started.
+                        // Shutdown was signalled before the drain started, or its reply stopped
+                        // arriving after shutdown.
                         None => {}
                     }
                 }
@@ -156,7 +155,7 @@ impl ListPopper {
 
     /// Waits until an entry is available and pops it, or returns `None` after
     /// `BLOCKING_POP_TIMEOUT_SECS` if the list stays empty.
-    async fn pop_first(&self, conn: &mut ConnectionManager) -> RedisResult<Option<String>> {
+    async fn pop_first(&self, conn: &mut ProgressConnection) -> RedisResult<Option<String>> {
         match self.method {
             Method::Rpop => brpop(conn, &self.key).await,
             Method::Lpop => blpop(conn, &self.key).await,
@@ -164,7 +163,7 @@ impl ListPopper {
     }
 
     /// Pops up to `batch_size - 1` more entries without waiting.
-    async fn drain(&mut self, conn: &mut ConnectionManager) -> RedisResult<Vec<String>> {
+    async fn drain(&mut self, conn: &mut ProgressConnection) -> RedisResult<Vec<String>> {
         let Some(count) = NonZeroUsize::new(self.batch_size.get() - 1) else {
             return Ok(Vec::new());
         };
@@ -189,7 +188,7 @@ impl ListPopper {
 }
 
 async fn pop_count(
-    conn: &mut ConnectionManager,
+    conn: &mut ProgressConnection,
     key: &str,
     method: Method,
     count: NonZeroUsize,
@@ -222,32 +221,24 @@ fn is_pop_count_unsupported(error: &RedisError) -> bool {
 /// waits for an in-flight pop on a healthy connection.
 const BLOCKING_POP_TIMEOUT_SECS: f64 = 1.0;
 
-/// How long shutdown waits for an in-flight blocking pop to finish. A healthy server replies within
-/// `BLOCKING_POP_TIMEOUT_SECS` plus a round trip; this only bounds shutdown when the reply never
-/// arrives, so an unresponsive Redis connection cannot stall shutdown.
-const SHUTDOWN_READ_GRACE: Duration = Duration::from_secs(5);
+/// How long shutdown waits for an in-flight read while none of its reply arrives. A healthy server
+/// starts replying to a blocking pop within `BLOCKING_POP_TIMEOUT_SECS` plus a round trip; this
+/// only bounds shutdown when the connection stops delivering, so an unresponsive Redis connection
+/// cannot stall shutdown, while a large reply that is still arriving is not cut off.
+const SHUTDOWN_READ_IDLE: Duration = Duration::from_secs(5);
 
 /// Awaits a Redis read while watching for shutdown. If shutdown is signalled first, the read is
-/// still given `SHUTDOWN_READ_GRACE` to finish: Redis removes entries as soon as it replies, so
-/// abandoning a read whose reply is on its way would lose them.
+/// still given time to finish for as long as its reply keeps arriving: Redis removes entries as
+/// soon as it replies, so abandoning a read whose reply is on its way would lose them.
 ///
-/// Returns the read's result, or `None` if it did not finish in time or was not started because
-/// shutdown had already been signalled, and whether shutdown was signalled. Once shutdown was
-/// signalled, `shutdown` must not be awaited again.
+/// Returns the read's result, or `None` if no bytes arrived for `SHUTDOWN_READ_IDLE` after
+/// shutdown was signalled or the read was not started because shutdown had already been
+/// signalled, and whether shutdown was signalled. Once shutdown was signalled, `shutdown` must not
+/// be awaited again.
 async fn read_or_shutdown<T>(
     read: impl Future<Output = RedisResult<T>>,
     shutdown: &mut ShutdownSignal,
-) -> (Option<RedisResult<T>>, bool) {
-    read_or_shutdown_within(read, shutdown, Some(SHUTDOWN_READ_GRACE)).await
-}
-
-/// Like `read_or_shutdown`, but with the grace period as a parameter. `None` lets an in-flight read
-/// finish however long its reply takes, for replies that grow with `batch_size`; the topology's
-/// shutdown deadline still stops the source if the connection never replies.
-async fn read_or_shutdown_within<T>(
-    read: impl Future<Output = RedisResult<T>>,
-    shutdown: &mut ShutdownSignal,
-    grace: Option<Duration>,
+    progress: &ReadProgress,
 ) -> (Option<RedisResult<T>>, bool) {
     // Do not send a new read once shutdown has been signalled.
     if (&mut *shutdown).now_or_never().is_some() {
@@ -256,28 +247,34 @@ async fn read_or_shutdown_within<T>(
 
     tokio::pin!(read);
     tokio::select! {
-        // Poll the read first so it is sent before shutdown is checked: the grace period then only
-        // ever applies to a read that is already in flight.
+        // Poll the read first so it is sent before shutdown is checked: the wait after shutdown
+        // then only ever applies to a read that is already in flight.
         biased;
         res = &mut read => (Some(res), false),
         _ = shutdown => {
-            let res = match grace {
-                Some(grace) => tokio::time::timeout(grace, read).await.ok(),
-                None => Some(read.await),
-            };
-            (res, true)
+            let mut deadline = Instant::now() + SHUTDOWN_READ_IDLE;
+            loop {
+                if let Ok(res) = tokio::time::timeout_at(deadline, &mut read).await {
+                    break (Some(res), true);
+                }
+                let idle_until = progress.last_read() + SHUTDOWN_READ_IDLE;
+                if idle_until <= deadline {
+                    break (None, true);
+                }
+                deadline = idle_until;
+            }
         }
     }
 }
 
 // A nil reply means the pop timed out.
-async fn brpop(conn: &mut ConnectionManager, key: &str) -> RedisResult<Option<String>> {
+async fn brpop(conn: &mut ProgressConnection, key: &str) -> RedisResult<Option<String>> {
     conn.brpop(key, BLOCKING_POP_TIMEOUT_SECS)
         .await
         .map(|popped: Option<(String, String)>| popped.map(|(_, value)| value))
 }
 
-async fn blpop(conn: &mut ConnectionManager, key: &str) -> RedisResult<Option<String>> {
+async fn blpop(conn: &mut ProgressConnection, key: &str) -> RedisResult<Option<String>> {
     conn.blpop(key, BLOCKING_POP_TIMEOUT_SECS)
         .await
         .map(|popped: Option<(String, String)>| popped.map(|(_, value)| value))
@@ -296,16 +293,15 @@ pub(super) mod integration_test {
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_owned())
     }
 
-    async fn connection() -> ConnectionManager {
-        redis::Client::open(redis_url())
-            .unwrap()
-            .get_connection_manager()
+    async fn connection() -> ProgressConnection {
+        let client = redis::Client::open(redis_url()).unwrap();
+        ProgressConnection::connect(client.get_connection_info().clone())
             .await
             .unwrap()
     }
 
     /// Pushes "1".."=count" to a fresh list and returns its key.
-    async fn list_with_entries(conn: &mut ConnectionManager, count: usize) -> String {
+    async fn list_with_entries(conn: &mut ProgressConnection, count: usize) -> String {
         let key = format!("test-key-{}", random_string(10));
         for i in 1..=count {
             let _: i64 = conn.rpush(&key, i.to_string()).await.unwrap();
@@ -314,7 +310,7 @@ pub(super) mod integration_test {
     }
 
     pub(in crate::sources::redis) async fn server_supports_pop_count(
-        conn: &mut ConnectionManager,
+        conn: &mut (impl redis::aio::ConnectionLike + Send),
     ) -> bool {
         let info: String = redis::cmd("INFO")
             .arg("server")
@@ -335,7 +331,7 @@ pub(super) mod integration_test {
         NonZeroUsize::new(n).unwrap()
     }
 
-    async fn pop_one_batch(popper: &mut ListPopper, conn: &mut ConnectionManager) -> Vec<String> {
+    async fn pop_one_batch(popper: &mut ListPopper, conn: &mut ProgressConnection) -> Vec<String> {
         let first = popper
             .pop_first(conn)
             .await
@@ -465,7 +461,7 @@ mod tests {
             RedisResult::Ok(())
         };
 
-        let (res, stopping) = read_or_shutdown(read, &mut shutdown).await;
+        let (res, stopping) = read_or_shutdown(read, &mut shutdown, &ReadProgress::new()).await;
         assert!(res.is_none());
         assert!(stopping);
         assert!(!started.load(Ordering::SeqCst), "a new read was sent");
@@ -484,10 +480,59 @@ mod tests {
             tokio::task::yield_now().await;
             reply_tx.send(42).unwrap();
         };
-        let ((res, stopping), ()) =
-            tokio::join!(read_or_shutdown(read, &mut shutdown), signal_then_reply);
+        let progress = ReadProgress::new();
+        let ((res, stopping), ()) = tokio::join!(
+            read_or_shutdown(read, &mut shutdown, &progress),
+            signal_then_reply
+        );
 
         assert_eq!(res.unwrap().unwrap(), 42);
         assert!(stopping);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_read_still_receiving_finishes_after_shutdown() {
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let progress = ReadProgress::new();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let read = async move { RedisResult::Ok(reply_rx.await.unwrap()) };
+
+        // The reply keeps arriving for twice `SHUTDOWN_READ_IDLE` after shutdown, then completes.
+        let receiving = progress.clone();
+        let signal_then_trickle = async move {
+            tokio::task::yield_now().await;
+            trigger.cancel();
+            for _ in 0..2 * SHUTDOWN_READ_IDLE.as_secs() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                receiving.record_read();
+            }
+            reply_tx.send(42).unwrap();
+        };
+        let ((res, stopping), ()) = tokio::join!(
+            read_or_shutdown(read, &mut shutdown, &progress),
+            signal_then_trickle
+        );
+
+        assert_eq!(res.unwrap().unwrap(), 42);
+        assert!(stopping);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn in_flight_read_receiving_nothing_is_abandoned_after_shutdown() {
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let read = std::future::pending::<RedisResult<()>>();
+        let signal = async move {
+            tokio::task::yield_now().await;
+            trigger.cancel();
+        };
+
+        let progress = ReadProgress::new();
+        let started = Instant::now();
+        let ((res, stopping), ()) =
+            tokio::join!(read_or_shutdown(read, &mut shutdown, &progress), signal);
+
+        assert!(res.is_none());
+        assert!(stopping);
+        assert_eq!(started.elapsed(), SHUTDOWN_READ_IDLE);
     }
 }

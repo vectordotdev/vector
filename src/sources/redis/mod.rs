@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod channel;
+mod connection;
 mod list;
 
 const KEY: &str = "key";
@@ -360,7 +361,7 @@ mod integration_test {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::Duration,
     };
@@ -646,15 +647,27 @@ mod integration_test {
         assert_no_entries_lost_on_shutdown(Method::Lpop, 10).await;
     }
 
-    /// Holds the counted pop's reply past the blocking pop's shutdown grace period, then releases
-    /// it: the first entry must be delivered while the reply is held, and the whole batch, which
-    /// Redis has already removed, must still be delivered.
-    #[tokio::test]
-    async fn redis_source_list_in_batches_delivers_slow_batch_on_shutdown() {
+    struct HeldCountedPop {
+        proxy: RedisProxy,
+        source: crate::sources::Source,
+        rx: futures::stream::BoxStream<'static, Event>,
+        shutdown: crate::shutdown::SourceShutdownCoordinator,
+    }
+
+    fn message(event: &Event) -> String {
+        event.as_log()[log_schema().message_key().unwrap().to_string()]
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Starts a source with `batch_size: 5` on a list of "1".."5" and holds the counted pop's
+    /// reply after Redis has removed the whole batch. Checks that the first entry was delivered
+    /// while the reply is held. Returns `None` on servers without `LPOP key count`.
+    async fn hold_counted_pop_reply() -> Option<HeldCountedPop> {
         let client = redis::Client::open(redis_url()).unwrap();
         let mut conn = client.get_connection_manager().await.unwrap();
         if !list::integration_test::server_supports_pop_count(&mut conn).await {
-            return;
+            return None;
         }
         let key = format!("test-key-{}", random_string(10));
         for value in ["1", "2", "3", "4", "5"] {
@@ -675,7 +688,8 @@ mod integration_test {
             decoding: default_decoding(),
             log_namespace: Some(false),
         };
-        let (tx, mut rx) = SourceSender::new_test();
+        let (tx, rx) = SourceSender::new_test();
+        let mut rx = rx.boxed();
         let (cx, shutdown) = SourceContext::new_shutdown(&ComponentKey::from("redis"), tx);
         let mut source = config.build(cx).await.unwrap();
 
@@ -696,35 +710,79 @@ mod integration_test {
         }
         let remaining: usize = conn.llen(&key).await.unwrap();
         assert_eq!(remaining, 0, "Redis must have removed the whole batch");
-        let message = |event: Event| {
-            event.as_log()[log_schema().message_key().unwrap().to_string()]
-                .to_string_lossy()
-                .into_owned()
-        };
         let first = rx
             .next()
             .now_or_never()
             .expect("the first entry was not delivered while the counted pop was in flight")
             .unwrap();
-        assert_eq!(message(first), "1");
+        assert_eq!(message(&first), "1");
 
-        // Keep the batch reply in flight for longer than the blocking pop's grace period.
-        let shutdown = shutdown.shutdown_all(Some(Instant::now() + Duration::from_secs(30)));
-        tokio::time::timeout(Duration::from_secs(6), &mut source)
-            .await
-            .expect_err("source abandoned the in-flight batch during shutdown")
-            .to_string();
+        Some(HeldCountedPop {
+            proxy,
+            source,
+            rx,
+            shutdown,
+        })
+    }
+
+    /// Shuts down while the counted pop's reply is held, then releases the reply one byte at a
+    /// time over longer than the shutdown idle limit: a reply that keeps arriving must still be
+    /// delivered.
+    #[tokio::test]
+    async fn redis_source_list_in_batches_delivers_slow_batch_on_shutdown() {
+        let Some(HeldCountedPop {
+            proxy,
+            source,
+            rx,
+            shutdown,
+        }) = hold_counted_pop_reply().await
+        else {
+            return;
+        };
+
+        let shutdown = shutdown.shutdown_all(Some(Instant::now() + Duration::from_secs(60)));
+        // The 32-byte reply takes about 8s, with no gap longer than 250ms.
+        proxy.byte_delay_ms.store(250, Ordering::SeqCst);
         proxy.frozen.store(false, Ordering::SeqCst);
         proxy.release_reply.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), async {
             let (result, ()) = tokio::join!(source, shutdown);
             result.unwrap();
         })
         .await
-        .expect("source did not finish after the batch reply was released");
-        let messages: Vec<String> = rx.map(message).collect().await;
+        .expect("source did not finish after the batch reply arrived");
+        assert!(
+            started.elapsed() > Duration::from_secs(6),
+            "the reply arrived faster than the shutdown idle limit"
+        );
+        let messages: Vec<String> = rx.map(|event| message(&event)).collect().await;
         assert_eq!(messages, ["2", "3", "4", "5"]);
+    }
+
+    /// Shuts down while the counted pop's reply is held and never released: shutdown must not
+    /// wait for the topology deadline.
+    #[tokio::test]
+    async fn redis_source_list_in_batches_shutdown_is_bounded_when_counted_reply_stops() {
+        let Some(HeldCountedPop {
+            proxy: _proxy,
+            source,
+            rx,
+            shutdown,
+        }) = hold_counted_pop_reply().await
+        else {
+            return;
+        };
+
+        let shutdown = shutdown.shutdown_all(Some(Instant::now() + Duration::from_secs(60)));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (result, ()) = tokio::join!(source, shutdown);
+            result.unwrap();
+        })
+        .await
+        .expect("shutdown waited for a counted pop reply that never arrives");
+        assert_eq!(rx.count().await, 0);
     }
 
     /// On servers without `LPOP key count` (older than Redis 6.2), holds the rejected count
@@ -803,6 +861,8 @@ mod integration_test {
         frozen: Arc<AtomicBool>,
         reply_held: Arc<Notify>,
         release_reply: Arc<Notify>,
+        /// When nonzero, replies are forwarded one byte at a time with this delay before each byte.
+        byte_delay_ms: Arc<AtomicU64>,
     }
 
     /// Starts a TCP proxy whose replies can be held until explicitly released.
@@ -818,10 +878,12 @@ mod integration_test {
         let frozen = Arc::new(AtomicBool::new(false));
         let reply_held = Arc::new(Notify::new());
         let release_reply = Arc::new(Notify::new());
+        let byte_delay_ms = Arc::new(AtomicU64::new(0));
 
         let frozen_replies = Arc::clone(&frozen);
         let held = Arc::clone(&reply_held);
         let release = Arc::clone(&release_reply);
+        let byte_delay = Arc::clone(&byte_delay_ms);
         tokio::spawn(async move {
             loop {
                 let (inbound, _) = listener.accept().await.unwrap();
@@ -834,6 +896,7 @@ mod integration_test {
                 let frozen = Arc::clone(&frozen_replies);
                 let held = Arc::clone(&held);
                 let release = Arc::clone(&release);
+                let byte_delay = Arc::clone(&byte_delay);
                 tokio::spawn(async move {
                     let mut buf = vec![0; 16 * 1024];
                     loop {
@@ -844,8 +907,15 @@ mod integration_test {
                             held.notify_one();
                             release.notified().await;
                         }
-                        if client_write.write_all(&buf[..n]).await.is_err() {
-                            return;
+                        let delay = Duration::from_millis(byte_delay.load(Ordering::SeqCst));
+                        let chunk = if delay.is_zero() { n } else { 1 };
+                        for bytes in buf[..n].chunks(chunk) {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            if client_write.write_all(bytes).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 });
@@ -857,6 +927,7 @@ mod integration_test {
             frozen,
             reply_held,
             release_reply,
+            byte_delay_ms,
         }
     }
 
