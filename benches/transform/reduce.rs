@@ -52,7 +52,7 @@ fn reduce(c: &mut Criterion) {
                 starts_when: None,
                 max_events: None,
                 // This benchmark builds a single-task `Reduce` directly.
-                concurrency: NonZeroUsize::MIN,
+                shards: NonZeroUsize::MIN,
             },
         };
         group.throughput(Throughput::Elements(param.input.len() as u64));

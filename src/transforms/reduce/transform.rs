@@ -154,23 +154,23 @@ pub struct Reduce {
     max_events: Option<usize>,
 }
 
-fn validate_merge_strategies(strategies: &IndexMap<KeyString, MergeStrategy>) -> crate::Result<()> {
-    for (path, _) in strategies {
-        let contains_index = parse_target_path(path)
-            .map_err(|_| format!("Could not parse path: `{path}`"))?
-            .path
-            .segments
-            .iter()
-            .any(OwnedSegment::is_index);
-        if contains_index {
-            return Err(format!(
-                "Merge strategies with indexes are currently not supported. Path: `{path}`"
-            )
-            .into());
-        }
-    }
-
-    Ok(())
+fn parse_merge_strategies(
+    strategies: &IndexMap<KeyString, MergeStrategy>,
+) -> crate::Result<IndexMap<OwnedTargetPath, MergeStrategy>> {
+    strategies
+        .iter()
+        .map(|(path, strategy)| {
+            let parsed =
+                parse_target_path(path).map_err(|_| format!("Could not parse path: `{path}`"))?;
+            if parsed.path.segments.iter().any(OwnedSegment::is_index) {
+                return Err(format!(
+                    "Merge strategies with indexes are currently not supported. Path: `{path}`"
+                )
+                .into());
+            }
+            Ok((parsed, strategy.clone()))
+        })
+        .collect()
 }
 
 impl Reduce {
@@ -178,10 +178,6 @@ impl Reduce {
     /// # Errors
     ///
     /// Returns an error for incompatible conditions, invalid merge paths, or a condition that cannot be built.
-    #[expect(
-        clippy::missing_panics_doc,
-        reason = "merge strategy paths are validated by validate_merge_strategies"
-    )]
     pub fn new(
         config: &ReduceConfig,
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
@@ -208,24 +204,12 @@ impl Reduce {
             .collect();
         let max_events = config.max_events.map(std::convert::Into::into);
 
-        validate_merge_strategies(&config.merge_strategies)?;
-
         Ok(Reduce {
             expire_after: config.expire_after_ms,
             flush_period: config.flush_period_ms,
             end_every_period: config.end_every_period_ms,
             group_by,
-            merge_strategies: config
-                .merge_strategies
-                .iter()
-                .map(|(path, strategy)| {
-                    // There are no invalid paths here: `validate_merge_strategies` above already
-                    // returns a configuration error for any path that fails to parse.
-                    let path =
-                        parse_target_path(path).expect("validated by validate_merge_strategies");
-                    (path, strategy.clone())
-                })
-                .collect(),
+            merge_strategies: parse_merge_strategies(&config.merge_strategies)?,
             merge_states: HashMap::new(),
             ends_when,
             starts_when,
@@ -374,7 +358,7 @@ const SHARD_QUEUE_BATCHES: usize = 4;
 
 /// Maximum number of events in a batch sent from the router to a shard, or from a shard to the
 /// output. It bounds each shard queue to `SHARD_QUEUE_BATCHES * BATCH_EVENTS` events.
-pub const BATCH_EVENTS: usize = 100;
+const BATCH_EVENTS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
 /// The longest the router keeps an event in a partial batch before sending it to its shard.
 ///
@@ -383,10 +367,6 @@ pub const BATCH_EVENTS: usize = 100;
 /// `expire_after_ms` and `end_every_period_ms` cap it, so that shards don't see events much later
 /// than a single task would.
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(5);
-
-// All shards send into one shared output channel, which holds
-// `shards * OUTPUT_QUEUE_BATCHES_PER_SHARD` batches. Only there to absorb bursts.
-const OUTPUT_QUEUE_BATCHES_PER_SHARD: usize = 1;
 
 #[derive(Debug)]
 pub struct ShardedReduce {
@@ -410,8 +390,9 @@ impl TaskTransform<Event> for ShardedReduce {
     {
         let mut tasks = JoinSet::new();
 
-        let (output_tx, output_rx) =
-            mpsc::channel(self.shards.get() * OUTPUT_QUEUE_BATCHES_PER_SHARD);
+        // All shards send into one shared output channel, with room for one batch per shard to
+        // absorb bursts.
+        let (output_tx, output_rx) = mpsc::channel(self.shards.get());
         let shards_senders = (0..self.shards.get())
             .map(|_| {
                 let (tx, rx) = mpsc::channel::<Vec<Event>>(SHARD_QUEUE_BATCHES);
@@ -468,7 +449,7 @@ async fn run_shard(
 ) {
     let events = ReceiverStream::new(rx).flat_map(stream::iter).boxed();
 
-    let mut reduced = reduce.transform(events).ready_chunks(BATCH_EVENTS);
+    let mut reduced = reduce.transform(events).ready_chunks(BATCH_EVENTS.get());
 
     while let Some(batch) = reduced.next().await {
         // Fails only if the topology dropped the output stream. A normal shutdown ends the input instead.
@@ -489,11 +470,7 @@ async fn route(
         group_by,
         shards: shard_senders.len(),
     };
-    let settings = BatcherSettings::new(
-        max_batch_delay,
-        NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
-        NonZeroUsize::new(BATCH_EVENTS).expect("BATCH_EVENTS is not zero"),
-    );
+    let settings = BatcherSettings::new(max_batch_delay, BATCH_EVENTS, BATCH_EVENTS);
     let mut batches =
         PartitionedBatcher::new(input, partitioner, settings.timeout, move |_: &usize| {
             settings.as_item_size_config(|_: &Event| 1)
@@ -1035,7 +1012,7 @@ mod test {
         let reduce_config = serde_yaml::from_str::<ReduceConfig>(indoc! {"
             group_by:
               - request_id
-            concurrency: 4
+            shards: 4
             merge_strategies:
               foo: array
             ends_when:
@@ -1180,6 +1157,19 @@ mod test {
             error.to_string(),
             "Merge strategies with indexes are currently not supported. Path: `nested.msg[0]`"
         );
+    }
+
+    #[test]
+    fn quoted_field_strategy_applies_once() {
+        let path = parse_target_path("\"a-b\"").unwrap();
+        let strategies = IndexMap::from([(path.clone(), MergeStrategy::Sum)]);
+        let mut state = ReduceState::new();
+        for value in [1, 2] {
+            let mut event = LogEvent::default();
+            event.insert(&path, value);
+            state.add_event(&event, &strategies);
+        }
+        assert_eq!(state.flush().get(&path), Some(&Value::from(3)));
     }
 
     #[tokio::test]
