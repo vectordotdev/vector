@@ -192,8 +192,8 @@ pub enum LifecycleStep {
     Stop(StopGroup),
     /// Run a compose service, usually kept out of `up` with a profile, to completion.
     Run(RunService),
-    /// Wait for OTLP JSONL output to reach the frozen input's span count.
-    WaitForOtlpDrain(WaitForOtlpDrain),
+    /// Run a host command directly, without a shell.
+    Exec(Exec),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -231,12 +231,9 @@ pub struct RunService {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct WaitForOtlpDrain {
-    /// Existing compose service with the capture volume mounted.
-    pub service: String,
-    /// Container directory containing input.jsonl, output.jsonl and workload-complete.
-    /// Supports environment placeholders such as `${CONFIG_INGRESS_EXPORTER}`.
-    pub directory: String,
+pub struct Exec {
+    /// Executable followed by arguments, supporting environment placeholders.
+    pub command: Vec<String>,
     pub timeout_secs: u64,
 }
 
@@ -247,11 +244,16 @@ const fn default_true() -> bool {
 impl LifecycleConfig {
     fn validate(&self) -> Result<()> {
         for step in &self.before_validation {
-            if let LifecycleStep::Stop(group) = step
-                && group.services.is_empty()
-                && group.labels.is_empty()
-            {
-                bail!("a `stop` step must list `services` or `labels`");
+            match step {
+                LifecycleStep::Stop(group)
+                    if group.services.is_empty() && group.labels.is_empty() =>
+                {
+                    bail!("a `stop` step must list `services` or `labels`");
+                }
+                LifecycleStep::Exec(exec) if exec.command.first().is_none_or(String::is_empty) => {
+                    bail!("an `exec` step must list a non-empty executable in `command`");
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -406,10 +408,9 @@ mod tests {
                   timeout_secs: 90
                   reject_log_messages: [Failed to gracefully shut down in time]
               - run: {service: finalizer, timeout_secs: 180}
-              - wait_for_otlp_drain:
-                  service: collector
-                  directory: /output/${CONFIG_INGRESS_EXPORTER}
-                  timeout_secs: 120
+              - exec:
+                  command: ['${VDEV_BIN}', version]
+                  timeout_secs: 10
         "})
         .unwrap();
         assert_eq!(
@@ -438,10 +439,9 @@ mod tests {
                     service: "finalizer".into(),
                     timeout_secs: 180,
                 }),
-                LifecycleStep::WaitForOtlpDrain(WaitForOtlpDrain {
-                    service: "collector".into(),
-                    directory: "/output/${CONFIG_INGRESS_EXPORTER}".into(),
-                    timeout_secs: 120,
+                LifecycleStep::Exec(Exec {
+                    command: vec!["${VDEV_BIN}".into(), "version".into()],
+                    timeout_secs: 10,
                 }),
             ]
         );
@@ -466,13 +466,18 @@ mod tests {
                 "before_validation: [{run: {service: a, timeout_secs: 1, extra: 1}}]",
                 "unknown field",
             ),
+            ("before_validation: [{exec: {timeout_secs: 1}}]", "command"),
             (
-                "before_validation: [{wait_for_otlp_drain: {service: a, timeout_secs: 1}}]",
-                "directory",
+                "before_validation: [{exec: {command: [echo], timeout_secs: 1, extra: 1}}]",
+                "unknown field",
             ),
             (
-                "before_validation: [{wait_for_otlp_drain: {service: a, directory: /output, timeout_secs: 1, extra: 1}}]",
-                "unknown field",
+                "before_validation: [{exec: {command: [], timeout_secs: 1}}]",
+                "non-empty executable",
+            ),
+            (
+                "before_validation: [{exec: {command: [''], timeout_secs: 1}}]",
+                "non-empty executable",
             ),
         ] {
             let error = format!("{:#}", lifecycle(yaml).unwrap_err());

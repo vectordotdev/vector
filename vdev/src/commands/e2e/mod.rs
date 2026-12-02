@@ -1,4 +1,5 @@
 mod ci_paths;
+mod drain_otlp_captures;
 mod kubernetes;
 mod run;
 mod show;
@@ -19,5 +20,6 @@ These test setups are organized into a set of integrations, located in subdirect
     test,
     run,
     ci_paths,
+    drain_otlp_captures,
     kubernetes,
 }

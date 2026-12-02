@@ -33,10 +33,18 @@ lifecycle:
         services: [vector]
         # Longer than Vector's default 60-second graceful shutdown limit.
         timeout_secs: 120
-    - wait_for_otlp_drain:
-        service: otel-collector-sink
-        directory: /output/opentelemetry-traces-multiservice/${CONFIG_INGRESS_EXPORTER}
-        timeout_secs: 120
+    - exec:
+        command:
+          - "${VDEV_BIN}"
+          - e2e
+          - drain-otlp-captures
+          - --service
+          - otel-collector-sink
+          - --directory
+          - /output/opentelemetry-traces-multiservice/${CONFIG_INGRESS_EXPORTER}
+          - --timeout-secs
+          - "120"
+        timeout_secs: 180
     - stop:
         services: [otel-collector-sink]
         timeout_secs: 30
