@@ -4,6 +4,7 @@ use lru::LruCache;
 use vector_lib::{
     ByteSizeOf,
     config::LegacyKey,
+    internal_event::emit,
     lookup::{OwnedTargetPath, lookup_v2::OptionalValuePath},
     sampling::RatioSampler,
 };
@@ -14,20 +15,30 @@ use crate::{
     internal_events::SampleEventDiscarded,
     sinks::prelude::TemplateRenderingError,
     template::UnconfinedTemplate,
-    transforms::{FunctionTransform, OutputBuffer},
+    transforms::{StatefulTransform, TransformOutputsBuf},
 };
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "Preserve existing numeric conversion behavior. https://github.com/vectordotdev/vector/issues/23659"
+)]
 fn hash_ratio_threshold(ratio: f64) -> u64 {
-    (ratio * (u64::MAX as u128) as f64) as u64
+    (ratio * u128::from(u64::MAX) as f64) as u64
 }
 
 /// Approximate bytes retained for one cached group: the key (including its heap allocation), the
 /// sampling state, the LRU node's previous/next pointers, and the hash table slot pointing at it.
+#[expect(
+    clippy::ref_option,
+    reason = "Measure the owned Option and its heap allocation."
+)]
 pub(super) fn group_state_entry_bytes(group_by_key: &Option<String>) -> usize {
     group_by_key.size_of() + mem::size_of::<GroupState>() + 4 * mem::size_of::<usize>()
 }
 
-/// Exists only for backwards compatibility purposes so that the value of sample_rate_key is
+/// Exists only for backwards compatibility purposes so that the value of `sample_rate_key` is
 /// consistent after the internal implementation of the Sample class was modified to work in terms
 /// of percentages
 #[derive(Clone, Debug)]
@@ -42,10 +53,12 @@ pub enum SampleMode {
 }
 
 impl SampleMode {
+    #[must_use]
     pub const fn new_rate(rate: u64) -> Self {
         Self::Rate { rate }
     }
 
+    #[must_use]
     pub fn new_ratio(ratio: f64) -> Self {
         Self::Ratio {
             ratio,
@@ -185,13 +198,26 @@ pub struct Sample {
     name: String,
     static_mode: SampleMode,
     key_source: SampleKeySource,
+    max_state_bytes: usize,
+    exclude: Option<Condition>,
+    rate_key: OptionalValuePath,
+    include_group_tag: bool,
+}
+
+/// Mutable sampling history retained by one inline execution.
+#[derive(Clone)]
+pub struct SampleState {
     next_group_state: GroupState,
     group_states: LruCache<Option<String>, GroupState>,
     group_state_bytes: usize,
-    max_state_bytes: usize,
-    exclude: Option<Condition>,
-    sample_rate_key: OptionalValuePath,
-    include_group_tag: bool,
+}
+
+impl SampleState {
+    #[cfg(test)]
+    #[must_use]
+    pub const fn retained_state_bytes(&self) -> usize {
+        self.group_state_bytes
+    }
 }
 
 impl Sample {
@@ -199,7 +225,8 @@ impl Sample {
     // `transforms-sample`.
     #![allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         name: String,
         static_mode: SampleMode,
         key_field: Option<String>,
@@ -224,7 +251,8 @@ impl Sample {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_dynamic(
+    #[must_use]
+    pub const fn new_with_dynamic(
         name: String,
         static_mode: SampleMode,
         fields: DynamicSampleFields,
@@ -245,7 +273,7 @@ impl Sample {
         )
     }
 
-    fn new_with_source(
+    const fn new_with_source(
         name: String,
         static_mode: SampleMode,
         key_source: SampleKeySource,
@@ -254,20 +282,13 @@ impl Sample {
         sample_rate_key: OptionalValuePath,
         include_group_tag: bool,
     ) -> Self {
-        let next_group_state = GroupState {
-            static_state: static_mode.new_state(),
-            dynamic_event_counter: 0,
-        };
         Self {
             name,
             static_mode,
             key_source,
-            next_group_state,
-            group_states: LruCache::unbounded(),
-            group_state_bytes: 0,
             max_state_bytes,
             exclude,
-            sample_rate_key,
+            rate_key: sample_rate_key,
             include_group_tag,
         }
     }
@@ -278,38 +299,38 @@ impl Sample {
     /// A group whose entry alone exceeds the limit is sampled but not retained, so each of its
     /// events is admitted like a new group.
     fn sample_group(
-        &mut self,
+        &self,
+        state: &mut SampleState,
         group_by_key: Option<String>,
         sample: impl FnOnce(&mut GroupState) -> bool,
     ) -> bool {
-        if let Some(state) = self.group_states.get_mut(&group_by_key) {
+        if let Some(state) = state.group_states.get_mut(&group_by_key) {
             return sample(state);
         }
 
-        let mut state = self.next_group_state.take_next();
-        let should_sample = sample(&mut state);
+        let mut group_state = state.next_group_state.take_next();
+        let should_sample = sample(&mut group_state);
 
         let entry_bytes = group_state_entry_bytes(&group_by_key);
         if entry_bytes <= self.max_state_bytes {
-            while self.group_state_bytes + entry_bytes > self.max_state_bytes {
-                let Some((evicted_key, _)) = self.group_states.pop_lru() else {
+            while state.group_state_bytes + entry_bytes > self.max_state_bytes {
+                let Some((evicted_key, _)) = state.group_states.pop_lru() else {
                     break;
                 };
-                self.group_state_bytes -= group_state_entry_bytes(&evicted_key);
+                state.group_state_bytes -= group_state_entry_bytes(&evicted_key);
             }
-            self.group_states.put(group_by_key, state);
-            self.group_state_bytes += entry_bytes;
+            state.group_states.put(group_by_key, group_state);
+            state.group_state_bytes += entry_bytes;
         }
 
         should_sample
     }
 
     #[cfg(test)]
-    pub const fn retained_state_bytes(&self) -> usize {
-        self.group_state_bytes
-    }
-
-    #[cfg(test)]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Preserve existing numeric conversion behavior. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     pub fn ratio(&self) -> f64 {
         match &self.static_mode {
             SampleMode::Rate { rate, .. } => 1.0f64 / *rate as f64,
@@ -317,13 +338,17 @@ impl Sample {
         }
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Preserve existing numeric conversion behavior. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     fn event_ratio(&self, event: &Event) -> Option<f64> {
         let ratio_field = match &self.key_source {
             SampleKeySource::Dynamic { fields, .. } => fields.ratio_field.as_ref()?,
             SampleKeySource::Static { .. } => return None,
         };
 
-        let value = self.get_event_value(event, ratio_field.as_str())?;
+        let value = Self::get_event_value(event, ratio_field.as_str())?;
 
         let ratio = match value {
             Value::Integer(value) => *value as f64,
@@ -342,7 +367,7 @@ impl Sample {
             SampleKeySource::Static { .. } => return None,
         };
 
-        let value = self.get_event_value(event, rate_field.as_str())?;
+        let value = Self::get_event_value(event, rate_field.as_str())?;
 
         match value {
             Value::Integer(value) => u64::try_from(*value).ok().and_then(NonZeroU64::new),
@@ -352,7 +377,7 @@ impl Sample {
         }
     }
 
-    fn get_event_value<'a>(&self, event: &'a Event, path: &str) -> Option<&'a Value> {
+    fn get_event_value<'a>(event: &'a Event, path: &str) -> Option<&'a Value> {
         match event {
             Event::Log(event) => event.parse_path_and_get_value(path).ok().flatten(),
             Event::Trace(event) => event.parse_path_and_get_value(path).ok().flatten(),
@@ -375,11 +400,11 @@ impl Sample {
             Event::Metric(_) => panic!("component can never receive metric events"),
         }
         .map_err(|error| {
-            emit!(TemplateRenderingError {
+            emit(TemplateRenderingError {
                 error,
                 field: Some("group_by"),
                 drop_event: false,
-            })
+            });
         })
         .ok()
     }
@@ -390,21 +415,33 @@ impl Sample {
             SampleKeySource::Dynamic { .. } => return None,
         };
 
-        self.get_event_value(event, key_field)
+        Self::get_event_value(event, key_field)
     }
 }
 
-impl FunctionTransform for Sample {
-    fn transform(&mut self, output: &mut OutputBuffer, event: Event) {
+impl StatefulTransform for Sample {
+    type State = SampleState;
+
+    fn new_state(&self) -> SampleState {
+        SampleState {
+            next_group_state: GroupState {
+                static_state: self.static_mode.new_state(),
+                dynamic_event_counter: 0,
+            },
+            group_states: LruCache::unbounded(),
+            group_state_bytes: 0,
+        }
+    }
+
+    fn transform(&self, state: &mut SampleState, event: Event, output: &mut TransformOutputsBuf) {
         let mut event = {
             if let Some(condition) = self.exclude.as_ref() {
                 let (result, event) = condition.check(event);
                 if result {
-                    output.push(event);
+                    output.push(None, event);
                     return;
-                } else {
-                    event
                 }
+                event
             } else {
                 event
             }
@@ -420,22 +457,22 @@ impl FunctionTransform for Sample {
                 .hash_within_ratio(value.to_string_lossy().as_bytes())
         });
         let event_sample_mode = self.event_sample_mode(&event);
-        let sample_rate = event_sample_mode
-            .as_ref()
-            .map(EventSampleMode::sample_rate_label)
-            .unwrap_or_else(|| self.static_mode.to_string());
+        let sample_rate = event_sample_mode.as_ref().map_or_else(
+            || self.static_mode.to_string(),
+            EventSampleMode::sample_rate_label,
+        );
 
-        let should_sample =
-            self.sample_group(group_by_key, |group_state| match event_sample_mode {
-                Some(mode) => mode.sample(&mut group_state.dynamic_event_counter),
-                None => {
-                    let threshold_exceeded = group_state.static_state.sample();
-                    static_key_sample.unwrap_or(threshold_exceeded)
-                }
-            });
+        let should_sample = self.sample_group(state, group_by_key, |group_state| {
+            if let Some(mode) = event_sample_mode {
+                mode.sample(&mut group_state.dynamic_event_counter)
+            } else {
+                let threshold_exceeded = group_state.static_state.sample();
+                static_key_sample.unwrap_or(threshold_exceeded)
+            }
+        });
 
         if should_sample {
-            if let Some(path) = &self.sample_rate_key.path {
+            if let Some(path) = &self.rate_key.path {
                 match event {
                     Event::Log(ref mut event) => {
                         event.namespace().insert_source_metadata(
@@ -450,11 +487,11 @@ impl FunctionTransform for Sample {
                         event.insert(&OwnedTargetPath::event(path.clone()), sample_rate);
                     }
                     Event::Metric(_) => panic!("component can never receive metric events"),
-                };
+                }
             }
-            output.push(event);
+            output.push(None, event);
         } else {
-            emit!(SampleEventDiscarded {
+            emit(SampleEventDiscarded {
                 group: discarded_group,
                 include_group_tag: self.include_group_tag,
             });

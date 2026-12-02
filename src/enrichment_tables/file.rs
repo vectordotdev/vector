@@ -178,11 +178,12 @@ impl FileConfig {
     }
 
     /// Load the configured file into memory. Required to create a new file enrichment table.
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(
-        clippy::missing_errors_doc,
-        reason = "Audit and document the existing error contracts separately from lint enforcement."
-    )]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened or read, a row is not valid CSV or has a
+    /// different number of fields than the others, a column's configured schema type is invalid
+    /// or a value cannot be converted to it, or the file's modification time cannot be read.
     pub fn load_file(&self, timezone: TimeZone) -> crate::Result<FileData> {
         let Encoding::Csv {
             include_headers,
@@ -238,6 +239,10 @@ impl FileConfig {
 }
 
 impl EnrichmentTableConfig for FileConfig {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Preserve the async trait interface and when its body runs"
+    )]
     async fn build(
         &self,
         globals: &crate::config::GlobalOptions,
@@ -262,6 +267,9 @@ pub struct FileData {
     pub modified: SystemTime,
 }
 
+/// Maps a hash of the indexed field values to the matching row numbers.
+type FieldIndex = HashMap<u64, Vec<usize>, hash_hasher::HashBuildHasher>;
+
 /// A struct that implements [`vector_lib::enrichment::Table`] to handle loading enrichment data from a CSV file.
 #[derive(Clone)]
 pub struct File {
@@ -269,11 +277,7 @@ pub struct File {
     last_modified: SystemTime,
     data: Vec<Vec<Value>>,
     headers: Vec<String>,
-    indexes: Vec<(
-        Case,
-        Vec<usize>,
-        HashMap<u64, Vec<usize>, hash_hasher::HashBuildHasher>,
-    )>,
+    indexes: Vec<(Case, Vec<usize>, FieldIndex)>,
 }
 
 impl File {
@@ -406,11 +410,7 @@ impl File {
     /// the index of the row in the data.
     ///
     /// Ensure fields that are searched via a comparison are not included in the index!
-    fn index_data(
-        &self,
-        fieldidx: &[usize],
-        case: Case,
-    ) -> Result<HashMap<u64, Vec<usize>, hash_hasher::HashBuildHasher>, Error> {
+    fn index_data(&self, fieldidx: &[usize], case: Case) -> Result<FieldIndex, Error> {
         let mut index = HashMap::with_capacity_and_hasher(
             self.data.len(),
             hash_hasher::HashBuildHasher::default(),
@@ -657,11 +657,11 @@ impl Table for File {
             .collect::<Vec<_>>()
     }
 
-    /// Checks the modified timestamp of the data file to see if data has changed.
+    /// Checks whether the modified timestamp of the data file differs from the one at load time.
     fn needs_reload(&self) -> bool {
         matches!(fs::metadata(&self.config.file.path)
             .and_then(|metadata| metadata.modified()),
-            Ok(modified) if modified > self.last_modified)
+            Ok(modified) if modified != self.last_modified)
     }
 }
 
@@ -678,9 +678,57 @@ impl std::fmt::Debug for File {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use chrono::{TimeZone, Timelike};
 
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::default_trait_access,
+        reason = "Keep inferred defaults where concrete type names need a separate import or API cleanup."
+    )]
+    fn needs_reload_on_mtime_change_in_either_direction() {
+        let dir = tempfile::tempdir().expect("Unable to create tempdir for enrichment table");
+        let path = dir.path().join("table.csv");
+        fs::write(&path, "a,1\nb,2").expect("Failed to write enrichment table");
+
+        let config = FileConfig {
+            file: FileSettings {
+                path: path.clone(),
+                encoding: Encoding::Csv {
+                    include_headers: false,
+                    delimiter: default_delimiter(),
+                },
+            },
+            schema: HashMap::new(),
+        };
+        let data = config
+            .load_file(Default::default())
+            .expect("Failed to parse csv");
+        let loaded = data.modified;
+        let table = File::new(config, data);
+        assert!(!table.needs_reload());
+
+        let set_mtime = |time: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(time))
+                .expect("Failed to set mtime");
+        };
+
+        // wall clock stepped backwards before the file was rewritten
+        set_mtime(loaded - Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded + Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded);
+        assert!(!table.needs_reload());
+    }
 
     #[test]
     // https://github.com/vectordotdev/vector/issues/23659
