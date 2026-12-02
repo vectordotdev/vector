@@ -107,7 +107,7 @@ thread_local! {
     static BUFFER_CACHE: RefCell<Option<ThreadLocalBufferCache>> = const { RefCell::new(None) };
 }
 
-static DROP_TRACKING_ENABLED: AtomicBool = AtomicBool::new(true);
+static DROP_TRACKING_ENABLED: AtomicBool = AtomicBool::new(false);
 
 static TRACKER_GENERATION: AtomicU64 = AtomicU64::new(1);
 

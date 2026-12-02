@@ -110,7 +110,7 @@ impl Default for DropTrackingOptions {
 }
 
 const fn default_drop_tracking_enabled() -> bool {
-    true
+    false
 }
 
 const fn default_drop_resolution_secs() -> u64 {

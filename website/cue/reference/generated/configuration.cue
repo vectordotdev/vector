@@ -1216,7 +1216,7 @@ generated: configuration: {
 				drop_tracking: {
 					type: object: options: {
 						enabled: {
-							type: bool: default: true
+							type: bool: default: false
 							description: "Whether internal component event drop tracking is enabled."
 							required:    false
 						}
