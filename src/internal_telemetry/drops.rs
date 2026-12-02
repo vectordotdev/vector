@@ -592,7 +592,7 @@ mod tests {
 
     /// Emits a single unintentional drop event attributed to `component_id` under a
     /// `ComponentContextLayer` so the drop hook can resolve the component.
-    fn emit_unintentional_drop(component_id: &str, count: u64) {
+    fn emit_unintentional_drop(component_id: &str, count: usize) {
         use vector_common::internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit};
 
         let subscriber = tracing_subscriber::registry().with(ComponentContextLayer);
@@ -627,7 +627,7 @@ mod tests {
         let snap_reloaded = snapshot(Some("reload_reconfig"));
         assert_eq!(snap_reloaded.resolution_secs, 30);
         assert_eq!(snap_reloaded.retention_secs, 300);
-        assert!(snap_reloaded.components.is_empty());
+        assert_eq!(snap_reloaded.components.len(), 0);
 
         emit_unintentional_drop("reload_reconfig", 7);
 
@@ -647,18 +647,18 @@ mod tests {
         assert_eq!(snapshot(Some("toggle_component")).components.len(), 1);
 
         init(false, 60, 900);
-        assert!(snapshot(Some("toggle_component")).components.is_empty());
+        assert_eq!(snapshot(Some("toggle_component")).components.len(), 0);
 
         // Drops emitted while disabled are ignored.
         emit_unintentional_drop("toggle_component", 9);
-        assert!(snapshot(Some("toggle_component")).components.is_empty());
+        assert_eq!(snapshot(Some("toggle_component")).components.len(), 0);
 
         init(true, 15, 120);
 
         let snap = snapshot(Some("toggle_component"));
         assert_eq!(snap.resolution_secs, 15);
         assert_eq!(snap.retention_secs, 120);
-        assert!(snap.components.is_empty());
+        assert_eq!(snap.components.len(), 0);
 
         emit_unintentional_drop("toggle_component", 3);
 

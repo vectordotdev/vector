@@ -703,5 +703,5 @@ async fn all_tests(#[files("tests/data/adaptive-concurrency/*.yaml")] file_path:
     sleep(Duration::from_millis(1)).await;
     time::advance(Duration::from_millis(1)).await;
 
-    run_compare(input).await;
+    Box::pin(run_compare(input)).await;
 }
