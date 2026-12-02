@@ -685,6 +685,54 @@ mod tests {
         assert!(own.is_empty(), "forwarded own events: {own:?}");
     }
 
+    // A component spawned while no `internal_logs` source is running keeps its span across a
+    // reload that adds one, so the span's fields must have been captured regardless.
+    #[tokio::test]
+    #[serial]
+    async fn captures_span_fields_created_before_source_started() {
+        trace::init(false, false, "info", 10, None);
+        trace::reset_early_buffer();
+        trace::stop_early_buffering();
+
+        let span = error_span!(
+            "source",
+            component_kind = "source",
+            component_id = "foo",
+            component_type = "file",
+        );
+
+        let (tx, rx) = SourceSender::new_test();
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Info),
+            ..Default::default()
+        };
+        let source = config
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(source);
+        sleep(Duration::from_millis(1)).await;
+
+        let test_id: u8 = rand::random();
+        {
+            let _enter = span.enter();
+            error!(message = "In pre-existing span.", %test_id);
+        }
+
+        sleep(Duration::from_millis(50)).await;
+        let test_id = Value::from(test_id.to_string());
+        let events: Vec<_> = collect_ready(rx)
+            .into_iter()
+            .filter(|event| event.as_log().get(event_path!("test_id")) == Some(&test_id))
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        let log = events[0].as_log();
+        assert_eq!(log["vector.component_id"], "foo".into());
+        assert_eq!(log["vector.component_kind"], "source".into());
+        assert_eq!(log["vector.component_type"], "file".into());
+    }
+
     // Register a span field through the same macro downstream crates would use, then verify
     // that emitting a log inside a span carrying that field captures it onto the log event.
     // This is the regression check for `register_extra_span_field!` extending the
