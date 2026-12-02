@@ -554,6 +554,8 @@ criterion = { workspace = true, features = ["html_reports", "async_tokio"] }
 warp = { version = "0.4.3", default-features = false, features = ["server", "test"] }
 # `form` and `query` build requests in tests; production code does not use them.
 reqwest = { workspace = true, features = ["form", "query"] }
+# Raw HTTP/2 client so gRPC source tests can observe GOAWAY frames.
+h2 = { version = "0.4.11", default-features = false }
 itertools.workspace = true
 libc.workspace = true
 proptest.workspace = true
