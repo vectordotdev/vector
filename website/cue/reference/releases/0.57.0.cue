@@ -454,7 +454,9 @@ releases: "0.57.0": {
 
 		[PR #1821](https://github.com/vectordotdev/vrl/pull/1821) by [@jacklongsd](https://github.com/jacklongsd)
 
-		#### Enhancements
+		<a id="enhancements" aria-hidden="true"></a>
+
+		#### Performance Improvements
 
 		- Improved performance of `parse_regex` and `parse_regex_all` by pre-computing capture group names and indices at compile time, replacing name-based hash lookups with direct index-based access at runtime.
 

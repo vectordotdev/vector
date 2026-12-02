@@ -213,7 +213,9 @@ releases: "0.60.0": {
 	vrl_changelog: #"""
 		### [0.37.0 (2026-10-19)](https://github.com/vectordotdev/vrl/releases/tag/v0.37.0)
 		
-		#### Enhancements
+		<a id="enhancements" aria-hidden="true"></a>
+
+		#### Performance Improvements
 		
 		- Avoid allocating lookup paths for each event and metadata field read.
 		

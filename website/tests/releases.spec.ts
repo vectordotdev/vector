@@ -83,7 +83,7 @@ for (const width of [1280, 390]) {
   });
 }
 
-test("0.59 VRL changelog links to the inline migration and groups performance changes", async ({ page }) => {
+test("0.59 VRL changelog links to the inline migration", async ({ page }) => {
   await page.goto("/releases/0.59.0/");
   const changelog = page.locator(".vrl-changelog");
   const attribution = page.getByRole("link", { name: "#1861", exact: true });
@@ -93,8 +93,6 @@ test("0.59 VRL changelog links to the inline migration and groups performance ch
 
   const enhancements = changelog.locator("#vrl-enhancements + ul");
   await expect(enhancements.getByRole("link", { name: "#1953", exact: true })).toBeVisible();
-  const performance = changelog.locator("#vrl-performance-improvements ~ ul:not(#vrl-fixes ~ ul)");
-  await expect(performance.locator('a[href*="/pull/"]')).toHaveText(["#1930", "#1932", "#1961", "#1951"]);
 
   await entry.getByRole("link", { name: "upgrade guide", exact: true }).click();
   await expect(page).toHaveURL("/releases/0.59.0/#vrl-array-element-type-constraints");
@@ -117,6 +115,37 @@ test("0.59 legacy upgrade guide links keep their destinations", async ({ page })
     await page.goto(oldGuide + fragment);
     await expect(page).toHaveURL("/releases/0.59.0/" + target);
     await expect(page.locator(target)).toBeInViewport();
+  }
+});
+
+for (const { version, pulls } of [
+  { version: "0.56.0", pulls: [1773, 1775] },
+  { version: "0.57.0", pulls: [1811, 1784, 1798] },
+  { version: "0.59.0", pulls: [1930, 1932, 1961, 1951] },
+  { version: "0.60.0", pulls: [1987, 1984] },
+  { version: "0.61.0", pulls: [2002] },
+  { version: "0.63.0", pulls: [2044] }
+]) {
+  test("VRL performance improvements match upstream for " + version, async ({ page }) => {
+    await page.goto("/releases/" + version + "/#vrl-performance-improvements");
+    const changelog = page.locator(".vrl-changelog");
+    await expect(changelog.locator("#vrl-performance-improvements")).toBeInViewport();
+    const entries = changelog.locator(
+      "#vrl-performance-improvements ~ ul:not(#vrl-performance-improvements ~ h4 ~ ul)"
+    );
+    await expect(entries.locator(".vrl-changelog-entry")).toHaveCount(pulls.length);
+    const links = await entries
+      .locator('a[href*="/pull/"]')
+      .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
+    expect(links).toEqual(pulls.map((pr) => "https://github.com/vectordotdev/vrl/pull/" + pr));
+  });
+}
+
+test("former VRL enhancements links land on the performance section", async ({ page }) => {
+  for (const version of ["0.57.0", "0.60.0"]) {
+    await page.goto("/releases/" + version + "/#vrl-enhancements");
+    await expect(page.locator("#vrl-enhancements")).toHaveCount(1);
+    await expect(page.locator("#vrl-performance-improvements")).toBeInViewport();
   }
 });
 
