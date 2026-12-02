@@ -343,7 +343,7 @@ impl FileWatcher {
     /// Returns true if an incomplete line is currently buffered awaiting its delimiter.
     #[inline]
     pub fn has_buffered_data(&self) -> bool {
-        !self.buf.is_empty()
+        !self.line_state.is_empty()
     }
 
     /// Returns the number of bytes that were not read.

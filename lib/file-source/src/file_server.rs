@@ -811,9 +811,10 @@ mod tests {
             path.exists(),
             "file must not be deleted immediately after discarding an oversized line"
         );
-        assert!(
-            emitter.line_too_long.load(Ordering::Relaxed) >= 1,
-            "FileLineTooLong must be emitted even when no normal line follows"
+        assert_eq!(
+            emitter.line_too_long.load(Ordering::Relaxed),
+            1,
+            "FileLineTooLong must be emitted exactly once even when no normal line follows"
         );
 
         writer.write_all(b"ok\n").unwrap();
