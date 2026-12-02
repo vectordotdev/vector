@@ -1913,6 +1913,66 @@ where
                                 }
                                 replacement.take_reader_restarted();
                             }
+
+                            let old_reader_is_idle = new_key != old_key
+                                && fp_map.get(&old_key).is_some_and(FileWatcher::is_idle);
+                            let relocated_old_path = if old_reader_is_idle {
+                                let root = fp_map
+                                    .get(&old_key)
+                                    .and_then(FileWatcher::rename_search_root);
+                                if let Some(root) = root {
+                                    let event_identities = match notify_wakeup.named_paths() {
+                                        Some(paths) => Some(identify_event_paths(paths).await),
+                                        None => None,
+                                    };
+                                    let tree_identities = identify_paths_in_tree(&root).await;
+                                    let search = fp_map.get(&old_key).map(|watcher| {
+                                        watcher.find_renamed_path_with_identities(
+                                            event_identities.as_ref(),
+                                            Some(&tree_identities),
+                                        )
+                                    });
+                                    match search {
+                                        Some(search) => search.await,
+                                        None => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(relocated_old_path) = relocated_old_path
+                                && self.paths_provider.is_included(&relocated_old_path)
+                                    == Some(false)
+                            {
+                                let updated = match fp_map.get_mut(&old_key) {
+                                    Some(watcher) => {
+                                        watcher
+                                            .update_path_if_same_identity(relocated_old_path)
+                                            .await
+                                    }
+                                    None => continue,
+                                };
+                                if let Err(error) = updated {
+                                    self.emitter.emit_file_watch_error(&path, error);
+                                } else {
+                                    fp_map
+                                        .get_mut(&old_key)
+                                        .expect("relocated reader exists")
+                                        .mark_path_outside_glob();
+                                    replacement.mark_found();
+                                    checkpoints.register_reader(
+                                        Some(new_key),
+                                        replacement.generation(),
+                                        replacement.get_file_position(),
+                                    );
+                                    fp_map.insert(new_key, replacement);
+                                    tracked_path_index.paths_changed();
+                                    continue;
+                                }
+                            }
+
                             let old = fp_map.get_mut(&old_key).expect("replacement owner exists");
                             checkpoints.replace_reader(
                                 ReaderCheckpoint {
