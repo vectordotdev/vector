@@ -19,7 +19,8 @@ else
     export RUST_TARGET ?= "x86_64-unknown-linux-gnu"
     export DNSTAP_BENCHES := dnstap-benches
 endif
-export FEATURES ?=
+FEATURES ?=
+VDEV_FEATURE_ARGS = $(if $(strip $(FEATURES)),--features "$(FEATURES)")
 
 # When COVERAGE=true, swap cargo-nextest for cargo-llvm-cov so test targets collect
 # coverage data. Run `make coverage-report` afterwards to emit the lcov file.
@@ -36,12 +37,6 @@ export SCOPE ?=
 export CARGO_BENCH_FLAGS ?=
 # override this to put criterion output elsewhere
 export CRITERION_HOME ?= $(mkfile_dir)target/criterion
-# Override to false to disable autospawning services on integration tests.
-export AUTOSPAWN ?= true
-# Override to control if services are turned off after integration tests.
-export AUTODESPAWN ?= ${AUTOSPAWN}
-# Override autoinstalling of tools. (Eg `cargo install`)
-export AUTOINSTALL ?= false
 # Override to true for a bit more log output in your environment building (more coming!)
 export VERBOSE ?= false
 # Override the container tool. Tries docker first and then tries podman.
@@ -52,6 +47,14 @@ export CURRENT_DIR = $(shell pwd)
 # Preserve any caller-supplied VDEV (e.g. CI exports the pinned prebuilt binary
 # via .github/actions/setup; falling back to `cargo vdev` recompiles vdev).
 VDEV ?= cargo vdev
+
+# Comma-separated `cargo deny` lints to allow; all other warnings are errors. Set empty to allow none.
+DENY_ALLOW ?= duplicate,source-not-allowed
+
+# Cargo writes artifacts to CARGO_TARGET_DIR when it is set, so recipes that run
+# a freshly built binary have to resolve the same directory rather than assume
+# `target` — otherwise they silently execute a stale binary from a previous build.
+CARGO_TARGET_DIR ?= target
 
 # Set dummy AWS credentials if not present - used for AWS and ES integration tests
 export AWS_ACCESS_KEY_ID ?= "dummy"
@@ -130,23 +133,22 @@ ifeq ($(shell command -v cargo >/dev/null || echo not-found), not-found)
 endif
 
 ##@ Cross Compiling
-.PHONY: cross-enable
-cross-enable: cargo-install-cross
-
 .PHONY: CARGO_HANDLES_FRESHNESS
 CARGO_HANDLES_FRESHNESS:
 	${EMPTY}
 
 # Pinned digests for ghcr.io/cross-rs/<target>:edge.
-# Refresh with: crane digest ghcr.io/cross-rs/<target>:edge
+# Keep the GNU pins on their existing target sysroots. The Ubuntu 24.04
+# upstream GNU images raise the minimum glibc required by built binaries.
+# Refresh musl pins with: crane digest ghcr.io/cross-rs/<target>:edge
 CROSS_DIGEST_x86_64-unknown-linux-gnu       := sha256:13f7a68e55cb05a19e840bce65834fc785dc069e0c2218d12b8fdb8f8a1519d5
 CROSS_DIGEST_aarch64-unknown-linux-gnu      := sha256:3bf094d22fc4f73c9bdce45ddd7a8bbae349efdbd51b4d4b5ee1bedd8454466b
-CROSS_DIGEST_x86_64-unknown-linux-musl      := sha256:c59deede3efcd7cb6f6a57641241ba1c63cfe35b7965be09a851242b4209639d
-CROSS_DIGEST_aarch64-unknown-linux-musl     := sha256:dad492e0f040c6e712d4be9b970c9de5f3b8ef9cde6b9a2b437d56d1dabeb808
+CROSS_DIGEST_x86_64-unknown-linux-musl      := sha256:793f4e51a12e5cf2513000b16c39c0665cc9c1db23d82ddf2e4cf3e6a3a86376
+CROSS_DIGEST_aarch64-unknown-linux-musl     := sha256:f5078e4b9f09da5db33152452498b44a25623a2fa756a91ada0a739466226e69
 CROSS_DIGEST_armv7-unknown-linux-gnueabihf  := sha256:73294ebb06e077e49bbbecfe8f17507e9e0b733a2a1ba23056abcd9c0ba617c9
-CROSS_DIGEST_armv7-unknown-linux-musleabihf := sha256:49bdc9a4cf2f1bcb385389c85be8f43c4399fa6d6fe22883702ef13eb921e443
+CROSS_DIGEST_armv7-unknown-linux-musleabihf := sha256:b55c6fed6ea897f76714b6161c7bed01e4d78d2e03c2d4cb4476ae26f1414491
 CROSS_DIGEST_arm-unknown-linux-gnueabi      := sha256:0c70b0e54724bd599dff00a2888f8ea176a5b6c85af47aad9ad25296f63e2967
-CROSS_DIGEST_arm-unknown-linux-musleabi     := sha256:0ca8f4afcc29fb5964aa63e482452e8869311a610c5868f22ded400c4e483328
+CROSS_DIGEST_arm-unknown-linux-musleabi     := sha256:d5778490622137542818dc382f88a11252b794c06312457bd29d2f1d6f9e67fa
 
 # GNU Make < 3.82 pattern matching priority depends on the definition order
 # so cross-image-% must be defined before cross-%
@@ -173,7 +175,7 @@ cross-%: export COMMAND ?=$(word 1,${PAIR})
 cross-%: export TRIPLE ?=$(subst ${SPACE},-,$(wordlist 2,99,${PAIR}))
 cross-%: export PROFILE ?= release
 cross-%: export CFLAGS += -g0 -O3
-cross-%: cargo-install-cross
+cross-%:
 	$(MAKE) -k cross-image-${TRIPLE}
 	cross ${COMMAND} \
 		$(if $(findstring release,$(PROFILE)),--release,) \
@@ -193,7 +195,7 @@ target/%/vector: CARGO_HANDLES_FRESHNESS
 		--no-default-features \
 		--features target-${TRIPLE}
 else
-target/%/vector: cargo-install-cross CARGO_HANDLES_FRESHNESS
+target/%/vector: CARGO_HANDLES_FRESHNESS
 	$(MAKE) -k cross-image-${TRIPLE}
 	cross build \
 		$(if $(findstring release,$(PROFILE)),--release,) \
@@ -251,9 +253,6 @@ test: ## Run the unit test suite
 test-docs: ## Run the docs test suite
 	cargo test --doc --workspace --no-fail-fast $(if $(FEATURES),--no-default-features --features "$(FEATURES)") ${SCOPE}
 
-.PHONY: test-all
-test-all: test test-docs test-behavior test-integration test-component-validation ## Runs all tests: unit, docs, behavioral, integration, and component validation.
-
 .PHONY: test-x86_64-unknown-linux-gnu
 test-x86_64-unknown-linux-gnu: cross-test-x86_64-unknown-linux-gnu ## Runs unit tests on the x86_64-unknown-linux-gnu triple
 	${EMPTY}
@@ -275,16 +274,6 @@ test-behavior-%: ## Runs behavioral test for a given category
 test-behavior: ## Runs all behavioral tests
 test-behavior: test-behavior-transforms test-behavior-formats test-behavior-config
 
-.PHONY: test-integration
-test-integration: ## Runs all integration tests
-test-integration: test-integration-amqp test-integration-appsignal test-integration-aws test-integration-axiom test-integration-azure test-integration-chronicle test-integration-clickhouse
-test-integration: test-integration-databend test-integration-docker-logs test-integration-elasticsearch
-test-integration: test-integration-eventstoredb test-integration-fluent test-integration-gcp test-integration-greptimedb test-integration-humio test-integration-http-client test-integration-influxdb
-test-integration: test-integration-kafka test-integration-logstash test-integration-loki test-integration-mongodb test-integration-nats
-test-integration: test-integration-nginx test-integration-opentelemetry test-integration-postgres test-integration-prometheus test-integration-pulsar
-test-integration: test-integration-redis test-integration-splunk test-integration-dnstap test-integration-datadog-agent test-integration-datadog-logs test-integration-e2e-datadog-logs test-integration-e2e-opentelemetry-logs
-test-integration: test-integration-datadog-traces test-integration-shutdown
-
 .PHONY: test-integration-windows-event-log
 test-integration-windows-event-log: ## Runs Windows Event Log integration tests (Windows only)
 ifeq ($(OS),Windows_NT)
@@ -293,18 +282,9 @@ else
 	@echo "Skipping windows-event-log integration tests (Windows only)"
 endif
 
-test-integration-%-cleanup:
-	$(VDEV) --verbose integration stop $*
-
-test-integration-%:
-	$(VDEV) --verbose integration test $*
-ifeq ($(AUTODESPAWN), true)
-	make test-integration-$*-cleanup
-endif
-
 .PHONY: test-e2e-kubernetes
 test-e2e-kubernetes: ## Runs Kubernetes E2E tests
-	RUST_VERSION=${RUST_VERSION} scripts/test-e2e-kubernetes.sh
+	$(VDEV) e2e kubernetes
 
 .PHONY: test-cli
 test-cli: ## Runs cli tests
@@ -320,7 +300,8 @@ test-component-validation: ## Runs component validation tests
 
 .PHONY: coverage-report
 coverage-report: ## Generate lcov report after running tests with COVERAGE=true (outputs lcov.info)
-	cargo llvm-cov report --lcov --output-path lcov.info
+	# Report every workspace package, not only Vector's non-virtual root package.
+	cargo llvm-cov report --package '*' --lcov --output-path lcov.info
 
 ##@ Benching
 
@@ -365,25 +346,33 @@ bench-all: bench-remap-functions
 
 .PHONY: check
 check: ## Run prerequisite code checks
-	$(VDEV) check rust
+	$(VDEV) check rust $(VDEV_FEATURE_ARGS)
 
 .PHONY: check-all
 check-all: ## Check everything
 check-all: check-fmt check-clippy check-docs
 check-all: check-examples check-component-features
-check-all: check-scripts check-deny check-generated-docs check-licenses
+check-all: check-actionlint check-scripts check-deny check-generated-docs check-licenses
+
+.PHONY: check-changelog-fragments
+check-changelog-fragments: ## Validate changelog fragments added in this branch/PR
+	$(VDEV) check changelog-fragments
 
 .PHONY: check-component-features
 check-component-features: ## Check that all component features are setup properly
 	$(VDEV) check component-features
 
 .PHONY: check-clippy
-check-clippy: ## Check code with Clippy
-	$(VDEV) check rust
+check-clippy: ## Check code with Clippy; when set, FEATURES is the exact feature set
+	$(VDEV) check rust $(VDEV_FEATURE_ARGS)
 
 .PHONY: check-docs
 check-docs: generate-vrl-docs ## Check that all /docs file are valid - vrl docs due to remap.functions.* references
 	$(VDEV) check docs
+
+.PHONY: check-actionlint
+check-actionlint: ## Check GitHub Actions workflows
+	actionlint
 
 .PHONY: check-fmt
 check-fmt: ## Check that all files are formatted properly
@@ -429,24 +418,20 @@ check-scripts: ## Check that scripts do not have common mistakes
 
 .PHONY: check-deny
 check-deny: ## Check advisories licenses and sources for crate dependencies
-	$(VDEV) check deny
+	$(VDEV) check deny --allow '$(DENY_ALLOW)'
 
 .PHONY: check-deny-licenses
 check-deny-licenses: ## Check licenses for crate dependencies
-	$(VDEV) check deny --licenses-only
+	$(VDEV) check deny --licenses-only --allow '$(DENY_ALLOW)'
 
 .PHONY: check-events
 check-events: ## Check that events satisfy patterns set in https://github.com/vectordotdev/vector/blob/master/rfcs/2020-03-17-2064-event-driven-observability.md
 	$(VDEV) check events
 
 .PHONY: check-generated-docs
-check-generated-docs: generate-docs ## Checks that the machine-generated component Cue docs are up-to-date.
+check-generated-docs: generate-docs ## Checks that machine-generated component docs and examples are up-to-date.
 	$(VDEV) check generated-docs
-
-##@ Rustdoc
-build-rustdoc: ## Build Vector's Rustdocs
-	# This command is mostly intended for use by the build process in vectordotdev/vector-rustdoc
-	cargo doc --no-deps --workspace
+	$(VDEV) check component-examples
 
 ##@ Packaging (forwarded to Makefile.packaging)
 
@@ -469,10 +454,6 @@ release-docker: ## Release to Docker Hub
 .PHONY: release-github
 release-github: ## Release to GitHub
 	@$(VDEV) release github
-
-.PHONY: release-homebrew
-release-homebrew: ## Release to vectordotdev Homebrew tap
-	@$(VDEV) release homebrew --vector-version $(VECTOR_VERSION)
 
 .PHONY: release-prepare
 release-prepare: ## Prepares the release with metadata and highlights
@@ -503,13 +484,13 @@ clean: ## Clean everything
 	cargo clean
 
 .PHONY: generate-kubernetes-manifests
-generate-kubernetes-manifests: ## Generate Kubernetes manifests from latest Helm chart
-	$(VDEV) build manifests
+generate-kubernetes-manifests: ## Generate Kubernetes manifests from the latest (or CHART_VERSION) Helm chart
+	$(VDEV) build manifests $(if $(CHART_VERSION),--chart-version "$(CHART_VERSION)")
 
 .PHONY: generate-component-docs
 generate-component-docs: ## Generate per-component Cue docs from the configuration schema.
 	cargo build $(if $(findstring true,$(CI)),--quiet,)
-	target/debug/vector generate-schema > /tmp/vector-config-schema.json 2>/dev/null
+	$(CARGO_TARGET_DIR)/debug/vector generate-schema > /tmp/vector-config-schema.json 2>/dev/null
 	$(VDEV) build component-docs /tmp/vector-config-schema.json \
 		$(if $(findstring true,$(CI)),>/dev/null,)
 	./scripts/cue.sh fmt
@@ -530,25 +511,16 @@ generate-vector-vrl-docs: ## Generate VRL function documentation from Rust sourc
 generate-vrl-docs: ## Generate combined VRL function documentation for the website.
 	$(MAKE) -C website generate-vrl-docs
 
-.PHONY: generate-docs
-generate-docs: generate-component-docs generate-vector-vrl-docs generate-vrl-docs
+.PHONY: generate-example-configs
+generate-example-configs: generate-component-docs ## Generate committed component configuration examples.
+	$(MAKE) -C website config-examples
 
-.PHONY: signoff
-signoff: ## Signsoff all previous commits since branch creation
-	scripts/signoff.sh
+.PHONY: generate-docs
+generate-docs: generate-component-docs generate-vector-vrl-docs generate-vrl-docs generate-example-configs
 
 .PHONY: version
 version: ## Get the current Vector version
 	@$(VDEV) version
-
-.PHONY: git-hooks
-git-hooks: ## Add Vector-local git hooks for commit sign-off
-	@scripts/install-git-hooks.sh
-
-.PHONY: cargo-install-%
-cargo-install-%: override TOOL = $(@:cargo-install-%=%)
-cargo-install-%:
-	$(if $(findstring true,$(AUTOINSTALL)),cargo install ${TOOL} --quiet; cargo clean,)
 
 .PHONY: ci-generate-publish-metadata
 ci-generate-publish-metadata: ## Generates the necessary metadata required for building/publishing Vector.
@@ -556,7 +528,7 @@ ci-generate-publish-metadata: ## Generates the necessary metadata required for b
 
 .PHONY: clippy-fix
 clippy-fix:
-	$(VDEV) check rust --fix
+	$(VDEV) check rust $(VDEV_FEATURE_ARGS) --fix
 
 .PHONY: fmt
 fmt:
