@@ -1,18 +1,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    convert::{Infallible, TryFrom},
+    convert::TryFrom,
     io,
     iter::zip,
+    net::Ipv4Addr,
     time::Duration,
 };
 
 use bytes::Bytes;
-use hyper::{
-    Body, Request, Response, Server, StatusCode,
-    body::HttpBody as _,
-    service::{make_service_fn, service_fn},
-};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
 use tokio::{
+    net::TcpListener,
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
@@ -48,7 +49,7 @@ fn parse_unconfined(input: &str) -> UnconfinedTemplate {
     UnconfinedTemplate::try_from(input).unwrap()
 }
 
-type RetryReply = oneshot::Sender<Result<Response<Body>, io::Error>>;
+type RetryReply = oneshot::Sender<Result<Response<Full<Bytes>>, io::Error>>;
 
 fn retry_bulk_message(body: &[u8]) -> String {
     let mut lines = std::str::from_utf8(body).unwrap().lines();
@@ -110,11 +111,11 @@ async fn assert_retry_backpressure(
             let response = match failure {
                 0 => Ok(Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body(Body::empty())
+                    .body(Full::default())
                     .unwrap()),
                 1 => Ok(Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
-                    .body(Body::empty())
+                    .body(Full::default())
                     .unwrap()),
                 _ => Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
@@ -143,7 +144,9 @@ async fn assert_retry_backpressure(
             Err(oneshot::error::TryRecvError::Empty)
         );
         reply
-            .send(Ok(Response::new(Body::from(r#"{"errors":false}"#))))
+            .send(Ok(Response::new(Full::new(Bytes::from_static(
+                br#"{"errors":false}"#,
+            )))))
             .unwrap();
     }
     for reply in stalled {
@@ -165,25 +168,34 @@ async fn fixed_concurrency_bounds_pending_retries_across_endpoints() {
             let mut servers = JoinSet::new();
             let mut endpoints = Vec::new();
             for _ in 0..2 {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                endpoints.push(format!("http://{}", listener.local_addr().unwrap()));
                 let requests_tx = requests_tx.clone();
-                let service = make_service_fn(move |_| {
+                let service = service_fn(move |request: Request<Incoming>| {
                     let requests_tx = requests_tx.clone();
                     async move {
-                        Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
-                            let requests_tx = requests_tx.clone();
-                            async move {
-                                assert_eq!(request.uri().path(), "/_bulk");
-                                let body = request.into_body().collect().await.unwrap().to_bytes();
-                                let (reply, response) = oneshot::channel();
-                                requests_tx.send((body, reply)).unwrap();
-                                response.await.unwrap()
-                            }
-                        }))
+                        assert_eq!(request.uri().path(), "/_bulk");
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        let (reply, response) = oneshot::channel();
+                        requests_tx.send((body, reply)).unwrap();
+                        response.await.unwrap()
                     }
                 });
-                let server = Server::bind(&([127, 0, 0, 1], 0).into());
-                endpoints.push(format!("http://{}", server.local_addr()));
-                servers.spawn(async move { server.serve(service).await.unwrap() });
+                servers.spawn(async move {
+                    let mut connections = JoinSet::new();
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let service = service.clone();
+                        connections.spawn(async move {
+                            if let Err(error) = http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await
+                            {
+                                debug!(message = "Test Elasticsearch connection closed.", %error);
+                            }
+                        });
+                    }
+                });
             }
             drop(requests_tx);
 
