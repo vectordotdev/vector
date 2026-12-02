@@ -3,9 +3,11 @@ package metadata
 _schemaDefinitions: "vector::sources::util::grpc::GrpcKeepaliveConfig": object: options: {
 	max_connection_age_grace_secs: {
 		description: """
-			Extra time added to `max_connection_age_secs`.
+			How long in-flight requests may continue after the GOAWAY before the server closes the
+			connection.
 
-			This setting only applies when `max_connection_age_secs` is set.
+			When unset, the server waits for them to finish. This setting only applies when
+			`max_connection_age_secs` is set.
 			"""
 		required: false
 		type: uint: {

@@ -1,10 +1,26 @@
-use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use std::{
+    convert::Infallible,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 use vector_lib::internal_event::emit;
 
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use http::{Request, Response};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+    time::{Sleep, sleep},
+};
 use tonic::{
-    body::Body as TonicBody, server::NamedService, service::Routes, transport::server::Server,
+    body::Body as TonicBody,
+    server::NamedService,
+    service::Routes,
+    transport::server::{Connected, Server},
 };
 use tower::{Layer, Service};
 use tower_http::{
@@ -16,7 +32,7 @@ use tracing::Span;
 use crate::{
     internal_events::{GrpcServerRequestReceived, GrpcServerResponseSent},
     shutdown::{ShutdownSignal, ShutdownSignalToken},
-    tls::{MaybeTlsSettings, TlsAcceptorReloader},
+    tls::{MaybeTlsIncomingStream, MaybeTlsSettings, TlsAcceptorReloader},
 };
 use vector_lib::configurable::configurable_component;
 
@@ -40,9 +56,11 @@ pub struct GrpcKeepaliveConfig {
     #[configurable(metadata(docs::human_name = "Maximum Connection Age"))]
     pub max_connection_age_secs: Option<u64>,
 
-    /// Extra time added to `max_connection_age_secs`.
+    /// How long in-flight requests may continue after the GOAWAY before the server closes the
+    /// connection.
     ///
-    /// This setting only applies when `max_connection_age_secs` is set.
+    /// When unset, the server waits for them to finish. This setting only applies when
+    /// `max_connection_age_secs` is set.
     #[serde(default)]
     #[configurable(metadata(docs::examples = 30))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
@@ -54,23 +72,90 @@ impl GrpcKeepaliveConfig {
     fn server_builder(&self) -> Server {
         let server = Server::builder()
             .http2_max_header_list_size(vector_common::constants::HTTP2_MAX_HEADER_LIST_SIZE);
-        match self.max_connection_lifetime() {
-            // Grace is folded into the age: tonic skips the GOAWAY when its own grace is set.
-            Some(age) => server.max_connection_age(age),
+        match self.max_connection_age_secs {
+            Some(age) => server.max_connection_age(Duration::from_secs(age)),
             None => server,
         }
     }
 
-    fn max_connection_lifetime(&self) -> Option<Duration> {
-        self.max_connection_age_secs.map(|max_connection_age_secs| {
-            let age = Duration::from_secs(max_connection_age_secs);
-            let grace = self
-                .max_connection_age_grace_secs
-                .map(Duration::from_secs)
-                .unwrap_or_default();
+    fn close_after(&self) -> Option<Duration> {
+        let age = Duration::from_secs(self.max_connection_age_secs?);
+        let grace = Duration::from_secs(self.max_connection_age_grace_secs?);
+        Some(age.saturating_add(grace))
+    }
+}
 
-            age.checked_add(grace).unwrap_or(Duration::MAX)
-        })
+/// Closes the connection at age + grace, even if a stream such as a health `Watch` is still open
+/// after the GOAWAY.
+// ponytail: tonic's own `max_connection_age_grace` drops the connection without sending the
+// GOAWAY (grpc/grpc-rust#2905). Remove this and pass the grace to tonic once that is fixed.
+struct CloseAfterIo {
+    inner: MaybeTlsIncomingStream<TcpStream>,
+    deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl CloseAfterIo {
+    fn new(inner: MaybeTlsIncomingStream<TcpStream>, close_after: Option<Duration>) -> Self {
+        Self {
+            inner,
+            deadline: close_after.map(|after| Box::pin(sleep(after))),
+        }
+    }
+
+    fn is_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.deadline
+            .as_mut()
+            .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
+    }
+}
+
+impl AsyncRead for CloseAfterIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.is_expired(cx) {
+            // EOF makes hyper drop the connection.
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CloseAfterIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        // Also checked on writes: h2 stops reading while a write to a stalled peer is pending.
+        let this = self.get_mut();
+        if this.is_expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.is_expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl Connected for CloseAfterIo {
+    type ConnectInfo = <MaybeTlsIncomingStream<TcpStream> as Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.inner.connect_info()
     }
 }
 
@@ -102,7 +187,10 @@ where
     let span = Span::current();
     let (tx, rx) = tokio::sync::oneshot::channel::<ShutdownSignalToken>();
     let listener = tls_settings.bind_reloadable(&address, tls_reloader).await?;
-    let stream = listener.accept_stream();
+    let close_after = keepalive.close_after();
+    let stream = listener
+        .accept_stream()
+        .map(move |stream| stream.map(|io| CloseAfterIo::new(io, close_after)));
 
     info!(%address, "Building gRPC server.");
 
@@ -158,7 +246,10 @@ where
     let span = Span::current();
     let (tx, rx) = tokio::sync::oneshot::channel::<ShutdownSignalToken>();
     let listener = tls_settings.bind_reloadable(&address, tls_reloader).await?;
-    let stream = listener.accept_stream();
+    let close_after = keepalive.close_after();
+    let stream = listener
+        .accept_stream()
+        .map(move |stream| stream.map(|io| CloseAfterIo::new(io, close_after)));
 
     info!(%address, "Building gRPC server.");
 

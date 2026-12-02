@@ -298,6 +298,53 @@ mod test {
     }
 
     #[tokio::test]
+    async fn max_connection_age_grace_closes_open_stream() {
+        use tokio::time::{Duration, timeout};
+        use tonic::transport::Channel;
+        use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source: VectorConfig = toml::from_str(&format!(
+            "address = \"{addr}\"\n[keepalive]\nmax_connection_age_secs = 1\nmax_connection_age_grace_secs = 2"
+        ))
+        .unwrap();
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut watch = HealthClient::new(channel)
+            .watch(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(watch.message().await.unwrap().is_some());
+
+        // The GOAWAY at the age leaves the stream open; the grace then closes the connection.
+        assert!(
+            timeout(Duration::from_secs(2), watch.message())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_secs(3), watch.message())
+                .await
+                .expect("connection should close at age + grace")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn max_connection_age_sends_goaway_and_finishes_in_flight_request() {
         use bytes::Bytes;
         use tokio::{
