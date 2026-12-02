@@ -148,7 +148,12 @@ fn input_spans(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOccur
         }
     }
     for occurrences in spans.values_mut() {
-        occurrences.sort_by(|left, right| left.normalized.cmp(&right.normalized));
+        occurrences.sort_by(|left, right| {
+            left.legacy_untagged
+                .is_some()
+                .cmp(&right.legacy_untagged.is_some())
+                .then_with(|| left.normalized.cmp(&right.normalized))
+        });
     }
     spans
 }
@@ -816,5 +821,22 @@ mod tests {
         // Duplicate span fails.
         let duplicated = single_chunk_payload(vec![root, valid_child.clone(), valid_child]);
         assert_eq!(compare(&input, &duplicated).len(), 1);
+    }
+
+    #[test]
+    fn comparison_matches_fixed_occurrence_before_legacy_flexible() {
+        let untagged = span("frontend", 1, 10, 0);
+        let mut tagged = span("frontend", 1, 10, 0);
+        tagged
+            .meta
+            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
+        let input = single_chunk_payload(vec![untagged, tagged.clone()]);
+
+        // Legacy output keeps one untagged and one tagged occurrence.
+        assert_eq!(compare(&input, &input), Vec::<String>::new());
+
+        // Normalized output emits both with _dd.p.tid.
+        let normalized_output = single_chunk_payload(vec![tagged.clone(), tagged]);
+        assert_eq!(compare(&input, &normalized_output), Vec::<String>::new());
     }
 }
