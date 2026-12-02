@@ -4,7 +4,10 @@ use std::io;
 
 use bytes::Bytes;
 
-use super::encoder::HttpEncoder;
+use super::{
+    batch::{HttpBatch, HttpBatchItem},
+    encoder::HttpEncoder,
+};
 use crate::sinks::{http::sink::PartitionKey, prelude::*, util::http::HttpRequest};
 
 pub(super) struct HttpRequestBuilder {
@@ -12,9 +15,9 @@ pub(super) struct HttpRequestBuilder {
     pub(super) compression: Compression,
 }
 
-impl RequestBuilder<(PartitionKey, Vec<Event>)> for HttpRequestBuilder {
+impl RequestBuilder<(PartitionKey, HttpBatch)> for HttpRequestBuilder {
     type Metadata = PartitionKey;
-    type Events = Vec<Event>;
+    type Events = HttpBatch;
     type Encoder = HttpEncoder;
     type Payload = Bytes;
     type Request = HttpRequest<PartitionKey>;
@@ -30,16 +33,29 @@ impl RequestBuilder<(PartitionKey, Vec<Event>)> for HttpRequestBuilder {
 
     fn split_input(
         &self,
-        input: (PartitionKey, Vec<Event>),
+        input: (PartitionKey, HttpBatch),
     ) -> RequestParts<Self::Metadata, Self::Events> {
-        let (partition_key, mut events) = input;
+        let (partition_key, mut batch) = input;
 
-        let finalizers = events.take_finalizers();
-        let builder = RequestMetadataBuilder::from_events(&events);
+        // Events released at batch time are already accounted for.
+        let mut finalizers = std::mem::take(&mut batch.finalizers);
+        let mut event_bytes = batch.event_bytes;
+        for item in &mut batch.items {
+            if let HttpBatchItem::Event(event) = item {
+                finalizers.merge(event.take_finalizers());
+                event_bytes += event.size_of();
+            }
+        }
+        // The encoder supplies JSON sizes, including after any configured transformations.
+        let builder = RequestMetadataBuilder::new(
+            batch.len(),
+            event_bytes,
+            telemetry().create_request_count_byte_size(),
+        );
         RequestParts {
             metadata: partition_key,
             request_metadata_builder: builder,
-            events,
+            events: batch,
             finalizers,
         }
     }

@@ -1,6 +1,7 @@
 //! Unit tests for the `http` sink.
 
 use std::{
+    collections::BTreeMap,
     future::ready,
     sync::{Arc, atomic},
 };
@@ -21,13 +22,13 @@ use vector_lib::{
     finalization::AddBatchNotifier,
     metrics::Controller,
     serde::AsciiChar,
-    stream::batcher::limiter::ItemBatchSize as _,
+    stream::batcher::BatchConfig as _,
 };
 
 use vrl::event_path;
 
 use super::{
-    batch::HttpBatchSizer,
+    batch::{HttpBatch, HttpBatchConfig, HttpBatchItem},
     config::{HttpSinkConfig, validate_headers, validate_payload_wrapper},
     encoder::HttpEncoder,
 };
@@ -94,7 +95,7 @@ fn http_encode_event_text() {
 
     let mut output_buffer = vec![];
     let (encoded_size, _byte_size) = encoder
-        .encode_input(vec![event], &mut output_buffer)
+        .encode_input(HttpBatch::from_events([event]), &mut output_buffer)
         .unwrap();
 
     assert_eq!(output_buffer, Vec::from("hello world\n"));
@@ -127,7 +128,7 @@ fn http_encode_event_ndjson() {
 
     let mut output_buffer = vec![];
     encoder
-        .encode_input(vec![event], &mut output_buffer)
+        .encode_input(HttpBatch::from_events([event]), &mut output_buffer)
         .unwrap();
 
     let output = serde_json::from_slice::<ExpectedEvent>(&output_buffer[..]).unwrap();
@@ -151,15 +152,10 @@ fn http_native_json_batch_sizing_does_not_report_dropped_events() {
         "#};
     let config: HttpSinkConfig = serde_yaml::from_str(config).unwrap();
     let encoder = config.build_encoder().unwrap();
-    let sizer = HttpBatchSizer {
-        encoder: encoder.clone(),
-    };
     let expected = Event::Log(LogEvent::from("keep this event"));
     let mut event = expected.clone();
     let too_deep = (0..41).fold(Value::from("leaf"), |value, _| Value::Array(vec![value]));
     event.as_mut_log().insert(event_path!("bad"), too_deep);
-
-    assert_eq!(sizer.size(&event), event.size_of());
 
     let filtered_encoder = HttpEncoder::new(
         encoder.clone(),
@@ -167,9 +163,15 @@ fn http_native_json_batch_sizing_does_not_report_dropped_events() {
         String::new(),
         String::new(),
     );
+    let (_, (size, frame)) = http_batch_config(&filtered_encoder).item_fits_in_batch(&event);
+    assert_eq!(size, event.size_of());
+    assert!(frame.is_none());
     let mut output = Vec::new();
     filtered_encoder
-        .encode_input(vec![event.clone()], &mut output)
+        .encode_input(
+            prepare_http_batch(&filtered_encoder, vec![event.clone()]),
+            &mut output,
+        )
         .expect("excluding the deeply nested field should allow encoding");
     let decoded = NativeJsonDeserializerConfig::default()
         .build()
@@ -193,7 +195,7 @@ fn http_native_json_batch_sizing_does_not_report_dropped_events() {
     );
     assert!(
         unfiltered_encoder
-            .encode_input(vec![event], &mut Vec::new())
+            .encode_input(HttpBatch::from_events([event]), &mut Vec::new())
             .is_err()
     );
     let metrics = controller.capture_metrics();
@@ -201,6 +203,306 @@ fn http_native_json_batch_sizing_does_not_report_dropped_events() {
         let metric = metrics.iter().find(|metric| metric.name() == name).unwrap();
         assert_eq!(metric.value(), &MetricValue::Counter { value: 1.0 });
     }
+}
+
+fn http_batch_config(encoder: &HttpEncoder) -> HttpBatchConfig {
+    HttpBatchConfig::new(
+        BatcherSettings {
+            timeout: std::time::Duration::from_secs(1),
+            size_limit: usize::MAX,
+            item_limit: usize::MAX,
+        },
+        encoder.encoder.clone(),
+        encoder.can_cache_encoding(),
+    )
+}
+
+fn prepare_http_batch(encoder: &HttpEncoder, events: Vec<Event>) -> HttpBatch {
+    let mut batch = http_batch_config(encoder);
+    for event in events {
+        let (fits, metadata) = batch.item_fits_in_batch(&event);
+        assert!(fits);
+        batch.push(event, metadata);
+    }
+    batch.take_batch()
+}
+
+#[test]
+fn native_json_transformers_preserve_bytes_and_telemetry() {
+    for options in [
+        "except_fields: [message]",
+        "only_fields: [message]",
+        "timestamp_format: unix",
+    ] {
+        let config: HttpSinkConfig = serde_yaml::from_str(&format!(
+            "uri: http://127.0.0.1:8080\nencoding:\n  codec: native_json\n  {options}\nframing:\n  method: newline_delimited\n"
+        )).unwrap();
+        let encoder = HttpEncoder::new(
+            config.build_encoder().unwrap(),
+            config.encoding.transformer(),
+            String::new(),
+            String::new(),
+        );
+        assert!(!encoder.can_cache_encoding());
+        let event = Event::Log(LogEvent::from("hello"));
+        let batch = prepare_http_batch(&encoder, vec![event.clone()]);
+        assert!(
+            batch
+                .items
+                .iter()
+                .all(|item| matches!(item, HttpBatchItem::Event(_))),
+            "a configured transformation must keep events for request-time encoding"
+        );
+        let mut expected = Vec::new();
+        let (_, expected_size) = encoder
+            .encode_input(HttpBatch::from_events([event]), &mut expected)
+            .unwrap();
+        let mut actual = Vec::new();
+        let (_, actual_size) = encoder.encode_input(batch, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual_size.size(), expected_size.size());
+    }
+}
+
+#[tokio::test]
+async fn native_json_retained_frames_preserve_request_metadata_and_finalizers() {
+    let config: HttpSinkConfig =
+        serde_yaml::from_str("uri: http://127.0.0.1:8080\nencoding:\n  codec: native_json\n")
+            .unwrap();
+    let encoder = HttpEncoder::new(
+        config.build_encoder().unwrap(),
+        config.encoding.transformer(),
+        String::new(),
+        String::new(),
+    );
+    assert!(encoder.can_cache_encoding());
+    let (notifier, status) = BatchNotifier::new_with_receiver();
+    let mut log = LogEvent::from("hello");
+    for index in 0..16 {
+        log.insert(vrl::event_path!(format!("field{index}").as_str()), index);
+    }
+    let events = vec![
+        Event::Log(log.with_batch_notifier(&notifier)),
+        // Expands well past its own allocation once base64 encoded.
+        Event::Log(
+            LogEvent::from(Value::Bytes(vec![0xff; 8192].into())).with_batch_notifier(&notifier),
+        ),
+    ];
+    drop(notifier);
+    // The control batch must hold the same events, because identifiers and timestamps
+    // are part of the payload.
+    let control_events = events.clone();
+    let builder = super::request_builder::HttpRequestBuilder {
+        encoder: encoder.clone(),
+        compression: Compression::None,
+    };
+    let split = |batch: HttpBatch| {
+        builder.split_input((
+            super::sink::PartitionKey {
+                uri: "http://127.0.0.1:8080".into(),
+                headers: BTreeMap::default(),
+            },
+            batch,
+        ))
+    };
+
+    let original_size = events[0].size_of() + events[1].size_of();
+    let json_size =
+        events[0].estimated_json_encoded_size_of() + events[1].estimated_json_encoded_size_of();
+    let batch = prepare_http_batch(&encoder, events);
+    assert!(
+        batch
+            .items
+            .iter()
+            .all(|item| matches!(item, HttpBatchItem::Encoded(_))),
+        "both events should be retained as frames"
+    );
+    let parts = split(batch);
+    assert_eq!(parts.finalizers.len(), 2);
+    let payload = builder.encode_events(parts.events).unwrap();
+    let retained = parts.request_metadata_builder.build(&payload);
+    assert_eq!(retained.event_count(), 2);
+    assert_eq!(retained.events_byte_size(), original_size);
+    assert_eq!(
+        retained.events_estimated_json_encoded_byte_size().size(),
+        Some(CountByteSize(2, json_size))
+    );
+    assert_eq!(retained.request_wire_size(), payload.payload.len());
+    let retained_payload = payload.payload.clone();
+    let retained_json = retained.events_estimated_json_encoded_byte_size().size();
+    let (retained_count, retained_bytes, retained_wire_size) = (
+        retained.event_count(),
+        retained.events_byte_size(),
+        retained.request_wire_size(),
+    );
+    let mut request = builder.build_request(parts.metadata, parts.finalizers, retained, payload);
+    let finalizers = request.take_finalizers();
+    finalizers.update_status(EventStatus::Delivered);
+    drop(finalizers);
+
+    // Encoding the same events at request time must produce the same bytes and telemetry.
+    let parts = split(HttpBatch::from_events(control_events));
+    assert_eq!(parts.finalizers.len(), 2);
+    let control_payload = builder.encode_events(parts.events).unwrap();
+    let control = parts.request_metadata_builder.build(&control_payload);
+    assert_eq!(control_payload.payload, retained_payload);
+    assert_eq!(control.event_count(), retained_count);
+    assert_eq!(control.events_byte_size(), retained_bytes);
+    assert_eq!(
+        control.events_estimated_json_encoded_byte_size().size(),
+        retained_json
+    );
+    assert_eq!(control.request_wire_size(), retained_wire_size);
+    let mut request =
+        builder.build_request(parts.metadata, parts.finalizers, control, control_payload);
+    let finalizers = request.take_finalizers();
+    finalizers.update_status(EventStatus::Delivered);
+    drop(finalizers);
+    assert_eq!(status.await, BatchStatus::Delivered);
+}
+
+#[tokio::test]
+async fn native_json_retained_frames_preserve_routing_compression_and_retry() {
+    init_test();
+    let (_guard, address) = next_addr();
+    let attempts = Arc::new(atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let (rx, trigger, server) = build_test_server_generic(address, move || {
+        let status = if count.fetch_add(1, atomic::Ordering::Relaxed) == 0 {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::OK
+        };
+        Response::builder()
+            .status(status)
+            .body(Full::default())
+            .unwrap()
+    });
+    tokio::spawn(server);
+    let config: HttpSinkConfig = serde_yaml::from_str(&format!(
+        r#"
+        uri: "http://{address}/{{{{tenant}}}}"
+        compression: gzip
+        encoding:
+          codec: native_json
+        framing:
+          method: newline_delimited
+        batch:
+          max_events: 2
+        request:
+          retry_initial_backoff_secs: 1
+          retry_max_duration_secs: 1
+          headers:
+            X-Tenant: "tenant-{{{{tenant}}}}"
+    "#
+    ))
+    .unwrap();
+    let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+    let (notifier, receiver) = BatchNotifier::new_with_receiver();
+    let events: Vec<_> = ["a", "b", "a", "b"]
+        .into_iter()
+        .map(|tenant| {
+            let mut log = LogEvent::from("payload");
+            log.insert(event_path!("tenant"), tenant);
+            for index in 0..16 {
+                log.insert(vrl::event_path!(format!("field{index}").as_str()), index);
+            }
+            Event::Log(log.with_batch_notifier(&notifier))
+        })
+        .collect();
+    let serializer = vector_lib::codecs::NativeJsonSerializerConfig.build();
+    let expected: Vec<_> = events
+        .iter()
+        .map(|event| serializer.to_json_value(event.clone()).unwrap())
+        .collect();
+    drop(notifier);
+    sink.run_events(events).await.unwrap();
+    assert_eq!(receiver.await, BatchStatus::Delivered);
+    drop(trigger);
+    let requests = rx.collect::<Vec<_>>().await;
+    assert_eq!(
+        requests.len(),
+        2,
+        "two successfully delivered partitioned batches"
+    );
+    assert_eq!(attempts.load(atomic::Ordering::Relaxed), 3);
+    let decoder = NativeJsonDeserializerConfig::default().build();
+    let mut delivered = Vec::new();
+    for (parts, body) in requests {
+        let bytes =
+            std::io::read_to_string(CappedDecoder::gzip(body.reader()).into_reader()).unwrap();
+        for line in bytes.lines() {
+            let events = decoder
+                .parse(
+                    Bytes::copy_from_slice(line.as_bytes()),
+                    crate::config::LogNamespace::Legacy,
+                )
+                .unwrap();
+            for event in events {
+                let tenant = event
+                    .as_log()
+                    .get(event_path!("tenant"))
+                    .unwrap()
+                    .to_string_lossy();
+                assert_eq!(parts.uri.path(), format!("/{tenant}"));
+                assert_eq!(
+                    parts.headers.get("X-Tenant").unwrap(),
+                    format!("tenant-{tenant}").as_str()
+                );
+                delivered.push(serializer.to_json_value(event).unwrap());
+            }
+        }
+    }
+    assert_eq!(delivered.len(), expected.len());
+    for event in expected {
+        let index = delivered
+            .iter()
+            .position(|actual| actual == &event)
+            .expect("expected event should be delivered exactly once");
+        drop(delivered.swap_remove(index));
+    }
+}
+
+#[tokio::test]
+async fn native_json_encoding_failure_rejects_the_whole_batch() {
+    init_test();
+    let (_guard, address) = next_addr();
+    let (rx, trigger, server) = build_test_server(address);
+    tokio::spawn(server);
+    let config: HttpSinkConfig = serde_yaml::from_str(&format!(
+        r#"
+        uri: "http://{address}/"
+        encoding:
+          codec: native_json
+        framing:
+          method: newline_delimited
+        batch:
+          max_events: 2
+    "#
+    ))
+    .unwrap();
+    let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+    let make_event = |deep| {
+        let (notifier, receiver) = BatchNotifier::new_with_receiver();
+        let mut log = LogEvent::from("hello");
+        for index in 0..16 {
+            log.insert(vrl::event_path!(format!("field{index}").as_str()), index);
+        }
+        if deep {
+            let value = (0..41).fold(Value::from("leaf"), |value, _| Value::Array(vec![value]));
+            log.insert(event_path!("bad"), value);
+        }
+        (Event::Log(log.with_batch_notifier(&notifier)), receiver)
+    };
+    let (first, first_status) = make_event(false);
+    let (invalid, invalid_status) = make_event(true);
+    let (next, next_status) = make_event(false);
+    sink.run_events([first, invalid, next]).await.unwrap();
+    assert_eq!(first_status.await, BatchStatus::Rejected);
+    assert_eq!(invalid_status.await, BatchStatus::Rejected);
+    assert_eq!(next_status.await, BatchStatus::Delivered);
+    drop(trigger);
+    assert_eq!(rx.collect::<Vec<_>>().await.len(), 1);
 }
 
 #[test]
