@@ -5,7 +5,7 @@ use vector_common::TimeZone;
 use vector_config::{configurable_component, impl_generate_config_from_default};
 
 use super::{
-    super::default_data_dir, AcknowledgementsConfig, LogSchema, Telemetry,
+    super::default_data_dir, AcknowledgementsConfig, DropTrackingOptions, LogSchema, Telemetry,
     metrics_expiration::PerMetricSetExpiration, proxy::ProxyConfig,
 };
 
@@ -336,7 +336,6 @@ impl GlobalOptions {
             (None, None) => None,
         };
 
-
         if errors.is_empty() {
             Ok(Self {
                 data_dir,
@@ -391,13 +390,57 @@ impl GlobalOptions {
             return Ok(vec![]);
         };
 
-        Ok(old_map
+        let mut changed: Vec<String> = old_map
             .iter()
             .filter_map(|(k, v_old)| match new_map.get(k) {
-                Some(v_new) if v_new != v_old => Some(k.clone()),
-                _ => None,
+                Some(v_new) if v_new == v_old => None,
+                _ => Some(k.clone()),
             })
-            .collect())
+            .collect();
+
+        changed.extend(
+            new_map
+                .keys()
+                .filter(|k| !old_map.contains_key(*k))
+                .cloned(),
+        );
+        changed.sort();
+
+        Ok(changed)
+    }
+
+    /// Returns a copy of these options with all reloadable fields reset to their defaults.
+    ///
+    /// This is used to compare only the non-reloadable portions of two [`GlobalOptions`]
+    /// values, ignoring fields that are allowed to change during a config reload.
+    fn without_reloadable(&self) -> Self {
+        let mut normalized = self.clone();
+        normalized.telemetry.drop_tracking = DropTrackingOptions::default();
+        normalized
+    }
+
+    /// Returns `true` if any non-reloadable field differs between two [`GlobalOptions`] values.
+    ///
+    /// Reloadable fields (currently `telemetry.drop_tracking`) are ignored.
+    pub fn has_non_reloadable_changes(&self, other: &Self) -> bool {
+        if self == other {
+            return false;
+        }
+
+        self.without_reloadable() != other.without_reloadable()
+    }
+
+    /// Returns the top-level field names that are non-reloadable and differ between two
+    /// [`GlobalOptions`] values.
+    ///
+    /// Reloadable fields (currently `telemetry.drop_tracking`) are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`serde_json::Error`] if either of the [`GlobalOptions`] values
+    /// cannot be serialized into a JSON object.
+    pub fn diff_non_reloadable(&self, other: &Self) -> Result<Vec<String>, serde_json::Error> {
+        self.without_reloadable().diff(&other.without_reloadable())
     }
 }
 
@@ -412,6 +455,7 @@ mod tests {
     use chrono_tz::Tz;
 
     use super::*;
+    use crate::config::Tags;
 
     #[test]
     fn merges_data_dir() {
@@ -529,6 +573,175 @@ mod tests {
         };
         assert_eq!(
             old.diff(&new).expect("diff failed"),
+            vec!["data_dir".to_string()]
+        );
+    }
+
+    #[test]
+    fn diff_detects_field_set_and_unset() {
+        let default = GlobalOptions::default();
+        let with_timezone = GlobalOptions {
+            timezone: Some(TimeZone::Named(Tz::UTC)),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            default.diff(&with_timezone).expect("diff failed"),
+            vec!["timezone".to_string()]
+        );
+        assert_eq!(
+            with_timezone.diff(&default).expect("diff failed"),
+            vec!["timezone".to_string()]
+        );
+    }
+
+    fn non_default_tags() -> Tags {
+        Tags {
+            emit_service: true,
+            ..Default::default()
+        }
+    }
+
+    fn drop_tracking(
+        enabled: bool,
+        resolution_secs: u64,
+        retention_secs: u64,
+    ) -> DropTrackingOptions {
+        DropTrackingOptions {
+            enabled,
+            resolution_secs,
+            retention_secs,
+        }
+    }
+
+    #[test]
+    fn drop_tracking_only_is_reloadable_with_default_tags() {
+        let old = GlobalOptions::default();
+        let new = GlobalOptions {
+            telemetry: Telemetry {
+                drop_tracking: drop_tracking(false, 5, 10),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(!old.has_non_reloadable_changes(&new));
+        assert!(!new.has_non_reloadable_changes(&old));
+        assert_eq!(
+            old.diff_non_reloadable(&new).expect("diff failed"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            new.diff_non_reloadable(&old).expect("diff failed"),
+            Vec::<String>::new()
+        );
+
+        // The raw diff still sees the reloadable change.
+        assert_eq!(
+            old.diff(&new).expect("diff failed"),
+            vec!["telemetry".to_string()]
+        );
+    }
+
+    #[test]
+    fn drop_tracking_only_is_reloadable_with_non_default_tags() {
+        let old = GlobalOptions {
+            telemetry: Telemetry {
+                tags: non_default_tags(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let new = GlobalOptions {
+            telemetry: Telemetry {
+                tags: non_default_tags(),
+                drop_tracking: drop_tracking(false, 5, 10),
+            },
+            ..Default::default()
+        };
+
+        assert!(!old.has_non_reloadable_changes(&new));
+        assert!(!new.has_non_reloadable_changes(&old));
+        assert_eq!(
+            old.diff_non_reloadable(&new).expect("diff failed"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            new.diff_non_reloadable(&old).expect("diff failed"),
+            Vec::<String>::new()
+        );
+
+        // The raw diff still sees the reloadable change.
+        assert_eq!(
+            old.diff(&new).expect("diff failed"),
+            vec!["telemetry".to_string()]
+        );
+    }
+
+    #[test]
+    fn tags_change_is_non_reloadable() {
+        let default = GlobalOptions::default();
+        let with_tags = GlobalOptions {
+            telemetry: Telemetry {
+                tags: non_default_tags(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // default -> non-default
+        assert!(default.has_non_reloadable_changes(&with_tags));
+        assert_eq!(
+            default
+                .diff_non_reloadable(&with_tags)
+                .expect("diff failed"),
+            vec!["telemetry".to_string()]
+        );
+
+        // non-default -> default
+        assert!(with_tags.has_non_reloadable_changes(&default));
+        assert_eq!(
+            with_tags
+                .diff_non_reloadable(&default)
+                .expect("diff failed"),
+            vec!["telemetry".to_string()]
+        );
+
+        // alongside a reloadable change
+        let with_tags_and_drops = GlobalOptions {
+            telemetry: Telemetry {
+                tags: non_default_tags(),
+                drop_tracking: drop_tracking(false, 5, 10),
+            },
+            ..Default::default()
+        };
+        assert!(default.has_non_reloadable_changes(&with_tags_and_drops));
+        assert_eq!(
+            default
+                .diff_non_reloadable(&with_tags_and_drops)
+                .expect("diff failed"),
+            vec!["telemetry".to_string()]
+        );
+    }
+
+    #[test]
+    fn data_dir_change_is_non_reloadable_even_with_drops() {
+        let old = GlobalOptions {
+            data_dir: Some(std::path::PathBuf::from("/path1")),
+            ..Default::default()
+        };
+        let new = GlobalOptions {
+            data_dir: Some(std::path::PathBuf::from("/path2")),
+            telemetry: Telemetry {
+                drop_tracking: drop_tracking(false, 5, 10),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(old.has_non_reloadable_changes(&new));
+        assert_eq!(
+            old.diff_non_reloadable(&new).expect("diff failed"),
             vec!["data_dir".to_string()]
         );
     }
