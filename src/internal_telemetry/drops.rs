@@ -2,14 +2,16 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
     sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use arc_swap::ArcSwap;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
 use tracing::Subscriber;
 use tracing_core::{Field, span};
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
@@ -19,26 +21,51 @@ pub use vector_lib::config::{
     DEFAULT_DROP_RETENTION_SECS as DEFAULT_RETENTION_SECS,
 };
 
+struct ThreadLocalBufferCache {
+    generation: u64,
+    component_id: Arc<str>,
+    buffer: Arc<ComponentDropBuffer>,
+}
+
 thread_local! {
     static COMPONENT_ID_STACK: RefCell<Vec<Arc<str>>> = const { RefCell::new(Vec::new()) };
+    static BUFFER_CACHE: RefCell<Option<ThreadLocalBufferCache>> = const { RefCell::new(None) };
 }
 
 static UNKNOWN_COMPONENT_ID: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("unknown"));
 
 static DROP_TRACKING_ENABLED: AtomicBool = AtomicBool::new(true);
 
-static GLOBAL_DROP_TRACKER: LazyLock<Mutex<DropTracker>> = LazyLock::new(|| {
-    Mutex::new(DropTracker::new(
+static TRACKER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+static GLOBAL_DROP_TRACKER: LazyLock<ArcSwap<DropTracker>> = LazyLock::new(|| {
+    ArcSwap::from_pointee(DropTracker::new(
         DEFAULT_RESOLUTION_SECS,
         DEFAULT_RETENTION_SECS,
     ))
 });
+
+fn next_generation() -> u64 {
+    TRACKER_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn normalize_dimensions(resolution_secs: u64, retention_secs: u64) -> (u64, u64, usize) {
+    let resolution_secs = resolution_secs.max(1);
+    let num_buckets = (retention_secs / resolution_secs).max(1);
+    let effective_retention_secs = num_buckets.saturating_mul(resolution_secs);
+    #[allow(clippy::cast_possible_truncation)]
+    let num_buckets_usize = num_buckets as usize;
+    (resolution_secs, effective_retention_secs, num_buckets_usize)
+}
 
 #[cfg(test)]
 pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Returns the `component_id` of the innermost entered component span on the current thread,
 /// or `"unknown"` if no component span is active.
+#[cfg(test)]
 fn current_component_id() -> Arc<str> {
     COMPONENT_ID_STACK.with(|stack| {
         stack
@@ -57,24 +84,54 @@ fn now_epoch_secs() -> u64 {
 }
 
 fn record_drop_from_hook(count: u64, intentional: bool) {
-    if !DROP_TRACKING_ENABLED.load(Ordering::Relaxed) {
+    if count == 0 || !DROP_TRACKING_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let component_id = current_component_id();
+
+    let tracker = GLOBAL_DROP_TRACKER.load();
     let now = now_epoch_secs();
-    if let Ok(mut tracker) = GLOBAL_DROP_TRACKER.lock() {
-        tracker.record_at(now, component_id, intentional, count);
-    }
+    let resolution_secs = tracker.resolution_secs;
+    let bucket_start = (now / resolution_secs) * resolution_secs;
+
+    COMPONENT_ID_STACK.with(|stack| {
+        let stack = stack.borrow();
+        let component_id = stack.last().unwrap_or(&UNKNOWN_COMPONENT_ID);
+
+        let hit = BUFFER_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.generation == tracker.generation
+                && Arc::ptr_eq(&entry.component_id, component_id)
+            {
+                entry
+                    .buffer
+                    .record_at(bucket_start, resolution_secs, intentional, count);
+                return true;
+            }
+            false
+        });
+
+        if !hit {
+            let buffer = tracker.get_or_create_buffer(component_id);
+            buffer.record_at(bucket_start, resolution_secs, intentional, count);
+            BUFFER_CACHE.with(|cache| {
+                *cache.borrow_mut() = Some(ThreadLocalBufferCache {
+                    generation: tracker.generation,
+                    component_id: Arc::clone(component_id),
+                    buffer,
+                });
+            });
+        }
+    });
 }
 
 /// Initializes or reconfigures the global drop tracker and registers the drop hook when enabled.
 pub fn init(enabled: bool, resolution_secs: u64, retention_secs: u64) {
+    let _init_guard = INIT_LOCK.lock();
+
     if !enabled {
         DROP_TRACKING_ENABLED.store(false, Ordering::Release);
-        if let Ok(mut tracker) = GLOBAL_DROP_TRACKER.lock() {
-            tracker.reconfigure(resolution_secs, retention_secs);
-            tracker.clear();
-        }
+        GLOBAL_DROP_TRACKER.store(Arc::new(DropTracker::new(resolution_secs, retention_secs)));
         return;
     }
 
@@ -82,19 +139,21 @@ pub fn init(enabled: bool, resolution_secs: u64, retention_secs: u64) {
     // enabled without a hook in place.
     vector_common::internal_event::set_drop_hook(record_drop_from_hook);
 
-    match GLOBAL_DROP_TRACKER.lock() {
-        Ok(mut tracker) => {
-            tracker.reconfigure(resolution_secs, retention_secs);
-            // Publish `enabled` only once the tracker dimensions are up to date, so
-            // concurrent readers never observe `enabled == true` with stale dimensions.
-            DROP_TRACKING_ENABLED.store(true, Ordering::Release);
-        }
-        Err(_) => {
-            // The tracker lock is poisoned; still enable tracking so behavior is not
-            // silently stuck off. Readers fall back to an empty snapshot on lock errors.
-            DROP_TRACKING_ENABLED.store(true, Ordering::Release);
-        }
+    let (resolution_secs, effective_retention_secs, _) =
+        normalize_dimensions(resolution_secs, retention_secs);
+    let current = GLOBAL_DROP_TRACKER.load();
+    if current.resolution_secs != resolution_secs
+        || current.retention_secs != effective_retention_secs
+    {
+        GLOBAL_DROP_TRACKER.store(Arc::new(DropTracker::new(
+            resolution_secs,
+            effective_retention_secs,
+        )));
     }
+
+    // Publish `enabled` only once the tracker dimensions are up to date, so
+    // concurrent readers never observe `enabled == true` with stale dimensions.
+    DROP_TRACKING_ENABLED.store(true, Ordering::Release);
 }
 
 /// Captures a snapshot of all active buckets within the current rolling window.
@@ -108,14 +167,9 @@ pub fn snapshot(component_id_filter: Option<&str>) -> DropSnapshot {
         };
     }
     let now = now_epoch_secs();
-    match GLOBAL_DROP_TRACKER.lock() {
-        Ok(tracker) => tracker.snapshot_at(now, component_id_filter),
-        Err(_) => DropSnapshot {
-            resolution_secs: DEFAULT_RESOLUTION_SECS,
-            retention_secs: DEFAULT_RETENTION_SECS,
-            components: Vec::new(),
-        },
-    }
+    GLOBAL_DROP_TRACKER
+        .load()
+        .snapshot_at(now, component_id_filter)
 }
 
 /// Tracing layer that tracks the active `component_id` span field in a thread-local stack.
@@ -176,92 +230,77 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct DropBucket {
-    start_secs: u64,
-    intentional: u64,
-    unintentional: u64,
-}
-
-impl DropBucket {
-    const fn reset(&mut self, start_secs: u64) {
-        self.start_secs = start_secs;
-        self.intentional = 0;
-        self.unintentional = 0;
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.intentional == 0 && self.unintentional == 0
-    }
+#[derive(Debug, Default)]
+struct AtomicDropBucket {
+    start_secs: AtomicU64,
+    intentional: AtomicU64,
+    unintentional: AtomicU64,
 }
 
 /// Fixed-size circular buffer of drop buckets for a single component.
 #[derive(Debug)]
 struct ComponentDropBuffer {
-    buckets: Box<[DropBucket]>,
-    current_idx: usize,
-    initialized: bool,
+    rollover_lock: RwLock<()>,
+    buckets: Box<[AtomicDropBucket]>,
 }
 
 impl ComponentDropBuffer {
     fn new(num_buckets: usize) -> Self {
+        let buckets = (0..num_buckets)
+            .map(|_| AtomicDropBucket::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            buckets: vec![DropBucket::default(); num_buckets].into_boxed_slice(),
-            current_idx: 0,
-            initialized: false,
-        }
-    }
-
-    fn advance_to(&mut self, bucket_start: u64, bucket_duration_secs: u64) {
-        if !self.initialized {
-            self.buckets[0].reset(bucket_start);
-            self.current_idx = 0;
-            self.initialized = true;
-            return;
-        }
-
-        let current_start = self.buckets[self.current_idx].start_secs;
-        if bucket_start <= current_start {
-            return;
-        }
-
-        let steps = (bucket_start - current_start) / bucket_duration_secs;
-        let len = self.buckets.len();
-        if steps >= len as u64 {
-            for bucket in &mut self.buckets {
-                bucket.reset(0);
-            }
-            self.current_idx = 0;
-            self.buckets[0].reset(bucket_start);
-        } else {
-            #[allow(clippy::cast_possible_truncation)]
-            let steps_usize = steps as usize;
-            for step in 1..=steps_usize {
-                self.current_idx = (self.current_idx + 1) % len;
-                let slot_start = current_start + (step as u64) * bucket_duration_secs;
-                self.buckets[self.current_idx].reset(slot_start);
-            }
+            rollover_lock: RwLock::new(()),
+            buckets,
         }
     }
 
     fn record_at(
-        &mut self,
+        &self,
         bucket_start: u64,
         bucket_duration_secs: u64,
         intentional: bool,
         count: u64,
     ) {
-        self.advance_to(bucket_start, bucket_duration_secs);
+        let len = self.buckets.len() as u64;
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = ((bucket_start / bucket_duration_secs) % len) as usize;
+        let bucket = &self.buckets[idx];
 
-        let bucket = &mut self.buckets[self.current_idx];
-        if bucket.start_secs != bucket_start {
-            return;
+        // Fast path: bucket already tracks `bucket_start`, so concurrent writers
+        // share the read lock and increment atomically.
+        {
+            let _read = self.rollover_lock.read();
+            let current_start = bucket.start_secs.load(Ordering::Relaxed);
+            if current_start == bucket_start {
+                if intentional {
+                    bucket.intentional.fetch_add(count, Ordering::Relaxed);
+                } else {
+                    bucket.unintentional.fetch_add(count, Ordering::Relaxed);
+                }
+                return;
+            }
+            if current_start > bucket_start {
+                return;
+            }
         }
 
+        // Slow path: bucket rollover (at most once per `bucket_duration_secs`).
+        let _write = self.rollover_lock.write();
+        let current_start = bucket.start_secs.load(Ordering::Relaxed);
+        if current_start > bucket_start {
+            return;
+        }
+        if current_start < bucket_start {
+            bucket.start_secs.store(bucket_start, Ordering::Relaxed);
+            bucket.intentional.store(0, Ordering::Relaxed);
+            bucket.unintentional.store(0, Ordering::Relaxed);
+        }
         if intentional {
-            bucket.intentional = bucket.intentional.saturating_add(count);
+            bucket.intentional.fetch_add(count, Ordering::Relaxed);
         } else {
-            bucket.unintentional = bucket.unintentional.saturating_add(count);
+            bucket.unintentional.fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -271,19 +310,26 @@ impl ComponentDropBuffer {
         current_bucket_start: u64,
         bucket_duration_secs: u64,
     ) -> Vec<DropBucketSnapshot> {
+        let _read = self.rollover_lock.read();
         let mut buckets: Vec<DropBucketSnapshot> = self
             .buckets
             .iter()
-            .filter(|bucket| {
-                !bucket.is_empty()
-                    && bucket.start_secs >= min_bucket_start
-                    && bucket.start_secs <= current_bucket_start
-            })
-            .map(|bucket| DropBucketSnapshot {
-                start_secs: bucket.start_secs,
-                duration_secs: bucket_duration_secs,
-                intentional: bucket.intentional,
-                unintentional: bucket.unintentional,
+            .filter_map(|bucket| {
+                let start_secs = bucket.start_secs.load(Ordering::Relaxed);
+                if start_secs < min_bucket_start || start_secs > current_bucket_start {
+                    return None;
+                }
+                let intentional = bucket.intentional.load(Ordering::Relaxed);
+                let unintentional = bucket.unintentional.load(Ordering::Relaxed);
+                if intentional == 0 && unintentional == 0 {
+                    return None;
+                }
+                Some(DropBucketSnapshot {
+                    start_secs,
+                    duration_secs: bucket_duration_secs,
+                    intentional,
+                    unintentional,
+                })
             })
             .collect();
 
@@ -319,10 +365,11 @@ pub struct DropSnapshot {
 /// Per-component fixed-size circular buffers aggregating intentional and unintentional drops.
 #[derive(Debug)]
 pub struct DropTracker {
+    generation: u64,
     resolution_secs: u64,
     retention_secs: u64,
     num_buckets: usize,
-    components: HashMap<Arc<str>, ComponentDropBuffer>,
+    components: DashMap<Arc<str>, Arc<ComponentDropBuffer>>,
 }
 
 impl DropTracker {
@@ -332,25 +379,22 @@ impl DropTracker {
     /// `retention_secs >= resolution_secs`.
     #[must_use]
     pub fn new(resolution_secs: u64, retention_secs: u64) -> Self {
-        let resolution_secs = resolution_secs.max(1);
-        let num_buckets = (retention_secs / resolution_secs).max(1);
-        let effective_retention_secs = num_buckets.saturating_mul(resolution_secs);
-        #[allow(clippy::cast_possible_truncation)]
-        let num_buckets_usize = num_buckets as usize;
+        let (resolution_secs, effective_retention_secs, num_buckets_usize) =
+            normalize_dimensions(resolution_secs, retention_secs);
 
         Self {
+            generation: next_generation(),
             resolution_secs,
             retention_secs: effective_retention_secs,
             num_buckets: num_buckets_usize,
-            components: HashMap::new(),
+            components: DashMap::new(),
         }
     }
 
     /// Reconfigures the tracker if either duration changed, resetting all component buffers.
     pub fn reconfigure(&mut self, resolution_secs: u64, retention_secs: u64) {
-        let resolution_secs = resolution_secs.max(1);
-        let num_buckets = (retention_secs / resolution_secs).max(1);
-        let effective_retention_secs = num_buckets.saturating_mul(resolution_secs);
+        let (resolution_secs, effective_retention_secs, _) =
+            normalize_dimensions(resolution_secs, retention_secs);
 
         if self.resolution_secs != resolution_secs
             || self.retention_secs != effective_retention_secs
@@ -362,26 +406,29 @@ impl DropTracker {
     /// Clears all tracked component buffers.
     pub fn clear(&mut self) {
         self.components.clear();
+        self.generation = next_generation();
+    }
+
+    fn get_or_create_buffer(&self, component_id: &Arc<str>) -> Arc<ComponentDropBuffer> {
+        if let Some(entry) = self.components.get(component_id.as_ref()) {
+            return Arc::clone(entry.value());
+        }
+        Arc::clone(
+            self.components
+                .entry(Arc::clone(component_id))
+                .or_insert_with(|| Arc::new(ComponentDropBuffer::new(self.num_buckets)))
+                .value(),
+        )
     }
 
     /// Records `count` dropped events for `component_id` at `now_secs` (Unix epoch seconds).
-    pub fn record_at(
-        &mut self,
-        now_secs: u64,
-        component_id: Arc<str>,
-        intentional: bool,
-        count: u64,
-    ) {
+    pub fn record_at(&self, now_secs: u64, component_id: &Arc<str>, intentional: bool, count: u64) {
         if count == 0 {
             return;
         }
 
         let bucket_start = (now_secs / self.resolution_secs) * self.resolution_secs;
-        let num_buckets = self.num_buckets;
-        let buffer = self
-            .components
-            .entry(component_id)
-            .or_insert_with(|| ComponentDropBuffer::new(num_buckets));
+        let buffer = self.get_or_create_buffer(component_id);
         buffer.record_at(bucket_start, self.resolution_secs, intentional, count);
     }
 
@@ -392,26 +439,46 @@ impl DropTracker {
         let window_span = (self.num_buckets as u64 - 1).saturating_mul(self.resolution_secs);
         let min_bucket_start = current_bucket_start.saturating_sub(window_span);
 
-        let mut components: Vec<ComponentDropSnapshot> = self
-            .components
-            .iter()
-            .filter(|(id, _)| component_id_filter.is_none_or(|filter| id.as_ref() == filter))
-            .filter_map(|(id, buffer)| {
-                let buckets = buffer.snapshot_at(
-                    min_bucket_start,
-                    current_bucket_start,
-                    self.resolution_secs,
-                );
-                if buckets.is_empty() {
-                    None
-                } else {
-                    Some(ComponentDropSnapshot {
-                        component_id: id.to_string(),
-                        buckets,
-                    })
-                }
-            })
-            .collect();
+        let mut components: Vec<ComponentDropSnapshot> = if let Some(filter) = component_id_filter {
+            self.components
+                .get(filter)
+                .and_then(|entry| {
+                    let buckets = entry.value().snapshot_at(
+                        min_bucket_start,
+                        current_bucket_start,
+                        self.resolution_secs,
+                    );
+                    if buckets.is_empty() {
+                        None
+                    } else {
+                        Some(ComponentDropSnapshot {
+                            component_id: entry.key().to_string(),
+                            buckets,
+                        })
+                    }
+                })
+                .into_iter()
+                .collect()
+        } else {
+            self.components
+                .iter()
+                .filter_map(|entry| {
+                    let buckets = entry.value().snapshot_at(
+                        min_bucket_start,
+                        current_bucket_start,
+                        self.resolution_secs,
+                    );
+                    if buckets.is_empty() {
+                        None
+                    } else {
+                        Some(ComponentDropSnapshot {
+                            component_id: entry.key().to_string(),
+                            buckets,
+                        })
+                    }
+                })
+                .collect()
+        };
 
         components.sort_unstable_by(|a, b| a.component_id.cmp(&b.component_id));
 
@@ -432,7 +499,7 @@ mod tests {
     #[test]
     fn default_component_buffer_stays_under_500_bytes() {
         let num_buckets = (DEFAULT_RETENTION_SECS / DEFAULT_RESOLUTION_SECS) as usize;
-        let bucket_bytes = num_buckets * std::mem::size_of::<DropBucket>();
+        let bucket_bytes = num_buckets * std::mem::size_of::<AtomicDropBucket>();
         let total_bytes = std::mem::size_of::<ComponentDropBuffer>() + bucket_bytes;
         assert!(
             total_bytes < 500,
@@ -442,10 +509,11 @@ mod tests {
 
     #[test]
     fn aggregates_within_same_bucket_per_component() {
-        let mut tracker = DropTracker::new(60, 900);
-        tracker.record_at(125, Arc::from("my_sink"), false, 3);
-        tracker.record_at(179, Arc::from("my_sink"), false, 7);
-        tracker.record_at(150, Arc::from("my_sink"), true, 2);
+        let tracker = DropTracker::new(60, 900);
+        let sink: Arc<str> = Arc::from("my_sink");
+        tracker.record_at(125, &sink, false, 3);
+        tracker.record_at(179, &sink, false, 7);
+        tracker.record_at(150, &sink, true, 2);
 
         let snap = tracker.snapshot_at(179, None);
         assert_eq!(snap.resolution_secs, 60);
@@ -467,12 +535,13 @@ mod tests {
     #[test]
     fn circular_buffer_advances_and_clears_old_buckets() {
         // 3 buckets of 60s = 180s window
-        let mut tracker = DropTracker::new(60, 180);
-        tracker.record_at(60, Arc::from("a"), false, 1);
-        tracker.record_at(120, Arc::from("a"), true, 2);
-        tracker.record_at(180, Arc::from("a"), false, 3);
-        // Wraps around, clears slot 0 (which held start=60), and records into start=240
-        tracker.record_at(240, Arc::from("a"), true, 4);
+        let tracker = DropTracker::new(60, 180);
+        let comp: Arc<str> = Arc::from("a");
+        tracker.record_at(60, &comp, false, 1);
+        tracker.record_at(120, &comp, true, 2);
+        tracker.record_at(180, &comp, false, 3);
+        // Wraps around, clears slot 1 (which held start=60), and records into start=240
+        tracker.record_at(240, &comp, true, 4);
 
         let snap = tracker.snapshot_at(240, None);
         assert_eq!(
@@ -505,8 +574,8 @@ mod tests {
 
     #[test]
     fn snapshot_expires_stale_buckets_without_new_writes() {
-        let mut tracker = DropTracker::new(60, 900);
-        tracker.record_at(60, Arc::from("a"), false, 5);
+        let tracker = DropTracker::new(60, 900);
+        tracker.record_at(60, &Arc::from("a"), false, 5);
 
         assert_eq!(tracker.snapshot_at(900, None).components.len(), 1);
         assert_eq!(tracker.snapshot_at(960, None).components.len(), 0);
@@ -514,9 +583,9 @@ mod tests {
 
     #[test]
     fn snapshot_filters_by_component_id() {
-        let mut tracker = DropTracker::new(60, 900);
-        tracker.record_at(120, Arc::from("comp_a"), false, 5);
-        tracker.record_at(120, Arc::from("comp_b"), true, 3);
+        let tracker = DropTracker::new(60, 900);
+        tracker.record_at(120, &Arc::from("comp_a"), false, 5);
+        tracker.record_at(120, &Arc::from("comp_b"), true, 3);
 
         let snap = tracker.snapshot_at(120, Some("comp_b"));
         assert_eq!(snap.components.len(), 1);
@@ -685,5 +754,84 @@ mod tests {
         assert_eq!(snap.retention_secs, 900);
         assert_eq!(snap.components.len(), 1);
         assert_eq!(snap.components[0].buckets[0].unintentional, 6);
+    }
+
+    #[test]
+    fn out_of_order_writes_preserve_in_window_and_ignore_stale_slot() {
+        let tracker = DropTracker::new(60, 180);
+        let comp: Arc<str> = Arc::from("skew_comp");
+        tracker.record_at(120, &comp, true, 2);
+        // Minor skew into an earlier in-window bucket is preserved.
+        tracker.record_at(60, &comp, false, 3);
+        // Roll over slot 1 (60 -> 240).
+        tracker.record_at(240, &comp, true, 4);
+        // Stale write for 60 must not clobber the rolled-over 240 bucket.
+        tracker.record_at(60, &comp, false, 99);
+
+        let snap = tracker.snapshot_at(240, Some("skew_comp"));
+        assert_eq!(snap.components.len(), 1);
+        assert_eq!(
+            snap.components[0].buckets,
+            vec![
+                DropBucketSnapshot {
+                    start_secs: 120,
+                    duration_secs: 60,
+                    intentional: 2,
+                    unintentional: 0,
+                },
+                DropBucketSnapshot {
+                    start_secs: 240,
+                    duration_secs: 60,
+                    intentional: 4,
+                    unintentional: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_drops_across_threads_preserve_all_counts() {
+        let tracker = Arc::new(DropTracker::new(60, 900));
+        let threads = 8u64;
+        let per_thread = 1_000u64;
+
+        std::thread::scope(|scope| {
+            for tid in 0..threads {
+                let tracker = Arc::clone(&tracker);
+                scope.spawn(move || {
+                    let shared: Arc<str> = Arc::from("shared_filter");
+                    let own: Arc<str> = Arc::from(format!("worker_{tid}"));
+                    for i in 0..per_thread {
+                        // Exercise both same-bucket concurrency and bucket rollover.
+                        let ts = 600 + (i / 250) * 60;
+                        tracker.record_at(ts, &shared, i % 2 == 0, 1);
+                        tracker.record_at(ts, &own, false, 1);
+                    }
+                });
+            }
+
+            let reader_tracker = Arc::clone(&tracker);
+            scope.spawn(move || {
+                for _ in 0..100 {
+                    let snap = reader_tracker.snapshot_at(780, None);
+                    assert_eq!(snap.resolution_secs, 60);
+                }
+            });
+        });
+
+        let snap = tracker.snapshot_at(780, Some("shared_filter"));
+        assert_eq!(snap.components.len(), 1);
+        let total_int: u64 = snap.components[0]
+            .buckets
+            .iter()
+            .map(|b| b.intentional)
+            .sum();
+        let total_unint: u64 = snap.components[0]
+            .buckets
+            .iter()
+            .map(|b| b.unintentional)
+            .sum();
+        assert_eq!(total_int, threads * (per_thread / 2));
+        assert_eq!(total_unint, threads * (per_thread / 2));
     }
 }
