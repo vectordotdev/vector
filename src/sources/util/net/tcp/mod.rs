@@ -18,7 +18,7 @@ use tokio_util::codec::Decoder;
 use tracing::Instrument;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
-    codecs::{ReadyFrames, StreamDecodingError, internal_events::DecoderFramingError},
+    codecs::{ReadyFrames, StreamDecodingError},
     config::{LegacyKey, LogNamespace, SourceAcknowledgementsConfig},
     event::{BatchNotifier, BatchStatus, Event},
     finalization::AddBatchNotifier,
@@ -42,6 +42,7 @@ use crate::{
         ConnectionOpen, OpenGauge, SocketBindError, SocketEventsReceived, SocketMode,
         SocketReceiveError, StreamClosedError, TcpBytesReceived, TcpSendAckError,
         TcpSocketTlsConnectionError, TcpSocketTlsHandshakeTimeout, TcpSourceConnectionClosed,
+        TcpSourceFramingError,
     },
     net::is_graceful_tls_shutdown,
     sources::SourceError,
@@ -474,7 +475,7 @@ async fn handle_stream<T>(
                     }
                     Some(Err(error)) => {
                         if !<<T as TcpSource>::Error as StreamDecodingError>::can_continue(&error) {
-                            emit(DecoderFramingError { error });
+                            emit(TcpSourceFramingError { error, peer_addr });
                             break;
                         }
                     }
@@ -496,9 +497,12 @@ fn close_socket(socket: &MaybeTlsIncomingStream<TcpStream>) -> bool {
     // Close our write part of TCP socket to signal the other side
     // that it should stop writing and close the channel.
     if let Some(stream) = socket.get_ref() {
-        let socket = SockRef::from(stream);
-        if let Err(error) = socket.shutdown(std::net::Shutdown::Write) {
-            warn!(message = "Failed in signalling to the other side to close the TCP channel.", %error);
+        if let Err(error) = SockRef::from(stream).shutdown(std::net::Shutdown::Write) {
+            warn!(
+                message = "Failed in signalling to the other side to close the TCP channel.",
+                %error,
+                peer_addr = %socket.peer_addr(),
+            );
         }
         false
     } else {

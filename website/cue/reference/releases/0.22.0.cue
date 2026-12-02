@@ -139,7 +139,7 @@ releases: "0.22.0": {
 			contributors: ["@Sh4d1"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source now processes data more efficiently by continuing to read new data while waiting
