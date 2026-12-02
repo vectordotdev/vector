@@ -1028,10 +1028,10 @@ mod test {
 
             // 8 groups of 3 events, interleaved: the chance that they all land on the same shard
             // is 4^-7, so the test almost always spans several shards.
-            const GROUPS: i64 = 8;
+            let groups: i64 = 8;
             for round in 0..3 {
-                for group in 0..GROUPS {
-                    let foo = round * GROUPS + group;
+                for group in 0..groups {
+                    let foo = round * groups + group;
                     let mut event = LogEvent::from(format!("test message {foo}"));
                     event.insert(event_path!("foo"), foo);
                     event.insert(event_path!("request_id"), group.to_string());
@@ -1044,16 +1044,16 @@ mod test {
 
             // Groups may reach different shards, so they can come out in any order.
             let mut outputs = Vec::new();
-            for _ in 0..GROUPS {
+            for _ in 0..groups {
                 outputs.push(out.recv().await.unwrap().into_log());
             }
             outputs.sort_by_key(|output| output["request_id"].to_string());
 
-            for (group, output) in (0..GROUPS).zip(&outputs) {
+            for (group, output) in (0..groups).zip(&outputs) {
                 assert_eq!(output["message"], format!("test message {group}").into());
                 assert_eq!(
                     output["foo"],
-                    json!([group, GROUPS + group, 2 * GROUPS + group]).into()
+                    json!([group, groups + group, 2 * groups + group]).into()
                 );
             }
 
@@ -1081,11 +1081,11 @@ mod test {
             let (topology, mut out) = create_topology(ReceiverStream::new(rx), reduce_config).await;
 
             // No `ends_when` and a long expiration: only the shutdown flush can emit these groups.
-            const GROUPS: i64 = 16;
+            let groups: i64 = 16;
             for round in 0..3 {
-                for group in 0..GROUPS {
+                for group in 0..groups {
                     let mut event = LogEvent::from("test message");
-                    event.insert(event_path!("foo"), round * GROUPS + group);
+                    event.insert(event_path!("foo"), round * groups + group);
                     event.insert(event_path!("request_id"), group.to_string());
                     tx.send(event.into()).await.unwrap();
                 }
@@ -1097,7 +1097,7 @@ mod test {
             let stopping = tokio::spawn(topology.stop());
 
             let mut outputs = Vec::new();
-            for _ in 0..GROUPS {
+            for _ in 0..groups {
                 outputs.push(out.recv().await.unwrap().into_log());
             }
             outputs.sort_by_key(|output| {
@@ -1107,11 +1107,11 @@ mod test {
                     .unwrap()
             });
 
-            for (group, output) in (0..GROUPS).zip(&outputs) {
+            for (group, output) in (0..groups).zip(&outputs) {
                 assert_eq!(output["request_id"], group.to_string().into());
                 assert_eq!(
                     output["foo"],
-                    json!([group, GROUPS + group, 2 * GROUPS + group]).into()
+                    json!([group, groups + group, 2 * groups + group]).into()
                 );
             }
 
