@@ -1,7 +1,7 @@
 package metadata
 
-releases: "0.12.0": {// Vector Remap Language
-	date:        "2021-03-10"
+releases: "0.12.0": { // Vector Remap Language
+	date: "2021-03-10"
 	description: """
 		The Vector team is pleased to announce 0.12.0. This release	introduces the [**Vector Remap Language**](\(urls.vrl_reference)),
 		an expression-oriented language designed for transforming observability data (logs and metrics) in a
@@ -30,7 +30,7 @@ releases: "0.12.0": {// Vector Remap Language
 				"""
 		},
 		{
-			title:       "Schema support"
+			title: "Schema support"
 			description: """
 				With the inclusion of [type-safety in VRL](\(urls.vrl_type_safety)) we will be working to officially
 				support common and custom schemas within Vector. This will be an opt-in feature that will provide

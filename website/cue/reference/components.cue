@@ -64,7 +64,7 @@ components: {
 		#Config: {
 			...
 			for k, v in configuration {
-				"\( k )"?: _ | *null
+				"\(k)"?: _ | *null
 			}
 		}
 
@@ -84,7 +84,7 @@ components: {
 			}
 
 			if Kind != "source" {
-				input: #Event | [#Event, ...#Event]
+				input: (#Event | [#Event, ...#Event])...
 			}
 
 			if Kind == "sink" {
@@ -92,7 +92,7 @@ components: {
 			}
 
 			if Kind != "sink" {
-				output: #Event | [#Event, ...#Event] | null
+				output: (#Event | [#Event, ...#Event] | null)...
 			}
 		}
 
@@ -154,7 +154,7 @@ components: {
 	// `#ComponentKind` represent the kind of component.
 	#ComponentKind: "sink" | "source" | "transform"
 
-	#Components: [Type=string]: #Component & {
+	#Components: [string]~(Type,_): #Component & {
 		type: Type
 	}
 
@@ -204,7 +204,7 @@ components: {
 		}
 
 		if Args.kind == "sink" {
-			acknowledgements: #FeaturesAcknowledgements
+			acknowledgements: #FeaturesAcknowledgements...
 
 			// `buffer` describes how the component buffers data.
 			buffer: {
@@ -218,10 +218,12 @@ components: {
 			}
 
 			exposes?: #FeaturesExpose
-			send?: #FeaturesSend & {_args: Args}
+			send?: #FeaturesSend & {
+				_args: Args...
+			}
 		}
 
-		descriptions: [Name=string]: string
+		descriptions: [string]~(Name,_): string
 	}
 
 	#FeaturesAcknowledgements: bool
@@ -359,9 +361,9 @@ components: {
 			enabled: bool
 
 			if enabled == true {
-				default: #CompressionAlgorithm
+				default:    #CompressionAlgorithm
 				algorithms: [#CompressionAlgorithm, ...#CompressionAlgorithm]
-				levels: [#CompressionLevel, ...#CompressionLevel]
+				levels:     [#CompressionLevel, ...#CompressionLevel]
 			}
 		}
 
@@ -375,7 +377,7 @@ components: {
 
 					if enabled {
 						framing: bool | *false
-						enum: [#EncodingCodec, ...#EncodingCodec] | null
+						enum:    [#EncodingCodec, ...#EncodingCodec] | null
 					}
 				}
 			}
@@ -442,13 +444,13 @@ components: {
 		traces:       bool
 	}
 
-	#LogOutput: [Name=string]: {
+	#LogOutput: [string]~(Name,_): {
 		description: string
 		name?:       Name
 		fields?:     #Schema
 	}
 
-	#TraceOutput: [Name=string]: {
+	#TraceOutput: [string]~(Name,_): {
 		description: string
 		fields?:     #Schema
 	}
@@ -462,7 +464,7 @@ components: {
 		summary:      *false | bool
 	}
 
-	#MetricOutput: [Name=string]: {
+	#MetricOutput: [string]~(Name,_): {
 		description:    string
 		relevant_when?: string
 		deprecated:     bool | *false
@@ -498,8 +500,8 @@ components: {
 			#RequiredFor: "operation" | "healthcheck"
 
 			// TODO: come up with a less janky URL generation scheme
-			_action: !=""
-			required_for: *["operation"] | [#RequiredFor, ...#RequiredFor]
+			_action:        !=""
+			required_for:   *["operation"] | [#RequiredFor, ...#RequiredFor]
 			docs_url:       !=""
 			required_when?: !=""
 
@@ -566,160 +568,54 @@ components: {
 	transforms: #Components
 	sinks:      #Components
 
-	{[Kind=string]: [Name=string]: {
-		kind: string
-		let Kind = kind
+	{
+		[string]~(Kind,_): [string]~(Name,_): {
+			kind: string
+			let Kind = kind
 
-		classes: #Classes & {_args: kind: Kind}
+			classes: #Classes & {_args: kind: Kind}
 
-		configuration: {
-			_gcp_api_key: {
-				description: "A [Google Cloud API key](\(urls.gcp_authentication_api_key)) used to authenticate access the pubsub project and topic. Either this or `credentials_path` must be set."
-				required:    false
-				type: string: {
-					default: null
-					examples: ["${GCP_API_KEY}", "ef8d5de700e7989468166c40fc8a0ccd"]
-				}
-			}
-			_gcp_credentials_path: {
-				description: "The filename for a Google Cloud service account credentials JSON file used to authenticate access to the pubsub project and topic. If this is unset, Vector checks the `GOOGLE_APPLICATION_CREDENTIALS` environment variable for a filename.\n\nIf no filename is named, Vector will attempt to fetch an instance service account for the compute instance the program is running on. If Vector is not running on a GCE instance, you must define a credentials file as above."
-				required:    false
-				type: string: {
-					default: null
-					examples: ["/path/to/credentials.json"]
-				}
-			}
-			_source_acknowledgements: {
-				description: "Controls how acknowledgements are handled by this source. These settings override the global `acknowledgement` settings. This setting is deprecated in favor of enabling `acknowledgements` in the destination sink."
-				required:    false
-				type: object: options: {
-					enabled: {
-						description: "Controls if the source will wait for destination sinks to deliver the events before acknowledging receipt."
-						warnings: ["This setting is deprecated in favor of enabling `acknowledgements` in the destination sink.", "Disabling this option may lead to loss of data, as destination sinks may reject events after the source acknowledges their successful receipt."]
-						required: false
-						type: bool: default: false
+			configuration: {
+				_gcp_api_key: {
+					description: "A [Google Cloud API key](\(urls.gcp_authentication_api_key)) used to authenticate access the pubsub project and topic. Either this or `credentials_path` must be set."
+					required:    false
+					type: string: {
+						default:  null
+						examples: ["${GCP_API_KEY}", "ef8d5de700e7989468166c40fc8a0ccd"]
 					}
 				}
-			}
-
-			_tls_accept: {
-				_args: {
-					can_verify_certificate:  bool | *true
-					can_add_client_metadata: bool | *false
-					enabled_default:         bool
+				_gcp_credentials_path: {
+					description: "The filename for a Google Cloud service account credentials JSON file used to authenticate access to the pubsub project and topic. If this is unset, Vector checks the `GOOGLE_APPLICATION_CREDENTIALS` environment variable for a filename.\n\nIf no filename is named, Vector will attempt to fetch an instance service account for the compute instance the program is running on. If Vector is not running on a GCE instance, you must define a credentials file as above."
+					required:    false
+					type: string: {
+						default:  null
+						examples: ["/path/to/credentials.json"]
+					}
 				}
-				let Args = _args
-
-				description: "Configures the TLS options for incoming/outgoing connections."
-				required:    false
-				type: object: options: {
-					enabled: {
-						description: """
-							Whether to require TLS for incoming/outgoing connections.
-
-							When enabled and used for incoming connections, an identity certificate is also required. See `tls.crt_file` for
-							more information.
-							"""
-						required: false
-						type: bool: default: Args.enabled_default
-					}
-
-					ca_file: {
-						description: """
-							Absolute path to an additional CA certificate file.
-
-							The certificate must be in the DER or PEM (X.509) format. Additionally, the certificate can be provided as an inline string in PEM format.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["/path/to/certificate_authority.crt"]
-						}
-					}
-					if Args.can_add_client_metadata {
-						client_metadata_key: {
-							description: "Event field for client certificate metadata."
+				_source_acknowledgements: {
+					description: "Controls how acknowledgements are handled by this source. These settings override the global `acknowledgement` settings. This setting is deprecated in favor of enabling `acknowledgements` in the destination sink."
+					required:    false
+					type: object: options: {
+						enabled: {
+							description: "Controls if the source will wait for destination sinks to deliver the events before acknowledging receipt."
+							warnings:    ["This setting is deprecated in favor of enabling `acknowledgements` in the destination sink.", "Disabling this option may lead to loss of data, as destination sinks may reject events after the source acknowledges their successful receipt."]
 							required:    false
-							type: string: {
-								default: null
-								examples: ["client_cert"]
-							}
-						}
-					}
-					crt_file: {
-						description: """
-							Absolute path to a certificate file used to identify this server.
-
-							The certificate must be in DER, PEM (X.509), or PKCS#12 format. Additionally, the certificate can be provided as
-							an inline string in PEM format.
-
-							If this is set, and is not a PKCS#12 archive, `key_file` must also be set.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["/path/to/host_certificate.crt"]
-						}
-					}
-					key_file: {
-						description: """
-							Absolute path to a private key file used to identify this server.
-
-							The key must be in DER or PEM (PKCS#8) format. Additionally, the key can be provided as an inline string in PEM format.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["/path/to/host_certificate.key"]
-						}
-					}
-					key_pass: {
-						description: """
-							Passphrase used to unlock the encrypted key file.
-
-							This has no effect unless `key_file` is set.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["${KEY_PASS_ENV_VAR}", "PassWord1"]
-						}
-					}
-
-					if Args.can_verify_certificate {
-						verify_certificate: {
-							description: """
-								Enables certificate verification.
-
-								If enabled, certificates must be valid in terms of not being expired, as well as being issued by a trusted
-								issuer. This verification operates in a hierarchical manner, checking that not only the leaf certificate (the
-								certificate presented by the client/server) is valid, but also that the issuer of that certificate is valid, and
-								so on until reaching a root certificate.
-
-								Relevant for both incoming and outgoing connections.
-
-								Do NOT set this to `false` unless you understand the risks of not verifying the validity of certificates.
-								"""
-							required: false
 							type: bool: default: false
 						}
 					}
 				}
-			}
 
-			_tls_connect: {
-				_args: {
-					can_verify_certificate: bool | *true
-					can_verify_hostname:    bool | *false
-					enabled_default:        bool
-					enabled_by_scheme:      bool
-				}
-				let Args = _args
+				_tls_accept: {
+					_args: {
+						can_verify_certificate:  bool | *true
+						can_add_client_metadata: bool | *false
+						enabled_default:         bool
+					}
+					let Args = _args
 
-				description: "Configures the TLS options for incoming/outgoing connections."
-				required:    false
-				type: object: options: {
-					if !Args.enabled_by_scheme {
+					description: "Configures the TLS options for incoming/outgoing connections."
+					required:    false
+					type: object: options: {
 						enabled: {
 							description: """
 								Whether to require TLS for incoming/outgoing connections.
@@ -730,580 +626,688 @@ components: {
 							required: false
 							type: bool: default: Args.enabled_default
 						}
-					}
 
-					ca_file: {
-						description: """
-							Absolute path to an additional CA certificate file.
-
-							The certificate must be in the DER or PEM (X.509) format. Additionally, the certificate can be provided as an inline string in PEM format.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["/path/to/certificate_authority.crt"]
-						}
-					}
-					crt_file: {
-						description: """
-							Absolute path to a certificate file used to identify this server.
-
-							The certificate must be in DER, PEM (X.509), or PKCS#12 format. Additionally, the certificate can be provided as
-							an inline string in PEM format.
-
-							If this is set, and is not a PKCS#12 archive, `key_file` must also be set.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["/path/to/host_certificate.crt"]
-						}
-					}
-					key_file: {
-						description: """
-							Absolute path to a private key file used to identify this server.
-
-							The key must be in DER or PEM (PKCS#8) format. Additionally, the key can be provided as an inline string in PEM format.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["/path/to/host_certificate.key"]
-						}
-					}
-					key_pass: {
-						description: """
-							Passphrase used to unlock the encrypted key file.
-
-							This has no effect unless `key_file` is set.
-							"""
-						required: false
-						type: string: {
-							default: null
-							examples: ["${KEY_PASS_ENV_VAR}", "PassWord1"]
-						}
-					}
-					alpn_protocols: {
-						description: """
-							Sets the list of supported ALPN protocols.
-
-							Declare the supported ALPN protocols, which are used during negotiation with peer. Prioritized in the order
-							they are defined.
-							"""
-						required: false
-						type: array: {
-							default: null
-							items: type: string: {
-								examples: ["h2"]
-								syntax: "literal"
-							}
-						}
-					}
-
-					if Args.can_verify_certificate {
-						verify_certificate: {
+						ca_file: {
 							description: """
-								Enables certificate verification.
+								Absolute path to an additional CA certificate file.
 
-								If enabled, certificates must be valid in terms of not being expired, as well as being issued by a trusted
-								issuer. This verification operates in a hierarchical manner, checking that not only the leaf certificate (the
-								certificate presented by the client/server) is valid, but also that the issuer of that certificate is valid, and
-								so on until reaching a root certificate.
-
-								Relevant for both incoming and outgoing connections.
-
-								Do NOT set this to `false` unless you understand the risks of not verifying the validity of certificates.
+								The certificate must be in the DER or PEM (X.509) format. Additionally, the certificate can be provided as an inline string in PEM format.
 								"""
 							required: false
-							type: bool: default: true
-						}
-					}
-
-					if Args.can_verify_hostname {
-						verify_hostname: {
-							description: """
-								Enables hostname verification.
-
-								If enabled, the hostname used to connect to the remote host must be present in the TLS certificate presented by
-								the remote host, either as the Common Name or as an entry in the Subject Alternative Name extension.
-
-								Only relevant for outgoing connections.
-
-								Do NOT set this to `false` unless you understand the risks of not verifying the remote hostname.
-								"""
-							required: false
-							type: bool: default: true
-						}
-					}
-				}
-			}
-
-			_proxy: {
-				description: """
-					Proxy configuration.
-
-					Configure to proxy traffic through an HTTP(S) proxy when making external requests.
-
-					Similar to common proxy configuration convention, users can set different proxies
-					to use based on the type of traffic being proxied, as well as set specific hosts that
-					should not be proxied.
-					"""
-				required: false
-				type: object: options: {
-					enabled: {
-						description: "Enables proxying support."
-						required:    false
-						type: bool: default: true
-					}
-					http: {
-						description: """
-							Proxy endpoint to use when proxying HTTP traffic.
-
-							Must be a valid URI string.
-							"""
-						required: false
-						type: string: examples: ["http://foo.bar:3128"]
-					}
-					https: {
-						description: """
-							Proxy endpoint to use when proxying HTTPS traffic.
-
-							Must be a valid URI string.
-							"""
-						required: false
-						type: string: examples: ["http://foo.bar:3128"]
-					}
-					no_proxy: {
-						description: """
-							A list of hosts to avoid proxying.
-
-							Multiple patterns are allowed:
-
-							| Pattern             | Example match                                                               |
-							| ------------------- | --------------------------------------------------------------------------- |
-							| Domain names        | `example.com` matches requests to `example.com`                     |
-							| Wildcard domains    | `.example.com` matches requests to `example.com` and its subdomains |
-							| IP addresses        | `127.0.0.1` matches requests to `127.0.0.1`                         |
-							| [CIDR][cidr] blocks | `192.168.0.0/16` matches requests to any IP addresses in this range     |
-							| Splat               | `*` matches all hosts                                                   |
-
-							[cidr]: https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing
-							"""
-						required: false
-						type: array: {
-							default: []
-							items: type: string: {
-								examples: ["localhost", ".foo.bar", "*"]
-							}
-						}
-					}
-				}
-			}
-
-			_http_auth: {
-				_args: {
-					password_example: string
-					username_example: string
-				}
-				let Args = _args
-
-				description: "Configures the authentication strategy."
-				required:    false
-				type: object: options: {
-					password: {
-						description: "The basic authentication password."
-						required:    true
-						type: string: {
-							examples: [Args.password_example, "password"]
-						}
-					}
-					strategy: {
-						description: "The authentication strategy to use."
-						required:    true
-						type: string: {
-							enum: {
-								basic:  "The [basic authentication strategy](\(urls.basic_auth))."
-								bearer: "The bearer token authentication strategy."
-							}
-						}
-					}
-					token: {
-						description: "The token to use for bearer authentication"
-						required:    true
-						type: string: {
-							examples: ["${API_TOKEN}", "xyz123"]
-						}
-					}
-					user: {
-						description: "The basic authentication user name."
-						required:    true
-						type: string: {
-							examples: [Args.username_example, "username"]
-						}
-					}
-				}
-			}
-
-			_http_basic_auth: {
-				description: "Options for HTTP Basic Authentication."
-				required:    false
-				type: object: {
-					examples: []
-					options: {
-						username: {
-							description: "The basic authentication user name."
-							required:    true
 							type: string: {
-								examples: ["${HTTP_USERNAME}", "username"]
+								default:  null
+								examples: ["/path/to/certificate_authority.crt"]
 							}
 						}
+						if Args.can_add_client_metadata {
+							client_metadata_key: {
+								description: "Event field for client certificate metadata."
+								required:    false
+								type: string: {
+									default:  null
+									examples: ["client_cert"]
+								}
+							}
+						}
+						crt_file: {
+							description: """
+								Absolute path to a certificate file used to identify this server.
+
+								The certificate must be in DER, PEM (X.509), or PKCS#12 format. Additionally, the certificate can be provided as
+								an inline string in PEM format.
+
+								If this is set, and is not a PKCS#12 archive, `key_file` must also be set.
+								"""
+							required: false
+							type: string: {
+								default:  null
+								examples: ["/path/to/host_certificate.crt"]
+							}
+						}
+						key_file: {
+							description: """
+								Absolute path to a private key file used to identify this server.
+
+								The key must be in DER or PEM (PKCS#8) format. Additionally, the key can be provided as an inline string in PEM format.
+								"""
+							required: false
+							type: string: {
+								default:  null
+								examples: ["/path/to/host_certificate.key"]
+							}
+						}
+						key_pass: {
+							description: """
+								Passphrase used to unlock the encrypted key file.
+
+								This has no effect unless `key_file` is set.
+								"""
+							required: false
+							type: string: {
+								default:  null
+								examples: ["${KEY_PASS_ENV_VAR}", "PassWord1"]
+							}
+						}
+
+						if Args.can_verify_certificate {
+							verify_certificate: {
+								description: """
+									Enables certificate verification.
+
+									If enabled, certificates must be valid in terms of not being expired, as well as being issued by a trusted
+									issuer. This verification operates in a hierarchical manner, checking that not only the leaf certificate (the
+									certificate presented by the client/server) is valid, but also that the issuer of that certificate is valid, and
+									so on until reaching a root certificate.
+
+									Relevant for both incoming and outgoing connections.
+
+									Do NOT set this to `false` unless you understand the risks of not verifying the validity of certificates.
+									"""
+								required: false
+								type: bool: default: false
+							}
+						}
+					}
+				}
+
+				_tls_connect: {
+					_args: {
+						can_verify_certificate: bool | *true
+						can_verify_hostname:    bool | *false
+						enabled_default:        bool
+						enabled_by_scheme:      bool
+					}
+					let Args = _args
+
+					description: "Configures the TLS options for incoming/outgoing connections."
+					required:    false
+					type: object: options: {
+						if !Args.enabled_by_scheme {
+							enabled: {
+								description: """
+									Whether to require TLS for incoming/outgoing connections.
+
+									When enabled and used for incoming connections, an identity certificate is also required. See `tls.crt_file` for
+									more information.
+									"""
+								required: false
+								type: bool: default: Args.enabled_default
+							}
+						}
+
+						ca_file: {
+							description: """
+								Absolute path to an additional CA certificate file.
+
+								The certificate must be in the DER or PEM (X.509) format. Additionally, the certificate can be provided as an inline string in PEM format.
+								"""
+							required: false
+							type: string: {
+								default:  null
+								examples: ["/path/to/certificate_authority.crt"]
+							}
+						}
+						crt_file: {
+							description: """
+								Absolute path to a certificate file used to identify this server.
+
+								The certificate must be in DER, PEM (X.509), or PKCS#12 format. Additionally, the certificate can be provided as
+								an inline string in PEM format.
+
+								If this is set, and is not a PKCS#12 archive, `key_file` must also be set.
+								"""
+							required: false
+							type: string: {
+								default:  null
+								examples: ["/path/to/host_certificate.crt"]
+							}
+						}
+						key_file: {
+							description: """
+								Absolute path to a private key file used to identify this server.
+
+								The key must be in DER or PEM (PKCS#8) format. Additionally, the key can be provided as an inline string in PEM format.
+								"""
+							required: false
+							type: string: {
+								default:  null
+								examples: ["/path/to/host_certificate.key"]
+							}
+						}
+						key_pass: {
+							description: """
+								Passphrase used to unlock the encrypted key file.
+
+								This has no effect unless `key_file` is set.
+								"""
+							required: false
+							type: string: {
+								default:  null
+								examples: ["${KEY_PASS_ENV_VAR}", "PassWord1"]
+							}
+						}
+						alpn_protocols: {
+							description: """
+								Sets the list of supported ALPN protocols.
+
+								Declare the supported ALPN protocols, which are used during negotiation with peer. Prioritized in the order
+								they are defined.
+								"""
+							required: false
+							type: array: {
+								default: null
+								items: type: string: {
+									examples: ["h2"]
+									syntax:   "literal"
+								}
+							}
+						}
+
+						if Args.can_verify_certificate {
+							verify_certificate: {
+								description: """
+									Enables certificate verification.
+
+									If enabled, certificates must be valid in terms of not being expired, as well as being issued by a trusted
+									issuer. This verification operates in a hierarchical manner, checking that not only the leaf certificate (the
+									certificate presented by the client/server) is valid, but also that the issuer of that certificate is valid, and
+									so on until reaching a root certificate.
+
+									Relevant for both incoming and outgoing connections.
+
+									Do NOT set this to `false` unless you understand the risks of not verifying the validity of certificates.
+									"""
+								required: false
+								type: bool: default: true
+							}
+						}
+
+						if Args.can_verify_hostname {
+							verify_hostname: {
+								description: """
+									Enables hostname verification.
+
+									If enabled, the hostname used to connect to the remote host must be present in the TLS certificate presented by
+									the remote host, either as the Common Name or as an entry in the Subject Alternative Name extension.
+
+									Only relevant for outgoing connections.
+
+									Do NOT set this to `false` unless you understand the risks of not verifying the remote hostname.
+									"""
+								required: false
+								type: bool: default: true
+							}
+						}
+					}
+				}
+
+				_proxy: {
+					description: """
+						Proxy configuration.
+
+						Configure to proxy traffic through an HTTP(S) proxy when making external requests.
+
+						Similar to common proxy configuration convention, users can set different proxies
+						to use based on the type of traffic being proxied, as well as set specific hosts that
+						should not be proxied.
+						"""
+					required: false
+					type: object: options: {
+						enabled: {
+							description: "Enables proxying support."
+							required:    false
+							type: bool: default: true
+						}
+						http: {
+							description: """
+								Proxy endpoint to use when proxying HTTP traffic.
+
+								Must be a valid URI string.
+								"""
+							required: false
+							type: string: examples: ["http://foo.bar:3128"]
+						}
+						https: {
+							description: """
+								Proxy endpoint to use when proxying HTTPS traffic.
+
+								Must be a valid URI string.
+								"""
+							required: false
+							type: string: examples: ["http://foo.bar:3128"]
+						}
+						no_proxy: {
+							description: """
+								A list of hosts to avoid proxying.
+
+								Multiple patterns are allowed:
+
+								| Pattern             | Example match                                                               |
+								| ------------------- | --------------------------------------------------------------------------- |
+								| Domain names        | `example.com` matches requests to `example.com`                     |
+								| Wildcard domains    | `.example.com` matches requests to `example.com` and its subdomains |
+								| IP addresses        | `127.0.0.1` matches requests to `127.0.0.1`                         |
+								| [CIDR][cidr] blocks | `192.168.0.0/16` matches requests to any IP addresses in this range     |
+								| Splat               | `*` matches all hosts                                                   |
+
+								[cidr]: https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing
+								"""
+							required: false
+							type: array: {
+								default: []
+								items: type: string: {
+									examples: ["localhost", ".foo.bar", "*"]
+								}
+							}
+						}
+					}
+				}
+
+				_http_auth: {
+					_args: {
+						password_example: string
+						username_example: string
+					}
+					let Args = _args
+
+					description: "Configures the authentication strategy."
+					required:    false
+					type: object: options: {
 						password: {
 							description: "The basic authentication password."
 							required:    true
 							type: string: {
-								examples: ["${HTTP_PASSWORD}", "password"]
+								examples: [Args.password_example, "password"]
 							}
+						}
+						strategy: {
+							description: "The authentication strategy to use."
+							required:    true
+							type: string: {
+								enum: {
+									basic:  "The [basic authentication strategy](\(urls.basic_auth))."
+									bearer: "The bearer token authentication strategy."
+								}
+							}
+						}
+						token: {
+							description: "The token to use for bearer authentication"
+							required:    true
+							type: string: {
+								examples: ["${API_TOKEN}", "xyz123"]
+							}
+						}
+						user: {
+							description: "The basic authentication user name."
+							required:    true
+							type: string: {
+								examples: [Args.username_example, "username"]
+							}
+						}
+					}
+				}
+
+				_http_basic_auth: {
+					description: "Options for HTTP Basic Authentication."
+					required:    false
+					type: object: {
+						examples: []
+						options: {
+							username: {
+								description: "The basic authentication user name."
+								required:    true
+								type: string: {
+									examples: ["${HTTP_USERNAME}", "username"]
+								}
+							}
+							password: {
+								description: "The basic authentication password."
+								required:    true
+								type: string: {
+									examples: ["${HTTP_PASSWORD}", "password"]
+								}
+							}
+						}
+					}
+				}
+
+				_timezone: {
+					description: """
+						The name of the time zone to apply to timestamp conversions that do not contain an explicit time
+						zone. This overrides the global [`timezone` option](\(urls.vector_configuration)/global-options#timezone).
+						The time zone name may be any name in the [TZ database](\(urls.tz_time_zones)), or `local` to
+						indicate system local time.
+						"""
+					required: false
+					type: string: {
+						default:  "local"
+						examples: ["local", "America/NewYork", "EST5EDT"]
+					}
+				}
+
+				_types: {
+					description: _coercing_fields
+					required:    false
+
+					type: object: {
+						examples: [
+							{
+								status:            "int"
+								duration:          "float"
+								success:           "bool"
+								timestamp_iso8601: "timestamp|%F"
+								timestamp_custom:  "timestamp|%a %b %e %T %Y"
+								timestamp_unix:    "timestamp|%F %T"
+								parent:            {"child": "int"}
+							},
+						]
+						options: {}
+					}
+				}
+
+				"type": {
+					description: "The component type. This is a required field for all components and tells Vector which component to use."
+					required:    true
+					sort:        -2
+					"type": string: {
+						enum: #Enum | *{
+							"\(Name)": "The type of this component."
 						}
 					}
 				}
 			}
 
-			_timezone: {
-				description: """
-					The name of the time zone to apply to timestamp conversions that do not contain an explicit time
-					zone. This overrides the global [`timezone` option](\(urls.vector_configuration)/global-options#timezone).
-					The time zone name may be any name in the [TZ database](\(urls.tz_time_zones)), or `local` to
-					indicate system local time.
-					"""
-				required:    false
-				type: string: {
-					default: "local"
-					examples: ["local", "America/NewYork", "EST5EDT"]
-				}
-			}
+			env_vars: {
+				_http_proxy: {
+					description: """
+						The global URL to proxy HTTP requests through.
 
-			_types: {
-				description: _coercing_fields
-				required:    false
+						If another HTTP proxy is set in the configuration file or at a component level,
+						this one will be overridden.
 
-				type: object: {
-					examples: [
-						{
-							status:            "int"
-							duration:          "float"
-							success:           "bool"
-							timestamp_iso8601: "timestamp|%F"
-							timestamp_custom:  "timestamp|%a %b %e %T %Y"
-							timestamp_unix:    "timestamp|%F %T"
-							parent: {"child": "int"}
-						},
-					]
-					options: {}
-				}
-			}
-
-			"type": {
-				description: "The component type. This is a required field for all components and tells Vector which component to use."
-				required:    true
-				sort:        -2
-				"type": string: {
-					enum: #Enum | *{
-						"\(Name)": "The type of this component."
+						The lowercase variant has priority over the uppercase one.
+						"""
+					type: string: {
+						default:  null
+						examples: ["http://foo.bar:3128"]
 					}
 				}
-			}
-		}
+				_https_proxy: {
+					description: """
+						The global URL to proxy HTTPS requests through.
 
-		env_vars: {
-			_http_proxy: {
-				description: """
-					The global URL to proxy HTTP requests through.
+						If another HTTPS proxy is set in the configuration file or at a component level,
+						this one will be overridden.
 
-					If another HTTP proxy is set in the configuration file or at a component level,
-					this one will be overridden.
-
-					The lowercase variant has priority over the uppercase one.
-					"""
-				type: string: {
-					default: null
-					examples: ["http://foo.bar:3128"]
-				}
-			}
-			_https_proxy: {
-				description: """
-					The global URL to proxy HTTPS requests through.
-
-					If another HTTPS proxy is set in the configuration file or at a component level,
-					this one will be overridden.
-
-					The lowercase variant has priority over the uppercase one.
-					"""
-				type: string: {
-					default: null
-					examples: ["http://foo.bar:3128"]
-				}
-			}
-			_no_proxy: {
-				description: """
-					List of hosts to avoid proxying globally.
-
-					Allowed patterns here include:
-
-					Pattern | Example match
-					:-------|:-------------
-					Domain names | `example.com` matches requests to `example.com`
-					Wildcard domains | `.example.come` matches requests to `example.com` and its subdomains
-					IP addresses | `127.0.0.1` matches requests to `127.0.0.1`
-					[CIDR](\(urls.cidr)) blocks | `192.168.0.0./16` matches requests to any IP addresses in this range
-					Splat | `*` matches all hosts
-
-					If another `no_proxy` value is set in the configuration file or at a component level, this
-					one is overridden.
-
-					The lowercase variant has priority over the uppercase one.
-					"""
-				type: string: {
-					default: null
-					examples: ["localhost,.example.com,192.168.0.0./16", "*"]
-				}
-			}
-			if features.collect != _|_ {
-				if features.collect.proxy != _|_ {
-					if features.collect.proxy.enabled {
-						http_proxy:  env_vars._http_proxy
-						HTTP_PROXY:  env_vars._http_proxy
-						https_proxy: env_vars._https_proxy
-						HTTPS_PROXY: env_vars._https_proxy
-						no_proxy:    env_vars._no_proxy
-						NO_PROXY:    env_vars._no_proxy
+						The lowercase variant has priority over the uppercase one.
+						"""
+					type: string: {
+						default:  null
+						examples: ["http://foo.bar:3128"]
 					}
 				}
-				if features.send.proxy != _|_ {
-					if features.send.proxy.enabled {
-						http_proxy:  env_vars._http_proxy
-						HTTP_PROXY:  env_vars._http_proxy
-						https_proxy: env_vars._https_proxy
-						HTTPS_PROXY: env_vars._https_proxy
-						no_proxy:    env_vars._no_proxy
-						NO_PROXY:    env_vars._no_proxy
+				_no_proxy: {
+					description: """
+						List of hosts to avoid proxying globally.
+
+						Allowed patterns here include:
+
+						Pattern | Example match
+						:-------|:-------------
+						Domain names | `example.com` matches requests to `example.com`
+						Wildcard domains | `.example.come` matches requests to `example.com` and its subdomains
+						IP addresses | `127.0.0.1` matches requests to `127.0.0.1`
+						[CIDR](\(urls.cidr)) blocks | `192.168.0.0./16` matches requests to any IP addresses in this range
+						Splat | `*` matches all hosts
+
+						If another `no_proxy` value is set in the configuration file or at a component level, this
+						one is overridden.
+
+						The lowercase variant has priority over the uppercase one.
+						"""
+					type: string: {
+						default:  null
+						examples: ["localhost,.example.com,192.168.0.0./16", "*"]
 					}
 				}
-			}
-		}
-
-		features: {
-			descriptions: {
-				if features.buffer != _|_ {
-					if features.buffer.enabled == true {
-						buffer: "Buffers data in-memory or on-disk for performance and durability."
-					}
-				}
-
 				if features.collect != _|_ {
-					if features.collect.from != _|_ {
-						collect_context: "Enriches data with useful \(features.collect.from.service.name) context."
-					}
-
-					if features.collect.checkpoint.enabled != _|_ {
-						checkpoint: "Efficiently collects data and checkpoints read positions to ensure data is not lost between restarts."
-					}
-
-					if features.collect.tls.enabled != _|_ {
-						tls_collect: "Securely collects data via Transport Layer Security (TLS)."
-					}
-				}
-
-				if features.multiline != _|_ {
-					if features.multiline.enabled == true {
-						multiline: "Merges multi-line logs into one event."
-					}
-				}
-
-				if features.receive != _|_ {
-					if features.receive.from != _|_ {
-						receive_context: "Enriches data with useful \(features.receive.from.service.name) context."
-					}
-
-					if features.receive.keepalive.enabled != _|_ {
-						keepalive: "Supports TCP keepalive for efficient resource use and reliability."
-					}
-
-					if features.receive.tls.enabled != _|_ {
-						tls_receive: "Securely receives data via Transport Layer Security (TLS)."
-					}
-				}
-
-				if features.send != _|_ {
-					if features.send.batch != _|_ {
-						if features.send.batch.enabled {
-							batch: "Batches data to maximize throughput."
+					if features.collect.proxy != _|_ {
+						if features.collect.proxy.enabled {
+							http_proxy:  env_vars._http_proxy...
+							HTTP_PROXY:  env_vars._http_proxy...
+							https_proxy: env_vars._https_proxy...
+							HTTPS_PROXY: env_vars._https_proxy...
+							no_proxy:    env_vars._no_proxy...
+							NO_PROXY:    env_vars._no_proxy...
 						}
 					}
-
-					if features.send.compression.enabled != _|_ {
-						compress: "Compresses data to optimize bandwidth."
-					}
-
-					if features.send.keepalive.enabled != _|_ {
-						keepalive: "Supports TCP keepalive for efficient resource use and reliability."
-					}
-
-					if features.send.request.enabled != _|_ {
-						request: "Automatically retries failed requests, with backoff."
-					}
-
-					if features.send.tls.enabled != _|_ {
-						tls_send: "Securely transmits data via Transport Layer Security (TLS)."
+					if features.send.proxy != _|_ {
+						if features.send.proxy.enabled {
+							http_proxy:  env_vars._http_proxy...
+							HTTP_PROXY:  env_vars._http_proxy...
+							https_proxy: env_vars._https_proxy...
+							HTTPS_PROXY: env_vars._https_proxy...
+							no_proxy:    env_vars._no_proxy...
+							NO_PROXY:    env_vars._no_proxy...
+						}
 					}
 				}
 			}
-		}
 
-		if Kind == "source" || Kind == "transform" {
-			output: {
-				_passthrough_counter: {
-					description: data_model.schema.metric.type.object.options.counter.description
-					tags: {
-						"*": {
-							description: "Any tags present on the metric."
-							examples: [_values.local_host]
-							required: false
+			features: {
+				descriptions: {
+					if features.buffer != _|_ {
+						if features.buffer.enabled == true {
+							buffer: "Buffers data in-memory or on-disk for performance and durability."
 						}
 					}
-					type:              "counter"
-					default_namespace: string | *"vector"
-				}
 
-				_passthrough_distribution: {
-					description: data_model.schema.metric.type.object.options.distribution.description
-					tags: {
-						"*": {
-							description: "Any tags present on the metric."
-							examples: [_values.local_host]
-							required: false
+					if features.collect != _|_ {
+						if features.collect.from != _|_ {
+							collect_context: "Enriches data with useful \(features.collect.from.service.name) context."
+						}
+
+						if features.collect.checkpoint.enabled != _|_ {
+							checkpoint: "Efficiently collects data and checkpoints read positions to ensure data is not lost between restarts."
+						}
+
+						if features.collect.tls.enabled != _|_ {
+							tls_collect: "Securely collects data via Transport Layer Security (TLS)."
 						}
 					}
-					type:              "distribution"
-					default_namespace: string | *"vector"
-				}
 
-				_passthrough_gauge: {
-					description: data_model.schema.metric.type.object.options.gauge.description
-					tags: {
-						"*": {
-							description: "Any tags present on the metric."
-							examples: [_values.local_host]
-							required: false
+					if features.multiline != _|_ {
+						if features.multiline.enabled == true {
+							multiline: "Merges multi-line logs into one event."
 						}
 					}
-					type:              "gauge"
-					default_namespace: string | *"vector"
-				}
 
-				_passthrough_histogram: {
-					description: data_model.schema.metric.type.object.options.aggregated_histogram.description
-					tags: {
-						"*": {
-							description: "Any tags present on the metric."
-							examples: [_values.local_host]
-							required: false
+					if features.receive != _|_ {
+						if features.receive.from != _|_ {
+							receive_context: "Enriches data with useful \(features.receive.from.service.name) context."
+						}
+
+						if features.receive.keepalive.enabled != _|_ {
+							keepalive: "Supports TCP keepalive for efficient resource use and reliability."
+						}
+
+						if features.receive.tls.enabled != _|_ {
+							tls_receive: "Securely receives data via Transport Layer Security (TLS)."
 						}
 					}
-					type:              "gauge"
-					default_namespace: string | *"vector"
-				}
 
-				_passthrough_set: {
-					description: data_model.schema.metric.type.object.options.set.description
-					tags: {
-						"*": {
-							description: "Any tags present on the metric."
-							examples: [_values.local_host]
-							required: false
-						}
-					}
-					type:              "gauge"
-					default_namespace: string | *"vector"
-				}
-
-				_passthrough_summary: {
-					description: data_model.schema.metric.type.object.options.aggregated_summary.description
-					tags: {
-						"*": {
-							description: "Any tags present on the metric."
-							examples: [_values.local_host]
-							required: false
-						}
-					}
-					type:              "gauge"
-					default_namespace: string | *"vector"
-				}
-			}
-		}
-
-		how_it_works: {
-			if features.has_auth == true {
-				authorization: {
-					title: "Authorization configuration"
-					body:  """
-					This component has a server component that supports authorization. Authorization
-					supports multiple strategies. [Basic access authentication](\(urls.basic_auth)) is the default, which
-					supports defining a username and password to be used when connecting to the server.
-
-					Custom authorization provides a greater flexibility. It supports writing custom
-					authorization code using VRL. Here is an example that looks up the token in an
-					enrichment table backed by a CSV file.
-
-					Currently custom VRL auth has access to `headers`, `path`, and `address` (IP
-					address of the client).
-
-					```yaml
-					\(kind)s:
-					  \(Name)_\(kind):
-						type: "\(Name)"
-						# ...
-						auth:
-						  strategy: "custom"
-						  source: |-
-							# We can access request headers here
-							# Let's say that we expect a custom authorization header
-							# In format "Vector {uuid}"
-							parts = split!(.headers.authorization, " ", 2)
-							# We expect Authorization header in format "Vector {uuid}"
-							if parts[0] != "Vector" {
-							  # The header didn't start with Vector, reject
-							  # Returning false means that authentication should fail
-							  false
-							} else {
-							  # Look for uuid in enrichment table (let's say that it has a token column)
-							  # Any errors also reject requests
-							  # We could then do some additional checks on the result from the table
-							  result = get_enrichment_table_record!("auth_data", { "token": parts[1] })
-							  # No errors, so we can return true
-							  true
+					if features.send != _|_ {
+						if features.send.batch != _|_ {
+							if features.send.batch.enabled {
+								batch: "Batches data to maximize throughput."
 							}
-						# ...
-					```
-					"""
+						}
+
+						if features.send.compression.enabled != _|_ {
+							compress: "Compresses data to optimize bandwidth."
+						}
+
+						if features.send.keepalive.enabled != _|_ {
+							keepalive: "Supports TCP keepalive for efficient resource use and reliability."
+						}
+
+						if features.send.request.enabled != _|_ {
+							request: "Automatically retries failed requests, with backoff."
+						}
+
+						if features.send.tls.enabled != _|_ {
+							tls_send: "Securely transmits data via Transport Layer Security (TLS)."
+						}
+					}
 				}
 			}
-			state: {
-				title: "State"
 
-				if classes.stateful == true {
-					body: """
-						This component is stateful, meaning its behavior changes based on previous inputs (events).
-						State is not preserved across restarts, therefore state-dependent behavior will reset between
-						restarts and depend on the inputs (events) received since the most recent restart.
-						"""
+			if Kind == "source" || Kind == "transform" {
+				output: {
+					_passthrough_counter: {
+						description: data_model.schema.metric.type.object.options.counter.description
+						tags: {
+							"*": {
+								description: "Any tags present on the metric."
+								examples:    [_values.local_host]
+								required:    false
+							}
+						}
+						type:              "counter"
+						default_namespace: string | *"vector"
+					}
+
+					_passthrough_distribution: {
+						description: data_model.schema.metric.type.object.options.distribution.description
+						tags: {
+							"*": {
+								description: "Any tags present on the metric."
+								examples:    [_values.local_host]
+								required:    false
+							}
+						}
+						type:              "distribution"
+						default_namespace: string | *"vector"
+					}
+
+					_passthrough_gauge: {
+						description: data_model.schema.metric.type.object.options.gauge.description
+						tags: {
+							"*": {
+								description: "Any tags present on the metric."
+								examples:    [_values.local_host]
+								required:    false
+							}
+						}
+						type:              "gauge"
+						default_namespace: string | *"vector"
+					}
+
+					_passthrough_histogram: {
+						description: data_model.schema.metric.type.object.options.aggregated_histogram.description
+						tags: {
+							"*": {
+								description: "Any tags present on the metric."
+								examples:    [_values.local_host]
+								required:    false
+							}
+						}
+						type:              "gauge"
+						default_namespace: string | *"vector"
+					}
+
+					_passthrough_set: {
+						description: data_model.schema.metric.type.object.options.set.description
+						tags: {
+							"*": {
+								description: "Any tags present on the metric."
+								examples:    [_values.local_host]
+								required:    false
+							}
+						}
+						type:              "gauge"
+						default_namespace: string | *"vector"
+					}
+
+					_passthrough_summary: {
+						description: data_model.schema.metric.type.object.options.aggregated_summary.description
+						tags: {
+							"*": {
+								description: "Any tags present on the metric."
+								examples:    [_values.local_host]
+								required:    false
+							}
+						}
+						type:              "gauge"
+						default_namespace: string | *"vector"
+					}
 				}
+			}
 
-				if classes.stateful == false {
-					body: """
-						This component is stateless, meaning its behavior is consistent across each input.
-						"""
+			how_it_works: {
+				if features.has_auth == true {
+					authorization: {
+						title: "Authorization configuration"
+						body: """
+							This component has a server component that supports authorization. Authorization
+							supports multiple strategies. [Basic access authentication](\(urls.basic_auth)) is the default, which
+							supports defining a username and password to be used when connecting to the server.
+
+							Custom authorization provides a greater flexibility. It supports writing custom
+							authorization code using VRL. Here is an example that looks up the token in an
+							enrichment table backed by a CSV file.
+
+							Currently custom VRL auth has access to `headers`, `path`, and `address` (IP
+							address of the client).
+
+							```yaml
+							\(kind)s:
+							  \(Name)_\(kind):
+								type: "\(Name)"
+								# ...
+								auth:
+								  strategy: "custom"
+								  source: |-
+									# We can access request headers here
+									# Let's say that we expect a custom authorization header
+									# In format "Vector {uuid}"
+									parts = split!(.headers.authorization, " ", 2)
+									# We expect Authorization header in format "Vector {uuid}"
+									if parts[0] != "Vector" {
+									  # The header didn't start with Vector, reject
+									  # Returning false means that authentication should fail
+									  false
+									} else {
+									  # Look for uuid in enrichment table (let's say that it has a token column)
+									  # Any errors also reject requests
+									  # We could then do some additional checks on the result from the table
+									  result = get_enrichment_table_record!("auth_data", { "token": parts[1] })
+									  # No errors, so we can return true
+									  true
+									}
+								# ...
+							```
+							"""
+					}
+				}
+				state: {
+					title: "State"
+
+					if classes.stateful == true {
+						body: """
+							This component is stateful, meaning its behavior changes based on previous inputs (events).
+							State is not preserved across restarts, therefore state-dependent behavior will reset between
+							restarts and depend on the inputs (events) received since the most recent restart.
+							"""
+					}
+
+					if classes.stateful == false {
+						body: """
+							This component is stateless, meaning its behavior is consistent across each input.
+							"""
+					}
 				}
 			}
 		}
-	}}
+	}
 }

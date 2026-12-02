@@ -95,7 +95,7 @@ data_model: schema: {
 											required:    true
 											type: uint: {
 												examples: [12, 43, 25]
-												unit: null
+												unit:     null
 											}
 										}
 										value: {
@@ -170,7 +170,7 @@ data_model: schema: {
 											required:    true
 											type: uint: {
 												examples: [1, 10, 25, 100]
-												unit: null
+												unit:     null
 											}
 										}
 										upper_limit: {
@@ -188,7 +188,7 @@ data_model: schema: {
 								required:    true
 								type: uint: {
 									examples: [1, 10, 25, 100]
-									unit: null
+									unit:     null
 								}
 							}
 							sum: {
@@ -354,7 +354,7 @@ data_model: schema: {
 								required:    true
 								type: uint: {
 									examples: [54]
-									unit: null
+									unit:     null
 								}
 							}
 							quantiles: {
