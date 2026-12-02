@@ -197,6 +197,7 @@ where
                 for (_file_id, watcher) in &mut fp_map {
                     watcher.set_file_findable(false); // assume not findable until found
                 }
+                let mut transient_error_paths = Vec::new();
                 for path in self.paths_provider.paths() {
                     let file_id = match self
                         .fingerprinter
@@ -205,14 +206,9 @@ where
                     {
                         FingerprintOutcome::Found(file_id) => file_id,
                         FingerprintOutcome::TransientError => {
-                            // Keep any existing watcher at this path marked findable so a
-                            // transient EACCES/EIO does not prematurely flush a partial line
-                            // or reap the watcher as if the file were deleted.
-                            for watcher in fp_map.values_mut() {
-                                if watcher.path == path {
-                                    watcher.set_file_findable(true);
-                                }
-                            }
+                            // Record transient errors and apply preservation after processing
+                            // confirmed fingerprints so rename detection is not suppressed.
+                            transient_error_paths.push(path);
                             continue;
                         }
                         FingerprintOutcome::Skipped => continue,
@@ -274,6 +270,18 @@ where
                         self.watch_new_file(path, file_id, &mut fp_map, &checkpoints, false)
                             .await;
                         self.emitter.emit_files_open(fp_map.len());
+                    }
+                }
+                if !transient_error_paths.is_empty() {
+                    // Keep any still-unfindable watcher whose path hit a transient
+                    // EACCES/EIO marked findable so we do not prematurely flush a
+                    // partial line or reap the watcher as if the file were deleted.
+                    for watcher in fp_map.values_mut() {
+                        if !watcher.file_findable()
+                            && transient_error_paths.iter().any(|p| p == &watcher.path)
+                        {
+                            watcher.set_file_findable(true);
+                        }
                     }
                 }
                 stats.record("discovery", start.elapsed());
@@ -646,7 +654,16 @@ pub struct Line {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{io::Write as _, os::unix::fs::PermissionsExt as _, path::Path, time::Duration};
+    use std::{
+        io::{ErrorKind, Write as _},
+        os::unix::fs::PermissionsExt as _,
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use bytes::{Bytes, BytesMut};
     use file_source_common::{
@@ -659,9 +676,11 @@ mod tests {
     use crate::paths_provider::{Glob, MatchOptions};
 
     #[derive(Clone, Default)]
-    struct NoopEmitter;
+    struct CountingEmitter {
+        fingerprint_read_errors: Arc<AtomicUsize>,
+    }
 
-    impl FileSourceInternalEvents for NoopEmitter {
+    impl FileSourceInternalEvents for CountingEmitter {
         fn emit_file_added(&self, _path: &Path) {}
         fn emit_file_resumed(&self, _path: &Path, _file_position: u64) {}
         fn emit_file_watch_error(&self, _path: &Path, _error: std::io::Error) {}
@@ -674,7 +693,9 @@ mod tests {
         }
         fn emit_file_deleted(&self, _path: &Path) {}
         fn emit_file_delete_error(&self, _path: &Path, _error: std::io::Error) {}
-        fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: std::io::Error) {}
+        fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: std::io::Error) {
+            self.fingerprint_read_errors.fetch_add(1, Ordering::Relaxed);
+        }
         fn emit_file_checksum_failed(&self, _path: &Path) {}
         fn emit_file_checkpointed(&self, _count: usize, _duration: Duration) {}
         fn emit_file_checkpoint_write_error(&self, _error: std::io::Error) {}
@@ -693,9 +714,22 @@ mod tests {
         writer.write_all(b"partial_without_newline").unwrap();
         writer.flush().unwrap();
 
+        // Confirm that `chmod 000` actually blocks `open()` in this execution environment
+        // (e.g. skip cleanly when running as root with CAP_DAC_OVERRIDE).
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocks_open = matches!(
+            std::fs::File::open(&path),
+            Err(err) if err.kind() == ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if !blocks_open {
+            return;
+        }
+
+        let emitter = CountingEmitter::default();
         let pattern = dir.path().join("*.log");
         let paths_provider =
-            Glob::new(&[pattern], &[], MatchOptions::default(), NoopEmitter).unwrap();
+            Glob::new(&[pattern], &[], MatchOptions::default(), emitter.clone()).unwrap();
         let server = FileServer {
             paths_provider,
             max_read_bytes: 2048,
@@ -709,7 +743,7 @@ mod tests {
             fingerprinter: Fingerprinter::new(FingerprintStrategy::DevInode, 1024, false),
             oldest_first: false,
             remove_after: None,
-            emitter: NoopEmitter,
+            emitter: emitter.clone(),
             rotate_wait: Duration::from_secs(60),
         };
 
@@ -747,6 +781,10 @@ mod tests {
         handle.await.unwrap().unwrap();
         let lines = collector.await.unwrap();
 
+        assert!(
+            emitter.fingerprint_read_errors.load(Ordering::Relaxed) > 0,
+            "expected at least one PermissionDenied fingerprinting error to be exercised"
+        );
         // Before the fix, transient EACCES flushed "partial_without_newline" as a torn line.
         assert_eq!(lines, vec!["partial_without_newline_completed"]);
     }
