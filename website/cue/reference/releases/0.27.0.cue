@@ -266,7 +266,7 @@ releases: "0.27.0": {
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["source: kubernetes_logs"]
 			description: """
 				The `kubernetes_logs` source now more efficiently parses CRI logs.
@@ -315,7 +315,7 @@ releases: "0.27.0": {
 			pr_numbers: [15740]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			scopes: ["sink: loki"]
 			description: """
 				The `loki` sink is now more efficient by sending events with multiple label sets in
