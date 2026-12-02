@@ -365,7 +365,7 @@ mod integration_test {
         time::Duration,
     };
 
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use redis::AsyncCommands;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -647,7 +647,8 @@ mod integration_test {
     }
 
     /// Holds the counted pop's reply past the blocking pop's shutdown grace period, then releases
-    /// it: the whole batch, which Redis has already removed, must still be delivered.
+    /// it: the first entry must be delivered while the reply is held, and the whole batch, which
+    /// Redis has already removed, must still be delivered.
     #[tokio::test]
     async fn redis_source_list_in_batches_delivers_slow_batch_on_shutdown() {
         let client = redis::Client::open(redis_url()).unwrap();
@@ -674,7 +675,7 @@ mod integration_test {
             decoding: default_decoding(),
             log_namespace: Some(false),
         };
-        let (tx, rx) = SourceSender::new_test();
+        let (tx, mut rx) = SourceSender::new_test();
         let (cx, shutdown) = SourceContext::new_shutdown(&ComponentKey::from("redis"), tx);
         let mut source = config.build(cx).await.unwrap();
 
@@ -695,6 +696,17 @@ mod integration_test {
         }
         let remaining: usize = conn.llen(&key).await.unwrap();
         assert_eq!(remaining, 0, "Redis must have removed the whole batch");
+        let message = |event: Event| {
+            event.as_log()[log_schema().message_key().unwrap().to_string()]
+                .to_string_lossy()
+                .into_owned()
+        };
+        let first = rx
+            .next()
+            .now_or_never()
+            .expect("the first entry was not delivered while the counted pop was in flight")
+            .unwrap();
+        assert_eq!(message(first), "1");
 
         // Keep the batch reply in flight for longer than the blocking pop's grace period.
         let shutdown = shutdown.shutdown_all(Some(Instant::now() + Duration::from_secs(30)));
@@ -711,16 +723,8 @@ mod integration_test {
         })
         .await
         .expect("source did not finish after the batch reply was released");
-        let events = rx.collect::<Vec<_>>().await;
-        let messages: Vec<String> = events
-            .iter()
-            .map(|event| {
-                event.as_log()[log_schema().message_key().unwrap().to_string()]
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert_eq!(messages, ["1", "2", "3", "4", "5"]);
+        let messages: Vec<String> = rx.map(message).collect().await;
+        assert_eq!(messages, ["2", "3", "4", "5"]);
     }
 
     /// On servers without `LPOP key count` (older than Redis 6.2), holds the rejected count

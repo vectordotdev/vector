@@ -72,7 +72,13 @@ impl InputHandler {
                 };
                 backoff.reset();
 
-                let mut lines = vec![first];
+                // Redis has already removed `first`: forward it before the counted pop so it is
+                // not held back by a slow reply, and so no more entries are removed if downstream
+                // has closed.
+                if let Err(()) = self.handle_line(first).await {
+                    break;
+                }
+
                 let mut drain_error = None;
                 // No more entries are read once shutdown has been signalled.
                 if !stopping {
@@ -82,15 +88,15 @@ impl InputHandler {
                         read_or_shutdown_within(popper.drain(&mut conn), &mut shutdown, None).await;
                     stopping = drain_stopping;
                     match res {
-                        Some(Ok(rest)) => lines.extend(rest),
+                        Some(Ok(rest)) => {
+                            if let Err(()) = self.handle_lines(rest).await {
+                                break;
+                            }
+                        }
                         Some(Err(error)) => drain_error = Some(error),
                         // Shutdown had already been signalled, so the drain was not started.
                         None => {}
                     }
-                }
-
-                if let Err(()) = self.handle_lines(lines).await {
-                    break;
                 }
 
                 if let Some(error) = drain_error
