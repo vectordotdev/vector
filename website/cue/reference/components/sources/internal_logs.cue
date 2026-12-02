@@ -125,16 +125,19 @@ components: sources: internal_logs: {
 		limited_logs: {
 			title: "Logs are limited by the `level` option"
 			body: """
-				The selection of log messages delivered to this source is determined by its `level`
-				option, which defaults to `info`. It is independent of the console log level set at
-				startup by the `VECTOR_LOG` environment variable and the `--quiet` and `--verbose`
-				command-line options, so, for example, logs can be collected by this source even when
-				console logging is disabled entirely with `VECTOR_LOG=off`.
+				If the `level` option is unset, the source receives the log messages selected by the
+				log filter Vector was started with, set by the `VECTOR_LOG` environment variable and
+				the `--quiet` and `--verbose` command-line options, including any target-specific
+				directives.
+
+				If `level` is set, the source receives log messages at that level and above,
+				independently of the startup log filter. For example, logs can be collected by such a
+				source even when console logging is disabled entirely with `VECTOR_LOG=off`.
 
 				The one exception is early startup: the handful of log events emitted before the
-				configuration has been loaded are captured at the console log level, with a floor of
+				configuration has been loaded are captured at the startup log level, with a floor of
 				`info`. Exposing `debug` or `trace` events from early startup therefore additionally
-				requires starting Vector with a verbose console log level (for example,
+				requires starting Vector with a verbose startup log level (for example,
 				`VECTOR_LOG=debug`).
 				"""
 		}

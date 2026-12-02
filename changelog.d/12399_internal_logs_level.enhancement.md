@@ -1,8 +1,6 @@
-Add a `level` option to the `internal_logs` source that controls the maximum verbosity of log
-events delivered to the source, decoupling it from the console log level. Previously, the source
-only received the log events selected by `VECTOR_LOG`, `--verbose`, and `--quiet`; it now receives
-log events at the configured `level` (defaulting to `info`) regardless of those startup options,
-so, for example, logs can still be collected by the source when console logging is disabled with
-`VECTOR_LOG=off`.
+Add an optional `level` setting to the `internal_logs` source that controls the maximum verbosity of
+log events delivered to the source, independently of the log filter Vector was started with
+(`VECTOR_LOG`, `--verbose`, and `--quiet`). When `level` is omitted, the source keeps receiving the
+log events selected by the full startup log filter, so existing deployments are unaffected.
 
 authors: dekelpilli
