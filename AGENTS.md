@@ -239,39 +239,6 @@ cargo vdev int test aws
 
 See [docs/DEVELOPING.md](docs/DEVELOPING.md#integration-tests) for adding new integration tests.
 
-## Agent Codebase Map
-
-Use this section as a starting map for implementation work. It complements the quick commands above; the code and the subsystem documentation remain authoritative.
-
-### End-to-end runtime path
-
-1. `src/main.rs` enters through `Application::run` in `src/app.rs`. The app parses CLI options, configures runtime state, loads config, builds the initial topology, and handles shutdown and reload signals.
-2. `src/config/loading/` reads and merges config files, resolves formats/providers/secrets and interpolation, then deserializes into `ConfigBuilder` (`src/config/builder.rs`). `src/config/compiler.rs` validates components and resources, expands inputs, builds/checks the graph, validates sinks, and produces the runtime `Config`.
-3. `src/topology/builder.rs` builds sources, transforms, sinks, enrichment tables, buffers, and healthchecks. `src/topology/running.rs` connects component channels, starts tasks, applies diffs, and coordinates reload and shutdown. `src/topology/controller.rs` owns the app-level reload lifecycle.
-4. Sources create events and send them through `SourceSender` (`lib/vector-core/src/source_sender/`). Per-output pump tasks forward events into fanouts. Transforms consume input streams and emit zero or more outputs. Sinks consume streams through configured buffers, batching, retries, and acknowledgements.
-5. Runtime signals and internal telemetry are cross-cutting: inspect `src/signal.rs`, `src/internal_events/`, `src/internal_telemetry/`, and the relevant topology task wrappers when behavior involves reloads, errors, metrics, shutdown, or backpressure.
-
-### Where subsystem code lives
-
-- Component config, validation, and runtime implementation are usually colocated under `src/sources/<name>/`, `src/transforms/<name>/`, or `src/sinks/<name>/`. Check each module's `config.rs`, `mod.rs`, and tests. The registries/module gates are in `src/sources/mod.rs`, `src/transforms/mod.rs`, and `src/sinks/mod.rs`; feature declarations are in the root `Cargo.toml`.
-- Shared event types and source/transform abstractions live in `lib/vector-core/`; the application-facing re-exports are in `lib/vector-lib/`. Keep shared behavior in a library crate only when it is genuinely reusable and does not need app-specific dependencies.
-- Encodings/codecs live in `lib/codecs/` and `src/codecs/`. VRL implementation and functions live in `lib/vector-vrl/`; the `remap` transform composes VRL with Vector events.
-- Buffer algorithms and topology channels live in `lib/vector-buffers/`. File tailing primitives live in `lib/file-source/` and `lib/file-source-common/`. Configurable/schema machinery is in `lib/vector-config/` and its companion crates.
-- Protocol definitions live under `proto/` and crate-specific `proto/` directories. Generated component documentation flows from Rust configurable annotations into `website/` reference data.
-- Cross-component tests live under `src/topology/test/`; end-to-end and external-service coverage is under `tests/` and `tests/integration/`. Component unit tests generally live beside the implementation.
-
-### Change-planning rules
-
-- Before editing, trace the public config field from deserialization and validation through the runtime builder to the task that owns the behavior. For reload, lifecycle, or networking work, also trace signals, `ConfigDiff`, resource conflicts, shutdown, rollback, and any file watcher. A config watcher event may rebuild a component; do not assume it mutates a live component in place.
-- Preserve the source/transform/sink contracts: typed inputs/outputs and schema, bounded channels/backpressure, acknowledgements, graceful shutdown, healthchecks, and internal telemetry. Prefer existing shared utilities over parallel implementations.
-- Keep component dependencies optional and attached to their feature flags. Use the repo's `cargo vdev`/Make workflows and derive features from representative configs where possible; never infer a feature set solely from a filename.
-- For user-visible config or behavior changes, inspect generated docs and changelog requirements. Follow `docs/DOCUMENTING.md`, `docs/specs/component.md`, `docs/specs/instrumentation.md`, and `changelog.d/README.md` as applicable.
-- Tests should assert externally observable behavior and include failure/rollback cases when changing reload, buffering, network, or persistence behavior. Prefer the narrowest component feature and test scope first, then broaden validation when practical.
-
-### Orientation reading
-
-For architecture, read `docs/ARCHITECTURE.md`; for build/test setup, `docs/DEVELOPING.md`; for code conventions, `docs/RUST_STYLE.md`; for component contracts, `docs/specs/component.md`; and for prior design decisions, search `rfcs/` and issue/PR history. Treat this map as navigation, not as a substitute for tracing current code.
-
 ## Git Conventions
 
 - **Commit messages:** Do NOT include co-authoring information from coding agents (i.e. avoid "Co-Authored-By: Claude" attribution)
