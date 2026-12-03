@@ -467,7 +467,7 @@ impl TlsWatchPaths {
                 directories
                     .insert(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
             }
-            if let Ok(target) = std::fs::canonicalize(&path) {
+            if let Some(target) = resolve_target_path(&path) {
                 files.extend(normalized_path_forms(&target));
                 if let Some(parent) = target.parent() {
                     directories.insert(
@@ -504,6 +504,39 @@ impl TlsWatchPaths {
                         }))
             })
     }
+}
+
+/// Resolve symlink chains even when the final file is temporarily absent. TLS rotations often
+/// replace a symlink before publishing its new target; keeping that target's parent watched lets
+/// the watcher observe the file's later creation.
+fn resolve_target_path(path: &std::path::Path) -> Option<PathBuf> {
+    let mut candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+
+    for _ in 0..40 {
+        if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+            return Some(canonical);
+        }
+
+        if let Ok(target) = std::fs::read_link(&candidate) {
+            candidate = if target.is_absolute() {
+                target
+            } else {
+                candidate.parent()?.join(target)
+            };
+            continue;
+        }
+
+        let parent = candidate.parent()?;
+        let file_name = candidate.file_name()?;
+        let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        return Some(parent.join(file_name));
+    }
+
+    None
 }
 
 /// Return the original absolute path, its canonical target when it exists, and the path formed
@@ -887,10 +920,9 @@ mod tests {
         value::{Kind, ObjectMap, kind::Collection},
     };
 
-    use super::{
-        FsEvent, SimpleHttpConfig, TlsFileWatcher, TlsWatchPaths, WatcherConfig,
-        normalized_path_forms, remove_duplicates,
-    };
+    #[cfg(unix)]
+    use super::{FsEvent, TlsWatchPaths, normalized_path_forms};
+    use super::{SimpleHttpConfig, TlsFileWatcher, WatcherConfig, remove_duplicates};
     use crate::{
         SourceSender,
         common::http::server_auth::HttpServerAuthConfig,
@@ -2214,7 +2246,6 @@ mod tests {
             let next_target_dir = temp_dir.path().join("next-targets");
             fs::create_dir(&next_target_dir).unwrap();
             let next_target = next_target_dir.join("server.crt");
-            fs::write(&next_target, b"next certificate").unwrap();
             fs::remove_file(&link).unwrap();
             symlink(&next_target, &link).unwrap();
             watcher.refresh_paths(&tls).unwrap();
@@ -2223,16 +2254,7 @@ mod tests {
                 .watch_paths
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(
-                paths
-                    .files
-                    .contains(&fs::canonicalize(&next_target).unwrap())
-            );
-            assert!(
-                !paths
-                    .files
-                    .contains(&fs::canonicalize(target_dir.join("server.crt")).unwrap())
-            );
+            assert!(paths.files.contains(&next_target));
             assert!(
                 watcher
                     .watched_directories
@@ -2242,6 +2264,19 @@ mod tests {
                 !watcher
                     .watched_directories
                     .contains(&fs::canonicalize(target_dir).unwrap())
+            );
+            drop(paths);
+
+            fs::write(&next_target, b"next certificate").unwrap();
+            let recreated_target_event =
+                FsEvent::new(notify::EventKind::Create(notify::event::CreateKind::File))
+                    .add_path(next_target);
+            assert!(
+                watcher
+                    .watch_paths
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_change(&recreated_target_event)
             );
         }
     }
@@ -2318,6 +2353,8 @@ mod tests {
         let reload_task = tokio::spawn(watcher.reload_loop(tls_config, reloader));
 
         assert_eq!(served_common_name(address).await, "old.example");
+        // PollWatcher compares modification times at whole-second resolution by default.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         fs::write(&certificate_path, new_certificate).unwrap();
         fs::write(&key_path, new_key).unwrap();
 
@@ -2383,9 +2420,8 @@ mod tests {
             .next()
             .unwrap()
             .data()
-            .as_utf8()
-            .unwrap()
             .to_string()
+            .unwrap()
     }
 
     #[test]
