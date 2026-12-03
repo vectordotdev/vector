@@ -644,6 +644,22 @@ fn idle_watcher_can_be_polled(
     file_findable || (path_outside_glob && path_has_tracked_identity)
 }
 
+fn take_discovery_wakeup(
+    pending: &mut NotifyWakeup,
+    notify_wakeup_ready: bool,
+    backstop_due: bool,
+) -> NotifyWakeup {
+    let mut wakeup = if notify_wakeup_ready {
+        pending.take()
+    } else {
+        NotifyWakeup::default()
+    };
+    if backstop_due && wakeup.is_pending() {
+        wakeup.mark_all();
+    }
+    wakeup
+}
+
 fn update_rename_recovery_deadline(
     deadline: Option<time::Instant>,
     incomplete: bool,
@@ -1178,16 +1194,18 @@ where
                 // Leave the wakeup queued (don't take it) if we're here only because the backstop
                 // timer fired while the notify throttle hasn't elapsed yet.
                 let backstop_due = next_glob_time <= now_time;
-                let woken_by_notify_event = if notify_wakeup_ready {
+                let woken_by_notify_event = take_discovery_wakeup(
+                    &mut pending_notify_wakeup,
+                    notify_wakeup_ready,
+                    backstop_due,
+                );
+                if notify_wakeup_ready {
                     next_notify_discovery_time = schedule_after(
                         now_time,
                         MIN_NOTIFY_DISCOVERY_INTERVAL,
                         next_notify_discovery_time,
                     );
-                    pending_notify_wakeup.take()
-                } else {
-                    NotifyWakeup::default()
-                };
+                }
                 // Only when the backstop itself came due. Pushing it out on every notify pass lets a
                 // file that is written to continuously postpone it indefinitely -- and it is the
                 // backstop that recovers a creation whose event the backend dropped.
@@ -3301,6 +3319,21 @@ mod tests {
             !wakeup.names(&PathBuf::from("/var/log/b.log"), None),
             "a path the event didn't name must not be reported as needing a nudge"
         );
+    }
+
+    #[test]
+    fn due_backstop_forces_full_discovery_with_a_ready_named_wakeup() {
+        let changed_path = PathBuf::from("/var/log/changed.log");
+        let mut pending = NotifyWakeup::default();
+        pending.add_paths([changed_path]);
+
+        let wakeup = take_discovery_wakeup(&mut pending, true, true);
+
+        assert!(
+            wakeup.targeted_change_paths().is_none(),
+            "a due backstop must not take the targeted-path shortcut"
+        );
+        assert!(wakeup.names(Path::new("/var/log/unnotified.log"), None));
     }
 
     #[test]
