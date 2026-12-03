@@ -551,12 +551,11 @@ async fn zoo_oldest_first_drains_oldest_before_newer() {
     );
 }
 
-/// Discovered by `proptest` DST! `FileWatcher::is_gzipped` calls `fill_buf()`
-/// once and checks `header_bytes.starts_with(GZIP_MAGIC)`. If the OS returns a
-/// 1-byte short read (`\x1f`), a complete valid gzip file is permanently
-/// misclassified as plain text.
+/// Regression test for #27314 (originally discovered by `proptest` DST):
+/// `FileWatcher::is_gzipped` now handles 1-byte short reads cleanly and
+/// decompresses the gzip stream instead of treating it as plain text.
 #[tokio::test]
-async fn zoo_is_gzipped_fails_on_one_byte_short_read() {
+async fn zoo_is_gzipped_handles_one_byte_short_read() {
     let clock = SimClock::new();
     let fs = SimFileSystem::new(clock.clone());
     fs.set_max_bytes_per_read(Some(1));
@@ -572,11 +571,8 @@ async fn zoo_is_gzipped_fails_on_one_byte_short_read() {
     let mut lines = Vec::new();
     step_and_ack(&mut state, &mut lines).await;
 
-    // CURRENT BEHAVIOR (bug): misclassified as plain text because first read returned 1 byte.
-    assert!(
-        lines.iter().all(|l| l.text.as_ref() != b"hello_gzip"),
-        "expected current buggy behavior to fail to decompress gzip on 1-byte short read"
-    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text.as_ref(), b"hello_gzip");
 }
 
 /// Discovered by `proptest` DST! Transient `EACCES` on a watched file causes

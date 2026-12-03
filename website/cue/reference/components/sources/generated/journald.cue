@@ -76,7 +76,7 @@ generated: components: sources: journald: configuration: {
 		type: object: {
 			examples: [{
 				"_SYSTEMD_UNIT": ["sshd.service", "ntpd.service"]
-				"_TRANSPORT": ["kernel"]
+				"_TRANSPORT":    ["kernel"]
 			}]
 			options: "*": {
 				description: "The set of field values to match in journal entries that are to be excluded."
@@ -122,7 +122,7 @@ generated: components: sources: journald: configuration: {
 		type: object: {
 			examples: [{
 				"_SYSTEMD_UNIT": ["sshd.service", "ntpd.service"]
-				"_TRANSPORT": ["kernel"]
+				"_TRANSPORT":    ["kernel"]
 			}]
 			options: "*": {
 				description: "The set of field values to match in journal entries that are to be included."
