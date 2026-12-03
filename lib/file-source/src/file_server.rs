@@ -2116,6 +2116,35 @@ where
                                 }
                             }
 
+                            let old_path = fp_map.get(&old_key).map(|watcher| watcher.path.clone());
+                            if old_reader_is_idle
+                                && let Some(old_path) = old_path
+                                && self.paths_provider.is_included(&old_path) == Some(true)
+                            {
+                                let identity = fp_map.get(&old_key).and_then(FileWatcher::identity);
+                                let identity_check = fp_map.get(&old_key).map(|watcher| {
+                                    watcher.candidate_has_tracked_identity(old_path.clone())
+                                });
+                                let path_has_identity = match identity_check {
+                                    Some(check) => check.await,
+                                    None => false,
+                                };
+                                if path_has_identity && let Some(identity) = identity {
+                                    let result = fp_map
+                                        .get_mut(&old_key)
+                                        .expect("replacement owner exists")
+                                        .reactivate_at_path_if_same_identity(
+                                            old_path.clone(),
+                                            identity,
+                                        )
+                                        .await;
+                                    if let Err(error) = result {
+                                        self.emitter.emit_file_watch_error(&old_path, error);
+                                        continue;
+                                    }
+                                }
+                            }
+
                             let old = fp_map.get_mut(&old_key).expect("replacement owner exists");
                             checkpoints.replace_reader(
                                 ReaderCheckpoint {
@@ -4708,6 +4737,93 @@ mod tests {
                 .expect("the replacement must be read from its beginning")
                 .bytes,
             "header"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_included_archive_is_reactivated_before_its_same_fingerprint_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&path, b"header\nold tail\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[archive.clone(), path.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let key = server
+            .fingerprinter
+            .fingerprint_or_emit(
+                &path,
+                &mut file_source_common::KnownSmallFiles::default(),
+                &NoopEmitter,
+            )
+            .await
+            .expect("the original must fingerprint");
+        let mut watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            true,
+        )
+        .await
+        .unwrap();
+        while watcher.read_line().await.unwrap().raw_line.is_some() {}
+        watcher.deactivate().await;
+        assert!(watcher.is_idle());
+        let generation = watcher.generation();
+        let mut readers = ReaderRegistry::from([(key, watcher)]);
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(key), generation, readers[&key].get_file_position());
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+
+        std::fs::rename(&path, &archive).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&archive)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"stranded\n"))
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(60)),
+            )
+            .unwrap();
+        std::fs::write(&path, b"header\nnew tail\n").unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let mut lines = Vec::new();
+        for (&file_id, watcher) in readers.reading_mut().filter(|(_, watcher)| watcher.retired) {
+            assert_eq!(watcher.path, archive);
+            read_watcher_batch(watcher, file_id, &mut lines, usize::MAX, |_| {})
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<Vec<_>>(),
+            vec![&b"stranded"[..]],
+            "the included archive tail must be drained before its reader is retired"
         );
     }
 
