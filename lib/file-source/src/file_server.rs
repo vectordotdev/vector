@@ -1878,8 +1878,7 @@ where
                 } else if let Some(fingerprint) = matching_fingerprint {
                     checkpoints.bind_reader(generation, fingerprint);
                 }
-                if !reader_restarted
-                    && !needs_fingerprint
+                if !checkpoints.reader_needs_fingerprint(watcher.generation())
                     && self.paths_provider.is_included(&path) == Some(true)
                 {
                     fp_map.restore_retired(reader_id, matching_fingerprint);
@@ -8235,31 +8234,33 @@ mod tests {
             .await;
         assert!(!checkpoints.reader_needs_fingerprint(middle_generation));
         assert_eq!(checkpoints.get_acknowledged(middle), Some(0));
+        let restored = readers
+            .get(&middle)
+            .expect("a bound included archive must be restored to the discovery index");
+        assert_eq!(restored.path, archive);
+        assert!(!restored.retired);
         assert_eq!(
             readers.len(),
             3,
             "discovering an archive must not create a duplicate reader"
         );
 
-        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
-        server
-            .drain_retired_readers(
-                &mut readers,
-                &checkpoints,
-                &mut CollectSink(Arc::clone(&output)),
-            )
-            .await
-            .unwrap();
-        let output = output.lock().unwrap();
-        let line = output
+        let mut lines = Vec::new();
+        read_watcher_batch(
+            readers.get_mut(&middle).unwrap(),
+            middle,
+            &mut lines,
+            1024,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let line = lines
             .iter()
             .find(|line| line.generation == middle_generation)
             .unwrap();
         assert_eq!(line.text, b"middle"[..]);
-        assert_eq!(
-            line.file_id, original,
-            "in-flight lines retain their provisional key"
-        );
+        assert_eq!(line.file_id, middle);
         checkpoints.acknowledge_reader(line.generation, line.end_offset);
         assert_eq!(checkpoints.get_acknowledged(middle), Some(7));
         assert_eq!(checkpoints.get_acknowledged(original), Some(0));
@@ -8355,7 +8356,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_idle_reader_resets_its_checkpoint_if_the_archive_was_truncated() {
+    async fn included_idle_archive_resets_its_checkpoint_if_truncated() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("a-current.log");
         let archive = directory.path().join("z-archive.log");
@@ -8387,7 +8388,6 @@ mod tests {
         watcher.read_line().await.unwrap().raw_line.unwrap();
         assert_eq!(watcher.get_file_position(), 11);
         watcher.deactivate().await;
-        let old_identity = watcher.identity().unwrap();
         let old_generation = watcher.generation();
 
         let checkpoints = CheckpointsView::default();
@@ -8414,9 +8414,11 @@ mod tests {
             )
             .await;
 
-        let retired_id = readers.retired_with_identity(old_identity).unwrap();
-        let watcher = readers.get_by_id_mut(retired_id).unwrap();
+        let watcher = readers
+            .get_mut(&rewritten_key)
+            .expect("a rebound included archive must be restored");
         assert_eq!(watcher.path, archive);
+        assert!(!watcher.retired);
         assert_eq!(watcher.get_file_position(), 0);
         assert_ne!(watcher.generation(), old_generation);
         assert_eq!(checkpoints.get_acknowledged(old_key), None);
@@ -8424,7 +8426,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_active_reader_resets_its_checkpoint_if_the_archive_was_truncated() {
+    async fn included_active_archive_resets_its_checkpoint_if_truncated() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("a-current.log");
         let archive = directory.path().join("z-archive.log");
@@ -8459,7 +8461,6 @@ mod tests {
             "the reader must stay active for this path"
         );
         assert_eq!(watcher.get_file_position(), 11);
-        let old_identity = watcher.identity().unwrap();
         let old_generation = watcher.generation();
 
         let checkpoints = CheckpointsView::default();
@@ -8486,9 +8487,11 @@ mod tests {
             )
             .await;
 
-        let retired_id = readers.retired_with_identity(old_identity).unwrap();
-        let watcher = readers.get_by_id_mut(retired_id).unwrap();
+        let watcher = readers
+            .get_mut(&rewritten_key)
+            .expect("a rebound included archive must be restored");
         assert_eq!(watcher.path, archive);
+        assert!(!watcher.retired);
         assert!(watcher.is_active());
         assert_eq!(watcher.get_file_position(), 0);
         assert_ne!(watcher.generation(), old_generation);
@@ -8544,7 +8547,6 @@ mod tests {
             watcher.read_line().await.unwrap().raw_line.is_none(),
             "the checkpointed gzip backlog must remain skipped"
         );
-        let old_identity = watcher.identity().unwrap();
         let old_generation = watcher.generation();
 
         let checkpoints = CheckpointsView::default();
@@ -8574,10 +8576,12 @@ mod tests {
             )
             .await;
 
-        let retired_id = readers.retired_with_identity(old_identity).unwrap();
-        let watcher = readers.get_by_id_mut(retired_id).unwrap();
+        let watcher = readers
+            .get_mut(&rewritten_key)
+            .expect("a rebound included archive must be restored");
         let rewritten_generation = watcher.generation();
         assert_eq!(watcher.path, archive);
+        assert!(!watcher.retired);
         assert!(watcher.is_active());
         assert_eq!(watcher.get_file_position(), 0);
         assert_ne!(rewritten_generation, old_generation);
