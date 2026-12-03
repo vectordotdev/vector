@@ -711,7 +711,7 @@ impl TlsFileWatcher {
             .cloned()
             .collect::<Vec<_>>();
         let mut registered_directories = self.watched_directories.clone();
-        let mut successfully_added = Vec::new();
+        let mut successfully_added: Vec<PathBuf> = Vec::new();
         for directory in &added_directories {
             if let Err(error) = self.watcher.watch(directory) {
                 for added in successfully_added {
