@@ -100,14 +100,17 @@ pub trait FileSystem: Clone + Send + Sync + 'static {
     /// Renames a file from `from` to `to`, replacing `to` if it exists.
     fn rename(&self, from: &Path, to: &Path) -> impl Future<Output = io::Result<()>> + Send;
 
-    /// Creates/truncates `path`, streams bytes via `write_fn`, and syncs to durable storage.
-    fn write_file_sync_with<F>(
+    /// Creates/truncates `path`, streams bytes via `write_fn`, syncs to durable storage,
+    /// and returns `write_fn`'s output value (allowing callers to move and reclaim owned
+    /// state without cloning).
+    fn write_file_sync_with<F, T>(
         &self,
         path: &Path,
         write_fn: F,
-    ) -> impl Future<Output = io::Result<()>> + Send
+    ) -> impl Future<Output = io::Result<T>> + Send
     where
-        F: FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static;
+        F: FnOnce(&mut dyn io::Write) -> io::Result<T> + Send + 'static,
+        T: Send + 'static;
 }
 
 /// Production [`FileSystem`] backed by `tokio::fs` and `std::fs`.
@@ -134,17 +137,18 @@ impl FileSystem for OsFileSystem {
         fs::rename(from, to).await
     }
 
-    async fn write_file_sync_with<F>(&self, path: &Path, write_fn: F) -> io::Result<()>
+    async fn write_file_sync_with<F, T>(&self, path: &Path, write_fn: F) -> io::Result<T>
     where
-        F: FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+        F: FnOnce(&mut dyn io::Write) -> io::Result<T> + Send + 'static,
+        T: Send + 'static,
     {
         let path = path.to_path_buf();
         // spawn_blocking shouldn't be needed: https://github.com/vectordotdev/vector/issues/23743
-        tokio::task::spawn_blocking(move || -> io::Result<()> {
+        tokio::task::spawn_blocking(move || -> io::Result<T> {
             let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-            write_fn(&mut f)?;
+            let out = write_fn(&mut f)?;
             f.into_inner()?.sync_all()?;
-            Ok(())
+            Ok(out)
         })
         .await
         .map_err(io::Error::other)?

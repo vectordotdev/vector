@@ -844,17 +844,18 @@ impl FileSystem for SimFileSystem {
         std::future::ready(result)
     }
 
-    fn write_file_sync_with<F>(
+    fn write_file_sync_with<F, T>(
         &self,
         path: &Path,
         write_fn: F,
-    ) -> impl std::future::Future<Output = io::Result<()>> + Send
+    ) -> impl std::future::Future<Output = io::Result<T>> + Send
     where
-        F: FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+        F: FnOnce(&mut dyn io::Write) -> io::Result<T> + Send + 'static,
+        T: Send + 'static,
     {
         let result = (|| {
             let mut data = Vec::new();
-            write_fn(&mut data)?;
+            let out = write_fn(&mut data)?;
             let mut inner = self.inner.lock().unwrap();
             inner.stats.writes += 1;
             if let Some(kind) = inner.next_write_error.take() {
@@ -891,7 +892,7 @@ impl FileSystem for SimFileSystem {
                     "injected partial write crash",
                 ));
             }
-            Ok(())
+            Ok(out)
         })();
         std::future::ready(result)
     }

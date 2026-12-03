@@ -9,7 +9,7 @@ use tokio::io::AsyncReadExt as _;
 use crate::file_server::{FileServer, FileServerState, Line};
 
 use super::{
-    action::{DstConfig, arb_actions, arb_dst_config},
+    action::{DstConfig, SimAction, arb_actions, arb_dst_config},
     clock::SimClock,
     emitter::RecordingEmitter,
     fs::{SimFileSystem, SimPathsProvider},
@@ -350,6 +350,47 @@ async fn slow_io_does_not_backdate_grace_periods() {
     clock.advance(Duration::from_secs(8));
     step_and_ack(&mut state, &mut lines).await;
     assert!(!fs.exists("/logs/z_small.log"));
+}
+
+#[test]
+fn dst_final_drain_handles_large_backlog_and_rotate_outside_glob() {
+    // Repro 1 (pront): 2-member gzip in slot 0 + 119 lines in slot 1 with oldest_first & max_read_bytes=32.
+    let mut actions = vec![SimAction::CreateGzipFile {
+        slot: 0,
+        members: 2,
+    }];
+    actions.extend(std::iter::repeat_n(SimAction::AppendLine { slot: 1 }, 119));
+    run_dst_scenario(
+        DstConfig {
+            strategy: FingerprintStrategy::DevInode,
+            oldest_first: true,
+            max_read_bytes: 32,
+            max_line_bytes: 128,
+            max_bytes_per_read: None,
+            remove_after_secs: None,
+            rotate_wait_secs: 300,
+        },
+        &actions,
+    )
+    .expect("119-line oldest_first backlog must drain completely");
+
+    // Repro 2 (Codex): 118 lines in slot 0 + RotateOutsideGlob with max_read_bytes=32 & rotate_wait=300s.
+    let mut actions2: Vec<SimAction> =
+        std::iter::repeat_n(SimAction::AppendLine { slot: 0 }, 118).collect();
+    actions2.push(SimAction::RotateOutsideGlob { slot: 0 });
+    run_dst_scenario(
+        DstConfig {
+            strategy: FingerprintStrategy::DevInode,
+            oldest_first: false,
+            max_read_bytes: 32,
+            max_line_bytes: 128,
+            max_bytes_per_read: None,
+            remove_after_secs: None,
+            rotate_wait_secs: 300,
+        },
+        &actions2,
+    )
+    .expect("118-line RotateOutsideGlob backlog must drain without expiring rotate_wait");
 }
 
 // ---------------------------------------------------------------------------

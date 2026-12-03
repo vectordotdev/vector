@@ -1,49 +1,75 @@
 use std::{
     future::Future,
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
 
-/// Base offset for monotonic instants so `checked_sub` behaves like an OS
-/// uptime clock and does not underflow for recently-modified files at startup.
+/// Base offset for simulated monotonic instants so `checked_sub` does not
+/// underflow for recently-modified files at simulation startup.
 pub const MONOTONIC_EPOCH_OFFSET: Duration = Duration::from_hours(365 * 24 * 100);
 
-/// A monotonic timestamp independent of OS clock types, suitable for both
-/// production (`SystemClock`) and deterministic simulation (`SimClock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MonotonicInstant(Duration);
+enum MonotonicInstantInner {
+    Os(Instant),
+    Sim(Duration),
+}
+
+/// A monotonic timestamp independent of OS clock types, suitable for both
+/// production (`SystemClock`, backed directly by native `std::time::Instant`)
+/// and deterministic simulation (`SimClock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonotonicInstant(MonotonicInstantInner);
 
 impl MonotonicInstant {
-    /// Construct a `MonotonicInstant` from a duration since the clock's origin.
+    /// Construct a simulated `MonotonicInstant` from a duration since the sim clock's origin.
     #[must_use]
     pub const fn from_duration(duration: Duration) -> Self {
-        Self(duration)
-    }
-
-    /// Return the underlying duration since the clock's origin.
-    #[must_use]
-    pub const fn as_duration(self) -> Duration {
-        self.0
+        Self(MonotonicInstantInner::Sim(duration))
     }
 
     /// Add a duration, returning `None` on overflow.
     #[must_use]
     pub fn checked_add(self, duration: Duration) -> Option<Self> {
-        self.0.checked_add(duration).map(Self)
+        match self.0 {
+            MonotonicInstantInner::Os(inst) => inst
+                .checked_add(duration)
+                .map(|i| Self(MonotonicInstantInner::Os(i))),
+            MonotonicInstantInner::Sim(dur) => dur
+                .checked_add(duration)
+                .map(|d| Self(MonotonicInstantInner::Sim(d))),
+        }
     }
 
     /// Subtract a duration, returning `None` on underflow.
     #[must_use]
     pub fn checked_sub(self, duration: Duration) -> Option<Self> {
-        self.0.checked_sub(duration).map(Self)
+        match self.0 {
+            MonotonicInstantInner::Os(inst) => inst
+                .checked_sub(duration)
+                .map(|i| Self(MonotonicInstantInner::Os(i))),
+            MonotonicInstantInner::Sim(dur) => dur
+                .checked_sub(duration)
+                .map(|d| Self(MonotonicInstantInner::Sim(d))),
+        }
     }
 
     /// Returns the amount of time elapsed from `earlier` to `self`, saturating at zero.
     #[must_use]
     pub fn saturating_duration_since(self, earlier: Self) -> Duration {
-        self.0.saturating_sub(earlier.0)
+        match (self.0, earlier.0) {
+            (MonotonicInstantInner::Os(a), MonotonicInstantInner::Os(b)) => {
+                a.saturating_duration_since(b)
+            }
+            (MonotonicInstantInner::Sim(a), MonotonicInstantInner::Sim(b)) => a.saturating_sub(b),
+            _ => {
+                debug_assert!(
+                    false,
+                    "cannot compare OS MonotonicInstant with simulated MonotonicInstant"
+                );
+                Duration::ZERO
+            }
+        }
     }
 }
 
@@ -59,16 +85,14 @@ pub trait Clock: Clone + Send + Sync + 'static {
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
 }
 
-/// Production [`Clock`] backed by the OS monotonic clock, `Utc::now()`, and `tokio::time::sleep`.
+/// Production [`Clock`] backed directly by `std::time::Instant::now()`, `Utc::now()`,
+/// and `tokio::time::sleep`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
-static SYSTEM_EPOCH: OnceLock<Instant> = OnceLock::new();
-
 impl Clock for SystemClock {
     fn now(&self) -> MonotonicInstant {
-        let epoch = SYSTEM_EPOCH.get_or_init(Instant::now);
-        MonotonicInstant(MONOTONIC_EPOCH_OFFSET.saturating_add(epoch.elapsed()))
+        MonotonicInstant(MonotonicInstantInner::Os(Instant::now()))
     }
 
     fn now_utc(&self) -> DateTime<Utc> {
