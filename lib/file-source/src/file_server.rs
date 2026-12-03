@@ -6196,6 +6196,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_one_byte_rewrite_prefix_detects_a_following_rewrite() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"first\nsecond\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut file_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        file_server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 2,
+            },
+            1024,
+            true,
+        );
+
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = file_server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original two-line file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            true,
+        )
+        .await
+        .unwrap();
+        while watcher.read_line().await.unwrap().raw_line.is_some() {}
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+        let checkpoints = CheckpointsView::default();
+
+        std::fs::write(&path, b"x").unwrap();
+        file_server
+            .discover_changed_paths(
+                &HashSet::from([path.clone()]),
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+            )
+            .await;
+        assert!(
+            readers
+                .get_mut(&file_id)
+                .unwrap()
+                .read_line()
+                .await
+                .unwrap()
+                .raw_line
+                .is_none(),
+            "the one-byte rewrite is an unterminated partial record"
+        );
+
+        std::fs::write(&path, b"y\n").unwrap();
+        file_server
+            .discover_changed_paths(
+                &HashSet::from([path]),
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+            )
+            .await;
+        let line = readers
+            .get_mut(&file_id)
+            .unwrap()
+            .read_line()
+            .await
+            .unwrap()
+            .raw_line
+            .expect("the newest rewrite must produce a line");
+        assert_eq!(line.bytes, Bytes::from_static(b"y"));
+    }
+
+    #[tokio::test]
     async fn a_completed_rewrite_does_not_rewind_a_reader_that_already_restarted() {
         // The reader is rewound while the rewrite is still incomplete, reads from it, and only then
         // does the fingerprint complete. Rewinding again there replays what it emitted.
