@@ -355,6 +355,8 @@ struct TrackedPathIndex {
     /// Without it, rekeying scans every value: measured at 935ms for 20k rewrites, *worse* than the
     /// 185ms linear search this type replaces.
     paths_by_key: HashMap<FileFingerprint, Vec<PathBuf>>,
+    #[cfg(test)]
+    builds: usize,
 }
 
 impl TrackedPathIndex {
@@ -366,6 +368,10 @@ impl TrackedPathIndex {
         cwd: Option<&Path>,
     ) -> Option<FileFingerprint> {
         if self.keys_by_path.is_none() {
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
             let mut index: HashMap<PathBuf, FileFingerprint> =
                 HashMap::with_capacity(fp_map.len() * 2);
             let mut by_key: HashMap<FileFingerprint, Vec<PathBuf>> =
@@ -417,6 +423,22 @@ impl TrackedPathIndex {
     fn paths_changed(&mut self) {
         self.keys_by_path = None;
         self.paths_by_key.clear();
+    }
+
+    fn inserted(&mut self, key: FileFingerprint, watcher: &FileWatcher, cwd: Option<&Path>) {
+        let Some(keys_by_path) = self.keys_by_path.as_mut() else {
+            return;
+        };
+        let paths_by_key = &mut self.paths_by_key;
+        let mut record = |spelling: PathBuf| {
+            if keys_by_path.entry(spelling.clone()).or_insert(key) == &key {
+                paths_by_key.entry(key).or_default().push(spelling);
+            }
+        };
+        record(crate::absolutize(&watcher.path, cwd));
+        if let Some(canonical) = watcher.canonical_path() {
+            record(canonical.to_path_buf());
+        }
     }
 }
 
@@ -2160,9 +2182,15 @@ where
                     }
                 } else {
                     // untracked file fingerprint
-                    tracked_path_index.paths_changed();
                     self.watch_new_file(path, file_id, fp_map, checkpoints, false)
                         .await;
+                    if let Some(watcher) = fp_map.get(&file_id) {
+                        tracked_path_index.inserted(
+                            file_id,
+                            watcher,
+                            cwd_for_notify_comparison.as_deref(),
+                        );
+                    }
                     self.emit_open_and_idle_counts(fp_map);
                 }
             } else {
@@ -3275,6 +3303,53 @@ mod tests {
         assert!(idle_watcher_can_be_polled(false, true, true));
         assert!(!idle_watcher_can_be_polled(false, true, false));
         assert!(!idle_watcher_can_be_polled(false, false, true));
+    }
+
+    #[tokio::test]
+    async fn inserting_readers_updates_built_path_index_incrementally() {
+        let directory = tempfile::tempdir().unwrap();
+        let first_path = directory.path().join("first.log");
+        let second_path = directory.path().join("second.log");
+        std::fs::write(&first_path, b"first\n").unwrap();
+        std::fs::write(&second_path, b"second\n").unwrap();
+
+        let first_key = FileFingerprint::FirstLinesChecksum(1);
+        let second_key = FileFingerprint::FirstLinesChecksum(2);
+        let first_watcher = FileWatcher::new(
+            first_path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let second_watcher = FileWatcher::new(
+            second_path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut readers = ReaderRegistry::from([(first_key, first_watcher)]);
+        let mut index = TrackedPathIndex::default();
+        assert_eq!(
+            index.key_for_path(&readers, &first_path, None, None),
+            Some(first_key)
+        );
+
+        readers.insert(second_key, second_watcher);
+        index.inserted(second_key, readers.get(&second_key).unwrap(), None);
+
+        assert_eq!(
+            index.key_for_path(&readers, &second_path, None, None),
+            Some(second_key)
+        );
+        assert_eq!(index.builds, 1);
     }
 
     #[test]
