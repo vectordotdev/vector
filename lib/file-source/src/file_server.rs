@@ -1780,6 +1780,7 @@ where
             .flatten();
 
         let mut tracked_path_index = TrackedPathIndex::default();
+        let mut rename_tree_identities_by_root = HashMap::new();
         let prefix_wanted = if fp_map.values().any(FileWatcher::rewind_pending) {
             PrefixWanted::Yes
         } else {
@@ -1971,11 +1972,16 @@ where
                                         Some(paths) => Some(identify_event_paths(paths).await),
                                         None => None,
                                     };
-                                    let tree_identities = identify_paths_in_tree(&root).await;
+                                    if !rename_tree_identities_by_root.contains_key(&root) {
+                                        rename_tree_identities_by_root.insert(
+                                            root.clone(),
+                                            identify_paths_in_tree(&root).await,
+                                        );
+                                    }
                                     let search = fp_map.get(&old_key).map(|watcher| {
                                         watcher.find_renamed_path_with_identities(
                                             event_identities.as_ref(),
-                                            Some(&tree_identities),
+                                            rename_tree_identities_by_root.get(&root),
                                         )
                                     });
                                     match search {
@@ -5208,6 +5214,108 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![b"later-tail".as_slice()]
         );
+    }
+
+    #[tokio::test]
+    async fn discover_recovers_multiple_idle_rotations_under_one_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::new();
+        let rotations = [
+            ("a-current.log", "a-current.log.1", b"old-a\n".as_slice()),
+            ("b-current.log", "b-current.log.1", b"old-b\n".as_slice()),
+        ];
+        let mut old_keys = Vec::new();
+
+        for (current_name, _, contents) in &rotations {
+            let path = directory.path().join(current_name);
+            std::fs::write(&path, contents).unwrap();
+            let key = server
+                .fingerprinter
+                .fingerprint_or_emit(&path, &mut small, &NoopEmitter)
+                .await
+                .unwrap();
+            let mut watcher = FileWatcher::new(
+                path,
+                ReadFrom::Beginning,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+            .await
+            .unwrap();
+            while watcher.read_line().await.unwrap().raw_line.is_some() {}
+            watcher.deactivate().await;
+            assert!(watcher.is_idle());
+            checkpoints.register_reader(
+                Some(key),
+                watcher.generation(),
+                watcher.get_file_position(),
+            );
+            readers.insert(key, watcher);
+            old_keys.push(key);
+        }
+
+        for (current_name, archive_name, _) in &rotations {
+            std::fs::rename(
+                directory.path().join(current_name),
+                directory.path().join(archive_name),
+            )
+            .unwrap();
+            let replacement = if current_name.starts_with('a') {
+                b"new-a\n".as_slice()
+            } else {
+                b"new-b\n".as_slice()
+            };
+            std::fs::write(directory.path().join(current_name), replacement).unwrap();
+        }
+        let replacement_keys = server
+            .fingerprinter
+            .fingerprint_or_emit(
+                &directory.path().join("a-current.log"),
+                &mut small,
+                &NoopEmitter,
+            )
+            .await
+            .unwrap();
+        let second_replacement_key = server
+            .fingerprinter
+            .fingerprint_or_emit(
+                &directory.path().join("b-current.log"),
+                &mut small,
+                &NoopEmitter,
+            )
+            .await
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        for ((_, archive_name, _), old_key) in rotations.iter().zip(old_keys) {
+            let watcher = readers.get(&old_key).expect("old reader remains tracked");
+            assert_eq!(watcher.path, directory.path().join(archive_name));
+            assert!(watcher.path_is_outside_glob());
+        }
+        assert!(readers.contains_key(&replacement_keys));
+        assert!(readers.contains_key(&second_replacement_key));
+        assert_eq!(readers.len(), 4);
     }
 
     #[tokio::test]
