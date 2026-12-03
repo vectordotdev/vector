@@ -604,15 +604,23 @@ where
         // any mutations made by VRL will be ignored regardless. If they have configured
         // `reroute_dropped`, however, we still need to do the clone to ensure that we can forward
         // the event to the `dropped` output.
+        //
+        // A metric can also fail a program that the compiler considers infallible. When the metric
+        // rejects an edit, such as a string assigned to `.gauge.value`, VRL ignores the error and
+        // the field keeps its old value, while the compiler assumes the new one. A later
+        // expression that relies on the assumed type can then fail. `del()` can edit a metric too,
+        // and its paths are only listed as queries, so both lists count.
+        let info = self.program.info();
         let forward_on_error = !self.drop_on_error || self.reroute_dropped;
         let forward_on_abort = !self.drop_on_abort || self.reroute_dropped;
-        let original_event = if (self.program.info().fallible && forward_on_error)
-            || (self.program.info().abortable && forward_on_abort)
-        {
-            Some(event.clone())
-        } else {
-            None
-        };
+        let uses_event = !info.target_queries.is_empty() || !info.target_assignments.is_empty();
+        let can_fail = info.fallible || (uses_event && matches!(event, Event::Metric(_)));
+        let original_event =
+            if (can_fail && forward_on_error) || (info.abortable && forward_on_abort) {
+                Some(event.clone())
+            } else {
+                None
+            };
 
         let log_namespace = event
             .maybe_as_log()
@@ -1578,6 +1586,85 @@ mod tests {
             assert_eq!(metric.value(), &expected, "{name}");
             assert_eq!(metric.kind(), MetricKind::Absolute, "{name}");
         }
+    }
+
+    /// The metric rejects the string assigned to `.gauge.value`, so the value stays a float while
+    /// the compiler assumes a string. `upcase` then fails, although the compiler considers the
+    /// program infallible. The tag edits before it succeed and must not reach the output.
+    const REJECTED_METRIC_WRITE: &str = r#"
+        .tags.env = "prod"
+        del(.tags.region)
+        .gauge.value = "abc"
+        .tags.shout = upcase(.gauge.value)
+    "#;
+
+    fn gauge_with_region() -> Event {
+        Event::Metric(
+            Metric::new(
+                "queue_depth",
+                MetricKind::Absolute,
+                MetricValue::Gauge { value: 42.0 },
+            )
+            .with_tags(Some(metric_tags! { "region" => "us" })),
+        )
+    }
+
+    #[test]
+    fn remap_metric_rejected_write_forwards_original() {
+        let tform = remap(RemapConfig {
+            source: Some(REJECTED_METRIC_WRITE.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tform_state = tform.new_state();
+
+        // Two events in a row: the transform keeps running after the first error.
+        for _ in 0..2 {
+            let original = gauge_with_region();
+            let result = transform_one(&tform, &mut tform_state, original.clone()).unwrap();
+            assert_eq!(result, original);
+        }
+    }
+
+    #[test]
+    fn remap_metric_rejected_write_reroutes_original() {
+        let tform = remap(RemapConfig {
+            source: Some(REJECTED_METRIC_WRITE.to_string()),
+            drop_on_error: true,
+            reroute_dropped: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tform_state = tform.new_state();
+
+        let original = gauge_with_region();
+        let dropped = transform_one_fallible(&tform, &mut tform_state, original.clone())
+            .expect_err("the event should go to the dropped output");
+        // Rerouting adds `metadata.dropped.*` tags, so check the original tags one by one.
+        let tags = dropped
+            .as_metric()
+            .tags()
+            .expect("the metric should keep its tags");
+        assert_eq!(tags.get("region"), Some("us"));
+        assert!(!tags.contains_key("env"));
+        assert!(!tags.contains_key("shout"));
+        assert_eq!(dropped.as_metric().value(), original.as_metric().value());
+    }
+
+    #[test]
+    fn remap_metric_rejected_write_drops_event() {
+        let tform = remap(RemapConfig {
+            source: Some(REJECTED_METRIC_WRITE.to_string()),
+            drop_on_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tform_state = tform.new_state();
+
+        assert_eq!(
+            transform_one(&tform, &mut tform_state, gauge_with_region()),
+            None
+        );
     }
 
     #[test]
