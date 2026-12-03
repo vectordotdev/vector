@@ -609,12 +609,18 @@ where
         // rejects an edit, such as a string assigned to `.gauge.value`, VRL ignores the error and
         // the field keeps its old value, while the compiler assumes the new one. A later
         // expression that relies on the assumed type can then fail. `del()` can edit a metric too,
-        // and its paths are only listed as queries, so both lists count.
+        // and its paths are only listed as queries, so both lists count. Metadata edits are never
+        // rejected, so `%` paths don't.
         let info = self.program.info();
         let forward_on_error = !self.drop_on_error || self.reroute_dropped;
         let forward_on_abort = !self.drop_on_abort || self.reroute_dropped;
-        let uses_event = !info.target_queries.is_empty() || !info.target_assignments.is_empty();
-        let can_fail = info.fallible || (uses_event && matches!(event, Event::Metric(_)));
+        let can_fail = info.fallible
+            || (matches!(event, Event::Metric(_))
+                && info
+                    .target_queries
+                    .iter()
+                    .chain(&info.target_assignments)
+                    .any(|path| path.prefix == PathPrefix::Event));
         let original_event =
             if (can_fail && forward_on_error) || (info.abortable && forward_on_abort) {
                 Some(event.clone())
