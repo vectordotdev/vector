@@ -7,7 +7,6 @@ use std::{
 };
 use vector_lib::internal_event::emit;
 
-use async_stream::stream;
 use futures::{Stream, StreamExt, future, stream};
 use indexmap::IndexMap;
 use tokio::{sync::mpsc, task::JoinSet};
