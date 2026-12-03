@@ -3073,6 +3073,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_file_rotation_with_same_fingerprint_preserves_old_tail() {
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*.log")],
+            idle_timeout_secs: Some(0),
+            ..test_default_file_config(&dir)
+        };
+
+        let path = dir.path().join("app.log");
+        let archive_path = dir.path().join("app.log.1");
+        let counter = Arc::new(AtomicUsize::new(0));
+        let received = run_file_source(
+            &config,
+            NoAcks,
+            LogNamespace::Legacy,
+            Some(Arc::clone(&counter)),
+            async {
+                let mut old_file = File::create(&path).unwrap();
+                writeln!(&mut old_file, "shared fingerprint").unwrap();
+                old_file.flush().unwrap();
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&counter), |count| count >= 1, 5_000)
+                    .await;
+
+                sleep(Duration::from_millis(750)).await;
+                fs::rename(&path, &archive_path).unwrap();
+                let mut replacement = File::create(&path).unwrap();
+                writeln!(&mut replacement, "shared fingerprint").unwrap();
+                replacement.flush().unwrap();
+                writeln!(&mut old_file, "late old tail").unwrap();
+                old_file.flush().unwrap();
+
+                wait_for_atomic_usize_timeout_ms(Arc::clone(&counter), |count| count >= 2, 5_000)
+                    .await;
+                sleep(Duration::from_millis(250)).await;
+            },
+        )
+        .await;
+
+        let mut lines = extract_messages_string(received);
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec!["late old tail", "shared fingerprint", "shared fingerprint"]
+        );
+    }
+
+    #[tokio::test]
     async fn idle_outside_glob_replacement_is_not_reopened() {
         let dir = tempdir().unwrap();
         let config = file::FileConfig {

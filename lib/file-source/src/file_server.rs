@@ -1914,8 +1914,8 @@ where
                                 replacement.take_reader_restarted();
                             }
 
-                            let old_reader_is_idle = new_key != old_key
-                                && fp_map.get(&old_key).is_some_and(FileWatcher::is_idle);
+                            let old_reader_is_idle =
+                                fp_map.get(&old_key).is_some_and(FileWatcher::is_idle);
                             let relocated_old_path = if old_reader_is_idle {
                                 let root = fp_map
                                     .get(&old_key)
@@ -1946,13 +1946,18 @@ where
                                 && self.paths_provider.is_included(&relocated_old_path)
                                     == Some(false)
                             {
-                                let updated = match fp_map.get_mut(&old_key) {
-                                    Some(watcher) => {
+                                let old_identity =
+                                    fp_map.get(&old_key).and_then(FileWatcher::identity);
+                                let updated = match (fp_map.get_mut(&old_key), old_identity) {
+                                    (Some(watcher), Some(identity)) => {
                                         watcher
-                                            .update_path_if_same_identity(relocated_old_path)
+                                            .reactivate_at_path_if_same_identity(
+                                                relocated_old_path,
+                                                identity,
+                                            )
                                             .await
                                     }
-                                    None => continue,
+                                    _ => continue,
                                 };
                                 if let Err(error) = updated {
                                     self.emitter.emit_file_watch_error(&path, error);
@@ -1967,6 +1972,9 @@ where
                                         replacement.generation(),
                                         replacement.get_file_position(),
                                     );
+                                    if new_key == old_key {
+                                        fp_map.retire(old_key);
+                                    }
                                     fp_map.insert(new_key, replacement);
                                     tracked_path_index.paths_changed();
                                     continue;
