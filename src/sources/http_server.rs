@@ -393,8 +393,12 @@ impl SourceConfig for SimpleHttpConfig {
                     result = watcher.reload_loop(tls_config, reloader) => result,
                 };
                 match watcher_result {
-                    Ok(()) => error!(message = "TLS certificate file watcher stopped; the HTTP server will continue without live TLS reloads."),
-                    Err(error) => error!(message = "TLS certificate file watcher failed; the HTTP server will continue without live TLS reloads.", %error),
+                    Ok(()) => error!(
+                        message = "TLS certificate file watcher stopped; the HTTP server will continue without live TLS reloads."
+                    ),
+                    Err(error) => {
+                        error!(message = "TLS certificate file watcher failed; the HTTP server will continue without live TLS reloads.", %error)
+                    }
                 }
                 source.await
             })),
@@ -435,10 +439,7 @@ struct TlsWatchPaths {
 }
 
 impl TlsWatchPaths {
-    fn from_config(
-        tls: &TlsEnableableConfig,
-        watch_directory_events: bool,
-    ) -> crate::Result<Self> {
+    fn from_config(tls: &TlsEnableableConfig, watch_directory_events: bool) -> crate::Result<Self> {
         let cwd = std::env::current_dir()?;
         let configured_paths = [
             tls.options.crt_file.as_ref(),
@@ -463,9 +464,8 @@ impl TlsWatchPaths {
             };
             files.extend(normalized_path_forms(&path));
             if let Some(parent) = path.parent() {
-                directories.insert(
-                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()),
-                );
+                directories
+                    .insert(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
             }
             if let Ok(target) = std::fs::canonicalize(&path) {
                 files.extend(normalized_path_forms(&target));
@@ -488,7 +488,9 @@ impl TlsWatchPaths {
         !matches!(event.kind, EventKind::Access(_))
             && event.paths.iter().any(|path| {
                 let normalized_paths = normalized_path_forms(path);
-                normalized_paths.iter().any(|path| self.files.contains(path))
+                normalized_paths
+                    .iter()
+                    .any(|path| self.files.contains(path))
                     || (self.watch_directory_events
                         && normalized_paths
                             .iter()
@@ -594,8 +596,8 @@ impl TlsFileWatcher {
                 TlsFileSystemWatcher::Recommended(recommended_watcher(event_handler)?)
             }
             WatcherConfig::PollWatcher(interval) => {
-                let poll_config = notify::Config::default()
-                    .with_poll_interval(Duration::from_secs(*interval));
+                let poll_config =
+                    notify::Config::default().with_poll_interval(Duration::from_secs(*interval));
                 TlsFileSystemWatcher::Poll(notify::PollWatcher::new(event_handler, poll_config)?)
             }
         };
@@ -698,8 +700,8 @@ impl TlsFileWatcher {
                         .into());
                     }
                     Ok(Some(Ok(_))) => {
-                        quiet_deadline = (tokio::time::Instant::now() + DEBOUNCE)
-                            .min(maximum_deadline);
+                        quiet_deadline =
+                            (tokio::time::Instant::now() + DEBOUNCE).min(maximum_deadline);
                     }
                     Ok(Some(Err(error))) => {
                         error!(message = "TLS certificate file watcher failed.", %error);
@@ -847,14 +849,7 @@ impl HttpSource for SimpleHttpSource {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        io::Write,
-        net::SocketAddr,
-        pin::Pin,
-        str::FromStr,
-        time::Duration,
-    };
+    use std::{fs, io::Write, net::SocketAddr, pin::Pin, str::FromStr, time::Duration};
 
     use flate2::{
         Compression,
@@ -2120,9 +2115,11 @@ mod tests {
         ] {
             assert!(watch_paths.files.contains(&path));
         }
-        assert!(watch_paths
-            .directories
-            .contains(&fs::canonicalize(&directory).unwrap()));
+        assert!(
+            watch_paths
+                .directories
+                .contains(&fs::canonicalize(&directory).unwrap())
+        );
     }
 
     #[test]
@@ -2140,12 +2137,16 @@ mod tests {
             .watch_paths
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(watch_paths
-            .files
-            .contains(&tls.options.crt_file.clone().unwrap()));
-        assert!(watch_paths
-            .files
-            .contains(&tls.options.key_file.clone().unwrap()));
+        assert!(
+            watch_paths
+                .files
+                .contains(&tls.options.crt_file.clone().unwrap())
+        );
+        assert!(
+            watch_paths
+                .files
+                .contains(&tls.options.key_file.clone().unwrap())
+        );
     }
 
     #[test]
@@ -2193,17 +2194,20 @@ mod tests {
 
             assert!(paths.files.contains(&link));
             assert!(paths.files.contains(&target));
-            assert!(paths
-                .directories
-                .contains(&fs::canonicalize(&link_dir).unwrap()));
-            assert!(paths
-                .directories
-                .contains(&fs::canonicalize(&target_dir).unwrap()));
+            assert!(
+                paths
+                    .directories
+                    .contains(&fs::canonicalize(&link_dir).unwrap())
+            );
+            assert!(
+                paths
+                    .directories
+                    .contains(&fs::canonicalize(&target_dir).unwrap())
+            );
 
-            let target_event = FsEvent::new(notify::EventKind::Modify(
-                notify::event::ModifyKind::Any,
-            ))
-            .add_path(target);
+            let target_event =
+                FsEvent::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(target);
             assert!(paths.contains_change(&target_event));
             drop(paths);
 
@@ -2219,14 +2223,26 @@ mod tests {
                 .watch_paths
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(paths.files.contains(&fs::canonicalize(&next_target).unwrap()));
-            assert!(!paths.files.contains(&fs::canonicalize(target_dir.join("server.crt")).unwrap()));
-            assert!(watcher
-                .watched_directories
-                .contains(&fs::canonicalize(next_target_dir).unwrap()));
-            assert!(!watcher
-                .watched_directories
-                .contains(&fs::canonicalize(target_dir).unwrap()));
+            assert!(
+                paths
+                    .files
+                    .contains(&fs::canonicalize(&next_target).unwrap())
+            );
+            assert!(
+                !paths
+                    .files
+                    .contains(&fs::canonicalize(target_dir.join("server.crt")).unwrap())
+            );
+            assert!(
+                watcher
+                    .watched_directories
+                    .contains(&fs::canonicalize(next_target_dir).unwrap())
+            );
+            assert!(
+                !watcher
+                    .watched_directories
+                    .contains(&fs::canonicalize(target_dir).unwrap())
+            );
         }
     }
 
@@ -2250,13 +2266,13 @@ mod tests {
             tls.options.ca_file = None;
             let paths = TlsWatchPaths::from_config(&tls, false).unwrap();
             let resolved_event_path = fs::canonicalize(target_dir.join("server.crt")).unwrap();
-            let event = FsEvent::new(notify::EventKind::Modify(
-                notify::event::ModifyKind::Any,
-            ))
-            .add_path(resolved_event_path.clone());
+            let event = FsEvent::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(resolved_event_path.clone());
 
-            assert!(normalized_path_forms(&target_dir.join("server.crt"))
-                .contains(&resolved_event_path));
+            assert!(
+                normalized_path_forms(&target_dir.join("server.crt"))
+                    .contains(&resolved_event_path)
+            );
             assert!(paths.contains_change(&event));
         }
     }
