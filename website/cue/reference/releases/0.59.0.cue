@@ -472,7 +472,7 @@ releases: "0.59.0": {
 
 		#### Breaking Changes & Upgrade Guide
 
-		- Several stdlib functions now declare element-kind constraints on array parameters, enabling the compiler to detect element-type mismatches at compile time and automatically infer call-site infallibility.
+		- Several stdlib functions now declare the element type their array parameters accept. The compiler uses this to catch element-type mismatches at compile time and to determine when a call can't fail.
 
 		  See the [upgrade guide](/releases/0.59.0/#vrl-array-element-type-constraints) for affected functions and migration examples.
 
