@@ -14,7 +14,7 @@ releases: "0.21.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config", "reload"]
 			description: """
 				Vector no longer panics when reloading configuration that results in added components.
@@ -22,7 +22,7 @@ releases: "0.21.1": {
 			pr_numbers: [12290]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Vector no longer emits spurious `TRACE` level logs to `internal_logs` whenever `vector top` is run.
@@ -30,7 +30,7 @@ releases: "0.21.1": {
 			pr_numbers: [12300]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` no longer panics whenever an error is received from the Kubernetes API watch
@@ -39,7 +39,7 @@ releases: "0.21.1": {
 			pr_numbers: [12248]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["elasticsearch sink", "aws provider"]
 			description: """
 				The `elasticsearch` sink now correctly works again when using AWS authentication to send data to AWS
@@ -48,7 +48,7 @@ releases: "0.21.1": {
 			pr_numbers: [12258]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["nats source", "nats sink"]
 			description: """
 				The `nats` source and sink authentication options are now configurable. Previously Vector was not
@@ -57,7 +57,7 @@ releases: "0.21.1": {
 			pr_numbers: [12263, 12283]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now correctly pass the configured region to AWS STS when `assume_role` is used. This was
@@ -66,7 +66,7 @@ releases: "0.21.1": {
 			pr_numbers: [12315]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_cloudwatch_logs sink"]
 			description: """
 				The `aws_cloudwatch_logs` sink now correctly retries throttled requests again. This was a regression
@@ -75,7 +75,7 @@ releases: "0.21.1": {
 			pr_numbers: [12315]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector no longer panics when used with configuration options that take event paths such as `encoding.only_fields`.

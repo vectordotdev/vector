@@ -28,19 +28,19 @@ generated: components: sources: host_metrics: configuration: {
 					options: {
 						excludes: {
 							description: """
-																Any patterns which should be excluded.
+								Any patterns which should be excluded.
 
-																The patterns are matched using globbing.
-																"""
+								The patterns are matched using globbing.
+								"""
 							required: false
 							type: array: items: type: string: {}
 						}
 						includes: {
 							description: """
-																Any patterns which should be included.
+								Any patterns which should be included.
 
-																The patterns are matched using globbing.
-																"""
+								The patterns are matched using globbing.
+								"""
 							required: false
 							type: array: {
 								default: ["*"]
@@ -58,7 +58,7 @@ generated: components: sources: host_metrics: configuration: {
 					"""
 				required: false
 				type: uint: {
-					default: 100
+					default:  100
 					examples: [1, 3]
 				}
 			}
@@ -91,7 +91,18 @@ generated: components: sources: host_metrics: configuration: {
 					tcp:         "Metrics related to TCP connections."
 					temperature: "Metrics related to component temperatures."
 				}
-				examples: ["cgroups", "cpu", "disk", "filesystem", "load", "host", "memory", "network", "tcp", "temperature"]
+				examples: [
+					"cgroups",
+					"cpu",
+					"disk",
+					"filesystem",
+					"load",
+					"host",
+					"memory",
+					"network",
+					"tcp",
+					"temperature",
+				]
 			}
 		}
 	}
@@ -133,19 +144,19 @@ generated: components: sources: host_metrics: configuration: {
 					options: {
 						excludes: {
 							description: """
-																Any patterns which should be excluded.
+								Any patterns which should be excluded.
 
-																The patterns are matched using globbing.
-																"""
+								The patterns are matched using globbing.
+								"""
 							required: false
 							type: array: items: type: string: {}
 						}
 						includes: {
 							description: """
-																Any patterns which should be included.
+								Any patterns which should be included.
 
-																The patterns are matched using globbing.
-																"""
+								The patterns are matched using globbing.
+								"""
 							required: false
 							type: array: {
 								default: ["*"]
@@ -169,19 +180,19 @@ generated: components: sources: host_metrics: configuration: {
 					options: {
 						excludes: {
 							description: """
-																Any patterns which should be excluded.
+								Any patterns which should be excluded.
 
-																The patterns are matched using globbing.
-																"""
+								The patterns are matched using globbing.
+								"""
 							required: false
 							type: array: items: type: string: {}
 						}
 						includes: {
 							description: """
-																Any patterns which should be included.
+								Any patterns which should be included.
 
-																The patterns are matched using globbing.
-																"""
+								The patterns are matched using globbing.
+								"""
 							required: false
 							type: array: {
 								default: ["*"]
@@ -224,19 +235,19 @@ generated: components: sources: host_metrics: configuration: {
 				options: {
 					excludes: {
 						description: """
-																Any patterns which should be excluded.
+							Any patterns which should be excluded.
 
-																The patterns are matched using globbing.
-																"""
+							The patterns are matched using globbing.
+							"""
 						required: false
 						type: array: items: type: string: {}
 					}
 					includes: {
 						description: """
-																Any patterns which should be included.
+							Any patterns which should be included.
 
-																The patterns are matched using globbing.
-																"""
+							The patterns are matched using globbing.
+							"""
 						required: false
 						type: array: {
 							default: ["*"]

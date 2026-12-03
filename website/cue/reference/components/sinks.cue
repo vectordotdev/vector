@@ -1,6 +1,6 @@
 package metadata
 
-components: sinks: [Name=string]: {
+components: sinks: [string]~(Name,_): {
 	kind: "sink"
 
 	features: _
@@ -14,7 +14,7 @@ components: sinks: [Name=string]: {
 
 				A boolean value sets `enabled`; other healthcheck options retain their defaults.
 				"""
-			required:    generated.components.sinks.configuration.healthcheck.required
+			required: generated.components.sinks.configuration.healthcheck.required
 			type: bool: generated.components.sinks.configuration.healthcheck.type.bool
 			type: object: options: {
 				enabled: generated.components.sinks.configuration.healthcheck.type.object.options.enabled
@@ -31,7 +31,7 @@ components: sinks: [Name=string]: {
 
 		if features.send != _|_ && features.send.proxy != _|_ {
 			if features.send.proxy.enabled {
-				proxy: generated.components.sinks.configuration.proxy
+				proxy: generated.components.sinks.configuration.proxy...
 			}
 		}
 
@@ -45,8 +45,8 @@ components: sinks: [Name=string]: {
 					type: object: options: {
 						enabled: {
 							description: "Controls if all connected sources will wait for this sink to deliver the events before acknowledging receipt."
-							warnings: ["We recommend enabling this option to avoid loss of data, as destination sinks may otherwise reject events after the source acknowledges their successful receipt."]
-							required: false
+							warnings:    ["We recommend enabling this option to avoid loss of data, as destination sinks may otherwise reject events after the source acknowledges their successful receipt."]
+							required:    false
 							type: bool: default: false
 						}
 					}
@@ -205,8 +205,8 @@ components: sinks: [Name=string]: {
 														type: string: {
 															examples: [
 																"""
-																{ "type": "record", "name": "log", "fields": [{ "name": "message", "type": "string" }] }
-																""",
+																	{ "type": "record", "name": "log", "fields": [{ "name": "message", "type": "string" }] }
+																	""",
 															]
 														}
 													}
@@ -223,7 +223,7 @@ components: sinks: [Name=string]: {
 										default: null
 										items: type: string: {
 											examples: ["message", "parent.child"]
-											syntax: "field_path"
+											syntax:   "field_path"
 										}
 									}
 								}
@@ -235,7 +235,7 @@ components: sinks: [Name=string]: {
 										default: null
 										items: type: string: {
 											examples: ["message", "parent.child"]
-											syntax: "field_path"
+											syntax:   "field_path"
 										}
 									}
 								}
@@ -302,7 +302,7 @@ components: sinks: [Name=string]: {
 			if features.send != _|_ {
 				if features.send.proxy != _|_ {
 					if features.send.proxy.enabled {
-						proxy: configuration._proxy
+						proxy: configuration._proxy...
 					}
 				}
 
@@ -334,8 +334,8 @@ components: sinks: [Name=string]: {
 											}
 											rtt_deviation_scale: {
 												description: """
-												When calculating the past RTT average, we also compute a secondary "deviation" value that indicates how variable those values are. We use that deviation when comparing the past RTT average to the current measurements, so we can ignore increases in RTT that are within an expected range. This factor is used to scale up the deviation to an appropriate range. Valid values are greater than or equal to 0, and we expect reasonable values to range from 1.0 to 3.0. Larger values cause the algorithm to ignore larger increases in the RTT.
-												"""
+													When calculating the past RTT average, we also compute a secondary "deviation" value that indicates how variable those values are. We use that deviation when comparing the past RTT average to the current measurements, so we can ignore increases in RTT that are within an expected range. This factor is used to scale up the deviation to an appropriate range. Valid values are greater than or equal to 0, and we expect reasonable values to range from 1.0 to 3.0. Larger values cause the algorithm to ignore larger increases in the RTT.
+													"""
 												required: false
 												type: float: default: 2.0
 											}
@@ -431,9 +431,9 @@ components: sinks: [Name=string]: {
 						description: "Configures the send buffer size using the `SO_SNDBUF` option on the socket."
 						required:    false
 						type: uint: {
-							default: null
+							default:  null
 							examples: [65536]
-							unit: "bytes"
+							unit:     "bytes"
 						}
 						if features.send.send_buffer_bytes.relevant_when != _|_ {
 							relevant_when: features.send.send_buffer_bytes.relevant_when
@@ -462,21 +462,25 @@ components: sinks: [Name=string]: {
 				}
 
 				if features.send.tls.enabled {
-					tls: configuration._tls_connect & {_args: {
-						can_verify_certificate: features.send.tls.can_verify_certificate
-						can_verify_hostname:    features.send.tls.can_verify_hostname
-						enabled_default:        features.send.tls.enabled_default
-						enabled_by_scheme:      features.send.tls.enabled_by_scheme
-					}}
+					tls: (configuration._tls_connect & {
+						_args: {
+							can_verify_certificate: features.send.tls.can_verify_certificate...
+							can_verify_hostname:    features.send.tls.can_verify_hostname...
+							enabled_default:        features.send.tls.enabled_default...
+							enabled_by_scheme:      features.send.tls.enabled_by_scheme...
+						}
+					})...
 				}
 			}
 
 			if features.exposes != _|_ {
 				if features.exposes.tls.enabled {
-					tls: configuration._tls_accept & {_args: {
-						can_verify_certificate: features.exposes.tls.can_verify_certificate
-						enabled_default:        features.exposes.tls.enabled_default
-					}}
+					tls: (configuration._tls_accept & {
+						_args: {
+							can_verify_certificate: features.exposes.tls.can_verify_certificate...
+							enabled_default:        features.exposes.tls.enabled_default...
+						}
+					})...
 				}
 			}
 		}
@@ -562,7 +566,7 @@ components: sinks: [Name=string]: {
 					sub_sections: [
 						{
 							title: "Adaptive Request Concurrency (ARC)"
-							body:  """
+							body: """
 								Adaptive Request Concurrency is a feature of Vector that does away with static
 								concurrency limits and automatically optimizes HTTP concurrency based on downstream
 								service responses. The underlying mechanism is a feedback loop inspired by TCP
@@ -625,7 +629,7 @@ components: sinks: [Name=string]: {
 			if features.send.tls.enabled {
 				transport_layer_security: {
 					title: "Transport Layer Security (TLS)"
-					body:  """
+					body: """
 						Vector uses [OpenSSL](\(urls.openssl)) for TLS protocols due to OpenSSL's maturity. You can
 						enable and adjust TLS behavior via the `tls.*` options and/or via an
 						[OpenSSL configuration file](\(urls.openssl_conf)). The file location defaults to
