@@ -22,7 +22,7 @@ components: transforms: trace_to_log: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.trace_to_log.configuration

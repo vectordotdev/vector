@@ -138,7 +138,7 @@ generated: components: sinks: gcp_stackdriver_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "logging.googleapis.com/labels"
+			default:  "logging.googleapis.com/labels"
 			examples: ["logging.googleapis.com/labels"]
 		}
 	}

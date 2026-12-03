@@ -91,7 +91,7 @@ generated: components: sources: gcp_pubsub: configuration: {
 		description: "The endpoint from which to pull data."
 		required:    false
 		type: string: {
-			default: "https://pubsub.googleapis.com"
+			default:  "https://pubsub.googleapis.com"
 			examples: ["https://us-central1-pubsub.googleapis.com"]
 		}
 	}

@@ -1,7 +1,7 @@
 package metadata
 
 remap: literals: timestamp: {
-	title:       "Timestamp"
+	title: "Timestamp"
 	description: """
 		A _timestamp_ literal defines a native timestamp expressed in the [RFC 3339 format](\(urls.rfc_3339)) with a
 		nanosecond precision.
@@ -23,7 +23,7 @@ remap: literals: timestamp: {
 
 	characteristics: {
 		timezones: {
-			title:       "Timezones"
+			title: "Timezones"
 			description: """
 				As defined in [RFC 3339 format](\(urls.rfc_3339)), timestamp literals support UTC and local offsets.
 				"""

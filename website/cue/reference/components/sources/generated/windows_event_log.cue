@@ -26,7 +26,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 100
+			default:  100
 			examples: [10, 100]
 		}
 	}
@@ -50,7 +50,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 5
+			default:  5
 			examples: [5, 1, 30]
 		}
 	}
@@ -62,7 +62,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 30
+			default:  30
 			examples: [30, 60]
 		}
 	}
@@ -76,7 +76,7 @@ generated: components: sources: windows_event_log: configuration: {
 			[global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
 			"""
 		required: false
-		type: string: examples: ["/var/lib/vector", "C:\\ProgramData\\vector"]
+		type: string: examples: ["/var/lib/vector", #"C:\ProgramData\vector"#]
 	}
 	event_data_format: {
 		description: """
@@ -116,7 +116,10 @@ generated: components: sources: windows_event_log: configuration: {
 			If not specified, all events from the specified channels will be collected.
 			"""
 		required: false
-		type: string: examples: ["*[System[Level=1 or Level=2 or Level=3]]", "*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 86400000]]]"]
+		type: string: examples: [
+			"*[System[Level=1 or Level=2 or Level=3]]",
+			"*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 86400000]]]",
+		]
 	}
 	event_timeout_ms: {
 		description: """
@@ -128,7 +131,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 5000
+			default:  5000
 			examples: [5000, 10000]
 		}
 	}
@@ -142,7 +145,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 0
+			default:  0
 			examples: [100, 1000, 5000]
 		}
 	}
@@ -242,7 +245,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 0
+			default:  0
 			examples: [1024, 4096]
 		}
 	}
