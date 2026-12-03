@@ -2,7 +2,7 @@
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
 
 ARG HUGO_VERSION=0.154.5
-ARG CUE_VERSION=0.17.1
+ARG CUE_VERSION=0.18.0
 
 ENV PATH="/root/.cargo/bin:/root/.local/bin:${PATH}"
 

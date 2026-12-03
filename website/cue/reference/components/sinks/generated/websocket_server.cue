@@ -52,7 +52,7 @@ generated: components: sinks: websocket_server: configuration: {
 				type: object: options: {
 					name: {
 						description:   "Name of the header to use as value"
-						relevant_when: "type = \"header\" or type = \"query\""
+						relevant_when: #"type = "header" or type = "query""#
 						required:      true
 						type: string: {}
 					}
@@ -69,17 +69,17 @@ generated: components: sinks: websocket_server: configuration: {
 					}
 					value: {
 						description:   "Tag value"
-						relevant_when: "type = \"fixed\""
+						relevant_when: #"type = "fixed""#
 						required:      true
 						type: string: {}
 					}
 					with_port: {
 						description: """
-																				Set to true if port should be included with the ip address.
+							Set to true if port should be included with the ip address.
 
-																				By default port is not included
-																				"""
-						relevant_when: "type = \"ip_address\""
+							By default port is not included
+							"""
+						relevant_when: #"type = "ip_address""#
 						required:      false
 						type: bool: default: false
 					}
@@ -102,9 +102,9 @@ generated: components: sinks: websocket_server: configuration: {
 				type: object: options: {
 					ack_decoding: {
 						description: """
-																Configures how events are decoded from raw bytes. Note some decoders can also determine the event output
-																type (log, metric, trace).
-																"""
+							Configures how events are decoded from raw bytes. Note some decoders can also determine the event output
+							type (log, metric, trace).
+							"""
 						required: false
 						type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::ecaf68519ebaccc332a7868a"]
 					}
@@ -114,7 +114,7 @@ generated: components: sinks: websocket_server: configuration: {
 						type: object: options: {
 							name: {
 								description:   "Name of the header to use as value"
-								relevant_when: "type = \"header\""
+								relevant_when: #"type = "header""#
 								required:      true
 								type: string: {}
 							}
@@ -131,11 +131,11 @@ generated: components: sinks: websocket_server: configuration: {
 							}
 							with_port: {
 								description: """
-																				Set to true if port should be included with the IP address
+									Set to true if port should be included with the IP address
 
-																				By default port is not included
-																				"""
-								relevant_when: "type = \"ip_address\""
+									By default port is not included
+									"""
+								relevant_when: #"type = "ip_address""#
 								required:      false
 								type: bool: default: false
 							}
@@ -143,9 +143,9 @@ generated: components: sinks: websocket_server: configuration: {
 					}
 					message_id_path: {
 						description: """
-																Name of the field that contains the acknowledged message ID. Use "." if message ID is the root of
-																the message.
-																"""
+							Name of the field that contains the acknowledged message ID. Use "." if message ID is the root of
+							the message.
+							"""
 						required: true
 						type: string: {}
 					}
@@ -182,7 +182,7 @@ generated: components: sinks: websocket_server: configuration: {
 					List of supported `Sec-WebSocket-Protocol` values. First match out of requested
 					subprotocols will be accepted.
 					"""
-				relevant_when: "type = \"specific\""
+				relevant_when: #"type = "specific""#
 				required:      false
 				type: array: {
 					default: []
@@ -197,9 +197,9 @@ generated: components: sinks: websocket_server: configuration: {
 					enum: {
 						any: "Supports any subprotocol that the client sends. First of the requested subprotocols will be accepted."
 						specific: """
-															Supports only listed subprotocols. If client doesn't send any of these, server will skip
-															`Sec-WebSocket-Protocol` header and the client can choose to close the connection then.
-															"""
+							Supports only listed subprotocols. If client doesn't send any of these, server will skip
+							`Sec-WebSocket-Protocol` header and the client can choose to close the connection then.
+							"""
 					}
 				}
 			}

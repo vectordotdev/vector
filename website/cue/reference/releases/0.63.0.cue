@@ -11,7 +11,8 @@ releases: "0.63.0": {
 		- [1 breaking change](/releases/0.63.0/#breaking-changes)
 		- [1 security change](/releases/0.63.0/#security-changes)
 		- [4 new features](/releases/0.63.0/#new-features)
-		- [12 enhancements](/releases/0.63.0/#enhancements)
+		- [10 enhancements](/releases/0.63.0/#enhancements)
+		- [2 performance improvements](/releases/0.63.0/#performance-improvements)
 		- [14 bug fixes](/releases/0.63.0/#bug-fixes)
 
 		Upgrading to 0.63? Read the [upgrade guide](/releases/0.63.0/#upgrade-guide).
@@ -23,7 +24,7 @@ releases: "0.63.0": {
 			description: #"""
 				GCP components (`gcp_cloud_storage`, `gcp_pubsub`, `gcp_stackdriver_logs`, `gcp_stackdriver_metrics`, `gcp_chronicle_unstructured`) now accept [Workload Identity Federation](https://cloud.google.com/iam/docs/workload-identity-federation) credentials files (`"type": "external_account"`) through `credentials_path` or the `GOOGLE_APPLICATION_CREDENTIALS` environment variable. This lets Vector running outside of GCP authenticate with short-lived federated tokens instead of long-lived service account keys.
 				"""#
-			pr_numbers: [27210]
+			pr_numbers:   [27210]
 			contributors: ["jpatra72"]
 		},
 		{
@@ -53,7 +54,7 @@ releases: "0.63.0": {
 				Use binary `native` for mixed-version Vector pipelines that need compatibility in both directions.
 				Configure both ends to use `native` with matching framing, such as `length_delimited` over TCP.
 				"""#
-			pr_numbers: [26281]
+			pr_numbers:   [26281]
 			contributors: ["pront"]
 		},
 		{
@@ -61,7 +62,7 @@ releases: "0.63.0": {
 			description: #"""
 				Fixed `InvalidRequest` errors ("You can only specify one non-default checksum at a time") from the `aws_s3` sink against S3-compatible services such as Cloudflare R2. The AWS SDK for Rust now calculates an `x-amz-checksum-*` request checksum by default, which conflicts with the `Content-MD5` header Vector already sends and which some S3-compatible providers reject outright. Request checksum calculation is now restricted to only when required, matching AWS's own guidance for third-party S3-compatible endpoints.
 				"""#
-			pr_numbers: [25803]
+			pr_numbers:   [25803]
 			contributors: ["Socialpranker"]
 		},
 		{
@@ -69,7 +70,7 @@ releases: "0.63.0": {
 			description: #"""
 				The `aws_s3` source now respects the `AWS_RESPONSE_CHECKSUM_VALIDATION` environment variable and `response_checksum_validation` AWS config setting.
 				"""#
-			pr_numbers: [27208]
+			pr_numbers:   [27208]
 			contributors: ["Captain1653"]
 		},
 		{
@@ -79,7 +80,7 @@ releases: "0.63.0": {
 				implement. A sink with `acknowledgements.enabled: true` downstream of it now logs the "Silent data loss
 				could occur" warning at startup, as for other sources without acknowledgement support.
 				"""#
-			pr_numbers: [27265]
+			pr_numbers:   [27265]
 			contributors: ["anpawo"]
 		},
 		{
@@ -90,7 +91,7 @@ releases: "0.63.0": {
 				behavior of accepting datagrams up to the transport limit, remove `max_length` from your UDP syslog
 				configuration.
 				"""#
-			pr_numbers: [27362]
+			pr_numbers:   [27362]
 			contributors: ["pront"]
 		},
 		{
@@ -99,7 +100,7 @@ releases: "0.63.0": {
 				Reduce temporary allocations when `kubernetes_logs` merges partial container log lines
 				(CRI `P` lines), especially when a message spans many lines.
 				"""#
-			pr_numbers: [26516]
+			pr_numbers:   [26516]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -108,7 +109,7 @@ releases: "0.63.0": {
 				Fixed a bug where global acknowledgement settings overrode sink settings.
 				Sink settings now take priority (documented behavior), allowing acknowledgements to be disabled for individual sinks.
 				"""#
-			pr_numbers: [26966]
+			pr_numbers:   [26966]
 			contributors: ["johannesfloriangeiger"]
 		},
 		{
@@ -116,7 +117,7 @@ releases: "0.63.0": {
 			description: #"""
 				The trace-level heartbeat message (`Beep.`) is now emitted at most once per minute instead of engaging the default 10-second internal log rate limiter, which cut its trace-mode log footprint ~4x while keeping the liveness marker visible.
 				"""#
-			pr_numbers: [27149]
+			pr_numbers:   [27149]
 			contributors: ["yackushevas"]
 		},
 		{
@@ -127,7 +128,7 @@ releases: "0.63.0": {
 				explains how to use a compatible version, including in containers, or collect
 				only the current boot instead.
 				"""#
-			pr_numbers: [27232]
+			pr_numbers:   [27232]
 			contributors: ["pront"]
 		},
 		{
@@ -135,7 +136,7 @@ releases: "0.63.0": {
 			description: #"""
 				HTTP client based components, such as the `http` and `prometheus_remote_write` sinks, now limit connection setup (the TCP connect, the TLS handshake and a proxy `CONNECT` tunnel) to 65 seconds, and outbound HTTP connections now enable TCP keepalive (probes after 60 seconds idle, every 60 seconds, up to 9 probes). Previously, a connection that the connection pool kept setting up in the background could stall in the TLS handshake forever, for example on a lossy network, and the leaked sockets eventually exhausted the process's file descriptors.
 				"""#
-			pr_numbers: [27247]
+			pr_numbers:   [27247]
 			contributors: ["AxisNow-Dev"]
 		},
 		{
@@ -143,7 +144,7 @@ releases: "0.63.0": {
 			description: #"""
 				Windows executables now include file and product version information in the Properties dialog's Details tab.
 				"""#
-			pr_numbers: [27280]
+			pr_numbers:   [27280]
 			contributors: ["pront"]
 		},
 		{
@@ -153,7 +154,7 @@ releases: "0.63.0": {
 				
 				The new advanced `max_trace_expansion_bytes` option, which defaults to 100 MiB, limits how far the indexed trace payloads in a single request can expand during conversion. It counts both strings copied from a payload's string table and numbers, booleans, and ids that become longer tag strings or list elements. Requests that would exceed it are rejected with HTTP 422.
 				"""#
-			pr_numbers: [26910]
+			pr_numbers:   [26910]
 			contributors: ["bruceg"]
 		},
 		{
@@ -162,7 +163,7 @@ releases: "0.63.0": {
 				The `gcp_pubsub` source now flushes acknowledgements for delivered events before completing a graceful
 				shutdown, preventing unnecessary redelivery when Vector restarts.
 				"""#
-			pr_numbers: [27242]
+			pr_numbers:   [27242]
 			contributors: ["pront"]
 		},
 		{
@@ -173,7 +174,7 @@ releases: "0.63.0": {
 				CA bundle if your connection relies on an additional CA from the system trust
 				store.
 				"""#
-			pr_numbers: [27363]
+			pr_numbers:   [27363]
 			contributors: ["pront"]
 		},
 		{
@@ -181,7 +182,7 @@ releases: "0.63.0": {
 			description: #"""
 				The `loki` sink has a new `expanded_key_case` option. Set it to `preserve` to keep label and structured metadata keys expanded from `*` (or a prefix ending with `*`) in their original case, so keys such as `userId` and `userid` no longer collide. The default, `lowercase`, keeps the current behavior.
 				"""#
-			pr_numbers: [27164]
+			pr_numbers:   [27164]
 			contributors: ["patsroka"]
 		},
 		{
@@ -191,7 +192,7 @@ releases: "0.63.0": {
 				the byte limit was reported as `buffer_max_size_events`, and `buffer_max_size_bytes` was never emitted
 				for them.
 				"""#
-			pr_numbers: [27282]
+			pr_numbers:   [27282]
 			contributors: ["armleth"]
 		},
 		{
@@ -199,7 +200,7 @@ releases: "0.63.0": {
 			description: #"""
 				`PartitionedBatcher` now checks the timer of each batch every time another batch completes, so a hot key can't keep the batch of a key with few items from ever expiring.
 				"""#
-			pr_numbers: [27359]
+			pr_numbers:   [27359]
 			contributors: ["armleth"]
 		},
 		{
@@ -207,7 +208,7 @@ releases: "0.63.0": {
 			description: #"""
 				Add an `on_conflict` option to the `postgres` sink. Setting this option to `do_nothing` appends `ON CONFLICT DO NOTHING` to the insert, so rows that violate a unique constraint are skipped instead of failing the whole batch. Skipped rows are reported as intentionally discarded events. The default, `error`, keeps the existing behavior.
 				"""#
-			pr_numbers: [26628]
+			pr_numbers:   [26628]
 			contributors: ["vaughnw128"]
 		},
 		{
@@ -239,7 +240,7 @@ releases: "0.63.0": {
 				
 				A source sets either `endpoints` or `targets`. To combine fixed URLs with discovery, list them in a `static` entry under `targets`.
 				"""#
-			pr_numbers: [26013]
+			pr_numbers:   [26013]
 			contributors: ["leeteng2001", "pront", "JinchengCao"]
 		},
 		{
@@ -248,7 +249,7 @@ releases: "0.63.0": {
 				Fixed a panic (`Replacing unknown sink from fanout`) on config reload when a component ID is reused
 				by a different kind of component, or when a failed reload restores a removed component.
 				"""#
-			pr_numbers: [27251]
+			pr_numbers:   [27251]
 			contributors: ["armleth"]
 		},
 		{
@@ -269,7 +270,7 @@ releases: "0.63.0": {
 				- `unnest` copies the value into each row. With `metric_tag_values: full`,
 				  `unnest!(.tags.region)` on a distribution copies every sample into every row.
 				"""#
-			pr_numbers: [27264]
+			pr_numbers:   [27264]
 			contributors: ["JinchengCao"]
 		},
 		{
@@ -291,18 +292,18 @@ releases: "0.63.0": {
 				`.distribution.samples = [{"value": 2.5, "rate": 1}]`. Other metric value
 				fields are read-only.
 				"""#
-			pr_numbers: [27320, 27319, 27264]
+			pr_numbers:   [27320, 27319, 27264]
 			contributors: ["JinchengCao"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Loading and reloading configurations with many or large `remap` transforms is now significantly
 				faster. Vector no longer compiles every `remap` program while building the configuration graph just
 				to look up the transform's output ports, so a reload no longer recompiles every program in the
 				configuration.
 				"""#
-			pr_numbers: [27200]
+			pr_numbers:   [27200]
 			contributors: ["ccdd4ever"]
 		},
 		{
@@ -310,7 +311,7 @@ releases: "0.63.0": {
 			description: #"""
 				Vector's Rustls crypto provider is now selected at build time with the `tls-ring` and `tls-aws-lc` Cargo features, so Vector can be built without Ring. Release builds enable `tls-ring` and keep using Ring. Custom builds that use `--no-default-features` should add `tls-ring` to keep the previous provider. If neither feature is enabled, Vector installs no provider, and an application embedding Vector must install one before starting it.
 				"""#
-			pr_numbers: [27167]
+			pr_numbers:   [27167]
 			contributors: ["apatruddog"]
 		},
 		{
@@ -321,7 +322,7 @@ releases: "0.63.0": {
 				HTTP connections. The `kafka` sink's compression and network I/O run on librdkafka threads
 				and are not counted.
 				"""#
-			pr_numbers: [27097]
+			pr_numbers:   [27097]
 			contributors: ["gwenaskell"]
 		},
 		{
@@ -334,7 +335,7 @@ releases: "0.63.0": {
 				returns HTTP `400 Bad Request` to the sender. Previously the sender could receive
 				a success response for that dropped event.
 				"""#
-			pr_numbers: [27302]
+			pr_numbers:   [27302]
 			contributors: ["pront"]
 		},
 		{
@@ -342,16 +343,16 @@ releases: "0.63.0": {
 			description: #"""
 				When every source had stopped because one of them failed or panicked, Vector could shut down as if all sources had finished normally, losing the source's error. Vector now always shuts down with the error of the failed source.
 				"""#
-			pr_numbers: [27252]
+			pr_numbers:   [27252]
 			contributors: ["gwenaskell"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Concurrent transforms now reuse their definitions across batches, avoiding repeated deep copies of
 				large VRL programs and routing rules.
 				"""#
-			pr_numbers: [27300]
+			pr_numbers:   [27300]
 			contributors: ["pront", "madob3"]
 		},
 		{
@@ -359,7 +360,7 @@ releases: "0.63.0": {
 			description: #"""
 				The `stopped_total` internal metric has a new `reason` tag that indicates whether an error triggered the shutdown. The value is `none` for a normal shutdown, such as after a shutdown signal or after all sources finish. Otherwise, the value is one of `source_aborted`, `transform_aborted`, `sink_aborted`, `api_failed`, or `reload_failed_to_restore`.
 				"""#
-			pr_numbers: [27212]
+			pr_numbers:   [27212]
 			contributors: ["gwenaskell"]
 		},
 		{
@@ -372,7 +373,7 @@ releases: "0.63.0": {
 				`IP Address:127.0.0.1`) to match the output of `openssl x509 -text`. This key is only added when
 				the client certificate contains Subject Alternative Names.
 				"""#
-			pr_numbers: [26113]
+			pr_numbers:   [26113]
 			contributors: ["emillen"]
 		},
 		{
@@ -382,7 +383,7 @@ releases: "0.63.0": {
 				that resume a previous TLS session. Such clients previously had their connection rejected with a
 				`session id context uninitialized` error.
 				"""#
-			pr_numbers: [27193]
+			pr_numbers:   [27193]
 			contributors: ["guilload"]
 		},
 	]

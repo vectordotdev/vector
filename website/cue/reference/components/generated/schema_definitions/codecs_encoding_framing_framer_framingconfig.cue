@@ -3,19 +3,19 @@ package metadata
 _schemaDefinitions: "codecs::encoding::framing::framer::FramingConfig": object: options: {
 	character_delimited: {
 		description:   "Options for the character delimited encoder."
-		relevant_when: "method = \"character_delimited\""
+		relevant_when: #"method = "character_delimited""#
 		required:      true
 		type:          _schemaDefinitions["codecs::encoding::framing::character_delimited::CharacterDelimitedEncoderOptions"]
 	}
 	length_delimited: {
 		description:   "Options for the length delimited decoder."
-		relevant_when: "method = \"length_delimited\""
+		relevant_when: #"method = "length_delimited""#
 		required:      true
 		type:          _schemaDefinitions["codecs::common::length_delimited::LengthDelimitedCoderOptions"]
 	}
 	max_frame_length: {
 		description:   "Maximum frame length"
-		relevant_when: "method = \"varint_length_delimited\""
+		relevant_when: #"method = "varint_length_delimited""#
 		required:      false
 		type: uint: default: 8388608
 	}

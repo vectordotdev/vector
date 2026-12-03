@@ -38,7 +38,7 @@ generated: components: sources: amqp: configuration: {
 		description: "The identifier for the consumer."
 		required:    false
 		type: string: {
-			default: "vector"
+			default:  "vector"
 			examples: ["consumer-group-name"]
 		}
 	}
