@@ -849,25 +849,20 @@ fn wrap_with_line_agg(
         LineAgg::new(
             rx.map(|line| {
                 (
-                    // A multiline record must never span a reader handoff. Keeping the file name
-                    // as the only aggregation key lets a drained generation and its replacement
-                    // share one buffer, after which the acknowledgement is stamped only with the
-                    // replacement's owner.
-                    (line.filename, line.file_id, line.generation),
+                    // Generations separate reader handoffs; fingerprint completion does not.
+                    (line.filename, line.generation),
                     line.text,
-                    (line.start_offset, line.end_offset),
+                    (line.file_id, line.start_offset, line.end_offset),
                 )
             }),
             logic,
         )
         .map(|aggregated| {
-            // The key already guarantees that all contexts in this aggregate have one owner;
-            // use the last line's offset when a record contains multiple physical lines.
-            let (filename, file_id, generation) = aggregated.source;
-            let (start_offset, initial_end) = aggregated.initial_context;
+            let (filename, generation) = aggregated.source;
+            let (file_id, start_offset, initial_end) = aggregated.initial_context;
             let end_offset = aggregated
                 .last_context
-                .map_or(initial_end, |(_, end_offset)| end_offset);
+                .map_or(initial_end, |(_, _, end_offset)| end_offset);
             Line {
                 text: aggregated.line,
                 filename,
@@ -2233,6 +2228,48 @@ mod tests {
         assert!(lines.iter().any(|line| {
             line.generation == 2 && line.text == b"INFO new"[..] && line.end_offset == 8
         }));
+    }
+
+    #[tokio::test]
+    async fn test_multi_line_aggregation_survives_fingerprint_completion() {
+        let provisional_file_id = vector_lib::file_source_common::FileFingerprint::DevInode(1, 1);
+        let completed_file_id =
+            vector_lib::file_source_common::FileFingerprint::FirstLinesChecksum(1);
+        let lines = wrap_with_line_agg(
+            futures::stream::iter(vec![
+                Line {
+                    text: Bytes::from_static(b"INFO first"),
+                    filename: "app.log".to_owned(),
+                    file_id: provisional_file_id,
+                    generation: 1,
+                    start_offset: 0,
+                    end_offset: 10,
+                },
+                Line {
+                    text: Bytes::from_static(b"continuation"),
+                    filename: "app.log".to_owned(),
+                    file_id: completed_file_id,
+                    generation: 1,
+                    start_offset: 11,
+                    end_offset: 23,
+                },
+            ]),
+            line_agg::Config {
+                start_pattern: Regex::new("INFO").unwrap(),
+                condition_pattern: Regex::new("INFO").unwrap(),
+                mode: line_agg::Mode::HaltBefore,
+                timeout: Duration::from_secs(60),
+            },
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, b"INFO first\ncontinuation"[..]);
+        assert_eq!(lines[0].file_id, provisional_file_id);
+        assert_eq!(lines[0].generation, 1);
+        assert_eq!(lines[0].start_offset, 0);
+        assert_eq!(lines[0].end_offset, 23);
     }
 
     #[tokio::test]
