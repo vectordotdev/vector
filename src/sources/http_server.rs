@@ -404,7 +404,7 @@ impl SourceConfig for SimpleHttpConfig {
                         message = "TLS certificate file watcher stopped; the HTTP server will continue without live TLS reloads."
                     ),
                     Err(error) => {
-                        error!(message = "TLS certificate file watcher failed; the HTTP server will continue without live TLS reloads.", %error)
+                        error!(message = "TLS certificate file watcher failed; the HTTP server will continue without live TLS reloads.", %error);
                     }
                 }
                 source.await
@@ -586,7 +586,7 @@ fn resolve_tls_path(path: &std::path::Path) -> Option<ResolvedTlsPath> {
 }
 
 /// Return the original absolute path, its canonical target when it exists, and the path formed
-/// from the canonical parent. The last form handles backends such as macOS FSEvents that report
+/// from the canonical parent. The last form handles backends such as macOS `FSEvents` that report
 /// resolved parent paths while still preserving the symlink path needed to detect replacement.
 fn normalized_path_forms(path: &std::path::Path) -> HashSet<PathBuf> {
     let mut paths = HashSet::new();
@@ -667,7 +667,7 @@ impl TlsFileWatcher {
             if is_relevant {
                 // A full queue already contains a file-change notification, so dropping an
                 // additional duplicate still guarantees a reload attempt.
-                let _ = event_tx.try_send(event);
+                drop(event_tx.try_send(event));
             }
         };
         let mut watcher = match watcher_config {
@@ -2218,12 +2218,12 @@ mod tests {
         assert!(
             watch_paths
                 .files
-                .contains(&tls.options.crt_file.clone().unwrap())
+                .contains(tls.options.crt_file.as_ref().unwrap())
         );
         assert!(
             watch_paths
                 .files
-                .contains(&tls.options.key_file.clone().unwrap())
+                .contains(tls.options.key_file.as_ref().unwrap())
         );
     }
 
@@ -2416,7 +2416,7 @@ mod tests {
             let configured_dir = temp_dir.path().join("configured");
             symlink(&target_dir, &configured_dir).unwrap();
             let configured_file = configured_dir.join("server.crt");
-            fs::write(&target_dir.join("server.crt"), b"certificate").unwrap();
+            fs::write(target_dir.join("server.crt"), b"certificate").unwrap();
 
             let mut tls = TlsEnableableConfig::test_config();
             tls.options.crt_file = Some(configured_file);
