@@ -144,7 +144,11 @@ fn candidate_spelling(
     } else {
         written_prefix
     };
-    Some(written_prefix.join(remainder))
+    Some(if remainder.as_os_str().is_empty() {
+        written_prefix
+    } else {
+        written_prefix.join(remainder)
+    })
 }
 
 /// Normalize an include *pattern* for comparison against a reported path.
@@ -412,6 +416,27 @@ mod tests {
             provider.is_included(Path::new("/other/app.log")),
             Some(false),
             "a path under an unrelated directory is not included"
+        );
+    }
+
+    #[test]
+    fn is_included_applies_exclusions_to_a_literal_include() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"line\n").unwrap();
+        let provider = Glob::new(
+            std::slice::from_ref(&path),
+            std::slice::from_ref(&path),
+            MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+
+        assert_eq!(provider.paths(), Vec::<PathBuf>::new());
+        assert_eq!(
+            provider.is_included(&path),
+            Some(false),
+            "a literal exclusion must match the exact path emitted by the literal include"
         );
     }
 
