@@ -69,8 +69,20 @@ _schemaDefinitions: "core::option::Option<vector_core::tls::settings::TlsSourceC
 		description: """
 			Maximum TLS protocol version to negotiate.
 
-			Rarely needed: use it for peers that advertise a version they cannot actually negotiate.
-			When unset, the component's TLS library decides.
+			Use this option only for peers that advertise a TLS version they cannot negotiate.
+			If unset, the component's TLS library determines the maximum version.
+
+			By default, components that accept connections do not offer TLS v1.3. Setting
+			`min_version`, `max_version`, or both enables every version in the resulting range. For
+			example, `min_version: TLSv1.2` also enables TLS v1.3.
+
+			This option can only narrow the range that the host's OpenSSL configuration allows
+			(`MinProtocol` and `MaxProtocol` in `openssl.cnf`). It never enables a version that the
+			host disables. If no version is left in the range, Vector fails to start.
+
+			The `kafka`, `nats`, `amqp`, `mqtt`, `databend`, and `greptimedb_metrics` components
+			cannot enforce this option. They fail validation if the configured bound is narrower than
+			what their TLS implementation already guarantees.
 			"""
 		required: false
 		type: string: enum: {
@@ -84,12 +96,20 @@ _schemaDefinitions: "core::option::Option<vector_core::tls::settings::TlsSourceC
 		description: """
 			Minimum TLS protocol version to negotiate.
 
-			Peers that cannot negotiate at least this version are rejected during the handshake. When
-			unset, the component's TLS library decides.
+			Peers that cannot negotiate at least this version are rejected during the handshake. If
+			unset, the component's TLS library determines the minimum version.
 
-			Components that accept connections do not offer TLS v1.3 by default. Setting either this
-			option or `max_version` enables every version within the resulting window, so
-			`min_version: TLSv1.2` also makes TLS v1.3 available.
+			By default, components that accept connections do not offer TLS v1.3. Setting
+			`min_version`, `max_version`, or both enables every version in the resulting range. For
+			example, `min_version: TLSv1.2` also enables TLS v1.3.
+
+			This option can only narrow the range that the host's OpenSSL configuration allows
+			(`MinProtocol` and `MaxProtocol` in `openssl.cnf`). It never enables a version that the
+			host disables. If no version is left in the range, Vector fails to start.
+
+			The `kafka`, `nats`, `amqp`, `mqtt`, `databend`, and `greptimedb_metrics` components
+			cannot enforce this option. They fail validation if the configured bound is narrower than
+			what their TLS implementation already guarantees.
 			"""
 		required: false
 		type: string: enum: {
