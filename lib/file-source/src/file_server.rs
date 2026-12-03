@@ -2217,49 +2217,41 @@ where
                     }
                     self.emit_open_and_idle_counts(fp_map);
                 }
-            } else {
-                let stale_key = fp_map
-                    .iter()
-                    .find(|(_, watcher)| {
-                        watcher.matches_path(&path, cwd_for_notify_comparison.as_deref())
-                    })
-                    .map(|(file_id, _)| *file_id);
-                if let Some(stale_key) = stale_key {
-                    let Some(watcher) = fp_map.get_mut(&stale_key) else {
-                        continue;
-                    };
-                    // Fingerprinting can legitimately fail while a writer has only emitted a
-                    // partial/short record. Active watchers are considered here too, not just idle
-                    // ones: this pass has already marked every watcher unfindable, so skipping an
-                    // active one leaves it `findable == false`, which `read_line` reads as "the file
-                    // was deleted" -- and a later completed fingerprint then starts a *second* watcher
-                    // on the same path, duplicating records.
-                    // A path that is gone, or no longer a regular file, is left untouched: staying
-                    // unfindable is what lets the grace period reap its watcher, and neither rewinding
-                    // nor reopening it can succeed.
-                    if path_absent {
-                        trace!(message = "Watched path is gone or not a regular file.", path = ?path);
-                    } else if !rewrite_suspected {
-                        // A read error rather than an incomplete prefix: the file may be unchanged and
-                        // readable, so rewinding would replay what the reader has emitted.
-                        watcher.set_file_findable(true);
-                    } else if watcher.path_has_tracked_identity().await {
-                        // Same inode with a prefix that no longer hashes: an in-place rewrite. Reset the
-                        // reader so it does not resume inside the new content, and keep the watcher
-                        // findable while its new fingerprint is still incomplete. Whether this is the
-                        // rewrite already rewound for, or a further one on top of it, is decided inside.
-                        match watcher
-                            .reconcile_rewrite(false, outcome.partial_prefix())
-                            .await
-                        {
-                            Ok(()) => watcher.set_file_findable(true),
-                            Err(error) => {
-                                // The reopen failed -- typically the file was removed or replaced between
-                                // the identity check and this open. Reporting it as found would keep a
-                                // stale descriptor active and could let `remove_after` delete the
-                                // replacement path; leave it unfindable for the normal recovery path.
-                                self.emitter.emit_file_watch_error(&watcher.path, error);
-                            }
+            } else if let Some(stale_key) = existing_key {
+                let Some(watcher) = fp_map.get_mut(&stale_key) else {
+                    continue;
+                };
+                // Fingerprinting can legitimately fail while a writer has only emitted a
+                // partial/short record. Active watchers are considered here too, not just idle
+                // ones: this pass has already marked every watcher unfindable, so skipping an
+                // active one leaves it `findable == false`, which `read_line` reads as "the file
+                // was deleted" -- and a later completed fingerprint then starts a *second* watcher
+                // on the same path, duplicating records.
+                // A path that is gone, or no longer a regular file, is left untouched: staying
+                // unfindable is what lets the grace period reap its watcher, and neither rewinding
+                // nor reopening it can succeed.
+                if path_absent {
+                    trace!(message = "Watched path is gone or not a regular file.", path = ?path);
+                } else if !rewrite_suspected {
+                    // A read error rather than an incomplete prefix: the file may be unchanged and
+                    // readable, so rewinding would replay what the reader has emitted.
+                    watcher.set_file_findable(true);
+                } else if watcher.path_has_tracked_identity().await {
+                    // Same inode with a prefix that no longer hashes: an in-place rewrite. Reset the
+                    // reader so it does not resume inside the new content, and keep the watcher
+                    // findable while its new fingerprint is still incomplete. Whether this is the
+                    // rewrite already rewound for, or a further one on top of it, is decided inside.
+                    match watcher
+                        .reconcile_rewrite(false, outcome.partial_prefix())
+                        .await
+                    {
+                        Ok(()) => watcher.set_file_findable(true),
+                        Err(error) => {
+                            // The reopen failed -- typically the file was removed or replaced between
+                            // the identity check and this open. Reporting it as found would keep a
+                            // stale descriptor active and could let `remove_after` delete the
+                            // replacement path; leave it unfindable for the normal recovery path.
+                            self.emitter.emit_file_watch_error(&watcher.path, error);
                         }
                     }
                 }
@@ -3389,6 +3381,28 @@ mod tests {
             Some(second_key)
         );
         assert_eq!(index.builds, 1);
+    }
+
+    #[tokio::test]
+    async fn tracked_path_index_resolves_a_short_incomplete_fingerprint_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("short.log");
+        std::fs::write(&path, b"short").unwrap();
+        let key = FileFingerprint::FirstLinesChecksum(1);
+        let watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let readers = ReaderRegistry::from([(key, watcher)]);
+        let mut index = TrackedPathIndex::default();
+
+        assert_eq!(index.key_for_path(&readers, &path, None, None), Some(key));
     }
 
     #[test]
