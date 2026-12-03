@@ -6,11 +6,11 @@ components: sources: http_server: {
 	title: "HTTP Server"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -30,7 +30,7 @@ components: sources: http_server: {
 						direction: "incoming"
 						port:      _port
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -46,7 +46,7 @@ components: sources: http_server: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -132,12 +132,12 @@ components: sources: http_server: {
 			}
 			input: """
 				```http
-				POST \( _path ) HTTP/1.1
+				POST \(_path) HTTP/1.1
 				Content-Type: text/plain
-				User-Agent: \( _user_agent )
-				X-Forwarded-For: \( _values.local_host )
+				User-Agent: \(_user_agent)
+				X-Forwarded-For: \(_values.local_host)
 
-				\( _line )
+				\(_line)
 				```
 				"""
 			output: [{
@@ -166,17 +166,17 @@ components: sources: http_server: {
 				framing: {
 					method: "bytes"
 				}
-				headers: ["User-Agent"]
+				headers:  ["User-Agent"]
 				_path:    _path
 				path_key: _path_key
 			}
 			input: """
 				```http
-				POST \( _path ) HTTP/1.1
+				POST \(_path) HTTP/1.1
 				Content-Type: application/json
-				User-Agent: \( _user_agent )
-				X-Forwarded-For: \( _values.local_host )
-				\( _line )
+				User-Agent: \(_user_agent)
+				X-Forwarded-For: \(_values.local_host)
+				\(_line)
 				```
 				"""
 			output: [{

@@ -13,7 +13,7 @@ _values: {
 }
 
 // `#Any` allows for any value.
-#Any: *_ | {[_=string]: #Any}
+#Any: *_ | {[string]: #Any}
 
 #Arch: "ARM64" | "ARMv7" | "x86_64"
 
@@ -60,12 +60,12 @@ _values: {
 
 #Endpoint: {
 	description: string
-	responses: [Code=string]: {
+	responses: [string]~(Code,_): {
 		description: string
 	}
 }
 
-#Endpoints: [Path=string]: {
+#Endpoints: [string]~(Path,_): {
 	DELETE?: #Endpoint
 	GET?:    #Endpoint
 	HEAD?:   #Endpoint
@@ -92,16 +92,18 @@ _values: {
 	deprecated_message?: string
 }
 
-#Enum: [Name=_]: #EnumVariant
+#Enum: [_]~(Name,_): #EnumVariant
 
-#EnvVars: #Schema & {[Type=string]: {
-	required: false
-}}
+#EnvVars: #Schema & {
+	[string]~(Type,_): {
+		required: false
+	}
+}
 
 #Event: {
 	{log?: #LogEvent} |
-	{metric?: #MetricEvent} |
-	{trace?: #TraceEvent}
+		{metric?: #MetricEvent} |
+		{trace?: #TraceEvent}
 }
 
 // `#EventType` represents one of Vector's supported event types.
@@ -110,15 +112,15 @@ _values: {
 // * `metric` - metric event
 #EventType: "log" | "metric"
 
-#Fields: [Name=string]: #Fields | *_
+#Fields: [string]~(Name,_): #Fields | *_
 
 #Interface: {
 	{binary: #InterfaceBinary} |
-	{ffi: {}} |
-	{file_system: #InterfaceFileSystem} |
-	{socket: #InterfaceSocket} |
-	{stdin: {}} |
-	{stdout: {}}
+		{ffi: {}} |
+		{file_system: #InterfaceFileSystem} |
+		{socket: #InterfaceSocket} |
+		{stdin: {}} |
+		{stdout: {}}
 }
 
 #InterfaceBinary: {
@@ -147,20 +149,20 @@ _values: {
 	}
 
 	protocols: [#Protocol, ...#Protocol]
-	socket?: string
-	ssl:     "disabled" | "required" | "optional"
+	socket?:   string
+	ssl:       "disabled" | "required" | "optional"
 }
 
-#HowItWorks: [Name=string]: {
+#HowItWorks: [string]~(Name,_): {
 	#Subsection: {
 		title: string
 		body:  string
 	}
 
-	name:  Name
-	title: string
-	body:  string | null
-	svg?:  string
+	name:          Name
+	title:         string
+	body:          string | null
+	svg?:          string
 	sub_sections?: [#Subsection, ...#Subsection]
 }
 
@@ -178,14 +180,14 @@ _values: {
 	kind:       "incremental" | "absolute"
 	name:       string
 	namespace?: string
-	tags: [Name=string]: string
+	tags: [string]~(Name,_): string
 	timestamp?: string
-	{counter: #MetricEventCounter} |
-	{distribution: #MetricEventDistribution} |
-	{gauge: #MetricEventGauge} |
-	{histogram: #MetricEventHistogram} |
-	{set: #MetricEventSet} |
-	{summary: #MetricEventSummary}
+	({counter: #MetricEventCounter} |
+		{distribution: #MetricEventDistribution} |
+		{gauge: #MetricEventGauge} |
+		{histogram: #MetricEventHistogram} |
+		{set: #MetricEventSet} |
+		{summary: #MetricEventSummary})...
 }
 
 #MetricEventCounter: {
@@ -193,7 +195,7 @@ _values: {
 }
 
 #MetricEventDistribution: {
-	samples: [#DistributionSample, ...#DistributionSample]
+	samples:   [#DistributionSample, ...#DistributionSample]
 	statistic: "histogram" | "summary"
 }
 
@@ -208,8 +210,8 @@ _values: {
 
 #MetricEventHistogram: {
 	buckets: [#HistogramBucket, ...#HistogramBucket]
-	count: uint
-	sum:   float
+	count:   uint
+	sum:     float
 }
 
 #HistogramBucket: {
@@ -223,8 +225,8 @@ _values: {
 
 #MetricEventSummary: {
 	quantiles: [#SummaryQuantile, ...#SummaryQuantile]
-	count: int
-	sum:   float
+	count:     int
+	sum:       float
 }
 
 #SummaryQuantile: {
@@ -232,18 +234,18 @@ _values: {
 	value:       float
 }
 
-#MetricTags: [Name=string]: {
+#MetricTags: [string]~(Name,_): {
 	name:        Name
 	default?:    string
 	description: string
 	enum?:       #Enum
-	examples?: [string, ...string]
-	required: bool
+	examples?:   [string, ...string]
+	required:    bool
 }
 
 #MetricType: "counter" | "distribution" | "gauge" | "histogram" | "summary"
 
-#Object: {[_=string]: #Any}
+#Object: {[string]: #Any}
 
 #OperatingSystemFamily: "Linux" | "macOS" | "Windows"
 
@@ -267,7 +269,7 @@ _values: {
 
 	setup?: #SetupSteps
 
-	connect_to?: [_=string]: {
+	connect_to?: [string]: {
 		logs?: {
 			description?: string
 			setup:        #SetupSteps
@@ -283,7 +285,7 @@ _values: {
 #SetupStep: {
 	title:        string
 	description?: string
-	notes?: [...string]
+	notes?:       [...string]
 
 	detour?: {
 		url: string
@@ -300,7 +302,7 @@ _values: {
 
 #SetupSteps: [#SetupStep, ...#SetupStep]
 
-#Schema: [Name=string]: #SchemaField & {name: Name}
+#Schema: [string]~(Name,_): #SchemaField & {name: Name}
 
 #SchemaField: {
 	// `category` allows you to group options into categories.
@@ -359,7 +361,7 @@ _values: {
 	// `required_one_of` documents that exactly one field from the listed group
 	// must be set. All members share the same list. The field itself is optional
 	// in isolation; the constraint is expressed at the schema level via oneOf.
-	required_one_of?: [...string]
+	required_one_of?:       [...string]
 	required_one_of_group?: string
 
 	// `required` requires the option to be set.
@@ -403,9 +405,9 @@ _values: {
 	//
 	// For example, the `sinks.http.headers.*` option allows for arbitrary
 	// key/value pairs.
-	{"array": #TypeArray & {_args: required: Args.required}} |
-	{"condition": #TypeCondition & {_args: required: Args.required}} |
-	#TypePrimitive
+	({"array": #TypeArray & {_args: required: Args.required}} |
+		{"condition": #TypeCondition & {_args: required: Args.required}} |
+		#TypePrimitive)...
 }
 
 #TypeCondition: {
@@ -430,12 +432,12 @@ _values: {
 
 	syntaxes: [#Syntax, ...#Syntax] & [
 		{
-			name:        "vrl"
+			name: "vrl"
 			description: """
 				A [Vector Remap Language](\(urls.vrl_reference)) (VRL) [Boolean
 				expression](\(urls.vrl_boolean_expression)).
 				"""
-			example:     #".status_code != 200 && !includes(["info", "debug"], .severity)"#
+			example: #".status_code != 200 && !includes(["info", "debug"], .severity)"#
 		},
 		{
 			name:        "datadog_search"
@@ -473,7 +475,7 @@ _values: {
 	}
 
 	shorthand_explainer: {
-		title:       "Shorthand for VRL"
+		title: "Shorthand for VRL"
 		description: """
 			If you opt for the [`vrl`](\(urls.vrl_reference)) syntax for this condition, you can set the condition
 			as a string via the `condition` parameter, without needing to specify both a `source` and a `type`. The
@@ -518,15 +520,15 @@ _values: {
 	//
 	// For example, the `sinks.http.headers.*` option allows for arbitrary
 	// key/value pairs.
-	"*"?: {}
-	"bool"?: #TypeBool & {_args: required: Args.required}
-	"float"?: #TypeFloat & {_args: required: Args.required}
-	"object"?: #TypeObject & {_args: required: Args.required}
-	"string"?: #TypeString & {_args: required: Args.required}
+	"*"?:          {}
+	"bool"?:       #TypeBool & {_args: required: Args.required}
+	"float"?:      #TypeFloat & {_args: required: Args.required}
+	"object"?:     #TypeObject & {_args: required: Args.required}
+	"string"?:     #TypeString & {_args: required: Args.required}
 	"ascii_char"?: #TypeAsciiChar & {_args: required: Args.required}
-	"timestamp"?: #TypeTimestamp & {_args: required: Args.required}
-	"int"?: #TypeInt & {_args: required: Args.required}
-	"uint"?: #TypeUint & {_args: required: Args.required}
+	"timestamp"?:  #TypeTimestamp & {_args: required: Args.required}
+	"int"?:        #TypeInt & {_args: required: Args.required}
+	"uint"?:       #TypeUint & {_args: required: Args.required}
 }
 
 #TypeArray: {

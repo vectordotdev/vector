@@ -4,11 +4,11 @@ components: sinks: doris: {
 	title: "Doris"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["Apache"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,10 +22,10 @@ components: sinks: doris: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
@@ -54,7 +54,7 @@ components: sinks: doris: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -81,7 +81,7 @@ components: sinks: doris: {
 	how_it_works: {
 		stream_load: {
 			title: "Stream Load"
-			body:  """
+			body: """
 				Vector uses Doris's [Stream Load](\(urls.doris_stream_load)) API to efficiently
 				ingest data. Stream Load is Doris's primary method for real-time data ingestion,
 				providing high throughput and low latency.
