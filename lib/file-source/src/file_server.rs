@@ -1,7 +1,7 @@
 use std::{
     cmp,
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{self, Duration},
 };
@@ -30,6 +30,12 @@ use crate::{
     file_watcher::{FileWatcher, RawLineResult},
     paths_provider::PathsProvider,
 };
+
+/// Reasons a stored checkpoint is not used for the file it matched.
+/// They appear in the `reason` field of the warning that
+/// `emit_file_checkpoint_discarded` logs.
+const CHECKPOINT_OLDER_THAN_FILE: &str = "checkpoint_older_than_file";
+const CHECKPOINT_PAST_END_OF_FILE: &str = "checkpoint_past_end_of_file";
 
 /// `FileServer` is a Source which cooperatively schedules reads over files,
 /// converting the lines of said files into `LogLine` structures. As
@@ -478,35 +484,115 @@ where
         // `kubernetes_logs` source returns the files well after start-up, once it has populated
         // them from the k8s metadata, so we now just always use the checkpoints unless opted out.
         // https://github.com/vectordotdev/vector/issues/7139
-        let read_from = if self.ignore_checkpoints {
+        let mut read_from = if self.ignore_checkpoints {
             fallback
         } else {
             checkpoints
                 .get(file_id)
                 .map_or(fallback, ReadFrom::Checkpoint)
         };
+        let mut discarded_checkpoint = false;
 
-        match FileWatcher::new(
-            path.clone(),
+        // A stored checkpoint can belong to an earlier file with the same fingerprint, such as
+        // a deleted file whose inode number the filesystem gave to this one. Resuming from it
+        // would silently skip this file's data, so read the file as new instead.
+        // https://github.com/vectordotdev/vector/issues/27423
+        if let ReadFrom::Checkpoint(file_position) = read_from
+            && checkpoint_predates_file(&path, file_id, checkpoints).await
+        {
+            self.emitter.emit_file_checkpoint_discarded(
+                &path,
+                file_position,
+                CHECKPOINT_OLDER_THAN_FILE,
+            );
+            read_from = fallback;
+            discarded_checkpoint = true;
+        }
+
+        let mut watcher = match self.open_watcher(path.clone(), read_from).await {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                self.emitter.emit_file_watch_error(&path, error);
+                return;
+            }
+        };
+
+        // The size check needs the opened file, which knows whether it is gzipped.
+        if let ReadFrom::Checkpoint(file_position) = read_from
+            && watcher.position_past_end().await
+        {
+            self.emitter.emit_file_checkpoint_discarded(
+                &path,
+                file_position,
+                CHECKPOINT_PAST_END_OF_FILE,
+            );
+            read_from = fallback;
+            discarded_checkpoint = true;
+            watcher = match self.open_watcher(path.clone(), read_from).await {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    self.emitter.emit_file_watch_error(&path, error);
+                    return;
+                }
+            };
+        }
+
+        if discarded_checkpoint {
+            // Replace the stale position right away, so a restart can't resume from it.
+            checkpoints.update(file_id, watcher.get_file_position());
+        }
+        // Watching this fingerprint again cancels any pending expiry of its checkpoint.
+        checkpoints.set_alive(file_id);
+
+        if let ReadFrom::Checkpoint(file_position) = read_from {
+            self.emitter.emit_file_resumed(&path, file_position);
+        } else {
+            self.emitter.emit_file_added(&path);
+        }
+        watcher.set_file_findable(true);
+        fp_map.insert(file_id, watcher);
+    }
+
+    async fn open_watcher(
+        &self,
+        path: PathBuf,
+        read_from: ReadFrom,
+    ) -> std::io::Result<FileWatcher> {
+        FileWatcher::new(
+            path,
             read_from,
             self.ignore_before,
             self.max_line_bytes,
             self.line_delimiter.clone(),
         )
         .await
-        {
-            Ok(mut watcher) => {
-                if let ReadFrom::Checkpoint(file_position) = read_from {
-                    self.emitter.emit_file_resumed(&path, file_position);
-                } else {
-                    self.emitter.emit_file_added(&path);
-                }
-                watcher.set_file_findable(true);
-                fp_map.insert(file_id, watcher);
-            }
-            Err(error) => self.emitter.emit_file_watch_error(&path, error),
-        }
     }
+}
+
+/// Returns `true` when the stored checkpoint for a `device_and_inode` fingerprint was last
+/// saved before the file at `path` was created.
+///
+/// Such a checkpoint belongs to an earlier file: the filesystem gave that file's inode number
+/// to this one after it was deleted. Checksum fingerprints are not checked, because a newer
+/// copy of the same content legitimately keeps its checkpoint. The check is skipped when the
+/// platform or filesystem doesn't record creation times.
+async fn checkpoint_predates_file(
+    path: &Path,
+    file_id: FileFingerprint,
+    checkpoints: &CheckpointsView,
+) -> bool {
+    let (FileFingerprint::DevInode(..), Some(checkpoint_modified)) =
+        (file_id, checkpoints.get_modified(file_id))
+    else {
+        return false;
+    };
+    let Ok(created) = fs::metadata(path)
+        .await
+        .and_then(|metadata| metadata.created())
+    else {
+        return false;
+    };
+    checkpoint_modified < DateTime::<Utc>::from(created)
 }
 
 async fn checkpoint_writer(
@@ -629,4 +715,56 @@ pub struct Line {
     pub file_id: FileFingerprint,
     pub start_offset: u64,
     pub end_offset: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use file_source_common::{CheckpointsView, FileFingerprint};
+
+    use super::checkpoint_predates_file;
+
+    #[tokio::test]
+    async fn checkpoint_predates_file_checks_device_and_inode_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.log");
+        let inode = FileFingerprint::DevInode(1, 2);
+        let checksum = FileFingerprint::FirstLinesChecksum(3);
+
+        // Save both checkpoints, then create the file.
+        let checkpoints = CheckpointsView::default();
+        checkpoints.update(inode, 100);
+        checkpoints.update(checksum, 100);
+        // File timestamps come from a coarse clock that can lag behind `Utc::now()`.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&path, b"line\n").unwrap();
+
+        if std::fs::metadata(&path).unwrap().created().is_err() {
+            // No creation time on this filesystem, so the check never fires.
+            assert!(!checkpoint_predates_file(&path, inode, &checkpoints).await);
+            return;
+        }
+        assert!(checkpoint_predates_file(&path, inode, &checkpoints).await);
+        assert!(!checkpoint_predates_file(&path, checksum, &checkpoints).await);
+
+        // A checkpoint saved after the file was created is the file's own.
+        checkpoints.update(inode, 200);
+        assert!(!checkpoint_predates_file(&path, inode, &checkpoints).await);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_predates_file_is_false_without_checkpoint_or_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.log");
+        let inode = FileFingerprint::DevInode(1, 2);
+        let checkpoints = CheckpointsView::default();
+
+        std::fs::write(&path, b"line\n").unwrap();
+        assert!(!checkpoint_predates_file(&path, inode, &checkpoints).await);
+
+        checkpoints.update(inode, 100);
+        let missing = dir.path().join("missing.log");
+        assert!(!checkpoint_predates_file(&missing, inode, &checkpoints).await);
+    }
 }

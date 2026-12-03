@@ -354,6 +354,19 @@ impl FileWatcher {
             .map(|current_size| current_size.saturating_sub(self.file_position))
     }
 
+    /// Returns true when the read position is past the end of the file.
+    ///
+    /// A position can only start past the end when it came from a stored checkpoint that
+    /// belongs to a different, longer file with the same fingerprint, or to this file before
+    /// it was truncated. Gzipped and skipped files always return false: their position
+    /// counts uncompressed bytes, so it can't be compared with the size on disk.
+    pub async fn position_past_end(&self) -> bool {
+        self.reader
+            .file_size()
+            .await
+            .is_some_and(|size| self.file_position > size)
+    }
+
     /// Returns information about this file for metric emission when unwatching.
     /// This provides a consistent interface for all unwatch scenarios.
     pub async fn get_unwatch_info(&self) -> FileUnwatchInfo {

@@ -1900,7 +1900,7 @@ mod tests {
 
     /// A stored checkpoint past the end of a file belongs to an earlier file with the same
     /// fingerprint, and resuming from it would silently skip the file's lines.
-    /// https://github.com/vectordotdev/vector/issues/27423
+    /// <https://github.com/vectordotdev/vector/issues/27423>
     async fn file_checkpoint_past_end_is_discarded_at_startup(acking: AckingMode) {
         let dir = tempdir().unwrap();
         let config = file::FileConfig {
