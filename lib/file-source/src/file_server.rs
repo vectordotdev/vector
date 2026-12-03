@@ -1859,6 +1859,12 @@ where
                 } else if let Some(fingerprint) = matching_fingerprint {
                     checkpoints.bind_reader(generation, fingerprint);
                 }
+                if !reader_restarted
+                    && !needs_fingerprint
+                    && self.paths_provider.is_included(&path) == Some(true)
+                {
+                    fp_map.restore_retired(reader_id, matching_fingerprint);
+                }
                 continue;
             }
             let canonical_candidate = fs::canonicalize(&path).await.ok();
@@ -8105,7 +8111,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_idle_reader_reopens_at_its_archive_and_reads_late_appends() {
+    async fn included_idle_archive_remains_tracked_after_late_appends() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("a-current.log");
         let archive = directory.path().join("z-archive.log");
@@ -8168,13 +8174,15 @@ mod tests {
             )
             .await;
 
-        let retired_id = readers.retired_with_identity(old_identity).unwrap();
-        let watcher = readers.get_by_id_mut(retired_id).unwrap();
+        let watcher = readers
+            .get_mut(&old_key)
+            .expect("an included archive must retain its discovery key");
         assert_eq!(watcher.path, archive);
         assert!(
             watcher.is_active(),
             "the idle archive reader must be reopened"
         );
+        assert!(!watcher.retired);
         assert_eq!(watcher.identity(), Some(old_identity));
 
         let mut lines = Vec::new();
@@ -8188,7 +8196,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![b"late-tail".as_slice()]
         );
-        assert!(watcher.dead());
+        assert!(!watcher.dead());
     }
 
     #[tokio::test]

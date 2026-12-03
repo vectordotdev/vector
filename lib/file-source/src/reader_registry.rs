@@ -254,6 +254,34 @@ impl ReaderRegistry {
         self.retired.insert(id);
         true
     }
+
+    pub(crate) fn restore_retired(
+        &mut self,
+        id: ReaderId,
+        fingerprint: Option<FileFingerprint>,
+    ) -> bool {
+        if !self.retired.contains(&id) {
+            return false;
+        }
+        let Some(reader) = self.readers.get(&id) else {
+            return false;
+        };
+        let fingerprint = fingerprint.unwrap_or(reader.fingerprint);
+        if self.by_fingerprint.contains_key(&fingerprint) {
+            return false;
+        }
+
+        self.retired.remove(&id);
+        let reader = self
+            .readers
+            .get_mut(&id)
+            .expect("checked reader exists before restoring");
+        reader.fingerprint = fingerprint;
+        reader.watcher.retired = false;
+        reader.watcher.set_file_findable(true);
+        self.by_fingerprint.insert(fingerprint, id);
+        true
+    }
     #[cfg(test)]
     pub(crate) fn keys(&self) -> impl Iterator<Item = &FileFingerprint> {
         self.iter().map(|(fingerprint, _)| fingerprint)
