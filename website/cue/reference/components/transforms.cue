@@ -1,6 +1,6 @@
 package metadata
 
-components: transforms: [Name=string]: {
+components: transforms: [string]~(Name,_): {
 	_remap_deprecation_notice: """
 		This transform has been deprecated in favor of the [`remap`](\(urls.vector_remap_transform))
 		transform, which enables you to use [Vector Remap Language](\(urls.vrl_reference)) (VRL for short) to

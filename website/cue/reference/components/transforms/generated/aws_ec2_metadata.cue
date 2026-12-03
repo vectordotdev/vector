@@ -10,7 +10,20 @@ generated: components: transforms: aws_ec2_metadata: configuration: {
 		description: "A list of metadata fields to include in each transformed event."
 		required:    false
 		type: array: {
-			default: ["ami-id", "availability-zone", "instance-id", "instance-type", "local-hostname", "local-ipv4", "public-hostname", "public-ipv4", "region", "subnet-id", "vpc-id", "role-name"]
+			default: [
+				"ami-id",
+				"availability-zone",
+				"instance-id",
+				"instance-type",
+				"local-hostname",
+				"local-ipv4",
+				"public-hostname",
+				"public-ipv4",
+				"region",
+				"subnet-id",
+				"vpc-id",
+				"role-name",
+			]
 			items: type: string: examples: ["instance-id", "local-hostname"]
 		}
 	}

@@ -4,11 +4,11 @@ components: sinks: gcp_cloud_storage: {
 	title: "GCP Cloud Storage (GCS)"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["GCP"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,17 +22,17 @@ components: sinks: gcp_cloud_storage: {
 				timeout_secs: 300.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -59,7 +59,7 @@ components: sinks: gcp_cloud_storage: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -68,7 +68,7 @@ components: sinks: gcp_cloud_storage: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.gcp_cloud_storage.configuration
@@ -82,17 +82,17 @@ components: sinks: gcp_cloud_storage: {
 	how_it_works: {
 		object_access_control_list: {
 			title: "Object access control list (ACL)"
-			body:  """
-					GCP Cloud Storage supports access control lists (ACL) for buckets and
-					objects. In the context of Vector, only object ACLs are relevant (Vector
-					does not create or modify buckets). You can set the object level ACL by
-					using the `acl` option, which allows you to set one of the [predefined
-					ACLs](\(urls.gcs_predefined_acl)) on each created object.
-					"""
+			body: """
+				GCP Cloud Storage supports access control lists (ACL) for buckets and
+				objects. In the context of Vector, only object ACLs are relevant (Vector
+				does not create or modify buckets). You can set the object level ACL by
+				using the `acl` option, which allows you to set one of the [predefined
+				ACLs](\(urls.gcs_predefined_acl)) on each created object.
+				"""
 		}
 		object_naming: {
 			title: "Object naming"
-			body:  """
+			body: """
 				By default, Vector names your GCS objects in accordance with one of two formats.
 
 				If compression *is* enabled, this format is used:
@@ -150,22 +150,22 @@ components: sinks: gcp_cloud_storage: {
 
 		storage_class: {
 			title: "Storage Class"
-			body:  """
-					GCS offers [storage classes](\(urls.gcs_storage_classes)). You can apply
-					defaults, and rules, at the bucket level or set the storage class at the
-					object level. In the context of Vector only the object level is relevant
-					(Vector does not create or modify buckets). You can set the storage
-					class via the `storage_class` option.
-					"""
+			body: """
+				GCS offers [storage classes](\(urls.gcs_storage_classes)). You can apply
+				defaults, and rules, at the bucket level or set the storage class at the
+				object level. In the context of Vector only the object level is relevant
+				(Vector does not create or modify buckets). You can set the storage
+				class via the `storage_class` option.
+				"""
 		}
 
 		tags_and_metadata: {
 			title: "Tags & Metadata"
-			body:  """
-					Vector supports adding [custom metadata](\(urls.gcs_custom_metadata)) to
-					created objects. These metadata items are a way of associating extra
-					data items with the object that are not part of the uploaded data.
-					"""
+			body: """
+				Vector supports adding [custom metadata](\(urls.gcs_custom_metadata)) to
+				created objects. These metadata items are a way of associating extra
+				data items with the object that are not part of the uploaded data.
+				"""
 		}
 	}
 
@@ -176,11 +176,11 @@ components: sinks: gcp_cloud_storage: {
 
 			policies: [
 				{
-					_action: "objects.create"
+					_action:      "objects.create"
 					required_for: ["operation"]
 				},
 				{
-					_action: "objects.get"
+					_action:      "objects.get"
 					required_for: ["healthcheck"]
 				},
 			]

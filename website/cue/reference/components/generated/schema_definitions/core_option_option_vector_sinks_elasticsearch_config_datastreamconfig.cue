@@ -19,18 +19,18 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::config::
 		description: "The data stream dataset used to construct the data stream at index time."
 		required:    false
 		type: string: {
-			default: "generic"
+			default:  "generic"
 			examples: ["generic", "nginx", "{{ service }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	namespace: {
 		description: "The data stream namespace used to construct the data stream at index time."
 		required:    false
 		type: string: {
-			default: "default"
+			default:  "default"
 			examples: ["{{ environment }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	sync_fields: {
@@ -46,9 +46,9 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::config::
 		description: "The data stream type used to construct the data stream at index time."
 		required:    false
 		type: string: {
-			default: "logs"
+			default:  "logs"
 			examples: ["metrics", "synthetics", "{{ type }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 }

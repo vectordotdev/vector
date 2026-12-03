@@ -8,9 +8,10 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use datadog_proto::trace::{AgentPayload, Span};
+use datadog_proto::trace::{AgentPayload, Span, TraceChunk, TracerPayload};
 use prost::Message;
 use serde::Serialize;
+use similar_asserts::SimpleDiff;
 use vector_common::decompression::CappedDecoder;
 
 use super::*;
@@ -85,6 +86,45 @@ fn combine_trace_id(high: u64, low: u64) -> u128 {
     (u128::from(high) << 64) | u128::from(low)
 }
 
+/// Today's legacy relay losses versus the Datadog mapping RFC. Apply ONLY to input: when a
+/// migration fixes a loss, delete its rule. Expects a singleton record from `record`.
+fn expected_mapping(mut record: AgentPayload) -> AgentPayload {
+    let tracer = &mut record.tracer_payloads[0];
+    let chunk = &mut tracer.chunks[0];
+
+    // Source discards tracer env and hostname; sink uses Agent env, reads `hostname` not `host`.
+    tracer.env.clone_from(&record.env);
+    tracer.hostname.clear();
+    // Tags collapse Agent > tracer > chunk onto tracer and chunk; Agent tags are lost.
+    chunk.tags.extend(std::mem::take(&mut tracer.tags));
+    chunk.tags.extend(std::mem::take(&mut record.tags));
+    tracer.tags.clone_from(&chunk.tags);
+    // Source stores TPS as Float, partitioner reads Integer; rare-sampler flag is omitted.
+    record.target_tps = 0.0;
+    record.error_tps = 0.0;
+    record.rare_sampler_enabled = false;
+    // Permanent RFC exclusion (container diagnostics), NOT a loss to fix.
+    tracer.container_debug = None;
+    record
+}
+
+/// A singleton `AgentPayload` -> `TracerPayload` -> `TraceChunk` -> Span, so every decoded
+/// field is compared but grouping is not.
+fn record(
+    agent: &AgentPayload,
+    tracer: &TracerPayload,
+    chunk: &TraceChunk,
+    span: Span,
+) -> AgentPayload {
+    let mut record = agent.clone();
+    let mut tracer = tracer.clone();
+    let mut chunk = chunk.clone();
+    chunk.spans = vec![span];
+    tracer.chunks = vec![chunk];
+    record.tracer_payloads = vec![tracer];
+    record
+}
+
 struct ExpectedOccurrence {
     normalized: Vec<u8>,
     /// Legacy pre-RFC sinks leave untagged child spans without `_dd.p.tid`.
@@ -92,59 +132,62 @@ struct ExpectedOccurrence {
     legacy_untagged: Option<Vec<u8>>,
 }
 
-/// Every expected span with its occurrences, resolving chunk-scoped 128-bit trace IDs and
-/// canonicalizing `_dd.p.tid` per RFC 25329 before flattening.
-fn input_spans(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOccurrence>> {
-    let mut spans: BTreeMap<SpanKey, Vec<ExpectedOccurrence>> = BTreeMap::new();
-    for chunk in payloads
-        .iter()
-        .flat_map(|payload| &payload.tracer_payloads)
-        .flat_map(|tracer| &tracer.chunks)
-    {
-        let mut tagged_by_low: BTreeMap<u64, BTreeSet<u128>> = BTreeMap::new();
-        for span in &chunk.spans {
-            if let TidTag::Valid(high) = parse_tid_tag(span) {
-                tagged_by_low
-                    .entry(span.trace_id)
-                    .or_default()
-                    .insert(combine_trace_id(high, span.trace_id));
+/// Expected records, resolving chunk-scoped 128-bit trace IDs and canonicalizing
+/// `_dd.p.tid` per RFC 25329 before `expected_mapping`.
+fn input_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOccurrence>> {
+    let mut records: BTreeMap<SpanKey, Vec<ExpectedOccurrence>> = BTreeMap::new();
+    for agent in payloads {
+        for tracer in &agent.tracer_payloads {
+            for chunk in &tracer.chunks {
+                let mut tagged_by_low: BTreeMap<u64, BTreeSet<u128>> = BTreeMap::new();
+                for span in &chunk.spans {
+                    if let TidTag::Valid(high) = parse_tid_tag(span) {
+                        tagged_by_low
+                            .entry(span.trace_id)
+                            .or_default()
+                            .insert(combine_trace_id(high, span.trace_id));
+                    }
+                }
+                for span in &chunk.spans {
+                    let tag = parse_tid_tag(span);
+                    let combined = match tag {
+                        TidTag::Invalid => continue,
+                        TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
+                        TidTag::Absent => match tagged_by_low.get(&span.trace_id) {
+                            Some(ids) if ids.len() == 1 => *ids.first().expect("len == 1"),
+                            Some(_) => continue,
+                            None => u128::from(span.trace_id),
+                        },
+                    };
+                    if combined == 0 {
+                        continue;
+                    }
+                    let high = (combined >> 64) as u64;
+                    let mut normalized = span.clone();
+                    if high != 0 {
+                        normalized
+                            .meta
+                            .insert(TRACE_ID_HIGH_TAG.into(), format!("{high:016x}"));
+                    } else {
+                        normalized.meta.remove(TRACE_ID_HIGH_TAG);
+                    }
+                    let legacy_untagged = (tag == TidTag::Absent && high != 0).then(|| {
+                        expected_mapping(record(agent, tracer, chunk, span.clone())).encode_to_vec()
+                    });
+                    records
+                        .entry((combined, span.span_id))
+                        .or_default()
+                        .push(ExpectedOccurrence {
+                            normalized: expected_mapping(record(agent, tracer, chunk, normalized))
+                                .encode_to_vec(),
+                            legacy_untagged,
+                        });
+                }
             }
-        }
-        for span in &chunk.spans {
-            let tag = parse_tid_tag(span);
-            let combined = match tag {
-                TidTag::Invalid => continue,
-                TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
-                TidTag::Absent => match tagged_by_low.get(&span.trace_id) {
-                    Some(ids) if ids.len() == 1 => *ids.first().expect("len == 1"),
-                    Some(_) => continue,
-                    None => u128::from(span.trace_id),
-                },
-            };
-            if combined == 0 {
-                continue;
-            }
-            let high = (combined >> 64) as u64;
-            let mut normalized = span.clone();
-            if high != 0 {
-                normalized
-                    .meta
-                    .insert(TRACE_ID_HIGH_TAG.into(), format!("{high:016x}"));
-            } else {
-                normalized.meta.remove(TRACE_ID_HIGH_TAG);
-            }
-            let legacy_untagged =
-                (tag == TidTag::Absent && high != 0).then(|| span.encode_to_vec());
-            spans
-                .entry((combined, normalized.span_id))
-                .or_default()
-                .push(ExpectedOccurrence {
-                    normalized: normalized.encode_to_vec(),
-                    legacy_untagged,
-                });
         }
     }
-    for occurrences in spans.values_mut() {
+    // Exact occurrences match before legacy-flexible ones.
+    for occurrences in records.values_mut() {
         occurrences.sort_by(|left, right| {
             left.legacy_untagged
                 .is_some()
@@ -152,32 +195,33 @@ fn input_spans(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOccur
                 .then_with(|| left.normalized.cmp(&right.normalized))
         });
     }
-    spans
+    records
 }
 
-/// Every actual output span with its occurrences, keyed by its own 128-bit trace ID without
-/// sibling inheritance or tag stripping.
-fn output_spans(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<Vec<u8>>> {
-    let mut spans: BTreeMap<SpanKey, Vec<Vec<u8>>> = BTreeMap::new();
-    for span in payloads
-        .iter()
-        .flat_map(|payload| &payload.tracer_payloads)
-        .flat_map(|tracer| &tracer.chunks)
-        .flat_map(|chunk| &chunk.spans)
-    {
-        let combined = match parse_tid_tag(span) {
-            TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
-            TidTag::Absent | TidTag::Invalid => u128::from(span.trace_id),
-        };
-        spans
-            .entry((combined, span.span_id))
-            .or_default()
-            .push(span.encode_to_vec());
+/// Actual records, keyed by each span's own 128-bit trace ID without sibling inheritance or
+/// tag normalization.
+fn output_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<Vec<u8>>> {
+    let mut records: BTreeMap<SpanKey, Vec<Vec<u8>>> = BTreeMap::new();
+    for agent in payloads {
+        for tracer in &agent.tracer_payloads {
+            for chunk in &tracer.chunks {
+                for span in &chunk.spans {
+                    let combined = match parse_tid_tag(span) {
+                        TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
+                        TidTag::Absent | TidTag::Invalid => u128::from(span.trace_id),
+                    };
+                    records
+                        .entry((combined, span.span_id))
+                        .or_default()
+                        .push(record(agent, tracer, chunk, span.clone()).encode_to_vec());
+                }
+            }
+        }
     }
-    for occurrences in spans.values_mut() {
+    for occurrences in records.values_mut() {
         occurrences.sort();
     }
-    spans
+    records
 }
 
 fn take_matching_occurrence(occurrences: &mut Vec<Vec<u8>>, target: &[u8]) -> bool {
@@ -193,8 +237,8 @@ fn take_matching_occurrence(occurrences: &mut Vec<Vec<u8>>, target: &[u8]) -> bo
 }
 
 fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
-    let input = input_spans(input);
-    let mut actual_by_key = output_spans(output);
+    let input = input_records(input);
+    let mut actual_by_key = output_records(output);
     let mut unmatched_expected: BTreeMap<SpanKey, Vec<Vec<u8>>> = BTreeMap::new();
 
     for (key, expected_occurrences) in input {
@@ -230,19 +274,24 @@ fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
         .map(|key| {
             let expected = unmatched_expected.remove(&key).unwrap_or_default();
             let actual = actual_by_key.remove(&key).unwrap_or_default();
-            let decode = |spans: Vec<Vec<u8>>| {
-                spans
+            let decode = |records: Vec<Vec<u8>>| {
+                records
                     .iter()
-                    .map(|span| Span::decode(span.as_slice()).unwrap())
+                    .map(|record| AgentPayload::decode(record.as_slice()).unwrap())
                     .collect::<Vec<_>>()
             };
-            format!(
-                "trace={:032x} span={:016x}\nexpected: {:#?}\nactual: {:#?}",
+            // Contextual diff keeps changed fields visible in CI logs; strip terminal styling.
+            strip_ansi_escapes::strip_str(format!(
+                "trace={:032x} span={:016x}\n{}",
                 key.0,
                 key.1,
-                decode(expected),
-                decode(actual),
-            )
+                SimpleDiff::from_str(
+                    &format!("{:#?}", decode(expected)),
+                    &format!("{:#?}", decode(actual)),
+                    "expected",
+                    "actual",
+                ),
+            ))
         })
         .collect()
 }
@@ -421,12 +470,12 @@ fn validate_captures(
     failures.extend(coverage.missing());
     if !differences.is_empty() {
         failures.push(format!(
-            "{} differing span identities; see differences.txt",
+            "{} differing span identities (full records); see differences.txt",
             differences.len()
         ));
     }
     let result = if failures.is_empty() {
-        "PASS: every span reached the output exactly once, unchanged apart from _dd.p.tid normalization.".to_string()
+        "PASS: every span record reached the output with unchanged multiplicity and expected envelope, tracer, chunk and span fields.".to_string()
     } else {
         failures.join("\n")
     };
@@ -468,7 +517,9 @@ async fn trace_relay() {
 
 #[cfg(test)]
 mod tests {
-    use datadog_proto::trace::{SpanEvent, SpanLink, TraceChunk, TracerPayload};
+    use datadog_proto::trace::{
+        ContainerDebug, Span, SpanEvent, SpanLink, TraceChunk, TracerPayload,
+    };
 
     use super::*;
 
@@ -569,6 +620,120 @@ mod tests {
         );
     }
 
+    /// Non-default values exercise losses the native workload may not produce.
+    fn full_record() -> AgentPayload {
+        AgentPayload {
+            host_name: "agent-host".into(),
+            env: "agent-env".into(),
+            tags: BTreeMap::from([
+                ("agent".into(), "a".into()),
+                ("shared".into(), "agent-wins".into()),
+            ]),
+            agent_version: "7.84.6".into(),
+            target_tps: 123.5,
+            error_tps: 45.5,
+            rare_sampler_enabled: true,
+            tracer_payloads: vec![TracerPayload {
+                container_id: "container".into(),
+                language_name: "python".into(),
+                language_version: "3.13".into(),
+                tracer_version: "4.16.0".into(),
+                runtime_id: "runtime".into(),
+                env: "tracer-env".into(),
+                hostname: "tracer-host".into(),
+                app_version: "1.0".into(),
+                tags: BTreeMap::from([
+                    ("tracer".into(), "t".into()),
+                    ("shared".into(), "tracer-loses".into()),
+                    ("tracer-chunk".into(), "tracer-wins".into()),
+                ]),
+                container_debug: Some(ContainerDebug {
+                    error: "diagnostic".into(),
+                    ..Default::default()
+                }),
+                chunks: vec![TraceChunk {
+                    priority: 2,
+                    origin: "synthetics".into(),
+                    dropped_trace: true,
+                    tags: BTreeMap::from([
+                        ("chunk".into(), "c".into()),
+                        ("shared".into(), "chunk-loses".into()),
+                        ("tracer-chunk".into(), "chunk-loses".into()),
+                    ]),
+                    spans: vec![span("service", 1, 2, 0)],
+                }],
+            }],
+            idx_tracer_payloads: vec![],
+        }
+    }
+
+    /// Expected wire output written independently of `expected_mapping`.
+    fn relayed_record() -> AgentPayload {
+        let mut output = full_record();
+        output.tags.clear();
+        output.target_tps = 0.0;
+        output.error_tps = 0.0;
+        output.rare_sampler_enabled = false;
+        let tracer = &mut output.tracer_payloads[0];
+        tracer.env = "agent-env".into();
+        tracer.hostname.clear();
+        tracer.container_debug = None;
+        tracer.tags = BTreeMap::from([
+            ("agent".into(), "a".into()),
+            ("tracer".into(), "t".into()),
+            ("chunk".into(), "c".into()),
+            ("shared".into(), "agent-wins".into()),
+            ("tracer-chunk".into(), "tracer-wins".into()),
+        ]);
+        tracer.chunks[0].tags = tracer.tags.clone();
+        output
+    }
+
+    #[test]
+    fn expected_mapping_covers_legacy_losses_and_tag_precedence() {
+        assert_eq!(expected_mapping(full_record()), relayed_record());
+        assert_eq!(
+            compare(&[full_record()], &[relayed_record()]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn comparison_detects_changes_at_every_scope_including_legacy_fixes() {
+        // Mutate OUTPUT, including fields with expected losses: normalizing both sides
+        // would incorrectly let these changes (and future fixes) pass unnoticed.
+        macro_rules! changed {
+            ($($field:ident $([$index:literal])?).+ => $value:expr) => {{
+                let mut output = relayed_record();
+                output.$($field $([$index])?).+ = $value;
+                let differences = compare(&[full_record()], &[output]);
+                assert_eq!(differences.len(), 1, "{}", stringify!($($field).+));
+            }};
+        }
+        changed!(host_name => "wrong".into());
+        changed!(env => "wrong".into());
+        changed!(agent_version => "wrong".into());
+        changed!(tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
+        changed!(target_tps => 123.5);
+        changed!(error_tps => 45.5);
+        changed!(rare_sampler_enabled => true);
+        changed!(tracer_payloads[0].container_id => "wrong".into());
+        changed!(tracer_payloads[0].language_name => "wrong".into());
+        changed!(tracer_payloads[0].language_version => "wrong".into());
+        changed!(tracer_payloads[0].tracer_version => "wrong".into());
+        changed!(tracer_payloads[0].runtime_id => "wrong".into());
+        changed!(tracer_payloads[0].app_version => "wrong".into());
+        changed!(tracer_payloads[0].env => "tracer-env".into());
+        changed!(tracer_payloads[0].hostname => "tracer-host".into());
+        changed!(tracer_payloads[0].tags => BTreeMap::new());
+        changed!(tracer_payloads[0].container_debug => full_record().tracer_payloads[0].container_debug.clone());
+        changed!(tracer_payloads[0].chunks[0].priority => 0);
+        changed!(tracer_payloads[0].chunks[0].origin => "wrong".into());
+        changed!(tracer_payloads[0].chunks[0].dropped_trace => false);
+        changed!(tracer_payloads[0].chunks[0].tags => BTreeMap::new());
+        changed!(tracer_payloads[0].chunks[0].spans[0].service => "wrong".into());
+    }
+
     fn expected_covered_output(input: &[AgentPayload]) -> Vec<AgentPayload> {
         let mut output = input.to_vec();
         for chunk in &mut output[0].tracer_payloads[0].chunks {
@@ -601,7 +766,22 @@ mod tests {
                 });
             }
         }
-        assert_eq!(compare(&input, &[regrouped]), Vec::<String>::new());
+        regrouped.tracer_payloads.reverse();
+        for tracer in &mut regrouped.tracer_payloads {
+            for chunk in &mut tracer.chunks {
+                chunk.spans.reverse();
+            }
+        }
+        // Split Agent envelopes as well as tracer payloads/chunks, reversing order.
+        let regrouped: Vec<_> = regrouped
+            .tracer_payloads
+            .into_iter()
+            .map(|tracer| AgentPayload {
+                tracer_payloads: vec![tracer],
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(compare(&input, &regrouped), Vec::<String>::new());
 
         let mut duplicated = output.clone();
         duplicated.push(output[0].clone());
@@ -613,6 +793,22 @@ mod tests {
             .span_links
             .clear();
         assert_eq!(compare(&input, &changed).len(), 1);
+    }
+
+    #[test]
+    fn comparison_keeps_context_for_repeated_span_identities() {
+        let mut second = full_record();
+        second.agent_version = "another-agent".into();
+        let input = [full_record(), second];
+        let first = relayed_record();
+        let mut second = relayed_record();
+        second.agent_version = "another-agent".into();
+        let output = [second, first.clone()];
+        assert_eq!(compare(&input, &output), Vec::<String>::new());
+        // Same identity and multiplicity, but the two contexts must not collapse.
+        assert_eq!(compare(&input, &[first.clone(), first.clone()]).len(), 1);
+        // Only one of the two contexts arrives.
+        assert_eq!(compare(&input, &[first]).len(), 1);
     }
 
     #[test]
@@ -632,8 +828,11 @@ mod tests {
         let mut changed = output.clone();
         changed[0].tracer_payloads[0].chunks[0].spans[0].name = "changed".into();
         let error = validate_captures(directory.path(), &input, &changed).unwrap_err();
+        assert!(!error.contains('\u{1b}'), "{error:?}");
         assert!(error.contains("1 differing span identities"), "{error}");
         assert!(error.contains("name: \"changed\""), "{error}");
+        let differences = fs::read_to_string(directory.path().join("differences.txt")).unwrap();
+        assert!(!differences.contains('\u{1b}'), "{differences:?}");
 
         let mut indexed = input;
         indexed[0]
@@ -828,5 +1027,25 @@ mod tests {
         // Normalized output emits both with _dd.p.tid.
         let normalized_output = single_chunk_payload(vec![tagged.clone(), tagged]);
         assert_eq!(compare(&input, &normalized_output), Vec::<String>::new());
+    }
+
+    #[test]
+    fn legacy_tid_match_still_applies_expected_mapping() {
+        let mut input = full_record();
+        let spans = &mut input.tracer_payloads[0].chunks[0].spans;
+        spans[0]
+            .meta
+            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
+        spans.push(span("service", 1, 3, 2));
+        let mut output = relayed_record();
+        output.tracer_payloads[0].chunks[0]
+            .spans
+            .clone_from(&input.tracer_payloads[0].chunks[0].spans);
+        assert_eq!(compare(&[input.clone()], &[output]), Vec::<String>::new());
+
+        // An unmapped envelope must fail for the legacy untagged child too.
+        let mut differences = compare(&[input.clone()], &[input]);
+        differences.retain(|difference| difference.contains("span=0000000000000003"));
+        assert_eq!(differences.len(), 2, "{differences:#?}");
     }
 }

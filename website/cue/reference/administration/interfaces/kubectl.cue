@@ -1,7 +1,7 @@
 package metadata
 
 administration: interfaces: kubectl: {
-	title:       "kubectl"
+	title: "kubectl"
 	description: """
 		The [Kubernetes command-line tool](\(urls.kubectl)), kubectl, allows
 		users to run commands against Kubernetes clusters facilitating
@@ -16,7 +16,7 @@ administration: interfaces: kubectl: {
 	}
 	platform_name: "kubernetes"
 
-	role_implementations: [Name=string]: {
+	role_implementations: [string]~(Name,_): {
 		commands: {
 			_deployment_variant:       string
 			_vector_version:           "0.63"
@@ -42,7 +42,7 @@ administration: interfaces: kubectl: {
 			upgrade:                   null
 			verify_config:             "kubectl kustomize"
 			prepare_namespace:         "kubectl create namespace --dry-run=client -oyaml \(_namespace) > namespace.yaml"
-			prepare_kustomization:     #"""
+			prepare_kustomization: #"""
 				cat <<-'KUSTOMIZATION' > kustomization.yaml
 				# Override the namespace of all of the resources we manage.
 				namespace: \#(_namespace)
@@ -72,7 +72,7 @@ administration: interfaces: kubectl: {
 				  disableNameSuffixHash: true
 				KUSTOMIZATION
 				"""#
-			configure:                 #"""
+			configure: #"""
 				cat <<-'VECTORCFG' > \#(_configmap_file_name)
 				\#(_config_header){config}
 				VECTORCFG
@@ -107,20 +107,20 @@ administration: interfaces: kubectl: {
 
 	role_implementations: {
 		agent: {
-			title:       "Agent"
+			title: "Agent"
 			description: #"""
-						The agent role is designed to collect all Kubernetes
-						log data on each Node. Vector runs as a
-						[DaemonSet](\#(urls.kubernetes_daemonset)) and tails
-						logs for the entire Pod, automatically enriching them
-						with Kubernetes metadata via the
-						[Kubernetes API](\#(urls.kubernetes_api)). Collection
-						is handled automatically, and it is intended for you to
-						adjust your pipeline as	necessary using Vector's
-						[sources](\#(urls.vector_sources)),
-						[transforms](\#(urls.vector_transforms)), and
-						[sinks](\#(urls.vector_sinks)).
-						"""#
+				The agent role is designed to collect all Kubernetes
+				log data on each Node. Vector runs as a
+				[DaemonSet](\#(urls.kubernetes_daemonset)) and tails
+				logs for the entire Pod, automatically enriching them
+				with Kubernetes metadata via the
+				[Kubernetes API](\#(urls.kubernetes_api)). Collection
+				is handled automatically, and it is intended for you to
+				adjust your pipeline as	necessary using Vector's
+				[sources](\#(urls.vector_sources)),
+				[transforms](\#(urls.vector_transforms)), and
+				[sinks](\#(urls.vector_sinks)).
+				"""#
 
 			commands: {
 				_deployment_variant:       "vector-agent"

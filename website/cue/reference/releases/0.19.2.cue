@@ -16,7 +16,7 @@ releases: "0.19.2": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sources", "codecs"]
 			description: """
 				Continue to process data when decoding fails in a source that is using `decoding.codec`. This was
@@ -25,7 +25,7 @@ releases: "0.19.2": {
 			pr_numbers: [11254]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				`encoding.only_fields` now correctly deserializes again for sinks that used fixed encodings (i.e. those
@@ -34,7 +34,7 @@ releases: "0.19.2": {
 			pr_numbers: [11198]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffers"]
 			description: """
 				Report correct `buffer_events_total` metric `drop_newest` is used for buffers. Previously, this was
@@ -43,7 +43,7 @@ releases: "0.19.2": {
 			pr_numbers: [11159]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["transforms"]
 			description: """
 				All transforms again correctly publish metrics with their component span tags (like `component_id`).
