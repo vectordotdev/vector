@@ -242,12 +242,6 @@ impl DstRunner {
     }
 
     async fn create_gzip_in_slot(&mut self, slot: usize, members: u8) {
-        // Known bug (pinned by `zoo_is_gzipped_fails_on_one_byte_short_read`):
-        // `FileWatcher`'s `is_gzipped()` uses a single `fill_buf()` call, so a
-        // 1-byte short read misclassifies valid gzip files as plain text.
-        if self.config.max_bytes_per_read == Some(1) {
-            return;
-        }
         if self.active_slots[slot].is_some() {
             return;
         }
