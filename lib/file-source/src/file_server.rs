@@ -442,6 +442,23 @@ impl TrackedPathIndex {
     }
 }
 
+async fn find_renamed_path_with_cached_tree(
+    watcher: &FileWatcher,
+    event_identities: Option<&HashMap<crate::file_watcher::FileIdentity, Vec<PathBuf>>>,
+    tree_identities: Option<&HashMap<crate::file_watcher::FileIdentity, Vec<PathBuf>>>,
+) -> Option<PathBuf> {
+    let cached = watcher
+        .find_renamed_path_with_identities(event_identities, tree_identities)
+        .await;
+    if cached.is_some() || tree_identities.is_none() {
+        return cached;
+    }
+
+    watcher
+        .find_renamed_path_with_identities(event_identities, None)
+        .await
+}
+
 fn finish_watcher_fingerprint(
     watcher: &mut FileWatcher,
     checkpoints: &CheckpointsView,
@@ -1978,7 +1995,8 @@ where
                                         );
                                     }
                                     let search = fp_map.get(&old_key).map(|watcher| {
-                                        watcher.find_renamed_path_with_identities(
+                                        find_renamed_path_with_cached_tree(
+                                            watcher,
                                             event_identities.as_ref(),
                                             rename_tree_identities_by_root.get(&root),
                                         )
@@ -3420,6 +3438,34 @@ mod tests {
         let mut index = TrackedPathIndex::default();
 
         assert_eq!(index.key_for_path(&readers, &path, None, None), Some(key));
+    }
+
+    #[tokio::test]
+    async fn cached_rename_lookup_retries_a_miss_against_a_fresh_tree() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&path, b"old\n").unwrap();
+        let watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let cached_tree = identify_paths_in_tree(directory.path()).await;
+        std::fs::rename(&path, &archive).unwrap();
+        std::fs::write(&path, b"replacement\n").unwrap();
+
+        assert_eq!(
+            find_renamed_path_with_cached_tree(&watcher, None, Some(&cached_tree)).await,
+            Some(archive),
+            "a stale cache miss must retry against the current tree"
+        );
     }
 
     #[test]
