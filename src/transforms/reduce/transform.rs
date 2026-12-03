@@ -8,7 +8,7 @@ use std::{
 use vector_lib::internal_event::emit;
 
 use async_stream::stream;
-use futures::{Stream, StreamExt, stream};
+use futures::{Stream, StreamExt, future, stream};
 use indexmap::IndexMap;
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_stream::wrappers::ReceiverStream;
@@ -419,24 +419,10 @@ impl TaskTransform<Event> for ShardedReduce {
             input_rx,
         ));
 
-        stream! {
-            let mut output = std::pin::pin!(ReceiverStream::new(output_rx));
-            while let Some(item) = output.next().await {
-                yield item;
-            }
-
-            // A task fails only by panicking or by being aborted. As we never abort a task ourselves,
-            // and tokio only aborts them when the `JoinSet` is dropped, an error is always a panic.
-            while let Some(result) = tasks.join_next().await {
-                match result {
-                    Ok(()) => {},
-                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                    Err(_) => {
-                        unreachable!("reduce task cancelled while its JoinSet is still owned")
-                    }
-                }
-            }
-        }
+        stream::select(
+            ReceiverStream::new(output_rx),
+            stream::once(tasks.join_all()).filter_map(|_| future::ready(None)),
+        )
         .flat_map(stream::iter)
         .boxed()
     }
