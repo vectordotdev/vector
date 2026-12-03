@@ -2323,7 +2323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tls_file_watcher_reloads_certificate_for_new_connections() {
+    async fn http_server_build_reloads_tls_for_new_connections() {
         let temp_dir = tempfile::tempdir().unwrap();
         let certificate_path = temp_dir.path().join("server.crt");
         let key_path = temp_dir.path().join("server.key");
@@ -2340,27 +2340,25 @@ mod tests {
                 ..Default::default()
             },
         };
-        let settings = MaybeTlsSettings::from_config(Some(&tls_config), true).unwrap();
-        let reloader = settings
-            .reloadable_acceptor()
-            .unwrap()
-            .expect("TLS should create a reloadable acceptor");
-        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let mut listener = settings
-            .bind_reloadable(&address, Some(reloader.clone()))
-            .await
-            .unwrap();
-        let address = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            while let Ok(mut stream) = listener.accept().await {
-                stream.handshake().await.ok();
-            }
-        });
-        let watcher = TlsFileWatcher::new(&tls_config, &WatcherConfig::PollWatcher(1))
-            .unwrap()
-            .expect("file-backed TLS should have a watcher");
-        let reload_task = tokio::spawn(watcher.reload_loop(tls_config, reloader));
+        let (_guard, address) = next_addr();
+        let (sender, _receiver) = SourceSender::new_test_finalize(EventStatus::Delivered);
+        let mut context = SourceContext::new_test(sender, None);
+        context.extra_context =
+            context
+                .extra_context
+                .with(crate::config::watcher::ConfigWatcherEnabled(Some(
+                    WatcherConfig::PollWatcher(1),
+                )));
+        let source = SimpleHttpConfig {
+            address,
+            tls: Some(tls_config),
+            ..Default::default()
+        }
+        .build(context)
+        .await
+        .unwrap();
+        let server = tokio::spawn(source);
+        wait_for_tcp(address).await;
 
         assert_eq!(served_common_name(address).await, "old.example");
         // PollWatcher compares modification times at whole-second resolution by default.
@@ -2379,7 +2377,6 @@ mod tests {
         .await
         .expect("a fresh connection should observe the rotated TLS certificate");
 
-        reload_task.abort();
         server.abort();
     }
 
