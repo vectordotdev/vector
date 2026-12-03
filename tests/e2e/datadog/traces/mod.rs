@@ -75,13 +75,11 @@ fn expected_mapping(mut record: AgentPayload) -> AgentPayload {
     // RFC: "Ingress and egress mapping" / "Envelope reconstruction and chunk re-coalescence".
     tracer.hostname.clear();
     // Legacy tag-scope collapse: Agent > tracer > chunk, copied to tracer AND chunk.
+    // Legacy Agent tag loss: sink emits tags only at tracer/chunk scope, so Agent tags move.
     // RFC: "Datadog event-scoped state" / "Datadog chunk context".
-    chunk.tags.extend(tracer.tags.clone());
-    chunk.tags.extend(record.tags.clone());
+    chunk.tags.extend(std::mem::take(&mut tracer.tags));
+    chunk.tags.extend(std::mem::take(&mut record.tags));
     tracer.tags.clone_from(&chunk.tags);
-    // Legacy Agent tag loss: sink emits tags only at tracer/chunk scope.
-    // RFC: "Datadog event-scoped state".
-    record.tags.clear();
     // Legacy targetTPS loss: source stores Float, partitioner reads Integer.
     // RFC: "Datadog event-scoped state".
     record.target_tps = 0.0;
@@ -644,18 +642,18 @@ mod tests {
 
     #[test]
     fn comparison_keeps_context_for_repeated_span_identities() {
-        let first = full_record();
-        let mut second = first.clone();
+        let mut second = full_record();
         second.agent_version = "another-agent".into();
-        let input = [first, second.clone()];
+        let input = [full_record(), second];
         let first = relayed_record();
-        let mut second = expected_mapping(second);
-        let output = [second.clone(), first.clone()];
+        let mut second = relayed_record();
+        second.agent_version = "another-agent".into();
+        let output = [second, first.clone()];
         assert_eq!(compare(&input, &output), Vec::<String>::new());
         // Same identity and multiplicity, but the two contexts must not collapse.
-        assert_eq!(compare(&input, &[first.clone(), first]).len(), 1);
-        second.tracer_payloads[0].chunks[0].spans.clear();
-        assert_eq!(compare(&input, &[second]).len(), 1);
+        assert_eq!(compare(&input, &[first.clone(), first.clone()]).len(), 1);
+        // Only one of the two contexts arrives.
+        assert_eq!(compare(&input, &[first]).len(), 1);
     }
 
     #[test]
