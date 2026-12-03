@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::{
     fs::File,
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncSeekExt, BufReader, ReadBuf},
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, BufReader, ReadBuf},
     time::Instant,
 };
 use tracing::debug;
@@ -2312,11 +2312,15 @@ pub async fn identify_paths_in_tree(root: &Path) -> HashMap<FileIdentity, Vec<Pa
     identities
 }
 
-async fn is_gzipped<R: AsyncRead + Unpin>(r: &mut BufReader<R>) -> io::Result<bool> {
-    let header_bytes = r.fill_buf().await?;
-    // WARN: The paired `BufReader::consume` is not called intentionally. If we
-    // do we'll chop a decent part of the potential gzip stream off.
-    Ok(header_bytes.starts_with(GZIP_MAGIC))
+async fn is_gzipped<R: AsyncRead + AsyncSeek + Unpin>(r: &mut BufReader<R>) -> io::Result<bool> {
+    let mut magic = [0u8; GZIP_MAGIC.len()];
+    let is_gzip = match r.read_exact(&mut magic).await {
+        Ok(_) => magic == GZIP_MAGIC,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(e),
+    };
+    r.seek(SeekFrom::Start(0)).await?;
+    Ok(is_gzip)
 }
 
 fn is_too_old(ignore_before: Option<DateTime<Utc>>, modified_time: Option<SystemTime>) -> bool {

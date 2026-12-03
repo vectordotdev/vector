@@ -18,7 +18,7 @@ CARGO_HACK_VERSION="0.6.43"
 DD_RUST_LICENSE_TOOL_VERSION="1.0.7"
 CARGO_LLVM_COV_VERSION="0.8.4"
 WASM_PACK_VERSION="0.15.0"
-CUE_VERSION="0.17.1"
+CUE_VERSION="0.18.0"
 MOLD_VERSION="2.40.4"
 # Update the publisher version and archive SHA-256 together, independently of developer vdev.
 # Published by https://github.com/vectordotdev/vector/actions/runs/40552518149.

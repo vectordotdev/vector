@@ -275,7 +275,7 @@ generated: components: sinks: loki: configuration: {
 		required: false
 		type: string: {
 			examples: ["some_tenant_id", "{{ event_field }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {

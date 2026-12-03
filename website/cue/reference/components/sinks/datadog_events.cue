@@ -36,7 +36,7 @@ components: sinks: datadog_events: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}

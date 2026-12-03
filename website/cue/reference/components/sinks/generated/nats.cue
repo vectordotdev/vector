@@ -78,14 +78,14 @@ generated: components: sinks: nats: configuration: {
 					required:    false
 					type: object: options: message_id: {
 						description: """
-																A unique identifier for the message. Useful for deduplication.
+							A unique identifier for the message. Useful for deduplication.
 
-																Can be a template that references fields in the event, e.g., `{{ event_id }}`.
-																"""
+							Can be a template that references fields in the event, e.g., `{{ event_id }}`.
+							"""
 						required: false
 						type: string: {
 							examples: ["event-{{ event_id }}"]
-							syntax: "template"
+							syntax:   "template"
 						}
 					}
 				}
@@ -112,7 +112,7 @@ generated: components: sinks: nats: configuration: {
 		required: true
 		type: string: {
 			examples: ["events-{{ host }}", "foo", "time.us.east", "time.*.east", "time.>", ">"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {
@@ -130,6 +130,10 @@ generated: components: sinks: nats: configuration: {
 			[nats_url]: https://docs.nats.io/using-nats/developer/connecting#nats-url
 			"""
 		required: true
-		type: string: examples: ["nats://demo.nats.io", "nats://127.0.0.1:4242", "nats://localhost:4222,nats://localhost:5222,nats://localhost:6222"]
+		type: string: examples: [
+			"nats://demo.nats.io",
+			"nats://127.0.0.1:4242",
+			"nats://localhost:4222,nats://localhost:5222,nats://localhost:6222",
+		]
 	}
 }

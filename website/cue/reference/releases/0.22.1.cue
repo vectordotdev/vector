@@ -13,7 +13,7 @@ releases: "0.22.1": {
 		"""
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["journald source"]
 			description: """
 				The `journald' source no longer deadlocks immediately.
@@ -21,25 +21,25 @@ releases: "0.22.1": {
 			pr_numbers: [12885, 12889]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source works with k3s and k3d again rather than erroring with certificate issues.
 				"""
-			pr_numbers: [13038]
+			pr_numbers:   [13038]
 			contributors: ["jaysonsantos"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector no longer panics reloading configuration using `compression` and `concurrency` options.
 				"""
-			pr_numbers: [12992, 13019]
+			pr_numbers:   [12992, 13019]
 			contributors: ["jorgebay", "KH-Moogsoft"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source", "syslog source"]
 			description: """
 				When using a component that creates a unix socket, `vector validate` no longer creates the socket. This
@@ -49,7 +49,7 @@ releases: "0.22.1": {
 			pr_numbers: [13021]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL now correctly calculates type definitions when conditionals are used. Previously VRL was setting the
