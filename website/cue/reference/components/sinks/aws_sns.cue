@@ -4,11 +4,11 @@ components: sinks: aws_sns: components._aws & {
 	title: "Amazon Simple Notification Service (SNS)"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: ["AWS"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -21,7 +21,7 @@ components: sinks: aws_sns: components._aws & {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -52,7 +52,7 @@ components: sinks: aws_sns: components._aws & {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -61,7 +61,7 @@ components: sinks: aws_sns: components._aws & {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.aws_sns.configuration & {
@@ -82,7 +82,7 @@ components: sinks: aws_sns: components._aws & {
 
 			policies: [
 				{
-					_action: "GetTopicAttributes"
+					_action:      "GetTopicAttributes"
 					required_for: ["healthcheck"]
 				},
 				{

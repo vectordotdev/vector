@@ -6,11 +6,11 @@ components: sources: logstash: {
 	title: "Logstash"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["sidecar", "aggregator"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -28,7 +28,7 @@ components: sources: logstash: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: {
@@ -42,7 +42,7 @@ components: sources: logstash: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -93,7 +93,7 @@ components: sources: logstash: {
 
 	examples: [
 		{
-			title: "Logstash message from generator input"
+			title:         "Logstash message from generator input"
 			configuration: {}
 			input: """
 				Logstash input config:
@@ -119,7 +119,7 @@ components: sources: logstash: {
 			}
 		},
 		{
-			title: "Message from Elastic Beat Heartbeat agent"
+			title:         "Message from Elastic Beat Heartbeat agent"
 			configuration: {}
 			input: """
 				Heartbeat input config:

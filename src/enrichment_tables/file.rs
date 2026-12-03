@@ -657,11 +657,11 @@ impl Table for File {
             .collect::<Vec<_>>()
     }
 
-    /// Checks the modified timestamp of the data file to see if data has changed.
+    /// Checks whether the modified timestamp of the data file differs from the one at load time.
     fn needs_reload(&self) -> bool {
         matches!(fs::metadata(&self.config.file.path)
             .and_then(|metadata| metadata.modified()),
-            Ok(modified) if modified > self.last_modified)
+            Ok(modified) if modified != self.last_modified)
     }
 }
 
@@ -678,9 +678,57 @@ impl std::fmt::Debug for File {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use chrono::{TimeZone, Timelike};
 
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::default_trait_access,
+        reason = "Keep inferred defaults where concrete type names need a separate import or API cleanup."
+    )]
+    fn needs_reload_on_mtime_change_in_either_direction() {
+        let dir = tempfile::tempdir().expect("Unable to create tempdir for enrichment table");
+        let path = dir.path().join("table.csv");
+        fs::write(&path, "a,1\nb,2").expect("Failed to write enrichment table");
+
+        let config = FileConfig {
+            file: FileSettings {
+                path: path.clone(),
+                encoding: Encoding::Csv {
+                    include_headers: false,
+                    delimiter: default_delimiter(),
+                },
+            },
+            schema: HashMap::new(),
+        };
+        let data = config
+            .load_file(Default::default())
+            .expect("Failed to parse csv");
+        let loaded = data.modified;
+        let table = File::new(config, data);
+        assert!(!table.needs_reload());
+
+        let set_mtime = |time: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(time))
+                .expect("Failed to set mtime");
+        };
+
+        // wall clock stepped backwards before the file was rewritten
+        set_mtime(loaded - Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded + Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded);
+        assert!(!table.needs_reload());
+    }
 
     #[test]
     // https://github.com/vectordotdev/vector/issues/23659

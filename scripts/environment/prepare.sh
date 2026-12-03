@@ -2,6 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(realpath "$(dirname "${BASH_SOURCE[0]}")")
+# shellcheck source=scripts/environment/download.sh
+source "${SCRIPT_DIR}/download.sh"
 
 # Tool versions. Keep pins here so CI and local setup use the same versions.
 # rustup 1.29.3 bootstrap script; update the commit and checksum together.
@@ -16,7 +18,7 @@ CARGO_HACK_VERSION="0.6.43"
 DD_RUST_LICENSE_TOOL_VERSION="1.0.7"
 CARGO_LLVM_COV_VERSION="0.8.4"
 WASM_PACK_VERSION="0.15.0"
-CUE_VERSION="0.17.1"
+CUE_VERSION="0.18.0"
 MOLD_VERSION="2.40.4"
 # Update the publisher version and archive SHA-256 together, independently of developer vdev.
 # Published by https://github.com/vectordotdev/vector/actions/runs/40552518149.
@@ -299,8 +301,8 @@ install_cue() {
   install_dir=$(install_bin_dir)
   mkdir -p "$install_dir"
 
-  curl -fsSL "https://github.com/cue-lang/cue/releases/download/v${CUE_VERSION}/${archive}" \
-    --output "${temp}/${archive}"
+  download_with_retry "https://github.com/cue-lang/cue/releases/download/v${CUE_VERSION}/${archive}" \
+    "${temp}/${archive}" --retry 5 --retry-delay 2
   tar -xzf "${temp}/${archive}" -C "$temp" cue
   install -m 0755 "${temp}/cue" "${install_dir}/cue"
   rm -rf "$temp"
@@ -327,8 +329,8 @@ install_mold() {
   install_dir=$(install_bin_dir)
   mkdir -p "$install_dir"
 
-  curl -fsSL "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/${archive}" \
-    --output "${temp}/${archive}"
+  download_with_retry "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/${archive}" \
+    "${temp}/${archive}" --retry 5 --retry-delay 2
   tar -xzf "${temp}/${archive}" -C "$temp"
   install -m 0755 "${temp}/${target}/bin/mold" "${install_dir}/mold"
   install -m 0755 "${temp}/${target}/lib/mold/mold-wrapper.so" "${install_dir}/mold-wrapper.so"

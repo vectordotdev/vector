@@ -11,11 +11,11 @@ components: sources: kubernetes_logs: {
 		"""
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["daemon"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -73,7 +73,7 @@ components: sources: kubernetes_logs: {
 				description: "Container id."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["docker://f24c81dcd531c5d353751c77fe0556a4f602f7714c72b9a58f9b26c0628f1fa6"]
 				}
 			}
@@ -81,7 +81,7 @@ components: sources: kubernetes_logs: {
 				description: "Container image."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["busybox:1.30"]
 				}
 			}
@@ -89,7 +89,7 @@ components: sources: kubernetes_logs: {
 				description: "Container image ID."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["busybox@sha256:1e7b63c09af457b93c17d25ef4e6aee96b5bb95f087840cffd7c4bb2fe8ae5c6"]
 				}
 			}
@@ -97,7 +97,7 @@ components: sources: kubernetes_logs: {
 				description: "Container name."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["coredns"]
 				}
 			}
@@ -106,7 +106,7 @@ components: sources: kubernetes_logs: {
 				required:    false
 				type: object: {
 					examples: [{"mylabel": "myvalue"}]
-					options: {}
+					options:  {}
 				}
 			}
 			"kubernetes.namespace_annotations": {
@@ -114,14 +114,14 @@ components: sources: kubernetes_logs: {
 				required:    false
 				type: object: {
 					examples: [{"myannotation": "myvalue"}]
-					options: {}
+					options:  {}
 				}
 			}
 			"kubernetes.pod_ip": {
 				description: "Pod IPv4 address."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["192.168.1.1"]
 				}
 			}
@@ -129,7 +129,7 @@ components: sources: kubernetes_logs: {
 				description: "Pod IPv4 and IPv6 addresses."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["192.168.1.1", "::1"]
 				}
 			}
@@ -138,7 +138,7 @@ components: sources: kubernetes_logs: {
 				required:    false
 				type: object: {
 					examples: [{"mylabel": "myvalue"}]
-					options: {}
+					options:  {}
 				}
 			}
 			"kubernetes.pod_annotations": {
@@ -146,14 +146,14 @@ components: sources: kubernetes_logs: {
 				required:    false
 				type: object: {
 					examples: [{"myannotation": "myvalue"}]
-					options: {}
+					options:  {}
 				}
 			}
 			"kubernetes.pod_name": {
 				description: "Pod name."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["coredns-qwertyuiop-qwert"]
 				}
 			}
@@ -161,7 +161,7 @@ components: sources: kubernetes_logs: {
 				description: "Pod namespace."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["kube-system"]
 				}
 			}
@@ -169,7 +169,7 @@ components: sources: kubernetes_logs: {
 				description: "Pod node name."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["minikube"]
 				}
 			}
@@ -177,7 +177,7 @@ components: sources: kubernetes_logs: {
 				description: "Pod owner."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["ReplicaSet/coredns-565d847f94"]
 				}
 			}
@@ -185,7 +185,7 @@ components: sources: kubernetes_logs: {
 				description: "Pod uid."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["ba46d8c9-9541-4f6b-bbf9-d23b36f2f136"]
 				}
 			}
@@ -218,7 +218,7 @@ components: sources: kubernetes_logs: {
 
 	examples: [
 		{
-			title: "Sample Output"
+			title:         "Sample Output"
 			configuration: {}
 			input: """
 				F1015 11:01:46.499073       1 main.go:39] error getting server version: Get \"https://10.96.0.1:443/version?timeout=32s\": dial tcp 10.96.0.1:443: connect: network is unreachable
@@ -230,7 +230,7 @@ components: sources: kubernetes_logs: {
 				"kubernetes.namespace_labels": {
 					"kubernetes.io/metadata.name": "kube-system"
 				}
-				"kubernetes.pod_ip": "192.168.1.1"
+				"kubernetes.pod_ip":  "192.168.1.1"
 				"kubernetes.pod_ips": ["192.168.1.1", "::1"]
 				"kubernetes.pod_labels": {
 					"addonmanager.kubernetes.io/mode": "Reconcile"
@@ -259,11 +259,11 @@ components: sources: kubernetes_logs: {
 	how_it_works: {
 		enrichment: {
 			title: "Enrichment"
-			body:  """
-					Vector will enrich data with Kubernetes context. A comprehensive
-					list of fields can be found in the
-					[`kubernetes_logs` source output docs](\(urls.vector_kubernetes_logs_source)#output-types).
-					"""
+			body: """
+				Vector will enrich data with Kubernetes context. A comprehensive
+				list of fields can be found in the
+				[`kubernetes_logs` source output docs](\(urls.vector_kubernetes_logs_source)#output-types).
+				"""
 		}
 
 		filtering: {
@@ -289,7 +289,7 @@ components: sources: kubernetes_logs: {
 
 		globbing: {
 			title: "Globbing"
-			body:  """
+			body: """
 				By default, the [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
 				ignores compressed and temporary files. This behavior can be configured with the
 				[`exclude_paths_glob_patterns`](\(urls.vector_kubernetes_logs_source)#configuration) option.
@@ -303,68 +303,68 @@ components: sources: kubernetes_logs: {
 
 		namespace_exclusion: {
 			title: "Namespace exclusion"
-			body:  """
-					By default, the [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
-					will skip logs from the Namespaces that have a `vector.dev/exclude: "true"` **label**.
-					You can configure additional exclusion rules via label selectors,
-					see [the available options](\(urls.vector_kubernetes_logs_source)#configuration).
-					"""
+			body: """
+				By default, the [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
+				will skip logs from the Namespaces that have a `vector.dev/exclude: "true"` **label**.
+				You can configure additional exclusion rules via label selectors,
+				see [the available options](\(urls.vector_kubernetes_logs_source)#configuration).
+				"""
 		}
 
 		pod_exclusion: {
 			title: "Pod exclusion"
-			body:  """
-					By default, the [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
-					will skip logs from the Pods that have a `vector.dev/exclude: "true"` **label**.
-					You can configure additional exclusion rules via label or field selectors,
-					see [the available options](\(urls.vector_kubernetes_logs_source)#configuration).
-					"""
+			body: """
+				By default, the [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
+				will skip logs from the Pods that have a `vector.dev/exclude: "true"` **label**.
+				You can configure additional exclusion rules via label or field selectors,
+				see [the available options](\(urls.vector_kubernetes_logs_source)#configuration).
+				"""
 		}
 
 		container_exclusion: {
 			title: "Container exclusion"
-			body:  """
-					The [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
-					can skip the logs from the individual Containers of a particular
-					Pod. Add an **annotation** `vector.dev/exclude-containers` to the
-					Pod, and enumerate the names of all the Containers to exclude in
-					the value of the annotation like so:
+			body: """
+				The [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
+				can skip the logs from the individual Containers of a particular
+				Pod. Add an **annotation** `vector.dev/exclude-containers` to the
+				Pod, and enumerate the names of all the Containers to exclude in
+				the value of the annotation like so:
 
-					```yaml
-					vector.dev/exclude-containers: "container1,container2"
-					```
+				```yaml
+				vector.dev/exclude-containers: "container1,container2"
+				```
 
-					This annotation will make Vector skip logs originating from the
-					_container1_ and _container2_ of the Pod marked with the annotation,
-					while logs from other Containers in the Pod will still be collected.
-					"""
+				This annotation will make Vector skip logs originating from the
+				_container1_ and _container2_ of the Pod marked with the annotation,
+				while logs from other Containers in the Pod will still be collected.
+				"""
 		}
 
 		kubernetes_api_communication: {
 			title: "Kubernetes API communication"
-			body:  """
-					Vector communicates with the Kubernetes API to enrich the data it collects with
-					Kubernetes context. Therefore, Vector must have access to communicate with the
-					[Kubernetes API server](\(urls.kubernetes_api_server)). If Vector is running in
-					a Kubernetes cluster then Vector will connect to that cluster using the
-					[Kubernetes provided access information](\(urls.kubernetes_accessing_api_from_pod)).
+			body: """
+				Vector communicates with the Kubernetes API to enrich the data it collects with
+				Kubernetes context. Therefore, Vector must have access to communicate with the
+				[Kubernetes API server](\(urls.kubernetes_api_server)). If Vector is running in
+				a Kubernetes cluster then Vector will connect to that cluster using the
+				[Kubernetes provided access information](\(urls.kubernetes_accessing_api_from_pod)).
 
-					In addition to access, Vector implements proper desync handling to ensure
-					communication is safe and reliable. This ensures that Vector will not overwhelm
-					the Kubernetes API or compromise its stability.
-					"""
+				In addition to access, Vector implements proper desync handling to ensure
+				communication is safe and reliable. This ensures that Vector will not overwhelm
+				the Kubernetes API or compromise its stability.
+				"""
 		}
 
 		partial_message_merging: {
 			title: "Partial message merging"
-			body:  """
-					Vector, by default, will merge partial messages that are
-					split due to the Docker size limit. For everything else, it
-					is recommended to use the [`reduce`
-					transform](\(urls.vector_reduce_transform)) which offers
-					the ability to handle custom merging of things like
-					stacktraces.
-					"""
+			body: """
+				Vector, by default, will merge partial messages that are
+				split due to the Docker size limit. For everything else, it
+				is recommended to use the [`reduce`
+				transform](\(urls.vector_reduce_transform)) which offers
+				the ability to handle custom merging of things like
+				stacktraces.
+				"""
 		}
 
 		pod_removal: {
@@ -433,7 +433,7 @@ components: sources: kubernetes_logs: {
 
 		kubernetes_api_access_control: {
 			title: "Kubernetes API access control"
-			body:  """
+			body: """
 				Vector requires access to the Kubernetes API.
 				Specifically, the [`kubernetes_logs` source](\(urls.vector_kubernetes_logs_source))
 				uses the `/api/v1/pods`, `/api/v1/namespaces`, and `/api/v1/nodes` endpoints
