@@ -9,6 +9,8 @@ pub trait FileSourceInternalEvents: Send + Sync + Clone + 'static {
 
     fn emit_file_resumed(&self, path: &Path, file_position: u64);
 
+    fn emit_file_checkpoint_discarded(&self, path: &Path, file_position: u64, reason: &'static str);
+
     fn emit_file_watch_error(&self, path: &Path, error: Error);
 
     fn emit_file_unwatched(&self, path: &Path, reached_eof: bool, bytes_unread: Option<u64>);

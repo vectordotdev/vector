@@ -490,6 +490,24 @@ mod source {
     }
 
     #[derive(Debug, NamedInternalEvent)]
+    pub(crate) struct FileCheckpointDiscarded<'a> {
+        pub file: &'a Path,
+        pub file_position: u64,
+        pub reason: &'static str,
+    }
+
+    impl InternalEvent for FileCheckpointDiscarded<'_> {
+        fn emit(self) {
+            warn!(
+                message = "Stored checkpoint does not belong to this file; reading it as a new file.",
+                file = %self.file.display(),
+                file_position = %self.file_position,
+                reason = %self.reason,
+            );
+        }
+    }
+
+    #[derive(Debug, NamedInternalEvent)]
     pub(crate) struct FileAdded<'a> {
         pub file: &'a Path,
         pub include_file_metric_tag: bool,
@@ -633,6 +651,19 @@ mod source {
                 file,
                 file_position,
                 include_file_metric_tag: self.include_file_metric_tag,
+            });
+        }
+
+        fn emit_file_checkpoint_discarded(
+            &self,
+            file: &Path,
+            file_position: u64,
+            reason: &'static str,
+        ) {
+            emit(FileCheckpointDiscarded {
+                file,
+                file_position,
+                reason,
             });
         }
 
