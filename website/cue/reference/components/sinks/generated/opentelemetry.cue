@@ -10,7 +10,7 @@ generated: components: sinks: opentelemetry: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: """
@@ -19,7 +19,7 @@ generated: components: sinks: opentelemetry: configuration: {
 			HTTP authentication should be used with HTTPS only, as the authentication credentials are passed as an
 			HTTP header without any additional encryption beyond what is provided by the transport itself.
 			"""
-		relevant_when: "protocol = \"http\""
+		relevant_when: #"protocol = "http""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector::http::Auth>"]
 	}
@@ -61,7 +61,9 @@ generated: components: sinks: opentelemetry: configuration: {
 					"""
 			}
 		}
-		warnings: ["The `grpc` protocol only supports `none`, `gzip`, and `zstd`. Specifying any other algorithm causes Vector to fail at startup."]
+		warnings: [
+			"The `grpc` protocol only supports `none`, `gzip`, and `zstd`. Specifying any other algorithm causes Vector to fail at startup."
+		]
 	}
 	dangerously_allow_unconfined_template_resolution: {
 		description: """
@@ -85,19 +87,19 @@ generated: components: sinks: opentelemetry: configuration: {
 			Configures how events are encoded into raw bytes.
 			The selected encoding also determines which input types (logs, metrics, traces) are supported.
 			"""
-		relevant_when: "protocol = \"http\""
+		relevant_when: #"protocol = "http""#
 		required:      true
 		type:          _schemaDefinitions["codecs::encoding::config::EncodingConfig"]
 	}
 	framing: {
 		description:   "Framing configuration."
-		relevant_when: "protocol = \"http\""
+		relevant_when: #"protocol = "http""#
 		required:      false
 		type:          _schemaDefinitions["codecs::encoding::framing::framer::FramingConfig"]
 	}
 	method: {
 		description:   "The HTTP method to use. Defaults to `post`."
-		relevant_when: "protocol = \"http\""
+		relevant_when: #"protocol = "http""#
 		required:      false
 		type: string: {
 			default: "post"
@@ -115,13 +117,13 @@ generated: components: sinks: opentelemetry: configuration: {
 	}
 	payload_prefix: {
 		description:   "A string to prefix the payload with."
-		relevant_when: "protocol = \"http\""
+		relevant_when: #"protocol = "http""#
 		required:      false
 		type: string: default: ""
 	}
 	payload_suffix: {
 		description:   "A string to suffix the payload with."
-		relevant_when: "protocol = \"http\""
+		relevant_when: #"protocol = "http""#
 		required:      false
 		type: string: default: ""
 	}
@@ -134,9 +136,14 @@ generated: components: sinks: opentelemetry: configuration: {
 		}
 	}
 	request: {
-		description: "Outbound HTTP request settings."
-		required:    false
-		type:        _schemaDefinitions["vector::sinks::util::http::RequestConfig"]
+		description: """
+			Outbound request settings for retries, concurrency, timeouts, and headers.
+
+			For gRPC, Vector forwards `request.headers` as gRPC metadata. To authenticate gRPC
+			requests, set a header such as `authorization: "Bearer <token>"`.
+			"""
+		required: false
+		type:     _schemaDefinitions["vector::sinks::util::http::RequestConfig"]
 	}
 	retry_strategy: {
 		description: """
@@ -146,7 +153,7 @@ generated: components: sinks: opentelemetry: configuration: {
 
 			[error_responses]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status#client_error_responses
 			"""
-		relevant_when: "protocol = \"http\""
+		relevant_when: #"protocol = "http""#
 		required:      false
 		type:          _schemaDefinitions["derived::vector::sinks::util::http::RetryStrategy::64fe77681a1c274eed24cca6"]
 	}
@@ -159,22 +166,25 @@ generated: components: sinks: opentelemetry: configuration: {
 		description: """
 			The URI to send requests to.
 
-			Supports template syntax (e.g. `http://localhost:4317/{{ tenant }}`). Must include a scheme
-			(`http://` or `https://`) and a port.
+			Supports template syntax (e.g. `http://localhost:4317/{{ tenant }}`). Use `http://` or
+			`https://` and specify the collector's port. For gRPC, an omitted scheme defaults
+			to `https` when `tls` is configured and to `http` otherwise.
 
-			For the gRPC transport, the template is rendered once per batch using the first event
-			in the batch.
+			For the gRPC transport, Vector renders the URI for each event and batches events
+			that share the same destination and metadata.
 
 			# Examples
 
-			- `http://localhost:5318/v1/logs` (HTTP)
 			- `http://localhost:4317` (gRPC)
+			- `http://localhost:5318/v1/logs` (HTTP)
 			"""
 		required: true
 		type: string: {
-			examples: ["http://localhost:5318/v1/logs", "http://localhost:4317"]
-			syntax: "template"
+			examples: ["http://localhost:4317", "http://localhost:5318/v1/logs"]
+			syntax:   "template"
 		}
-		warnings: ["URI templates are confined to their configured authority and path prefix. Dynamic authorities require `dangerously_allow_unconfined_template_resolution = true`."]
+		warnings: [
+			"URI templates are confined to their configured authority and path prefix. Dynamic authorities require `dangerously_allow_unconfined_template_resolution = true`."
+		]
 	}
 }

@@ -10,7 +10,7 @@ generated: components: sinks: kafka: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	batch: {
 		description: "Event batching behavior."
@@ -150,9 +150,9 @@ generated: components: sinks: kafka: configuration: {
 		description: "Local message timeout, in milliseconds."
 		required:    false
 		type: uint: {
-			default: 300000
+			default:  300000
 			examples: [150000, 450000]
-			unit: "milliseconds"
+			unit:     "milliseconds"
 		}
 	}
 	rate_limit_duration_secs: {
@@ -180,9 +180,9 @@ generated: components: sinks: kafka: configuration: {
 		description: "Default timeout, in milliseconds, for network requests."
 		required:    false
 		type: uint: {
-			default: 60000
+			default:  60000
 			examples: [30000, 60000]
-			unit: "milliseconds"
+			unit:     "milliseconds"
 		}
 	}
 	tls: {
@@ -195,7 +195,7 @@ generated: components: sinks: kafka: configuration: {
 		required:    true
 		type: string: {
 			examples: ["topic-1234", "logs-{{unit}}-%Y-%m-%d"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 }

@@ -16,7 +16,7 @@ generated: components: sources: logstash: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::SourceAcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
 	}
 	address: {
 		description: """
@@ -41,7 +41,12 @@ generated: components: sources: logstash: configuration: {
 	permit_origin: {
 		description: "List of allowed origin IP networks. IP addresses must be in CIDR notation."
 		required:    false
-		type: array: items: type: string: examples: ["192.168.0.0/16", "127.0.0.1/32", "::1/128", "9876:9ca3:99ab::23/128"]
+		type: array: items: type: string: examples: [
+			"192.168.0.0/16",
+			"127.0.0.1/32",
+			"::1/128",
+			"9876:9ca3:99ab::23/128",
+		]
 	}
 	receive_buffer_bytes: {
 		description: "The size of the receive buffer used for each connection."

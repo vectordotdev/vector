@@ -45,7 +45,7 @@ generated: components: transforms: log_to_metric: configuration: {
 			}
 			increment_by_value: {
 				description:   "Increments the counter by the value in `field`, instead of only by `1`."
-				relevant_when: "type = \"counter\""
+				relevant_when: #"type = "counter""#
 				required:      false
 				type: bool: default: false
 			}
@@ -61,7 +61,7 @@ generated: components: transforms: log_to_metric: configuration: {
 					Generally speaking, most metrics storage systems deal with incremental updates. A notable exception is Prometheus,
 					which deals with, and expects, absolute values from clients.
 					"""
-				relevant_when: "type = \"counter\""
+				relevant_when: #"type = "counter""#
 				required:      false
 				type: string: {
 					default: "incremental"
@@ -93,8 +93,12 @@ generated: components: transforms: log_to_metric: configuration: {
 					"""
 				required: false
 				type: object: options: "*": {
-					description: "A metric tag."
-					required:    true
+					description: """
+						Specification of the value of a created tag.
+
+						This may be a single value, a `null` for a bare tag, or an array of either.
+						"""
+					required: true
 					type: string: syntax: "template"
 				}
 			}

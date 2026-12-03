@@ -10,7 +10,7 @@ generated: components: sinks: prometheus_exporter: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	address: {
 		description: """
@@ -20,7 +20,7 @@ generated: components: sinks: prometheus_exporter: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "0.0.0.0:9598"
+			default:  "0.0.0.0:9598"
 			examples: ["192.160.0.10:9598"]
 		}
 	}

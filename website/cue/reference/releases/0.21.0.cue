@@ -31,7 +31,7 @@ releases: "0.21.0": {
 				"""
 		},
 		{
-			title:       "Component metric standardization"
+			title: "Component metric standardization"
 			description: """
 				We continue to be in the process of ensuring that all Vector components report a consistent set of
 				metrics to make it easier to monitor the performance of Vector.  These metrics are outlined in this new
@@ -71,7 +71,7 @@ releases: "0.21.0": {
 		  performance over VRL's current tree-walking interpreter implementation. For its initial release, this is an opt in
 		  feature (see [the highlight for how](/highlights/2022-03-15-vrl-vm-beta)) but will become the default VRL
 		  implementation in the future once it has stabilized. We encourage you to try it out and
-		  [report](https://github.com/vectordotdev/vector/issues/new?assignees=&labels=type%3A+bug&template=bug.yml) any
+		  [report](https://github.com/vectordotdev/vector/issues/new?template=bug.yml) any
 		  issues you find.
 		- A new `redis` source to complement the `redis` sink.
 		- Initial support for ingesting traces from the Datadog Agent (version < 6/7.33) and forwarding them to Datadog.
@@ -91,7 +91,7 @@ releases: "0.21.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl", "performance"]
 			description: """
 				This release includes a beta of a new implementation of VRL as a Virtual Machine. This new
@@ -103,8 +103,8 @@ releases: "0.21.0": {
 			pr_numbers: [11554]
 		},
 		{
-			type: "fix"
-			scopes: ["vrl"]
+			type:     "fix"
+			scopes:   ["vrl"]
 			breaking: true
 			description: """
 				VRL now has lexical scoping for blocks. This means that variables defined inside of a block in VRL (e.g.
@@ -117,7 +117,7 @@ releases: "0.21.0": {
 			pr_numbers: [12017]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				We are in the process of updating all Vector components with consistent instrumentation as described in
@@ -136,7 +136,7 @@ releases: "0.21.0": {
 			pr_numbers: [11104, 11223, 11122, 11124, 11125]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["api", "observability"]
 			description: """
 				Vector's `/health` endpoint (mounted when `api.enabled` is `true`) now returns a 503 when Vector is
@@ -146,8 +146,8 @@ releases: "0.21.0": {
 			pr_numbers: [11183]
 		},
 		{
-			type: "chore"
-			scopes: ["api"]
+			type:     "chore"
+			scopes:   ["api"]
 			breaking: true
 			description: """
 				Deprecated GraphQL API routes were removed. See the [upgrade
@@ -156,7 +156,7 @@ releases: "0.21.0": {
 			pr_numbers: [11364]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws provider", "sinks"]
 			description: """
 				The `tls` options can now be configured on AWS sinks. This is useful when using AWS compatible endpoints
@@ -165,7 +165,7 @@ releases: "0.21.0": {
 			pr_numbers: [10314]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["delivery", "sinks"]
 			description: """
 				The end-to-end acknowledgements configuration, `acknowledgements`, was moved from sources to sinks. When
@@ -177,7 +177,7 @@ releases: "0.21.0": {
 			pr_numbers: [11346]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["lua transform", "config"]
 			description: """
 				The `lua` transform now returns an error at configuration load time if an unknown field is present on
@@ -186,7 +186,7 @@ releases: "0.21.0": {
 			pr_numbers: [11459]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				`vector tap` and `vector top` have had a few enhancements.
@@ -204,7 +204,7 @@ releases: "0.21.0": {
 			pr_numbers: [11293, 11321, 11531, 11589]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["docker_logs source"]
 			description: """
 				`docker_logs` source now exits, shutting down Vector, if it hits
@@ -214,7 +214,7 @@ releases: "0.21.0": {
 			pr_numbers: [11487]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now allow `region` and `endpoint` to be
@@ -224,7 +224,7 @@ releases: "0.21.0": {
 			pr_numbers: [11578]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_agent source", "datadog_trace sink"]
 			description: """
 				Initial support was added for ingesting traces from the Datadog Agent into Vector (via the
@@ -238,7 +238,7 @@ releases: "0.21.0": {
 			pr_numbers: [11033, 11489]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp_stackdriver_logs sink"]
 			description: """
 				The `gcp_stackdriver_logs` sink now recognizes a severity of `ER` as `ERROR`.
@@ -246,8 +246,8 @@ releases: "0.21.0": {
 			pr_numbers: [11658]
 		},
 		{
-			type: "fix"
-			scopes: ["vrl"]
+			type:     "fix"
+			scopes:   ["vrl"]
 			breaking: true
 			description: """
 				The remainder operation in VRL is now fallible if the right-hand side is a field or variable as this can
@@ -256,7 +256,7 @@ releases: "0.21.0": {
 			pr_numbers: [11668]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["reload"]
 			description: """
 				A case where Vector would panic during reload was fixed that would occur whenever a component has
@@ -265,7 +265,7 @@ releases: "0.21.0": {
 			pr_numbers: [11680]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["internal_metrics source"]
 			description: """
 				The `scrape_interval_secs` configuration option of the `internal_metrics` source can now be fractional
@@ -274,7 +274,7 @@ releases: "0.21.0": {
 			pr_numbers: [11673]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source now flushes internal batches every 10 milliseconds, regardless of whether the
@@ -284,7 +284,7 @@ releases: "0.21.0": {
 			pr_numbers: [11671]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				VRL's `to_timestamp` now accepts an optional `unit` argument to control how numeric unix timestamp
@@ -294,7 +294,7 @@ releases: "0.21.0": {
 			pr_numbers: [11663]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["releasing"]
 			description: """
 				For Debian packages, the created `vector` user is now added to the `systemd-journal-remote` group, if it
@@ -303,7 +303,7 @@ releases: "0.21.0": {
 			pr_numbers: [11713]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["nats sink", "nats source"]
 			description: """
 				The `nats` sink and `nats` source now support TLS and authentication via username/password, JWT, Token,
@@ -312,7 +312,7 @@ releases: "0.21.0": {
 			pr_numbers: [10688]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sources"]
 			description: """
 				A new `redis` source was added to complement the existing `redis` sink. It supports fetching data via
@@ -321,7 +321,7 @@ releases: "0.21.0": {
 			pr_numbers: [7096]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["loki sink"]
 			description: """
 				The `loki` sink now supports setting `out_of_order_action` to `accept` to instruct Vector to not modify
@@ -332,7 +332,7 @@ releases: "0.21.0": {
 			pr_numbers: [11133, 11761]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws provider"]
 			description: """
 				All AWS components were migrated to the new [AWS SDK](https://github.com/awslabs/aws-sdk-rust) from the
@@ -344,7 +344,7 @@ releases: "0.21.0": {
 			pr_numbers: [11752, 11777, 11781, 11868, 11881, 11906, 11939, 11853]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source now supports a `since_now` option to instruct Vector to only fetch journal entries
@@ -353,7 +353,7 @@ releases: "0.21.0": {
 			pr_numbers: [11799]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["geoip transform"]
 			description: """
 				The `geoip` transform now avoids re-reading the database from disk randomly. This was unintended
@@ -363,7 +363,7 @@ releases: "0.21.0": {
 			pr_numbers: [11831]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Ensure that instrumentation labels on internal logs and metrics are not lost when Vector is run in quiet
@@ -373,7 +373,7 @@ releases: "0.21.0": {
 			pr_numbers: [11856]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["prometheus_exporter sink"]
 			description: """
 				Escape quotes and backslashes in metric tags for the `prometheus_exporter` sink. Previously these were
@@ -382,7 +382,7 @@ releases: "0.21.0": {
 			pr_numbers: [11858]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["releasing"]
 			description: """
 				The Debian package names were updated to confirm to the [Debian packaging
@@ -393,7 +393,7 @@ releases: "0.21.0": {
 			pr_numbers: [11887]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kafka source"]
 			description: """
 				The `kafka` source now reads the incoming message as raw bytes rather than trying to deserialize it as
@@ -402,7 +402,7 @@ releases: "0.21.0": {
 			pr_numbers: [11903]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["blackhole sink"]
 			description: """
 				Reporting for the `blackhole` sink can now be disabled via setting `print_interval_secs` to `0`.
@@ -410,7 +410,7 @@ releases: "0.21.0": {
 			pr_numbers: [11912]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_sqs source", "delivery"]
 			description: """
 				End-to-end acknowledgements were fixed for the `aws_sqs` source which would previously only acknowledge
@@ -419,7 +419,7 @@ releases: "0.21.0": {
 			pr_numbers: [11911]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_sqs source", "delivery"]
 			description: """
 				The `aws_sqs` source would previously acknowledge events in SQS even if it failed to push them to
@@ -428,7 +428,7 @@ releases: "0.21.0": {
 			pr_numbers: [11945]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				The VRL `parse_xml` function now correctly parses the node attributes for solo nodes which have no
@@ -437,7 +437,7 @@ releases: "0.21.0": {
 			pr_numbers: [11910]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["route transform"]
 			description: """
 				The `route` transform now has an `_unmatched` route that can be consumed to receive events that did not
@@ -446,7 +446,7 @@ releases: "0.21.0": {
 			pr_numbers: [11875]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				Add `ip_ntop` and `ip_pton` VRL functions which can convert IPv6 addresses to and from their byte and
@@ -455,7 +455,7 @@ releases: "0.21.0": {
 			pr_numbers: [11917]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				Add `is_empty` VRL function which returns whether the given object, array, or string is empty.
@@ -463,7 +463,7 @@ releases: "0.21.0": {
 			pr_numbers: [9732]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["splunk_hec source"]
 			description: """
 				The `splunk_hec` source now accepts events on `/services/collector`. This route is an alias for
@@ -472,7 +472,7 @@ releases: "0.21.0": {
 			pr_numbers: [11941]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now allows configuration of TLS via the standard `tls` options.
@@ -480,7 +480,7 @@ releases: "0.21.0": {
 			pr_numbers: [11955]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				`vector top` now reports error metrics correctly again.
@@ -488,7 +488,7 @@ releases: "0.21.0": {
 			pr_numbers: [11973]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_ec2_metadata transform"]
 			description: """
 				The `aws_ec2_metadata` transform now allows fetching the `account-id` field (this field must be opted
@@ -497,8 +497,8 @@ releases: "0.21.0": {
 			pr_numbers: [11943]
 		},
 		{
-			type: "fix"
-			scopes: ["buffers", "observability"]
+			type:     "fix"
+			scopes:   ["buffers", "observability"]
 			breaking: true
 			description: """
 				The buffer received event metrics (`buffer_received_events_total` and `buffer_received_bytes_total`) now
@@ -508,7 +508,7 @@ releases: "0.21.0": {
 			pr_numbers: [11943, 12170]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_sqs source"]
 			description: """
 				Additional options have been added to the `aws_sqs` source:
@@ -524,7 +524,7 @@ releases: "0.21.0": {
 			pr_numbers: [11981]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source has been rewritten to use the community supported
@@ -537,7 +537,7 @@ releases: "0.21.0": {
 			pr_numbers: [11714]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source"]
 			description: """
 				The `socket` source when in `udp` mode would previously include the port of the remote address in the
@@ -550,7 +550,7 @@ releases: "0.21.0": {
 			pr_numbers: [12031, 12032]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["networking"]
 			description: """
 				Component `proxy` configuration can now include username/password encoded into the URL of the proxy like
@@ -559,7 +559,7 @@ releases: "0.21.0": {
 			pr_numbers: [12016]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				A `strlen` function was added to VRL to complement the `length` function. The `length` function, when
@@ -569,8 +569,8 @@ releases: "0.21.0": {
 			pr_numbers: [12030]
 		},
 		{
-			type: "fix"
-			scopes: ["docker platform", "releasing"]
+			type:     "fix"
+			scopes:   ["docker platform", "releasing"]
 			breaking: true
 			description: """
 				Vector's published docker images no longer include `VOLUME` declarations. Instead, users should provide
@@ -582,7 +582,7 @@ releases: "0.21.0": {
 			pr_numbers: [12047]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["loki sink"]
 			description: """
 				Users can now provide dynamic label names to the `loki` sink via a trailing wildcard. Example:
@@ -603,7 +603,7 @@ releases: "0.21.0": {
 			pr_numbers: [12041]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				Users can now configure query parameters on the `prometheus_scrape` source that are sent to all
@@ -613,7 +613,7 @@ releases: "0.21.0": {
 			pr_numbers: [12033]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vector sink"]
 			description: """
 				The `vector sink` can now enable gzip compression by setting `compression` to `true`.
@@ -621,7 +621,7 @@ releases: "0.21.0": {
 			pr_numbers: [12059]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["splunk_hec source"]
 			description: """
 				The `splunk_hec` source's healthcheck that is exposed at `/service/collector/health` no longer requires
@@ -631,7 +631,7 @@ releases: "0.21.0": {
 			pr_numbers: [12098]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sinks"]
 			description: """
 				The `batch.timeout` configuration on sinks can now be include fractional seconds.

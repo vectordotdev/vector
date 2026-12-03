@@ -2,13 +2,12 @@ use std::task::{Context, Poll};
 
 use futures::{TryFutureExt, future::BoxFuture};
 use http::Uri;
-use hyper::client::HttpConnector;
-use hyper_openssl::HttpsConnector;
-use hyper_proxy::ProxyConnector;
 use prost::Message;
-use tonic::{IntoRequest, body::BoxBody};
+use tonic::{IntoRequest, body::Body as TonicBody};
 use tower::Service;
+use vector_http::{GrpcTransport, Http2Client};
 use vector_lib::{
+    internal_event::emit,
     request_metadata::{GroupedCountByteSize, MetaDescriptive, RequestMetadata},
     stream::DriverResponse,
 };
@@ -23,13 +22,13 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
-pub struct VectorService {
-    pub client: proto_vector::Client<HyperSvc>,
+pub(super) struct VectorService {
+    pub client: proto_vector::Client<GrpcTransport<TonicBody>>,
     pub protocol: String,
     pub endpoint: String,
 }
 
-pub struct VectorResponse {
+pub(super) struct VectorResponse {
     events_byte_size: GroupedCountByteSize,
 }
 
@@ -44,7 +43,7 @@ impl DriverResponse for VectorResponse {
 }
 
 #[derive(Clone, Default)]
-pub struct VectorRequest {
+pub(super) struct VectorRequest {
     pub finalizers: EventFinalizers,
     pub metadata: RequestMetadata,
     pub request: proto_vector::PushEventsRequest,
@@ -67,24 +66,44 @@ impl MetaDescriptive for VectorRequest {
 }
 
 impl VectorService {
-    pub fn new(
-        hyper_client: hyper::Client<ProxyConnector<HttpsConnector<HttpConnector>>, BoxBody>,
+    /// Sends every request to the scheme and authority of `uri`; its path is ignored.
+    ///
+    /// Fails if `uri` has no scheme or authority.
+    pub(super) fn new(
+        client: Http2Client<TonicBody>,
         uri: Uri,
         compression: VectorCompression,
-    ) -> Self {
-        let (protocol, endpoint) = uri::protocol_endpoint(uri.clone());
-        let mut proto_client = proto_vector::Client::new(HyperSvc::new(uri, hyper_client));
+    ) -> crate::Result<Self> {
+        let origin = grpc_origin(&uri)?;
+        let (protocol, endpoint) = uri::protocol_endpoint(uri);
+        let mut proto_client = proto_vector::Client::with_origin(GrpcTransport(client), origin);
 
         if let Some(encoding) = compression.as_tonic_encoding() {
             proto_client = proto_client.send_compressed(encoding);
         }
 
-        Self {
+        Ok(Self {
             client: proto_client,
             protocol,
             endpoint,
-        }
+        })
     }
+}
+
+/// Returns the `scheme://authority/` origin that tonic prefixes to each gRPC method path.
+fn grpc_origin(uri: &Uri) -> crate::Result<Uri> {
+    let (Some(scheme), Some(authority)) = (uri.scheme(), uri.authority()) else {
+        return Err(VectorSinkError::NotAbsoluteUri {
+            uri: uri.to_string(),
+        }
+        .into());
+    };
+
+    Ok(Uri::builder()
+        .scheme(scheme.clone())
+        .authority(authority.clone())
+        .path_and_query("/")
+        .build()?)
 }
 
 impl Service<VectorRequest> for VectorService {
@@ -114,7 +133,7 @@ impl Service<VectorRequest> for VectorService {
                 .client
                 .push_events(list.request.into_request())
                 .map_ok(|_response| {
-                    emit!(EndpointBytesSent {
+                    emit(EndpointBytesSent {
                         byte_size,
                         protocol: &service.protocol,
                         endpoint: &service.endpoint,
@@ -129,5 +148,3 @@ impl Service<VectorRequest> for VectorService {
         Box::pin(future)
     }
 }
-
-pub use crate::sinks::util::grpc::HyperGrpcService as HyperSvc;

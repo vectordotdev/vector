@@ -10,7 +10,7 @@ generated: components: sinks: mezmo: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	api_key: {
 		description: "The Ingestion API key."
@@ -36,7 +36,7 @@ generated: components: sinks: mezmo: configuration: {
 		description: "The default environment that is set for events that do not contain an `env` field."
 		required:    false
 		type: string: {
-			default: "production"
+			default:  "production"
 			examples: ["staging"]
 		}
 	}
@@ -53,7 +53,7 @@ generated: components: sinks: mezmo: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "https://logs.mezmo.com/"
+			default:  "https://logs.mezmo.com/"
 			examples: ["http://127.0.0.1", "http://example.com"]
 		}
 	}
@@ -62,7 +62,7 @@ generated: components: sinks: mezmo: configuration: {
 		required:    true
 		type: string: {
 			examples: ["${HOSTNAME}", "my-local-machine"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	ip: {
@@ -91,7 +91,7 @@ generated: components: sinks: mezmo: configuration: {
 		required:    false
 		type: array: items: type: string: {
 			examples: ["tag1", "tag2"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 }

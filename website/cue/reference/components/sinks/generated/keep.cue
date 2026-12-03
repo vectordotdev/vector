@@ -10,7 +10,7 @@ generated: components: sinks: keep: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	api_key: {
 		description: "The API key that is used to authenticate against Keep."
@@ -31,7 +31,7 @@ generated: components: sinks: keep: configuration: {
 		description: "Keeps endpoint to send logs to"
 		required:    false
 		type: string: {
-			default: "http://localhost:8080/alerts/event/vectordev?provider_id=test"
+			default:  "http://localhost:8080/alerts/event/vectordev?provider_id=test"
 			examples: ["https://backend.keep.com:8081/alerts/event/vectordev?provider_id=test"]
 		}
 	}

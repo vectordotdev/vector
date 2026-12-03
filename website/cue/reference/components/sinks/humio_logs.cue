@@ -7,7 +7,7 @@ components: sinks: humio_logs: {
 		enabled: true
 		codec: {
 			enabled: true
-			enum: ["json", "text"]
+			enum:    ["json", "text"]
 		}
 	}
 

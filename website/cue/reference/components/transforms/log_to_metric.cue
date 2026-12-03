@@ -19,7 +19,7 @@ components: transforms: log_to_metric: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.log_to_metric.configuration & {
@@ -66,18 +66,20 @@ components: transforms: log_to_metric: {
 				message: "Sent 200 in 54.2ms"
 				status:  200
 			}
-			output: [{metric: {
-				kind:      "incremental"
-				name:      "response_total"
-				namespace: "service"
-				tags: {
-					status: "200"
-					host:   "10.22.11.222"
+			output: [{
+				metric: {
+					kind:      "incremental"
+					name:      "response_total"
+					namespace: "service"
+					tags: {
+						status: "200"
+						host:   "10.22.11.222"
+					}
+					counter: {
+						value: 1.0
+					}
 				}
-				counter: {
-					value: 1.0
-				}
-			}}]
+			}]
 		},
 		{
 			title: "Sum"
@@ -105,17 +107,19 @@ components: transforms: log_to_metric: {
 				}
 				total: 122.2
 			}
-			output: [{metric: {
-				kind: "incremental"
-				name: "order_total"
-				tags: {
-					host:     "10.22.11.222"
-					hostname: "vector-dev"
+			output: [{
+				metric: {
+					kind: "incremental"
+					name: "order_total"
+					tags: {
+						host:     "10.22.11.222"
+						hostname: "vector-dev"
+					}
+					counter: {
+						value: 122.2
+					}
 				}
-				counter: {
-					value: 122.2
-				}
-			}}]
+			}]
 		},
 		{
 			title: "Gauges"
@@ -155,36 +159,42 @@ components: transforms: log_to_metric: {
 				"15m_load_avg": 48.7
 			}
 			output: [
-				{metric: {
-					kind: "absolute"
-					name: "1m_load_avg"
-					tags: {
-						host: "10.22.11.222"
+				{
+					metric: {
+						kind: "absolute"
+						name: "1m_load_avg"
+						tags: {
+							host: "10.22.11.222"
+						}
+						gauge: {
+							value: 78.2
+						}
 					}
-					gauge: {
-						value: 78.2
+				},
+				{
+					metric: {
+						kind: "absolute"
+						name: "5m_load_avg"
+						tags: {
+							host: "10.22.11.222"
+						}
+						gauge: {
+							value: 56.2
+						}
 					}
-				}},
-				{metric: {
-					kind: "absolute"
-					name: "5m_load_avg"
-					tags: {
-						host: "10.22.11.222"
+				},
+				{
+					metric: {
+						kind: "absolute"
+						name: "15m_load_avg"
+						tags: {
+							host: "10.22.11.222"
+						}
+						gauge: {
+							value: 48.7
+						}
 					}
-					gauge: {
-						value: 56.2
-					}
-				}},
-				{metric: {
-					kind: "absolute"
-					name: "15m_load_avg"
-					tags: {
-						host: "10.22.11.222"
-					}
-					gauge: {
-						value: 48.7
-					}
-				}},
+				},
 			]
 		},
 		{
@@ -211,18 +221,20 @@ components: transforms: log_to_metric: {
 				status:  200
 				time:    54.2
 			}
-			output: [{metric: {
-				kind: "incremental"
-				name: "time_ms"
-				tags: {
-					status: "200"
-					host:   "10.22.11.222"
+			output: [{
+				metric: {
+					kind: "incremental"
+					name: "time_ms"
+					tags: {
+						status: "200"
+						host:   "10.22.11.222"
+					}
+					distribution: {
+						samples:   [{value: 54.2, rate: 1}]
+						statistic: "histogram"
+					}
 				}
-				distribution: {
-					samples: [{value: 54.2, rate: 1}]
-					statistic: "histogram"
-				}
-			}}]
+			}]
 		},
 		{
 			title: "Summary distribution"
@@ -248,18 +260,20 @@ components: transforms: log_to_metric: {
 				status:  200
 				time:    54.2
 			}
-			output: [{metric: {
-				kind: "incremental"
-				name: "time_ms"
-				tags: {
-					status: "200"
-					host:   "10.22.11.222"
+			output: [{
+				metric: {
+					kind: "incremental"
+					name: "time_ms"
+					tags: {
+						status: "200"
+						host:   "10.22.11.222"
+					}
+					distribution: {
+						samples:   [{value: 54.2, rate: 1}]
+						statistic: "summary"
+					}
 				}
-				distribution: {
-					samples: [{value: 54.2, rate: 1}]
-					statistic: "summary"
-				}
-			}}]
+			}]
 		},
 		{
 			title: "Set"
@@ -288,17 +302,19 @@ components: transforms: log_to_metric: {
 				remote_addr: "233.221.232.22"
 				branch:      "dev"
 			}
-			output: [{metric: {
-				kind:      "incremental"
-				name:      "remote_addr"
-				namespace: "dev"
-				tags: {
-					host: "10.22.11.222"
+			output: [{
+				metric: {
+					kind:      "incremental"
+					name:      "remote_addr"
+					namespace: "dev"
+					tags: {
+						host: "10.22.11.222"
+					}
+					set: {
+						values: ["233.221.232.22"]
+					}
 				}
-				set: {
-					values: ["233.221.232.22"]
-				}
-			}}]
+			}]
 		},
 	]
 
@@ -314,7 +330,7 @@ components: transforms: log_to_metric: {
 		}
 		reducing: {
 			title: "Reducing"
-			body:  """
+			body: """
 				It's important to understand that this transform does not reduce multiple logs
 				to a single metric. Instead, this transform converts logs into granular
 				individual metrics that can then be reduced at the edge. Where the reduction

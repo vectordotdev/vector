@@ -24,7 +24,7 @@ generated: components: sources: http_client: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::2c0db0ef1f05c78303bd4391"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
 	}
 	endpoint: {
 		description: """
@@ -49,7 +49,7 @@ generated: components: sources: http_client: configuration: {
 		required: false
 		type: object: {
 			examples: [{
-				Accept: ["text/plain", "text/html"]
+				Accept:               ["text/plain", "text/html"]
 				"X-My-Custom-Header": ["a", "vector", "of", "values"]
 			}]
 			options: "*": {
@@ -99,7 +99,7 @@ generated: components: sources: http_client: configuration: {
 				}
 			}]
 			options: "*": {
-				description: "A query string parameter and its value(s)."
+				description: "Configuration of the query parameter value for HTTP requests."
 				required:    true
 				type:        _schemaDefinitions["vector::http::ParameterValue"]
 			}

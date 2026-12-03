@@ -16,7 +16,7 @@ generated: components: sources: windows_event_log: configuration: {
 			delivered to sinks.
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::SourceAcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
 	}
 	batch_size: {
 		description: """
@@ -26,7 +26,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 100
+			default:  100
 			examples: [10, 100]
 		}
 	}
@@ -50,7 +50,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 5
+			default:  5
 			examples: [5, 1, 30]
 		}
 	}
@@ -62,7 +62,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 30
+			default:  30
 			examples: [30, 60]
 		}
 	}
@@ -76,7 +76,7 @@ generated: components: sources: windows_event_log: configuration: {
 			[global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
 			"""
 		required: false
-		type: string: examples: ["/var/lib/vector", "C:\\ProgramData\\vector"]
+		type: string: examples: ["/var/lib/vector", #"C:\ProgramData\vector"#]
 	}
 	event_data_format: {
 		description: """
@@ -86,8 +86,13 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: object: options: "*": {
-			description: "An individual event data format override."
-			required:    true
+			description: """
+				Event data formatting options for custom field type conversion.
+
+				These options control how specific event fields are formatted in the output.
+				Use `event_data_format` config to map field names to their desired format.
+				"""
+			required: true
 			type: string: enum: {
 				auto: """
 					Keep the original format unchanged (passthrough).
@@ -105,13 +110,16 @@ generated: components: sources: windows_event_log: configuration: {
 	}
 	event_query: {
 		description: """
-			The XPath query for filtering events.
+			The `XPath` query for filtering events.
 
 			Allows filtering events using XML Path Language queries.
 			If not specified, all events from the specified channels will be collected.
 			"""
 		required: false
-		type: string: examples: ["*[System[Level=1 or Level=2 or Level=3]]", "*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 86400000]]]"]
+		type: string: examples: [
+			"*[System[Level=1 or Level=2 or Level=3]]",
+			"*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 86400000]]]",
+		]
 	}
 	event_timeout_ms: {
 		description: """
@@ -123,7 +131,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 5000
+			default:  5000
 			examples: [5000, 10000]
 		}
 	}
@@ -137,7 +145,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 0
+			default:  0
 			examples: [100, 1000, 5000]
 		}
 	}
@@ -180,7 +188,7 @@ generated: components: sources: windows_event_log: configuration: {
 				description: """
 					Whether to include system fields.
 
-					System fields include metadata like Computer, TimeCreated, etc.
+					System fields include metadata like Computer, `TimeCreated`, etc.
 					"""
 				required: false
 				type: bool: default: true
@@ -237,7 +245,7 @@ generated: components: sources: windows_event_log: configuration: {
 			"""
 		required: false
 		type: uint: {
-			default: 0
+			default:  0
 			examples: [1024, 4096]
 		}
 	}
@@ -265,7 +273,7 @@ generated: components: sources: windows_event_log: configuration: {
 		description: """
 			Whether to render human-readable event messages.
 
-			When enabled (default), Vector will use the Windows EvtFormatMessage API
+			When enabled (default), Vector will use the Windows `EvtFormatMessage` API
 			to render localized, human-readable event messages with parameter
 			substitution. This matches the behavior of Windows Event Viewer.
 

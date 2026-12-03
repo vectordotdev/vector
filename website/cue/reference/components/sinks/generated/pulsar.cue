@@ -10,7 +10,7 @@ generated: components: sinks: pulsar: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Authentication configuration."
@@ -31,18 +31,22 @@ generated: components: sinks: pulsar: configuration: {
 				required:    false
 				type: object: options: {
 					audience: {
-						description: "The OAuth2 audience."
+						description: "The `OAuth2` audience."
 						required:    false
 						type: string: examples: ["${OAUTH2_AUDIENCE}", "pulsar"]
 					}
 					credentials_url: {
 						description: """
-																The credentials URL.
+							The credentials URL.
 
-																A data URL is also supported.
-																"""
+							A data URL is also supported.
+							"""
 						required: true
-						type: string: examples: ["{OAUTH2_CREDENTIALS_URL}", "file:///oauth2_credentials", "data:application/json;base64,cHVsc2FyCg=="]
+						type: string: examples: [
+							"{OAUTH2_CREDENTIALS_URL}",
+							"file:///oauth2_credentials",
+							"data:application/json;base64,cHVsc2FyCg==",
+						]
 					}
 					issuer_url: {
 						description: "The issuer URL."
@@ -50,7 +54,7 @@ generated: components: sinks: pulsar: configuration: {
 						type: string: examples: ["${OAUTH2_ISSUER_URL}", "https://oauth2.issuer"]
 					}
 					scope: {
-						description: "The OAuth2 scope."
+						description: "The `OAuth2` scope."
 						required:    false
 						type: string: examples: ["${OAUTH2_SCOPE}", "admin"]
 					}
@@ -87,7 +91,7 @@ generated: components: sinks: pulsar: configuration: {
 				required: false
 				type: uint: {
 					examples: [1000]
-					unit: "events"
+					unit:     "events"
 				}
 			}
 		}
@@ -115,7 +119,7 @@ generated: components: sinks: pulsar: configuration: {
 				required:    false
 				type: uint: {
 					examples: [10]
-					unit: "seconds"
+					unit:     "seconds"
 				}
 			}
 			keep_alive_secs: {
@@ -123,7 +127,7 @@ generated: components: sinks: pulsar: configuration: {
 				required:    false
 				type: uint: {
 					examples: [60]
-					unit: "seconds"
+					unit:     "seconds"
 				}
 			}
 			max_backoff_secs: {
@@ -131,7 +135,7 @@ generated: components: sinks: pulsar: configuration: {
 				required:    false
 				type: uint: {
 					examples: [30]
-					unit: "seconds"
+					unit:     "seconds"
 				}
 			}
 			max_retries: {
@@ -227,7 +231,7 @@ generated: components: sinks: pulsar: configuration: {
 			}
 			verify_hostname: {
 				description: """
-					Whether hostname verification is enabled when verify_certificate is false.
+					Whether hostname verification is enabled when `verify_certificate` is false.
 
 					Set to true if not specified.
 					"""
@@ -241,7 +245,7 @@ generated: components: sinks: pulsar: configuration: {
 		required:    true
 		type: string: {
 			examples: ["topic-1234"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 }

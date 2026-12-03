@@ -10,7 +10,7 @@ use vector_lib::{codecs::encoding::SerializerConfig, configurable::configurable_
 
 use crate::{
     codecs::EncodingConfigWithFraming,
-    config::{AcknowledgementsConfig, DataType, Input, SinkConfig, SinkContext, ValidatedSink},
+    config::{AcknowledgementsConfig, Input, SinkConfig, SinkContext, ValidatedSink},
     http::Auth,
     sinks::{
         Healthcheck, VectorSink,
@@ -82,18 +82,19 @@ pub struct OpenTelemetryConfig {
 
     /// The URI to send requests to.
     ///
-    /// Supports template syntax (e.g. `http://localhost:4317/{{ tenant }}`). Must include a scheme
-    /// (`http://` or `https://`) and a port.
+    /// Supports template syntax (e.g. `http://localhost:4317/{{ tenant }}`). Use `http://` or
+    /// `https://` and specify the collector's port. For gRPC, an omitted scheme defaults
+    /// to `https` when `tls` is configured and to `http` otherwise.
     ///
-    /// For the gRPC transport, the template is rendered once per batch using the first event
-    /// in the batch.
+    /// For the gRPC transport, Vector renders the URI for each event and batches events
+    /// that share the same destination and metadata.
     ///
     /// # Examples
     ///
-    /// - `http://localhost:5318/v1/logs` (HTTP)
     /// - `http://localhost:4317` (gRPC)
-    #[configurable(metadata(docs::examples = "http://localhost:5318/v1/logs"))]
+    /// - `http://localhost:5318/v1/logs` (HTTP)
     #[configurable(metadata(docs::examples = "http://localhost:4317"))]
+    #[configurable(metadata(docs::examples = "http://localhost:5318/v1/logs"))]
     #[configurable(metadata(
         docs::warnings = "URI templates are confined to their configured authority and path prefix. Dynamic authorities require `dangerously_allow_unconfined_template_resolution = true`."
     ))]
@@ -105,12 +106,10 @@ pub struct OpenTelemetryConfig {
     #[serde(default)]
     pub compression: Compression,
 
-    #[configurable(metadata(
-        docs::description = "Outbound request settings for retry, concurrency, timeout, and headers. \
-        For the `grpc` protocol, `request.headers` entries are forwarded as gRPC metadata — use them \
-        for authentication (e.g. `authorization: \"Bearer <token>\"`) since the HTTP-only `auth` field \
-        is not available for gRPC."
-    ))]
+    /// Outbound request settings for retries, concurrency, timeouts, and headers.
+    ///
+    /// For gRPC, Vector forwards `request.headers` as gRPC metadata. To authenticate gRPC
+    /// requests, set a header such as `authorization: "Bearer <token>"`.
     #[serde(default)]
     pub request: RequestConfig,
 
@@ -237,12 +236,12 @@ impl<'de> serde::Deserialize<'de> for OpenTelemetryConfig {
 
 impl GenerateConfig for OpenTelemetryConfig {
     fn generate_config() -> serde_json::Value {
-        serde_yaml::from_str(indoc! {r#"
+        serde_yaml::from_str(indoc! {r"
             protocol: http
             uri: http://localhost:5318/v1/logs
             encoding:
               codec: json
-        "#})
+        "})
         .unwrap()
     }
 }
@@ -257,7 +256,7 @@ impl SinkConfig for OpenTelemetryConfig {
     fn input(&self) -> Input {
         match &self.protocol {
             OtlpProtocol::Http { encoding, .. } => Input::new(encoding.config().1.input_type()),
-            OtlpProtocol::Grpc { .. } => Input::new(DataType::Log | DataType::Trace),
+            OtlpProtocol::Grpc { .. } => Input::all(),
         }
     }
 
@@ -352,7 +351,7 @@ impl ValidatedSink for OpenTelemetryConfig {
         match &validated.0 {
             ValidatedProtocol::Http { config, validated } => {
                 warn_on_invalid_otlp_batching(config);
-                config.build_from_validated(validated, cx, Self::NAME).await
+                Box::pin(config.build_from_validated(validated, cx, Self::NAME)).await
             }
             ValidatedProtocol::Grpc { config, validated } => config.build(validated, cx),
         }
@@ -601,7 +600,7 @@ mod test {
         "#})
         .unwrap_err();
 
-        assert!(!err.to_string().is_empty());
+        assert_ne!(err.to_string(), "");
     }
 
     #[test]

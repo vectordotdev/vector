@@ -11,12 +11,16 @@ badges:
   domains: ['opentelemetry', 'otel', 'otlp']
 ---
 
+{{< info >}}
+This was originally `use_otlp_decoding`, article was updated to reflect current config
+{{< /info >}}
+
 ## Summary
 
 We are excited to announce that the `opentelemetry` source now supports
 [OpenTelemetry protocol](https://opentelemetry.io/docs/specs/otel/protocol) decoding.
 
-This is now possible by using the `use_otlp_decoding` option. This setup allows shipping OTLP formatted logs to an OTEL collector without the
+This is possible by setting `decoding.codec` to `otlp`. This setup allows shipping OTLP formatted logs to an OTEL collector without the
 use of a `remap` transform. The same can be done for metrics and traces. However, OTLP formatted metrics cannot be converted to Vector's
 metrics format. As a workaround, the OTLP metrics are converted to Vector log events while preserving the OTLP format. **This prohibits the use of metric
 transforms like `aggregate` but it enables easy shipping to OTEL collectors.**
@@ -33,7 +37,8 @@ sources:
       address: 0.0.0.0:4317
     http:
       address: 0.0.0.0:4318
-    use_otlp_decoding: true
+    decoding:
+      codec: otlp
 sinks:
   otel_sink:
     inputs:
@@ -46,7 +51,9 @@ sinks:
       codec: otlp
 ```
 
-The above configuration will only work with Vector versions >= `0.51`.
+Both examples use the flat sink configuration introduced in Vector `0.64.0`. On earlier
+versions, use the nested `protocol` format. Before Vector `0.60.0`, configure the source with
+`use_otlp_decoding: true`. See the [source migration guide](/deprecations/#opentelemetry-use_otlp_decoding) for details.
 
 ## Example Configuration 2
 
@@ -73,7 +80,7 @@ otel_sink:
       content-type: 'application/x-protobuf'
 ```
 
-The above configuration will only work with Vector versions >= `0.51`.
+This example also requires Vector `0.64.0` or later for the flat sink configuration.
 
 The `desc` file was generated with the following command:
 

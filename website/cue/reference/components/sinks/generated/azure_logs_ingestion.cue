@@ -10,7 +10,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Azure service principal authentication."
@@ -87,7 +87,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "TimeGenerated"
+			default:  "TimeGenerated"
 			examples: ["EventStartTime", "Timestamp"]
 		}
 	}
@@ -104,7 +104,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "https://monitor.azure.com/.default"
+			default:  "https://monitor.azure.com/.default"
 			examples: ["https://monitor.azure.us/.default", "https://monitor.azure.cn/.default"]
 		}
 	}

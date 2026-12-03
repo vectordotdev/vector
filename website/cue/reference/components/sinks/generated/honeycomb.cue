@@ -10,7 +10,7 @@ generated: components: sinks: honeycomb: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	api_key: {
 		description: "The API key that is used to authenticate against Honeycomb."
@@ -66,7 +66,7 @@ generated: components: sinks: honeycomb: configuration: {
 		description: "Honeycomb's endpoint to send logs to"
 		required:    false
 		type: string: {
-			default: "https://api.honeycomb.io/"
+			default:  "https://api.honeycomb.io/"
 			examples: ["https://api.honeycomb.io", "https://api.eu1.honeycomb.io"]
 		}
 	}

@@ -10,7 +10,7 @@ generated: components: sinks: appsignal: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	batch: {
 		description: "Event batching behavior."
@@ -90,7 +90,7 @@ generated: components: sinks: appsignal: configuration: {
 		description: "The URI for the AppSignal API to send data to."
 		required:    false
 		type: string: {
-			default: "https://appsignal-endpoint.net/"
+			default:  "https://appsignal-endpoint.net/"
 			examples: ["https://appsignal-endpoint.net"]
 		}
 	}

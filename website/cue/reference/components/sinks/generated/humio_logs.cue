@@ -10,7 +10,7 @@ generated: components: sinks: humio_logs: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	batch: {
 		description: "Event batching behavior."
@@ -87,7 +87,7 @@ generated: components: sinks: humio_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "https://cloud.humio.com/"
+			default:  "https://cloud.humio.com/"
 			examples: ["http://127.0.0.1", "https://example.com"]
 		}
 	}
@@ -100,7 +100,7 @@ generated: components: sinks: humio_logs: configuration: {
 		required: false
 		type: string: {
 			examples: ["json", "none", "event_type-{{ event_type }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	host_key: {
@@ -130,7 +130,7 @@ generated: components: sinks: humio_logs: configuration: {
 		required: false
 		type: string: {
 			examples: ["index-{{ host }}", "custom_index"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	indexed_fields: {
