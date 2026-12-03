@@ -6,11 +6,11 @@ components: sources: file: {
 	title: "File"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -211,7 +211,7 @@ components: sources: file: {
 
 		fingerprint: {
 			title: "Fingerprinting"
-			body:  """
+			body: """
 				By default, Vector identifies files by running a [cyclic redundancy
 				check](\(urls.crc)) (CRC) on the first N lines of the file. This serves as a
 				*fingerprint* that uniquely identifies the file. The number of lines, N, that are
@@ -227,7 +227,7 @@ components: sources: file: {
 
 		globbing: {
 			title: "Globbing"
-			body:  """
+			body: """
 				[Globbing](\(urls.globbing)) is supported in all provided file paths,
 				files will be autodiscovered continually at a rate defined by the
 				`glob_minimum_cooldown` option.
@@ -374,7 +374,7 @@ components: sources: file: {
 
 		permissions: {
 			title: "File permissions"
-			body:  """
+			body: """
 				To be able to source events from the files, Vector must be able
 				to read the files and execute their parent directories.
 

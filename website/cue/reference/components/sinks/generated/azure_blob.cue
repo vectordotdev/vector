@@ -10,8 +10,8 @@ generated: components: sinks: azure_blob: configuration: {
 
 			Exactly one of `connection_string`, `account_name`, or `blob_endpoint` must be set.
 			"""
-		required: false
-		required_one_of: ["connection_string", "account_name", "blob_endpoint"]
+		required:              false
+		required_one_of:       ["connection_string", "account_name", "blob_endpoint"]
 		required_one_of_group: "azure_blob_credentials"
 		type: string: examples: ["mylogstorage"]
 	}
@@ -75,8 +75,8 @@ generated: components: sinks: azure_blob: configuration: {
 
 			Exactly one of `connection_string`, `account_name`, or `blob_endpoint` must be set.
 			"""
-		required: false
-		required_one_of: ["connection_string", "account_name", "blob_endpoint"]
+		required:              false
+		required_one_of:       ["connection_string", "account_name", "blob_endpoint"]
 		required_one_of_group: "azure_blob_credentials"
 		type: string: examples: ["https://mylogstorage.blob.core.windows.net/"]
 	}
@@ -91,7 +91,11 @@ generated: components: sinks: azure_blob: configuration: {
 		required: false
 		type: string: {
 			default: "blob/%F/"
-			examples: ["date/%F/hour/%H/", "year=%Y/month=%m/day=%d/", "kubernetes/{{ metadata.cluster }}/{{ metadata.application_name }}/"]
+			examples: [
+				"date/%F/hour/%H/",
+				"year=%Y/month=%m/day=%d/",
+				"kubernetes/{{ metadata.cluster }}/{{ metadata.application_name }}/",
+			]
 			syntax: "template"
 		}
 	}
@@ -247,11 +251,17 @@ generated: components: sinks: azure_blob: configuration: {
 
 			Exactly one of `connection_string`, `account_name`, or `blob_endpoint` must be set.
 			"""
-		required: false
-		required_one_of: ["connection_string", "account_name", "blob_endpoint"]
+		required:              false
+		required_one_of:       ["connection_string", "account_name", "blob_endpoint"]
 		required_one_of_group: "azure_blob_credentials"
-		type: string: examples: ["DefaultEndpointsProtocol=https;AccountName=mylogstorage;AccountKey=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=;EndpointSuffix=core.windows.net", "BlobEndpoint=https://mylogstorage.blob.core.windows.net/;SharedAccessSignature=generatedsastoken", "AccountName=mylogstorage"]
-		warnings: ["Access keys and SAS tokens can be used to gain unauthorized access to Azure Blob Storage resources. Numerous security breaches have occurred due to leaked connection strings. It is important to keep connection strings secure and not expose them in logs, error messages, or version control systems."]
+		type: string: examples: [
+			"DefaultEndpointsProtocol=https;AccountName=mylogstorage;AccountKey=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=;EndpointSuffix=core.windows.net",
+			"BlobEndpoint=https://mylogstorage.blob.core.windows.net/;SharedAccessSignature=generatedsastoken",
+			"AccountName=mylogstorage",
+		]
+		warnings: [
+			"Access keys and SAS tokens can be used to gain unauthorized access to Azure Blob Storage resources. Numerous security breaches have occurred due to leaked connection strings. It is important to keep connection strings secure and not expose them in logs, error messages, or version control systems."
+		]
 	}
 	container_name: {
 		description: "The Azure Blob Storage Account container name."
@@ -340,15 +350,15 @@ generated: components: sinks: azure_blob: configuration: {
 						default: "adaptive"
 						enum: {
 							adaptive: """
-															Concurrency is managed by Vector's [Adaptive Request Concurrency][arc] feature.
+								Concurrency is managed by Vector's [Adaptive Request Concurrency][arc] feature.
 
-															[arc]: https://vector.dev/docs/architecture/arc/
-															"""
+								[arc]: https://vector.dev/docs/architecture/arc/
+								"""
 							none: """
-															A fixed concurrency of 1.
+								A fixed concurrency of 1.
 
-															Only one request can be outstanding at any given time.
-															"""
+								Only one request can be outstanding at any given time.
+								"""
 						}
 					}
 					uint: {}
@@ -397,15 +407,15 @@ generated: components: sinks: azure_blob: configuration: {
 					default: "Full"
 					enum: {
 						Full: """
-															Full jitter.
+							Full jitter.
 
-															The random delay is anywhere from 0 up to the maximum current delay calculated by the backoff
-															strategy.
+							The random delay is anywhere from 0 up to the maximum current delay calculated by the backoff
+							strategy.
 
-															Incorporating full jitter into your backoff strategy can greatly reduce the likelihood
-															of creating accidental denial of service (`DoS`) conditions against your own systems when
-															many clients are recovering from a failure state.
-															"""
+							Incorporating full jitter into your backoff strategy can greatly reduce the likelihood
+							of creating accidental denial of service (`DoS`) conditions against your own systems when
+							many clients are recovering from a failure state.
+							"""
 						None: "No jitter."
 					}
 				}

@@ -1,7 +1,7 @@
 package metadata
 
 remap: errors: "108": {
-	title:       "Unknown function argument keyword"
+	title: "Unknown function argument keyword"
 	description: """
 		A [function call expression](\(urls.vrl_expressions)#regular-expression) passes an
 		unknown named argument.

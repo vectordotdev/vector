@@ -1,6 +1,7 @@
 ---
 what: "legacy memory enrichment table counters without the `_total` suffix"
 deprecated_since: "0.59.0"
+removed_in: "0.64.0"
 ---
 
 The memory enrichment table failure and TTL-expiration counters are now also emitted with the
