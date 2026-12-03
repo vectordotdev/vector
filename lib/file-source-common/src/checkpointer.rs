@@ -404,6 +404,39 @@ impl CheckpointsView {
         true
     }
 
+    /// Restart an incompletely fingerprinted rewrite while retaining its previous generation for
+    /// a possible archive.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn restart_reader_preserving_previous_checkpoint_without_fingerprint(
+        &self,
+        old: OwnerGeneration,
+        new: OwnerGeneration,
+    ) -> bool {
+        let mut readers = self.readers.write().expect("reader checkpoints poisoned");
+        let Some(previous) = readers.get_mut(&old) else {
+            return false;
+        };
+        previous.provisional_fingerprint = None;
+        previous.completed_at = Some(Utc::now());
+        let replaced = readers.insert(
+            new,
+            GenerationCheckpoint {
+                fingerprint: None,
+                provisional_fingerprint: None,
+                acknowledged: 0,
+                read_position: 0,
+                acknowledgement_target: 0,
+                completed_at: None,
+                modified: Utc::now(),
+            },
+        );
+        self.index_reader(new, replaced.and_then(|reader| reader.fingerprint), None);
+        true
+    }
+
     /// Restart a reader whose rewritten content does not yet have a confirmed fingerprint.
     ///
     /// The previous generation must still be completed and unindexed: leaving it live under its

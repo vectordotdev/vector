@@ -539,6 +539,19 @@ fn restart_watcher_checkpoint_with_fingerprint(
     }
 }
 
+fn restart_watcher_checkpoint_preserving_previous_without_fingerprint(
+    watcher: &mut FileWatcher,
+    checkpoints: &CheckpointsView,
+) {
+    let previous = watcher.generation();
+    let generation = watcher.take_new_generation();
+    if !checkpoints
+        .restart_reader_preserving_previous_checkpoint_without_fingerprint(previous, generation)
+    {
+        checkpoints.register_reader(None, generation, 0);
+    }
+}
+
 fn rekey_watcher(
     fp_map: &mut ReaderRegistry,
     checkpoints: &CheckpointsView,
@@ -2376,7 +2389,15 @@ where
                         .reconcile_rewrite(false, outcome.partial_prefix())
                         .await
                     {
-                        Ok(()) => watcher.set_file_findable(true),
+                        Ok(()) => {
+                            watcher.set_file_findable(true);
+                            if watcher.take_reader_restarted() {
+                                restart_watcher_checkpoint_preserving_previous_without_fingerprint(
+                                    watcher,
+                                    checkpoints,
+                                );
+                            }
+                        }
                         Err(error) => {
                             // The reopen failed -- typically the file was removed or replaced between
                             // the identity check and this open. Reporting it as found would keep a
@@ -6113,6 +6134,110 @@ mod tests {
             "the acknowledged archive prefix must not be replayed"
         );
         assert_eq!(checkpoints.get(old_key), Some(old_position));
+    }
+
+    #[tokio::test]
+    async fn incomplete_copytruncate_keeps_the_checkpoint_for_an_archive_discovered_later() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a-current.log");
+        let archive = directory.path().join("z-archive.log");
+        let original = b"old-header\nold-tail\n";
+        std::fs::write(&path, original).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[path.clone(), archive.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 2,
+            },
+            1024,
+            true,
+        );
+        let key = server
+            .fingerprinter
+            .fingerprint_or_emit(
+                &path,
+                &mut file_source_common::KnownSmallFiles::default(),
+                &NoopEmitter,
+            )
+            .await
+            .expect("the original two-line file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        while watcher.read_line().await.unwrap().raw_line.is_some() {}
+        let old_position = watcher.get_file_position();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(key), watcher.generation(), old_position);
+        let mut readers = ReaderRegistry::from([(key, watcher)]);
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+
+        std::fs::copy(&path, &archive).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(60)),
+            )
+            .unwrap();
+        std::fs::write(&path, b"new-header\n").unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        assert_eq!(
+            checkpoints.get_acknowledged(key),
+            Some(old_position),
+            "the incomplete rewrite must preserve the copied archive's old fingerprint checkpoint"
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"new-tail\n"))
+            .unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let archive_reader = readers
+            .get_mut(&key)
+            .expect("the archive must resume under its original fingerprint");
+        assert_eq!(archive_reader.path, archive);
+        assert_eq!(archive_reader.get_file_position(), old_position);
+        assert!(
+            archive_reader.read_line().await.unwrap().raw_line.is_none(),
+            "the acknowledged archive prefix must not be replayed"
+        );
     }
 
     #[tokio::test]
