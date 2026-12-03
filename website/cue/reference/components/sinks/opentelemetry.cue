@@ -38,6 +38,7 @@ components: sinks: opentelemetry: {
 			[Remap](\(urls.vector_remap_transform)) to prepare events for ingestion.
 			"""]
 		warnings: [
+			"The gRPC transport accepts logs and metrics. Use the HTTP transport for traces.",
 			"""
 				The nested `protocol` block for OTLP/HTTP is deprecated. Use `protocol: http` and move
 				its settings to the sink's top level. See the

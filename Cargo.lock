@@ -13398,6 +13398,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-reflection",
+ "tonic-types",
  "tower",
  "tower-http",
  "tower-test",

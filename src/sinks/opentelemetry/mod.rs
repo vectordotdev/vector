@@ -10,7 +10,7 @@ use vector_lib::{codecs::encoding::SerializerConfig, configurable::configurable_
 
 use crate::{
     codecs::EncodingConfigWithFraming,
-    config::{AcknowledgementsConfig, Input, SinkConfig, SinkContext, ValidatedSink},
+    config::{AcknowledgementsConfig, DataType, Input, SinkConfig, SinkContext, ValidatedSink},
     http::Auth,
     sinks::{
         Healthcheck, VectorSink,
@@ -218,14 +218,14 @@ impl<'de> Deserialize<'de> for OpenTelemetryConfigInput {
                 .map(Self::Legacy)
                 .map_err(D::Error::custom)
         } else {
-            if matches!(
-                value.get("protocol"),
-                Some(serde_json::Value::String(protocol)) if protocol == "grpc"
-            ) && value.get("retry_strategy").is_some()
+            if value.get("protocol").and_then(serde_json::Value::as_str) == Some("grpc")
+                && let Some(field) = ["encoding", "framing", "retry_strategy"]
+                    .into_iter()
+                    .find(|field| value.get(*field).is_some())
             {
-                return Err(D::Error::custom(
-                    "`retry_strategy` is only valid when `protocol` is `http`",
-                ));
+                return Err(D::Error::custom(format!(
+                    "`{field}` is only valid when `protocol` is `http`"
+                )));
             }
 
             serde_json::from_value(value)
@@ -257,7 +257,7 @@ impl SinkConfig for OpenTelemetryConfig {
     fn input(&self) -> Input {
         match &self.0.protocol {
             OtlpProtocol::Http { encoding, .. } => Input::new(encoding.config().1.input_type()),
-            OtlpProtocol::Grpc { .. } => Input::all(),
+            OtlpProtocol::Grpc { .. } => Input::new(DataType::Log | DataType::Metric),
         }
     }
 
@@ -276,7 +276,7 @@ enum ValidatedProtocol {
     },
     Grpc {
         config: Box<GrpcSinkConfig>,
-        validated: grpc::ValidatedGrpc,
+        validated: Box<grpc::ValidatedGrpc>,
     },
 }
 
@@ -338,7 +338,7 @@ impl ValidatedSink for OpenTelemetryConfig {
                 let validated = config.validate()?;
                 Ok(ValidatedOpenTelemetry(ValidatedProtocol::Grpc {
                     config: Box::new(config),
-                    validated,
+                    validated: Box::new(validated),
                 }))
             }
         }
@@ -400,14 +400,15 @@ mod test {
 
     #[tokio::test]
     async fn builds_from_retained_validation_for_both_protocols() {
-        for protocol in ["http", "grpc"] {
-            let config: OpenTelemetryConfig = serde_json::from_value(json!({
-                "protocol": protocol,
-                "uri": "http://localhost:4317",
-                "encoding": {"codec": "json"},
-                "batch": {"max_events": 1}
-            }))
-            .unwrap();
+        for value in [
+            json!({
+                "protocol": "http",
+                "uri": "http://localhost:4318/v1/logs",
+                "encoding": {"codec": "otlp"},
+            }),
+            json!({"protocol": "grpc", "uri": "localhost:4317"}),
+        ] {
+            let config: OpenTelemetryConfig = serde_json::from_value(value).unwrap();
             let validated = config.validate().unwrap();
             let mut cx = SinkContext::default();
             cx.healthcheck.enabled = false;
@@ -453,8 +454,10 @@ mod test {
             let mut flat = json!({
                 "protocol": protocol,
                 "uri": "http://{{ host }}:4317",
-                "encoding": {"codec": "json"}
             });
+            if protocol == "http" {
+                flat["encoding"] = json!({"codec": "json"});
+            }
             let config: OpenTelemetryConfig = serde_json::from_value(flat.clone()).unwrap();
             assert!(
                 config.validate().is_err(),
@@ -719,6 +722,27 @@ mod test {
         .unwrap();
 
         assert_eq!(config_to_json(&legacy), config_to_json(&flat));
+    }
+
+    #[test]
+    fn config_loader_rejects_http_encoding_for_grpc() {
+        let input = indoc! {r#"
+            [sinks.otel]
+            type = "opentelemetry"
+            inputs = ["in"]
+            protocol = "grpc"
+            uri = "http://localhost:4317"
+            encoding.codec = "otlp"
+            encoding.except_fields = ["example_field"]
+        "#};
+        let errors = ConfigBuilderLoader::default()
+            .load_from_input(input.as_bytes(), Format::Toml)
+            .unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("`encoding` is only valid when `protocol` is `http`"))
+        );
     }
 
     #[test]

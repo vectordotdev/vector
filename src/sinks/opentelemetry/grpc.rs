@@ -17,6 +17,7 @@ use tonic::{Code, body::Body as TonicBody};
 use tonic_health::pb::{
     HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
 };
+use tonic_types::StatusExt;
 use tower::{Service, ServiceBuilder};
 use vector_http::{CpuTimedExecutor, GrpcTransport, Http2Client};
 use vector_lib::{
@@ -35,7 +36,6 @@ use vector_lib::{
                 metrics::v1::{
                     ExportMetricsServiceRequest, metrics_service_client::MetricsServiceClient,
                 },
-                trace::v1::{ExportTraceServiceRequest, trace_service_client::TraceServiceClient},
             },
         },
     },
@@ -55,6 +55,7 @@ use crate::{
         util::{
             BatchConfig, RealtimeEventBasedDefaultBatchSettings, ServiceBuilderExt, SinkBuilderExt,
             StreamSink, http::RequestConfig, metadata::RequestMetadataBuilder, retries::RetryLogic,
+            uri::has_scheme,
         },
     },
     template::{ConfinedTemplate, ConfinedUriTemplate, ConfinementConfig, Template, UriTemplate},
@@ -134,6 +135,7 @@ pub(super) struct GrpcSinkConfig {
 }
 
 pub(super) struct ValidatedGrpc {
+    uri_template: UriTemplate,
     static_uri: Option<Uri>,
     static_headers: Vec<(
         tonic::metadata::AsciiMetadataKey,
@@ -144,26 +146,42 @@ pub(super) struct ValidatedGrpc {
 }
 
 impl GrpcSinkConfig {
+    fn uri_with_default_scheme(&self) -> crate::Result<UriTemplate> {
+        let uri = self.uri.get_ref();
+        if has_scheme(uri)
+            || (self.uri.is_dynamic()
+                && self
+                    .confinement
+                    .dangerously_allow_unconfined_template_resolution)
+        {
+            // Unconfined templates can render a complete URI, including its scheme.
+            return Ok(self.uri.clone());
+        }
+
+        let scheme = grpc_default_scheme(self.tls.is_some());
+        Ok(UriTemplate::try_from(format!("{scheme}://{uri}"))?)
+    }
+
     pub(super) fn validate(&self) -> crate::Result<ValidatedGrpc> {
         if self.uri.is_empty() {
             return Err("gRPC URI must not be empty".into());
         }
+        let uri_template = self.uri_with_default_scheme()?;
         if !self
             .confinement
             .dangerously_allow_unconfined_template_resolution
         {
-            self.uri
+            uri_template
                 .clone()
                 .confine(&self.confinement, "opentelemetry", "uri")?;
         }
         // For static URIs, parse at build time for the healthcheck.
         // Dynamic URIs are rendered per-event during sink execution.
-        let static_uri = if self.uri.is_dynamic() {
+        let static_uri = if uri_template.is_dynamic() {
             None
         } else {
             Some(grpc_origin(
-                &self
-                    .uri
+                &uri_template
                     .get_ref()
                     .parse()
                     .map_err(|e| format!("invalid URI for gRPC sink: {e}"))?,
@@ -212,6 +230,7 @@ impl GrpcSinkConfig {
         }
 
         Ok(ValidatedGrpc {
+            uri_template,
             static_uri,
             static_headers: static_grpc_headers,
             dynamic_headers: dynamic_grpc_header_templates,
@@ -240,16 +259,20 @@ impl GrpcSinkConfig {
                 ))
             })
             .collect::<crate::Result<Vec<_>>>()?;
-        let uri_template = self
-            .uri
-            .clone()
-            .confine(&self.confinement, "opentelemetry", "uri")?;
+        let uri_template =
+            validated
+                .uri_template
+                .clone()
+                .confine(&self.confinement, "opentelemetry", "uri")?;
         // The connector is always TLS-capable so it can handle both http:// and https://
         // URIs per-request, matching the behaviour of the HTTP sink. Whether the scheme
         // defaults to http or https when the URI has no explicit scheme is controlled by
         // whether a `tls:` block is configured.
         let tls_configured = self.tls.is_some();
-        let tls = MaybeTlsSettings::tls_client(self.tls.as_ref())?;
+        let mut tls = self.tls.clone().unwrap_or_default();
+        tls.alpn_protocols
+            .get_or_insert_with(|| vec!["h2".to_owned()]);
+        let tls = MaybeTlsSettings::tls_client(Some(&tls))?;
 
         let compression = self.compression.as_tonic_encoding();
 
@@ -267,7 +290,7 @@ impl GrpcSinkConfig {
                  re-enable the healthcheck."
             );
             None
-        } else if self.uri.is_dynamic() {
+        } else if validated.uri_template.is_dynamic() {
             warn!(
                 "Skipping gRPC healthcheck: `uri` is a dynamic template and no static \
                  `healthcheck.uri` override is set. To enable healthchecking, use a static URI."
@@ -312,14 +335,17 @@ fn new_grpc_client(
     Http2Client::new(tls_settings.clone(), proxy_config, builder)
 }
 
+const fn grpc_default_scheme(tls: bool) -> Scheme {
+    if tls { Scheme::HTTPS } else { Scheme::HTTP }
+}
+
 /// Builds the origin tonic prepends to each RPC path, preserving a reverse proxy path prefix.
 fn grpc_origin(uri: &Uri, tls: bool) -> crate::Result<Uri> {
     let authority = uri.authority().ok_or("gRPC URI must have a host")?.clone();
     let scheme = match uri.scheme() {
         Some(scheme) if scheme == &Scheme::HTTP || scheme == &Scheme::HTTPS => scheme.clone(),
         Some(_) => return Err("gRPC URI scheme must be http or https".into()),
-        None if tls => Scheme::HTTPS,
-        None => Scheme::HTTP,
+        None => grpc_default_scheme(tls),
     };
     let prefix = uri.path().trim_end_matches('/');
     let path = if prefix.is_empty() { "/" } else { prefix };
@@ -383,24 +409,20 @@ impl RetryLogic for OtlpGrpcRetryLogic {
     type Response = OtlpGrpcResponse;
 
     fn is_retriable_error(&self, err: &Self::Error) -> bool {
-        match err {
-            OtlpGrpcError::Request { source } => !matches!(
-                source.code(),
-                // List taken from
-                // <https://github.com/grpc/grpc/blob/ed1b20777c69bd47e730a63271eafc1b299f6ca0/doc/statuscodes.md>
-                Code::NotFound
-                    | Code::InvalidArgument
-                    | Code::AlreadyExists
-                    | Code::PermissionDenied
-                    | Code::OutOfRange
-                    | Code::Unimplemented
-                    | Code::Unauthenticated
-                    // DataLoss: per gRPC spec this means unrecoverable data corruption, not
-                    // retriable. Note that the OTLP partial-success model can also surface
-                    // DataLoss for a partial write; we treat it as non-retriable (consistent with
-                    // the vector sink) to avoid sending an already-accepted partial batch twice.
-                    | Code::DataLoss
-            ),
+        let OtlpGrpcError::Request { source } = err;
+        match source.code() {
+            // OTLP uses RetryInfo to distinguish recoverable throttling from permanent
+            // failures such as oversized requests.
+            Code::ResourceExhausted => source.get_details_retry_info().is_some(),
+            Code::NotFound
+            | Code::InvalidArgument
+            | Code::AlreadyExists
+            | Code::PermissionDenied
+            | Code::OutOfRange
+            | Code::Unimplemented
+            | Code::Unauthenticated
+            | Code::DataLoss => false,
+            _ => true,
         }
     }
 }
@@ -477,16 +499,13 @@ struct CachedClients {
     uri: Uri,
     logs: LogsServiceClient<GrpcTransport<TonicBody>>,
     metrics: MetricsServiceClient<GrpcTransport<TonicBody>>,
-    traces: TraceServiceClient<GrpcTransport<TonicBody>>,
 }
 
 /// Holds whichever tonic client is needed for a single `OtlpGrpcRequest`. Only the
-/// relevant client is cloned out of `CachedClients`, avoiding two unnecessary clones
-/// per `Service::call` invocation.
+/// relevant client is cloned out of `CachedClients`.
 enum SignalClient {
     Logs(LogsServiceClient<GrpcTransport<TonicBody>>),
     Metrics(MetricsServiceClient<GrpcTransport<TonicBody>>),
-    Traces(TraceServiceClient<GrpcTransport<TonicBody>>),
 }
 
 #[derive(Clone)]
@@ -527,25 +546,21 @@ impl OtlpGrpcService {
         if self.clients.as_ref().is_none_or(|c| &c.uri != uri) {
             let transport = GrpcTransport(self.hyper_client.clone());
             let mut logs = LogsServiceClient::with_origin(transport.clone(), uri.clone());
-            let mut metrics = MetricsServiceClient::with_origin(transport.clone(), uri.clone());
-            let mut traces = TraceServiceClient::with_origin(transport, uri.clone());
+            let mut metrics = MetricsServiceClient::with_origin(transport, uri.clone());
             if let Some(enc) = self.compression {
                 logs = logs.send_compressed(enc).accept_compressed(enc);
                 metrics = metrics.send_compressed(enc).accept_compressed(enc);
-                traces = traces.send_compressed(enc).accept_compressed(enc);
             }
             self.clients = Some(CachedClients {
                 uri: uri.clone(),
                 logs,
                 metrics,
-                traces,
             });
         }
         let c = self.clients.as_ref().expect("just populated");
         match signal {
             OtlpSignal::Logs(_) => SignalClient::Logs(c.logs.clone()),
             OtlpSignal::Metrics(_) => SignalClient::Metrics(c.metrics.clone()),
-            OtlpSignal::Traces(_) => SignalClient::Traces(c.traces.clone()),
         }
     }
 }
@@ -607,13 +622,6 @@ impl Service<OtlpGrpcRequest> for OtlpGrpcService {
                     });
                     (len, partial)
                 }
-                (OtlpSignal::Traces(r), SignalClient::Traces(mut c)) => {
-                    let (len, resp) = export!(c, r);
-                    let partial = resp.partial_success.is_some_and(|ps| {
-                        report_partial_success(ps.rejected_spans, &ps.error_message, "traces")
-                    });
-                    (len, partial)
-                }
                 _ => unreachable!("signal variant and cached client are always aligned"),
             };
 
@@ -638,15 +646,11 @@ fn report_partial_success(rejected: i64, message: &str, signal: &str) -> bool {
         return false;
     }
 
-    warn!(rejected, message, signal, "OTLP collector rejected records");
-    emit(ComponentEventsDropped::<UNINTENTIONAL> {
-        count: usize::try_from(rejected).unwrap_or(usize::MAX),
-        reason: if message.is_empty() {
-            "OTLP partial success rejection"
-        } else {
-            message
-        },
-    });
+    // The driver accounts for the rejected Vector events.
+    warn!(
+        rejected,
+        message, signal, "OTLP collector rejected records."
+    );
     true
 }
 
@@ -718,7 +722,6 @@ impl Finalizable for OtlpEventData {
 enum OtlpSignal {
     Logs(ExportLogsServiceRequest),
     Metrics(ExportMetricsServiceRequest),
-    Traces(ExportTraceServiceRequest),
 }
 
 /// Per-signal accumulator tracking the merged proto request and its associated
@@ -769,7 +772,6 @@ impl<R> SignalData<R> {
 struct OtlpBatch {
     logs: Option<SignalData<ExportLogsServiceRequest>>,
     metrics: Option<SignalData<ExportMetricsServiceRequest>>,
-    traces: Option<SignalData<ExportTraceServiceRequest>>,
 }
 
 impl OtlpBatch {
@@ -795,14 +797,6 @@ impl OtlpBatch {
                 Some(existing) => {
                     existing.merge(req, finalizers, byte_size, json_byte_size, |e, r| {
                         e.resource_metrics.extend(r.resource_metrics);
-                    });
-                }
-                slot => *slot = Some(SignalData::new(req, finalizers, byte_size, json_byte_size)),
-            },
-            OtlpSignal::Traces(req) => match &mut self.traces {
-                Some(existing) => {
-                    existing.merge(req, finalizers, byte_size, json_byte_size, |e, r| {
-                        e.resource_spans.extend(r.resource_spans);
                     });
                 }
                 slot => *slot = Some(SignalData::new(req, finalizers, byte_size, json_byte_size)),
@@ -927,10 +921,7 @@ where
                     requests.push(signal_into_request(data, OtlpSignal::Logs, &uri, headers.clone()));
                 }
                 if let Some(data) = batch.metrics {
-                    requests.push(signal_into_request(data, OtlpSignal::Metrics, &uri, headers.clone()));
-                }
-                if let Some(data) = batch.traces {
-                    requests.push(signal_into_request(data, OtlpSignal::Traces, &uri, headers));
+                    requests.push(signal_into_request(data, OtlpSignal::Metrics, &uri, headers));
                 }
 
                 futures::stream::iter(requests)
@@ -973,15 +964,12 @@ fn encode_event(
                 buf,
             )?))
         }
-        Event::Log(log) if log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) => {
-            serializer.encode(Event::Log(log), &mut buf)?;
-            Ok(OtlpSignal::Traces(ExportTraceServiceRequest::decode(buf)?))
+        Event::Log(log) if !log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) => {
+            Ok(OtlpSignal::Logs(log_event_to_export_request(log)))
         }
-        Event::Trace(trace) => {
-            serializer.encode(Event::Trace(trace), &mut buf)?;
-            Ok(OtlpSignal::Traces(ExportTraceServiceRequest::decode(buf)?))
+        Event::Log(_) | Event::Trace(_) => {
+            Err("OTLP/gRPC export supports only logs and metrics".into())
         }
-        Event::Log(log) => Ok(OtlpSignal::Logs(log_event_to_export_request(log))),
         Event::Metric(metric) => metric_event_to_export_request(metric).map(OtlpSignal::Metrics),
     }
 }
@@ -1034,7 +1022,10 @@ fn signal_into_request<R: prost::Message>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vector_lib::event::{LogEvent, Metric, MetricKind, MetricValue};
+    use std::time::Duration;
+
+    use tonic_types::ErrorDetails;
+    use vector_lib::event::{LogEvent, Metric, MetricKind, MetricValue, TraceEvent};
 
     #[test]
     fn generate_grpc_config() {
@@ -1102,6 +1093,40 @@ mod tests {
     }
 
     #[test]
+    fn validates_schemeless_uri_with_default_confinement() {
+        for (tls, scheme) in [(None, "http"), (Some(TlsConfig::default()), "https")] {
+            let mut config: GrpcSinkConfig =
+                toml::from_str(r#"uri = "localhost:4317/otlp""#).unwrap();
+            config.tls = tls;
+            let validated = config.validate().unwrap();
+            assert_eq!(
+                validated.static_uri.unwrap().to_string(),
+                format!("{scheme}://localhost:4317/otlp")
+            );
+        }
+    }
+
+    #[test]
+    fn resource_exhausted_requires_retry_info() {
+        let with_retry_info = tonic::Status::with_error_details(
+            Code::ResourceExhausted,
+            "Try again",
+            ErrorDetails::with_retry_info(Some(Duration::from_secs(1))),
+        );
+        let without_retry_info = tonic::Status::resource_exhausted("Message too large");
+        assert!(
+            OtlpGrpcRetryLogic.is_retriable_error(&OtlpGrpcError::Request {
+                source: with_retry_info,
+            })
+        );
+        assert!(
+            !OtlpGrpcRetryLogic.is_retriable_error(&OtlpGrpcError::Request {
+                source: without_retry_info,
+            })
+        );
+    }
+
+    #[test]
     fn grpc_origin_preserves_scheme_and_path_prefix() {
         let uri = grpc_origin(&"http://localhost:4317/collector/".parse().unwrap(), true).unwrap();
         assert_eq!(uri.scheme_str(), Some("http"));
@@ -1117,6 +1142,19 @@ mod tests {
             panic!("expected a logs export request");
         };
         assert_eq!(request.resource_logs[0].scope_logs[0].log_records.len(), 1);
+    }
+
+    #[test]
+    fn rejects_traces_in_both_event_representations() {
+        let mut serializer = OtlpSerializer::new().unwrap();
+        let mut structured = LogEvent::default();
+        structured.insert(
+            event_path!(RESOURCE_SPANS_JSON_FIELD),
+            Vec::<vrl::value::Value>::new(),
+        );
+        for event in [Event::Trace(TraceEvent::default()), Event::Log(structured)] {
+            assert!(encode_event(&mut serializer, event).is_err());
+        }
     }
 
     #[test]
