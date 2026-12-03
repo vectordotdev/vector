@@ -2808,7 +2808,7 @@ where
         }
         match watcher.check_for_new_data().await {
             Ok(true) => {
-                if watcher.path_is_outside_glob() && !watcher.path_has_tracked_identity().await {
+                if !watcher.path_has_tracked_identity().await {
                     watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
                     return;
                 }
@@ -2987,6 +2987,10 @@ where
 
             match watcher.check_for_new_data().await {
                 Ok(true) => {
+                    if !watcher.path_has_tracked_identity().await {
+                        watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
+                        continue;
+                    }
                     if let Err(error) = watcher.reactivate().await {
                         self.emitter.emit_file_watch_error(&watcher.path, error);
                         // check_for_new_data already recorded the size/mtime it just observed
@@ -3005,10 +3009,12 @@ where
                 }
                 Ok(false) => {
                     if notify_names_current_path {
-                        // Size and mtime are not a complete replacement detector: a new inode can
-                        // coincidentally reuse both values. A concrete notify event for this exact
-                        // path justifies one safe reopen; `reactivate` verifies the identity and
-                        // resets the offset if the file was replaced.
+                        // Size and mtime are not a complete replacement detector. Do not reopen a
+                        // different inode here; the next discovery pass must hand off its archive.
+                        if !watcher.path_has_tracked_identity().await {
+                            watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
+                            continue;
+                        }
                         if let Err(error) = watcher.reactivate().await {
                             if error.kind() != std::io::ErrorKind::NotFound {
                                 self.emitter.emit_file_watch_error(&watcher.path, error);
@@ -3078,6 +3084,10 @@ where
             // Drained, not deleted: this path is outside the include patterns.
             salvage_final_partial_line(watcher, file_id, lines);
             watcher.set_dead();
+            return;
+        }
+        if !watcher.path_has_tracked_identity().await {
+            watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
             return;
         }
         match remove_file(&watcher.path).await {
@@ -4873,6 +4883,86 @@ mod tests {
         assert!(watcher.is_idle());
         assert!(!watcher.dead());
         assert!(lines.is_empty());
+    }
+
+    #[tokio::test]
+    async fn timer_recheck_defers_an_in_glob_replacement_to_rotation_discovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&path, b"original\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut file_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        file_server.remove_after = Some(Duration::ZERO);
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let old_key = file_server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut small, &NoopEmitter)
+            .await
+            .unwrap();
+
+        let mut watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(watcher.read_line().await.unwrap().raw_line.is_some());
+        let old_position = watcher.get_file_position();
+        watcher.deactivate().await;
+        assert!(watcher.is_idle());
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(old_key), watcher.generation(), old_position);
+        let mut readers = ReaderRegistry::from([(old_key, watcher)]);
+
+        std::fs::rename(&path, &archive).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&archive)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"tail\n"))
+            .unwrap();
+        std::fs::write(&path, b"replacement content\n").unwrap();
+
+        let mut lines = Vec::new();
+        file_server
+            .remove_idle_watchers_due(&mut readers, &mut lines)
+            .await;
+        for (&file_id, watcher) in &mut readers {
+            if watcher.take_reader_restarted() {
+                restart_watcher_checkpoint(watcher, &checkpoints, file_id);
+            }
+        }
+
+        assert_eq!(
+            checkpoints.get(old_key),
+            Some(old_position),
+            "timer recovery must keep the archived reader's checkpoint intact"
+        );
+        let _ = file_server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        assert_eq!(
+            readers.get(&old_key).map(|watcher| watcher.path.as_path()),
+            Some(archive.as_path()),
+            "the next discovery pass must hand the old reader to its archive"
+        );
     }
 
     #[tokio::test]
