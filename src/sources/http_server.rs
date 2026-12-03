@@ -1,9 +1,15 @@
-use std::{collections::HashMap, net::SocketAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+    time::Duration,
+};
 
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use http::StatusCode;
 use http_serde;
+use notify::{Event, EventKind, RecursiveMode, Watcher as _, recommended_watcher};
 use tokio_util::codec::Decoder as _;
 use vector_lib::{
     codecs::decoding::{DeserializerConfig, FramingConfig},
@@ -18,7 +24,10 @@ use warp::http::HeaderMap;
 use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
-    config::{Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{
+        Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
+        watcher::WatcherConfig,
+    },
     event::Event,
     http::KeepaliveConfig,
     serde::default_decoding,
@@ -26,7 +35,7 @@ use crate::{
         HttpSource,
         http::{HttpMethod, add_headers, add_query_parameters},
     },
-    tls::{TlsAcceptorReloader, TlsEnableableConfig},
+    tls::{MaybeTlsSettings, PEM_START_MARKER, TlsAcceptorReloader, TlsEnableableConfig},
 };
 const PATH: &str = "path";
 const HEADERS: &str = "headers";
@@ -355,7 +364,35 @@ impl SimpleHttpConfig {
 #[typetag::serde(name = "http_server")]
 impl SourceConfig for SimpleHttpConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
-        self.build_with_tls_reloader(cx, None)
+        let watcher_config = cx
+            .extra_context
+            .get::<crate::config::watcher::ConfigWatcherEnabled>()
+            .and_then(|enabled| enabled.0.as_ref());
+        let tls_file_watcher = if let Some(watcher_config) = watcher_config {
+            self.tls
+                .as_ref()
+                .map(|tls| TlsFileWatcher::new(tls, watcher_config))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let tls_reloader = if tls_file_watcher.is_some() {
+            MaybeTlsSettings::from_config(self.tls.as_ref(), true)?.reloadable_acceptor()?
+        } else {
+            None
+        };
+        let source = self.build_with_tls_reloader(cx, tls_reloader.clone())?;
+
+        match (tls_file_watcher, self.tls.clone(), tls_reloader) {
+            (Some(watcher), Some(tls_config), Some(reloader)) => Ok(Box::pin(async move {
+                tokio::select! {
+                    result = source => result,
+                    result = watcher.reload_loop(tls_config, reloader) => result,
+                }
+            })),
+            _ => Ok(source),
+        }
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -380,6 +417,203 @@ impl SourceConfig for SimpleHttpConfig {
     fn can_acknowledge(&self) -> bool {
         true
     }
+}
+
+/// Watches the directories containing configured TLS files. Watching directories rather than
+/// the files themselves keeps the watch alive when certificate managers replace files atomically.
+struct TlsFileWatcher {
+    _watcher: TlsFileSystemWatcher,
+    events: tokio::sync::mpsc::Receiver<notify::Result<Event>>,
+    files: HashSet<PathBuf>,
+    directories: HashSet<PathBuf>,
+    watch_directory_events: bool,
+}
+
+enum TlsFileSystemWatcher {
+    Recommended(notify::RecommendedWatcher),
+    Poll(notify::PollWatcher),
+}
+
+impl TlsFileSystemWatcher {
+    fn watch(&mut self, directory: &std::path::Path) -> notify::Result<()> {
+        match self {
+            Self::Recommended(watcher) => watcher.watch(directory, RecursiveMode::NonRecursive),
+            Self::Poll(watcher) => watcher.watch(directory, RecursiveMode::NonRecursive),
+        }
+    }
+}
+
+impl TlsFileWatcher {
+    fn new(
+        tls: &TlsEnableableConfig,
+        watcher_config: &WatcherConfig,
+    ) -> crate::Result<Option<Self>> {
+        if !tls.enabled.unwrap_or(false) {
+            return Ok(None);
+        }
+
+        let configured_paths = [
+            tls.options.crt_file.as_ref(),
+            tls.options.key_file.as_ref(),
+            tls.options.ca_file.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|path| {
+            !path
+                .to_str()
+                .is_some_and(|path| path.contains(PEM_START_MARKER))
+        });
+        let cwd = std::env::current_dir()?;
+        let files = configured_paths
+            .map(|path| {
+                if path.is_absolute() {
+                    path.clone()
+                } else {
+                    cwd.join(path)
+                }
+            })
+            .collect::<HashSet<_>>();
+        if files.is_empty() {
+            return Ok(None);
+        }
+
+        let directories = files
+            .iter()
+            .filter_map(|path| path.parent().map(PathBuf::from))
+            .collect::<HashSet<_>>();
+        let (event_tx, events) = tokio::sync::mpsc::channel(16);
+        let callback_files = files.clone();
+        let callback_directories = directories.clone();
+        let watch_directory_events = matches!(watcher_config, WatcherConfig::PollWatcher(_));
+        let event_handler = move |event: notify::Result<Event>| {
+            let is_relevant = match &event {
+                Ok(event) => is_tls_file_change(
+                    event,
+                    &callback_files,
+                    &callback_directories,
+                    watch_directory_events,
+                ),
+                Err(_) => true,
+            };
+            if is_relevant {
+                // A full queue already contains a file-change notification, so dropping an
+                // additional duplicate still guarantees a reload attempt.
+                let _ = event_tx.try_send(event);
+            }
+        };
+        let mut watcher = match watcher_config {
+            WatcherConfig::RecommendedWatcher => {
+                TlsFileSystemWatcher::Recommended(recommended_watcher(event_handler)?)
+            }
+            WatcherConfig::PollWatcher(interval) => {
+                let poll_config = notify::Config::default()
+                    .with_poll_interval(Duration::from_secs(*interval));
+                TlsFileSystemWatcher::Poll(notify::PollWatcher::new(event_handler, poll_config)?)
+            }
+        };
+        for directory in &directories {
+            watcher.watch(directory)?;
+        }
+
+        Ok(Some(Self {
+            _watcher: watcher,
+            events,
+            files,
+            directories,
+            watch_directory_events,
+        }))
+    }
+
+    fn is_tls_file_change(&self, event: &Event) -> bool {
+        is_tls_file_change(
+            event,
+            &self.files,
+            &self.directories,
+            self.watch_directory_events,
+        )
+    }
+
+    async fn reload_loop(
+        mut self,
+        tls_config: TlsEnableableConfig,
+        reloader: TlsAcceptorReloader,
+    ) -> crate::Result<()> {
+        const DEBOUNCE: Duration = Duration::from_secs(1);
+        const MAX_DEBOUNCE: Duration = Duration::from_secs(5);
+
+        loop {
+            let event = self.events.recv().await.ok_or_else(|| {
+                std::io::Error::other("TLS certificate file watcher stopped unexpectedly")
+            })?;
+            match event {
+                Ok(event) if self.is_tls_file_change(&event) => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    error!(message = "TLS certificate file watcher failed.", %error);
+                }
+            }
+
+            let maximum_deadline = tokio::time::Instant::now() + MAX_DEBOUNCE;
+            let mut quiet_deadline = tokio::time::Instant::now() + DEBOUNCE;
+            loop {
+                match tokio::time::timeout_at(quiet_deadline, self.events.recv()).await {
+                    Err(_) => break,
+                    Ok(None) => {
+                        return Err(std::io::Error::other(
+                            "TLS certificate file watcher stopped unexpectedly",
+                        )
+                        .into());
+                    }
+                    Ok(Some(Ok(event))) if self.is_tls_file_change(&event) => {
+                        quiet_deadline = (tokio::time::Instant::now() + DEBOUNCE)
+                            .min(maximum_deadline);
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(error))) => {
+                        error!(message = "TLS certificate file watcher failed.", %error);
+                    }
+                }
+            }
+
+            match MaybeTlsSettings::from_config(Some(&tls_config), true) {
+                Ok(settings) => {
+                    if let Some(settings) = settings.tls() {
+                        match reloader.reload(settings) {
+                            Ok(()) => info!(message = "Reloaded HTTP server TLS certificates."),
+                            Err(error) => error!(
+                                message = "Failed to reload HTTP server TLS certificates; keeping the active acceptor.",
+                                %error,
+                            ),
+                        }
+                    }
+                }
+                Err(error) => error!(
+                    message = "Failed to load updated HTTP server TLS certificates; keeping the active acceptor.",
+                    %error,
+                ),
+            }
+        }
+    }
+}
+
+fn is_tls_file_change(
+    event: &Event,
+    files: &HashSet<PathBuf>,
+    directories: &HashSet<PathBuf>,
+    watch_directory_events: bool,
+) -> bool {
+    !matches!(event.kind, EventKind::Access(_))
+        && event.paths.iter().any(|path| {
+            files.contains(path)
+                || (watch_directory_events && directories.contains(path))
+                || (path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("..data"))
+                    && path
+                        .parent()
+                        .is_some_and(|directory| directories.contains(directory)))
+        })
 }
 
 #[derive(Clone)]
@@ -497,8 +731,7 @@ impl HttpSource for SimpleHttpSource {
 
 #[cfg(test)]
 mod tests {
-    use crate::http::KeepaliveConfig;
-    use std::{io::Write, net::SocketAddr, str::FromStr};
+    use std::{collections::HashSet, io::Write, net::SocketAddr, str::FromStr};
 
     use flate2::{
         Compression,
@@ -520,20 +753,21 @@ mod tests {
             owned_value_path, path,
         },
         schema::Definition,
-        tls::{MaybeTlsSettings, TlsEnableableConfig, TlsError},
+        tls::{MaybeTlsSettings, PEM_START_MARKER, TlsEnableableConfig, TlsError},
     };
     use vrl::{
         path::ValuePath as _,
         value::{Kind, ObjectMap, kind::Collection},
     };
 
-    use super::{SimpleHttpConfig, remove_duplicates};
+    use super::{SimpleHttpConfig, TlsFileWatcher, WatcherConfig, remove_duplicates};
     use crate::{
         SourceSender,
         common::http::server_auth::HttpServerAuthConfig,
         components::validation::prelude::*,
         config::{SourceConfig, SourceContext, log_schema},
         event::{Event, EventStatus, Value},
+        http::KeepaliveConfig,
         sources::http_server::HttpMethod,
         test_util::{
             addr::next_addr,
@@ -1724,6 +1958,51 @@ mod tests {
         assert!(
             matches!(error.downcast_ref(), Some(TlsError::ReloaderWithoutTls)),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn tls_file_watcher_tracks_certificate_key_and_ca_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let directory = temp_dir.path().to_path_buf();
+        let mut tls = TlsEnableableConfig::test_config();
+        tls.options.crt_file = Some(directory.join("http-server.crt"));
+        tls.options.key_file = Some(directory.join("http-server.key"));
+        tls.options.ca_file = Some(directory.join("http-server.ca"));
+
+        let watcher = TlsFileWatcher::new(&tls, &WatcherConfig::RecommendedWatcher)
+            .unwrap()
+            .expect("file-backed TLS should have a watcher");
+
+        assert_eq!(watcher.files.len(), 3);
+        assert_eq!(watcher.directories, HashSet::from([directory]));
+    }
+
+    #[test]
+    fn tls_file_watcher_supports_poll_mode() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut tls = TlsEnableableConfig::test_config();
+        tls.options.crt_file = Some(temp_dir.path().join("http-server.crt"));
+        tls.options.key_file = Some(temp_dir.path().join("http-server.key"));
+
+        let watcher = TlsFileWatcher::new(&tls, &WatcherConfig::PollWatcher(1))
+            .unwrap()
+            .expect("file-backed TLS should have a watcher");
+
+        assert_eq!(watcher.files.len(), 2);
+    }
+
+    #[test]
+    fn tls_file_watcher_skips_inline_pem_material() {
+        let mut tls = TlsEnableableConfig::test_config();
+        tls.options.crt_file = Some(PEM_START_MARKER.into());
+        tls.options.key_file = Some(PEM_START_MARKER.into());
+        tls.options.ca_file = Some(PEM_START_MARKER.into());
+
+        assert!(
+            TlsFileWatcher::new(&tls, &WatcherConfig::RecommendedWatcher)
+                .unwrap()
+                .is_none()
         );
     }
 
