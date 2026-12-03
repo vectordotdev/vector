@@ -2888,6 +2888,7 @@ where
         match watcher.check_for_new_data().await {
             Ok(true) => {
                 if !watcher.path_has_tracked_identity().await {
+                    watcher.invalidate_idle_bookkeeping();
                     watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
                     return;
                 }
@@ -3067,6 +3068,7 @@ where
             match watcher.check_for_new_data().await {
                 Ok(true) => {
                     if !watcher.path_has_tracked_identity().await {
+                        watcher.invalidate_idle_bookkeeping();
                         watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
                         continue;
                     }
@@ -5033,6 +5035,114 @@ mod tests {
                 .expect("the appended line must remain readable")
                 .bytes,
             b"second"[..]
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_identity_probe_failures_retry_in_polling_and_timer_paths() {
+        async fn exercise(timer_recheck: bool) {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("app.log");
+            let archive = directory.path().join("app.log.1");
+            std::fs::write(&path, b"original\n").unwrap();
+
+            let paths_provider = crate::paths_provider::Glob::new(
+                &[directory.path().join("*.log")],
+                &[],
+                glob::MatchOptions::default(),
+                NoopEmitter,
+            )
+            .unwrap();
+            let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+            server.remove_after = Some(Duration::ZERO);
+
+            let mut watcher = FileWatcher::new(
+                path.clone(),
+                ReadFrom::Beginning,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(watcher.read_line().await.unwrap().raw_line.is_some());
+            watcher.deactivate().await;
+            let file_id = FileFingerprint::DevInode(0, 0);
+            let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+            std::fs::rename(&path, &archive).unwrap();
+            std::fs::write(&path, b"new-data-xxxx\n").unwrap();
+            let replacement_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+            let mut lines = Vec::new();
+            if timer_recheck {
+                server
+                    .remove_idle_watchers_due(&mut readers, &mut lines)
+                    .await;
+            } else {
+                server
+                    .poll_idle_watchers(&mut readers, &mut lines, &NotifyWakeup::default())
+                    .await;
+            }
+            assert!(readers.get(&file_id).unwrap().is_idle());
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::rename(&archive, &path).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, b"tail\n"))
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(replacement_mtime))
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                replacement_mtime,
+                "the retry must be required even when size and mtime match the failed probe"
+            );
+            tokio::time::sleep(IDLE_REMOVAL_RETRY_INTERVAL).await;
+
+            if timer_recheck {
+                server
+                    .remove_idle_watchers_due(&mut readers, &mut lines)
+                    .await;
+            } else {
+                server
+                    .poll_idle_watchers(&mut readers, &mut lines, &NotifyWakeup::default())
+                    .await;
+            }
+
+            let watcher = readers.get_mut(&file_id).unwrap();
+            assert!(
+                watcher.is_active(),
+                "the original reader must retry (timer_recheck={timer_recheck})"
+            );
+            assert_eq!(
+                watcher
+                    .read_line()
+                    .await
+                    .unwrap()
+                    .raw_line
+                    .expect("the append must remain readable")
+                    .bytes,
+                b"tail"[..]
+            );
+        }
+
+        let polling_result = tokio::spawn(exercise(false)).await;
+        let timer_result = tokio::spawn(exercise(true)).await;
+        assert!(
+            polling_result.is_ok(),
+            "idle polling must retry after an identity-probe failure"
+        );
+        assert!(
+            timer_result.is_ok(),
+            "timer rechecks must retry after an identity-probe failure"
         );
     }
 
