@@ -2741,6 +2741,10 @@ where
         }
         match watcher.check_for_new_data().await {
             Ok(true) => {
+                if watcher.path_is_outside_glob() && !watcher.path_has_tracked_identity().await {
+                    watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
+                    return;
+                }
                 if let Err(error) = watcher.reactivate().await {
                     self.emitter.emit_file_watch_error(&watcher.path, error);
                     // The failed reactivation must be retried, not treated as an unchanged file
@@ -4626,6 +4630,58 @@ mod tests {
                 .bytes,
             b"second"[..]
         );
+    }
+
+    #[tokio::test]
+    async fn timer_recheck_does_not_reactivate_an_outside_glob_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&path, b"original\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut file_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        file_server.remove_after = Some(Duration::ZERO);
+
+        let mut watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            true,
+        )
+        .await
+        .unwrap();
+        while watcher.read_line().await.unwrap().raw_line.is_some() {}
+        watcher.deactivate().await;
+        std::fs::rename(&path, &archive).unwrap();
+        watcher
+            .update_path_if_same_identity(archive.clone())
+            .await
+            .unwrap();
+        watcher.mark_path_outside_glob();
+
+        let file_id = FileFingerprint::DevInode(0, 0);
+        let mut fp_map = ReaderRegistry::from([(file_id, watcher)]);
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::write(&archive, b"excluded replacement\n").unwrap();
+
+        let mut lines = Vec::new();
+        file_server
+            .remove_idle_watchers_due(&mut fp_map, &mut lines)
+            .await;
+
+        let watcher = fp_map.get(&file_id).unwrap();
+        assert!(watcher.is_idle());
+        assert!(!watcher.dead());
+        assert!(lines.is_empty());
     }
 
     #[tokio::test]
