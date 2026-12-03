@@ -139,7 +139,7 @@ const fn default_shards() -> NonZeroUsize {
 impl TransformConfig for ReduceConfig {
     async fn build(&self, context: &TransformContext) -> crate::Result<Transform> {
         let reduce = Reduce::new(self, &context.enrichment_tables, &context.metrics_storage)?;
-        Ok(if self.shards.get() > 1 && !self.group_by.is_empty() {
+        Ok(if self.shards.get() > 1 && reduce.has_group_by() {
             Transform::event_task(ShardedReduce::new(reduce, self.shards))
         } else {
             Transform::event_task(reduce)

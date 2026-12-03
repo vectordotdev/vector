@@ -216,6 +216,11 @@ impl Reduce {
         })
     }
 
+    /// Whether at least one `group_by` path parsed. Without one, every event is in the same group.
+    pub(crate) const fn has_group_by(&self) -> bool {
+        !self.group_by.is_empty()
+    }
+
     fn flush_into(&mut self, emitter: &mut Emitter<Event>) {
         let mut flush_discriminants = Vec::new();
         let now = Instant::now();
@@ -463,7 +468,8 @@ async fn route(
 
     while let Some(Ok((shard, batch))) = batches.next().await {
         // Fails if the shard is gone: it panicked, or the output stream was dropped. Returning
-        // ends every shard's input, so the other shards drain and finish.
+        // only stops routing: on a panic, `join_all` resumes it in the transform, which drops the
+        // `JoinSet` and aborts the other tasks.
         if shard_senders[shard].send(batch).await.is_err() {
             return;
         }
