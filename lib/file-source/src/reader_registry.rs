@@ -180,20 +180,40 @@ impl ReaderRegistry {
 
     /// The reader still draining the file at `identity`, if one is.
     ///
-    /// Read from each watcher rather than from an index keyed by identity: a retired reader is read
-    /// by the ordinary loop, and `reactivate` reassigns its identity, so an index built at
-    /// retirement can name a file the reader has since left. Retired readers are few -- one per
-    /// rotation still draining -- and the caller only asks when there is at least one.
+    /// Read from retired watchers rather than from an index keyed by identity: `reactivate` can
+    /// reassign a reader's identity after retirement. Their registry positions preserve age order.
     ///
     /// The oldest is returned when several share an identity, so a chain of rotations over one inode
     /// is drained in the order it happened.
     pub(crate) fn retired_with_identity(&self, identity: FileIdentity) -> Option<ReaderId> {
-        self.readers
+        self.retired_with_identity_visiting(identity, || {})
+    }
+
+    fn retired_with_identity_visiting(
+        &self,
+        identity: FileIdentity,
+        mut visit: impl FnMut(),
+    ) -> Option<ReaderId> {
+        self.retired
             .iter()
-            .find(|(id, reader)| {
-                self.retired.contains(id) && reader.watcher.identity() == Some(identity)
+            .filter_map(|id| {
+                visit();
+                let position = self.readers.get_index_of(id)?;
+                let reader = self.readers.get(id)?;
+                (reader.watcher.identity() == Some(identity)).then_some((position, *id))
             })
-            .map(|(id, _)| *id)
+            .min_by_key(|(position, _)| *position)
+            .map(|(_, id)| id)
+    }
+
+    #[cfg(test)]
+    fn retired_with_identity_and_visits(
+        &self,
+        identity: FileIdentity,
+    ) -> (Option<ReaderId>, usize) {
+        let mut visits = 0;
+        let reader = self.retired_with_identity_visiting(identity, || visits += 1);
+        (reader, visits)
     }
 
     /// With oldest-first scheduling, a retired reader cannot bypass an earlier active reader,
@@ -350,6 +370,40 @@ mod tests {
         registry.retain(|_, _| false);
         assert_eq!(registry.retired_with_identity(identity), None);
         assert!(!registry.has_retired_identities());
+    }
+
+    #[tokio::test]
+    async fn retired_identity_lookup_visits_only_retired_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"header\n").unwrap();
+        let mut registry = ReaderRegistry::new();
+        let mut retired_readers = Vec::new();
+        for index in 0..64 {
+            let key = FileFingerprint::FirstLinesChecksum(index);
+            let watcher = FileWatcher::new(
+                path.clone(),
+                ReadFrom::Beginning,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+            .await
+            .unwrap();
+            registry.insert(key, watcher);
+            if index >= 62 {
+                retired_readers.push((key, registry.reader_id(&key).unwrap()));
+            }
+        }
+        for (key, _) in retired_readers.iter().rev() {
+            assert!(registry.retire(*key));
+        }
+
+        let identity = crate::file_watcher::path_identity(&path).await.unwrap();
+        let (found, visits) = registry.retired_with_identity_and_visits(identity);
+        assert_eq!(found, Some(retired_readers[0].1));
+        assert_eq!(visits, 2);
     }
 
     /// Review finding: `insert` displaces the reader holding a fingerprint, and a rotation whose
