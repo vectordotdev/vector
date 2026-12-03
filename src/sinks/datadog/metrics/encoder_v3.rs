@@ -24,7 +24,7 @@ use super::{
     config::DatadogMetricsEndpoint,
     encoder::{
         EncoderError, FinishError, MetricEncodeError, ORIGIN_CATEGORY_VALUE, ORIGIN_PRODUCT_VALUE,
-        SeriesTags, generate_origin_metadata, series_interval, split_series_tags,
+        SeriesTags, generate_origin_metadata, split_series_tags,
     },
 };
 use crate::common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX;
@@ -208,7 +208,7 @@ fn encode_metric_to_v3(
 ) -> Result<(), EncoderError> {
     // Mirrors V2's `series_to_proto_message`: a Counter with an interval is sent as a
     // per-second-scaled Rate, not a raw Count.
-    let maybe_interval = series_interval(metric);
+    let maybe_interval = metric.interval_ms().map(|i| (i.get() / 1000).max(1));
 
     let metric_type = match metric.value() {
         MetricValue::Counter { .. } if maybe_interval.is_some() => V3MetricType::Rate,
@@ -287,9 +287,9 @@ fn encode_metric_to_v3(
     }
 
     // Interval — matches V2, which always stamps the interval field on the message
-    // when an interval is present, even though only Rate uses it to scale the value.
+    // (`interval: maybe_interval.unwrap_or(0)`), even though only Rate uses it to scale the value.
     if let Some(interval) = maybe_interval {
-        builder.set_interval(interval.whole_secs.into());
+        builder.set_interval(interval.into());
     }
 
     if let Some(unit) = event_metadata.datadog_metric_unit() {
@@ -302,7 +302,7 @@ fn encode_metric_to_v3(
     match metric.value() {
         MetricValue::Counter { value } => {
             let value = match maybe_interval {
-                Some(interval) => *value / interval.exact_secs,
+                Some(interval) => *value / f64::from(interval),
                 None => *value,
             };
             builder.add_point(timestamp, value);
@@ -552,22 +552,42 @@ mod tests {
     }
 
     #[test]
-    fn v3_counter_with_sub_second_interval_scales_by_exact_seconds() {
-        let encode = |value: f64, interval_ms: u32| {
-            let mut enc = DatadogMetricsV3Encoder::new(
-                DatadogMetricsEndpoint::Series(SeriesApiVersion::V3),
-                None,
-            );
-            let metric = counter("rate.counter", value)
-                .with_timestamp(DateTime::from_timestamp(1_700_000_000, 0))
-                .with_interval_ms(NonZeroU32::new(interval_ms));
-            enc.try_encode(metric).unwrap();
-            enc.finish().unwrap().0.into_payload()
-        };
+    fn v3_counter_with_interval_round_trips_the_count() {
+        for (count, interval_ms, expected_interval) in
+            [(3.0, 500, 1), (3.0, 1_500, 1), (40.0, 10_001, 10)]
+        {
+            let metric =
+                counter("rate.counter", count).with_interval_ms(NonZeroU32::new(interval_ms));
+            let mut writer = V3Writer::new();
+            encode_metric_to_v3(
+                &mut writer,
+                &metric,
+                &None,
+                log_schema(),
+                *ORIGIN_PRODUCT_VALUE,
+            )
+            .unwrap();
+            let data = MetricData::decode(writer.finalize().unwrap().payload.as_slice()).unwrap();
 
-        // Both are a rate of 1/s with a wire interval of 1 second.
-        assert_eq!(encode(0.5, 500), encode(1.0, 1_000));
-        assert_ne!(encode(1.0, 500), encode(1.0, 1_000));
+            assert_eq!(
+                data.intervals,
+                [expected_interval],
+                "interval_ms = {interval_ms}"
+            );
+            let value = data
+                .vals_float64
+                .first()
+                .copied()
+                .or_else(|| data.vals_float32.first().map(|v| f64::from(*v)))
+                .or_else(|| {
+                    data.vals_sint64
+                        .first()
+                        .map(|v| f64::from(i32::try_from(*v).unwrap()))
+                })
+                .expect("one point");
+            let interval = f64::from(u32::try_from(expected_interval).unwrap());
+            assert_eq!(value * interval, count, "interval_ms = {interval_ms}");
+        }
     }
 
     #[test]

@@ -2239,8 +2239,49 @@ async fn set_interval_ms_slow_start_does_not_backdate_windows() {
     );
 }
 
+#[tokio::test]
+async fn set_interval_ms_backpressure_does_not_backdate_windows() {
+    use crate::transforms::TaskTransform;
+
+    let agg = Aggregate::new(&with_set_interval_ms(system_time_config(
+        AggregationMode::Auto,
+    )))
+    .unwrap();
+    let (tx, rx) = mpsc::channel(10);
+    let mut out = Box::new(agg).transform(Box::pin(ReceiverStream::new(rx)));
+    let counter = || {
+        make_metric(
+            "counter_a",
+            MetricKind::Incremental,
+            MetricValue::Counter { value: 1.0 },
+        )
+    };
+    tx.send(counter()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), out.next())
+        .await
+        .expect("a flush within the timeout")
+        .expect("an aggregated metric");
+
+    // Downstream stops polling for several intervals, so ticks are overdue when it resumes.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let sent = Utc::now();
+    tx.send(counter()).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), out.next())
+        .await
+        .expect("a flush within the timeout")
+        .expect("an aggregated metric");
+    let received = Utc::now();
+
+    let window_start = event.as_metric().timestamp().expect("the window start");
+    assert!(window_start <= received, "window start is in the future");
+    assert!(
+        window_start >= sent - chrono::Duration::milliseconds(1_000),
+        "window start is {} ms before the metric was sent",
+        (sent - window_start).num_milliseconds()
+    );
+}
 #[test]
-fn set_interval_ms_gives_untimestamped_metrics_their_window_start() {
+fn set_interval_ms_gives_flushed_metrics_their_window_start() {
     let untimestamped = || {
         make_metric(
             "counter_a",
@@ -2278,22 +2319,32 @@ fn set_interval_ms_gives_untimestamped_metrics_their_window_start() {
     let out = flush_final(&mut agg);
     assert_eq!(timestamp_of(&out[0]), Some(first + one_second * 3));
 
-    // A metric that already has a timestamp keeps it.
+    // Timestamped input also gets the window start, so two windows whose samples share a
+    // second still land in different seconds.
     let sample_ts = Utc.timestamp_opt(1_600_000_000, 0).single().unwrap();
-    agg.record(make_metric_with_timestamp(
-        "counter_a",
-        MetricKind::Incremental,
-        MetricValue::Counter { value: 1.0 },
-        sample_ts,
-    ));
+    let timestamped = || {
+        make_metric_with_timestamp(
+            "counter_a",
+            MetricKind::Incremental,
+            MetricValue::Counter { value: 1.0 },
+            sample_ts,
+        )
+    };
+    agg.record(timestamped());
     let out = flush(&mut agg);
-    assert_eq!(timestamp_of(&out[0]), Some(sample_ts));
+    assert_eq!(timestamp_of(&out[0]), Some(first + one_second * 4));
+    agg.record(timestamped());
+    let out = flush(&mut agg);
+    assert_eq!(timestamp_of(&out[0]), Some(first + one_second * 5));
 
-    // Flag off: untimestamped output stays untimestamped.
+    // Flag off: timestamps are not changed.
     let mut agg = Aggregate::new(&system_time_config(AggregationMode::Auto)).unwrap();
     agg.record(untimestamped());
     let out = flush(&mut agg);
     assert_eq!(timestamp_of(&out[0]), None);
+    agg.record(timestamped());
+    let out = flush(&mut agg);
+    assert_eq!(timestamp_of(&out[0]), Some(sample_ts));
 }
 
 #[test]

@@ -573,27 +573,6 @@ fn sketch_to_proto_message(
     })
 }
 
-/// A metric's interval, in the two forms the series wire formats need.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SeriesInterval {
-    /// Whole seconds for the wire `interval` field, rounded to the nearest second and at least 1.
-    pub(super) whole_secs: u32,
-    /// Exact seconds, used to scale a rate's value to per-second.
-    pub(super) exact_secs: f64,
-}
-
-/// Converts a metric's millisecond `interval_ms`, if any, into a [`SeriesInterval`].
-pub(super) fn series_interval(metric: &Metric) -> Option<SeriesInterval> {
-    metric.interval_ms().map(|interval_ms| {
-        let ms = interval_ms.get();
-        let rounded_secs = ms / 1000 + u32::from(ms % 1000 >= 500);
-        SeriesInterval {
-            whole_secs: rounded_secs.max(1),
-            exact_secs: f64::from(ms) / 1000.0,
-        }
-    })
-}
-
 /// A metric's tags, split into the three pieces the series wire formats send separately.
 pub(super) struct SeriesTags {
     /// Remaining tags, encoded as sorted `key:value` (or bare `key`) strings.
@@ -699,7 +678,8 @@ fn series_to_proto_message(
 
     let timestamp = encode_timestamp(metric.timestamp());
 
-    let maybe_interval = series_interval(metric);
+    // our internal representation is in milliseconds but the expected output is in seconds
+    let maybe_interval = metric.interval_ms().map(|i| (i.get() / 1000).max(1));
 
     let (points, metric_type) = match metric.value() {
         MetricValue::Counter { value } => {
@@ -707,7 +687,7 @@ fn series_to_proto_message(
                 // When an interval is defined, it implies the value should be in a per-second form,
                 // so we need to get back to seconds from our milliseconds-based interval, and then
                 // divide our value by that amount as well.
-                let value = *value / interval.exact_secs;
+                let value = *value / f64::from(interval);
                 (
                     vec![ddmetric_proto::metric_payload::MetricPoint { value, timestamp }],
                     ddmetric_proto::metric_payload::MetricType::Rate,
@@ -757,7 +737,7 @@ fn series_to_proto_message(
             .unwrap_or_default()
             .to_string(),
         source_type_name,
-        interval: maybe_interval.map_or(0, |interval| i64::from(interval.whole_secs)),
+        interval: i64::from(maybe_interval.unwrap_or(0)),
         metadata,
     })
 }
@@ -940,10 +920,9 @@ mod tests {
     };
 
     use super::{
-        DatadogMetricsEncoder, EncoderError, SeriesInterval, ddmetric_proto,
-        encode_proto_key_and_message, encode_tag_pairs, encode_timestamp,
-        get_sketch_payload_sketches_field_number, max_compressed_size, series_interval,
-        series_to_proto_message, sketch_to_proto_message,
+        DatadogMetricsEncoder, EncoderError, ddmetric_proto, encode_proto_key_and_message,
+        encode_tag_pairs, encode_timestamp, get_sketch_payload_sketches_field_number,
+        max_compressed_size, series_to_proto_message, sketch_to_proto_message,
     };
     use crate::sinks::{
         datadog::metrics::{
@@ -1312,38 +1291,19 @@ mod tests {
         }
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
     #[test]
-    fn series_interval_rounds_wire_field_and_keeps_exact_seconds() {
-        let cases = [
-            (1, 1, 0.001),
-            (500, 1, 0.5),
-            (1_000, 1, 1.0),
-            (1_499, 1, 1.499),
-            (1_500, 2, 1.5),
-            (10_000, 10, 10.0),
-            (u32::MAX, 4_294_967, 4_294_967.295),
-        ];
-        for (interval_ms, whole_secs, exact_secs) in cases {
-            let metric = get_simple_rate_counter(1.0, interval_ms);
-            assert_eq!(
-                series_interval(&metric),
-                Some(SeriesInterval {
-                    whole_secs,
-                    exact_secs
-                }),
-                "interval_ms = {interval_ms}"
-            );
-        }
-        assert_eq!(series_interval(&get_simple_counter()), None);
-    }
-
-    #[test]
-    fn encode_counter_with_fractional_second_interval_as_rate() {
-        for (value, interval_ms, expected_value, expected_interval) in
-            [(10.0, 500, 20.0, 1), (3.0, 1_500, 2.0, 2)]
-        {
+    fn encode_counter_with_interval_round_trips_the_count() {
+        // The `datadog_agent` source rebuilds the count as `value * interval`.
+        for (count, interval_ms, expected_interval) in [
+            (3.0, 500, 1),
+            (3.0, 1_000, 1),
+            (3.0, 1_500, 1),
+            (40.0, 10_000, 10),
+            (40.0, 10_001, 10),
+        ] {
             let series_proto = series_to_proto_message(
-                &get_simple_rate_counter(value, interval_ms),
+                &get_simple_rate_counter(count, interval_ms),
                 &None,
                 log_schema(),
                 DEFAULT_DD_ORIGIN_PRODUCT_VALUE,
@@ -1354,15 +1314,15 @@ mod tests {
                 series_proto.interval, expected_interval,
                 "interval_ms = {interval_ms}"
             );
-            assert_eq!(series_proto.points.len(), 1);
+            let interval = f64::from(i32::try_from(series_proto.interval).unwrap());
             assert_eq!(
-                series_proto.points[0].value, expected_value,
+                series_proto.points[0].value * interval,
+                count,
                 "interval_ms = {interval_ms}"
             );
         }
     }
 
-    // https://github.com/vectordotdev/vector/issues/23659
     #[test]
     fn encode_non_rate_metric_with_interval() {
         // It is possible that the Agent sends Gauges with an interval set. This

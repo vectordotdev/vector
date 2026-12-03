@@ -404,9 +404,10 @@ impl Aggregate {
     /// Overwrites `interval_ms` on flushed incremental metrics with the flush interval, so a
     /// counter aggregated over the window can be read as a rate over that window.
     ///
-    /// Metrics without a timestamp get the window start. Otherwise a sink that stamps them with
-    /// its send time can give two windows the same timestamp and combine them, so the rate is
-    /// overstated. Windows advance by exactly the interval, so their starts never share a second.
+    /// In system-time mode the metrics also get the window start as their timestamp. Otherwise
+    /// two windows can carry timestamps in the same second, and a sink that combines points per
+    /// second overstates the rate. Windows advance by exactly the interval, so their starts never
+    /// share a second. Event-time buckets keep their timestamps.
     fn set_output_interval(&mut self, flushed: &mut [Event]) {
         let Some(interval_ms) = self.output_interval_ms else {
             return;
@@ -416,12 +417,15 @@ impl Aggregate {
             .next_window_start
             .get_or_insert_with(|| Utc::now() - interval);
         self.next_window_start = Some(window_start + interval);
+        let stamp_window_start = !self.config.is_event_time();
         for event in flushed {
             let metric = event.as_mut_metric();
             if metric.kind() == MetricKind::Incremental {
                 let time = &mut metric.data_mut().time;
                 time.interval_ms = Some(interval_ms);
-                time.timestamp.get_or_insert(window_start);
+                if stamp_window_start {
+                    time.timestamp = Some(window_start);
+                }
             }
         }
     }
@@ -536,6 +540,9 @@ impl TaskTransform<Event> for Aggregate {
             let mut done = false;
             while !done {
                 tokio::select! {
+                    // Overdue ticks run before new input, so new input never lands in an old window.
+                    biased;
+
                     _ = flush_stream.tick() => {
                         self.flush_into(&mut output);
                     },

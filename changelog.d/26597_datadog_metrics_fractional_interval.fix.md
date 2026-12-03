@@ -1,6 +1,5 @@
-The `datadog_metrics` sink now converts a counter's `interval_ms` to seconds without integer
-division. Counters with an interval under one second were sent as rates with infinite or `NaN`
-values, and intervals that are not whole seconds overstated the rate. The rate value now uses
-the exact interval, and the interval field is rounded to the nearest whole second (at least 1).
+The `datadog_metrics` sink no longer sends counters with an interval under one second as rates
+with infinite or `NaN` values. Such intervals are now sent as one second, and the value is scaled
+by the same interval, so the count is kept. Intervals of one second or more are not changed.
 
 authors: gremlinops
