@@ -88,7 +88,8 @@ fn combine_trace_id(high: u64, low: u64) -> u128 {
 struct ExpectedOccurrence {
     normalized: Vec<u8>,
     /// Legacy pre-RFC sinks leave untagged child spans without `_dd.p.tid`.
-    legacy_untagged: Option<(SpanKey, Vec<u8>)>,
+    /// Matched at the expected key with its high 64 bits cleared.
+    legacy_untagged: Option<Vec<u8>>,
 }
 
 /// Every expected span with its occurrences, resolving chunk-scoped 128-bit trace IDs and
@@ -115,7 +116,7 @@ fn input_spans(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOccur
                 TidTag::Invalid => continue,
                 TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
                 TidTag::Absent => match tagged_by_low.get(&span.trace_id) {
-                    Some(ids) if ids.len() == 1 => *ids.iter().next().expect("len == 1"),
+                    Some(ids) if ids.len() == 1 => *ids.first().expect("len == 1"),
                     Some(_) => continue,
                     None => u128::from(span.trace_id),
                 },
@@ -132,12 +133,8 @@ fn input_spans(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOccur
             } else {
                 normalized.meta.remove(TRACE_ID_HIGH_TAG);
             }
-            let legacy_untagged = (tag == TidTag::Absent && high != 0).then(|| {
-                (
-                    (u128::from(span.trace_id), span.span_id),
-                    span.encode_to_vec(),
-                )
-            });
+            let legacy_untagged =
+                (tag == TidTag::Absent && high != 0).then(|| span.encode_to_vec());
             spans
                 .entry((combined, normalized.span_id))
                 .or_default()
@@ -208,15 +205,12 @@ fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
             if matched_normalized {
                 continue;
             }
-            let matched_legacy =
-                occurrence
-                    .legacy_untagged
-                    .as_ref()
-                    .is_some_and(|(legacy_key, legacy_bytes)| {
-                        actual_by_key
-                            .get_mut(legacy_key)
-                            .is_some_and(|actual| take_matching_occurrence(actual, legacy_bytes))
-                    });
+            let legacy_key = (key.0 & u128::from(u64::MAX), key.1);
+            let matched_legacy = occurrence.legacy_untagged.as_ref().is_some_and(|legacy| {
+                actual_by_key
+                    .get_mut(&legacy_key)
+                    .is_some_and(|actual| take_matching_occurrence(actual, legacy))
+            });
             if !matched_legacy {
                 unmatched_expected
                     .entry(key)
@@ -321,7 +315,8 @@ impl Coverage {
                     }
                     coverage.error_spans +=
                         usize::from(span.error != 0 && span.meta.contains_key("error.message"));
-                    coverage.trace_id_high_tags += usize::from(span.meta.contains_key("_dd.p.tid"));
+                    coverage.trace_id_high_tags +=
+                        usize::from(span.meta.contains_key(TRACE_ID_HIGH_TAG));
                     coverage.span_links += span.span_links.len();
                     coverage.span_events += span.span_events.len();
                 }
@@ -431,7 +426,7 @@ fn validate_captures(
         ));
     }
     let result = if failures.is_empty() {
-        "PASS: every span reached the output exactly once, unchanged.".to_string()
+        "PASS: every span reached the output exactly once, unchanged apart from _dd.p.tid normalization.".to_string()
     } else {
         failures.join("\n")
     };
@@ -511,7 +506,7 @@ mod tests {
             let mut root = span("frontend", trace_id, 1, 0);
             root.resource = CHECKOUT_RESOURCE.into();
             root.meta
-                .insert("_dd.p.tid".into(), "6a1b2c3d00000000".into());
+                .insert(TRACE_ID_HIGH_TAG.into(), "6a1b2c3d00000000".into());
             root.span_links.push(SpanLink::default());
             let mut failed = span("frontend-cache", trace_id, 2, 1);
             failed.error = 1;

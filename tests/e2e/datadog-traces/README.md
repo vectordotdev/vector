@@ -22,7 +22,7 @@ flowchart TB
         input["fakeintake-agent<br/>input payloads"]
         output["fakeintake-vector<br/>output payloads"]
         coverage["Input must be rich enough<br/><br/>Every tracer, service and trace shape<br/>the test requires must appear"]
-        preservation["Every span must come out<br/>unchanged, exactly once<br/><br/>Only Agent payload, tracer payload<br/>and chunk grouping may differ"]
+        preservation["Every span must come out exactly once,<br/>unchanged apart from _dd.p.tid normalization<br/><br/>Only Agent payload, tracer payload<br/>and chunk grouping may differ"]
     end
     input --> coverage
     input --> preservation
@@ -72,9 +72,12 @@ The [Rust test](../datadog/traces/mod.rs) verifies:
   priorities 1 and 2, roots, cross-service parents, a trace spread across tracer
   payloads, multi-service chunks, several chunks in one tracer payload, error spans with
   `error.message`, `_dd.p.tid` (128-bit trace IDs), native span links and span events.
-- Preservation: every span reaches the output exactly once and byte-for-byte unchanged.
-  Missing, extra, duplicate and changed spans fail. Only the grouping into Agent, tracer
-  payloads and chunks may differ.
+- Preservation: every span reaches the output exactly once and otherwise byte-for-byte
+  unchanged, apart from RFC 25329 `_dd.p.tid` normalization. A span with nonzero high
+  trace ID bits may carry the canonical lowercase 16-digit tag, including one inherited
+  from a tagged sibling in its chunk. Empty or all-zero tags are removed, and spans with
+  an invalid tag or ambiguous siblings are dropped. Missing, extra, duplicate and changed
+  spans fail. Only the grouping into Agent, tracer payloads and chunks may differ.
 
 Results are written to the `datadog_traces_evidence` volume: `summary.md`,
 `coverage.json`, `differences.txt` and the decoded `input.txt` and `output.txt`. CI does
