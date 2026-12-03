@@ -42,12 +42,15 @@ pub struct SimpleHttpConfig {
     /// It _must_ include a port. This is mutually exclusive with `socket`.
     #[configurable(metadata(docs::examples = "0.0.0.0:80"))]
     #[configurable(metadata(docs::examples = "localhost:80"))]
+    #[configurable(required_one_of = "listener")]
     #[serde(default)]
     address: Option<SocketAddr>,
 
     /// Unix domain socket to listen for connections on.
     ///
-    /// This is mutually exclusive with `address`.
+    /// This is mutually exclusive with `address`. The `tls` and `keepalive` options are not
+    /// supported when listening on a Unix socket.
+    #[configurable(required_one_of = "listener")]
     #[serde(default)]
     socket: Option<UnixSocketConfig>,
 
@@ -411,7 +414,7 @@ impl SourceConfig for SimpleHttpConfig {
         match (&self.address, &self.socket) {
             (Some(address), None) => vec![Resource::tcp(*address)],
             (None, Some(socket)) => vec![Resource::unix_socket(socket.path.clone())],
-            (None, None) => vec![Resource::tcp(default_address())],
+            // Rejected by `validate_address` when the source is built.
             _ => vec![],
         }
     }
@@ -839,6 +842,48 @@ mod tests {
 
         drop(trigger_shutdown);
         handle.await.unwrap();
+        assert!(!socket_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_removed_when_source_is_dropped() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let socket_path = tempdir.path().join("http-server.sock");
+        let (sender, _recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
+        // Keep the shutdown trigger alive so the source only stops by being dropped, as when the
+        // topology force-stops it during a reload.
+        let (_trigger_shutdown, shutdown, _) = crate::shutdown::ShutdownSignal::new_wired();
+        let mut context = SourceContext::new_test(sender, None);
+        context.shutdown = shutdown;
+
+        let source = SimpleHttpConfig {
+            address: None,
+            socket: Some(UnixSocketConfig {
+                path: socket_path.clone(),
+                file_mode: None,
+                file_uid: None,
+                file_gid: None,
+            }),
+            ..Default::default()
+        }
+        .build(context)
+        .await
+        .unwrap();
+
+        let handle = tokio::spawn(source);
+
+        crate::test_util::wait_for({
+            let path = socket_path.clone();
+            move || {
+                let path = path.clone();
+                async move { path.exists() }
+            }
+        })
+        .await;
+
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
         assert!(!socket_path.exists());
     }
 

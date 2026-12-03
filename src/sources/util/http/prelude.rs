@@ -207,6 +207,13 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
         }
         #[cfg(all(
             unix,
+            not(any(feature = "sources-socket", feature = "sources-utils-net-unix"))
+        ))]
+        if socket.is_some() {
+            return Err("Unix socket support is not enabled in this build.".into());
+        }
+        #[cfg(all(
+            unix,
             any(feature = "sources-socket", feature = "sources-utils-net-unix")
         ))]
         let socket = socket.cloned();
@@ -398,7 +405,11 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
 
                     info!(message = "Building HTTP server.", path = %path.display());
 
-                    let server_result = serve(
+                    // Removes the socket file even if the topology drops this future before
+                    // `serve` finishes draining connections.
+                    let _socket_file = SocketFileGuard(&path);
+
+                    serve(
                         UnixListenerStream::new(listener),
                         cx.shutdown.map(|_| ()),
                         move |_conn| {
@@ -407,13 +418,8 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                                 .service(warp::service(routes.clone()))
                         },
                     )
-                    .await;
-
-                    if let Err(error) = remove_file(&path) {
-                        emit(UnixSocketFileDeleteError { path: &path, error });
-                    }
-
-                    server_result.inspect_err(|err| error!("An error occurred: {err:?}."))?;
+                    .await
+                    .inspect_err(|err| error!("An error occurred: {err:?}."))?;
                 }
             }
 
@@ -433,6 +439,27 @@ struct PeerAddr(SocketAddr);
 impl PeerAddr {
     const fn new(addr: SocketAddr) -> Self {
         Self(addr)
+    }
+}
+
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+struct SocketFileGuard<'a>(&'a std::path::Path);
+
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+impl Drop for SocketFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = remove_file(self.0) {
+            emit(UnixSocketFileDeleteError {
+                path: self.0,
+                error,
+            });
+        }
     }
 }
 

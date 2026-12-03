@@ -23,8 +23,12 @@ generated: components: sources: http_server: configuration: {
 			The TCP socket address to listen for connections on.
 
 			It _must_ include a port. This is mutually exclusive with `socket`.
+
+			Exactly one of `address` or `socket` must be set.
 			"""
 		required: false
+		required_one_of: ["address", "socket"]
+		required_one_of_group: "listener"
 		type: string: examples: ["0.0.0.0:80", "localhost:80"]
 	}
 	auth: {
@@ -151,9 +155,14 @@ generated: components: sources: http_server: configuration: {
 		description: """
 			Unix domain socket to listen for connections on.
 
-			This is mutually exclusive with `address`.
+			This is mutually exclusive with `address`. The `tls` and `keepalive` options are not
+			supported when listening on a Unix socket.
+
+			Exactly one of `address` or `socket` must be set.
 			"""
 		required: false
+		required_one_of: ["address", "socket"]
+		required_one_of_group: "listener"
 		type: object: options: {
 			file_gid: {
 				description: "Group ID to own the Unix socket file."
