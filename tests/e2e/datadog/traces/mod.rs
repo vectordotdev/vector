@@ -60,44 +60,30 @@ fn decode_payloads(response: &FakeIntakeResponseRaw) -> Result<Vec<AgentPayload>
 /// Wire `Span.traceID` (low 64 bits) and `Span.spanID`.
 type SpanKey = (u64, u64);
 
-/// Today's legacy relay, not the typed model's target behavior. Apply ONLY to input:
-/// when a migration fixes a loss, remove its rule instead of normalizing the output.
-/// RFC sections below refer to rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md.
-/// Expects a singleton record constructed by `records`; panics without a tracer/chunk.
+/// Today's legacy relay losses versus the Datadog mapping RFC. Apply ONLY to input: when a
+/// migration fixes a loss, delete its rule. Expects a singleton record from `records`.
 fn expected_mapping(mut record: AgentPayload) -> AgentPayload {
     let tracer = &mut record.tracer_payloads[0];
     let chunk = &mut tracer.chunks[0];
 
-    // Legacy env replacement: source discards tracer env; sink uses Agent env.
-    // RFC: "Ingress and egress mapping" / "Envelope reconstruction and chunk re-coalescence".
+    // Source discards tracer env and hostname; sink uses Agent env, reads `hostname` not `host`.
     tracer.env.clone_from(&record.env);
-    // Legacy hostname loss: source discards it; sink reads `hostname`, not default `host`.
-    // RFC: "Ingress and egress mapping" / "Envelope reconstruction and chunk re-coalescence".
     tracer.hostname.clear();
-    // Legacy tag-scope collapse: Agent > tracer > chunk, copied to tracer AND chunk.
-    // Legacy Agent tag loss: sink emits tags only at tracer/chunk scope, so Agent tags move.
-    // RFC: "Datadog event-scoped state" / "Datadog chunk context".
+    // Tags collapse Agent > tracer > chunk onto tracer and chunk; Agent tags are lost.
     chunk.tags.extend(std::mem::take(&mut tracer.tags));
     chunk.tags.extend(std::mem::take(&mut record.tags));
     tracer.tags.clone_from(&chunk.tags);
-    // Legacy targetTPS loss: source stores Float, partitioner reads Integer.
-    // RFC: "Datadog event-scoped state".
+    // Source stores TPS as Float, partitioner reads Integer; rare-sampler flag is omitted.
     record.target_tps = 0.0;
-    // Legacy errorTPS loss: source stores Float, partitioner reads Integer.
-    // RFC: "Datadog event-scoped state".
     record.error_tps = 0.0;
-    // Legacy rare-sampler flag loss: source omits it, sink emits false.
-    // RFC: "Datadog event-scoped state".
     record.rare_sampler_enabled = false;
-    // Permanent RFC exclusion, NOT a legacy loss to fix: container resolution diagnostics.
-    // RFC: "Out of scope" (`TracerPayload.containerDebug`).
+    // Permanent RFC exclusion (container diagnostics), NOT a loss to fix.
     tracer.container_debug = None;
     record
 }
 
-/// A record is a singleton `AgentPayload` -> `TracerPayload` -> `TraceChunk` -> Span.
-/// Cloning the enclosing messages retains every decoded field, ignoring only grouping.
-/// Encoded records have deterministic `BTreeMap` ordering and retain occurrence counts.
+/// One record per span: a singleton `AgentPayload` -> `TracerPayload` -> `TraceChunk` -> Span,
+/// so every decoded field is compared but grouping is not. Sorted occurrences keep counts.
 fn records(
     payloads: &[AgentPayload],
     map: fn(AgentPayload) -> AgentPayload,
@@ -144,9 +130,7 @@ fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
                     .map(|record| AgentPayload::decode(record.as_slice()).unwrap())
                     .collect::<Vec<_>>()
             };
-            // Contextual diff puts changed fields first, rather than truncating a full
-            // expected record before the actual value can appear in CI logs. Strip styling
-            // so terminal color settings cannot affect assertions or the evidence files.
+            // Contextual diff keeps changed fields visible in CI logs; strip terminal styling.
             Some(strip_ansi_escapes::strip_str(format!(
                 "trace={:016x} span={:016x}\n{}",
                 key.0,

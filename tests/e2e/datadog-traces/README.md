@@ -90,7 +90,8 @@ printing an entire record first.
 `expected_mapping` in the [Rust test](../datadog/traces/mod.rs) explicitly describes
 current losses. It applies only to input records, never output. When a typed-model PR
 fixes a loss, it must remove that rule; silently fixing the output also fails comparison.
-Each rule cites the relevant section of the [Datadog mapping RFC](../../../rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md).
+The [Datadog mapping RFC](../../../rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md)
+defines the target behavior these rules diverge from.
 
 - Tracer `env` becomes Agent `env`.
 - Tracer `hostname` becomes empty: the source drops it, and the sink reads `hostname`
