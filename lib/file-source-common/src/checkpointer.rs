@@ -275,11 +275,14 @@ impl CheckpointsView {
             return false;
         };
         let old = reader.fingerprint;
+        let binding_changed = old != Some(fingerprint) || reader.provisional_fingerprint.is_some();
         self.loaded.remove(&fingerprint);
-        reader.fingerprint = Some(fingerprint);
-        reader.provisional_fingerprint = None;
-        reader.modified = Utc::now();
-        self.index_reader(generation, old, Some(fingerprint));
+        if binding_changed {
+            reader.fingerprint = Some(fingerprint);
+            reader.provisional_fingerprint = None;
+            reader.modified = Utc::now();
+            self.index_reader(generation, old, Some(fingerprint));
+        }
         true
     }
 
@@ -869,6 +872,26 @@ mod test {
         assert_eq!(view.get(first_key), None);
         assert_eq!(view.get(second_key), Some(0));
         assert_index();
+    }
+
+    #[test]
+    fn binding_an_identical_fingerprint_preserves_modified_timestamp() {
+        let view = CheckpointsView::default();
+        let fingerprint = FileFingerprint::FirstLinesChecksum(1);
+        let generation = next_owner_generation();
+        view.register_reader(Some(fingerprint), generation, 0);
+        let modified = Utc::now() - Duration::days(1);
+        view.readers
+            .write()
+            .unwrap()
+            .get_mut(&generation)
+            .unwrap()
+            .modified = modified;
+
+        assert!(view.bind_reader(generation, fingerprint));
+
+        let State::V1 { checkpoints } = view.get_state();
+        assert_eq!(checkpoints.first().unwrap().modified, modified);
     }
 
     #[test]
