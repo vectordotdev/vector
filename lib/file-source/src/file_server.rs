@@ -92,6 +92,8 @@ struct NotifyWakeup {
     canonical_paths_retry: HashSet<PathBuf>,
     rename_paths: HashSet<PathBuf>,
     rename_paths_incomplete: bool,
+    #[cfg(test)]
+    event_identity_scans: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[derive(Debug, Default)]
@@ -1858,6 +1860,8 @@ where
             .flatten();
 
         let mut tracked_path_index = TrackedPathIndex::default();
+        let mut event_identities_by_path = None;
+        let mut event_identities_initialized = false;
         let mut rename_tree_identities_by_root = HashMap::new();
         let prefix_wanted = if fp_map.values().any(FileWatcher::rewind_pending) {
             PrefixWanted::Yes
@@ -2045,10 +2049,25 @@ where
                                     .get(&old_key)
                                     .and_then(FileWatcher::rename_search_root);
                                 if let Some(root) = root {
-                                    let event_identities = match notify_wakeup.named_paths() {
-                                        Some(paths) => Some(identify_event_paths(paths).await),
-                                        None => None,
-                                    };
+                                    if !event_identities_initialized {
+                                        event_identities_by_path = match notify_wakeup.named_paths()
+                                        {
+                                            Some(paths) => {
+                                                #[cfg(test)]
+                                                if let Some(scans) =
+                                                    &notify_wakeup.event_identity_scans
+                                                {
+                                                    scans.fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
+                                                Some(identify_event_paths(paths).await)
+                                            }
+                                            None => None,
+                                        };
+                                        event_identities_initialized = true;
+                                    }
                                     if !rename_tree_identities_by_root.contains_key(&root) {
                                         rename_tree_identities_by_root.insert(
                                             root.clone(),
@@ -2058,7 +2077,7 @@ where
                                     let search = fp_map.get(&old_key).map(|watcher| {
                                         find_renamed_path_with_cached_tree(
                                             watcher,
-                                            event_identities.as_ref(),
+                                            event_identities_by_path.as_ref(),
                                             rename_tree_identities_by_root.get(&root),
                                         )
                                     });
@@ -4474,6 +4493,15 @@ mod tests {
         }
     }
 
+    fn notify_wakeup_with_scan_counter() -> (NotifyWakeup, Arc<std::sync::atomic::AtomicUsize>) {
+        let event_identity_scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakeup = NotifyWakeup {
+            event_identity_scans: Some(event_identity_scans.clone()),
+            ..NotifyWakeup::default()
+        };
+        (wakeup, event_identity_scans)
+    }
+
     /// Regression test for a review finding: rotation replaces the file at a tracked path, and
     /// reopening there abandoned the inode the reader still held -- losing records it had not read
     /// yet, and the unterminated one in its buffer.
@@ -5895,15 +5923,21 @@ mod tests {
             .await
             .unwrap();
 
+        let (mut wakeup, event_identity_scans) = notify_wakeup_with_scan_counter();
+        wakeup.add_rename_candidates(
+            rotations
+                .iter()
+                .map(|(_, archive_name, _)| directory.path().join(archive_name)),
+        );
+
         let _ = server
-            .discover(
-                &mut readers,
-                &mut small,
-                &checkpoints,
-                None,
-                &NotifyWakeup::default(),
-            )
+            .discover(&mut readers, &mut small, &checkpoints, None, &wakeup)
             .await;
+
+        assert_eq!(
+            event_identity_scans.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         for ((_, archive_name, _), old_key) in rotations.iter().zip(old_keys) {
             let watcher = readers.get(&old_key).expect("old reader remains tracked");
