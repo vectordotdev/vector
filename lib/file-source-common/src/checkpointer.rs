@@ -366,6 +366,44 @@ impl CheckpointsView {
         self.restart_reader_as(Some(fingerprint), old, new)
     }
 
+    /// Restart a rewritten reader while retaining its previous generation for a possible archive.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn restart_reader_preserving_previous_checkpoint(
+        &self,
+        new_fingerprint: FileFingerprint,
+        old: OwnerGeneration,
+        new: OwnerGeneration,
+    ) -> bool {
+        let mut readers = self.readers.write().expect("reader checkpoints poisoned");
+        let Some(previous) = readers.get_mut(&old) else {
+            return false;
+        };
+        previous.provisional_fingerprint = None;
+        previous.completed_at = Some(Utc::now());
+        self.loaded.remove(&new_fingerprint);
+        let replaced = readers.insert(
+            new,
+            GenerationCheckpoint {
+                fingerprint: Some(new_fingerprint),
+                provisional_fingerprint: None,
+                acknowledged: 0,
+                read_position: 0,
+                acknowledgement_target: 0,
+                completed_at: None,
+                modified: Utc::now(),
+            },
+        );
+        self.index_reader(
+            new,
+            replaced.and_then(|reader| reader.fingerprint),
+            Some(new_fingerprint),
+        );
+        true
+    }
+
     /// Restart a reader whose rewritten content does not yet have a confirmed fingerprint.
     ///
     /// The previous generation must still be completed and unindexed: leaving it live under its
@@ -727,6 +765,22 @@ mod test {
         view.acknowledge_reader(first, 300);
         view.acknowledge_reader(second, 10);
         assert_eq!(view.get_acknowledged(key), Some(10));
+    }
+
+    #[test]
+    fn rewriting_a_rekeyed_reader_retains_the_original_archive_checkpoint() {
+        let view = CheckpointsView::default();
+        let old_key = FileFingerprint::FirstLinesChecksum(1);
+        let new_key = FileFingerprint::FirstLinesChecksum(2);
+        let old = next_owner_generation();
+        let new = next_owner_generation();
+        view.register_reader(Some(old_key), old, 100);
+        view.record_read(old, 150, Some(150));
+
+        assert!(view.restart_reader_preserving_previous_checkpoint(new_key, old, new));
+
+        assert_eq!(view.get(old_key), Some(150));
+        assert_eq!(view.get(new_key), Some(0));
     }
 
     #[test]
