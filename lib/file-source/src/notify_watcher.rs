@@ -122,6 +122,7 @@ pub struct NotifyDiscovery {
     /// such as `FSEvents`. There can be multiple logical aliases for one canonical path, so this is
     /// intentionally keyed by the logical path rather than the other way around.
     watched_dir_aliases: HashMap<PathBuf, PathBuf>,
+    watched_dir_identities: HashMap<PathBuf, Option<WatchDirectoryIdentity>>,
     /// Reverse index for `watched_dir_aliases`, so paths reported by notify can be matched to a
     /// watched logical directory without scanning every alias.
     watched_dir_aliases_by_canonical: HashMap<PathBuf, HashSet<PathBuf>>,
@@ -376,6 +377,7 @@ impl NotifyDiscovery {
             backend_error_pending,
             overflow_pending,
             watched_dir_aliases: HashMap::new(),
+            watched_dir_identities: HashMap::new(),
             watched_dir_aliases_by_canonical: HashMap::new(),
             full_scan_required: false,
             uncovered_roots: false,
@@ -490,19 +492,24 @@ impl NotifyDiscovery {
         }
         self.symlink_parent_watches = symlink_parent_watches;
 
-        // A watch opened through a symlink follows the target inode, so retargeting the symlink
-        // leaves the old target registered while the logical path and watch mode look unchanged. The
-        // canonical path does change, so comparing it catches this; rebuild on a change.
-        //
-        // Directory *identity* cannot serve the same purpose for a deleted-and-recreated directory:
-        // on Linux the freed inode is routinely reused, and `dev`, `ino` and `created` can all be
-        // byte-identical (verified on overlayfs, birth time included).
+        // Canonical paths catch symlink retargeting. Directory identity supplements this for a
+        // recreated path when its filesystem ID changes; IDs can be reused, so this is best-effort.
         let watched_paths: Vec<PathBuf> = self.watched_dirs.keys().cloned().collect();
         for watched in watched_paths {
             let Some(previous_canonical) = self.watched_dir_aliases.get(&watched) else {
                 continue;
             };
-            if *previous_canonical != canonicalize_watch_path(&watched).await {
+            let Some(previous_identity) = self.watched_dir_identities.get(&watched) else {
+                continue;
+            };
+            let current_canonical = canonicalize_watch_path(&watched).await;
+            let current_identity = watch_directory_identity(&watched).await;
+            if watch_registration_changed(
+                previous_canonical,
+                &current_canonical,
+                *previous_identity,
+                current_identity,
+            ) {
                 // Files created under the new target while the watch still followed the old one
                 // were reported by nothing, so the caller owes a full glob pass. Set this before
                 // the recursive call, which returns straight to the caller.
@@ -672,6 +679,8 @@ impl NotifyDiscovery {
 
         self.watched_dir_aliases
             .retain(|watched, _| self.watched_dirs.contains_key(watched));
+        self.watched_dir_identities
+            .retain(|watched, _| self.watched_dirs.contains_key(watched));
         // Canonicalization is only needed for a newly registered logical path. Recomputing every
         // alias on every reconciliation made the periodic backstop perform one synchronous
         // filesystem walk per watched directory.
@@ -684,6 +693,17 @@ impl NotifyDiscovery {
         for watched in missing_aliases {
             self.watched_dir_aliases
                 .insert(watched.clone(), canonicalize_watch_path(&watched).await);
+        }
+
+        let missing_identities: Vec<PathBuf> = self
+            .watched_dirs
+            .keys()
+            .filter(|watched| !self.watched_dir_identities.contains_key(*watched))
+            .cloned()
+            .collect();
+        for watched in missing_identities {
+            self.watched_dir_identities
+                .insert(watched.clone(), watch_directory_identity(&watched).await);
         }
 
         self.rebuild_watched_dir_alias_index();
@@ -814,6 +834,7 @@ impl NotifyDiscovery {
                 self.fallback_watches.clear();
                 self.symlink_parent_watches.clear();
                 self.watched_dir_aliases.clear();
+                self.watched_dir_identities.clear();
                 self.watched_dir_aliases_by_canonical.clear();
                 true
             }
@@ -849,6 +870,7 @@ impl NotifyDiscovery {
         }
         for watched_path in watched_paths {
             self.watched_dirs.remove(&watched_path);
+            self.watched_dir_identities.remove(&watched_path);
             if let Some(canonical) = self.watched_dir_aliases.remove(&watched_path)
                 && let Some(logicals) = self.watched_dir_aliases_by_canonical.get_mut(&canonical)
             {
@@ -1001,6 +1023,37 @@ async fn canonicalize_watch_path(path: &Path) -> PathBuf {
             return path.to_path_buf();
         };
         candidate = parent.to_path_buf();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WatchDirectoryIdentity(u64, u64);
+
+fn watch_registration_changed(
+    previous_canonical: &Path,
+    current_canonical: &Path,
+    previous_identity: Option<WatchDirectoryIdentity>,
+    current_identity: Option<WatchDirectoryIdentity>,
+) -> bool {
+    previous_canonical != current_canonical || previous_identity != current_identity
+}
+
+async fn watch_directory_identity(path: &Path) -> Option<WatchDirectoryIdentity> {
+    let metadata = fs::metadata(path).await.ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(WatchDirectoryIdentity(metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(WatchDirectoryIdentity(metadata.creation_time(), 0))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        None
     }
 }
 
@@ -1196,6 +1249,24 @@ async fn is_missing_watch_path(error: &notify::Error, path: &Path) -> bool {
 mod tests {
     use super::*;
     use notify::event::{CreateKind, RenameMode};
+
+    #[test]
+    fn a_recreated_directory_invalidates_a_watch_with_the_same_canonical_path() {
+        let path = Path::new("/logs/service/current");
+
+        assert!(watch_registration_changed(
+            path,
+            path,
+            Some(WatchDirectoryIdentity(1, 10)),
+            Some(WatchDirectoryIdentity(1, 11)),
+        ));
+        assert!(!watch_registration_changed(
+            path,
+            path,
+            Some(WatchDirectoryIdentity(1, 10)),
+            Some(WatchDirectoryIdentity(1, 10)),
+        ));
+    }
 
     #[test]
     fn spawn_teardown_drops_the_value_exactly_once_off_the_calling_thread() {
