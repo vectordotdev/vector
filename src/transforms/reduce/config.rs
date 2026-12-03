@@ -58,14 +58,15 @@ pub struct ReduceConfig {
     /// The maximum number of events to group together.
     pub max_events: Option<NonZeroUsize>,
 
-    /// The number of shards: parallel tasks that each reduce their own share of the groups.
+    /// The number of parallel tasks (shards) that reduce events. Each shard reduces its own
+    /// subset of groups.
     ///
     /// Groups are distributed across tasks by hashing their `group_by` values, so all events of a
     /// group are always reduced by the same task, in arrival order. Only the order of output events
-    /// across different groups may change.
+    /// across different groups can differ from the input order.
     ///
-    /// Has no effect when `group_by` is empty: all events then belong to a single group, which is
-    /// reduced by a single task. At most `128`.
+    /// This option has no effect when `group_by` is empty, because all events then belong to a
+    /// single group that one task reduces. The maximum value is `128`.
     #[serde(default = "default_shards")]
     #[derivative(Default(value = "default_shards()"))]
     #[configurable(metadata(docs::human_name = "Shards"))]
