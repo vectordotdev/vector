@@ -219,7 +219,7 @@ impl<'de> Deserialize<'de> for OpenTelemetryConfigInput {
                 .map_err(D::Error::custom)
         } else {
             if value.get("protocol").and_then(serde_json::Value::as_str) == Some("grpc")
-                && let Some(field) = ["encoding", "framing", "retry_strategy"]
+                && let Some(field) = ["encoding", "framing", "retry_strategy", "auth"]
                     .into_iter()
                     .find(|field| value.get(*field).is_some())
             {
@@ -742,6 +742,30 @@ mod test {
             errors
                 .iter()
                 .any(|error| error.contains("`encoding` is only valid when `protocol` is `http`"))
+        );
+    }
+
+    #[test]
+    fn config_loader_rejects_auth_for_grpc() {
+        let input = indoc! {"
+            sinks:
+              otel:
+                type: opentelemetry
+                inputs: [in]
+                uri: http://localhost:4317
+                protocol: grpc
+                auth:
+                  strategy: bearer
+                  token: test-token
+        "};
+        let errors = ConfigBuilderLoader::default()
+            .load_from_input(input.as_bytes(), Format::Yaml)
+            .unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("`auth` is only valid when `protocol` is `http`")),
+            "unexpected errors: {errors:?}"
         );
     }
 
