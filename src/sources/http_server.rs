@@ -474,12 +474,20 @@ impl TlsWatchPaths {
                 directories
                     .insert(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
             }
-            if let Some(target) = resolve_target_path(&path) {
-                files.extend(normalized_path_forms(&target));
-                if let Some(parent) = target.parent() {
+            if let Some(resolved) = resolve_tls_path(&path) {
+                files.extend(normalized_path_forms(&resolved.target));
+                if let Some(parent) = resolved.target.parent() {
                     directories.insert(
                         std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()),
                     );
+                }
+                for symlink in resolved.symlinks {
+                    files.extend(normalized_path_forms(&symlink));
+                    if let Some(parent) = symlink.parent() {
+                        directories.insert(
+                            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()),
+                        );
+                    }
                 }
             }
         }
@@ -513,34 +521,65 @@ impl TlsWatchPaths {
     }
 }
 
-/// Resolve symlink chains even when the final file is temporarily absent. TLS rotations often
-/// replace a symlink before publishing its new target; keeping that target's parent watched lets
-/// the watcher observe the file's later creation.
-fn resolve_target_path(path: &std::path::Path) -> Option<PathBuf> {
+struct ResolvedTlsPath {
+    target: PathBuf,
+    symlinks: HashSet<PathBuf>,
+}
+
+/// Resolve symlink chains even when the final file is temporarily absent. Keep every symlink
+/// encountered in a path, including directory symlinks, so retargeting any hop is observable.
+fn resolve_tls_path(path: &std::path::Path) -> Option<ResolvedTlsPath> {
     let mut candidate = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(path)
     };
+    let mut symlinks = HashSet::new();
 
     for _ in 0..40 {
-        if let Ok(canonical) = std::fs::canonicalize(&candidate) {
-            return Some(canonical);
+        let components = candidate.components().collect::<Vec<_>>();
+        let mut prefix = PathBuf::new();
+        let mut next_candidate = None;
+        for (index, component) in components.iter().enumerate() {
+            prefix.push(component.as_os_str());
+            let Ok(metadata) = std::fs::symlink_metadata(&prefix) else {
+                break;
+            };
+            if metadata.file_type().is_symlink() {
+                symlinks.insert(prefix.clone());
+                let target = std::fs::read_link(&prefix).ok()?;
+                let mut resolved = if target.is_absolute() {
+                    target
+                } else {
+                    prefix.parent()?.join(target)
+                };
+                for remaining in &components[index + 1..] {
+                    resolved.push(remaining.as_os_str());
+                }
+                next_candidate = Some(resolved);
+                break;
+            }
         }
 
-        if let Ok(target) = std::fs::read_link(&candidate) {
-            candidate = if target.is_absolute() {
-                target
-            } else {
-                candidate.parent()?.join(target)
-            };
+        if let Some(next_candidate) = next_candidate {
+            candidate = next_candidate;
             continue;
+        }
+
+        if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+            return Some(ResolvedTlsPath {
+                target: canonical,
+                symlinks,
+            });
         }
 
         let parent = candidate.parent()?;
         let file_name = candidate.file_name()?;
         let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        return Some(parent.join(file_name));
+        return Some(ResolvedTlsPath {
+            target: parent.join(file_name),
+            symlinks,
+        });
     }
 
     None
@@ -2287,6 +2326,79 @@ mod tests {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .contains_change(&recreated_target_event)
+            );
+        }
+    }
+
+    #[test]
+    fn tls_file_watcher_tracks_intermediate_directory_symlinks() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let temp_dir = tempfile::tempdir().unwrap();
+            let link_dir = temp_dir.path().join("links");
+            let deploy_dir = temp_dir.path().join("deploy");
+            let first_release = temp_dir.path().join("release-1");
+            let second_release = temp_dir.path().join("release-2");
+            fs::create_dir(&link_dir).unwrap();
+            fs::create_dir(&deploy_dir).unwrap();
+            fs::create_dir(&first_release).unwrap();
+            fs::create_dir(&second_release).unwrap();
+            fs::write(first_release.join("server.crt"), b"first certificate").unwrap();
+            fs::write(second_release.join("server.crt"), b"second certificate").unwrap();
+
+            let current = deploy_dir.join("current");
+            symlink(&first_release, &current).unwrap();
+            let certificate_link = link_dir.join("server.crt");
+            symlink(current.join("server.crt"), &certificate_link).unwrap();
+
+            let mut tls = TlsEnableableConfig::test_config();
+            tls.options.crt_file = Some(certificate_link);
+            tls.options.key_file = None;
+            tls.options.ca_file = None;
+            let mut watcher = TlsFileWatcher::new(&tls, &WatcherConfig::RecommendedWatcher)
+                .unwrap()
+                .expect("a TLS path through directory symlinks should be watched");
+
+            let paths = watcher
+                .watch_paths
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(paths.files.contains(&current));
+            assert!(
+                paths
+                    .directories
+                    .contains(&fs::canonicalize(&deploy_dir).unwrap())
+            );
+            let retarget_event =
+                FsEvent::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                    .add_path(current.clone());
+            assert!(paths.contains_change(&retarget_event));
+            drop(paths);
+
+            fs::remove_file(&current).unwrap();
+            symlink(&second_release, &current).unwrap();
+            watcher.refresh_paths(&tls).unwrap();
+
+            let paths = watcher
+                .watch_paths
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                paths
+                    .files
+                    .contains(&fs::canonicalize(second_release.join("server.crt")).unwrap())
+            );
+            assert!(
+                watcher
+                    .watched_directories
+                    .contains(&fs::canonicalize(second_release).unwrap())
+            );
+            assert!(
+                !watcher
+                    .watched_directories
+                    .contains(&fs::canonicalize(first_release).unwrap())
             );
         }
     }
