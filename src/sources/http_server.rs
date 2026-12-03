@@ -2365,7 +2365,8 @@ mod tests {
                 .watch_paths
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(paths.files.contains(&current));
+            let expected_current = fs::canonicalize(&deploy_dir).unwrap().join("current");
+            assert!(paths.files.contains(&expected_current));
             assert!(
                 paths
                     .directories
