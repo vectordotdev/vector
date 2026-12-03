@@ -472,13 +472,33 @@ async fn find_renamed_path_with_cached_tree(
     let cached = watcher
         .find_renamed_path_with_identities(event_identities, tree_identities)
         .await;
-    if cached.is_some() || tree_identities.is_none() {
-        return cached;
+    let Some(cached) = cached else {
+        tree_identities?;
+        return watcher
+            .find_renamed_path_with_identities(event_identities, None)
+            .await;
+    };
+    if watcher.candidate_has_tracked_identity(cached.clone()).await {
+        return Some(cached);
     }
 
-    watcher
-        .find_renamed_path_with_identities(event_identities, None)
-        .await
+    if let Some(identity) = watcher.identity() {
+        let cwd = std::env::current_dir().ok();
+        let current_path = crate::absolutize(&watcher.path, cwd.as_deref());
+        for identities in [event_identities, tree_identities].into_iter().flatten() {
+            for candidate in identities.get(&identity).into_iter().flatten() {
+                if crate::absolutize(candidate, cwd.as_deref()) != current_path
+                    && watcher
+                        .candidate_has_tracked_identity(candidate.clone())
+                        .await
+                {
+                    return Some(candidate.clone());
+                }
+            }
+        }
+    }
+
+    watcher.find_renamed_path_with_identities(None, None).await
 }
 
 fn finish_watcher_fingerprint(
@@ -3586,6 +3606,78 @@ mod tests {
             find_renamed_path_with_cached_tree(&watcher, None, Some(&cached_tree)).await,
             Some(archive),
             "a stale cache miss must retry against the current tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_rename_lookup_retries_a_stale_tree_hit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let first_archive = directory.path().join("app.log.1");
+        let current_archive = directory.path().join("app.log.2");
+        std::fs::write(&path, b"old\n").unwrap();
+        let watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+
+        std::fs::rename(&path, &first_archive).unwrap();
+        let cached_tree = identify_paths_in_tree(directory.path()).await;
+        std::fs::rename(&first_archive, &current_archive).unwrap();
+
+        assert_eq!(
+            find_renamed_path_with_cached_tree(&watcher, None, Some(&cached_tree)).await,
+            Some(current_archive),
+            "a stale positive cache hit must be verified and retried against the current tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_rename_lookup_keeps_other_event_candidates_after_a_stale_hit() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let first_archive = directory.path().join("app.log.1");
+        let stale_candidate = outside.path().join("stale.log");
+        let live_candidate = outside.path().join("live.log");
+        let current_candidate = outside.path().join("current.log");
+        std::fs::write(&path, b"old\n").unwrap();
+        let watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let identity = watcher.identity().unwrap();
+
+        std::fs::hard_link(&path, &stale_candidate).unwrap();
+        std::fs::hard_link(&path, &live_candidate).unwrap();
+        std::fs::rename(&path, &first_archive).unwrap();
+        let cached_tree = identify_paths_in_tree(directory.path()).await;
+        std::fs::remove_file(&stale_candidate).unwrap();
+        std::fs::rename(&first_archive, &current_candidate).unwrap();
+        let event_identities =
+            HashMap::from([(identity, vec![stale_candidate, live_candidate.clone()])]);
+
+        assert_eq!(
+            find_renamed_path_with_cached_tree(
+                &watcher,
+                Some(&event_identities),
+                Some(&cached_tree),
+            )
+            .await,
+            Some(live_candidate),
+            "a valid event destination outside the rename root must survive a stale first candidate"
         );
     }
 
