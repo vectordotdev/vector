@@ -418,11 +418,33 @@ impl TrackedPathIndex {
         self.paths_by_key.insert(new_key, spellings);
     }
 
-    /// A watcher's set of paths changed, or one was added or removed. Cheaper to rebuild on the next
-    /// miss than to reconcile every alias, and these are rare next to rewrites.
-    fn paths_changed(&mut self) {
-        self.keys_by_path = None;
-        self.paths_by_key.clear();
+    fn removed(&mut self, key: FileFingerprint) {
+        let Some(index) = self.keys_by_path.as_mut() else {
+            return;
+        };
+        if let Some(spellings) = self.paths_by_key.remove(&key) {
+            for spelling in spellings {
+                if index.get(&spelling) == Some(&key) {
+                    index.remove(&spelling);
+                }
+            }
+        }
+    }
+
+    fn replaced(
+        &mut self,
+        old_key: FileFingerprint,
+        new_key: FileFingerprint,
+        watcher: &FileWatcher,
+        cwd: Option<&Path>,
+    ) {
+        self.removed(old_key);
+        self.inserted(new_key, watcher, cwd);
+    }
+
+    fn path_updated(&mut self, key: FileFingerprint, watcher: &FileWatcher, cwd: Option<&Path>) {
+        self.removed(key);
+        self.inserted(key, watcher, cwd);
     }
 
     fn inserted(&mut self, key: FileFingerprint, watcher: &FileWatcher, cwd: Option<&Path>) {
@@ -2051,7 +2073,25 @@ where
                                         fp_map.retire(old_key);
                                     }
                                     fp_map.insert(new_key, replacement);
-                                    tracked_path_index.paths_changed();
+                                    if new_key == old_key {
+                                        tracked_path_index.replaced(
+                                            old_key,
+                                            new_key,
+                                            fp_map.get(&new_key).expect("replacement was inserted"),
+                                            cwd_for_notify_comparison.as_deref(),
+                                        );
+                                    } else {
+                                        tracked_path_index.path_updated(
+                                            old_key,
+                                            fp_map.get(&old_key).expect("relocated reader exists"),
+                                            cwd_for_notify_comparison.as_deref(),
+                                        );
+                                        tracked_path_index.inserted(
+                                            new_key,
+                                            fp_map.get(&new_key).expect("replacement was inserted"),
+                                            cwd_for_notify_comparison.as_deref(),
+                                        );
+                                    }
                                     continue;
                                 }
                             }
@@ -2070,7 +2110,12 @@ where
                             replacement.mark_found();
                             fp_map.retire(old_key);
                             fp_map.insert(new_key, replacement);
-                            tracked_path_index.paths_changed();
+                            tracked_path_index.replaced(
+                                old_key,
+                                new_key,
+                                fp_map.get(&new_key).expect("replacement was inserted"),
+                                cwd_for_notify_comparison.as_deref(),
+                            );
                         }
                         Err(error) => self.emitter.emit_file_watch_error(&path, error),
                     }
@@ -2130,7 +2175,11 @@ where
                         if watcher.update_path_if_same_identity(path).await.is_ok() {
                             watcher.set_file_findable(true);
                             finish_watcher_fingerprint(watcher, checkpoints, file_id);
-                            tracked_path_index.paths_changed();
+                            tracked_path_index.path_updated(
+                                file_id,
+                                watcher,
+                                cwd_for_notify_comparison.as_deref(),
+                            );
                         }
                     } else {
                         // This watcher was already matched by another path in this pass, so the
@@ -2157,7 +2206,11 @@ where
                             // fingerprinted, so any rewrite it was mid-way through is over.
                             if watcher.update_path_if_same_identity(path).await.is_ok() {
                                 finish_watcher_fingerprint(watcher, checkpoints, file_id);
-                                tracked_path_index.paths_changed();
+                                tracked_path_index.path_updated(
+                                    file_id,
+                                    watcher,
+                                    cwd_for_notify_comparison.as_deref(),
+                                );
                             }
                         }
                     }
@@ -3432,6 +3485,58 @@ mod tests {
             Some(second_key)
         );
         assert_eq!(index.builds, 1);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_reader_updates_the_built_path_index_incrementally() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_path = directory.path().join("old.log");
+        let replacement_path = directory.path().join("new.log");
+        std::fs::write(&old_path, b"old\n").unwrap();
+        std::fs::write(&replacement_path, b"new\n").unwrap();
+
+        let old_key = FileFingerprint::FirstLinesChecksum(1);
+        let new_key = FileFingerprint::FirstLinesChecksum(2);
+        let old_watcher = FileWatcher::new(
+            old_path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let replacement = FileWatcher::new(
+            replacement_path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut readers = ReaderRegistry::from([(old_key, old_watcher)]);
+        let mut index = TrackedPathIndex::default();
+        assert_eq!(
+            index.key_for_path(&readers, &old_path, None, None),
+            Some(old_key)
+        );
+
+        readers.retire(old_key);
+        readers.insert(new_key, replacement);
+        index.replaced(old_key, new_key, readers.get(&new_key).unwrap(), None);
+
+        assert_eq!(index.key_for_path(&readers, &old_path, None, None), None);
+        assert_eq!(
+            index.key_for_path(&readers, &replacement_path, None, None),
+            Some(new_key)
+        );
+        assert_eq!(
+            index.builds, 1,
+            "a rotation handoff must update the built index without rescanning all readers"
+        );
     }
 
     #[tokio::test]
