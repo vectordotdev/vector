@@ -689,4 +689,26 @@ mod test {
         assert_eq!(chkptr.get_checkpoint(fingerprint), None);
         assert_eq!(chkptr.get_checkpoint(fingerprint2), Some(position));
     }
+
+    #[test]
+    fn test_checkpointer_update_after_set_dead_still_expires() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let data_dir = tempdir().unwrap();
+        let mut chkptr = Checkpointer::new(data_dir.path());
+
+        chkptr.update_checkpoint(fingerprint, 100);
+        chkptr.checkpoints.set_dead(fingerprint);
+        // The file server sends a dead file's last lines after `set_dead`, so
+        // their position is saved after it.
+        chkptr.update_checkpoint(fingerprint, 200);
+        assert_eq!(chkptr.get_checkpoint(fingerprint), Some(200));
+
+        // Move the time of death 61 seconds into the past. Use `get_mut`, not `insert`:
+        // `insert` would add an expiry back even if `update_checkpoint` wrongly cleared it.
+        if let Some(mut removed_at) = chkptr.checkpoints.removed_times.get_mut(&fingerprint) {
+            *removed_at -= Duration::seconds(61);
+        }
+        chkptr.checkpoints.remove_expired();
+        assert_eq!(chkptr.get_checkpoint(fingerprint), None);
+    }
 }

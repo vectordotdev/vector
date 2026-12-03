@@ -1889,6 +1889,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_checkpoint_past_end_is_discarded_at_startup_acknowledged() {
+        file_checkpoint_past_end_is_discarded_at_startup(Acks).await;
+    }
+
+    #[tokio::test]
+    async fn file_checkpoint_past_end_is_discarded_at_startup_no_acknowledge() {
+        file_checkpoint_past_end_is_discarded_at_startup(NoAcks).await;
+    }
+
+    /// A stored checkpoint past the end of a file belongs to an earlier file with the same
+    /// fingerprint, and resuming from it would silently skip the file's lines.
+    /// https://github.com/vectordotdev/vector/issues/27423
+    async fn file_checkpoint_past_end_is_discarded_at_startup(acking: AckingMode) {
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            ..test_default_file_config(&dir)
+        };
+        let path = dir.path().join("file");
+
+        // A long file leaves a checkpoint far into it.
+        {
+            let mut file = File::create(&path).unwrap();
+            writeln!(&mut file, "shared first line").unwrap();
+            for i in 0..100 {
+                writeln!(&mut file, "old line {i}").unwrap();
+            }
+            file.flush().unwrap();
+        }
+        let received = run_file_source(
+            &config,
+            acking,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(received.len(), 101);
+
+        // Replace it with a shorter file that has the same fingerprint. The test config
+        // fingerprints the first line, which stands in for a reused inode.
+        fs::remove_file(&path).unwrap();
+        let mut file = File::create(&path).unwrap();
+        writeln!(&mut file, "shared first line").unwrap();
+        writeln!(&mut file, "new line").unwrap();
+        file.flush().unwrap();
+        let received = run_file_source(
+            &config,
+            acking,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(
+            extract_messages_string(received),
+            vec!["shared first line", "new line"]
+        );
+
+        // The stale checkpoint was replaced, so a restart resumes right after "new line".
+        let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
+            sleep_500_millis().await;
+            writeln!(&mut file, "newest line").unwrap();
+            file.flush().unwrap();
+            sleep_500_millis().await;
+        })
+        .await;
+        assert_eq!(extract_messages_string(received), vec!["newest line"]);
+    }
+
+    /// The same while Vector runs: the new file appears within the 60 s before the
+    /// deleted file's checkpoint expires.
+    #[cfg(unix)] // Deleting a file that is still open fails on Windows.
+    #[tokio::test]
+    async fn file_checkpoint_past_end_is_discarded_at_runtime() {
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            ..test_default_file_config(&dir)
+        };
+        let path = dir.path().join("file");
+
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
+            let mut file = File::create(&path).unwrap();
+            writeln!(&mut file, "shared first line").unwrap();
+            for i in 0..100 {
+                writeln!(&mut file, "old line {i}").unwrap();
+            }
+            file.flush().unwrap();
+            drop(file);
+            sleep_500_millis().await;
+
+            // Delete the file so its watcher dies, then create a shorter file with the
+            // same fingerprint.
+            fs::remove_file(&path).unwrap();
+            sleep_500_millis().await;
+            let mut file = File::create(&path).unwrap();
+            writeln!(&mut file, "shared first line").unwrap();
+            writeln!(&mut file, "new line").unwrap();
+            file.flush().unwrap();
+            sleep_500_millis().await;
+        })
+        .await;
+
+        let mut lines = extract_messages_string(received);
+        let new_file_lines = lines.split_off(101);
+        assert_eq!(lines.len(), 101);
+        assert_eq!(new_file_lines, vec!["shared first line", "new line"]);
+    }
+
+    #[tokio::test]
     async fn file_max_line_bytes() {
         let dir = tempdir().unwrap();
         let config = file::FileConfig {
