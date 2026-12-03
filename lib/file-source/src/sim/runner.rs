@@ -124,10 +124,11 @@ impl DstRunner {
         }
     }
 
-    async fn drain_step(&mut self) -> Result<(), TestCaseError> {
+    async fn drain_step(&mut self) -> Result<usize, TestCaseError> {
         let mut batch = Vec::new();
         let state = self.state.as_mut().expect("server running");
         let _ = state.step(&mut batch).await;
+        let delivered = batch.len();
         let mut bytes_per_file: HashMap<u64, usize> = HashMap::new();
         let max_per_tick = self
             .config
@@ -164,7 +165,7 @@ impl DstRunner {
             self.epoch_offset_by_ino.insert(ino, line.end_offset);
             self.delivered_by_ino.entry(ino).or_default().push(text);
         }
-        Ok(())
+        Ok(delivered)
     }
 
     fn resolve_line_ino(&mut self, line: &Line, text: &str) -> Result<u64, TestCaseError> {
@@ -616,6 +617,34 @@ impl DstRunner {
         Ok(())
     }
 
+    async fn drain_until_quiescent(&mut self) -> Result<(), TestCaseError> {
+        // Drain until quiescent: advance only 1ms while actively reading lines
+        // (so busy rotated archives do not expire `rotate_wait` mid-drain), and
+        // advance 11s only on idle steps to clear glob cooldown and the 10s idle cliff.
+        let max_drain_steps = self
+            .models
+            .values()
+            .map(|m| m.total_newlines)
+            .sum::<usize>()
+            .saturating_add(64);
+        let mut consecutive_idle = 0usize;
+        for _ in 0..max_drain_steps {
+            let delivered = self.drain_step().await?;
+            self.ack_pending();
+            if delivered > 0 {
+                consecutive_idle = 0;
+                self.clock.advance(Duration::from_millis(1));
+            } else {
+                consecutive_idle += 1;
+                if consecutive_idle >= 3 {
+                    break;
+                }
+                self.clock.advance(Duration::from_secs(11));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn finish_and_verify(mut self) -> Result<(), TestCaseError> {
         // Restore readability on all files so transient EACCES recovers cleanly.
         for path in self.unreadable_paths.drain() {
@@ -631,13 +660,7 @@ impl DstRunner {
             }
         }
 
-        // Drain thoroughly (enough steps to clear small `max_read_bytes`, `oldest_first`,
-        // 10s idle cliff, and glob cooldown).
-        for _ in 0..40 {
-            self.clock.advance(Duration::from_secs(11));
-            self.drain_step().await?;
-            self.ack_pending();
-        }
+        self.drain_until_quiescent().await?;
 
         let min_lines = self.min_fingerprint_lines();
         for (ino, model) in &self.models {
