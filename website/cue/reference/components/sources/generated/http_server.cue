@@ -80,7 +80,7 @@ generated: components: sources: http_server: configuration: {
 		description: "If set, the name of the log field used to add the remote IP to each event"
 		required:    false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["hostname"]
 		}
 	}
@@ -109,7 +109,7 @@ generated: components: sources: http_server: configuration: {
 		description: "The URL path on which log event POST requests are sent."
 		required:    false
 		type: string: {
-			default: "/"
+			default:  "/"
 			examples: ["/event/path", "/logs"]
 		}
 	}
@@ -117,7 +117,7 @@ generated: components: sources: http_server: configuration: {
 		description: "The event key in which the requested URL path used to send the request is stored."
 		required:    false
 		type: string: {
-			default: "path"
+			default:  "path"
 			examples: ["vector_http_path"]
 		}
 	}

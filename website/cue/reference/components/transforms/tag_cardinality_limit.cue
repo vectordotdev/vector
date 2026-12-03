@@ -25,7 +25,7 @@ components: transforms: tag_cardinality_limit: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	// TODO: It'd be nice to have a way to define the description of the enum tag field on the Rust
@@ -63,32 +63,40 @@ components: transforms: tag_cardinality_limit: {
 				limit_exceeded_action: "drop_tag"
 			}
 			input: [
-				{metric: {
-					kind: "incremental"
-					name: "logins"
-					counter: value: 2.0
-					tags: user_id:  "user_id_1"
-				}},
-				{metric: {
-					kind: "incremental"
-					name: "logins"
-					counter: value: 2.0
-					tags: user_id:  "user_id_2"
-				}},
+				{
+					metric: {
+						kind: "incremental"
+						name: "logins"
+						counter: value: 2.0
+						tags: user_id:  "user_id_1"
+					}
+				},
+				{
+					metric: {
+						kind: "incremental"
+						name: "logins"
+						counter: value: 2.0
+						tags: user_id:  "user_id_2"
+					}
+				},
 			]
 			output: [
-				{metric: {
-					kind: "incremental"
-					name: "logins"
-					counter: value: 2.0
-					tags: user_id:  "user_id_1"
-				}},
-				{metric: {
-					kind: "incremental"
-					name: "logins"
-					counter: value: 2.0
-					tags: {}
-				}},
+				{
+					metric: {
+						kind: "incremental"
+						name: "logins"
+						counter: value: 2.0
+						tags: user_id:  "user_id_1"
+					}
+				},
+				{
+					metric: {
+						kind: "incremental"
+						name: "logins"
+						counter: value: 2.0
+						tags: {}
+					}
+				},
 			]
 		},
 	]

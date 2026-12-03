@@ -43,12 +43,16 @@ generated: components: sources: pulsar: configuration: {
 					}
 					credentials_url: {
 						description: """
-																The credentials URL.
+							The credentials URL.
 
-																A data URL is also supported.
-																"""
+							A data URL is also supported.
+							"""
 						required: true
-						type: string: examples: ["${OAUTH2_CREDENTIALS_URL}", "file:///oauth2_credentials", "data:application/json;base64,cHVsc2FyCg=="]
+						type: string: examples: [
+							"${OAUTH2_CREDENTIALS_URL}",
+							"file:///oauth2_credentials",
+							"data:application/json;base64,cHVsc2FyCg==",
+						]
 					}
 					issuer_url: {
 						description: "The issuer URL."
