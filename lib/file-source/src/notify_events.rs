@@ -144,6 +144,75 @@ impl NotifyEventSource {
         self.dir_refs.len()
     }
 
+    /// Test-only invariant check verifying that all ref-counted auxiliary maps
+    /// (`dir_refs`, `tracked_path_refs`, `tracked_paths`, `canonical_to_watched`,
+    /// `file_aliases`) match exact recomputed sums over `watched_files`.
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        let mut expected_dir_refs: HashMap<PathBuf, usize> = HashMap::new();
+        let mut expected_tracked_refs: HashMap<PathBuf, usize> = HashMap::new();
+        let mut expected_canonical_to_watched: HashMap<PathBuf, HashMap<PathBuf, usize>> =
+            HashMap::new();
+        let mut expected_file_aliases: HashMap<PathBuf, HashMap<PathBuf, usize>> = HashMap::new();
+
+        for rec in self.watched_files.values() {
+            *expected_tracked_refs
+                .entry(rec.watched_path.clone())
+                .or_insert(0) += 1;
+            if let Some(parent) = &rec.watched_parent {
+                let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.clone());
+                *expected_dir_refs.entry(canon.clone()).or_insert(0) += 1;
+                if canon != *parent {
+                    *expected_canonical_to_watched
+                        .entry(canon)
+                        .or_default()
+                        .entry(parent.clone())
+                        .or_insert(0) += 1;
+                }
+            }
+            if let Some(target) = &rec.canonical_target {
+                *expected_tracked_refs.entry(target.clone()).or_insert(0) += 1;
+                *expected_file_aliases
+                    .entry(target.clone())
+                    .or_default()
+                    .entry(rec.watched_path.clone())
+                    .or_insert(0) += 1;
+            }
+            if let Some(tp) = &rec.target_parent {
+                let canon = std::fs::canonicalize(tp).unwrap_or_else(|_| tp.clone());
+                *expected_dir_refs.entry(canon.clone()).or_insert(0) += 1;
+                if canon != *tp {
+                    *expected_canonical_to_watched
+                        .entry(canon)
+                        .or_default()
+                        .entry(tp.clone())
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+
+        assert_eq!(self.dir_refs, expected_dir_refs, "dir_refs drifted");
+        assert_eq!(
+            self.tracked_path_refs, expected_tracked_refs,
+            "tracked_path_refs drifted"
+        );
+        let expected_tracked_set: HashSet<PathBuf> =
+            expected_tracked_refs.keys().cloned().collect();
+        assert_eq!(
+            *self.tracked_paths.read().unwrap(),
+            expected_tracked_set,
+            "tracked_paths drifted"
+        );
+        assert_eq!(
+            self.canonical_to_watched, expected_canonical_to_watched,
+            "canonical_to_watched drifted"
+        );
+        assert_eq!(
+            self.file_aliases, expected_file_aliases,
+            "file_aliases drifted"
+        );
+    }
+
     fn track_path_ref(&mut self, path: PathBuf) {
         let count = self.tracked_path_refs.entry(path.clone()).or_insert(0);
         *count += 1;
@@ -439,7 +508,9 @@ mod tests {
 
         let mut source = NotifyEventSource::new().expect("create notify watcher");
         source.watch_path(fp_a, &file_a);
+        source.assert_invariants();
         source.watch_path(fp_b, &file_b);
+        source.assert_invariants();
         // Two files in the same directory -> only 1 OS directory watch.
         assert_eq!(source.watched_dir_count(), 1);
         assert_eq!(source.watched_file_count(), 2);
@@ -490,8 +561,10 @@ mod tests {
 
         // Ref-counting: unwatching one file keeps directory watch; unwatching both removes it.
         source.unwatch_path(fp_a);
+        source.assert_invariants();
         assert_eq!(source.watched_dir_count(), 1);
         source.unwatch_path(fp_b);
+        source.assert_invariants();
         assert_eq!(source.watched_dir_count(), 0);
         assert_eq!(source.watched_file_count(), 0);
     }
@@ -649,16 +722,19 @@ mod tests {
 
         let mut source = NotifyEventSource::new().expect("create notify watcher");
         source.watch_path(fp1, &symlink_file);
+        source.assert_invariants();
         assert_eq!(source.watched_dir_count(), 2);
 
         // Atomically retarget symlink to `target_2` and watch `fp2` BEFORE unwatching `fp1`.
         fs::remove_file(&symlink_file).unwrap();
         std::os::unix::fs::symlink(&target_2, &symlink_file).unwrap();
         source.watch_path(fp2, &symlink_file);
+        source.assert_invariants();
         assert_eq!(source.watched_dir_count(), 3);
 
         // Unwatching `fp1` must release `target_dir_1` while keeping `target_dir_2` active!
         source.unwatch_path(fp1);
+        source.assert_invariants();
         assert_eq!(source.watched_dir_count(), 2);
         assert_eq!(source.watched_file_count(), 1);
 
@@ -687,6 +763,7 @@ mod tests {
         );
 
         source.unwatch_path(fp2);
+        source.assert_invariants();
         assert_eq!(source.watched_dir_count(), 0);
         assert_eq!(source.watched_file_count(), 0);
     }

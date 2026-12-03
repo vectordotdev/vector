@@ -7,7 +7,7 @@ use std::{
 };
 
 use file_source_common::{FileFingerprint, MonotonicInstant};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use tokio::sync::Notify;
 
 const LEGACY_EOF_BACKOFF_MIN: Duration = Duration::from_millis(1);
@@ -285,7 +285,6 @@ struct AdaptiveEntry {
     path: PathBuf,
     order: u64,
     generation: u64,
-    dirty: bool,
     fallback_delay: Duration,
 }
 
@@ -293,20 +292,19 @@ struct AdaptiveEntry {
 ///
 /// - Files signaled by [`FsEvent::Modified`] / [`FsEvent::Created`] / [`FsEvent::Overflow`]
 ///   (or newly added, renamed, unfindable, or hitting `max_read_bytes`) are promoted
-///   immediately to the `dirty` queue and read on the very next tick with zero idle cliff.
+///   immediately to the `dirty: IndexSet` queue and read on the very next tick with zero idle cliff.
+/// - Because `dirty` is an `IndexSet` (and `schedule_fallback` / `on_file_removed` remove
+///   from it directly), duplicate selection and stale ready entries are structurally impossible.
 /// - Idle files are parked in a min-heap (`O(k log N)` per tick, compacted to `O(N)` memory)
-///   with exponential fallback backoff up to `fallback_max`.
-/// - Both `dirty` and `fallback_heap` entries are validated against `(order, generation)`
-///   so stale entries from prior EOFs or removed-and-re-added fingerprints can never cause
-///   early polls or duplicate selection within a tick.
+///   with exponential fallback backoff up to `fallback_max`, validated against `(order, generation)`.
 #[derive(Debug)]
 pub struct AdaptiveEventScheduler {
     config: AdaptiveSchedulerConfig,
     next_order: u64,
     entries: HashMap<FileFingerprint, AdaptiveEntry>,
     path_to_fp: HashMap<PathBuf, FileFingerprint>,
-    /// Files known or suspected to have unread data ready immediately: `(order, generation, file_id)`.
-    dirty: Vec<(u64, u64, FileFingerprint)>,
+    /// Deduplicated set of files ready to read immediately on the next tick.
+    dirty: IndexSet<FileFingerprint>,
     /// Min-heap of `(next_due_at, order, generation, file_id)` for fallback polling.
     fallback_heap: BinaryHeap<Reverse<(MonotonicInstant, u64, u64, FileFingerprint)>>,
 }
@@ -319,19 +317,17 @@ impl AdaptiveEventScheduler {
             next_order: 0,
             entries: HashMap::new(),
             path_to_fp: HashMap::new(),
-            dirty: Vec::new(),
+            dirty: IndexSet::new(),
             fallback_heap: BinaryHeap::new(),
         }
     }
 
     fn mark_dirty(&mut self, file_id: FileFingerprint) {
         if let Some(entry) = self.entries.get_mut(&file_id)
-            && !entry.dirty
+            && self.dirty.insert(file_id)
         {
-            entry.dirty = true;
             entry.generation = entry.generation.wrapping_add(1);
             entry.fallback_delay = self.config.fallback_min;
-            self.dirty.push((entry.order, entry.generation, file_id));
         }
     }
 
@@ -341,8 +337,8 @@ impl AdaptiveEventScheduler {
         reset_delay: bool,
         now: MonotonicInstant,
     ) {
+        self.dirty.shift_remove(&file_id);
         if let Some(entry) = self.entries.get_mut(&file_id) {
-            entry.dirty = false;
             entry.generation = entry.generation.wrapping_add(1);
             if reset_delay {
                 entry.fallback_delay = self.config.fallback_min;
@@ -364,9 +360,11 @@ impl AdaptiveEventScheduler {
         if self.fallback_heap.len() > limit {
             self.fallback_heap
                 .retain(|Reverse((_, order, gen_id, fp))| {
-                    self.entries
-                        .get(fp)
-                        .is_some_and(|e| e.order == *order && e.generation == *gen_id && !e.dirty)
+                    !self.dirty.contains(fp)
+                        && self
+                            .entries
+                            .get(fp)
+                            .is_some_and(|e| e.order == *order && e.generation == *gen_id)
                 });
         }
     }
@@ -390,11 +388,10 @@ impl ReadScheduler for AdaptiveEventScheduler {
                 path: path_buf,
                 order,
                 generation: 1,
-                dirty: true,
                 fallback_delay: self.config.fallback_min,
             },
         );
-        self.dirty.push((order, 1, file_id));
+        self.dirty.insert(file_id);
     }
 
     fn on_file_renamed(
@@ -416,6 +413,7 @@ impl ReadScheduler for AdaptiveEventScheduler {
     }
 
     fn on_file_removed(&mut self, file_id: FileFingerprint) {
+        self.dirty.shift_remove(&file_id);
         if let Some(entry) = self.entries.remove(&file_id)
             && self.path_to_fp.get(&entry.path) == Some(&file_id)
         {
@@ -477,42 +475,32 @@ impl ReadScheduler for AdaptiveEventScheduler {
                 break;
             }
             self.fallback_heap.pop();
-            if let Some(entry) = self.entries.get_mut(&file_id)
+            if !self.dirty.contains(&file_id)
+                && let Some(entry) = self.entries.get_mut(&file_id)
                 && entry.order == order
                 && entry.generation == gen_id
-                && !entry.dirty
             {
-                entry.dirty = true;
                 entry.generation = entry.generation.wrapping_add(1);
-                self.dirty.push((entry.order, entry.generation, file_id));
+                self.dirty.insert(file_id);
             }
         }
 
-        // 2. Drain `dirty`, validating each item against `(order, generation, dirty)` so
-        //    stale entries can never trigger early polls or duplicate selection.
-        let mut ready: Vec<(u64, FileFingerprint)> = Vec::new();
-        for (order, gen_id, fp) in self.dirty.drain(..) {
-            if let Some(entry) = self.entries.get_mut(&fp)
-                && entry.order == order
-                && entry.generation == gen_id
-                && entry.dirty
-            {
-                entry.dirty = false;
-                ready.push((order, fp));
-            }
-        }
-
+        // 2. Drain `dirty` (already deduplicated by `IndexSet`).
         if self.config.oldest_first {
+            let mut ready: Vec<(u64, FileFingerprint)> = self
+                .dirty
+                .drain(..)
+                .filter_map(|fp| self.entries.get(&fp).map(|e| (e.order, fp)))
+                .collect();
             ready.sort_by_key(|(order, _)| *order);
-        }
-
-        for (_, fp) in ready {
-            out.push(fp);
+            out.extend(ready.into_iter().map(|(_, fp)| fp));
+        } else {
+            out.extend(self.dirty.drain(..));
         }
     }
 
     fn next_wakeup(&self, now: MonotonicInstant) -> Option<MonotonicInstant> {
-        if self.entries.values().any(|e| e.dirty) {
+        if !self.dirty.is_empty() {
             return Some(now);
         }
         self.fallback_heap.peek().map(|Reverse((due, ..))| *due)
