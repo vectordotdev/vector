@@ -29,6 +29,7 @@ paths:
   - "src/internal_events/aws_*"
   - "src/sources/aws_*/**"
   - "src/sources/util/**"
+  - "src/sinks/aws/**"
   - "src/sinks/aws_*/**"
   - "src/sinks/util/**"
   - "src/transforms/aws_*"
