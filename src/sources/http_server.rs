@@ -370,11 +370,18 @@ impl SourceConfig for SimpleHttpConfig {
             .get::<crate::config::watcher::ConfigWatcherEnabled>()
             .and_then(|enabled| enabled.0.as_ref());
         let tls_file_watcher = if let Some(watcher_config) = watcher_config {
-            self.tls
+            match self
+                .tls
                 .as_ref()
                 .map(|tls| TlsFileWatcher::new(tls, watcher_config))
-                .transpose()?
-                .flatten()
+                .transpose()
+            {
+                Ok(watcher) => watcher.flatten(),
+                Err(error) => {
+                    error!(message = "Failed to watch HTTP server TLS files; the source will continue without live TLS reloads.", %error);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -2254,7 +2261,10 @@ mod tests {
                 .watch_paths
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(paths.files.contains(&next_target));
+            let expected_target = fs::canonicalize(&next_target_dir)
+                .unwrap()
+                .join("server.crt");
+            assert!(paths.files.contains(&expected_target));
             assert!(
                 watcher
                     .watched_directories
