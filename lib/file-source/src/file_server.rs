@@ -649,7 +649,7 @@ fn take_discovery_wakeup(
     notify_wakeup_ready: bool,
     backstop_due: bool,
 ) -> NotifyWakeup {
-    let mut wakeup = if notify_wakeup_ready {
+    let mut wakeup = if notify_wakeup_ready || backstop_due {
         pending.take()
     } else {
         NotifyWakeup::default()
@@ -3330,6 +3330,18 @@ mod tests {
             wakeup.targeted_change_paths().is_none(),
             "a due backstop must not take the targeted-path shortcut"
         );
+        assert!(wakeup.names(Path::new("/var/log/unnotified.log"), None));
+    }
+
+    #[test]
+    fn due_backstop_consumes_a_throttled_named_wakeup_and_marks_all() {
+        let changed_path = PathBuf::from("/var/log/changed.log");
+        let mut pending = NotifyWakeup::default();
+        pending.add_paths([changed_path]);
+
+        let wakeup = take_discovery_wakeup(&mut pending, false, true);
+
+        assert!(!pending.is_pending());
         assert!(wakeup.names(Path::new("/var/log/unnotified.log"), None));
     }
 
