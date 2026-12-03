@@ -605,12 +605,9 @@ where
         // `reroute_dropped`, however, we still need to do the clone to ensure that we can forward
         // the event to the `dropped` output.
         //
-        // A metric can also fail a program that the compiler considers infallible. When the metric
-        // rejects an edit, such as a string assigned to `.gauge.value`, VRL ignores the error and
-        // the field keeps its old value, while the compiler assumes the new one. A later
-        // expression that relies on the assumed type can then fail. `del()` can edit a metric too,
-        // and its paths are only listed as queries, so both lists count. Metadata edits are never
-        // rejected, so `%` paths don't.
+        // A rejected metric edit can make a program that the compiler marked infallible fail at
+        // runtime. Check both path lists because `del()` paths are tracked as queries, and skip
+        // `%` paths because metadata edits are never rejected.
         let info = self.program.info();
         let forward_on_error = !self.drop_on_error || self.reroute_dropped;
         let forward_on_abort = !self.drop_on_abort || self.reroute_dropped;
@@ -1594,9 +1591,8 @@ mod tests {
         }
     }
 
-    /// The metric rejects the string assigned to `.gauge.value`, so the value stays a float while
-    /// the compiler assumes a string. `upcase` then fails, although the compiler considers the
-    /// program infallible. The tag edits before it succeed and must not reach the output.
+    /// The metric rejects the string assigned to `.gauge.value`, so `upcase` fails although the
+    /// compiler considers the program infallible. The tag edits before it must not reach the output.
     const REJECTED_METRIC_WRITE: &str = r#"
         .tags.env = "prod"
         del(.tags.region)
