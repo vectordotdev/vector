@@ -537,7 +537,7 @@ pub fn subscribe(
 ) -> SubscribeHandles {
     let components_patterns = Arc::from(components_patterns);
 
-    let poll_handle = tokio::spawn(poll_components(
+    let poll_handle = vector_common::spawn_in_current_span(poll_components(
         client.clone(),
         tx.clone(),
         interval,
@@ -547,65 +547,65 @@ pub fn subscribe(
 
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut metric_handles = vec![
-        tokio::spawn(received_bytes_totals(
+        vector_common::spawn_in_current_span(received_bytes_totals(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(received_bytes_throughputs(
+        vector_common::spawn_in_current_span(received_bytes_throughputs(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(received_events_totals(
+        vector_common::spawn_in_current_span(received_events_totals(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(received_events_throughputs(
+        vector_common::spawn_in_current_span(received_events_throughputs(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(sent_bytes_totals(
+        vector_common::spawn_in_current_span(sent_bytes_totals(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(sent_bytes_throughputs(
+        vector_common::spawn_in_current_span(sent_bytes_throughputs(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(sent_events_totals(
+        vector_common::spawn_in_current_span(sent_events_totals(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(sent_events_throughputs(
+        vector_common::spawn_in_current_span(sent_events_throughputs(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(errors_totals(
+        vector_common::spawn_in_current_span(errors_totals(
             client.clone(),
             tx.clone(),
             interval,
             Arc::clone(&components_patterns),
         )),
-        tokio::spawn(uptime_changed(client.clone(), tx.clone(), interval)),
+        vector_common::spawn_in_current_span(uptime_changed(client.clone(), tx.clone(), interval)),
     ];
 
     #[cfg(unix)]
-    metric_handles.push(tokio::spawn(allocated_bytes(
+    metric_handles.push(vector_common::spawn_in_current_span(allocated_bytes(
         client,
         tx,
         interval,

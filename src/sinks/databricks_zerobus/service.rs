@@ -890,13 +890,13 @@ mod tests {
         // Spawn two concurrent ingests. Each clones the same stream `Arc`,
         // then blocks in the gate.
         let s1 = service.clone();
-        let t1 = tokio::spawn(async move {
+        let t1 = crate::spawn_in_current_span(async move {
             let stream = current_stream(&s1).await;
             s1.ingest(stream, dummy_batch(), GroupedCountByteSize::new_untagged())
                 .await
         });
         let s2 = service.clone();
-        let t2 = tokio::spawn(async move {
+        let t2 = crate::spawn_in_current_span(async move {
             let stream = current_stream(&s2).await;
             s2.ingest(stream, dummy_batch(), GroupedCountByteSize::new_untagged())
                 .await

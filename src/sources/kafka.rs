@@ -2082,7 +2082,7 @@ mod integration_test {
 
         let (consumer, callback_rx) = create_consumer(&config, acknowledgements).unwrap();
 
-        tokio::spawn(kafka_source(
+        crate::spawn_in_current_span(kafka_source(
             config,
             consumer,
             callback_rx,
@@ -2175,14 +2175,14 @@ mod integration_test {
         let (tx, rx1) = delay_pipeline(1, Duration::from_millis(200), EventStatus::Delivered);
         let (trigger_shutdown1, shutdown_done1) =
             spawn_kafka(tx, config.clone(), true, false, LogNamespace::Legacy);
-        let events1 = tokio::spawn(collect_n(rx1, NEVENTS));
+        let events1 = crate::spawn_in_current_span(collect_n(rx1, NEVENTS));
 
         sleep(Duration::from_secs(1)).await;
 
         let (tx, rx2) = delay_pipeline(2, Duration::from_millis(DELAY), EventStatus::Delivered);
         let (trigger_shutdown2, shutdown_done2) =
             spawn_kafka(tx, config, true, false, LogNamespace::Legacy);
-        let events2 = tokio::spawn(collect_n(rx2, NEVENTS));
+        let events2 = crate::spawn_in_current_span(collect_n(rx2, NEVENTS));
 
         sleep(Duration::from_secs(5)).await;
 

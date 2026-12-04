@@ -645,7 +645,7 @@ mod tests {
             .unwrap();
 
         let (mut rx, _trigger, server) = build_test_server(addr);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let events = ["first", "second"].map(|message| {
@@ -822,7 +822,7 @@ mod tests {
             .unwrap();
 
         let (mut rx, _trigger, server) = build_test_server(addr);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (small_batch, mut small_receiver) = BatchNotifier::new_with_receiver();
         let (dropped_batch, mut dropped_receiver) = BatchNotifier::new_with_receiver();

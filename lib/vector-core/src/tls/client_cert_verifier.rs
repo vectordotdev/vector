@@ -231,7 +231,7 @@ mod tests {
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = vector_common::spawn_in_current_span(async move {
             let mut outcomes = Vec::with_capacity(connections);
             for _ in 0..connections {
                 let mut stream = listener.accept().await.unwrap();

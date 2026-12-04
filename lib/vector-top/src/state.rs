@@ -458,7 +458,7 @@ impl ComponentRow {
 pub fn updater(mut event_rx: EventRx, mut ui_event_rx: UiEventRx, mut state: State) -> StateRx {
     let (tx, rx) = watch::channel(state.clone());
 
-    tokio::spawn(async move {
+    vector_common::spawn_in_current_span(async move {
         loop {
             tokio::select! {
                 biased;

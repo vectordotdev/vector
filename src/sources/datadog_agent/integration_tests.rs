@@ -80,7 +80,7 @@ async fn wait_for_message() {
         ),
     ]);
     let context = SourceContext::new_test(sender, Some(schema_definitions));
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         let config: DatadogAgentConfig =
             serde_json::from_value(DatadogAgentConfig::generate_config()).unwrap();
         config.build(context).await.unwrap().await.unwrap();
@@ -123,7 +123,7 @@ async fn wait_for_traces() {
         ),
     ]);
     let context = SourceContext::new_test(sender, Some(schema_definitions));
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         let config =
             serde_yaml::from_str::<DatadogAgentConfig>("address: \"0.0.0.0:8081\"").unwrap();
         config.build(context).await.unwrap().await.unwrap();

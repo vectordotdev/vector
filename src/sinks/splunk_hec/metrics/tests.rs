@@ -396,7 +396,7 @@ async fn splunk_passthrough_token() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = build_test_server(addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let events = vec![
         get_event_with_token("passthrough-token-1"),

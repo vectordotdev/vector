@@ -40,7 +40,7 @@ async fn start_test(events: Vec<Event>) -> (Vec<Event>, Receiver<(http::request:
 
     // Always return OK from server. We're not testing responses.
     let (rx, _trigger, server) = build_test_server_status(addr, StatusCode::OK);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, receiver) = BatchNotifier::new_with_receiver();
 

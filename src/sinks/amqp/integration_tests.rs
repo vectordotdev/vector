@@ -386,7 +386,7 @@ async fn amqp_round_trip() {
         .await
         .unwrap();
 
-    let _source_fut = tokio::spawn(amqp_source);
+    let _source_fut = crate::spawn_in_current_span(amqp_source);
 
     // Have sink publish events
     let events_fut = async move {
@@ -395,7 +395,7 @@ async fn amqp_round_trip() {
         run_and_assert_sink_compliance(amqp_sink, events, &SINK_TAGS).await;
         num_events
     };
-    let nb_events_published = tokio::spawn(events_fut).await.unwrap();
+    let nb_events_published = crate::spawn_in_current_span(events_fut).await.unwrap();
     let output = crate::test_util::collect_n(rx, 1000).await;
 
     assert_eq!(output.len(), nb_events_published);

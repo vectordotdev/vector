@@ -86,7 +86,7 @@ pub(crate) async fn test() {
         };
 
         let (tx, rx) = SourceSender::new_test();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config
                 .build(SourceContext::new_test(tx, None))
                 .await

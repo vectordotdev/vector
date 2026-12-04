@@ -481,7 +481,7 @@ mod test {
             let (_guard, in_addr) = next_addr();
             let config = StatsdConfig::Udp(UdpConfig::from_address(in_addr.into()));
             let (sender, mut receiver) = mpsc::channel(200);
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let (_guard, bind_addr) = next_addr();
                 let socket = UdpSocket::bind(bind_addr).await.unwrap();
                 socket.connect(in_addr).await.unwrap();
@@ -500,7 +500,7 @@ mod test {
             let (_guard, in_addr) = next_addr();
             let config = StatsdConfig::Tcp(TcpConfig::from_address(in_addr.into()));
             let (sender, mut receiver) = mpsc::channel(200);
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 while let Some(bytes) = receiver.next().await {
                     tokio::net::TcpStream::connect(in_addr)
                         .await
@@ -521,7 +521,7 @@ mod test {
             let (_guard, in_addr) = next_addr();
             let config = StatsdConfig::Tcp(TcpConfig::from_address(in_addr.into()));
             let (sender, mut receiver) = mpsc::channel(200);
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 while let Some(bytes) = receiver.next().await {
                     tokio::net::TcpStream::connect(in_addr)
                         .await
@@ -550,7 +550,7 @@ mod test {
                 .into(),
             );
             let (sender, mut receiver) = mpsc::channel(200);
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 while let Some(bytes) = receiver.next().await {
                     tokio::net::UnixStream::connect(&in_path)
                         .await
@@ -573,7 +573,7 @@ mod test {
         let statsd_config = StatsdConfig::Udp(config);
         let (mut sender, mut receiver) = mpsc::channel(200);
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (_guard, bind_addr) = next_addr();
             let socket = UdpSocket::bind(bind_addr).await.unwrap();
             socket.connect(in_addr).await.unwrap();
@@ -590,7 +590,7 @@ mod test {
             .await
             .expect("failed to build source");
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             sink.await.expect("sink should not fail");
         });
 
@@ -627,7 +627,7 @@ mod test {
             .await
             .expect("failed to build statsd source");
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             sink.await.expect("sink should not fail");
         });
 
@@ -721,7 +721,7 @@ mod test {
             .await
             .expect("failed to build statsd source");
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             sink.await.expect("sink should not fail");
         });
 

@@ -154,7 +154,7 @@ mod tests {
             .await
             .unwrap();
         let meta_cache = MetaCache::new();
-        tokio::spawn(custom_reflector(
+        crate::spawn_in_current_span(custom_reflector(
             store_w,
             meta_cache,
             rx,
@@ -183,7 +183,7 @@ mod tests {
             .await
             .unwrap();
         let meta_cache = MetaCache::new();
-        tokio::spawn(custom_reflector(
+        crate::spawn_in_current_span(custom_reflector(
             store_w,
             meta_cache,
             rx,
@@ -220,7 +220,7 @@ mod tests {
             .await
             .unwrap();
         let meta_cache = MetaCache::new();
-        tokio::spawn(custom_reflector(
+        crate::spawn_in_current_span(custom_reflector(
             store_w,
             meta_cache,
             rx,

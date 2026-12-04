@@ -79,7 +79,7 @@ async fn test_send_to_statsd() {
         let (sink, _healthcheck) = config.build(context).await.unwrap();
 
         let socket = UdpSocket::bind(addr).await.unwrap();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let mut stream = UdpFramed::new(socket, BytesCodec::new())
                 .map_err(|error| error!(message = "Error reading line.", %error))
                 .map_ok(|(bytes, _addr)| bytes.freeze());

@@ -1018,7 +1018,7 @@ mod integration_tests {
             let cx = SourceContext::new_test(tx, None);
             let namespace = cx.log_namespace(Some(log_namespace));
             let source = config.build(cx).await.unwrap();
-            tokio::spawn(async move { source.await.unwrap() });
+            crate::spawn_in_current_span(async move { source.await.unwrap() });
 
             let events = collect_n(rx, expected_lines.len()).await;
 

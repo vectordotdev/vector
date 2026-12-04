@@ -357,7 +357,7 @@ mod tests {
         let (sink, _) = SinkConfig::build(&config, cx).await.unwrap();
 
         let (rx, _trigger, server) = build_test_server(addr);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         // Make our test metrics.
         let metrics = vec![
@@ -423,7 +423,7 @@ mod tests {
         let (sink, _) = SinkConfig::build(&config, cx).await.unwrap();
 
         let (rx, _trigger, server) = build_test_server(addr);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         // Make our test metrics.
         let metrics = vec![Event::from(

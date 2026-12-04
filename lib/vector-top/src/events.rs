@@ -11,7 +11,7 @@ pub fn capture_key_press() -> (mpsc::UnboundedReceiver<KeyEvent>, oneshot::Sende
 
     let mut events = EventStream::new();
 
-    tokio::spawn(async move {
+    vector_common::spawn_in_current_span(async move {
         loop {
             tokio::select! {
                 biased;

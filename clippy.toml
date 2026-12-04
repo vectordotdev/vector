@@ -14,6 +14,7 @@ disallowed-methods = [
   { path = "zstd::stream::decode_all", reason = "Use `vector_common::decompression::CappedDecoder::zstd` (or `CappedDecoder::zstd_http` in HTTP contexts) to enforce the decompression size cap." },
   { path = "zstd::bulk::decompress", reason = "Use `vector_common::decompression::CappedDecoder::zstd` (or `CappedDecoder::zstd_http` in HTTP contexts) to enforce the decompression size cap." },
   { path = "warp::body::bytes", reason = "Reads the whole request body into memory unbounded. Use `crate::sources::util::http::capped_body()` to cap the compressed body size at the global decompressed-size limit." },
+  { path = "tokio::spawn", reason = "Spawn does not propagate the current span in the child task, preventing metrics and logs from being correctly tagged within it. Use vector_lib::spawn_in_current_span, or add .instrument and mute this warning.", replacement = "vector_lib::spawn_in_current_span" },
 ]
 
 disallowed-macros = [

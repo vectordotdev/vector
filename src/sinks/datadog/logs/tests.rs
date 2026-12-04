@@ -66,7 +66,7 @@ async fn start_test_sink(
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, trigger, server) = test_server(addr, api_status);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
     (guard, trigger, sink, rx)
 }
 
@@ -283,7 +283,7 @@ async fn api_key_in_metadata_inner(api_status: ApiStatus) {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = test_server(addr, api_status);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (expected_messages, events) = random_lines_with_stream(100, 10, None);
 
@@ -363,7 +363,7 @@ async fn multiple_api_keys_inner(api_status: ApiStatus) {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = test_server(addr, api_status);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let events = vec![
         event_with_api_key("mow", "pkc"),
@@ -416,7 +416,7 @@ async fn headers_inner(api_status: ApiStatus) {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = test_server(addr, api_status);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (_expected_messages, events) = random_lines_with_stream(100, 10, None);
 
@@ -481,7 +481,7 @@ async fn retries_transport_errors() {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     let (shutdown, mut stopped) = tokio::sync::oneshot::channel();
     let server_requests = Arc::clone(&requests);
-    let server = tokio::spawn(async move {
+    let server = crate::spawn_in_current_span(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
             let (stream, _) = tokio::select! {
@@ -571,7 +571,7 @@ async fn does_not_send_too_big_payloads() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (mut rx, _trigger, server) = test_server(addr, ApiStatus::OKv2);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     // Generate input that will require escaping when serialized to json, and therefore grow in size
     // between batching and encoding. This is a very specific example that will fit in a batch of
@@ -625,7 +625,7 @@ async fn global_options() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = test_server(addr, ApiStatus::OKv1);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, receiver) = BatchNotifier::new_with_receiver();
     let (_expected, events) = random_lines_with_stream(100, 10, Some(batch));
@@ -672,7 +672,7 @@ async fn override_global_options() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = test_server(addr, ApiStatus::OKv1);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, receiver) = BatchNotifier::new_with_receiver();
     let (_expected, events) = random_lines_with_stream(100, 10, Some(batch));

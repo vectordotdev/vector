@@ -1245,7 +1245,7 @@ mod tests {
         let (sink, _) = SinkConfig::build(&config, cx).await.unwrap();
 
         let (rx, _trigger, server) = build_test_server_status(addr, status_code);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
 

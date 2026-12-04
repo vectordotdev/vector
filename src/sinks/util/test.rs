@@ -117,7 +117,7 @@ where
             let responder = responder.clone();
             let tx = tx.clone();
             let watcher = graceful.watcher();
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let service = service_fn(move |req: Request<Incoming>| {
                     let responder = responder.clone();
                     let mut tx = tx.clone();
@@ -126,7 +126,7 @@ where
                         let bytes = body.collect().await.unwrap().to_bytes();
                         let response = responder();
                         if response.status().is_success() {
-                            tokio::spawn(async move {
+                            crate::spawn_in_current_span(async move {
                                 tx.send((parts, bytes)).await.unwrap();
                             });
                         }
@@ -206,11 +206,11 @@ mod tests {
     async fn shutdown_closes_keep_alive_connections() {
         let (_guard, addr) = next_addr();
         let (mut rx, trigger, server) = build_test_server(addr);
-        let server = tokio::spawn(server);
+        let server = crate::spawn_in_current_span(server);
 
         let stream = TcpStream::connect(addr).await.unwrap();
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
-        tokio::spawn(connection);
+        crate::spawn_in_current_span(connection);
 
         let response = sender.send_request(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);

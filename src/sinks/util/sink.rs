@@ -616,7 +616,7 @@ mod tests {
         fn new(value: usize, counter: &Counter) -> Self {
             let (batch, receiver) = BatchNotifier::new_with_receiver();
             let counter = Arc::clone(counter);
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 if receiver.await == BatchStatus::Delivered {
                     counter.fetch_add(value, Relaxed);
                 }

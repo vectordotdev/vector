@@ -388,7 +388,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(source);
+            crate::spawn_in_current_span(source);
             wait_for_tcp(address).await;
 
             let proto = MaybeTlsSettings::from_config(tls.as_ref(), true)

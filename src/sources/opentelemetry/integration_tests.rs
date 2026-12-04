@@ -77,7 +77,7 @@ async fn receive_logs_legacy_namespace() {
             .build(SourceContext::new_test(sender, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         wait_for_tcp(source_grpc_address()).await;
         wait_for_tcp(source_http_address()).await;
 
@@ -181,7 +181,7 @@ async fn receive_trace() {
             .build(SourceContext::new_test(sender, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         wait_for_tcp(source_grpc_address()).await;
         wait_for_tcp(source_http_address()).await;
 
@@ -295,7 +295,7 @@ async fn receive_metric() {
             .build(SourceContext::new_test(sender, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         wait_for_tcp(source_grpc_address()).await;
         wait_for_tcp(source_http_address()).await;
 

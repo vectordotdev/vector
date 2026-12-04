@@ -86,7 +86,7 @@ async fn okta_compliance() {
             }
         });
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     let events = run_compliance(OktaConfig {
@@ -154,7 +154,7 @@ async fn okta_follows_rel() {
             }
         });
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(addr));
     wait_for_tcp(addr).await;
 
     let events = run_compliance(OktaConfig {
@@ -230,7 +230,7 @@ async fn okta_persists_rel() {
             }
         });
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(addr));
     wait_for_tcp(addr).await;
 
     let events = run_compliance(OktaConfig {

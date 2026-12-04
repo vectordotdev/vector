@@ -60,7 +60,7 @@ async fn sends_metric() {
         ..Default::default()
     };
     let (rx, trigger, server) = build_test_server(in_addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let context = SinkContext::default();
     let (sink, _healthcheck) = config.build(context).await.unwrap();
@@ -121,7 +121,7 @@ async fn sends_multiple_metrics() {
         ..Default::default()
     };
     let (rx, trigger, server) = build_test_server(in_addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let context = SinkContext::default();
     let (sink, _healthcheck) = config.build(context).await.unwrap();
@@ -208,7 +208,7 @@ async fn does_not_aggregate_metrics() {
         ..Default::default()
     };
     let (rx, trigger, server) = build_test_server(in_addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let context = SinkContext::default();
     let (sink, _healthcheck) = config.build(context).await.unwrap();

@@ -58,7 +58,7 @@ async fn start_test_with_config(
         let (sink, _) = config.build(cx).await.unwrap();
 
         let (rx, _trigger, server) = build_test_server_status(addr, http_status_code);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (batch, receiver) = BatchNotifier::new_with_receiver();
         let stream = map_event_batch_stream(stream::iter(events), Some(batch));
@@ -351,7 +351,7 @@ async fn global_options() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = build_test_server_status(addr, StatusCode::OK);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let t = simple_trace_event("a_resource".to_string());
     let events = stream::iter(vec![Event::Trace(t)]);
@@ -396,7 +396,7 @@ async fn override_global_options() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = build_test_server_status(addr, StatusCode::OK);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let t = simple_trace_event("a_resource".to_string());
     let events = stream::iter(vec![Event::Trace(t)]);

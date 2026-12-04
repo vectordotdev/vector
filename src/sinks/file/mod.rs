@@ -1064,7 +1064,7 @@ mod tests {
 
         let (mut tx, rx) = futures::channel::mpsc::channel(0);
 
-        let sink_handle = tokio::spawn(async move {
+        let sink_handle = crate::spawn_in_current_span(async move {
             assert_sink_compliance(&FILE_SINK_TAGS, async move {
                 let sink = FileSink::new(&config, &SinkContext::default()).unwrap();
                 VectorSink::from_event_streamsink(sink)

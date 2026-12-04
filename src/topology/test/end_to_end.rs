@@ -49,7 +49,7 @@ fn http_client(
     let body = body.into();
     let (tx, rx) = oneshot::channel();
 
-    let sender = tokio::spawn(async move {
+    let sender = crate::spawn_in_current_span(async move {
         let result = reqwest::Client::new()
             .post(format!("http://{address}/"))
             .body(body)

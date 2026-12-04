@@ -360,7 +360,7 @@ async fn source_with_sender(
     let schema_definitions =
         HashMap::from([(Some(LOGS.to_owned()), test_logs_schema_definition())]);
     let context = SourceContext::new_test(sender, Some(schema_definitions));
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         config.build(context).await.unwrap().await.unwrap();
     });
     wait_for_tcp(address).await;
@@ -1928,7 +1928,7 @@ async fn decode_traces_idx_expansion_over_limit_is_rejected() {
         ))
         .unwrap();
         let context = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config.build(context).await.unwrap().await.unwrap();
         });
         wait_for_tcp(address).await;
@@ -2034,7 +2034,7 @@ async fn decode_traces_idx_agent_metadata_copies_count_against_the_budget() {
         ))
         .unwrap();
         let context = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config.build(context).await.unwrap().await.unwrap();
         });
         wait_for_tcp(address).await;
@@ -2078,7 +2078,7 @@ async fn decode_traces_legacy_agent_metadata_copies_are_not_budgeted() {
         ))
         .unwrap();
         let context = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config.build(context).await.unwrap().await.unwrap();
         });
         wait_for_tcp(address).await;
@@ -2119,7 +2119,7 @@ async fn decode_traces_mixed_request_budgets_only_idx_agent_metadata_copies() {
         ))
         .unwrap();
         let context = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config.build(context).await.unwrap().await.unwrap();
         });
         wait_for_tcp(address).await;
@@ -2464,7 +2464,7 @@ async fn enabled_data_types_rejects_requests_for_other_data_types() {
         .build(SourceContext::new_test(sender, None))
         .await
         .unwrap();
-    tokio::spawn(source);
+    crate::spawn_in_current_span(source);
     wait_for_tcp(address).await;
 
     assert_eq!(
@@ -4537,7 +4537,7 @@ async fn apm_stats_routing() {
             .build(SourceContext::new_test(sender, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let body = if path == DD_API_STATS_PATH {
@@ -4619,7 +4619,7 @@ async fn apm_stats_source(
     ))
     .unwrap();
     let context = SourceContext::new_test(sender, None);
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         config.build(context).await.unwrap().await.unwrap();
     });
     wait_for_tcp(address).await;

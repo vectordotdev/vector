@@ -547,19 +547,19 @@ mod integration_test {
         let frozen_replies = Arc::clone(&frozen);
         let held = Arc::clone(&reply_held);
         let release = Arc::clone(&release_reply);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             loop {
                 let (inbound, _) = listener.accept().await.unwrap();
                 let outbound = TcpStream::connect((host.as_str(), port)).await.unwrap();
                 let (mut client_read, mut client_write) = inbound.into_split();
                 let (mut server_read, mut server_write) = outbound.into_split();
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     _ = tokio::io::copy(&mut client_read, &mut server_write).await;
                 });
                 let frozen = Arc::clone(&frozen_replies);
                 let held = Arc::clone(&held);
                 let release = Arc::clone(&release);
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     let mut buf = vec![0; 16 * 1024];
                     loop {
                         let Ok(n @ 1..) = server_read.read(&mut buf).await else {
@@ -603,8 +603,8 @@ mod integration_test {
 
         let (tx, rx) = SourceSender::new_test();
         let (cx, shutdown) = SourceContext::new_shutdown(&ComponentKey::from("redis"), tx);
-        let source = tokio::spawn(config.build(cx).await.unwrap());
-        let _received = tokio::spawn(rx.count());
+        let source = crate::spawn_in_current_span(config.build(cx).await.unwrap());
+        let _received = crate::spawn_in_current_span(rx.count());
 
         // Let the source connect and block on the empty list, then stop delivering replies so
         // its in-flight pop never completes.
@@ -649,7 +649,7 @@ mod integration_test {
             .await
             .expect("source should not fail to build");
 
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
 
         // Briefly wait to ensure the source is subscribed.
         //

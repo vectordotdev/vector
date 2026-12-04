@@ -600,7 +600,7 @@ fn spawn_input_driver(
 
     let now = Utc::now();
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         for mut input_event in input_events {
             input_tx
                 .send(input_event.clone())
@@ -687,7 +687,7 @@ fn spawn_output_driver(
 ) -> JoinHandle<Vec<Event>> {
     let output_runner_metrics = Arc::clone(runner_metrics);
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         let timeout = tokio::time::sleep(Duration::from_secs(8));
         tokio::pin!(timeout);
 

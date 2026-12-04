@@ -146,7 +146,7 @@ impl Transport {
                 };
                 let client = HttpClient::new(tls, &proxy).unwrap();
                 let request = request.map(BodyExt::boxed_unsync);
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     client
                         .send(request)
                         .await
@@ -158,7 +158,7 @@ impl Transport {
                 let client: Http2Client<RequestBody> =
                     Http2Client::new(no_tls(), &proxy, Builder::new(TokioExecutor::new())).unwrap();
                 let response = client.request(request.map(BodyExt::boxed_unsync));
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     response
                         .await
                         .map(|response| response.status())
@@ -180,7 +180,7 @@ impl Transport {
                         .http_connector(&settings, &components)
                 };
                 let request = HttpRequest::try_from(request.map(SdkBody::from_body_1_x)).unwrap();
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     connector
                         .call(request)
                         .await

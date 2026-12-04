@@ -61,7 +61,7 @@ async fn basic_read_write_loop() {
 
             // Now create a reader and writer task that will take a set of input messages, buffer
             // them, read them out, and then make sure nothing was missed.
-            let write_task = tokio::spawn(async move {
+            let write_task = vector_common::spawn_in_current_span(async move {
                 for item in input_items {
                     writer
                         .write_record(item)
@@ -72,7 +72,7 @@ async fn basic_read_write_loop() {
                 writer.close();
             });
 
-            let read_task = tokio::spawn(async move {
+            let read_task = vector_common::spawn_in_current_span(async move {
                 let mut items = Vec::new();
                 while let Some(mut record) = read_next(&mut reader).await {
                     acknowledge(record.take_finalizers()).await;

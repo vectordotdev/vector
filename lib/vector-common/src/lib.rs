@@ -153,6 +153,7 @@ where
     T: Send + 'static,
 {
     use tracing::Instrument as _;
+    #[allow(clippy::disallowed_methods)] // This is the sanctioned wrapper.
     tokio::spawn(task.in_current_span())
 }
 
@@ -175,6 +176,7 @@ where
         .expect("tokio task should spawn");
 
     #[cfg(not(tokio_unstable))]
+    #[allow(clippy::disallowed_methods)] // Named tasks are not tied to a component span.
     tokio::spawn(task)
 }
 

@@ -173,7 +173,7 @@ fn spawn_input_http_server(
     let resource_completed = task_coordinator.track_completed();
     let mut resource_shutdown_rx = task_coordinator.register_for_shutdown();
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         resource_started.mark_as_done();
         info!("HTTP server external input resource started.");
 
@@ -247,7 +247,7 @@ fn spawn_input_http_client(
     let mut encoder = codec.into_encoder();
     let runner_metrics = Arc::clone(runner_metrics);
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         // Mark ourselves as started. We don't actually do anything until we get our first input
         // message, though.
         started.mark_as_done();
@@ -456,7 +456,7 @@ impl HttpResourceOutputContext<'_> {
         let resource_completed = self.task_coordinator.track_completed();
         let mut resource_shutdown_rx = self.task_coordinator.register_for_shutdown();
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             resource_started.mark_as_done();
             info!("HTTP server external output resource started.");
 
@@ -517,7 +517,7 @@ where
 
     let output_runner_metrics = Arc::clone(runner_metrics);
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         // Create our HTTP server by binding as early as possible to return an error if we can't
         // actually bind.
         let listener = TcpListener::bind(listen_addr)

@@ -958,10 +958,10 @@ mod tests {
         let mut listener = tls.bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
         let endpoint = format!("{scheme}://{}", listener.local_addr().unwrap());
         let (ready, streams) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             while let Ok(mut socket) = listener.accept().await {
                 let ready = ready.clone();
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     if socket.handshake().await.is_err() {
                         return;
                     }
@@ -975,7 +975,7 @@ mod tests {
                     while let Some(Ok((request, mut respond))) = connection.accept().await {
                         let ready = ready.clone();
                         let alpn = alpn.clone();
-                        tokio::spawn(async move {
+                        crate::spawn_in_current_span(async move {
                             let mut requests = request.into_body();
                             requests.data().await.unwrap().unwrap();
                             let response = http::Response::builder()
@@ -1008,7 +1008,7 @@ mod tests {
             .build(SourceContext::new_test(out, None))
             .await
             .unwrap();
-        let source = tokio::spawn(source);
+        let source = crate::spawn_in_current_span(source);
         // The second stream starts well before the one-hour retry delay.
         for _ in 0..2 {
             timeout(Duration::from_secs(10), streams.recv())
@@ -1060,7 +1060,7 @@ mod tests {
             .build(SourceContext::new_test(out, None))
             .await
             .unwrap();
-        let source = tokio::spawn(source);
+        let source = crate::spawn_in_current_span(source);
         // The peer has received an acknowledgement, not just a TLS handshake.
         let negotiated = timeout(Duration::from_secs(10), streams.recv())
             .await
@@ -1080,7 +1080,7 @@ mod tests {
             .build(cx)
             .await
             .unwrap();
-        let source = tokio::spawn(source);
+        let source = crate::spawn_in_current_span(source);
         timeout(Duration::from_secs(10), streams.recv())
             .await
             .unwrap()
@@ -1099,7 +1099,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("https://{}", listener.local_addr().unwrap());
         let (attempts, mut received) = mpsc::unbounded_channel();
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_in_current_span(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 // Abort TLS after the client hello. Each attempt must use the delayed retry path.
                 socket.read_u8().await.unwrap();
@@ -1113,7 +1113,7 @@ mod tests {
             .build(SourceContext::new_test(out, None))
             .await
             .unwrap();
-        let source = tokio::spawn(source);
+        let source = crate::spawn_in_current_span(source);
         let first = received.recv().await.unwrap();
         let second = timeout(Duration::from_secs(20), received.recv())
             .await
@@ -1136,7 +1136,7 @@ mod tests {
         let (out, _events) = SourceSender::new_test();
         let (mut context, mut shutdown) = SourceContext::new_shutdown(&component, out);
         context.acknowledgements = acknowledgements;
-        let source = tokio::spawn(config.build(context).await.unwrap());
+        let source = crate::spawn_in_current_span(config.build(context).await.unwrap());
         timeout(Duration::from_secs(10), ready).await.unwrap();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1149,11 +1149,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (ready, streaming) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let mut requests = request.into_body();
                 requests.data().await.unwrap().unwrap();
                 let response = http::Response::builder()
@@ -1187,11 +1187,11 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (observed, acknowledgements) = oneshot::channel();
         let (finish, finish_rx) = oneshot::channel();
-        let peer = tokio::spawn(async move {
+        let peer = crate::spawn_in_current_span(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let mut requests = request.into_body();
                 requests.data().await.unwrap().unwrap();
                 let response = http::Response::builder()
@@ -1269,7 +1269,8 @@ mod tests {
         context.key = component.clone();
         context.shutdown = signal;
         context.acknowledgements = true;
-        let source = tokio::spawn(test_config(endpoint).build(context).await.unwrap());
+        let source =
+            crate::spawn_in_current_span(test_config(endpoint).build(context).await.unwrap());
         let mut event = timeout(Duration::from_secs(10), events.next())
             .await
             .unwrap()
@@ -1354,7 +1355,8 @@ mod tests {
         context.key = component.clone();
         context.shutdown = signal;
         context.acknowledgements = true;
-        let source = tokio::spawn(test_config(endpoint).build(context).await.unwrap());
+        let source =
+            crate::spawn_in_current_span(test_config(endpoint).build(context).await.unwrap());
 
         let mut event = timeout(Duration::from_secs(10), events.next())
             .await
@@ -1398,7 +1400,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("https://{}", listener.local_addr().unwrap());
             let (ready, connected) = tokio::sync::oneshot::channel();
-            let peer = tokio::spawn(async move {
+            let peer = crate::spawn_in_current_span(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buffer = [0; 4096];
                 socket.read_exact(&mut buffer[..1]).await.unwrap();
@@ -1425,11 +1427,11 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
             let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let mut requests = request.into_body();
                 requests.data().await.unwrap().unwrap();
                 let response = http::Response::builder()
@@ -1466,7 +1468,8 @@ mod tests {
         let (out, mut batches) = SourceSender::new_test_sender_with_options(1, None);
         let (mut context, mut shutdown) = SourceContext::new_shutdown(&component, out);
         context.acknowledgements = true;
-        let source = tokio::spawn(test_config(endpoint).build(context).await.unwrap());
+        let source =
+            crate::spawn_in_current_span(test_config(endpoint).build(context).await.unwrap());
 
         let first = timeout(Duration::from_secs(10), batches.next())
             .await
@@ -1743,7 +1746,10 @@ mod integration_tests {
             let (mut ctx, shutdown) = SourceContext::new_shutdown(&self.component, tx);
             ctx.acknowledgements = acknowledgements;
             let source = config.build(ctx).await.expect("Failed to build source");
-            let task = tokio::spawn(async move { source.await.expect("Failed to run source") });
+            let task =
+                crate::spawn_in_current_span(
+                    async move { source.await.expect("Failed to run source") },
+                );
 
             (rx, RunningSource { shutdown, task })
         }

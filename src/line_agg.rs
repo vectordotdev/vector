@@ -807,7 +807,7 @@ mod tests {
 
         let logic = Logic::new(config);
         let line_agg = LineAgg::new(recv, logic);
-        let results = tokio::spawn(line_agg.collect::<Vec<_>>());
+        let results = crate::spawn_in_current_span(line_agg.collect::<Vec<_>>());
 
         for (index, line) in lines.iter().enumerate() {
             let data = (

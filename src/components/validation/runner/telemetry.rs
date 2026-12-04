@@ -87,7 +87,7 @@ impl Telemetry {
         info!("All gRPC task(s) started.");
 
         let mut rx = self.rx;
-        let driver_handle = tokio::spawn(async move {
+        let driver_handle = crate::spawn_in_current_span(async move {
             telemetry_started.mark_as_done();
 
             let mut telemetry_events = Vec::new();

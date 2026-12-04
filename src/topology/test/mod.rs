@@ -126,12 +126,13 @@ async fn topology_shutdown_while_active() {
 
     let (topology, _) = start_topology(config.build().unwrap(), false).await;
 
-    let pump_handle = tokio::spawn(async move {
+    let pump_handle = crate::spawn_in_current_span(async move {
         let mut stream = futures::stream::repeat(Event::Log(LogEvent::from("test")));
         in1.send_event_stream(&mut stream).await
     });
 
-    let sink_rx_handle = tokio::spawn(async move { out1.collect::<Vec<_>>().await });
+    let sink_rx_handle =
+        crate::spawn_in_current_span(async move { out1.collect::<Vec<_>>().await });
 
     // Wait until at least 100 events have been seen by the source so we know the pump is running
     // and pushing events through the pipeline.
@@ -317,7 +318,7 @@ async fn topology_remove_one_source() {
     // Send an event into both source #1 and source #2:
     let mut event1 = Event::Log(LogEvent::from("this"));
     let event2 = Event::Log(LogEvent::from("that"));
-    let h_out1 = tokio::spawn(out1.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out1 = crate::spawn_in_current_span(out1.flat_map(into_event_stream).collect::<Vec<_>>());
 
     in1.send_event(event1.clone()).await.unwrap();
     in2.send_event(event2.clone()).await.unwrap_err();
@@ -408,8 +409,10 @@ async fn topology_remove_one_transform() {
 
     // Send the same event to both sources:
     let event = Event::Log(LogEvent::from("this"));
-    let h_out1 = tokio::spawn(out1.flat_map(into_message_stream).collect::<Vec<_>>());
-    let h_out2 = tokio::spawn(out2.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out1 =
+        crate::spawn_in_current_span(out1.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out2 =
+        crate::spawn_in_current_span(out2.flat_map(into_message_stream).collect::<Vec<_>>());
     in1.send_event(event.clone()).await.unwrap();
     in2.send_event(event.clone()).await.unwrap();
 
@@ -459,8 +462,8 @@ async fn topology_swap_source() {
     let event1 = Event::Log(LogEvent::from("this"));
     let mut event2 = Event::Log(LogEvent::from("that"));
 
-    let h_out1 = tokio::spawn(out1.flat_map(into_event_stream).collect::<Vec<_>>());
-    let h_out2 = tokio::spawn(out2.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out1 = crate::spawn_in_current_span(out1.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out2 = crate::spawn_in_current_span(out2.flat_map(into_event_stream).collect::<Vec<_>>());
     in1.send_event(event1.clone()).await.unwrap_err();
     in2.send_event(event2.clone()).await.unwrap();
 
@@ -520,8 +523,10 @@ async fn topology_swap_transform() {
     let event1 = Event::Log(LogEvent::from("this"));
     let event2 = Event::Log(LogEvent::from("that"));
 
-    let h_out1 = tokio::spawn(out1.flat_map(into_message_stream).collect::<Vec<_>>());
-    let h_out2 = tokio::spawn(out2.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out1 =
+        crate::spawn_in_current_span(out1.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out2 =
+        crate::spawn_in_current_span(out2.flat_map(into_message_stream).collect::<Vec<_>>());
     in1.send_event(event1.clone()).await.unwrap();
     in2.send_event(event2.clone()).await.unwrap();
 
@@ -572,8 +577,8 @@ async fn topology_swap_sink() {
     let mut event1 = Event::Log(LogEvent::from("this"));
     let event2 = Event::Log(LogEvent::from("that"));
 
-    let h_out1 = tokio::spawn(out1.flat_map(into_event_stream).collect::<Vec<_>>());
-    let h_out2 = tokio::spawn(out2.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out1 = crate::spawn_in_current_span(out1.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out2 = crate::spawn_in_current_span(out2.flat_map(into_event_stream).collect::<Vec<_>>());
     in1.send_event(event1.clone()).await.unwrap();
     in2.send_event(event2.clone()).await.unwrap();
 
@@ -629,8 +634,8 @@ async fn topology_swap_transform_is_atomic() {
         future::ready(())
     });
 
-    let h_out = tokio::spawn(output);
-    let h_in = tokio::spawn(input);
+    let h_out = crate::spawn_in_current_span(output);
+    let h_in = crate::spawn_in_current_span(input);
 
     let mut config = Config::builder();
     config.add_source("in1", source1);
@@ -688,7 +693,8 @@ async fn topology_swap_transform_for_sink_with_same_key() {
         .await
         .unwrap();
 
-    let h_out2 = tokio::spawn(out2.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out2 =
+        crate::spawn_in_current_span(out2.flat_map(into_message_stream).collect::<Vec<_>>());
     in1.send_event(Event::Log(LogEvent::from("this")))
         .await
         .unwrap();
@@ -724,7 +730,8 @@ async fn topology_swap_sink_for_transform_with_same_key() {
         .await
         .unwrap();
 
-    let h_out2 = tokio::spawn(out2.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out2 =
+        crate::spawn_in_current_span(out2.flat_map(into_message_stream).collect::<Vec<_>>());
     in1.send_event(Event::Log(LogEvent::from("this")))
         .await
         .unwrap();
@@ -762,7 +769,7 @@ async fn topology_rebuild_connected() {
 
     let mut event1 = Event::Log(LogEvent::from("this"));
     let mut event2 = Event::Log(LogEvent::from("that"));
-    let h_out1 = tokio::spawn(out1.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out1 = crate::spawn_in_current_span(out1.flat_map(into_event_stream).collect::<Vec<_>>());
     in1.send_event(event1.clone()).await.unwrap();
     in1.send_event(event2.clone()).await.unwrap();
 
@@ -811,8 +818,8 @@ async fn topology_rebuild_connected_transform() {
         .unwrap();
 
     let mut event = Event::Log(LogEvent::from("this"));
-    let h_out1 = tokio::spawn(out1.flat_map(into_event_stream).collect::<Vec<_>>());
-    let h_out2 = tokio::spawn(out2.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out1 = crate::spawn_in_current_span(out1.flat_map(into_event_stream).collect::<Vec<_>>());
+    let h_out2 = crate::spawn_in_current_span(out2.flat_map(into_event_stream).collect::<Vec<_>>());
 
     in1.send_event(event.clone()).await.unwrap();
     in2.send_event(event.clone()).await.unwrap();
@@ -929,7 +936,8 @@ async fn topology_restores_removed_sink_after_failed_reload() {
         .await;
     assert!(matches!(result, Err(TopologyBuildFailed)));
 
-    let h_out1 = tokio::spawn(out1.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out1 =
+        crate::spawn_in_current_span(out1.flat_map(into_message_stream).collect::<Vec<_>>());
     in1.send_event(Event::Log(LogEvent::from("this")))
         .await
         .unwrap();
@@ -971,7 +979,8 @@ async fn topology_restores_changed_sink_inputs_after_failed_reload() {
         .await;
     assert!(matches!(result, Err(TopologyBuildFailed)));
 
-    let h_out1 = tokio::spawn(out1.flat_map(into_message_stream).collect::<Vec<_>>());
+    let h_out1 =
+        crate::spawn_in_current_span(out1.flat_map(into_message_stream).collect::<Vec<_>>());
     in1.send_event(Event::Log(LogEvent::from("this")))
         .await
         .unwrap();

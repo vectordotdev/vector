@@ -1288,7 +1288,7 @@ mod tests {
                 ..Default::default()
             };
             let source = config.build(cx).await.unwrap();
-            tokio::spawn(async move { source.await.unwrap() });
+            crate::spawn_in_current_span(async move { source.await.unwrap() });
 
             // Hack: Sleep to ensure journalctl process starts and emits events before shutdown.
             sleep(Duration::from_secs(1)).await;
@@ -1517,7 +1517,7 @@ mod tests {
         };
         let (cx, _shutdown) = SourceContext::new_shutdown(&ComponentKey::from(TEST_COMPONENT), tx);
         let source = config.build(cx).await.unwrap();
-        tokio::spawn(async move { source.await.unwrap() });
+        crate::spawn_in_current_span(async move { source.await.unwrap() });
 
         // Make sure the checkpointer cursor is empty
         assert_eq!(checkpointer.get().await.unwrap(), None);
