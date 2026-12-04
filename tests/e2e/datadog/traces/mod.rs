@@ -99,10 +99,6 @@ fn expected_mapping(mut record: AgentPayload) -> AgentPayload {
     chunk.tags.extend(std::mem::take(&mut tracer.tags));
     chunk.tags.extend(std::mem::take(&mut record.tags));
     tracer.tags.clone_from(&chunk.tags);
-    // Source stores TPS as Float, partitioner reads Integer; rare-sampler flag is omitted.
-    record.target_tps = 0.0;
-    record.error_tps = 0.0;
-    record.rare_sampler_enabled = false;
     // Permanent RFC exclusion (container diagnostics), NOT a loss to fix.
     tracer.container_debug = None;
     record
@@ -671,9 +667,6 @@ mod tests {
     fn relayed_record() -> AgentPayload {
         let mut output = full_record();
         output.tags.clear();
-        output.target_tps = 0.0;
-        output.error_tps = 0.0;
-        output.rare_sampler_enabled = false;
         let tracer = &mut output.tracer_payloads[0];
         tracer.env = "agent-env".into();
         tracer.hostname.clear();
@@ -714,9 +707,9 @@ mod tests {
         changed!(env => "wrong".into());
         changed!(agent_version => "wrong".into());
         changed!(tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
-        changed!(target_tps => 123.5);
-        changed!(error_tps => 45.5);
-        changed!(rare_sampler_enabled => true);
+        changed!(target_tps => 0.0);
+        changed!(error_tps => 0.0);
+        changed!(rare_sampler_enabled => false);
         changed!(tracer_payloads[0].container_id => "wrong".into());
         changed!(tracer_payloads[0].language_name => "wrong".into());
         changed!(tracer_payloads[0].language_version => "wrong".into());

@@ -101,9 +101,6 @@ Each loss is a gap between today's relay and the target behavior in the
   rather than this configuration's default `host` field.
 - Tags merge with precedence Agent > tracer > chunk, then appear on both tracer and
   chunk; Agent tags become empty.
-- Agent `targetTPS` and `errorTPS` become zero: the source stores floats, but the sink
-  partitioner reads integers.
-- Agent `rareSamplerEnabled` becomes false.
 - Tracer `containerDebug` is dropped. Unlike the legacy losses above, this diagnostic
   is explicitly out of scope for the RFC and remains an expected exclusion.
 
