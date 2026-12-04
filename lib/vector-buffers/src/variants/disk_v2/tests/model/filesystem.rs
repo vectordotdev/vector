@@ -31,6 +31,9 @@ fn io_err_permission_denied() -> io::Error {
 
 struct FileInner {
     buf: Option<Vec<u8>>,
+    /// Bytes accepted by `poll_write` that readers cannot see until the file is flushed or synced.
+    staged: Vec<u8>,
+    defer_writes: bool,
     fail_flush: bool,
 }
 
@@ -43,12 +46,22 @@ impl FileInner {
         let previous = self.buf.replace(buf);
         assert!(previous.is_none());
     }
+
+    /// Makes deferred writes visible to readers, as completing a queued write does.
+    fn land_staged(&mut self) {
+        self.buf
+            .as_mut()
+            .expect("file buf consumed")
+            .append(&mut self.staged);
+    }
 }
 
 impl Default for FileInner {
     fn default() -> Self {
         Self {
             buf: Some(Vec::new()),
+            staged: Vec::new(),
+            defer_writes: false,
             fail_flush: false,
         }
     }
@@ -63,6 +76,8 @@ impl fmt::Debug for FileInner {
 
         f.debug_struct("FileInner")
             .field("buf", &buf_debug)
+            .field("staged", &self.staged.len())
+            .field("defer_writes", &self.defer_writes)
             .field("fail_flush", &self.fail_flush)
             .finish()
     }
@@ -191,8 +206,12 @@ impl AsyncWrite for TestFile {
         }
 
         let mut inner = self.inner.lock().expect("poisoned");
-        let dst = inner.buf.as_mut().expect("file buf consumed");
-        dst.extend_from_slice(buf);
+        if inner.defer_writes {
+            inner.staged.extend_from_slice(buf);
+        } else {
+            let dst = inner.buf.as_mut().expect("file buf consumed");
+            dst.extend_from_slice(buf);
+        }
 
         Poll::Ready(Ok(buf.len()))
     }
@@ -201,6 +220,8 @@ impl AsyncWrite for TestFile {
         if !self.is_writable {
             return Err(io_err_permission_denied()).into();
         }
+
+        self.inner.lock().expect("poisoned").land_staged();
 
         Poll::Ready(Ok(()))
     }
@@ -250,6 +271,7 @@ impl AsyncFile for TestFile {
     }
 
     async fn sync_all(&self) -> io::Result<()> {
+        self.inner.lock().expect("poisoned").land_staged();
         Ok(())
     }
 }
@@ -258,15 +280,18 @@ impl AsyncFile for TestFile {
 #[derive(Debug, Default)]
 struct FilesystemInner {
     files: HashMap<PathBuf, TestFile>,
+    defer_writes: bool,
 }
 
 impl FilesystemInner {
     #[instrument(skip(self), level = "debug")]
     fn open_file_writable(&mut self, path: &Path) -> TestFile {
-        let file = self
-            .files
-            .entry(path.to_owned())
-            .or_insert_with(TestFile::new);
+        let defer_writes = self.defer_writes;
+        let file = self.files.entry(path.to_owned()).or_insert_with(|| {
+            let file = TestFile::new();
+            file.inner.lock().expect("poisoned").defer_writes = defer_writes;
+            file
+        });
         let mut new_file = file.clone();
         new_file.set_writable();
 
@@ -279,6 +304,7 @@ impl FilesystemInner {
             None
         } else {
             let mut new_file = TestFile::new();
+            new_file.inner.lock().expect("poisoned").defer_writes = self.defer_writes;
             new_file.set_writable();
 
             self.files.insert(path.to_owned(), new_file.clone());
@@ -321,6 +347,19 @@ pub struct TestFilesystem {
 }
 
 impl TestFilesystem {
+    /// Makes written bytes invisible to readers until the writing file is flushed or synced.
+    ///
+    /// This mirrors `tokio::fs::File`, which accepts a write before the bytes reach the file and
+    /// only guarantees they have landed once a flush or `sync_all` completes. It applies to files
+    /// that already exist and to files opened afterwards.
+    pub fn set_deferred_writes(&self, defer: bool) {
+        let mut inner = self.inner.lock().expect("poisoned");
+        inner.defer_writes = defer;
+        for file in inner.files.values() {
+            file.inner.lock().expect("poisoned").defer_writes = defer;
+        }
+    }
+
     pub fn set_flush_error(&self, fail: bool) {
         let inner = self.inner.lock().expect("poisoned");
         for file in inner.files.values() {

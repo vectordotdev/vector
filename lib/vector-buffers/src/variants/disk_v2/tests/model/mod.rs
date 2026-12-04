@@ -6,12 +6,14 @@ use std::{
         atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     task::Poll,
+    time::Duration,
 };
 
 use crossbeam_queue::SegQueue;
 use proptest::{prop_assert, prop_assert_eq, proptest};
 use tempfile::tempdir;
 use tokio::runtime::Builder;
+use tokio_test::{assert_pending, assert_ready, task::spawn};
 
 use crate::{
     EventCount,
@@ -23,6 +25,8 @@ use crate::{
         record::RECORD_HEADER_LEN, writer::RecordWriter,
     },
 };
+
+use super::read_next_some;
 
 mod action;
 use self::action::{Action, arb_actions};
@@ -62,6 +66,62 @@ async fn reader_finish_propagates_checkpoint_failure() {
     // A failed checkpoint remains retryable even after the final acknowledgement was consumed.
     ledger.filesystem().set_flush_error(false);
     reader.finish().await.unwrap();
+}
+
+/// Asserts that a reader parked on the current data file reads a record as soon as the writer's
+/// flush wakes it, without any further write or writer close.
+///
+/// The filesystem only makes written bytes visible once the file is flushed, like
+/// `tokio::fs::File`, so the writer has to wait for the write to complete before it wakes the
+/// reader. Otherwise the reader finds an incomplete record, parks again, and nothing wakes it
+/// when the bytes land.
+async fn assert_flush_wakes_parked_reader_with_complete_record(
+    write_buffer_size: usize,
+    record_size: u32,
+) {
+    let dir = tempdir().unwrap();
+    let config = DiskBufferConfigBuilder::from_path(dir.path())
+        .filesystem(TestFilesystem::default())
+        .write_buffer_size(write_buffer_size)
+        // Syncing the data file also lands deferred writes, so it must not happen during the test.
+        .flush_interval(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+    let (mut writer, mut reader, ledger) =
+        Buffer::from_config_inner(config, BufferUsageHandle::noop())
+            .await
+            .unwrap();
+    writer
+        .write_record(SizedRecord::new(record_size))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let first = read_next_some(&mut reader).await;
+
+    ledger.filesystem().set_deferred_writes(true);
+    let mut pending_read = spawn(read_next_some(&mut reader));
+    assert_pending!(pending_read.poll());
+    writer
+        .write_record(SizedRecord::new(record_size))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    assert!(pending_read.is_woken());
+    let second = assert_ready!(pending_read.poll());
+    assert_eq!(second, SizedRecord::new(record_size));
+    acknowledge(first).await;
+    acknowledge(second).await;
+}
+
+#[tokio::test]
+async fn flush_wakes_parked_reader_with_buffered_record() {
+    assert_flush_wakes_parked_reader_with_complete_record(4096, 128).await;
+}
+
+#[tokio::test]
+async fn write_wakes_parked_reader_with_unbuffered_record() {
+    assert_flush_wakes_parked_reader_with_complete_record(64, 128).await;
 }
 
 /// Model for the filesystem.

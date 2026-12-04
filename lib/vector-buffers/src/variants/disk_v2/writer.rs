@@ -375,7 +375,7 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
 
         // If the given buffer is too large to be buffered at all, then bypass the internal buffer.
         if buf.len() >= self.buf.capacity() {
-            self.inner.write_all(buf).await?;
+            Self::write_all_and_flush(&mut self.inner, buf).await?;
 
             let flush_result = flush_result.get_or_insert(FlushResult::default());
             flush_result.events_flushed += event_count as u64;
@@ -409,7 +409,7 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
         let events_flushed = self.unflushed_events as u64;
         let bytes_flushed = self.buf.len() as u64;
 
-        let result = self.inner.write_all(&self.buf[..]).await;
+        let result = Self::write_all_and_flush(&mut self.inner, &self.buf[..]).await;
         self.unflushed_events = 0;
         self.buf.clear();
 
@@ -419,6 +419,17 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
                 bytes_flushed,
             })
         })
+    }
+
+    /// Writes `buf` to `inner` and waits until the inner writer has completed the write.
+    ///
+    /// A successful `write_all` only means the inner writer accepted the bytes. For `tokio::fs::File`
+    /// that is before the write itself has run, so a reader woken right after could still find the
+    /// data file without the new bytes, and nothing would wake it again once they land. Flushing the
+    /// inner writer waits for the queued write to finish, but does not synchronize the file to disk.
+    async fn write_all_and_flush(inner: &mut W, buf: &[u8]) -> io::Result<()> {
+        inner.write_all(buf).await?;
+        inner.flush().await
     }
 
     /// Gets a reference to the underlying writer.
