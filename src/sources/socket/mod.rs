@@ -510,7 +510,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             wait_for_tcp_and_release(guard, addr).await;
 
@@ -538,7 +538,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             wait_for_tcp_and_release(guard, addr).await;
 
@@ -577,7 +577,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             wait_for_tcp_and_release(guard, addr).await;
 
@@ -633,7 +633,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             wait_for_tcp_and_release(guard, addr).await;
 
@@ -666,7 +666,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             wait_for_tcp_and_release(guard, addr).await;
             send_lines(addr, vec!["test".to_owned()].into_iter())
@@ -697,7 +697,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             let lines = vec![
                 "short".to_owned(),
@@ -748,7 +748,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             let lines = vec!["one line".to_owned(), "another line".to_owned()];
 
@@ -813,7 +813,7 @@ mod test {
                 .build(SourceContext::new_test(tx, None))
                 .await
                 .unwrap();
-            tokio::spawn(server);
+            crate::spawn_in_current_span(server);
 
             let lines = vec!["one line".to_owned(), "another line".to_owned()];
 
@@ -875,7 +875,7 @@ mod test {
                 .build(cx)
                 .await
                 .unwrap();
-            let source_handle = tokio::spawn(server);
+            let source_handle = crate::spawn_in_current_span(server);
 
             // Send data to Source.
             wait_for_tcp_and_release(guard, addr).await;
@@ -937,7 +937,7 @@ mod test {
             .unwrap();
 
         // Spawn the source task and wait until we're sure it's listening:
-        let source_handle = tokio::spawn(source_task);
+        let source_handle = crate::spawn_in_current_span(source_task);
         wait_for_tcp_and_release(guard, addr).await;
 
         // Now we create a TCP _sink_ which we'll feed with an infinite stream of events to ship to
@@ -952,7 +952,7 @@ mod test {
         };
         let (sink, _healthcheck) = sink_config.build(Transformer::default(), encoder).unwrap();
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let input = stream::repeat_with(|| LogEvent::default().into()).boxed();
             sink.run(input).await.unwrap();
         });
@@ -998,7 +998,7 @@ mod test {
             .unwrap();
 
         // Spawn the source task and wait until we're sure it's listening:
-        drop(tokio::spawn(source_task));
+        drop(crate::spawn_in_current_span(source_task));
         wait_for_tcp_and_release(guard, addr).await;
 
         let mut stream: TcpStream = TcpStream::connect(addr)
@@ -1042,7 +1042,7 @@ mod test {
             .unwrap();
 
         // Spawn the source task and wait until we're sure it's listening:
-        drop(tokio::spawn(source_task));
+        drop(crate::spawn_in_current_span(source_task));
         wait_for_tcp_and_release(guard, addr).await;
 
         // Open a plain TCP connection but deliberately never send a TLS
@@ -1187,7 +1187,7 @@ mod test {
             })
             .await
             .unwrap();
-        let source_handle = tokio::spawn(server);
+        let source_handle = crate::spawn_in_current_span(server);
 
         // Wait for UDP to start listening
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -1670,7 +1670,7 @@ mod test {
             .build(SourceContext::new_test(sender, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         // Wait for server to accept traffic
         while if stream {
@@ -1945,7 +1945,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         wait_for(|| {
             match std::fs::metadata(&in_path) {
@@ -2090,7 +2090,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         wait_for(|| {
             match std::fs::metadata(&in_path) {

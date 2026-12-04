@@ -139,7 +139,7 @@ async fn bytes_decoding() {
         .and(warp::header::exact("Accept", "text/plain"))
         .map(|| r"A plain text event");
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
 
     run_compliance(HttpClientConfig {
         endpoint: format!("http://{in_addr}/endpoint"),
@@ -168,7 +168,7 @@ async fn json_decoding_newline_delimited() {
         .and(warp::header::exact("Accept", "application/x-ndjson"))
         .map(|| r#"{"data" : "foo"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     run_compliance(HttpClientConfig {
@@ -197,7 +197,7 @@ async fn json_decoding_default_framing() {
         .and(warp::header::exact("Accept", "application/json"))
         .map(|| r#"{"data" : "foo"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     run_compliance(HttpClientConfig {
@@ -227,7 +227,7 @@ async fn json_decoding_character_delimited() {
         .and(warp::header::exact("Accept", "application/json"))
         .map(|| r#"{"data" : "foo"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     run_compliance(HttpClientConfig {
@@ -262,7 +262,7 @@ async fn request_query_applied() {
         .and(warp::query::raw())
         .map(|query| format!(r#"{{"data" : "{query}"}}"#));
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     let events = run_compliance(HttpClientConfig {
@@ -336,7 +336,7 @@ async fn request_query_vrl_applied() {
         .and(warp::query::raw())
         .map(|query| format!(r#"{{"data" : "{query}"}}"#));
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     let events = run_compliance(HttpClientConfig {
@@ -469,7 +469,7 @@ async fn request_query_vrl_dynamic_updates() {
         .and(warp::query::raw())
         .map(|query| format!(r#"{{"data" : "{query}"}}"#));
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     // The timestamp should be different for each event
@@ -543,7 +543,7 @@ async fn headers_applied() {
         }))
         .map(|()| r#"{"data" : "foo"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     run_compliance(HttpClientConfig {
@@ -576,7 +576,7 @@ async fn accept_header_override() {
         .and(warp::header::exact("Accept", "application/json"))
         .map(|| r#"{"data" : "foo"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     run_compliance(HttpClientConfig {
@@ -611,7 +611,7 @@ async fn post_with_body() {
             String::from_utf8_lossy(&body).to_string()
         });
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     let test_json = r#"{"key":"value","number":42}"#;
@@ -657,7 +657,7 @@ async fn post_without_body() {
         .and(warp::post())
         .map(|| r#"{"data": "success"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     run_compliance(HttpClientConfig {
@@ -687,7 +687,7 @@ async fn post_with_custom_content_type() {
         .and(warp::header::exact("Content-Type", "text/plain"))
         .map(|| r#"{"data": "success"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     run_compliance(HttpClientConfig {
@@ -721,7 +721,7 @@ async fn post_with_vrl_body() {
             String::from_utf8_lossy(&body).to_string()
         });
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     let events = run_compliance(HttpClientConfig {
@@ -862,7 +862,7 @@ async fn requests_through_authenticated_proxy() {
         }))
         .map(move |()| r#"{"data" : "foo"}"#);
 
-    tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+    crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
     wait_for_tcp(in_addr).await;
 
     let mut proxy = spawn_authenticated_http_proxy();

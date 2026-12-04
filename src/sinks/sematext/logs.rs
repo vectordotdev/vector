@@ -344,7 +344,7 @@ mod tests {
         let (sink, _) = SinkConfig::build(&config, cx).await.unwrap();
 
         let (mut rx, _trigger, server) = build_test_server(addr);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (expected, events) = random_lines_with_stream(100, 10, None);
         components::run_and_assert_sink_compliance(sink, events, &HTTP_SINK_TAGS).await;

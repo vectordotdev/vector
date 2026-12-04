@@ -546,11 +546,11 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let server_received = Arc::clone(&received);
         let listener = TcpListener::bind(addr).await.unwrap();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let received = Arc::clone(&server_received);
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     let service = service_fn(move |request: Request<Incoming>| {
                         let received = Arc::clone(&received);
                         async move {

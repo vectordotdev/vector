@@ -742,7 +742,9 @@ mod tests {
             .await
             .unwrap();
         let (tx, rx) = mpsc::unbounded_channel::<Event>();
-        let sink_handle = tokio::spawn(sink.run(UnboundedReceiverStream::new(rx).map(Into::into)));
+        let sink_handle = crate::spawn_in_current_span(
+            sink.run(UnboundedReceiverStream::new(rx).map(Into::into)),
+        );
         wait_for_tcp(address).await;
 
         // A client that never completes its request keeps its connection busy, so a graceful
@@ -1050,7 +1052,7 @@ mod tests {
             .await
             .unwrap();
         let (_, delayed_event) = create_metric_gauge(Some("delayed".to_string()), 123.4);
-        let sink_handle = tokio::spawn(run_and_assert_sink_compliance(
+        let sink_handle = crate::spawn_in_current_span(run_and_assert_sink_compliance(
             sink,
             stream::iter(events).chain(stream::once(async move {
                 // Wait a bit to have time to scrape metrics
@@ -1138,7 +1140,7 @@ mod tests {
             .await
             .unwrap();
         let (_, delayed_event) = create_metric_gauge(Some("delayed".to_string()), 123.4);
-        let sink_handle = tokio::spawn(run_and_assert_sink_compliance(
+        let sink_handle = crate::spawn_in_current_span(run_and_assert_sink_compliance(
             sink,
             stream::iter(events).chain(stream::once(async move {
                 // Wait a bit to have time to scrape metrics
@@ -1823,7 +1825,8 @@ mod integration_tests {
         let input_events = UnboundedReceiverStream::new(rx);
 
         let input_events = input_events.map(Into::into);
-        let sink_handle = tokio::spawn(async move { sink.run(input_events).await.unwrap() });
+        let sink_handle =
+            crate::spawn_in_current_span(async move { sink.run(input_events).await.unwrap() });
 
         // Create two sets with different names but the same size.
         let (name1, event) = tests::create_metric_set(None, vec!["0", "1", "2"]);
@@ -1882,7 +1885,8 @@ mod integration_tests {
         let input_events = UnboundedReceiverStream::new(rx);
 
         let input_events = input_events.map(Into::into);
-        let sink_handle = tokio::spawn(async move { sink.run(input_events).await.unwrap() });
+        let sink_handle =
+            crate::spawn_in_current_span(async move { sink.run(input_events).await.unwrap() });
 
         // metrics that will not be updated for a full flush period and therefore should expire
         let (name1, event) = tests::create_metric_set(None, vec!["42"]);
@@ -1931,7 +1935,8 @@ mod integration_tests {
         let input_events = UnboundedReceiverStream::new(rx);
 
         let input_events = input_events.map(Into::into);
-        let sink_handle = tokio::spawn(async move { sink.run(input_events).await.unwrap() });
+        let sink_handle =
+            crate::spawn_in_current_span(async move { sink.run(input_events).await.unwrap() });
 
         // This metric is never updated again after this point. With expiration disabled it
         // should still be present long after it would normally have expired.

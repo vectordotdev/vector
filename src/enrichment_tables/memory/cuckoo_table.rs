@@ -488,7 +488,7 @@ impl CuckooMemoryTable {
             handles.spawn(task);
         }
         if self.cuckoo_config.concurrent_scanning {
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let _ = handles.join_all().await;
                 emit(MemoryEnrichmentTableFlushed {
                     new_objects_count: filter.get_item_count(),

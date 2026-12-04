@@ -340,7 +340,7 @@ mod tests {
             time::sleep(Duration::from_millis(10)).await;
             event
         });
-        drop(tokio::spawn(sink.run(events)));
+        drop(crate::spawn_in_current_span(sink.run(events)));
 
         receiver.connected().await;
         time::sleep(Duration::from_millis(500)).await;

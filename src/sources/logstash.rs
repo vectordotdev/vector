@@ -940,7 +940,7 @@ mod test {
         .build(SourceContext::new_test(sender, None))
         .await
         .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
         (address, recv)
     }
@@ -1809,7 +1809,7 @@ mod integration_tests {
             client_metadata_key: None,
             tls_config: tls.unwrap_or_default(),
         };
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             LogstashConfig {
                 address: address.into(),
                 tls: Some(tls_config),

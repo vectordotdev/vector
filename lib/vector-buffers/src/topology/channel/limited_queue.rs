@@ -967,8 +967,8 @@ mod tests {
             );
             let metrics = tx.inner.metrics.as_ref().unwrap().recorded_values.clone();
 
-            let sender = tokio::spawn(send_samples(tx, ITEM_COUNT));
-            let receiver = tokio::spawn(receive_samples(rx, ITEM_COUNT));
+            let sender = vector_common::spawn_in_current_span(send_samples(tx, ITEM_COUNT));
+            let receiver = vector_common::spawn_in_current_span(receive_samples(rx, ITEM_COUNT));
 
             sender.await.expect("sender task should not panic");
             receiver.await.expect("receiver task should not panic");

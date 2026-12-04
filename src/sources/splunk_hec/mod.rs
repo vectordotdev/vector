@@ -2170,7 +2170,7 @@ mod tests {
         let valid_tokens =
             valid_tokens.map(|tokens| tokens.iter().map(|v| v.to_string().into()).collect());
         let cx = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             SplunkConfig {
                 address,
                 token,
@@ -2241,7 +2241,7 @@ mod tests {
     ) -> Vec<Event> {
         let n = messages.len();
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             sink.run_events(
                 messages
                     .into_iter()
@@ -3439,7 +3439,7 @@ mod tests {
         let (sender, recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
         let (port_guard, address) = next_addr();
         let cx = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             SplunkConfig {
                 address,
                 token: Some(TOKEN.to_owned().into()),
@@ -3829,7 +3829,7 @@ mod tests {
         let (sender, _recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
         let (_guard, address) = next_addr();
         let cx = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             SplunkConfig {
                 address,
                 token: Some(TOKEN.to_owned().into()),
@@ -3882,7 +3882,7 @@ mod tests {
         let (sender, _recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
         let (_guard, address) = next_addr();
         let cx = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             SplunkConfig {
                 address,
                 token: Some(TOKEN.to_owned().into()),

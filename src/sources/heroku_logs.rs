@@ -482,7 +482,7 @@ mod tests {
         let (sender, recv) = SourceSender::new_test_finalize(status);
         let (port_guard, address) = next_addr();
         let context = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             LogplexConfig {
                 address,
                 query_parameters,

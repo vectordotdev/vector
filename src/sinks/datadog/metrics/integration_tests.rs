@@ -145,7 +145,7 @@ async fn start_test_with_series_version(
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = build_test_server_status(addr, StatusCode::OK);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, mut receiver) = BatchNotifier::new_with_receiver();
 

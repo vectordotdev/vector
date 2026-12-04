@@ -169,7 +169,7 @@ impl SignalHandler {
 
         self.shutdown_txs.push(shutdown_tx);
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             tokio::pin!(stream);
 
             loop {

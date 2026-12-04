@@ -763,7 +763,7 @@ mod tests {
         let uri = format!("http://{}/", listener.local_addr().unwrap())
             .parse()
             .unwrap();
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_in_current_span(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut line = String::new();

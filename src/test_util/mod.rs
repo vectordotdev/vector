@@ -688,7 +688,7 @@ impl<T: Send + 'static> CountReceiver<T> {
             count: Arc::clone(&count),
             trigger: Some(trigger),
             connected: Some(connected),
-            handle: tokio::spawn(make_fut(count, tripwire, trigger_connected)),
+            handle: crate::spawn_in_current_span(make_fut(count, tripwire, trigger_connected)),
         }
     }
 
@@ -845,7 +845,7 @@ where
     // such that if `future` panics, we break out and don't continue driving `collect_n`. In most cases, `future`
     // completing successfully is what actually drives events into `stream`, so continuing to wait for all N events when
     // the catalyst has failed is.... almost never the desired behavior.
-    let sender = tokio::spawn(future);
+    let sender = crate::spawn_in_current_span(future);
     let events = collect_n(stream, n).await;
     sender.await.expect("Failed to send data");
     events
@@ -865,7 +865,7 @@ where
     F: Future<Output = ()> + Send + 'static,
     S: Stream<Item = Event> + Unpin,
 {
-    let sender = tokio::spawn(future);
+    let sender = crate::spawn_in_current_span(future);
     tokio::time::sleep(Duration::from_secs(sleep)).await;
     let events = collect_ready(stream);
     sender.await.expect("Failed to send data");

@@ -1085,7 +1085,7 @@ mod test {
             .await
             .unwrap();
         let local_addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = vector_common::spawn_in_current_span(async move {
             while let Ok(mut stream) = listener.accept().await {
                 stream.handshake().await.ok();
             }
@@ -1210,7 +1210,7 @@ mod test {
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        vector_common::spawn_in_current_span(async move {
             while let Ok(mut stream) = listener.accept().await {
                 stream.handshake().await.ok();
             }

@@ -55,7 +55,7 @@ fn get_mqtt_client() -> AsyncClient {
 
     let (client, mut eventloop) = AsyncClient::builder(mqtt_options).capacity(10).build();
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         loop {
             eventloop.poll().await.unwrap();
         }
@@ -88,7 +88,7 @@ async fn mqtt_one_topic_happy() {
         };
 
         let (tx, rx) = SourceSender::new_test();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config
                 .build(SourceContext::new_test(tx, None))
                 .await
@@ -153,7 +153,7 @@ async fn mqtt_many_topics_happy() {
         };
 
         let (tx, rx) = SourceSender::new_test();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config
                 .build(SourceContext::new_test(tx, None))
                 .await
@@ -290,7 +290,7 @@ async fn mqtt_resubscribes_after_session_loss() {
         };
 
         let (tx, mut rx) = SourceSender::new_test();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             config
                 .build(SourceContext::new_test(tx, None))
                 .await

@@ -242,6 +242,7 @@ where
                                 log_namespace,
                             );
 
+                            #[allow(clippy::disallowed_methods)] // Instrumented with its own span.
                             tokio::spawn(
                                 fut.map(move |()| {
                                     drop(open_token);

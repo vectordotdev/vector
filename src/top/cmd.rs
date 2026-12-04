@@ -71,7 +71,8 @@ pub async fn top(opts: &super::Opts, uri: Uri, dashboard_title: &str) -> exitcod
     // Channel for shutdown signal
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
-    let connection = tokio::spawn(subscription(opts.clone(), uri, tx.clone(), shutdown_tx));
+    let connection =
+        crate::spawn_in_current_span(subscription(opts.clone(), uri, tx.clone(), shutdown_tx));
 
     // Initialize the dashboard
     match init_dashboard(

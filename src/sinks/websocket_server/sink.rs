@@ -856,7 +856,7 @@ mod tests {
     {
         let sink = WebSocketListenerSink::new(config, &SinkContext::default()).unwrap();
 
-        let compliance_assertion = tokio::spawn(run_and_assert_sink_compliance(
+        let compliance_assertion = crate::spawn_in_current_span(run_and_assert_sink_compliance(
             VectorSink::from_detailed_event_streamsink(sink),
             events,
             &SINK_TAGS,
@@ -900,7 +900,7 @@ mod tests {
             .await
             .expect("Client failed to connect.");
         let (mut tx, rx) = ws_stream.split();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let events = expected_events.clone();
 
             let pairs: Vec<(Result<Message, _>, Event)> = rx

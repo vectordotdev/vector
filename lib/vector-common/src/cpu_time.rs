@@ -438,6 +438,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    #[allow(clippy::disallowed_methods)] // Deliberately span-less.
     tokio::spawn(inherit_cpu_timer(future))
 }
 

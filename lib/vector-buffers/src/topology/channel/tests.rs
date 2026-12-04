@@ -134,7 +134,7 @@ where
     let send_baton = Arc::new(Barrier::new(2));
     let recv_baton = Arc::clone(&send_baton);
     let recv_delay = Duration::from_millis(500);
-    let handle = tokio::spawn(async move {
+    let handle = vector_common::spawn_in_current_span(async move {
         let mut results = Vec::new();
         pin!(receiver);
 
@@ -169,7 +169,7 @@ where
     V: From<T> + Send + 'static,
 {
     drop(sender);
-    let handle = tokio::spawn(async move {
+    let handle = vector_common::spawn_in_current_span(async move {
         let mut results = Vec::new();
         pin!(receiver);
 

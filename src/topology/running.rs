@@ -436,7 +436,7 @@ impl RunningTopology {
                     false
                 }
             } else {
-                tokio::spawn(healthchecks);
+                crate::spawn_in_current_span(healthchecks);
                 true
             }
         } else {
@@ -1493,7 +1493,7 @@ impl RunningTopology {
         running_topology.utilization_registry = Some(utilization_registry.clone());
         running_topology.utilization_task_shutdown_trigger =
             Some(utilization_task_shutdown_trigger);
-        running_topology.utilization_task = Some(tokio::spawn(Task::new(
+        running_topology.utilization_task = Some(crate::spawn_in_current_span(Task::new(
             "utilization_heartbeat".into(),
             "",
             async move {
@@ -1507,7 +1507,7 @@ impl RunningTopology {
             let (metrics_task_shutdown_trigger, metrics_shutdown_signal, _) =
                 ShutdownSignal::new_wired();
             running_topology.metrics_task_shutdown_trigger = Some(metrics_task_shutdown_trigger);
-            running_topology.metrics_task = Some(tokio::spawn(Task::new(
+            running_topology.metrics_task = Some(crate::spawn_in_current_span(Task::new(
                 "metrics_heartbeat".into(),
                 "",
                 async move {
@@ -1614,7 +1614,7 @@ mod tests {
         config.add_sink("sink", &["in"], basic_sink(1).1);
         let mut topology = RunningTopology::new(config.build().unwrap(), abort_tx);
         topology.graceful_shutdown_duration = Some(Duration::from_secs(30));
-        let failed_task = tokio::spawn(async {
+        let failed_task = crate::spawn_in_current_span(async {
             Err(TaskError::wrapped(Box::new(io::Error::other(
                 "checkpoint failed",
             ))))
@@ -1626,7 +1626,7 @@ mod tests {
             .tasks
             .insert(ComponentKey::from("sink"), failed_task);
         let (release, held) = oneshot::channel();
-        topology.metrics_task = Some(tokio::spawn(async {
+        topology.metrics_task = Some(crate::spawn_in_current_span(async {
             held.await.unwrap();
             Ok(TaskOutput::Healthcheck)
         }));

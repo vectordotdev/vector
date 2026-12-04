@@ -767,7 +767,7 @@ mod test {
                     "#
             });
 
-        tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+        crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
@@ -809,7 +809,7 @@ mod test {
                 promhttp_metric_handler_requests_total{code="200"} 100 1612411516789
                 "#
         });
-        tokio::spawn(warp::serve(healthy_endpoint).run(in_addr));
+        crate::spawn_in_current_span(warp::serve(healthy_endpoint).run(in_addr));
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
@@ -842,7 +842,7 @@ mod test {
                     "#
         });
 
-        tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+        crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
@@ -893,7 +893,7 @@ mod test {
                 "#
         });
 
-        tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+        crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
@@ -958,7 +958,7 @@ mod test {
             "#
         });
 
-        tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+        crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
@@ -1012,7 +1012,7 @@ mod test {
             )
         });
 
-        tokio::spawn(warp::serve(dummy_endpoint).run(in_addr));
+        crate::spawn_in_current_span(warp::serve(dummy_endpoint).run(in_addr));
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
@@ -1434,12 +1434,12 @@ mod kubernetes_tests {
         };
         let (out, rx) = SourceSender::new_test();
         let (trigger, shutdown, _done) = ShutdownSignal::new_wired();
-        let scrape = tokio::spawn(async move {
+        let scrape = crate::spawn_in_current_span(async move {
             let requests = discovered_requests(&discovery, &builder, &query, INTERVAL, shutdown);
             run(requests, options, out).await
         });
         // Keep reading events so the source never blocks on a full output.
-        let drain = tokio::spawn(rx.for_each(|_| async {}));
+        let drain = crate::spawn_in_current_span(rx.for_each(|_| async {}));
 
         // The source query, headers, and auth apply to discovered targets too.
         assert_scraped_paths(&requests, &["/a?key=value yes Bearer secret"]).await;

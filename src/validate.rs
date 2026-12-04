@@ -422,7 +422,7 @@ async fn validate_healthchecks(
         };
 
         trace!("Healthcheck for {id} starting.");
-        match tokio::spawn(healthcheck).await {
+        match crate::spawn_in_current_span(healthcheck).await {
             Ok(Ok(_)) => {
                 if config
                     .sink(&id)

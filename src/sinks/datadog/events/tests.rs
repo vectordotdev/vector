@@ -56,7 +56,7 @@ async fn start_test(
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = build_test_server_status(addr, http_status);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, mut receiver) = BatchNotifier::new_with_receiver();
     let (expected, events) = random_events_with_stream(100, 10, Some(batch));
@@ -121,7 +121,7 @@ async fn api_key_in_metadata() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = build_test_server_status(addr, StatusCode::OK);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (expected, events) = random_events_with_stream(100, 10, None);
 

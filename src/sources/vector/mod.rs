@@ -321,7 +321,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(addr).await;
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -410,7 +410,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(addr).await;
 
         // Ideally, this would be a fully custom agent to send the data,
@@ -465,7 +465,7 @@ mod tests {
         let (_guard, addr) = test_util::addr::next_addr();
         let source: VectorConfig = serde_yaml::from_str(&format!("address: \"{addr}\"\n")).unwrap();
         let (tx, rx) = SourceSender::new_test();
-        let server = tokio::spawn(
+        let server = crate::spawn_in_current_span(
             source
                 .build(SourceContext::new_test(tx, None))
                 .await
@@ -526,7 +526,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(addr).await;
 
         // Test the custom Vector health check endpoint
@@ -578,7 +578,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(addr).await;
 
         let endpoint = format!("http://{addr}");
@@ -639,7 +639,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(addr).await;
 
         // Test the standard gRPC health check protocol
@@ -688,7 +688,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(addr).await;
 
         // Retries are disabled, so the second batch must succeed on a new connection.

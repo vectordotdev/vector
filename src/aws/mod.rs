@@ -814,7 +814,7 @@ mod tests {
     async fn connector_times_out_waiting_for_response() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("local address");
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let mut buffer = [0; 1024];
             // Keeps the connection open, without responding, until the client closes it.
@@ -866,7 +866,7 @@ mod tests {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("local address").port();
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let mut stream = listener.accept().await.expect("accept");
             stream.handshake().await.expect("TLS handshake");
             let mut connection = h2::server::handshake(stream).await.expect("h2 handshake");

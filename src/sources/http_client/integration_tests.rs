@@ -314,7 +314,7 @@ async fn shutdown() {
         .build(context)
         .await
         .expect("source should not fail to build");
-    let source_handle = tokio::spawn(source);
+    let source_handle = crate::spawn_in_current_span(source);
 
     // signal the source to shut down
     let deadline = Instant::now() + Duration::from_secs(1);

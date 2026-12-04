@@ -450,7 +450,7 @@ mod integration_tests {
         assert_source_compliance(&SOURCE_TAGS, async {
             let (sender, mut recv) = SourceSender::new_test();
 
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let socket = get_socket(raw_data, query_type);
 
                 DnstapConfig {
@@ -502,7 +502,7 @@ mod integration_tests {
     }
 
     fn send_query(raw_data: bool, query_type: &'static str) {
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let socket_path = get_socket(raw_data, query_type);
             let (query_port, control_port) = get_bind_ports(raw_data, query_type);
 

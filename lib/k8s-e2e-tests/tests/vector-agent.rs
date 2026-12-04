@@ -919,6 +919,7 @@ async fn pod_filtering() -> Result<(), Box<dyn std::error::Error>> {
 
         // Request termination in a while.
         let mut stop_tx = stop_tx.clone();
+        #[allow(clippy::disallowed_methods)] // Test code, no component span to propagate.
         tokio::spawn(async move {
             // Wait for two minutes - a reasonable time for vector internals to
             // pick up new `Pod` and collect events from them in idle load.
@@ -1141,6 +1142,7 @@ async fn custom_selectors() -> Result<(), Box<dyn std::error::Error>> {
 
         // Request termination in a while.
         let mut stop_tx = stop_tx.clone();
+        #[allow(clippy::disallowed_methods)] // Test code, no component span to propagate.
         tokio::spawn(async move {
             // Wait for two minutes - a reasonable time for vector internals to
             // pick up new `Pod` and collect events from them in idle load.
@@ -1324,6 +1326,7 @@ async fn container_filtering() -> Result<(), Box<dyn std::error::Error>> {
 
         // Request termination in a while.
         let mut stop_tx = stop_tx.clone();
+        #[allow(clippy::disallowed_methods)] // Test code, no component span to propagate.
         tokio::spawn(async move {
             // Wait for 30 seconds - a reasonable time for vector internals to
             // ingest logs for each container in a `Pod` in idle load.
@@ -1504,6 +1507,7 @@ async fn glob_pattern_filtering() -> Result<(), Box<dyn std::error::Error>> {
 
         // Request termination in a while.
         let mut stop_tx = stop_tx.clone();
+        #[allow(clippy::disallowed_methods)] // Test code, no component span to propagate.
         tokio::spawn(async move {
             // Wait for 30 seconds - a reasonable time for vector internals to
             // ingest logs for each log file of a `Pod` in idle load.

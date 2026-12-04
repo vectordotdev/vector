@@ -1284,14 +1284,14 @@ mod tests {
         .build(SourceContext::new_test(sender, None))
         .await
         .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let msg = uuid::Uuid::new_v4().to_string();
         let tag = uuid::Uuid::new_v4().to_string();
         let req = build_req(&tag, &[("field", &msg)], with_chunk);
 
-        let sender = tokio::spawn(async move {
+        let sender = crate::spawn_in_current_span(async move {
             let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
             socket.write_all(&req).await.unwrap();
 
@@ -1633,7 +1633,7 @@ mod integration_tests {
         let (sender, recv) = SourceSender::new_test_finalize(status);
         let (port_guard, address) =
             next_addr_for_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             FluentConfig {
                 mode: FluentMode::Tcp(FluentTcpConfig {
                     address: address.into(),

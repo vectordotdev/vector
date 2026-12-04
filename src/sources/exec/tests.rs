@@ -408,7 +408,7 @@ async fn test_graceful_shutdown() {
     let (trigger, shutdown, _) = ShutdownSignal::new_wired();
     let (tx, mut rx) = SourceSender::new_test();
 
-    let task = tokio::spawn(run_command(
+    let task = crate::spawn_in_current_span(run_command(
         config.clone(),
         hostname,
         decoder,

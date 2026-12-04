@@ -1330,7 +1330,7 @@ mod tests {
             .await
             .unwrap();
         let (_rx, _trigger, server) = build_test_server_status(addr, status);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let events = ["a", "b"].map(|name| {

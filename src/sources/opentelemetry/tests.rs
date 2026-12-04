@@ -354,7 +354,7 @@ async fn check_acknowledgement_waits(concurrency_limit: Option<usize>, timeout: 
         .build(SourceContext::new_test(sender, None))
         .await
         .unwrap();
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
     test_util::wait_for_tcp(http_addr).await;
     test_util::wait_for_tcp(grpc_addr).await;
 
@@ -367,7 +367,7 @@ async fn check_acknowledgement_waits(concurrency_limit: Option<usize>, timeout: 
             .post(format!("http://{http_addr}/v1/logs"))
             .header("Content-Type", "application/x-protobuf")
             .body(create_test_logs_request().into_inner().encode_to_vec());
-        requests.push(tokio::spawn(async move {
+        requests.push(crate::spawn_in_current_span(async move {
             assert_eq!(
                 request.send().await.unwrap().status(),
                 reqwest::StatusCode::OK
@@ -388,7 +388,7 @@ async fn check_acknowledgement_waits(concurrency_limit: Option<usize>, timeout: 
     // Cloned clients multiplex exports over the same HTTP/2 connection.
     for _ in 0..2 {
         let mut client = grpc_client.clone();
-        requests.push(tokio::spawn(async move {
+        requests.push(crate::spawn_in_current_span(async move {
             client.export(create_test_logs_request()).await.unwrap();
         }));
         events.push(
@@ -428,7 +428,7 @@ async fn acknowledgement_status_is_reported_over_http_and_grpc() {
         .build(SourceContext::new_test(sender, None))
         .await
         .unwrap();
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
     test_util::wait_for_tcp(http_addr).await;
     test_util::wait_for_tcp(grpc_addr).await;
 
@@ -450,7 +450,7 @@ async fn acknowledgement_status_is_reported_over_http_and_grpc() {
             "Contents failed to deliver to sink",
         ),
     ] {
-        let http_request = tokio::spawn({
+        let http_request = crate::spawn_in_current_span({
             let client = client.clone();
             async move {
                 client
@@ -484,7 +484,7 @@ async fn acknowledgement_status_is_reported_over_http_and_grpc() {
             assert_eq!(status.message, expected_message);
         }
 
-        let grpc_request = tokio::spawn({
+        let grpc_request = crate::spawn_in_current_span({
             let mut client = grpc_client.clone();
             async move { client.export(create_test_logs_request()).await }
         });
@@ -1633,7 +1633,7 @@ async fn send_and_collect_otel_event(
         .build(SourceContext::new_test(sender, None))
         .await
         .unwrap();
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
     test_util::wait_for_tcp(http_addr).await;
 
     let _res = reqwest::Client::new()
@@ -1720,7 +1720,7 @@ async fn http_headers_logs_preserve_otlp_false() {
             .build(SourceContext::new_test(sender, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(http_addr).await;
 
         let client = reqwest::Client::new();
@@ -1802,7 +1802,7 @@ async fn http_headers_logs_preserve_otlp_true() {
             .build(SourceContext::new_test(sender, None))
             .await
             .unwrap();
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         test_util::wait_for_tcp(http_addr).await;
 
         let client = reqwest::Client::new();
@@ -2068,7 +2068,7 @@ async fn build_otlp_test_env_with(
         .await
         .expect("Failed to build source");
 
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
     test_util::wait_for_tcp(grpc_addr).await;
 
     OTelTestEnv {
@@ -2174,7 +2174,7 @@ async fn http_logs_preserve_otlp_emits_metric() {
         .build(SourceContext::new_test(sender, None))
         .await
         .unwrap();
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
     test_util::wait_for_tcp(http_addr).await;
 
     let client = reqwest::Client::new();

@@ -914,7 +914,7 @@ mod integration_tests {
 
         let slow = warp::any().and_then(sleepy);
         let server = warp::serve(slow).bind(addr).await;
-        let _server = tokio::spawn(server.run());
+        let _server = crate::spawn_in_current_span(server.run());
 
         let config = Ec2Metadata {
             endpoint: format!("http://{addr}"),
@@ -945,7 +945,7 @@ mod integration_tests {
 
         let slow = warp::any().and_then(sleepy);
         let server = warp::serve(slow).bind(addr).await;
-        let _server = tokio::spawn(server.run());
+        let _server = crate::spawn_in_current_span(server.run());
 
         let config = Ec2Metadata {
             endpoint: format!("http://{addr}"),

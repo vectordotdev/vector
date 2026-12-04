@@ -574,7 +574,7 @@ mod tests {
             _ => HttpMethod::Post,
         };
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             SimpleHttpConfig {
                 address,
                 headers,

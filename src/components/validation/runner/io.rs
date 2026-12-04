@@ -102,7 +102,7 @@ impl InputEdge {
         let started = task_coordinator.track_started();
         let completed = task_coordinator.track_completed();
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let mut client = self.client;
 
             started.mark_as_done();
@@ -161,7 +161,7 @@ pub(super) fn spawn_grpc_server<S>(
     let completed = task_coordinator.track_completed();
     let mut shutdown_handle = task_coordinator.register_for_shutdown();
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         started.mark_as_done();
 
         let (trigger_shutdown, shutdown_signal, _) = ShutdownSignal::new_wired();

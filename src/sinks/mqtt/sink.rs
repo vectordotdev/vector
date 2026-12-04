@@ -255,7 +255,9 @@ mod tests {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let sink = sink(listener.local_addr().unwrap().port(), qos).await;
-            let task = tokio::spawn(sink.run_events([Event::Log(LogEvent::from("message"))]));
+            let task = crate::spawn_in_current_span(
+                sink.run_events([Event::Log(LogEvent::from("message"))]),
+            );
             let mut stream = accept_connection(&listener).await;
             let packet = read_packet(&mut stream).await;
             assert_eq!(packet[0], header);
@@ -302,7 +304,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let sink = sink(listener.local_addr().unwrap().port(), MqttQoS::ExactlyOnce).await;
             let (input, events) = futures::channel::mpsc::unbounded();
-            let task = tokio::spawn(sink.run(events));
+            let task = crate::spawn_in_current_span(sink.run(events));
             let mut stream = accept_connection(&listener).await;
             drop(input);
             tokio::time::timeout(Duration::from_secs(1), task)
@@ -327,7 +329,9 @@ mod tests {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let sink = sink(listener.local_addr().unwrap().port(), MqttQoS::ExactlyOnce).await;
-            let task = tokio::spawn(sink.run_events([Event::Log(LogEvent::from("message"))]));
+            let task = crate::spawn_in_current_span(
+                sink.run_events([Event::Log(LogEvent::from("message"))]),
+            );
             let mut stream = accept_connection(&listener).await;
             assert_eq!(read_packet(&mut stream).await[0], 0x34);
             task.abort();
@@ -349,7 +353,9 @@ mod tests {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let sink = sink(listener.local_addr().unwrap().port(), MqttQoS::ExactlyOnce).await;
-            let task = tokio::spawn(sink.run_events([Event::Log(LogEvent::from("message"))]));
+            let task = crate::spawn_in_current_span(
+                sink.run_events([Event::Log(LogEvent::from("message"))]),
+            );
             let mut stream = accept_connection(&listener).await;
             assert_eq!(read_packet(&mut stream).await[0], 0x34);
             drop(stream);
@@ -458,7 +464,7 @@ mod tests {
             let done = CancellationToken::new();
             done.cancel();
             drop(client);
-            let task = tokio::spawn(drive_event_loop(connection, done));
+            let task = crate::spawn_in_current_span(drive_event_loop(connection, done));
             let mut stream = accept_connection(&listener).await;
             let mut completed = 0;
             while completed < 4 {
@@ -492,7 +498,7 @@ mod tests {
             publish(&client, qos, b"message").await;
             publish(&client, qos, b"message").await;
             let done = CancellationToken::new();
-            let task = tokio::spawn(drive_event_loop(connection, done.clone()));
+            let task = crate::spawn_in_current_span(drive_event_loop(connection, done.clone()));
             let mut stream = accept_connection(&listener).await;
             let packet = read_packet(&mut stream).await;
             if released {

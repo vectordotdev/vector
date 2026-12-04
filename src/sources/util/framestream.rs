@@ -510,6 +510,7 @@ pub fn build_framestream_tcp_source(
                             request_limiter,
                         );
 
+                        #[allow(clippy::disallowed_methods)] // Instrumented with its own span.
                         tokio::spawn(
                             fut.map(move |()| {
                                 drop(open_token);
@@ -898,6 +899,7 @@ fn build_framestream_source<T: Send + 'static>(
                 .await;
             info!("Finished sending.");
         };
+        #[allow(clippy::disallowed_methods)] // Instrumented with its own span.
         tokio::spawn(handler.instrument(span.or_current()));
     } else {
         let mut events = frames.filter_map(move |f| {
@@ -911,6 +913,7 @@ fn build_framestream_source<T: Send + 'static>(
 
             info!("Finished sending.");
         };
+        #[allow(clippy::disallowed_methods)] // Instrumented with its own span.
         tokio::spawn(handler.instrument(span.or_current()));
     }
 }
@@ -1272,7 +1275,7 @@ mod test {
         let server = build_framestream_tcp_source(frame_handler, shutdown_signal, pipeline)
             .expect("Failed to build framestream tcp source.");
 
-        let join_handle = tokio::spawn(server);
+        let join_handle = crate::spawn_in_current_span(server);
 
         while std::net::TcpStream::connect(addr).is_err() {
             thread::sleep(Duration::from_millis(2));
@@ -1297,7 +1300,7 @@ mod test {
         let server = build_framestream_unix_source(frame_handler, shutdown_signal, pipeline)
             .expect("Failed to build framestream unix source.");
 
-        let join_handle = tokio::spawn(server);
+        let join_handle = crate::spawn_in_current_span(server);
 
         // Wait for server to accept traffic
         while std::os::unix::net::UnixStream::connect(&socket_path).is_err() {
@@ -1800,7 +1803,7 @@ mod test {
 
         let total_events = max_frame_handling_tasks * 10;
 
-        join_handles.push(tokio::spawn(async move {
+        join_handles.push(crate::spawn_in_current_span(async move {
             let events = collect_n(rx, total_events).await;
             assert_eq!(total_events, events.len(), "Missed events");
         }));

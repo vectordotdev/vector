@@ -281,7 +281,7 @@ mod tests {
 
         record();
 
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         time::sleep(time::Duration::from_millis(100)).await;
 
         collect_ready(rx)
@@ -505,7 +505,7 @@ mod tests {
 
         counter!(counter_name).increment(5);
 
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         time::sleep(time::Duration::from_millis(100)).await;
 
         let metrics = collect_ready(rx)
