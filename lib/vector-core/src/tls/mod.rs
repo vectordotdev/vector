@@ -235,15 +235,6 @@ impl MaybeTlsStream<TcpStream> {
     }
 }
 
-/// The system root certificates (`SSL_CERT_FILE` and `SSL_CERT_DIR`, or OpenSSL's defaults), loaded
-/// once by OpenSSL and shared by every TLS connector.
-///
-/// `SslConnector::builder` loads the system CA bundle into a store of its own, about 1.4 MB of heap
-/// per connector, and each HTTP client builds several connectors. Connectors take a reference to
-/// this store instead (OpenSSL counts them), as curl and Node.js do. It must never be modified: a CA
-/// configured for one component goes to that component's own verify store
-/// (`TlsSettings::apply_context`), never here. `None` if OpenSSL cannot build it; connectors then
-/// keep the store `SslConnector::builder` gave them.
 static SYSTEM_ROOT_STORE: LazyLock<Option<X509Store>> = LazyLock::new(|| {
     let load = || -> std::result::Result<X509Store, ErrorStack> {
         let mut store = X509StoreBuilder::new()?;
@@ -258,11 +249,9 @@ static SYSTEM_ROOT_STORE: LazyLock<Option<X509Store>> = LazyLock::new(|| {
 });
 
 unsafe extern "C" {
-    /// OpenSSL 1.1.0 or later. The `openssl` crate does not bind it.
     fn X509_STORE_up_ref(store: *mut c_void) -> c_int;
 }
 
-/// A new reference to the shared system root store, or `None` if it could not be loaded.
 fn shared_system_root_store() -> Option<X509Store> {
     let store = SYSTEM_ROOT_STORE.as_ref()?;
     // SAFETY: the static keeps `store` alive for the whole process. `X509_STORE_up_ref` adds the
@@ -274,7 +263,6 @@ fn shared_system_root_store() -> Option<X509Store> {
 
 pub fn tls_connector_builder(settings: &MaybeTlsSettings) -> Result<SslConnectorBuilder> {
     let mut builder = SslConnector::builder(SslMethod::tls()).context(TlsBuildConnectorSnafu)?;
-    // Replace (and free) the store `SslConnector::builder` just loaded with the shared one.
     if let Some(store) = shared_system_root_store() {
         builder.set_cert_store(store);
     }
