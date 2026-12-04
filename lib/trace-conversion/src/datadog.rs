@@ -26,6 +26,7 @@ use vrl::path::PathPrefix;
 use vrl::value::{KeyString, ObjectMap, Value};
 
 const TID_TAG: &str = "_dd.p.tid";
+const DM_TAG: &str = "_dd.p.dm";
 const ERROR_MESSAGE: &str = "error.message";
 const CONTAINER_ID: &str = "container.id";
 const TELEMETRY_SDK_LANGUAGE: &str = "telemetry.sdk.language";
@@ -123,10 +124,15 @@ fn convert_chunk(
     let Some(map) = legacy.value().as_object() else {
         return Vec::new();
     };
+    let span_mechanisms = span_sampling_mechanisms(map);
     let incoming = incoming_spans(map, reporter);
     let resolved = resolve_trace_ids(incoming, reporter);
     let groups = partition_first_seen(resolved);
-    let envelope = ChunkEnvelope::from_event(legacy, map);
+    let mut envelope = ChunkEnvelope::from_event(legacy, map);
+    if let Some(chunk) = envelope.datadog.chunk_mut() {
+        chunk.sampling_mechanism =
+            resolve_sampling_mechanism(chunk.sampling_mechanism, &span_mechanisms, reporter);
+    }
     let source_chunk_id = next_source_chunk_id();
     groups
         .into_iter()
@@ -182,7 +188,8 @@ impl ChunkEnvelope {
                 let mut datadog = DatadogEventContext::default();
                 // The source merges tracer and agent tags into the chunk map. The legacy
                 // encoder copies that map onto both `TracerPayload.tags` and `TraceChunk.tags`.
-                datadog.tracer.tags = chunk.tags.clone();
+                // Chunk tags later drop a parseable `_dd.p.dm`; the tracer copy keeps it.
+                datadog.tracer.tags = string_map_attributes(map.get("tags"));
                 datadog.set_agent(Some(agent_envelope(map, agent_host)));
                 datadog.set_chunk(Some(chunk));
                 datadog
@@ -224,22 +231,21 @@ impl IncomingSpan {
         let span = value.as_object()?;
         let low = integer_id(span.get("trace_id")).unwrap_or(0);
         let mut meta = object_field(span, "meta").cloned().unwrap_or_default();
+        let _ = consume_parseable_mechanism(&mut meta);
         let Ok(high) = high_from_tid(&meta) else {
             reporter.report(TraceConversionIssue::MalformedField { field: TID_TAG });
             return None;
         };
         meta.remove(TID_TAG);
 
-        let span_id = match SpanId::new(integer_id(span.get("span_id")).unwrap_or(0)) {
-            Ok(span_id) => span_id,
-            Err(error) => {
+        let span_id = SpanId::new(integer_id(span.get("span_id")).unwrap_or(0))
+            .map_err(|error| {
                 reporter.report(TraceConversionIssue::RejectedSpan {
                     field: IdField::SpanId,
                     error,
                 });
-                return None;
-            }
-        };
+            })
+            .ok()?;
 
         Some(Self {
             low,
@@ -339,16 +345,14 @@ fn assign_trace_id(
         }
         (None, None) => u128::from(span.low),
     };
-    match TraceId::new(combined) {
-        Ok(trace_id) => Some(trace_id),
-        Err(error) => {
+    TraceId::new(combined)
+        .map_err(|error| {
             reporter.report(TraceConversionIssue::RejectedSpan {
                 field: IdField::TraceId,
                 error,
             });
-            None
-        }
-    }
+        })
+        .ok()
 }
 
 fn partition_first_seen(
@@ -418,22 +422,13 @@ fn chunk_context(map: &ObjectMap) -> DatadogChunkContext {
     });
 
     let mut tags = string_map_attributes(map.get("tags"));
-    let sampling_mechanism = tags.remove("_dd.p.dm").and_then(|value| {
-        let parsed = match &value {
-            AttrValue::String(text) => parse_sampling_mechanism(text),
-            AttrValue::Null
-            | AttrValue::Bool(_)
-            | AttrValue::Integer(_)
-            | AttrValue::Float(_)
-            | AttrValue::Bytes(_)
-            | AttrValue::Array(_)
-            | AttrValue::Map(_) => None,
-        };
-        parsed.or_else(|| {
-            tags.insert("_dd.p.dm", value);
-            None
-        })
-    });
+    let sampling_mechanism = match tags.get(DM_TAG) {
+        Some(AttrValue::String(text)) => parse_sampling_mechanism(text),
+        _ => None,
+    };
+    if sampling_mechanism.is_some() {
+        tags.remove(DM_TAG);
+    }
 
     DatadogChunkContext {
         priority,
@@ -448,7 +443,52 @@ fn chunk_context(map: &ObjectMap) -> DatadogChunkContext {
 }
 
 fn parse_sampling_mechanism(text: &str) -> Option<u32> {
-    text.strip_prefix('-').unwrap_or(text).parse().ok()
+    // Same acceptance rule as `datadog_proto::trace::idx::parse_sampling_mechanism`:
+    // `-<n>` or `<n>`, with a leading `+` rejected.
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    (!digits.is_empty() && !digits.starts_with('+'))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+fn span_sampling_mechanisms(map: &ObjectMap) -> Vec<Option<u32>> {
+    map.get("spans")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            value
+                .as_object()
+                .and_then(|span| object_field(span, "meta"))
+                .and_then(|meta| meta.get(DM_TAG))
+                .and_then(|value| parse_sampling_mechanism(&value_to_string(value)))
+        })
+        .collect()
+}
+
+fn consume_parseable_mechanism(meta: &mut ObjectMap) -> Option<u32> {
+    let mechanism = meta
+        .get(DM_TAG)
+        .and_then(|value| parse_sampling_mechanism(&value_to_string(value)))?;
+    meta.remove(DM_TAG);
+    Some(mechanism)
+}
+
+fn resolve_sampling_mechanism(
+    mut chosen: Option<u32>,
+    spans: &[Option<u32>],
+    reporter: &mut impl TraceConversionReporter,
+) -> Option<u32> {
+    for mechanism in spans.iter().copied().flatten() {
+        match chosen {
+            None => chosen = Some(mechanism),
+            Some(current) if current != mechanism => {
+                reporter.report(TraceConversionIssue::ConflictingChunkContext { key: DM_TAG });
+            }
+            Some(_) => {}
+        }
+    }
+    chosen
 }
 
 fn merge_meta_metrics(
@@ -590,25 +630,30 @@ fn span_link_from_datadog(
     reporter: &mut impl TraceConversionReporter,
 ) -> Option<SpanLink> {
     let Some(map) = value.as_object() else {
-        report_dropped_link(reporter, IdField::TraceId, InvalidIdError::Zero);
+        reporter.report(TraceConversionIssue::DroppedLink {
+            field: IdField::TraceId,
+            error: InvalidIdError::Zero,
+        });
         return None;
     };
     let low = decode_u64(map.get("trace_id"));
     let high = decode_u64(map.get("trace_id_high"));
-    let trace_id = match TraceId::from_datadog(low, high) {
-        Ok(trace_id) => trace_id,
-        Err(error) => {
-            report_dropped_link(reporter, IdField::TraceId, error);
-            return None;
-        }
-    };
-    let span_id = match SpanId::new(decode_u64(map.get("span_id"))) {
-        Ok(span_id) => span_id,
-        Err(error) => {
-            report_dropped_link(reporter, IdField::SpanId, error);
-            return None;
-        }
-    };
+    let trace_id = TraceId::from_datadog(low, high)
+        .map_err(|error| {
+            reporter.report(TraceConversionIssue::DroppedLink {
+                field: IdField::TraceId,
+                error,
+            });
+        })
+        .ok()?;
+    let span_id = SpanId::new(decode_u64(map.get("span_id")))
+        .map_err(|error| {
+            reporter.report(TraceConversionIssue::DroppedLink {
+                field: IdField::SpanId,
+                error,
+            });
+        })
+        .ok()?;
     Some(SpanLink {
         trace_id,
         span_id,
@@ -620,14 +665,6 @@ fn span_link_from_datadog(
         attributes: string_map_attributes(map.get("attributes")),
         dropped_attributes_count: DroppedCount::ZERO,
     })
-}
-
-fn report_dropped_link(
-    reporter: &mut impl TraceConversionReporter,
-    field: IdField,
-    error: InvalidIdError,
-) {
-    reporter.report(TraceConversionIssue::DroppedLink { field, error });
 }
 
 fn string_map_attributes(value: Option<&Value>) -> Attributes {
@@ -705,8 +742,16 @@ mod tests {
 
     use super::*;
 
+    fn converted(legacy: &LegacyTraceEvent) -> (Vec<TraceEvent>, TraceConversionCounts) {
+        let mut counts = TraceConversionCounts::default();
+        let typed = legacy_to_typed(legacy, &mut counts).unwrap();
+        (typed, counts)
+    }
+
     fn typed_from(legacy: &LegacyTraceEvent) -> Vec<TraceEvent> {
-        legacy_to_typed(legacy, &mut TraceConversionCounts::default()).unwrap()
+        let (typed, counts) = converted(legacy);
+        assert_eq!(counts, TraceConversionCounts::default());
+        typed
     }
 
     fn from_datadog_chunk(spans: Vec<Value>) -> LegacyTraceEvent {
@@ -788,9 +833,101 @@ mod tests {
         );
 
         let typed = typed_from(&legacy);
-        let chunk = typed[0].datadog().chunk().expect("chunk");
+        let datadog = typed[0].datadog();
+        let chunk = datadog.chunk().expect("chunk");
         assert_eq!(chunk.sampling_mechanism, Some(3));
-        assert!(chunk.tags.get("_dd.p.dm").is_none());
+        assert!(chunk.tags.get(DM_TAG).is_none());
+        assert_eq!(
+            datadog.tracer.tags.get(DM_TAG),
+            Some(&AttrValue::String("-3".into()))
+        );
+    }
+
+    #[test]
+    fn span_meta_sampling_mechanism_is_consumed() {
+        let span = with_service_meta(datadog_span("api", 1, 10, "root"), DM_TAG, "-4");
+        let legacy = from_datadog_chunk(vec![span]);
+        let (typed, counts) = converted(&legacy);
+        assert_eq!(counts, TraceConversionCounts::default());
+        assert_eq!(
+            typed[0]
+                .datadog()
+                .chunk()
+                .and_then(|chunk| chunk.sampling_mechanism),
+            Some(4)
+        );
+        assert!(typed[0].spans()[0].attributes.get(DM_TAG).is_none());
+    }
+
+    #[test]
+    fn chunk_and_span_sampling_mechanisms_agree() {
+        let mut legacy = from_datadog_chunk(vec![with_service_meta(
+            datadog_span("api", 1, 10, "root"),
+            DM_TAG,
+            "-3",
+        )]);
+        object_mut(legacy.value_mut()).insert(
+            "tags".into(),
+            Value::Object(ObjectMap::from([(DM_TAG.into(), Value::from("-3"))])),
+        );
+        let (typed, counts) = converted(&legacy);
+        assert_eq!(counts, TraceConversionCounts::default());
+        assert_eq!(
+            typed[0]
+                .datadog()
+                .chunk()
+                .and_then(|chunk| chunk.sampling_mechanism),
+            Some(3)
+        );
+        assert!(typed[0].spans()[0].attributes.get(DM_TAG).is_none());
+        assert!(
+            typed[0]
+                .datadog()
+                .chunk()
+                .unwrap()
+                .tags
+                .get(DM_TAG)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn later_span_sampling_mechanism_conflicts() {
+        let legacy = from_datadog_chunk(vec![
+            with_service_meta(datadog_span("api", 1, 10, "root"), DM_TAG, "-3"),
+            with_service_meta(datadog_span("api", 1, 11, "child"), DM_TAG, "4"),
+        ]);
+        let (typed, counts) = converted(&legacy);
+        assert_eq!(counts.conflicting_chunk_contexts, 1);
+        assert_eq!(
+            typed[0]
+                .datadog()
+                .chunk()
+                .and_then(|chunk| chunk.sampling_mechanism),
+            Some(3)
+        );
+        assert!(
+            typed[0]
+                .spans()
+                .iter()
+                .all(|span| span.attributes.get(DM_TAG).is_none())
+        );
+    }
+
+    #[test]
+    fn unparseable_sampling_mechanism_stays_a_tag() {
+        let mut legacy = from_datadog_chunk(vec![datadog_span("api", 1, 10, "root")]);
+        object_mut(legacy.value_mut()).insert(
+            "tags".into(),
+            Value::Object(ObjectMap::from([(DM_TAG.into(), Value::from("+3"))])),
+        );
+        let typed = typed_from(&legacy);
+        let chunk = typed[0].datadog().chunk().expect("chunk");
+        assert_eq!(chunk.sampling_mechanism, None);
+        assert_eq!(
+            chunk.tags.get(DM_TAG),
+            Some(&AttrValue::String("+3".into()))
+        );
     }
 
     #[test]
@@ -918,9 +1055,10 @@ mod tests {
         let b = with_tid(datadog_span("api", 7, 2, "b"), 2);
         let untagged = datadog_span("api", 7, 3, "c");
         let legacy = from_datadog_chunk(vec![a, b, untagged]);
-        let typed = typed_from(&legacy);
+        let (typed, counts) = converted(&legacy);
         assert_eq!(typed.len(), 2);
         assert_eq!(typed.iter().map(|e| e.spans().len()).sum::<usize>(), 2);
+        assert_eq!(counts.malformed_fields, 1);
     }
 
     #[test]
@@ -962,7 +1100,7 @@ mod tests {
                 Value::Float(NotNan::new(1.5).unwrap()),
             )])),
         );
-        let typed = typed_from(&from_datadog_chunk(vec![span]));
+        let (typed, counts) = converted(&from_datadog_chunk(vec![span]));
         assert_eq!(
             typed[0].spans()[0].attributes.get("shared"),
             Some(&AttrValue::Float(1.5))
@@ -971,6 +1109,89 @@ mod tests {
             typed[0].spans()[0].dropped_attributes_count,
             DroppedCount::new(1)
         );
+        assert_eq!(counts.duplicate_attributes, 1);
+    }
+
+    #[test]
+    fn malformed_tid_and_zero_trace_id_are_reported() {
+        let malformed = with_service_meta(datadog_span("api", 1, 10, "root"), TID_TAG, "zz");
+        let (typed, counts) = converted(&from_datadog_chunk(vec![malformed]));
+        assert_eq!(typed, Vec::new());
+        assert_eq!(counts.malformed_fields, 1);
+
+        let (typed, counts) = converted(&from_datadog_chunk(vec![datadog_span(
+            "api", 0, 10, "root",
+        )]));
+        assert_eq!(typed, Vec::new());
+        assert_eq!(counts.rejected_spans, 1);
+    }
+
+    #[test]
+    fn bad_span_links_are_reported() {
+        let mut span = datadog_span("api", 1, 10, "root");
+        object_mut(&mut span).insert(
+            "span_links".into(),
+            Value::Array(vec![
+                Value::from("not-a-link"),
+                Value::Object(ObjectMap::from([
+                    ("trace_id".into(), Value::from(0i64)),
+                    ("span_id".into(), Value::from(1i64)),
+                ])),
+                Value::Object(ObjectMap::from([
+                    ("trace_id".into(), Value::from(1i64)),
+                    ("span_id".into(), Value::from(0i64)),
+                ])),
+                Value::Object(ObjectMap::from([
+                    ("trace_id".into(), Value::from(1i64)),
+                    ("span_id".into(), Value::from(2i64)),
+                ])),
+            ]),
+        );
+        let (typed, counts) = converted(&from_datadog_chunk(vec![span]));
+        assert_eq!(typed[0].spans()[0].links.len(), 1);
+        assert_eq!(
+            typed[0].spans()[0].dropped_links_count,
+            DroppedCount::new(3)
+        );
+        assert_eq!(counts.dropped_links, 3);
+    }
+
+    #[test]
+    fn unrepresentable_span_event_attribute_is_reported() {
+        let mut span = datadog_span("api", 1, 10, "root");
+        object_mut(&mut span).insert(
+            "span_events".into(),
+            Value::Array(vec![Value::Object(ObjectMap::from([
+                ("name".into(), Value::from("e")),
+                (
+                    "attributes".into(),
+                    Value::Object(ObjectMap::from([
+                        ("ok".into(), Value::from("s")),
+                        ("bad".into(), Value::Null),
+                    ])),
+                ),
+            ]))]),
+        );
+        let (typed, counts) = converted(&from_datadog_chunk(vec![span]));
+        assert_eq!(typed[0].spans()[0].events.len(), 1);
+        assert_eq!(counts.malformed_attributes, 1);
+    }
+
+    #[test]
+    fn non_float_metric_and_non_bytes_meta_struct_stay_silent() {
+        let mut span = datadog_span("api", 1, 10, "root");
+        let map = object_mut(&mut span);
+        map.insert(
+            "metrics".into(),
+            Value::Object(ObjectMap::from([("n".into(), Value::from("nope"))])),
+        );
+        map.insert(
+            "meta_struct".into(),
+            Value::Object(ObjectMap::from([("blob".into(), Value::from(1i64))])),
+        );
+        let typed = typed_from(&from_datadog_chunk(vec![span]));
+        assert!(typed[0].spans()[0].attributes.get("n").is_none());
+        assert!(!typed[0].spans()[0].datadog.meta_struct.contains_key("blob"));
     }
 
     #[test]

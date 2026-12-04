@@ -429,7 +429,10 @@ fn write_sampling_mechanism(
         });
     }
     if let Some(mechanism) = mechanism {
-        tags.insert(SAMPLING_MECHANISM_TAG.to_owned(), format!("-{mechanism}"));
+        tags.insert(
+            SAMPLING_MECHANISM_TAG.to_owned(),
+            dd_proto::idx::format_sampling_mechanism(mechanism),
+        );
     }
 }
 
@@ -469,7 +472,7 @@ mod tests {
     use super::group_typed_traces;
     use crate::{
         event::typed_trace::{
-            AttrValue, DatadogAgentEnvelope, DatadogChunkContext, SamplingPriority,
+            AttrValue, Attributes, DatadogAgentEnvelope, DatadogChunkContext, SamplingPriority,
         },
         sinks::datadog::traces::typed::testutil::{Issues, event, span},
     };
@@ -579,6 +582,98 @@ mod tests {
             chunks[1].spans[0].meta.get("_dd.p.dm").map(String::as_str),
             Some("-3")
         );
+        assert_eq!(issues.unexpected.len(), 0);
+    }
+
+    fn assert_sampling_mechanism_wire(
+        mechanism: Option<u32>,
+        chunk_tag: Option<&str>,
+        span_attribute: Option<&str>,
+        wire: Option<&str>,
+        collisions: usize,
+    ) {
+        let mut traced = event(1, Some("a"), vec![span(1, "a")]);
+        if let Some(value) = span_attribute {
+            traced.spans_mut()[0]
+                .attributes
+                .insert("_dd.p.dm", AttrValue::String(value.to_owned()));
+        }
+        let mut tags = Attributes::new();
+        if let Some(value) = chunk_tag {
+            tags.insert("_dd.p.dm", AttrValue::String(value.to_owned()));
+        }
+        traced.datadog_mut().set_chunk(Some(DatadogChunkContext {
+            sampling_mechanism: mechanism,
+            tags,
+            ..DatadogChunkContext::default()
+        }));
+        let (groups, issues) = group(vec![traced]);
+        let payload = groups[0].encode();
+        let chunk = &payload.tracer_payloads[0].chunks[0];
+        assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), wire);
+        assert_eq!(
+            chunk.spans[0].meta.get("_dd.p.dm").map(String::as_str),
+            wire
+        );
+        assert_eq!(issues.collisions.len(), collisions);
+        assert_eq!(issues.unexpected.len(), 0);
+    }
+
+    #[test]
+    fn sampling_mechanism_replaces_a_span_attribute() {
+        assert_sampling_mechanism_wire(Some(3), None, Some("custom"), Some("-3"), 1);
+    }
+
+    #[test]
+    fn sampling_mechanism_replaces_a_chunk_tag() {
+        assert_sampling_mechanism_wire(Some(3), Some("custom"), None, Some("-3"), 1);
+    }
+
+    #[test]
+    fn absent_sampling_mechanism_removes_a_span_attribute() {
+        assert_sampling_mechanism_wire(None, None, Some("custom"), None, 1);
+    }
+
+    #[test]
+    fn absent_sampling_mechanism_removes_an_unparseable_chunk_tag() {
+        assert_sampling_mechanism_wire(None, Some("+3"), None, None, 1);
+    }
+
+    #[test]
+    fn converted_chunk_mechanism_encodes_without_a_collision() {
+        use vrl::value::{ObjectMap, Value};
+
+        let span = Value::Object(ObjectMap::from([
+            ("service".into(), Value::from("api")),
+            ("name".into(), Value::from("root")),
+            ("trace_id".into(), Value::from(1i64)),
+            ("span_id".into(), Value::from(10i64)),
+            (
+                "meta".into(),
+                Value::Object(ObjectMap::from([("_dd.p.dm".into(), Value::from("-3"))])),
+            ),
+        ]));
+        let legacy = crate::event::TraceEvent::from(ObjectMap::from([
+            ("priority".into(), Value::from(1i64)),
+            (
+                "tags".into(),
+                Value::Object(ObjectMap::from([("_dd.p.dm".into(), Value::from("-3"))])),
+            ),
+            ("spans".into(), Value::Array(vec![span])),
+        ]));
+        let mut conversion = Issues::default();
+        let events =
+            vector_lib::trace_conversion::convert_legacy(&legacy, &mut conversion).unwrap();
+        assert_eq!(conversion.collisions.len(), 0);
+        assert_eq!(conversion.unexpected.len(), 0);
+        let (groups, issues) = group(events);
+        let chunk = &groups[0].encode().tracer_payloads[0].chunks[0];
+        assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), Some("-3"));
+        assert_eq!(
+            chunk.spans[0].meta.get("_dd.p.dm").map(String::as_str),
+            Some("-3")
+        );
+        assert_eq!(issues.collisions.len(), 0);
         assert_eq!(issues.unexpected.len(), 0);
     }
 

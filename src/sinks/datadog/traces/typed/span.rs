@@ -193,7 +193,10 @@ pub(super) fn apply_sampling_mechanism(
         span.meta_struct.remove(KEY);
     }
     if let Some(mechanism) = mechanism {
-        span.meta.insert(KEY.to_owned(), format!("-{mechanism}"));
+        span.meta.insert(
+            KEY.to_owned(),
+            dd_proto::idx::format_sampling_mechanism(mechanism),
+        );
     }
 }
 
