@@ -2169,7 +2169,9 @@ where
                     None
                 };
                 let copy_handoff = saved_position.is_some();
-                let read_from = saved_position.map_or(ReadFrom::Beginning, ReadFrom::Checkpoint);
+                let read_from = saved_position.map_or(ReadFrom::Beginning, |position| {
+                    ReadFrom::Checkpoint(position.min(watcher.emitted_position))
+                });
                 if !watcher.candidate_has_tracked_identity(path.clone()).await {
                     let new_key = outcome.fingerprint().unwrap_or(old_key);
                     if new_key != old_key && fp_map.contains_key(&new_key) {
@@ -7038,13 +7040,17 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            watcher.read_line().await.unwrap().raw_line.unwrap().bytes,
-            b"delivered".as_slice()
-        );
-        let saved_position = watcher.get_file_position();
+        let old_generation = watcher.generation();
         let checkpoints = CheckpointsView::default();
-        checkpoints.register_reader(Some(file_id), watcher.generation(), saved_position);
+        checkpoints.register_reader(Some(file_id), old_generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_batch, 1, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_batch[0].text, b"delivered"[..]);
+        let saved_position = watcher.get_file_position();
+        checkpoints.record_read(old_generation, saved_position, Some(saved_position));
+        checkpoints.acknowledge_reader(old_generation, saved_position);
         let mut readers = ReaderRegistry::from([(file_id, watcher)]);
 
         std::fs::copy(&current, &archive).unwrap();
@@ -7313,6 +7319,119 @@ mod tests {
         clippy::too_many_lines,
         reason = "The handoff scenario keeps setup, discovery and assertions together."
     )]
+    #[tokio::test]
+    async fn copied_reader_resumes_at_the_last_emitted_record_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&current, b"delivered\nhalf").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[current.clone(), archive.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the current file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let old_generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), old_generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_batch, usize::MAX, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            first_batch
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<Vec<_>>(),
+            vec![&b"delivered"[..]]
+        );
+        assert_eq!(watcher.get_file_position(), b"delivered\nhalf".len() as u64);
+        assert_eq!(watcher.emitted_position, b"delivered\n".len() as u64);
+        checkpoints.record_read(
+            old_generation,
+            watcher.get_file_position(),
+            first_batch.last().map(|line| line.end_offset),
+        );
+        checkpoints.acknowledge_reader(old_generation, first_batch[0].end_offset);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::write(&archive, b"delivered\nhalf\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let copied_reader = readers
+            .get(&file_id)
+            .expect("the fingerprint stays tracked");
+        assert_eq!(copied_reader.path, archive);
+        assert_eq!(
+            copied_reader.get_file_position(),
+            b"delivered\n".len() as u64,
+            "the copy must resume where the last complete record ended"
+        );
+
+        let mut lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            checkpoints.record_read(
+                watcher.generation(),
+                watcher.get_file_position(),
+                batch.last().map(|line| line.end_offset),
+            );
+            for line in &batch {
+                checkpoints.acknowledge_reader(line.generation, line.end_offset);
+            }
+            lines.extend(batch);
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<Vec<_>>(),
+            vec![&b"half"[..]],
+            "the incomplete record must be completed once without replaying delivered data"
+        );
+    }
+
     #[tokio::test]
     async fn targeted_pass_defers_a_vanished_active_path_to_the_full_pass() {
         // Regression test for a bug found in review (and explicitly noted as untested): a queued
