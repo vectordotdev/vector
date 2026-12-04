@@ -153,6 +153,8 @@ if [ "$SKIP_COMMENTS" -eq 0 ]; then
     fi
   done < <(jq -r '[.number, (.comments // 0)] | @tsv' "$SEARCH_FILE")
   mv "$tmp_comments" "$COMMENTS_FILE"
+else
+  rm -f -- "$tmp_comments" "$COMMENTS_FILE"
 fi
 trap - EXIT
 
