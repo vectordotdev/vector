@@ -355,6 +355,7 @@ fn watcher_for_timing() -> FileWatcher {
         canonical_path: None,
         findable: true,
         path_outside_glob: false,
+        rename_recovery_deferred: false,
         state: WatcherState::Active {
             reader: null_reader(),
             reached_eof: false,

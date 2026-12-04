@@ -256,6 +256,7 @@ pub struct FileWatcher {
     /// include patterns. Such a watcher must continue to be polled there after rotation, even
     /// though the normal glob pass will keep marking it unfindable.
     path_outside_glob: bool,
+    rename_recovery_deferred: bool,
     state: WatcherState,
     file_position: FilePosition,
     /// Device and inode of the underlying file, once known. The startup idle path obtains this
@@ -519,6 +520,7 @@ impl FileWatcher {
                         identity: Some(identity),
                         reader_restarted: false,
                         retired: false,
+                        rename_recovery_deferred: false,
                         emitted_position: probe_size,
                         content_epoch: 0,
                         last_rewind_epoch: None,
@@ -632,6 +634,7 @@ impl FileWatcher {
             identity: Some((devno, ino)),
             reader_restarted: false,
             retired: false,
+            rename_recovery_deferred: false,
             emitted_position: file_position,
             content_epoch: 0,
             last_rewind_epoch: None,
@@ -1144,6 +1147,16 @@ impl FileWatcher {
         self.findable = true;
         self.last_seen = Instant::now();
         self.unfindable_since = None;
+        self.rename_recovery_deferred = false;
+    }
+
+    pub(crate) fn defer_rename_recovery_once(&mut self) -> bool {
+        if self.rename_recovery_deferred {
+            false
+        } else {
+            self.rename_recovery_deferred = true;
+            true
+        }
     }
 
     /// Mark the start of a discovery pass without starting the unfindable grace period yet.
@@ -1166,6 +1179,7 @@ impl FileWatcher {
     pub fn mark_path_outside_glob(&mut self) {
         self.path_outside_glob = true;
         self.last_seen = Instant::now();
+        self.rename_recovery_deferred = false;
     }
 
     /// Stop treating this watcher as identity-verified outside the configured include patterns.

@@ -94,6 +94,10 @@ struct NotifyWakeup {
     canonical_paths_resolution_started: Option<Arc<tokio::sync::Notify>>,
     #[cfg(test)]
     canonical_paths_resolution_gate: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    rename_lookup_started: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    rename_lookup_gate: Option<Arc<tokio::sync::Semaphore>>,
     rename_paths: HashSet<PathBuf>,
     rename_paths_incomplete: bool,
     #[cfg(test)]
@@ -496,14 +500,29 @@ struct RenameIdentityCache {
     tree_identities_by_root:
         HashMap<PathBuf, HashMap<crate::file_watcher::FileIdentity, Vec<PathBuf>>>,
     refreshed_tree_roots: HashSet<PathBuf>,
+    retry_event_paths: HashSet<PathBuf>,
     #[cfg(test)]
     event_identity_scans: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     tree_identity_scans: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(test)]
+    rename_lookup_started: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    rename_lookup_gate: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    rename_lookup_gate_used: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RenamePathLookup {
+    Found(PathBuf),
+    Missing,
+    Deferred,
 }
 
 impl RenameIdentityCache {
-    async fn find_renamed_path(&mut self, watcher: &FileWatcher, root: &Path) -> Option<PathBuf> {
+    async fn find_renamed_path(&mut self, watcher: &FileWatcher, root: &Path) -> RenamePathLookup {
+        let refresh_was_consumed = self.event_identities_refreshed;
         if !self.event_identities_initialized {
             self.refresh_event_identities().await;
             self.event_identities_initialized = true;
@@ -518,8 +537,8 @@ impl RenameIdentityCache {
             self.tree_identities_by_root.get(root),
         )
         .await;
-        if cached.is_some() {
-            return cached;
+        if let Some(path) = cached {
+            return RenamePathLookup::Found(path);
         }
 
         // A filesystem can change while this pass is running. Refresh each shared index at most
@@ -532,12 +551,37 @@ impl RenameIdentityCache {
             self.refresh_tree_identities(root).await;
         }
 
-        find_renamed_path_in_cached_identities(
+        let lookup = match find_renamed_path_in_cached_identities(
             watcher,
             self.event_identities.as_ref(),
             self.tree_identities_by_root.get(root),
         )
         .await
+        {
+            Some(path) => RenamePathLookup::Found(path),
+            None if refresh_was_consumed && self.event_paths.is_some() => {
+                RenamePathLookup::Deferred
+            }
+            None => RenamePathLookup::Missing,
+        };
+
+        #[cfg(test)]
+        if !self.rename_lookup_gate_used
+            && let (Some(started), Some(gate)) =
+                (&self.rename_lookup_started, &self.rename_lookup_gate)
+        {
+            self.rename_lookup_gate_used = true;
+            started.notify_one();
+            let _permit = gate.acquire().await.expect("test gate is not closed");
+        }
+
+        lookup
+    }
+
+    fn retain_event_paths_for_retry(&mut self) {
+        if let Some(paths) = &self.event_paths {
+            self.retry_event_paths.extend(paths.iter().cloned());
+        }
     }
 
     async fn refresh_event_identities(&mut self) {
@@ -929,6 +973,7 @@ async fn read_watcher_batch(
 #[derive(Debug, PartialEq, Eq)]
 struct DiscoveryOutcome {
     keep_notify_discovery: bool,
+    retry_rename_paths: HashSet<PathBuf>,
 }
 
 /// The next deadline `interval` after `now`, saturating to the farthest representable future instant.
@@ -1401,6 +1446,12 @@ where
                         &woken_by_notify_event,
                     )
                     .await;
+                if !discovery_outcome.retry_rename_paths.is_empty() {
+                    pending_notify_wakeup
+                        .add_paths(discovery_outcome.retry_rename_paths.iter().cloned());
+                    pending_notify_wakeup
+                        .add_rename_candidates(discovery_outcome.retry_rename_paths);
+                }
                 if !discovery_outcome.keep_notify_discovery {
                     warn!(
                         "Notify-based discovery unavailable; relying on periodic reconciliation only."
@@ -1930,6 +1981,7 @@ where
             // pass can decide that -- waiting for the backstop would leave it unread.
             return DiscoveryOutcome {
                 keep_notify_discovery,
+                retry_rename_paths: HashSet::new(),
             };
         }
 
@@ -1956,6 +2008,10 @@ where
             event_identity_scans: notify_wakeup.event_identity_scans.clone(),
             #[cfg(test)]
             tree_identity_scans: notify_wakeup.rename_tree_identity_scans.clone(),
+            #[cfg(test)]
+            rename_lookup_started: notify_wakeup.rename_lookup_started.clone(),
+            #[cfg(test)]
+            rename_lookup_gate: notify_wakeup.rename_lookup_gate.clone(),
             ..RenameIdentityCache::default()
         };
         let prefix_wanted = if fp_map.values().any(FileWatcher::rewind_pending) {
@@ -2149,7 +2205,7 @@ where
 
                             let old_reader_is_idle =
                                 fp_map.get(&old_key).is_some_and(FileWatcher::is_idle);
-                            let relocated_old_path = if old_reader_is_idle {
+                            let rename_lookup = if old_reader_is_idle {
                                 let root = fp_map
                                     .get(&old_key)
                                     .and_then(FileWatcher::rename_search_root);
@@ -2159,13 +2215,27 @@ where
                                     });
                                     match search {
                                         Some(search) => search.await,
-                                        None => None,
+                                        None => RenamePathLookup::Missing,
                                     }
                                 } else {
-                                    None
+                                    RenamePathLookup::Missing
                                 }
                             } else {
-                                None
+                                RenamePathLookup::Missing
+                            };
+                            let relocated_old_path = match rename_lookup {
+                                RenamePathLookup::Found(path) => Some(path),
+                                RenamePathLookup::Missing => None,
+                                RenamePathLookup::Deferred => {
+                                    let first_defer = fp_map
+                                        .get_mut(&old_key)
+                                        .is_some_and(FileWatcher::defer_rename_recovery_once);
+                                    if first_defer {
+                                        rename_identity_cache.retain_event_paths_for_retry();
+                                        continue;
+                                    }
+                                    None
+                                }
                             };
                             if let Some(relocated_old_path) = relocated_old_path
                                 && self.paths_provider.is_included(&relocated_old_path)
@@ -2521,6 +2591,7 @@ where
         }
         DiscoveryOutcome {
             keep_notify_discovery,
+            retry_rename_paths: rename_identity_cache.retry_event_paths,
         }
     }
 
@@ -3773,7 +3844,7 @@ mod tests {
             rename_cache
                 .find_renamed_path(&watcher, directory.path())
                 .await,
-            Some(archive),
+            RenamePathLookup::Found(archive),
             "a stale cache miss must retry against the current tree"
         );
     }
@@ -3809,7 +3880,7 @@ mod tests {
             rename_cache
                 .find_renamed_path(&watcher, directory.path())
                 .await,
-            Some(current_archive),
+            RenamePathLookup::Found(current_archive),
             "a stale positive cache hit must be verified and retried against the current tree"
         );
     }
@@ -3859,8 +3930,187 @@ mod tests {
             rename_cache
                 .find_renamed_path(&watcher, directory.path())
                 .await,
-            Some(current_archive),
+            RenamePathLookup::Found(current_archive),
             "a renamed inode outside its parent tree must be found in refreshed named paths"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_rename_lookup_defers_a_later_move_after_shared_refresh() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let first_path = directory.path().join("a.log");
+        let second_path = directory.path().join("b.log");
+        let lost_archive = outside.path().join("a.log.1");
+        let first_archive = outside.path().join("b.log.1");
+        let next_archive = outside.path().join("b.log.2");
+        std::fs::write(&first_path, b"first\n").unwrap();
+        std::fs::write(&second_path, b"second\n").unwrap();
+        let first_watcher = FileWatcher::new(
+            first_path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut second_watcher = FileWatcher::new(
+            second_path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+
+        std::fs::rename(&first_path, &lost_archive).unwrap();
+        std::fs::rename(&second_path, &first_archive).unwrap();
+        let event_paths = HashSet::from([first_archive.clone(), next_archive.clone()]);
+        let mut rename_cache = RenameIdentityCache {
+            event_paths: Some(event_paths.clone()),
+            ..RenameIdentityCache::default()
+        };
+
+        assert_eq!(
+            rename_cache
+                .find_renamed_path(&first_watcher, directory.path())
+                .await,
+            RenamePathLookup::Missing,
+            "the earlier lost rotation consumes the shared refresh"
+        );
+        std::fs::rename(&first_archive, &next_archive).unwrap();
+
+        assert_eq!(
+            rename_cache
+                .find_renamed_path(&second_watcher, directory.path())
+                .await,
+            RenamePathLookup::Deferred,
+            "the later reader must be retried after the shared cache has gone stale"
+        );
+        assert!(second_watcher.defer_rename_recovery_once());
+        assert!(!second_watcher.defer_rename_recovery_once());
+        rename_cache.retain_event_paths_for_retry();
+        assert_eq!(rename_cache.retry_event_paths, event_paths);
+
+        let mut retry_cache = RenameIdentityCache {
+            event_paths: Some(rename_cache.retry_event_paths.clone()),
+            ..RenameIdentityCache::default()
+        };
+        assert_eq!(
+            retry_cache
+                .find_renamed_path(&second_watcher, directory.path())
+                .await,
+            RenamePathLookup::Found(next_archive),
+            "the carried candidate must resolve on the next bounded pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_preserves_a_later_idle_reader_for_one_rename_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let first = directory.path().join("a.log");
+        let second = directory.path().join("b.log");
+        let lost_archive = outside.path().join("a.log.lost");
+        let first_archive = outside.path().join("b.log.1");
+        let next_archive = outside.path().join("b.log.2");
+        std::fs::write(&first, b"old-a\n").unwrap();
+        std::fs::write(&second, b"old-b\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[first.clone(), second.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let first_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&first, &mut small, &NoopEmitter)
+            .await
+            .unwrap();
+        let second_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&second, &mut small, &NoopEmitter)
+            .await
+            .unwrap();
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::new();
+        for (path, key) in [(first.clone(), first_key), (second.clone(), second_key)] {
+            let watcher = idle_test_reader(path).await;
+            checkpoints.register_reader(
+                Some(key),
+                watcher.generation(),
+                watcher.get_file_position(),
+            );
+            readers.insert(key, watcher);
+        }
+        let second_identity = readers.get(&second_key).unwrap().identity().unwrap();
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&second)
+            .unwrap()
+            .write_all(b"pending-b\n")
+            .unwrap();
+        std::fs::rename(&first, &lost_archive).unwrap();
+        std::fs::rename(&second, &first_archive).unwrap();
+        std::fs::write(&first, b"new-a\n").unwrap();
+        std::fs::write(&second, b"new-b\n").unwrap();
+
+        let lookup_started = Arc::new(tokio::sync::Notify::new());
+        let lookup_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut wakeup = NotifyWakeup::default();
+        wakeup.add_created_paths([first_archive.clone(), next_archive.clone()]);
+        wakeup.rename_lookup_started = Some(Arc::clone(&lookup_started));
+        wakeup.rename_lookup_gate = Some(Arc::clone(&lookup_gate));
+
+        let mut discovery =
+            Box::pin(server.discover(&mut readers, &mut small, &checkpoints, None, &wakeup));
+        tokio::select! {
+            _ = &mut discovery => panic!("the first rename lookup should reach the test gate"),
+            () = lookup_started.notified() => {},
+        }
+        std::fs::rename(&first_archive, &next_archive).unwrap();
+        lookup_gate.add_permits(1);
+        let outcome = discovery.await;
+
+        assert_eq!(
+            outcome.retry_rename_paths,
+            HashSet::from([first_archive.clone(), next_archive.clone()]),
+            "deferred readers must carry their named candidates into the next pass"
+        );
+        assert_eq!(readers.get(&second_key).unwrap().path, second);
+        assert!(
+            !readers.get(&second_key).unwrap().retired,
+            "the idle reader must remain indexed after the exhausted shared refresh"
+        );
+        assert_eq!(
+            count_readers_with_identity(&mut readers, second_identity),
+            1,
+            "deferring must not create another reader for the inode"
+        );
+
+        let mut retry_wakeup = NotifyWakeup::default();
+        retry_wakeup.add_paths(outcome.retry_rename_paths.iter().cloned());
+        retry_wakeup.add_rename_candidates(outcome.retry_rename_paths);
+        let _ = server
+            .discover(&mut readers, &mut small, &checkpoints, None, &retry_wakeup)
+            .await;
+
+        let recovered = readers.get(&second_key).unwrap();
+        assert_eq!(recovered.path, next_archive);
+        assert!(recovered.path_is_outside_glob());
+        assert_eq!(
+            count_readers_with_identity(&mut readers, second_identity),
+            1,
+            "the recovered inode must still have only one reader"
         );
     }
 
@@ -3905,7 +4155,7 @@ mod tests {
             rename_cache
                 .find_renamed_path(&watcher, directory.path())
                 .await,
-            Some(live_candidate),
+            RenamePathLookup::Found(live_candidate),
             "a valid event destination outside the rename root must survive a stale first candidate"
         );
     }
@@ -4650,6 +4900,33 @@ mod tests {
 
     fn watcher_position_after(fp_map: &ReaderRegistry, key: FileFingerprint) -> Option<u64> {
         fp_map.get(&key).map(FileWatcher::get_file_position)
+    }
+
+    async fn idle_test_reader(path: PathBuf) -> FileWatcher {
+        let mut watcher = FileWatcher::new(
+            path,
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            true,
+        )
+        .await
+        .unwrap();
+        while watcher.read_line().await.unwrap().raw_line.is_some() {}
+        watcher.deactivate().await;
+        assert!(watcher.is_idle());
+        watcher
+    }
+
+    fn count_readers_with_identity(
+        readers: &mut ReaderRegistry,
+        identity: crate::file_watcher::FileIdentity,
+    ) -> usize {
+        readers
+            .reading_mut()
+            .filter(|(_, watcher)| watcher.identity() == Some(identity))
+            .count()
     }
 
     fn test_file_server(
