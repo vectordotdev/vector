@@ -2082,6 +2082,7 @@ where
                 } else {
                     None
                 };
+                let copy_handoff = saved_position.is_some();
                 let read_from = saved_position.map_or(ReadFrom::Beginning, ReadFrom::Checkpoint);
                 if !watcher.candidate_has_tracked_identity(path.clone()).await {
                     let new_key = outcome.fingerprint().unwrap_or(old_key);
@@ -2246,7 +2247,9 @@ where
                                 old.emitted_position,
                             );
                             replacement.mark_found();
-                            fp_map.retire(old_key);
+                            if !copy_handoff {
+                                fp_map.retire(old_key);
+                            }
                             fp_map.insert(new_key, replacement);
                             tracked_path_index.replaced(
                                 old_key,
@@ -6728,18 +6731,18 @@ mod tests {
             Some(saved_position),
             "the replacement generation must keep the original checkpoint"
         );
-        assert_eq!(
-            readers
-                .get_mut(&file_id)
-                .unwrap()
-                .read_line()
+        let mut emitted = Vec::new();
+        for (fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, *fingerprint, &mut batch, 1024, |_| {})
                 .await
-                .unwrap()
-                .raw_line
-                .unwrap()
-                .bytes,
-            b"pending".as_slice(),
-            "the copied tail must be read once without replaying the delivered prefix"
+                .unwrap();
+            emitted.extend(batch.into_iter().map(|line| line.text));
+        }
+        assert_eq!(
+            emitted,
+            vec![Bytes::from_static(b"pending")],
+            "the copied tail must be emitted once across all readers"
         );
     }
 
