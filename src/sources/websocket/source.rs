@@ -932,7 +932,7 @@ mod tests {
                     return Err(ErrorResponse::new(Some(
                         "found unexpected last_received param".to_string(),
                     )));
-                };
+                }
                 Ok(res)
             })
             .await
