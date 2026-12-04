@@ -16,7 +16,10 @@ use crate::{
     schema::Definition,
     transforms::{
         Transform,
-        reduce::{merge_strategy::MergeStrategy, transform::Reduce},
+        reduce::{
+            merge_strategy::MergeStrategy,
+            transform::{MAX_SHARDS, Reduce, ShardedReduce},
+        },
     },
 };
 
@@ -54,6 +57,21 @@ pub struct ReduceConfig {
 
     /// The maximum number of events to group together.
     pub max_events: Option<NonZeroUsize>,
+
+    /// The number of parallel tasks (shards) that reduce events. Each shard reduces its own
+    /// subset of groups.
+    ///
+    /// Groups are distributed across tasks by hashing their `group_by` values, so all events of a
+    /// group are always reduced by the same task, in arrival order. Only the order of output events
+    /// across different groups can differ from the input order.
+    ///
+    /// This option has no effect when `group_by` is empty, because all events then belong to a
+    /// single group that one task reduces. The maximum value is `128`.
+    #[serde(default = "default_concurrency")]
+    #[derivative(Default(value = "default_concurrency()"))]
+    #[configurable(metadata(docs::human_name = "Concurrency"))]
+    #[configurable(validation(range(min = 1, max = 128)))]
+    pub concurrency: NonZeroUsize,
 
     /// An ordered list of fields by which to group events.
     ///
@@ -112,12 +130,20 @@ const fn default_flush_period_ms() -> Duration {
 
 impl_generate_config_from_default!(ReduceConfig);
 
+const fn default_concurrency() -> NonZeroUsize {
+    NonZeroUsize::MIN
+}
+
 #[async_trait::async_trait]
 #[typetag::serde(name = "reduce")]
 impl TransformConfig for ReduceConfig {
     async fn build(&self, context: &TransformContext) -> crate::Result<Transform> {
-        Reduce::new(self, &context.enrichment_tables, &context.metrics_storage)
-            .map(Transform::event_task)
+        let reduce = Reduce::new(self, &context.enrichment_tables, &context.metrics_storage)?;
+        Ok(if self.concurrency.get() > 1 && reduce.has_group_by() {
+            Transform::event_task(ShardedReduce::new(reduce, self.concurrency))
+        } else {
+            Transform::event_task(reduce)
+        })
     }
 
     fn input(&self) -> Input {
@@ -234,6 +260,10 @@ impl TransformConfig for ReduceConfig {
             errors.push("only one of `ends_when` and `starts_when` can be provided".to_string());
         }
 
+        if self.concurrency.get() > MAX_SHARDS {
+            errors.push(format!("`concurrency` must be at most {MAX_SHARDS}"));
+        }
+
         for (path, _) in &self.merge_strategies {
             match parse_target_path(path) {
                 Err(_) => errors.push(format!("Could not parse path: `{path}`")),
@@ -284,5 +314,18 @@ mod test {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<ReduceConfig>();
+    }
+
+    #[test]
+    fn concurrency_is_capped() {
+        let config = |concurrency: usize| {
+            serde_yaml::from_str::<ReduceConfig>(&format!("concurrency: {concurrency}\n")).unwrap()
+        };
+
+        assert_eq!(config(128).validate_structure(), Ok(()));
+        assert_eq!(
+            config(129).validate_structure(),
+            Err(vec!["`concurrency` must be at most 128".to_string()])
+        );
     }
 }
