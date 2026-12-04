@@ -370,10 +370,49 @@ impl RetryLogic for OtlpGrpcRetryLogic {
 
 // ── Error type ───────────────────────────────────────────────────────────────
 
-#[derive(Debug, Snafu)]
+#[derive(Snafu)]
 enum OtlpGrpcError {
-    #[snafu(display("gRPC request failed: {source}"))]
+    #[snafu(display("{}", fmt::from_fn(|f| fmt_grpc_request_error(source, f, false))))]
     Request { source: tonic::Status },
+}
+
+impl fmt::Debug for OtlpGrpcError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Request { source } = self;
+        fmt_grpc_request_error(source, formatter, true)
+    }
+}
+
+fn fmt_grpc_request_error(
+    status: &tonic::Status,
+    formatter: &mut fmt::Formatter<'_>,
+    debug: bool,
+) -> fmt::Result {
+    let handshake_error = std::iter::successors(status.source(), |&error| error.source())
+        .filter_map(|error| error.downcast_ref::<hyper_util::client::legacy::Error>())
+        .filter(|error| error.is_connect())
+        .filter_map(std::error::Error::source)
+        .find(|error| {
+            error.is::<openssl::ssl::Error>()
+                || error
+                    .source()
+                    .is_some_and(<dyn std::error::Error>::is::<openssl::ssl::Error>)
+        });
+
+    // The connector can attach the certificate verification reason to the SSL error.
+    if let Some(error) = handshake_error {
+        write!(
+            formatter,
+            "gRPC request failed: TLS handshake failed: {error}"
+        )
+    } else if debug {
+        formatter
+            .debug_struct("Request")
+            .field("source", status)
+            .finish()
+    } else {
+        write!(formatter, "gRPC request failed: {status}")
+    }
 }
 
 // ── Request/Response ─────────────────────────────────────────────────────────
@@ -997,6 +1036,55 @@ mod tests {
                 format!("{scheme}://localhost:4317/otlp")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn healthcheck_explains_tls_certificate_failure() {
+        let server_tls = MaybeTlsSettings::from_config(
+            Some(&crate::tls::TlsEnableableConfig::test_config()),
+            true,
+        )
+        .unwrap();
+        let mut listener = server_tls
+            .bind(&"127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let uri = format!("https://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+
+        let unrelated_ca = TlsConfig {
+            ca_file: Some("tests/integration/http-client/data/certs/invalid-ca-cert.pem".into()),
+            ..TlsConfig::default()
+        };
+        let client_tls = MaybeTlsSettings::tls_client(Some(&unrelated_ca)).unwrap();
+        let client = new_grpc_client(&client_tls, &crate::config::ProxyConfig::default()).unwrap();
+        let healthcheck = grpc_healthcheck(
+            client,
+            Some(uri),
+            Vec::new(),
+            SinkHealthcheckOptions::default(),
+        );
+        let accept = async {
+            let mut stream = listener.accept().await.unwrap();
+            stream
+                .handshake()
+                .await
+                .expect_err("client should reject the certificate");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(healthcheck, accept)
+        })
+        .await
+        .expect("TLS handshake should finish");
+        let error = result.expect_err("healthcheck should fail");
+        let message = error.to_string();
+        assert!(
+            message.starts_with("gRPC request failed: TLS handshake failed:")
+                && message.ends_with("certificate in certificate chain"),
+            "unexpected error message: {message}"
+        );
+        assert_eq!(format!("{error:?}"), message);
     }
 
     #[test]
