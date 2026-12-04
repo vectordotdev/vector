@@ -56,7 +56,7 @@ pub mod file;
 #[cfg(feature = "sinks-gcp")]
 pub mod gcp;
 #[cfg(feature = "sinks-gcp-chronicle")]
-pub mod gcp_chronicle;
+pub mod gcp_chronicle_unstructured;
 #[cfg(any(feature = "sinks-gcp-chronicle", feature = "sinks-gcp"))]
 pub mod gcs_common;
 #[cfg(any(

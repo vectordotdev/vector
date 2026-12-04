@@ -36,7 +36,7 @@ use crate::{
     schema,
     sinks::{
         Healthcheck,
-        gcp_chronicle::{
+        gcp_chronicle_unstructured::{
             compression::ChronicleCompression,
             partitioner::{ChroniclePartitionKey, ChroniclePartitioner},
             sink::ChronicleSink,
