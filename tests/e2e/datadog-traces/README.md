@@ -104,6 +104,8 @@ Each loss is a gap between today's relay and the target behavior in the
   chunk; Agent tags become empty.
 - A span key present in both `meta` and `metrics` keeps only the numeric `metrics` value,
   per the RFC's "metrics wins" rule. dd-trace-rs sends `http.status_code` in both.
+- The chunk's `_dd.p.dm` sampling mechanism is rewritten as `-<n>` and copied onto every
+  span. The typed sink does this for the whole chunk; today's relay leaves span meta alone.
 - Tracer `containerDebug` is dropped. Unlike the legacy losses above, this diagnostic
   is explicitly out of scope for the RFC and remains an expected exclusion.
 

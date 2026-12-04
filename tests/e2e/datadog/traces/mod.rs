@@ -106,6 +106,25 @@ fn expected_mapping(mut record: AgentPayload) -> AgentPayload {
     for span in &mut chunk.spans {
         span.meta.retain(|key, _| !span.metrics.contains_key(key));
     }
+    // The typed sink rewrites the chunk's sampling mechanism as `-<n>` and copies it onto
+    // every span. Tracer tags are kept equal to the chunk tags.
+    const SAMPLING_MECHANISM: &str = "_dd.p.dm";
+    let formatted = chunk
+        .tags
+        .get(SAMPLING_MECHANISM)
+        .and_then(|value| datadog_proto::trace::idx::parse_sampling_mechanism(value))
+        .map(datadog_proto::trace::idx::format_sampling_mechanism);
+    if let Some(formatted) = formatted {
+        chunk
+            .tags
+            .insert(SAMPLING_MECHANISM.into(), formatted.clone());
+        for span in &mut chunk.spans {
+            span.metrics.remove(SAMPLING_MECHANISM);
+            span.meta
+                .insert(SAMPLING_MECHANISM.into(), formatted.clone());
+        }
+    }
+    tracer.tags.clone_from(&chunk.tags);
     record
 }
 
@@ -696,6 +715,29 @@ mod tests {
         tracer.chunks[0].tags = tracer.tags.clone();
         tracer.chunks[0].spans[0].meta = BTreeMap::from([("only-meta".into(), "m".into())]);
         output
+    }
+
+    #[test]
+    fn expected_mapping_writes_the_chunk_sampling_mechanism_on_every_span() {
+        let mut input = full_record();
+        input.tracer_payloads[0].chunks[0]
+            .tags
+            .insert("_dd.p.dm".into(), "0".into());
+        let output = expected_mapping(input);
+        let chunk = &output.tracer_payloads[0].chunks[0];
+        assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), Some("-0"));
+        assert_eq!(
+            output.tracer_payloads[0]
+                .tags
+                .get("_dd.p.dm")
+                .map(String::as_str),
+            Some("-0")
+        );
+        assert_eq!(
+            chunk.spans[0].meta.get("_dd.p.dm").map(String::as_str),
+            Some("-0")
+        );
+        assert!(!chunk.spans[0].metrics.contains_key("_dd.p.dm"));
     }
 
     #[test]
