@@ -100,64 +100,80 @@ components: transforms: "remap": {
 				which means that the transform has access to the whole event and no restrictions on how the event can be
 				modified.
 
-				With [metric events](\(urls.vector_metric)), VRL is much more restrictive. Below is a field-by-field
-				breakdown of VRL's access to metrics:
+				[Metric events](\(urls.vector_metric)) have a fixed shape, so VRL edits a draft of the metric. While the
+				program runs, it can assign or delete any field, and reading a field returns what the program last wrote
+				to it, or `null` for a field that doesn't exist. When the program finishes, the metric must match the
+				[metric data model](\(urls.vector_metric)). If it does, all its edits apply together. If it doesn't, none
+				of them apply, and the event is handled like any other runtime error: by default it's forwarded
+				unchanged, and `drop_on_error` and `reroute_dropped` work as usual.
 
-				Field | Access | Details
-				:-----|:-------|:------------------------------
-				`type` | Read/write | You can set `type` to either `counter` or `gauge`, but only on a metric that is currently a counter or a gauge. The value and kind are kept.
-				`kind` | Read/write | You can set `kind` to either `incremental` or `absolute` but not to an arbitrary value.
-				`name` | Read/write |
-				`timestamp` | Read/write/delete | You can only assign a valid [VRL timestamp](\(urls.vrl_expressions)/#timestamp) value, not a [VRL string](\(urls.vrl_expressions)/#string).
-				`interval_ms` | Read/write/delete | You can assign it a non zero 32 byte unsigned interval
-				`namespace` | Read/write/delete |
-				`tags` | Read/write/delete | The `tags` field must be a [VRL object](\(urls.vrl_expressions)/#object) in which all keys and values are strings.
-				`counter`, `gauge` | Read | The whole object that holds the value of the metric's current type.
-				`counter.value`, `gauge.value` | Read/write | You can assign an integer or a float, but only under the metric's current type.
-				`set` | Read | `.set.values`, an array of strings.
-				`distribution` | Read | The whole object. `.distribution.statistic` is either `histogram` or `summary`.
-				`distribution.samples` | Read/write | An array of `{value, rate}` objects. You can replace the whole array, but not a single sample.
-				`aggregated_histogram` | Read | `.aggregated_histogram.buckets`, an array of `{upper_limit, count}` objects, plus `.aggregated_histogram.count` and `.aggregated_histogram.sum`. `sum` is left out when it isn't set, so it reads as `null` and `exists(.aggregated_histogram.sum)` is `false`.
-				`aggregated_summary` | Read | `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus `.aggregated_summary.count` and `.aggregated_summary.sum`.
-				`sketch` | Read | Summary statistics only: `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`.
+				Only the fields that the program changed are checked, and a field that ends up with its original value
+				is left alone. Data that VRL doesn't see, such as the bins of a sketch or the other values of a
+				multi-value tag, is kept.
 
-				It's important to note that if you try to perform a disallowed action, such as deleting the `type`
-				field using `del(.type)`, Vector doesn't abort the VRL program or throw an error. Instead, it ignores
-				the disallowed action.
+				These fields can change:
+
+				* `name`, and `kind`, which is `absolute` or `incremental`.
+				* `namespace`, `timestamp`, `interval_ms`, and `tags`, which can also be deleted with `del()`.
+				  `timestamp` must be a [VRL timestamp](\(urls.vrl_expressions)/#timestamp), and `interval_ms` an
+				  integer from 1 to `4294967295`. Tag values must be strings or `null`, or arrays of them unless
+				  `metric_tag_values` is `single`.
+				* `type`, only between `counter` and `gauge`. The value moves to the field of the new type, so after
+				  `.type = "counter"`, the program reads it at `.counter.value`, unless the program already set
+				  `.counter.value`.
+				* The value of a counter or a gauge, and the samples of a distribution. See
+				  [Metric Values](#metric-values).
+
+				A field that the metric doesn't have reads as `null`, and writing that back changes nothing, as in
+				`.tags = .tags` on a metric without tags. Setting a field that the metric has to `null` is invalid, so use
+				`del()` to remove it.
+
+				With `metric_tag_values: single`, `.tags` doesn't show tags without a value, and shows only the last value
+				of a tag with several. Assigning an object to `.tags` replaces the tags that it shows and keeps the others.
+				`del(.tags.<name>)` removes that tag even if `.tags` doesn't show it, and `del(.tags)` removes every tag.
+
+				Fields that aren't part of a metric, such as one that a program shared with logs sets, can be used while
+				the program runs and are dropped from the output. A typo in a top-level field, such as `.tag.env`, is
+				dropped the same way, without an error. An unknown field inside a known one, such as `.gauge.vaue`,
+				makes the metric invalid.
 				"""
 		}
 		metric_values: {
 			title: "Metric Values"
 			body: """
-				A metric's value is available only under the field for its current type. For example, `.gauge.value`
-				holds the value of a gauge, and `.counter` is `null` for a gauge. Reading the whole event with `.` also
-				includes the value field.
+				A metric's value is available only under the field for its current type, and the fields for other types
+				read as `null`. For example, `.gauge.value` holds the value of a gauge, and `.counter` is `null` for a
+				gauge. Reading the whole event with `.` also includes the value field. The fields match the JSON encoding
+				of metrics that `vector tap` shows:
 
-				The field names in the Event Data Model table match the JSON encoding of metrics that `vector tap`
-				shows. For some metric types, these names differ from the value of `type`. For example, an aggregated
-				histogram reports `aggregated histogram` in `.type` but exposes its count at
-				`.aggregated_histogram.count`.
+				* `.counter.value` and `.gauge.value`.
+				* `.set.values`, an array of strings.
+				* `.distribution.samples`, an array of `{value, rate}` objects, and `.distribution.statistic`, which is
+				  `histogram` or `summary`.
+				* `.aggregated_histogram.buckets`, an array of `{upper_limit, count}` objects, plus
+				  `.aggregated_histogram.count` and `.aggregated_histogram.sum`. `sum` is left out when it isn't set, so
+				  `exists(.aggregated_histogram.sum)` is `false`.
+				* `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus
+				  `.aggregated_summary.count` and `.aggregated_summary.sum`.
+				* `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`. The bins aren't
+				  exposed.
 
-				You can assign an integer or a float to `.counter.value` or `.gauge.value` when it matches the metric's
-				current type, for example, `.gauge.value = 100`. The value is stored as a float, so it reads back as
-				`100.0`, and integers larger than `9007199254740992` (2^53) in absolute value might be rounded.
-				Assigning anything else, such as a string, the field of another type, or a whole object like `.gauge`,
-				leaves the value unchanged and the program keeps running. To convert between counters and gauges, set
-				`.type`.
+				For some types, the field name differs from the value of `type`. For example, an aggregated histogram
+				reports `aggregated histogram` in `.type`.
 
-				You can replace `.distribution.samples` with a new array, for example,
-				`.distribution.samples = [{"value": 2.5, "rate": 1}]`. Each sample must be an object with exactly two
-				fields, `value` (an integer or a float) and `rate` (an integer from 1 to `4294967295`). The rates must also
-				add up to at most `4294967295`. An empty array removes all samples and keeps `.distribution.statistic`. If
-				any sample is invalid, the samples don't change. Individual samples and their fields are read-only.
-
-				The other value fields are read-only. `del()` on any value field returns `null` and leaves the value
-				unchanged.
+				The value of a counter or a gauge can be set to an integer or a float, for example, `.gauge.value = 100`.
+				The samples of a distribution can be set to an array of objects with exactly two fields, `value` (an
+				integer or a float) and `rate` (an integer from 1 to `4294967295`), whose rates add up to at most
+				`4294967295`. An empty array removes all samples. The metric stores floats, so integers larger than
+				`9007199254740992` (2^53) in absolute value might be rounded, but the program reads back what it wrote:
+				after `.gauge.value = 100`, `.gauge.value` is the integer `100`. The other values, and
+				`.distribution.statistic`, are read-only.
 
 				Two kinds of numbers need special handling in VRL:
 
-				* VRL floats can't represent NaN, so a NaN value reads as the string `"NaN"`. Infinities read as
-				  floats, but `encode_json` writes them as `null`.
+				* VRL floats can't represent NaN, so a NaN value reads as the string `"NaN"`, and assigning `"NaN"` to
+				  the value of a counter, a gauge, or a distribution sample sets it to NaN. Infinities read as floats,
+				  but `encode_json` writes them as `null`.
 				* VRL integers are signed 64-bit, so a count larger than `9223372036854775807` reads as a string with
 				  the exact decimal value.
 
@@ -170,8 +186,9 @@ components: transforms: "remap": {
 				`unnest!(.tags.region)` copies every sample into every row. If the program only needs the tags, unnest a
 				local copy instead, for example, `tag_view = {"tags": .tags}; rows = unnest!(tag_view.tags.region)`.
 
-				Counter, gauge, and sample values are floats. The `==` operator treats `123` and `123.0` as equal, but
-				`assert_eq!` doesn't, so use float literals in assertions, for example, `assert_eq!(.gauge.value, 123.0)`.
+				Counter, gauge, and sample values read from a metric are floats. The `==` operator treats `123` and
+				`123.0` as equal, but `assert_eq!` doesn't, so use float literals in assertions, for example,
+				`assert_eq!(.gauge.value, 123.0)`.
 				"""
 		}
 		lazy_event_mutation: {

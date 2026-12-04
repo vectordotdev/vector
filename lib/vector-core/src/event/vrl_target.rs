@@ -1,36 +1,25 @@
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    convert::TryFrom,
-    marker::PhantomData,
-    num::{NonZero, TryFromIntError},
-};
+use std::{collections::BTreeMap, convert::TryFrom, marker::PhantomData};
 
-use lookup::{OwnedTargetPath, OwnedValuePath, PathPrefix, lookup_v2::OwnedSegment};
+use lookup::{OwnedTargetPath, PathPrefix, lookup_v2::OwnedSegment};
 use smallvec::SmallVec;
-use snafu::Snafu;
 use vrl::{
-    compiler::{ProgramInfo, SecretTarget, Target, value::VrlValueConvert},
+    compiler::{ProgramInfo, SecretTarget, Target},
     prelude::Collection,
     value::{Kind, ObjectMap, Value},
 };
 
 use super::{
-    Event, EventMetadata, LogEvent, Metric, MetricKind, MetricValue, TraceEvent,
-    metric::{
-        Bucket, MetricSketch, MetricTags, Quantile, Sample, StatisticKind, TagValue, TagValueSet,
-    },
+    Event, EventMetadata, LogEvent, Metric, MetricValue, TraceEvent,
+    metric::{Bucket, MetricSketch, MetricTags, Quantile, Sample, StatisticKind, TagValueSet},
 };
 use crate::{
     config::{LogNamespace, log_schema},
     schema::Definition,
 };
 
-const VALID_METRIC_PATHS_SET: &str =
-    ".name, .namespace, .interval_ms, .timestamp, .kind, .tags, .type";
+mod metric_edits;
 
-const VALID_METRIC_PATHS_GET: &str = ".name, .namespace, .interval_ms, .timestamp, .kind, .tags, .type, \
-    .counter, .gauge, .set, .distribution, .aggregated_histogram, .aggregated_summary, .sketch";
+pub use metric_edits::MetricEdits;
 
 /// The fields that hold a metric's value, one per metric type.
 ///
@@ -45,13 +34,6 @@ const METRIC_VALUE_FIELDS: [&str; 7] = [
     "aggregated_summary",
     "sketch",
 ];
-
-/// How many segments to look at in a path to a metric field other than its value.
-///
-/// The longest of these paths is `.tags.<name>`, and the third segment is checked so that paths
-/// such as `.tags.host.thing` are rejected. Paths into the value, such as
-/// `.distribution.samples[0].value`, aren't limited.
-const MAX_METRIC_PATH_DEPTH: usize = 3;
 
 /// How metric tags are exposed to and accepted from VRL or Lua.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -82,10 +64,12 @@ pub enum VrlTarget {
     // `LogEvent` is essentially just a destructured `event::LogEvent`, but without the semantics
     // that `fields` must always be a `Map` variant.
     LogEvent(Value, EventMetadata),
+    /// VRL edits a draft of the metric in `value`. `metric` stays unchanged until `commit`.
     Metric {
         metric: Metric,
         value: Value,
         tag_mode: MetricTagMode,
+        edits: MetricEdits,
     },
     Trace(Value, EventMetadata),
 }
@@ -159,6 +143,7 @@ impl VrlTarget {
                     metric,
                     value,
                     tag_mode,
+                    edits: MetricEdits::default(),
                 }
             }
             Event::Trace(event) => {
@@ -228,6 +213,60 @@ impl VrlTarget {
         }
     }
 
+    /// Applies the edits that the VRL program made to a metric.
+    ///
+    /// A metric keeps its original fields while the program runs, and its edits only reach it
+    /// here, all together. Call this after the program succeeds and before `into_events`. Logs
+    /// and traces are edited in place, so they have nothing to commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and leaves the metric unchanged, if the edits don't produce a valid
+    /// metric.
+    pub fn commit(&mut self) -> Result<(), String> {
+        match self {
+            VrlTarget::Metric {
+                metric,
+                value,
+                tag_mode,
+                edits,
+            } => {
+                metric_edits::commit(metric, value, edits, *tag_mode)?;
+                edits.clear();
+                Ok(())
+            }
+            VrlTarget::LogEvent(..) | VrlTarget::Trace(..) => Ok(()),
+        }
+    }
+
+    /// Returns the event as it was before the VRL program ran, if the target kept it.
+    ///
+    /// A metric target keeps the original metric until `commit`, so it can return it after a
+    /// program fails, aborts, or makes invalid edits, without a copy made in advance. Logs and
+    /// traces are edited in place, so this returns `None` for them.
+    pub fn into_original_event(self) -> Option<Event> {
+        match self {
+            VrlTarget::Metric {
+                mut metric,
+                mut edits,
+                ..
+            } => {
+                if let Some(metadata) = edits.take_original_metadata() {
+                    *metric.metadata_mut() = metadata;
+                }
+                Some(Event::Metric(metric))
+            }
+            VrlTarget::LogEvent(..) | VrlTarget::Trace(..) => None,
+        }
+    }
+
+    /// Keeps a copy of a metric's metadata before VRL first changes it, to restore on rollback.
+    fn save_original_metadata(&mut self) {
+        if let VrlTarget::Metric { metric, edits, .. } = self {
+            edits.save_metadata(metric.metadata());
+        }
+    }
+
     fn metadata(&self) -> &EventMetadata {
         match self {
             VrlTarget::LogEvent(_, metadata) | VrlTarget::Trace(_, metadata) => metadata,
@@ -292,150 +331,6 @@ fn merge_array_definitions(mut definition: Definition) -> Definition {
     definition
 }
 
-fn set_metric_tag_values(
-    name: String,
-    value: &Value,
-    metric: &mut Metric,
-    tag_mode: MetricTagMode,
-) {
-    // `Auto` dispatches by the *shape* of the assigned value: arrays go through
-    // the multi-value path, scalars go through the single-value path. `Full`
-    // and `Single` are unchanged.
-    let multi_value = match tag_mode {
-        MetricTagMode::Single => false,
-        MetricTagMode::Full => true,
-        MetricTagMode::Auto => matches!(value, Value::Array(_)),
-    };
-
-    if multi_value {
-        let values = if let Value::Array(values) = value {
-            values.as_slice()
-        } else {
-            std::slice::from_ref(value)
-        };
-
-        let tag_values = values
-            .iter()
-            .filter_map(|value| match value {
-                Value::Bytes(bytes) => {
-                    Some(TagValue::Value(String::from_utf8_lossy(bytes).to_string()))
-                }
-                Value::String(string) => Some(TagValue::Value(string.to_string())),
-                Value::Null => Some(TagValue::Bare),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        metric.set_multi_value_tag(name, tag_values);
-    } else {
-        // set a single tag value
-        if let Ok(tag_value) = value.try_bytes_utf8_lossy().map(Cow::into_owned) {
-            metric.replace_tag(name, tag_value);
-        } else if value.is_null() {
-            metric.set_multi_value_tag(name, vec![TagValue::Bare]);
-        }
-    }
-}
-
-/// Converts a counter to a gauge or a gauge to a counter, keeping its value and kind.
-///
-/// Other metric types carry values that have no meaningful scalar equivalent, so they are
-/// rejected both as the current type and as the target type.
-fn set_metric_type(metric: &mut Metric, value: &Value) -> Result<(), String> {
-    let target_type = value.clone().try_bytes().map_err(|e| e.to_string())?;
-    let current = match metric.value() {
-        MetricValue::Counter { value } | MetricValue::Gauge { value } => *value,
-        other => {
-            return Err(format!(
-                "cannot change the type of a {} metric, only `counter` and `gauge` metrics can be converted",
-                other.as_name()
-            ));
-        }
-    };
-    *metric.value_mut() = match target_type.as_ref() {
-        b"counter" => MetricValue::Counter { value: current },
-        b"gauge" => MetricValue::Gauge { value: current },
-        other => {
-            return Err(format!(
-                "invalid metric type {}, metric type must be `counter` or `gauge`",
-                String::from_utf8_lossy(other)
-            ));
-        }
-    };
-    Ok(())
-}
-
-/// Sets `.counter.value`, `.gauge.value`, or `.distribution.samples` on a metric of that type.
-///
-/// Converts the new value before changing anything, so a rejected write leaves the metric and the
-/// cache unchanged. The cache gets the converted value, so an integer reads back as a float, like
-/// the output.
-fn set_metric_value(
-    metric: &mut Metric,
-    cached: &mut Value,
-    path: &OwnedValuePath,
-    part: &str,
-    value: &Value,
-) -> Result<(), String> {
-    match (metric.value_mut(), part) {
-        (
-            MetricValue::Counter { value: current } | MetricValue::Gauge { value: current },
-            "value",
-        ) => {
-            let new_value = value.try_into_f64().map_err(|e| e.to_string())?;
-            *current = new_value;
-            cached.insert(path, metric_float_to_vrl_value(new_value));
-        }
-        (MetricValue::Distribution { samples, .. }, "samples") => {
-            let new_samples = value
-                .as_array()
-                .ok_or("distribution samples must be an array")?
-                .iter()
-                .map(sample_from_vrl_value)
-                .collect::<Result<Vec<_>, _>>()?;
-            // Statistics add up the rates as a `u32`, so the total must fit too.
-            new_samples
-                .iter()
-                .try_fold(0_u32, |total, sample| total.checked_add(sample.rate))
-                .ok_or("the sample rates must add up to at most 4294967295")?;
-            cached.insert(
-                path,
-                Value::Array(new_samples.iter().map(sample_to_vrl_value).collect()),
-            );
-            *samples = new_samples;
-        }
-        _ => {
-            return Err(MetricPathError::InvalidPath {
-                path: &path.to_string(),
-                expected: VALID_METRIC_PATHS_SET,
-            }
-            .to_string());
-        }
-    }
-    Ok(())
-}
-
-/// Parses a sample that VRL assigns, which must have exactly a `value` and a `rate`.
-///
-/// The rate must be an integer of at least 1. A rate of 0 would be skipped by statistics but
-/// written as `@inf` by the StatsD encoder.
-fn sample_from_vrl_value(value: &Value) -> Result<Sample, String> {
-    const EXPECTED: &str = "a sample must be an object with exactly the `value` and `rate` fields";
-    let sample = value.as_object().ok_or(EXPECTED)?;
-    let (Some(sample_value), Some(rate), 2) =
-        (sample.get("value"), sample.get("rate"), sample.len())
-    else {
-        return Err(EXPECTED.to_owned());
-    };
-    let value = sample_value.try_into_f64().map_err(|e| e.to_string())?;
-    let rate = rate
-        .as_integer()
-        .and_then(|rate| u32::try_from(rate).ok())
-        .filter(|rate| *rate > 0)
-        .ok_or("a sample rate must be an integer from 1 to 4294967295")?;
-    Ok(Sample { value, rate })
-}
-
 impl Target for VrlTarget {
     fn target_insert(&mut self, target_path: &OwnedTargetPath, value: Value) -> Result<(), String> {
         let path = &target_path.path;
@@ -447,96 +342,16 @@ impl Target for VrlTarget {
                 }
                 VrlTarget::Metric {
                     metric,
-                    value: metric_value,
+                    value: draft,
                     tag_mode,
+                    edits,
                 } => {
-                    if path.is_root() {
-                        return Err(MetricPathError::SetPathError.to_string());
-                    }
-
-                    if let Some(paths) = path.to_alternative_components(MAX_METRIC_PATH_DEPTH) {
-                        match paths.as_slice() {
-                            ["tags"] => {
-                                let value =
-                                    value.clone().try_object().map_err(|e| e.to_string())?;
-
-                                metric.remove_tags();
-                                for (field, value) in &value {
-                                    set_metric_tag_values(
-                                        field.as_str().into(),
-                                        value,
-                                        metric,
-                                        *tag_mode,
-                                    );
-                                }
-                            }
-                            ["tags", field] => {
-                                set_metric_tag_values(
-                                    (*field).to_owned(),
-                                    &value,
-                                    metric,
-                                    *tag_mode,
-                                );
-                            }
-                            ["name"] => {
-                                let value = value.clone().try_bytes().map_err(|e| e.to_string())?;
-                                metric.series.name.name =
-                                    String::from_utf8_lossy(&value).into_owned();
-                            }
-                            ["namespace"] => {
-                                let value = value.clone().try_bytes().map_err(|e| e.to_string())?;
-                                metric.series.name.namespace =
-                                    Some(String::from_utf8_lossy(&value).into_owned());
-                            }
-                            ["interval_ms"] => {
-                                let value: i64 =
-                                    value.clone().try_into_i64().map_err(|e| e.to_string())?;
-                                let value: u32 = value
-                                    .try_into()
-                                    .map_err(|e: TryFromIntError| e.to_string())?;
-                                let value = NonZero::try_from(value).map_err(|e| e.to_string())?;
-                                metric.data.time.interval_ms = Some(value);
-                            }
-                            ["timestamp"] => {
-                                let value =
-                                    value.clone().try_timestamp().map_err(|e| e.to_string())?;
-                                metric.data.time.timestamp = Some(value);
-                            }
-                            ["kind"] => {
-                                metric.data.kind = MetricKind::try_from(value.clone())?;
-                            }
-                            ["type"] => {
-                                let previous_field = metric_value_field(metric.value());
-                                set_metric_type(metric, &value)?;
-                                refresh_cached_metric_value(metric, metric_value, previous_field);
-                            }
-                            // Only the value of the current type can be set. Returns early so that
-                            // the raw value isn't cached below.
-                            [field, part] if *field == metric_value_field(metric.value()) => {
-                                return set_metric_value(metric, metric_value, path, part, &value);
-                            }
-                            _ => {
-                                return Err(MetricPathError::InvalidPath {
-                                    path: &path.to_string(),
-                                    expected: VALID_METRIC_PATHS_SET,
-                                }
-                                .to_string());
-                            }
-                        }
-
-                        metric_value.insert(path, value);
-
-                        return Ok(());
-                    }
-
-                    Err(MetricPathError::InvalidPath {
-                        path: &path.to_string(),
-                        expected: VALID_METRIC_PATHS_SET,
-                    }
-                    .to_string())
+                    metric_edits::insert(metric, draft, edits, *tag_mode, path, value);
+                    Ok(())
                 }
             },
             PathPrefix::Metadata => {
+                self.save_original_metadata();
                 self.metadata_mut()
                     .value_mut()
                     .insert(&target_path.path, value);
@@ -551,7 +366,7 @@ impl Target for VrlTarget {
                 VrlTarget::LogEvent(log, _) | VrlTarget::Trace(log, _) => {
                     Ok(log.get(&target_path.path))
                 }
-                VrlTarget::Metric { value, .. } => target_get_metric(&target_path.path, value),
+                VrlTarget::Metric { value, .. } => Ok(value.get(&target_path.path)),
             },
             PathPrefix::Metadata => Ok(self.metadata().value().get(&target_path.path)),
         }
@@ -566,9 +381,20 @@ impl Target for VrlTarget {
                 VrlTarget::LogEvent(log, _) | VrlTarget::Trace(log, _) => {
                     Ok(log.get_mut(&target_path.path))
                 }
-                VrlTarget::Metric { value, .. } => target_get_mut_metric(&target_path.path, value),
+                VrlTarget::Metric {
+                    metric,
+                    value: draft,
+                    tag_mode,
+                    edits,
+                } => {
+                    metric_edits::touch(metric, draft, edits, *tag_mode, &target_path.path);
+                    Ok(draft.get_mut(&target_path.path))
+                }
             },
-            PathPrefix::Metadata => Ok(self.metadata_mut().value_mut().get_mut(&target_path.path)),
+            PathPrefix::Metadata => {
+                self.save_original_metadata();
+                Ok(self.metadata_mut().value_mut().get_mut(&target_path.path))
+            }
         }
     }
 
@@ -584,57 +410,25 @@ impl Target for VrlTarget {
                 }
                 VrlTarget::Metric {
                     metric,
-                    value,
+                    value: draft,
                     tag_mode,
-                } => {
-                    if target_path.path.is_root() {
-                        return Err(MetricPathError::SetPathError.to_string());
-                    }
-
-                    if let Some(paths) = target_path
-                        .path
-                        .to_alternative_components(MAX_METRIC_PATH_DEPTH)
-                    {
-                        let removed_value = match paths.as_slice() {
-                            ["namespace"] => metric.series.name.namespace.take().map(Into::into),
-                            ["timestamp"] => metric.data.time.timestamp.take().map(Into::into),
-                            ["interval_ms"] => metric
-                                .data
-                                .time
-                                .interval_ms
-                                .take()
-                                .map(u32::from)
-                                .map(Into::into),
-                            ["tags"] => metric
-                                .series
-                                .tags
-                                .take()
-                                .map(|tags| metric_tags_to_vrl_value(tags, *tag_mode)),
-                            ["tags", field] => metric
-                                .remove_tag_set(field)
-                                .map(|tag_set| tag_value_set_to_vrl_value(&tag_set, *tag_mode)),
-                            ["type"] => return Err(MetricPathError::RemoveTypeError.to_string()),
-                            _ => {
-                                return Err(MetricPathError::InvalidPath {
-                                    path: &target_path.path.to_string(),
-                                    expected: VALID_METRIC_PATHS_SET,
-                                }
-                                .to_string());
-                            }
-                        };
-
-                        value.remove(&target_path.path, false);
-
-                        Ok(removed_value)
-                    } else {
-                        Ok(None)
-                    }
-                }
+                    edits,
+                } => Ok(metric_edits::remove(
+                    metric,
+                    draft,
+                    edits,
+                    *tag_mode,
+                    &target_path.path,
+                    compact,
+                )),
             },
-            PathPrefix::Metadata => Ok(self
-                .metadata_mut()
-                .value_mut()
-                .remove(&target_path.path, compact)),
+            PathPrefix::Metadata => {
+                self.save_original_metadata();
+                Ok(self
+                    .metadata_mut()
+                    .value_mut()
+                    .remove(&target_path.path, compact))
+            }
         }
     }
 }
@@ -645,71 +439,13 @@ impl SecretTarget for VrlTarget {
     }
 
     fn insert_secret(&mut self, key: &str, value: &str) {
+        self.save_original_metadata();
         self.metadata_mut().secrets_mut().insert_secret(key, value);
     }
 
     fn remove_secret(&mut self, key: &str) {
+        self.save_original_metadata();
         self.metadata_mut().secrets_mut().remove_secret(key);
-    }
-}
-
-/// Retrieves a value from the provided metric using the path.
-///
-/// Supports the root path, the metric's fields (`name`, `namespace`, `interval_ms`, `timestamp`,
-/// `kind`, `tags`, `tags.<tagname>`, and `type`), and paths into its value, under the fields listed
-/// in `METRIC_VALUE_FIELDS`.
-fn target_get_metric<'a>(
-    path: &OwnedValuePath,
-    value: &'a Value,
-) -> Result<Option<&'a Value>, String> {
-    if path.is_root() {
-        return Ok(Some(value));
-    }
-
-    let value = value.get(path);
-
-    if is_metric_value_path(path) {
-        return Ok(value);
-    }
-
-    let Some(paths) = path.to_alternative_components(MAX_METRIC_PATH_DEPTH) else {
-        return Ok(None);
-    };
-
-    match paths.as_slice() {
-        ["name" | "kind" | "type" | "namespace" | "timestamp" | "interval_ms" | "tags"]
-        | ["tags", _] => Ok(value),
-        _ => Err(MetricPathError::InvalidPath {
-            path: &path.to_string(),
-            expected: VALID_METRIC_PATHS_GET,
-        }
-        .to_string()),
-    }
-}
-
-fn target_get_mut_metric<'a>(
-    path: &OwnedValuePath,
-    value: &'a mut Value,
-) -> Result<Option<&'a mut Value>, String> {
-    if path.is_root() {
-        return Ok(Some(value));
-    }
-
-    let value = value.get_mut(path);
-
-    let Some(paths) = path.to_alternative_components(MAX_METRIC_PATH_DEPTH) else {
-        return Ok(None);
-    };
-
-    match paths.as_slice() {
-        ["name" | "kind" | "namespace" | "timestamp" | "interval_ms" | "tags"] | ["tags", _] => {
-            Ok(value)
-        }
-        _ => Err(MetricPathError::InvalidPath {
-            path: &path.to_string(),
-            expected: VALID_METRIC_PATHS_SET,
-        }
-        .to_string()),
     }
 }
 
@@ -810,14 +546,6 @@ const fn metric_value_field(value: &MetricValue) -> &'static str {
         MetricValue::AggregatedSummary { .. } => "aggregated_summary",
         MetricValue::Sketch { .. } => "sketch",
     }
-}
-
-/// Returns `true` if the path reads a metric's value, such as `.gauge.value`.
-fn is_metric_value_path(path: &OwnedValuePath) -> bool {
-    matches!(
-        path.segments.first(),
-        Some(OwnedSegment::Field(field)) if METRIC_VALUE_FIELDS.contains(&field.as_ref())
-    )
 }
 
 /// Converts a float for VRL.
@@ -981,19 +709,6 @@ fn insert_if_wanted(
     }
 }
 
-/// Moves the cached value to the field of the new type after a metric's type changed from
-/// `previous_field`. Nothing is added if the value wasn't cached.
-fn refresh_cached_metric_value(metric: &Metric, cached: &mut Value, previous_field: &str) {
-    if let Value::Object(map) = cached
-        && map.remove(previous_field).is_some()
-    {
-        map.insert(
-            metric_value_field(metric.value()).into(),
-            metric_value_to_vrl_value(metric.value()),
-        );
-    }
-}
-
 /// Returns `true` if the path is `.type`.
 fn is_metric_type_path(target_path: &OwnedTargetPath) -> bool {
     target_path.prefix == PathPrefix::Event
@@ -1124,26 +839,19 @@ fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: Metric
     map.into()
 }
 
-#[derive(Debug, Snafu)]
-enum MetricPathError<'a> {
-    #[snafu(display("cannot set root path"))]
-    SetPathError,
-
-    #[snafu(display("cannot delete metric type"))]
-    RemoveTypeError,
-
-    #[snafu(display("invalid path {}: expected one of {}", path, expected))]
-    InvalidPath { path: &'a str, expected: &'a str },
-}
-
 #[cfg(test)]
 mod test {
+    use std::num::NonZero;
+
     use chrono::{Utc, offset::TimeZone};
-    use lookup::owned_value_path;
+    use lookup::{OwnedValuePath, owned_value_path};
     use similar_asserts::assert_eq;
     use vrl::{btreemap, event_path, objectmap, value::kind::Index};
 
-    use super::*;
+    use super::{
+        super::{MetricKind, metric::TagValue},
+        *,
+    };
     use crate::{
         event::metric::{MetricSketch, StatisticKind},
         metric_tags,
@@ -1776,10 +1484,13 @@ mod test {
             target_assignments: vec![],
         };
         let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
-        let _result = target.target_insert(
-            &OwnedTargetPath::event(owned_value_path!("tags")),
-            Value::Object(ObjectMap::from([("a".into(), "b".into())])),
-        );
+        target
+            .target_insert(
+                &OwnedTargetPath::event(owned_value_path!("tags")),
+                Value::Object(ObjectMap::from([("a".into(), "b".into())])),
+            )
+            .unwrap();
+        target.commit().unwrap();
 
         match target {
             VrlTarget::Metric { metric, .. } => {
@@ -1791,84 +1502,36 @@ mod test {
     }
 
     #[test]
-    fn metric_invalid_paths() {
+    fn metric_unknown_fields_are_temporary() {
+        // A field that isn't part of a metric, such as one that a program shared with logs sets,
+        // can be written and read back, and is dropped on commit.
         let metric = Metric::new(
             "name",
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.23 },
         );
-
-        let validpaths_get = [
-            ".name",
-            ".namespace",
-            ".interval_ms",
-            ".timestamp",
-            ".kind",
-            ".tags",
-            ".type",
-            ".counter",
-            ".gauge",
-            ".set",
-            ".distribution",
-            ".aggregated_histogram",
-            ".aggregated_summary",
-            ".sketch",
-        ];
-
-        let validpaths_set = [
-            ".name",
-            ".namespace",
-            ".interval_ms",
-            ".timestamp",
-            ".kind",
-            ".tags",
-            ".type",
-        ];
-
         let info = ProgramInfo {
             fallible: false,
             abortable: false,
             target_queries: vec![],
             target_assignments: vec![],
         };
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
+        let mut target =
+            VrlTarget::new(Event::Metric(metric.clone()), &info, MetricTagMode::Single);
+        let zork = OwnedTargetPath::event(owned_value_path!("zork"));
 
+        assert_eq!(target.target_get(&zork), Ok(None));
+        target.target_insert(&zork, "thing".into()).unwrap();
+        assert_eq!(target.target_get(&zork), Ok(Some(&Value::from("thing"))));
         assert_eq!(
-            Err(format!(
-                "invalid path zork: expected one of {}",
-                validpaths_get.join(", ")
-            )),
-            target.target_get(&OwnedTargetPath::event(owned_value_path!("zork")))
-        );
-
-        assert_eq!(
-            Err(format!(
-                "invalid path zork: expected one of {}",
-                validpaths_set.join(", ")
-            )),
-            target.target_insert(
-                &OwnedTargetPath::event(owned_value_path!("zork")),
-                "thing".into()
-            )
-        );
-
-        assert_eq!(
-            Err(format!(
-                "invalid path zork: expected one of {}",
-                validpaths_set.join(", ")
-            )),
-            target.target_remove(&OwnedTargetPath::event(owned_value_path!("zork")), true)
-        );
-
-        assert_eq!(
-            Err(format!(
-                "invalid path tags.foo.flork: expected one of {}",
-                validpaths_get.join(", ")
-            )),
             target.target_get(&OwnedTargetPath::event(owned_value_path!(
                 "tags", "foo", "flork"
-            )))
+            ))),
+            Ok(None)
         );
+
+        target.commit().unwrap();
+        assert_eq!(into_metric(target), metric);
     }
 
     /// A program that sets `.type` and reads the value of either type afterwards.
@@ -1891,8 +1554,10 @@ mod test {
             &type_program_info(),
             MetricTagMode::Single,
         );
-        let result =
-            target.target_insert(&OwnedTargetPath::event(owned_value_path!("type")), new_type);
+        target
+            .target_insert(&OwnedTargetPath::event(owned_value_path!("type")), new_type)
+            .unwrap();
+        let result = target.commit();
         (target, result)
     }
 
@@ -1958,6 +1623,7 @@ mod test {
     fn metric_set_type_rejects_invalid_values() {
         for new_type in [
             Value::from("distribution"),
+            Value::from("set"),
             Value::from("Counter"),
             Value::from(""),
             Value::from(1),
@@ -1969,33 +1635,26 @@ mod test {
                 MetricValue::Gauge { value: 1.0 },
             );
             let (target, result) = set_type(metric, new_type.clone());
-            assert!(result.is_err(), "{new_type:?} should be rejected");
+            assert_eq!(
+                result,
+                Err(format!(
+                    "`type` must be `counter` or `gauge`, got {}",
+                    new_type.kind_str()
+                )),
+                "{new_type:?}"
+            );
+            // The program reads what it wrote, but the metric is left unchanged.
             assert_eq!(
                 target.target_get(&OwnedTargetPath::event(owned_value_path!("type"))),
-                Ok(Some(&Value::from("gauge"))),
-                "{new_type:?} should leave `.type` reading the original type"
-            );
-            assert_eq!(
-                get(&target, owned_value_path!("gauge", "value")),
-                Some(Value::from(1.0)),
-                "{new_type:?} should leave the value readable under the original type"
+                Ok(Some(&new_type)),
+                "{new_type:?}"
             );
             assert_eq!(
                 into_metric(target).value(),
                 &MetricValue::Gauge { value: 1.0 },
-                "{new_type:?} should leave the metric unchanged"
+                "{new_type:?}"
             );
         }
-
-        let metric = Metric::new(
-            "name",
-            MetricKind::Absolute,
-            MetricValue::Gauge { value: 1.0 },
-        );
-        assert_eq!(
-            set_type(metric, "set".into()).1,
-            Err("invalid metric type set, metric type must be `counter` or `gauge`".to_owned())
-        );
     }
 
     #[test]
@@ -2025,17 +1684,23 @@ mod test {
 
         for value in values {
             let name = value.as_name();
-            for new_type in ["counter", "gauge", name] {
+            for new_type in ["counter", "gauge"] {
                 let metric = Metric::new("name", MetricKind::Absolute, value.clone());
                 let (target, result) = set_type(metric, new_type.into());
                 assert_eq!(
                     result,
                     Err(format!(
-                        "cannot change the type of a {name} metric, only `counter` and `gauge` metrics can be converted"
+                        "`type` can only change on a counter or a gauge, not on a {name} metric"
                     ))
                 );
                 assert_eq!(into_metric(target).value(), &value);
             }
+
+            // Setting the current type leaves the metric unchanged.
+            let metric = Metric::new("name", MetricKind::Absolute, value.clone());
+            let (target, result) = set_type(metric, name.into());
+            assert_eq!(result, Ok(()), "{name}");
+            assert_eq!(into_metric(target).value(), &value);
         }
     }
 
@@ -2054,8 +1719,9 @@ mod test {
 
         assert_eq!(
             target.target_remove(&OwnedTargetPath::event(owned_value_path!("type")), true),
-            Err("cannot delete metric type".to_owned())
+            Ok(Some(Value::from("counter")))
         );
+        assert_eq!(target.commit(), Err("`type` is required".to_owned()));
         assert_eq!(
             into_metric(target).value(),
             &MetricValue::Counter { value: 1.0 }
@@ -2099,6 +1765,7 @@ mod test {
             )]))
         );
 
+        target.commit().unwrap();
         let VrlTarget::Metric { metric, .. } = target else {
             unreachable!()
         };
@@ -2238,6 +1905,7 @@ mod test {
             )
             .unwrap();
 
+        target.commit().unwrap();
         let VrlTarget::Metric { metric, .. } = target else {
             unreachable!()
         };
@@ -2275,6 +1943,7 @@ mod test {
             )
             .unwrap();
 
+        target.commit().unwrap();
         let VrlTarget::Metric { metric, .. } = target else {
             unreachable!()
         };
@@ -2321,6 +1990,7 @@ mod test {
             )
             .unwrap();
 
+        first_pass.commit().unwrap();
         let VrlTarget::Metric { metric, .. } = first_pass else {
             unreachable!()
         };
@@ -2407,6 +2077,7 @@ mod test {
             )
             .unwrap();
 
+        target.commit().unwrap();
         let VrlTarget::Metric { metric, .. } = target else {
             unreachable!()
         };
@@ -2457,6 +2128,7 @@ mod test {
 
         assert_eq!(removed, Value::Array(vec!["a".into(), "b".into()]));
 
+        target.commit().unwrap();
         let VrlTarget::Metric { metric, .. } = target else {
             unreachable!()
         };
@@ -2894,16 +2566,26 @@ mod test {
         tag_mode: MetricTagMode,
         source: &str,
     ) -> (VrlTarget, Value) {
+        let metric = Metric::new("m", MetricKind::Absolute, value).with_tags(Some(tags));
+        run_program_on_metric(metric, tag_mode, source)
+    }
+
+    fn run_program_on_metric(
+        metric: Metric,
+        tag_mode: MetricTagMode,
+        source: &str,
+    ) -> (VrlTarget, Value) {
         // Only the functions these tests use, since `vector_vrl_functions` depends on this crate.
         let fns: Vec<Box<dyn vrl::compiler::Function>> = vec![
             Box::new(vrl::stdlib::Contains),
+            Box::new(vrl::stdlib::Del),
             Box::new(vrl::stdlib::EncodeJson),
             Box::new(vrl::stdlib::Exists),
             Box::new(vrl::stdlib::Get),
+            Box::new(vrl::stdlib::Merge),
             Box::new(vrl::stdlib::Unnest),
         ];
         let program = vrl::compiler::compile(source, &fns).unwrap().program;
-        let metric = Metric::new("m", MetricKind::Absolute, value).with_tags(Some(tags));
         let mut target = VrlTarget::new(Event::Metric(metric), program.info(), tag_mode);
         let result = vrl::compiler::runtime::Runtime::default()
             .resolve(&mut target, &program, &vrl::compiler::TimeZone::default())
@@ -3156,80 +2838,100 @@ mod test {
             get(&target, owned_value_path!("counter", "value")),
             Some(Value::from(-2.5))
         );
+        target.commit().unwrap();
         let metric = into_metric(target);
         assert_eq!(metric.value(), &MetricValue::Counter { value: -2.5 });
         assert_eq!(metric.kind(), MetricKind::Incremental);
     }
 
     #[test]
-    fn metric_value_rejected_writes_keep_value() {
-        // Each write is checked before anything changes, so a rejected write leaves both the
-        // cached value and the metric as they were.
-        let mut target = metric_target_with_queries(
-            MetricValue::Gauge { value: 1.0 },
-            &[OwnedTargetPath::event(owned_value_path!("gauge"))],
-        );
-        for (path, value) in [
-            (owned_value_path!("gauge", "value"), Value::from("high")),
-            (
-                owned_value_path!("gauge"),
-                Value::from(objectmap! { "value" => 2.0 }),
-            ),
-            (owned_value_path!("gauge", "other"), Value::from(2.0)),
-            (owned_value_path!("counter", "value"), Value::from(2.0)),
-        ] {
-            target
-                .target_insert(&OwnedTargetPath::event(path.clone()), value)
-                .expect_err(&path.to_string());
-        }
-        for path in [
-            owned_value_path!("gauge"),
-            owned_value_path!("gauge", "value"),
-        ] {
-            target
-                .target_remove(&OwnedTargetPath::event(path.clone()), false)
-                .expect_err(&path.to_string());
-        }
-
-        assert_eq!(
-            get(&target, owned_value_path!("gauge")),
-            Some(Value::from(objectmap! { "value" => 1.0 }))
-        );
-        // Writing another type's field doesn't add it to the cache either.
-        assert_eq!(get(&target, owned_value_path!("counter")), None);
-        assert_eq!(
-            into_metric(target).value(),
-            &MetricValue::Gauge { value: 1.0 }
-        );
-
-        // Other types have no writable `value`, and histogram buckets stay read-only. Each input is
-        // valid for its path, so the write is rejected because of the path rather than the shape of
-        // the value.
+    fn metric_value_invalid_edits_fail_commit() {
+        // Edits apply to the draft, so the program reads what it wrote. Commit checks the result,
+        // and an invalid one leaves the metric unchanged.
+        let gauge = MetricValue::Gauge { value: 1.0 };
         let histogram = MetricValue::AggregatedHistogram {
             buckets: crate::buckets![1.0 => 1],
             count: 1,
             sum: None,
         };
-        for (value, path, new_value) in [
+        let cases = [
+            (
+                gauge.clone(),
+                owned_value_path!("gauge", "value"),
+                Some(Value::from("high")),
+                "`gauge.value` must be a number, got string",
+            ),
+            (
+                gauge.clone(),
+                owned_value_path!("gauge", "other"),
+                Some(Value::from(2.0)),
+                "`gauge` has no `other` field",
+            ),
+            (
+                gauge.clone(),
+                owned_value_path!("counter", "value"),
+                Some(Value::from(2.0)),
+                "a gauge metric has no `counter` field",
+            ),
+            (
+                gauge.clone(),
+                owned_value_path!("gauge"),
+                None,
+                "`gauge` is required",
+            ),
+            (
+                gauge,
+                owned_value_path!("gauge", "value"),
+                None,
+                "`gauge.value` is required",
+            ),
             (
                 distribution_with_samples(),
                 owned_value_path!("distribution", "value"),
-                Value::from(1.0),
+                Some(Value::from(1.0)),
+                "`distribution` has no `value` field",
             ),
             (
                 histogram,
                 owned_value_path!("aggregated_histogram", "buckets"),
-                Value::from(vec![Value::from(
+                Some(Value::from(vec![Value::from(
                     objectmap! { "upper_limit" => 2.0, "count" => 1 },
-                )]),
+                )])),
+                "`aggregated_histogram` is read-only",
             ),
-        ] {
+        ];
+
+        for (value, path, new_value, error) in cases {
             let mut target = metric_target_with_queries(value.clone(), &[]);
-            target
-                .target_insert(&OwnedTargetPath::event(path.clone()), new_value)
-                .expect_err(&path.to_string());
-            assert_eq!(into_metric(target).value(), &value);
+            let target_path = OwnedTargetPath::event(path.clone());
+            match &new_value {
+                Some(new_value) => target
+                    .target_insert(&target_path, new_value.clone())
+                    .unwrap(),
+                None => {
+                    target.target_remove(&target_path, false).unwrap();
+                }
+            }
+            assert_eq!(get(&target, path.clone()), new_value, "{path}");
+            assert_eq!(target.commit(), Err(error.to_owned()), "{path}");
+            assert_eq!(into_metric(target).value(), &value, "{path}");
         }
+    }
+
+    #[test]
+    fn metric_value_whole_object_write() {
+        let mut target = metric_target_with_queries(MetricValue::Gauge { value: 1.0 }, &[]);
+        target
+            .target_insert(
+                &OwnedTargetPath::event(owned_value_path!("gauge")),
+                Value::from(objectmap! { "value" => 2 }),
+            )
+            .unwrap();
+        target.commit().unwrap();
+        assert_eq!(
+            into_metric(target).value(),
+            &MetricValue::Gauge { value: 2.0 }
+        );
     }
 
     #[test]
@@ -3255,13 +2957,14 @@ mod test {
             Some(Value::from(5.0))
         );
         assert_eq!(get(&target, owned_value_path!("gauge")), None);
+        target.commit().unwrap();
         assert_eq!(
             into_metric(target).value(),
             &MetricValue::Counter { value: 5.0 }
         );
 
-        // Converted before writing: the check uses the type at the time of the write, so
-        // `.counter.value` is writable and `.gauge.value` no longer is.
+        // Converted before writing: `.counter.value` takes the new value, but a counter has no
+        // `.gauge`, so writing it too fails the commit and leaves the metric unchanged.
         let mut target = new_target();
         insert(&mut target, owned_value_path!("type"), "counter".into()).unwrap();
         insert(
@@ -3270,15 +2973,18 @@ mod test {
             5.0.into(),
         )
         .unwrap();
-        insert(&mut target, owned_value_path!("gauge", "value"), 6.0.into()).unwrap_err();
+        insert(&mut target, owned_value_path!("gauge", "value"), 6.0.into()).unwrap();
         assert_eq!(
             get(&target, owned_value_path!("counter", "value")),
             Some(Value::from(5.0))
         );
-        assert_eq!(get(&target, owned_value_path!("gauge")), None);
+        assert_eq!(
+            target.commit(),
+            Err("a counter metric has no `gauge` field".to_owned())
+        );
         assert_eq!(
             into_metric(target).value(),
-            &MetricValue::Counter { value: 5.0 }
+            &MetricValue::Gauge { value: 1.0 }
         );
     }
 
@@ -3288,46 +2994,54 @@ mod test {
 
     #[test]
     fn metric_value_write_replaces_distribution_samples() {
-        let mut target = metric_target_with_queries(
-            MetricValue::Distribution {
-                samples: crate::samples![1.0 => 1],
-                statistic: StatisticKind::Summary,
-            },
-            &[
-                OwnedTargetPath::event(owned_value_path!("distribution", "samples")),
-                OwnedTargetPath::event(owned_value_path!("distribution", "statistic")),
-            ],
-        );
+        let distribution = || {
+            metric_target_with_queries(
+                MetricValue::Distribution {
+                    samples: crate::samples![1.0 => 1],
+                    statistic: StatisticKind::Summary,
+                },
+                &[],
+            )
+        };
         let samples = OwnedTargetPath::event(owned_value_path!("distribution", "samples"));
 
-        // An integer value reads back as a float, and rates that add up to exactly the largest
-        // total are accepted.
-        target
-            .target_insert(
-                &samples,
-                Value::from(vec![sample(2, 1), sample(4.5, i64::from(u32::MAX - 1))]),
-            )
-            .unwrap();
+        // The program reads the samples as written, the metric stores floats, and rates that add
+        // up to exactly the largest total are accepted.
+        let mut target = distribution();
+        let new_samples = Value::from(vec![sample(2, 1), sample(4.5, i64::from(u32::MAX - 1))]);
+        target.target_insert(&samples, new_samples.clone()).unwrap();
         assert_eq!(
             get(&target, owned_value_path!("distribution", "samples")),
-            Some(Value::from(vec![
-                sample(2.0, 1),
-                sample(4.5, i64::from(u32::MAX - 1))
-            ]))
+            Some(new_samples)
+        );
+        target.commit().unwrap();
+        assert_eq!(
+            into_metric(target).value(),
+            &MetricValue::Distribution {
+                samples: vec![
+                    Sample {
+                        value: 2.0,
+                        rate: 1
+                    },
+                    Sample {
+                        value: 4.5,
+                        rate: u32::MAX - 1
+                    },
+                ],
+                statistic: StatisticKind::Summary,
+            }
         );
 
         // An empty array removes the samples and keeps the statistic.
+        let mut target = distribution();
         target
             .target_insert(&samples, Value::from(Vec::<Value>::new()))
             .unwrap();
         assert_eq!(
-            get(&target, owned_value_path!("distribution", "samples")),
-            Some(Value::from(Vec::<Value>::new()))
-        );
-        assert_eq!(
             get(&target, owned_value_path!("distribution", "statistic")),
             Some(Value::from("summary"))
         );
+        target.commit().unwrap();
         assert_eq!(
             into_metric(target).value(),
             &MetricValue::Distribution {
@@ -3338,16 +3052,10 @@ mod test {
     }
 
     #[test]
-    fn metric_value_rejected_samples_keep_value() {
-        // The first sample is valid and the second isn't, so a write that replaces samples while
-        // parsing them would change the value.
-        let mut target = metric_target_with_queries(
-            distribution_with_samples(),
-            &[OwnedTargetPath::event(owned_value_path!("distribution"))],
-        );
-        let cached = get(&target, owned_value_path!("distribution"));
+    fn metric_value_invalid_samples_fail_commit() {
+        // The first sample is valid and the second isn't.
         let samples = OwnedTargetPath::event(owned_value_path!("distribution", "samples"));
-        for invalid in [
+        let mut invalid_edits = [
             Value::from(2.0),
             Value::from(objectmap! { "value" => 2.0 }),
             Value::from(objectmap! { "rate" => 1 }),
@@ -3359,40 +3067,329 @@ mod test {
             sample(2.0, i64::from(u32::MAX) + 1),
             // Valid on its own, but the rates of both samples add up to more than a `u32`.
             sample(2.0, i64::from(u32::MAX)),
-        ] {
-            target
-                .target_insert(&samples, Value::from(vec![sample(1.5, 1), invalid.clone()]))
-                .expect_err(&format!("{invalid:?}"));
-        }
-        target
-            .target_insert(&samples, Value::from(2.0))
-            .expect_err("not an array");
-
-        // Only the whole array can be replaced. Each input is valid for its path, so the write is
-        // rejected because of the path rather than the shape of the value.
-        for (path, value) in [
+        ]
+        .into_iter()
+        .map(|invalid| (samples.clone(), Value::from(vec![sample(1.5, 1), invalid])))
+        .collect::<Vec<_>>();
+        invalid_edits.extend([
+            (samples, Value::from(2.0)),
+            // The statistic is read-only.
             (
-                owned_value_path!("distribution", "samples", 0, "value"),
-                Value::from(1.0),
-            ),
-            (
-                owned_value_path!("distribution", "statistic"),
+                OwnedTargetPath::event(owned_value_path!("distribution", "statistic")),
                 Value::from("summary"),
             ),
             (
-                owned_value_path!("distribution"),
+                OwnedTargetPath::event(owned_value_path!("distribution")),
                 Value::from(objectmap! {
                     "samples" => vec![sample(1.5, 1)],
                     "statistic" => "summary",
                 }),
             ),
+        ]);
+
+        for (path, value) in invalid_edits {
+            let mut target = metric_target_with_queries(distribution_with_samples(), &[]);
+            target.target_insert(&path, value.clone()).unwrap();
+            assert!(target.commit().is_err(), "{path} = {value:?}");
+            assert_eq!(into_metric(target).value(), &distribution_with_samples());
+        }
+    }
+
+    #[test]
+    fn metric_value_single_sample_write() {
+        let mut target = metric_target_with_queries(distribution_with_samples(), &[]);
+        target
+            .target_insert(
+                &OwnedTargetPath::event(owned_value_path!("distribution", "samples", 0, "value")),
+                Value::from(5.0),
+            )
+            .unwrap();
+        target.commit().unwrap();
+        assert_eq!(
+            into_metric(target).value(),
+            &MetricValue::Distribution {
+                samples: crate::samples![5.0 => 1, 2.0 => 1, 3.0 => 1],
+                statistic: StatisticKind::Histogram,
+            }
+        );
+    }
+
+    /// Runs a program on a metric, commits its edits, and returns the committed metric.
+    fn commit_program(
+        metric: Metric,
+        tag_mode: MetricTagMode,
+        source: &str,
+    ) -> Result<Metric, String> {
+        let (mut target, _) = run_program_on_metric(metric, tag_mode, source);
+        target.commit()?;
+        Ok(into_metric(target))
+    }
+
+    fn gauge_metric(value: f64) -> Metric {
+        Metric::new("m", MetricKind::Absolute, MetricValue::Gauge { value })
+    }
+
+    #[test]
+    fn metric_edits_of_absent_fields() {
+        // A field that the metric doesn't have reads as `null`. Writing that back, or deleting a
+        // field that isn't there, changes nothing. The value of a gauge isn't read here, so the
+        // draft doesn't hold it.
+        for source in [
+            ".tags = .tags",
+            ".namespace = .namespace",
+            ".counter = .counter",
+            "del(.counter)",
+            "del(.namespace)",
         ] {
-            target
-                .target_insert(&OwnedTargetPath::event(path.clone()), value)
-                .expect_err(&path.to_string());
+            assert_eq!(
+                commit_program(gauge_metric(1.0), MetricTagMode::Single, source),
+                Ok(gauge_metric(1.0)),
+                "{source}"
+            );
         }
 
-        assert_eq!(get(&target, owned_value_path!("distribution")), cached);
-        assert_eq!(into_metric(target).value(), &distribution_with_samples());
+        let result = commit_program(
+            gauge_metric(1.0),
+            MetricTagMode::Single,
+            r#".tags.env = "prod"
+            del(.counter)"#,
+        )
+        .unwrap();
+        assert_eq!(result.tag_value("env"), Some("prod".to_owned()));
+        assert_eq!(result.value(), &MetricValue::Gauge { value: 1.0 });
+
+        // `null` isn't a deletion, so it's invalid for a field that the metric has.
+        let metric = gauge_metric(1.0)
+            .with_namespace(Some("ns"))
+            .with_tags(Some(metric_tags!("host" => "a")));
+        for (source, error) in [
+            (
+                ".namespace = null",
+                "`namespace` must be a string, got null",
+            ),
+            (".tags = null", "`tags` must be an object, got null"),
+            (".name = null", "`name` must be a string, got null"),
+            (".gauge = null", "`gauge` is required"),
+        ] {
+            assert_eq!(
+                commit_program(metric.clone(), MetricTagMode::Single, source),
+                Err(error.to_owned()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn metric_edits_keep_unchanged_floats() {
+        // Prometheus marks stale samples with this NaN. VRL reads every NaN as "NaN", so a value
+        // that the program didn't change keeps the original bits.
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        let distribution = |samples: Vec<Sample>| {
+            Metric::new(
+                "m",
+                MetricKind::Incremental,
+                MetricValue::Distribution {
+                    samples,
+                    statistic: StatisticKind::Histogram,
+                },
+            )
+        };
+        let samples = |metric: Metric| match metric.value() {
+            MetricValue::Distribution { samples, .. } => samples.clone(),
+            _ => panic!("must be a distribution"),
+        };
+
+        let counter = commit_program(
+            gauge_metric(stale),
+            MetricTagMode::Single,
+            r#".type = "counter""#,
+        )
+        .unwrap();
+        assert!(
+            matches!(counter.value(), MetricValue::Counter { value } if value.to_bits() == stale.to_bits())
+        );
+
+        let result = commit_program(
+            distribution(vec![
+                Sample {
+                    value: stale,
+                    rate: 1,
+                },
+                Sample {
+                    value: 2.0,
+                    rate: 1,
+                },
+            ]),
+            MetricTagMode::Single,
+            ".distribution.samples[0].rate = 3",
+        )
+        .map(samples)
+        .unwrap();
+        assert_eq!(result[0].value.to_bits(), stale.to_bits());
+        assert_eq!(result[0].rate, 3);
+        assert_eq!(
+            result[1],
+            Sample {
+                value: 2.0,
+                rate: 1
+            }
+        );
+
+        // A NaN that moves to another index, or that the program writes as "NaN", is a NaN.
+        let result = commit_program(
+            distribution(vec![
+                Sample {
+                    value: 2.0,
+                    rate: 1,
+                },
+                Sample {
+                    value: stale,
+                    rate: 1,
+                },
+            ]),
+            MetricTagMode::Single,
+            "del(.distribution.samples[0])",
+        )
+        .map(samples)
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].value.is_nan());
+
+        let gauge = commit_program(
+            gauge_metric(1.0),
+            MetricTagMode::Single,
+            r#".gauge.value = "NaN""#,
+        )
+        .unwrap();
+        assert!(matches!(gauge.value(), MetricValue::Gauge { value } if value.is_nan()));
+        assert_eq!(
+            commit_program(
+                gauge_metric(1.0),
+                MetricTagMode::Single,
+                r#".gauge.value = "nan""#,
+            ),
+            Err("`gauge.value` must be a number, got string".to_owned())
+        );
+    }
+
+    #[test]
+    fn metric_type_change_keeps_the_written_value() {
+        for (source, expected) in [
+            // The value that the program writes for the new type wins, in either order.
+            (
+                r#".counter.value = 7
+                .type = "counter""#,
+                Ok(MetricValue::Counter { value: 7.0 }),
+            ),
+            (
+                r#".type = "counter"
+                .counter.value = 7"#,
+                Ok(MetricValue::Counter { value: 7.0 }),
+            ),
+            // Without one, the value moves to the new type.
+            (
+                r#".gauge.value = 5
+                .type = "counter""#,
+                Ok(MetricValue::Counter { value: 5.0 }),
+            ),
+            // Writing back the current type doesn't move anything, so a gauge still can't have a
+            // counter value. A `.type` that's invalid or deleted for a while keeps the last valid
+            // type.
+            (
+                ".counter.value = 7
+                .type = .type",
+                Err("a gauge metric has no `counter` field".to_owned()),
+            ),
+            (
+                r#".counter.value = 7
+                .type = "invalid"
+                .type = "gauge""#,
+                Err("a gauge metric has no `counter` field".to_owned()),
+            ),
+            (
+                r#".counter.value = 7
+                del(.type)
+                .type = "gauge""#,
+                Err("a gauge metric has no `counter` field".to_owned()),
+            ),
+            // A real conversion back moves the value that the program wrote in between.
+            (
+                r#".type = "counter"
+                .counter.value = 7
+                .type = "invalid"
+                .type = "gauge""#,
+                Ok(MetricValue::Gauge { value: 7.0 }),
+            ),
+            // After the whole metric is replaced, the value is wherever the new one holds it.
+            (
+                r#". = {"name": "m", "kind": "absolute", "type": "counter", "counter": {"value": 7}}"#,
+                Ok(MetricValue::Counter { value: 7.0 }),
+            ),
+            (
+                r#". = {"name": "m", "kind": "absolute", "type": "counter", "counter": {"value": 7}}
+                .type = "gauge""#,
+                Ok(MetricValue::Gauge { value: 7.0 }),
+            ),
+        ] {
+            assert_eq!(
+                commit_program(gauge_metric(42.0), MetricTagMode::Single, source)
+                    .map(|metric| metric.value().clone()),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn metric_tag_deletions_in_single_mode() {
+        let tags = |tags: &[(&str, Option<&str>)]| {
+            MetricTags(
+                tags.iter()
+                    .map(|(name, value)| {
+                        let value =
+                            value.map_or(TagValue::Bare, |value| TagValue::from(value.to_owned()));
+                        ((*name).to_owned(), TagValueSet::from(vec![value]))
+                    })
+                    .collect(),
+            )
+        };
+        // In `single` mode, a bare tag such as `flag` doesn't appear in `.tags`.
+        let metric =
+            gauge_metric(1.0).with_tags(Some(tags(&[("host", Some("a")), ("flag", None)])));
+
+        for (source, expected) in [
+            // Deleting a tag removes it, even one that VRL doesn't show.
+            ("del(.tags.flag)", Some(tags(&[("host", Some("a"))]))),
+            // Deleting the last visible tag compacts `.tags` away, but only removes that tag.
+            (
+                "del(.tags.host, compact: true)",
+                Some(tags(&[("flag", None)])),
+            ),
+            // A deleted tag that the program sets again takes the new value.
+            (
+                r#"del(.tags.flag)
+                .tags.flag = "on""#,
+                Some(tags(&[("host", Some("a")), ("flag", Some("on"))])),
+            ),
+            // `del(.tags)` removes every tag.
+            ("del(.tags)", None),
+            // Assigning an object to `.tags`, or replacing the whole metric, only changes the tags
+            // that VRL shows.
+            (".tags = {}", Some(tags(&[("flag", None)]))),
+            (
+                r#". = merge!(., {"processed": true})"#,
+                Some(tags(&[("host", Some("a")), ("flag", None)])),
+            ),
+        ] {
+            let result = commit_program(metric.clone(), MetricTagMode::Single, source).unwrap();
+            assert_eq!(result.tags(), expected.as_ref(), "{source}");
+        }
+
+        let (target, _) = run_program_on_metric(
+            metric,
+            MetricTagMode::Single,
+            "del(.tags.host, compact: true)",
+        );
+        assert_eq!(get(&target, owned_value_path!("tags")), None);
     }
 }
