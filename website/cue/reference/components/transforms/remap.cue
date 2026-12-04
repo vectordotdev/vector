@@ -114,18 +114,28 @@ components: transforms: "remap": {
 				These fields can change:
 
 				* `name`, and `kind`, which is `absolute` or `incremental`.
-				* `namespace`, `timestamp`, `interval_ms`, and `tags`, which can also be deleted. `timestamp` must be a
-				  [VRL timestamp](\(urls.vrl_expressions)/#timestamp), and `interval_ms` an integer from 1 to
-				  `4294967295`. Tag values must be strings or `null`, or arrays of them unless `metric_tag_values` is
-				  `single`.
+				* `namespace`, `timestamp`, `interval_ms`, and `tags`, which can also be deleted with `del()`.
+				  `timestamp` must be a [VRL timestamp](\(urls.vrl_expressions)/#timestamp), and `interval_ms` an
+				  integer from 1 to `4294967295`. Tag values must be strings or `null`, or arrays of them unless
+				  `metric_tag_values` is `single`.
 				* `type`, only between `counter` and `gauge`. The value moves to the field of the new type, so after
-				  `.type = "counter"`, the program reads it at `.counter.value`.
+				  `.type = "counter"`, the program reads it at `.counter.value`, unless the program already set
+				  `.counter.value`.
 				* The value of a counter or a gauge, and the samples of a distribution. See
 				  [Metric Values](#metric-values).
 
+				A field that the metric doesn't have reads as `null`, and writing that back changes nothing, as in
+				`.tags = .tags` on a metric without tags. Setting a field that the metric has to `null` is invalid, so use
+				`del()` to remove it.
+
+				With `metric_tag_values: single`, `.tags` doesn't show tags without a value, and shows only the last value
+				of a tag with several. Assigning an object to `.tags` replaces the tags that it shows and keeps the others.
+				`del(.tags.<name>)` removes that tag even if `.tags` doesn't show it, and `del(.tags)` removes every tag.
+
 				Fields that aren't part of a metric, such as one that a program shared with logs sets, can be used while
-				the program runs and are dropped from the output. An unknown field inside a known one, such as
-				`.gauge.vaue`, makes the metric invalid.
+				the program runs and are dropped from the output. A typo in a top-level field, such as `.tag.env`, is
+				dropped the same way, without an error. An unknown field inside a known one, such as `.gauge.vaue`,
+				makes the metric invalid.
 				"""
 		}
 		metric_values: {
@@ -161,8 +171,9 @@ components: transforms: "remap": {
 
 				Two kinds of numbers need special handling in VRL:
 
-				* VRL floats can't represent NaN, so a NaN value reads as the string `"NaN"`. Infinities read as
-				  floats, but `encode_json` writes them as `null`.
+				* VRL floats can't represent NaN, so a NaN value reads as the string `"NaN"`, and assigning `"NaN"` to
+				  the value of a counter, a gauge, or a distribution sample sets it to NaN. Infinities read as floats,
+				  but `encode_json` writes them as `null`.
 				* VRL integers are signed 64-bit, so a count larger than `9223372036854775807` reads as a string with
 				  the exact decimal value.
 

@@ -27,9 +27,15 @@ and the `component_errors_total` metric, and fix the edits that they report. For
 - Don't write the value of a set, aggregated histogram, aggregated summary, or sketch, or the `statistic`
   of a distribution.
 - Fix typos inside value fields, such as `.gauge.vaue`.
+- Use `del()` to remove an optional field, such as `.namespace`, instead of setting it to `null`.
 
 With `drop_on_error: true`, a metric whose edits are invalid is now dropped, instead of passing through with
 only some of its edits.
+
+With `reroute_dropped: true`, `remap` doesn't log these errors or count them in `component_errors_total`.
+If `drop_on_error` is also enabled, the metric goes to the `dropped` output with a `metadata.dropped.reason`
+tag, but without the error message. Otherwise, the original metric passes through the main output, with no
+sign of the error.
 
 A program now reads back the value that it assigned. After `.gauge.value = 100`, `.gauge.value` is `100`
 rather than `100.0`, although the metric still stores a float.
