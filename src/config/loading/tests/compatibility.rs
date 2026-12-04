@@ -180,6 +180,42 @@ fn healthchecks_require_objects_and_coerce_enabled() {
 }
 
 #[test]
+#[cfg(feature = "sources-datadog_agent")]
+fn retired_source_acknowledgements_require_migration() {
+    for option in [json!(true), json!({"enabled": false})] {
+        let source = json!({
+            "type": "datadog_agent",
+            "address": "127.0.0.1:8080",
+            "acknowledgements": option
+        });
+        let config = json!({"sources": {"agent": source}}).to_string();
+        let error = ConfigBuilderLoader::default()
+            .load_from_input(config.as_bytes(), Format::Json)
+            .unwrap_err();
+        assert!(
+            error
+                .join("\n")
+                .contains("Source `agent` uses the removed `acknowledgements` setting"),
+            "{error:?}"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let sources = directory.path().join("sources");
+        std::fs::create_dir(&sources).unwrap();
+        std::fs::write(sources.join("agent.json"), source.to_string()).unwrap();
+        let error = ConfigBuilderLoader::default()
+            .load_from_paths(&[ConfigPath::Dir(directory.path().to_owned())])
+            .unwrap_err();
+        assert!(
+            error
+                .join("\n")
+                .contains("Source `agent` uses the removed `acknowledgements` setting"),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn custom_buffer_and_duration_defaults_match_serde() {
     const CONFIG: &str = indoc! {r"
         expire_metrics:

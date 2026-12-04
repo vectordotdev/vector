@@ -2,7 +2,7 @@
 use indexmap::map::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-pub use vector_lib::serde::{bool_or_struct, is_default, object_only};
+pub use vector_lib::serde::{is_default, object_only};
 use vector_lib::{
     codecs::{
         BytesDecoderConfig, BytesDeserializerConfig,

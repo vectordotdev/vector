@@ -64,15 +64,6 @@ pub(super) struct JetStreamConfig {
     pub(super) headers: Option<NatsHeaderConfig>,
 }
 
-impl From<bool> for JetStreamConfig {
-    fn from(enabled: bool) -> Self {
-        Self {
-            enabled,
-            ..Default::default()
-        }
-    }
-}
-
 /// Configuration for the `nats` sink.
 #[configurable_component(sink(
     "nats",

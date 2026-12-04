@@ -41,16 +41,6 @@ fn boolean_shorthand_matches_generated_schema() {
         ),
         #[cfg(feature = "sources-opentelemetry")]
         (
-            "source acknowledgements",
-            json!({"sources": {"in": {
-                "type": "opentelemetry", "grpc": {"address": "127.0.0.1:4317"},
-                "http": {"address": "127.0.0.1:4318"}, "acknowledgements": null
-            }}}),
-            "/sources/in/acknowledgements",
-            Some(&["enabled"][..]),
-        ),
-        #[cfg(feature = "sources-opentelemetry")]
-        (
             "OTLP decoding",
             json!({"sources": {"in": {
                 "type": "opentelemetry", "grpc": {"address": "127.0.0.1:4317"},
@@ -58,15 +48,6 @@ fn boolean_shorthand_matches_generated_schema() {
             }}}),
             "/sources/in/use_otlp_decoding",
             Some(&["logs", "metrics", "traces"][..]),
-        ),
-        #[cfg(feature = "sources-datadog_agent")]
-        (
-            "Datadog source acknowledgements",
-            json!({"sources": {"in": {
-                "type": "datadog_agent", "address": "127.0.0.1:8080", "acknowledgements": null
-            }}}),
-            "/sources/in/acknowledgements",
-            Some(&["enabled"][..]),
         ),
         #[cfg(feature = "sources-splunk_hec")]
         (
