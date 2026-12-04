@@ -471,7 +471,11 @@ mod tests {
 
     #[test]
     fn merges_acknowledgements() {
-        let merge = |a, b| merge("acknowledgements", a, b, |result| result.acknowledgements);
+        let merge = |a, b| {
+            merge("acknowledgements.enabled", a, b, |result| {
+                result.acknowledgements
+            })
+        };
 
         assert_eq!(merge(None, None), Ok(None.into()));
         assert_eq!(merge(Some(false), None), Ok(false.into()));
