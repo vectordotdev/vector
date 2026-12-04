@@ -2950,9 +2950,12 @@ where
         // Same sweep as at the end of the full pass, because this one returns before reaching it:
         // a reader repositioned onto different content must not leave the previous file's offset
         // persisted, or a restart resumes past the new content's prefix.
-        for (&file_id, watcher) in &mut *fp_map {
+        for (_, watcher) in &mut *fp_map {
             if watcher.take_reader_restarted() {
-                restart_watcher_checkpoint(watcher, checkpoints, file_id);
+                restart_watcher_checkpoint_preserving_previous_without_fingerprint(
+                    watcher,
+                    checkpoints,
+                );
             }
         }
 
@@ -6893,6 +6896,76 @@ mod tests {
             watcher_position_after(&fp_map, new_key),
             Some(0),
             "the reader itself must have restarted"
+        );
+    }
+
+    #[tokio::test]
+    async fn targeted_incomplete_rewrite_keeps_the_previous_fingerprint_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"first\nsecond\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut file_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        file_server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 2,
+            },
+            1024,
+            true,
+        );
+
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = file_server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original two-line file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            true,
+        )
+        .await
+        .unwrap();
+        while watcher.read_line().await.unwrap().raw_line.is_some() {}
+        let saved_position = watcher.get_file_position();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), watcher.generation(), saved_position);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::write(&path, b"new\n").unwrap();
+        assert!(
+            !file_server
+                .discover_changed_paths(
+                    &HashSet::from([path]),
+                    &mut readers,
+                    &mut known_small_files,
+                    &checkpoints,
+                )
+                .await,
+            "an incomplete rewrite must still request the full pass"
+        );
+
+        assert_eq!(
+            readers.get(&file_id).unwrap().get_file_position(),
+            0,
+            "the current reader must restart on the incomplete rewritten content"
+        );
+        assert_eq!(
+            checkpoints.get(file_id),
+            Some(saved_position),
+            "the old fingerprint must retain its checkpoint for a copied archive"
         );
     }
 
