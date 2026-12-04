@@ -159,8 +159,9 @@ impl SourceConfig for WebSocketConfig {
         let tls =
             MaybeTlsSettings::from_config(self.common.tls.as_ref(), false).context(ConnectSnafu)?;
         let uri = WebSocketConnector::parse_uri(&self.common.uri)?;
-        let connector = WebSocketConnector::from_validated(uri, tls, self.common.auth.clone());
-
+        let headers = WebSocketConnector::parse_headers(&self.common.headers)?;
+        let connector =
+            WebSocketConnector::from_validated(uri, tls, self.common.auth.clone(), headers);
         let log_namespace = cx.log_namespace(self.log_namespace);
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
