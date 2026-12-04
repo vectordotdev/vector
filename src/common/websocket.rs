@@ -319,3 +319,85 @@ impl Default for WebSocketCommonConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+    use tokio_stream::StreamExt;
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::handshake::server::{Request, Response},
+    };
+    use vector_lib::tls::MaybeTls;
+
+    use crate::test_util::addr::next_addr;
+
+    use super::*;
+
+    #[test]
+    fn connector_parse_headers_invalid_header() {
+        // Empty header name is invalid
+        assert!(matches!(
+            WebSocketConnector::parse_headers(&HashMap::from_iter([(
+                String::default(),
+                Vec::from_iter(["test-header-with-empty-name".to_string()])
+            )]))
+            .expect_err("parsing invalid header name should fail"),
+            WebSocketError::InvalidHeaderName { .. }
+        ));
+        assert!(matches!(
+            WebSocketConnector::parse_headers(&HashMap::from_iter([(
+                "test-header".to_string(),
+                Vec::from_iter(["invalid header value \x02".to_string()])
+            )]))
+            .expect_err("parsing invalid header value should fail"),
+            WebSocketError::InvalidHeaderValue { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connector_sends_custom_headers_in_connection_request() {
+        // Start server
+        let (_guard, addr) = next_addr();
+        let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
+        let server_addr = format!("ws://{}", listener.local_addr().unwrap());
+
+        let header_callback = |req: &Request, response: Response| {
+            assert_eq!(
+                req.headers().get("test-header").expect(
+                    "test-header should be present in
+            connection request"
+                ),
+                "test-header-value"
+            );
+            Ok(response)
+        };
+
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                // Accept the connection to establish the WebSocket.
+                let mut websocket = accept_hdr_async(stream, header_callback)
+                    .await
+                    .expect("Failed to accept");
+                // Simply wait forever without responding to pings.
+                while websocket.next().await.is_some() {
+                    // Do nothing
+                }
+            }
+        });
+
+        WebSocketConnector::from_validated(
+            WebSocketConnector::parse_uri(&server_addr).unwrap(),
+            MaybeTls::Raw(()),
+            None,
+            WebSocketConnector::parse_headers(&HashMap::from_iter([(
+                "test-header".to_string(),
+                Vec::from_iter(["test-header-value".to_string()]),
+            )]))
+            .unwrap(),
+        )
+        .connect()
+        .await
+        .expect("connection should succeed");
+    }
+}
