@@ -275,6 +275,17 @@ const fn grpc_default_scheme(tls: bool) -> Scheme {
     if tls { Scheme::HTTPS } else { Scheme::HTTP }
 }
 
+fn parse_rendered_grpc_uri(rendered: &str, tls: bool) -> Result<Uri, http::uri::InvalidUri> {
+    rendered.parse().or_else(|error| {
+        if has_scheme(rendered) {
+            return Err(error);
+        }
+        // http::Uri requires a scheme to parse a host and path together.
+        let scheme = grpc_default_scheme(tls);
+        format!("{scheme}://{rendered}").parse()
+    })
+}
+
 /// Builds the origin tonic prepends to each RPC path, preserving a reverse proxy path prefix.
 fn grpc_origin(uri: &Uri, tls: bool) -> crate::Result<Uri> {
     let authority = uri.authority().ok_or("gRPC URI must have a host")?.clone();
@@ -819,7 +830,7 @@ where
                     Ok(s) => s,
                     Err(e) => return reject_event(event.take_finalizers(), format!("failed to render gRPC URI template: {e}")),
                 };
-                let parsed = match rendered.parse::<Uri>() {
+                let parsed = match parse_rendered_grpc_uri(&rendered, tls_configured) {
                     Ok(u) => u,
                     Err(e) => return reject_event(event.take_finalizers(), format!("failed to parse rendered gRPC URI: {e}")),
                 };
@@ -1034,6 +1045,28 @@ mod tests {
     fn grpc_origin_defaults_to_https_with_tls() {
         let uri = grpc_origin(&"localhost:4317".parse().unwrap(), true).unwrap();
         assert_eq!(uri.scheme_str(), Some("https"));
+    }
+
+    #[test]
+    fn defaults_scheme_for_rendered_uri_with_path() {
+        for (rendered, tls, expected) in [
+            ("localhost:4317/acme", false, "http://localhost:4317/acme"),
+            ("localhost:4317/acme", true, "https://localhost:4317/acme"),
+            (
+                "http://localhost:4317/acme",
+                true,
+                "http://localhost:4317/acme",
+            ),
+            (
+                "https://localhost:4317/acme",
+                false,
+                "https://localhost:4317/acme",
+            ),
+        ] {
+            let parsed = parse_rendered_grpc_uri(rendered, tls).unwrap();
+            let origin = grpc_origin(&parsed, tls).unwrap();
+            assert_eq!(origin, expected);
+        }
     }
 
     #[test]
