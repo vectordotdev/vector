@@ -177,6 +177,26 @@ fn apply_trace_id_high(
     }
 }
 
+pub(super) fn apply_sampling_mechanism(
+    span: &mut dd_proto::Span,
+    mechanism: Option<u32>,
+    reporter: &mut impl TraceConversionReporter,
+) {
+    const KEY: &str = "_dd.p.dm";
+    if span.meta.contains_key(KEY)
+        || span.metrics.contains_key(KEY)
+        || span.meta_struct.contains_key(KEY)
+    {
+        reporter.report(TraceConversionIssue::AttributeCollision { key: KEY });
+        span.meta.remove(KEY);
+        span.metrics.remove(KEY);
+        span.meta_struct.remove(KEY);
+    }
+    if let Some(mechanism) = mechanism {
+        span.meta.insert(KEY.to_owned(), format!("-{mechanism}"));
+    }
+}
+
 fn apply_span_kind(
     meta: &mut BTreeMap<String, String>,
     metrics: &mut BTreeMap<String, f64>,

@@ -2,13 +2,17 @@
 //!
 //! Service partitions of one trace re-coalesce. A later event whose service is already
 //! in that chunk starts another chunk: ingress emits one event per `(trace_id, service)`,
-//! so a repeated service is a distinct source chunk. A new service joins the earliest
-//! matching chunk that does not yet contain it.
+//! so a repeated service is a distinct source chunk. Events with a Datadog source-chunk
+//! id join only that chunk. Events without one join the earliest matching chunk that
+//! does not yet contain the service.
 
 use std::collections::{BTreeMap, HashSet};
 
 use super::{
-    dd_proto, keys, keys::TRACER_ATTRIBUTE_KEYS, span::encode_span, string::dd_value_to_string,
+    dd_proto, keys,
+    keys::TRACER_ATTRIBUTE_KEYS,
+    span::{apply_sampling_mechanism, encode_span},
+    string::dd_value_to_string,
 };
 use crate::event::typed_trace::{
     AttrValue, Attributes, SamplingPriority, TraceConversionIssue, TraceConversionReporter,
@@ -78,6 +82,8 @@ pub(crate) struct ChunkGroup {
     pub dropped: bool,
     /// Normalized chunk tags.
     pub tags: BTreeMap<String, String>,
+    /// Datadog `_dd.p.dm` magnitude. `None` writes no tag.
+    sampling_mechanism: Option<u32>,
     /// Indexes into the enclosing [`AgentGroup::events`], in concatenation order.
     pub event_indexes: Vec<usize>,
     /// Wire spans in re-coalesced order.
@@ -235,6 +241,7 @@ impl ChunkGroup {
         let origin = key.origin.clone().unwrap_or_default();
         let dropped = key.dropped;
         let tags = key.tags.clone();
+        let sampling_mechanism = key.sampling_mechanism;
         Self {
             key: Some(key),
             services: HashSet::new(),
@@ -243,6 +250,7 @@ impl ChunkGroup {
             origin,
             dropped,
             tags,
+            sampling_mechanism,
             event_indexes: Vec::new(),
             spans: Vec::new(),
         }
@@ -281,13 +289,10 @@ impl ChunkGroup {
         reporter: &mut impl TraceConversionReporter,
     ) {
         for span in event.spans() {
-            self.spans.push(encode_span(
-                event.trace_id(),
-                service,
-                event.resource(),
-                span,
-                reporter,
-            ));
+            let mut encoded =
+                encode_span(event.trace_id(), service, event.resource(), span, reporter);
+            apply_sampling_mechanism(&mut encoded, self.sampling_mechanism, reporter);
+            self.spans.push(encoded);
         }
     }
 
@@ -341,6 +346,7 @@ struct ChunkKey {
     /// `Some` joins only events from that Datadog source chunk. `None` keeps the
     /// context-only join used by events that have no source-chunk id.
     source_chunk_id: Option<u64>,
+    sampling_mechanism: Option<u32>,
 }
 
 fn agent_parts(
@@ -391,6 +397,11 @@ fn tracer_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -
 
 fn chunk_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -> ChunkKey {
     let chunk = event.datadog().chunk();
+    let mut tags = chunk
+        .map(|chunk| normalize_tags(&chunk.tags, reporter))
+        .unwrap_or_default();
+    let sampling_mechanism = chunk.and_then(|chunk| chunk.sampling_mechanism);
+    write_sampling_mechanism(&mut tags, sampling_mechanism, reporter);
     ChunkKey {
         priority: chunk
             .and_then(|chunk| chunk.priority)
@@ -398,11 +409,27 @@ fn chunk_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) ->
             .to_i32(),
         origin: chunk.and_then(|chunk| chunk.origin.clone()),
         dropped: chunk.is_some_and(|chunk| chunk.dropped),
-        tags: chunk
-            .map(|chunk| normalize_tags(&chunk.tags, reporter))
-            .unwrap_or_default(),
+        tags,
         trace_id: event.trace_id(),
         source_chunk_id: event.datadog().source_chunk_id(),
+        sampling_mechanism,
+    }
+}
+
+const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
+
+fn write_sampling_mechanism(
+    tags: &mut BTreeMap<String, String>,
+    mechanism: Option<u32>,
+    reporter: &mut impl TraceConversionReporter,
+) {
+    if tags.remove(SAMPLING_MECHANISM_TAG).is_some() {
+        reporter.report(TraceConversionIssue::AttributeCollision {
+            key: SAMPLING_MECHANISM_TAG,
+        });
+    }
+    if let Some(mechanism) = mechanism {
+        tags.insert(SAMPLING_MECHANISM_TAG.to_owned(), format!("-{mechanism}"));
     }
 }
 
@@ -529,6 +556,30 @@ mod tests {
         assert_eq!(chunks[0].trace_id.get(), 1);
         assert_eq!(span_ids(&chunks[1]), vec![2]);
         assert_eq!(chunks[1].trace_id.get(), 2);
+    }
+
+    #[test]
+    fn sampling_mechanism_splits_chunks_and_writes_the_tag() {
+        let mut decided = event(1, Some("a"), vec![span(1, "a")]);
+        decided.datadog_mut().set_chunk(Some(DatadogChunkContext {
+            sampling_mechanism: Some(3),
+            ..DatadogChunkContext::default()
+        }));
+        let (groups, issues) = group(vec![event(1, Some("b"), vec![span(2, "b")]), decided]);
+        let payload = groups[0].encode();
+        let chunks = &payload.tracer_payloads[0].chunks;
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].tags.get("_dd.p.dm").is_none());
+        assert!(chunks[0].spans[0].meta.get("_dd.p.dm").is_none());
+        assert_eq!(
+            chunks[1].tags.get("_dd.p.dm").map(String::as_str),
+            Some("-3")
+        );
+        assert_eq!(
+            chunks[1].spans[0].meta.get("_dd.p.dm").map(String::as_str),
+            Some("-3")
+        );
+        assert_eq!(issues.unexpected.len(), 0);
     }
 
     #[test]

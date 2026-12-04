@@ -389,6 +389,24 @@ fn chunk_context(map: &ObjectMap) -> DatadogChunkContext {
         )
     });
 
+    let mut tags = string_map_attributes(map.get("tags"));
+    let sampling_mechanism = tags.remove("_dd.p.dm").and_then(|value| {
+        let parsed = match &value {
+            AttrValue::String(text) => parse_sampling_mechanism(text),
+            AttrValue::Null
+            | AttrValue::Bool(_)
+            | AttrValue::Integer(_)
+            | AttrValue::Float(_)
+            | AttrValue::Bytes(_)
+            | AttrValue::Array(_)
+            | AttrValue::Map(_) => None,
+        };
+        parsed.or_else(|| {
+            tags.insert("_dd.p.dm", value);
+            None
+        })
+    });
+
     DatadogChunkContext {
         priority,
         origin: string_field(map, "origin"),
@@ -396,10 +414,13 @@ fn chunk_context(map: &ObjectMap) -> DatadogChunkContext {
             .get("dropped")
             .and_then(Value::as_boolean)
             .unwrap_or(false),
-        // The legacy chunk map has no sampler decision. Span meta may still carry `_dd.p.dm`.
-        sampling_mechanism: None,
-        tags: string_map_attributes(map.get("tags")),
+        sampling_mechanism,
+        tags,
     }
+}
+
+fn parse_sampling_mechanism(text: &str) -> Option<u32> {
+    text.strip_prefix('-').unwrap_or(text).parse().ok()
 }
 
 fn merge_meta_metrics(meta: &ObjectMap, metrics: Option<&Value>) -> (Attributes, DroppedCount) {
@@ -674,6 +695,20 @@ mod tests {
         let legacy = from_datadog_chunk(Vec::new());
         let typed = legacy_to_typed(&legacy).unwrap();
         assert_eq!(typed, Vec::new());
+    }
+
+    #[test]
+    fn chunk_tag_sampling_mechanism_is_lifted() {
+        let mut legacy = from_datadog_chunk(vec![datadog_span("api", 1, 10, "root")]);
+        object_mut(legacy.value_mut()).insert(
+            "tags".into(),
+            Value::Object(ObjectMap::from([("_dd.p.dm".into(), Value::from("-3"))])),
+        );
+
+        let typed = legacy_to_typed(&legacy).unwrap();
+        let chunk = typed[0].datadog().chunk().expect("chunk");
+        assert_eq!(chunk.sampling_mechanism, Some(3));
+        assert!(chunk.tags.get("_dd.p.dm").is_none());
     }
 
     #[test]
