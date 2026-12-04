@@ -3,4 +3,4 @@ compression for requests and responses. Set `protocol: grpc` and `uri` to your O
 endpoint, such as `http://localhost:4317`. Vector converts native logs and metrics to OTLP
 for export over gRPC. Use OTLP/HTTP for traces.
 
-authors: thomasqueirozb sakateka
+authors: thomasqueirozb sakateka pront
