@@ -2019,6 +2019,10 @@ where
         } else {
             PrefixWanted::No
         };
+        let discovery_start_paths = fp_map
+            .all_values()
+            .map(|watcher| (watcher.generation(), watcher.path.clone()))
+            .collect::<HashMap<_, _>>();
         for path in self.paths_provider.paths() {
             let has_retired_identities = fp_map.has_retired_identities();
             let (outcome, fingerprint_identity) = if has_retired_identities {
@@ -2149,7 +2153,14 @@ where
                 && let Some(old_key) = existing_key
             {
                 let watcher = fp_map.get_mut(&old_key).expect("indexed path exists");
-                let copied_fingerprint = watcher.path != path
+                let reader_path_is_unrelocated =
+                    discovery_start_paths.get(&watcher.generation()) == Some(&watcher.path);
+                let original_inode_still_at_reader_path = watcher.path != path
+                    && reader_path_is_unrelocated
+                    && watcher
+                        .candidate_has_tracked_identity(watcher.path.clone())
+                        .await;
+                let copied_fingerprint = original_inode_still_at_reader_path
                     && outcome.fingerprint() == Some(old_key)
                     && !self.ignore_checkpoints;
                 let saved_position = if copied_fingerprint {
@@ -7191,6 +7202,117 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn archive_first_rotation_restarts_a_same_fingerprint_replacement_at_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&current, b"header\narchive-tail\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[archive.clone(), current.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let old_generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), old_generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_batch, 1, |_| {})
+            .await
+            .unwrap();
+        let first_end = first_batch.last().unwrap().end_offset;
+        checkpoints.record_read(old_generation, watcher.get_file_position(), Some(first_end));
+        checkpoints.acknowledge_reader(old_generation, first_end);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::rename(&current, &archive).unwrap();
+        std::fs::write(&current, b"header\nreplacement\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&current)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let replacement = readers
+            .get(&file_id)
+            .expect("the fingerprint remains tracked");
+        assert_eq!(replacement.path, current);
+        assert_eq!(
+            replacement.get_file_position(),
+            0,
+            "the replacement must start at zero after the old reader moves to its archive"
+        );
+
+        let mut lines = Vec::new();
+        let mut replacement_lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            checkpoints.record_read(
+                watcher.generation(),
+                watcher.get_file_position(),
+                batch.last().map(|line| line.end_offset),
+            );
+            for line in &batch {
+                checkpoints.acknowledge_reader(line.generation, line.end_offset);
+                if Path::new(&line.filename) == current {
+                    replacement_lines.push(line.text.clone());
+                }
+            }
+            lines.extend(batch);
+        }
+        assert_eq!(
+            replacement_lines,
+            vec![
+                Bytes::from_static(b"header"),
+                Bytes::from_static(b"replacement")
+            ],
+            "the same-fingerprint replacement must emit from its first record"
+        );
+        assert!(lines.iter().any(|line| line.text == b"archive-tail"[..]));
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The handoff scenario keeps setup, discovery and assertions together."
+    )]
     #[tokio::test]
     async fn targeted_pass_defers_a_vanished_active_path_to_the_full_pass() {
         // Regression test for a bug found in review (and explicitly noted as untested): a queued
