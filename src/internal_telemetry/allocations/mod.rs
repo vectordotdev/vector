@@ -2,6 +2,7 @@
 
 mod allocator;
 use std::{
+    cell::Cell,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -46,6 +47,10 @@ pub static REPORTING_INTERVAL_MS: AtomicU64 = AtomicU64::new(5000);
 /// A registry for tracking each thread's group memory statistics.
 static THREAD_LOCAL_REFS: Mutex<Vec<&'static GroupMemStatsStorage>> = Mutex::new(Vec::new());
 
+/// Storages released by exited threads. They stay in [`THREAD_LOCAL_REFS`], so undrained counts
+/// are still reported.
+static FREE_STATS: Mutex<Vec<&'static GroupMemStatsStorage>> = Mutex::new(Vec::new());
+
 /// Group memory statistics per thread.
 struct GroupMemStats {
     stats: &'static GroupMemStatsStorage,
@@ -54,7 +59,13 @@ struct GroupMemStats {
 impl GroupMemStats {
     /// Allocates a [`GroupMemStatsStorage`], and updates the global [`THREAD_LOCAL_REFS`] registry
     /// with a reference to this newly allocated memory.
+    ///
+    /// Reuses a storage released by an exited thread instead, if one is available.
     pub(crate) fn new() -> Self {
+        if let Some(stats) = FREE_STATS.lock().unwrap().pop() {
+            _ = STATS_RELEASE.try_with(|release| release.0.set(Some(stats)));
+            return GroupMemStats { stats };
+        }
         let mut mutex = THREAD_LOCAL_REFS.lock().unwrap();
         let stats_ref: &'static GroupMemStatsStorage = Box::leak(Box::new(GroupMemStatsStorage {
             allocations: arr![AtomicU64::new(0) ; 256],
@@ -62,12 +73,30 @@ impl GroupMemStats {
         }));
         let group_mem_stats = GroupMemStats { stats: stats_ref };
         mutex.push(stats_ref);
+        _ = STATS_RELEASE.try_with(|release| release.0.set(Some(stats_ref)));
         group_mem_stats
+    }
+}
+
+/// Returns this thread's storage to [`FREE_STATS`] when the thread exits.
+///
+/// This is kept separate from [`GroupMemStats`], which must not implement `Drop`: a destructor
+/// would make `GROUP_MEM_STATS` inaccessible to (de)allocations made by later thread-local
+/// destructors. Those keep writing to the released storage, which is safe because the counters
+/// are atomic and only ever summed.
+struct StatsRelease(Cell<Option<&'static GroupMemStatsStorage>>);
+
+impl Drop for StatsRelease {
+    fn drop(&mut self) {
+        if let Some(stats) = self.0.take() {
+            FREE_STATS.lock().unwrap().push(stats);
+        }
     }
 }
 
 thread_local! {
     static GROUP_MEM_STATS: GroupMemStats = GroupMemStats::new();
+    static STATS_RELEASE: StatsRelease = const { StatsRelease(Cell::new(None)) };
 }
 
 struct GroupInfo {
@@ -237,6 +266,56 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn deallocation_during_thread_teardown_is_counted() {
+        struct LateFree(AllocationGroupId);
+        impl Drop for LateFree {
+            fn drop(&mut self) {
+                MainTracer.trace_deallocation(7, self.0);
+            }
+        }
+        thread_local! {
+            static LATE_FREE: Cell<Option<LateFree>> = const { Cell::new(None) };
+        }
+
+        let group = AllocationGroupId::register().unwrap();
+        thread::spawn(move || {
+            // Registered before `STATS_RELEASE`, so this runs after the storage is released.
+            LATE_FREE.with(|late| late.set(Some(LateFree(group))));
+            MainTracer.trace_allocation(7, group);
+        })
+        .join()
+        .unwrap();
+
+        let deallocated: u64 = THREAD_LOCAL_REFS
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|stats| stats.deallocations[group.as_raw() as usize].load(Ordering::Relaxed))
+            .sum();
+        assert_eq!(deallocated, 7);
+    }
+
+    #[test]
+    fn exited_thread_storage_is_reused() {
+        const THREADS: usize = 100;
+        let registered = || THREAD_LOCAL_REFS.lock().unwrap().len();
+
+        let before = registered();
+        for _ in 0..THREADS {
+            thread::spawn(|| MainTracer.trace_allocation(1, AllocationGroupId::ROOT))
+                .join()
+                .unwrap();
+        }
+        let grown = registered() - before;
+
+        // Each thread should reuse the previous one's storage; slack covers concurrent tests.
+        assert!(
+            grown <= 3,
+            "{THREADS} sequential threads registered {grown} new storages"
+        );
+    }
 
     #[test]
     fn reports_thread_totals_and_drains_each_interval() {
