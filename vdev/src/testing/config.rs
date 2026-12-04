@@ -192,6 +192,8 @@ pub enum LifecycleStep {
     Stop(StopGroup),
     /// Run a compose service, usually kept out of `up` with a profile, to completion.
     Run(RunService),
+    /// Run a host command directly, without a shell.
+    Exec(Exec),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -227,6 +229,14 @@ pub struct RunService {
     pub timeout_secs: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Exec {
+    /// Executable followed by arguments, supporting environment placeholders.
+    pub command: Vec<String>,
+    pub timeout_secs: u64,
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -234,11 +244,16 @@ const fn default_true() -> bool {
 impl LifecycleConfig {
     fn validate(&self) -> Result<()> {
         for step in &self.before_validation {
-            if let LifecycleStep::Stop(group) = step
-                && group.services.is_empty()
-                && group.labels.is_empty()
-            {
-                bail!("a `stop` step must list `services` or `labels`");
+            match step {
+                LifecycleStep::Stop(group)
+                    if group.services.is_empty() && group.labels.is_empty() =>
+                {
+                    bail!("a `stop` step must list `services` or `labels`");
+                }
+                LifecycleStep::Exec(exec) if exec.command.first().is_none_or(String::is_empty) => {
+                    bail!("an `exec` step must list a non-empty executable in `command`");
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -392,7 +407,10 @@ mod tests {
                   services: [vector]
                   timeout_secs: 90
                   reject_log_messages: [Failed to gracefully shut down in time]
-              - run: {service: drain-check, timeout_secs: 180}
+              - run: {service: finalizer, timeout_secs: 180}
+              - exec:
+                  command: ['${VDEV_BIN}', version]
+                  timeout_secs: 10
         "})
         .unwrap();
         assert_eq!(
@@ -418,8 +436,12 @@ mod tests {
                     reject_log_messages: vec!["Failed to gracefully shut down in time".into()],
                 }),
                 LifecycleStep::Run(RunService {
-                    service: "drain-check".into(),
+                    service: "finalizer".into(),
                     timeout_secs: 180,
+                }),
+                LifecycleStep::Exec(Exec {
+                    command: vec!["${VDEV_BIN}".into(), "version".into()],
+                    timeout_secs: 10,
                 }),
             ]
         );
@@ -443,6 +465,19 @@ mod tests {
             (
                 "before_validation: [{run: {service: a, timeout_secs: 1, extra: 1}}]",
                 "unknown field",
+            ),
+            ("before_validation: [{exec: {timeout_secs: 1}}]", "command"),
+            (
+                "before_validation: [{exec: {command: [echo], timeout_secs: 1, extra: 1}}]",
+                "unknown field",
+            ),
+            (
+                "before_validation: [{exec: {command: [], timeout_secs: 1}}]",
+                "non-empty executable",
+            ),
+            (
+                "before_validation: [{exec: {command: [''], timeout_secs: 1}}]",
+                "non-empty executable",
             ),
         ] {
             let error = format!("{:#}", lifecycle(yaml).unwrap_err());

@@ -43,6 +43,13 @@ to run against an environment whose lifecycle did not complete. Each step is a s
   `require_success: false`), or any of the rejected log messages.
 - `run: {service, timeout_secs}`: run a compose service, usually kept out of `up` with
   `profiles`, to a successful exit.
+- `exec: {command: [executable, arg, ...], timeout_secs}`: run a host command to a successful
+  exit, without a shell, from the test's `config` directory. The command inherits the suite's
+  environment, plus `VDEV_COMPOSE_PROJECT` (the current Compose project) and `VDEV_BIN` (the
+  running vdev executable, not whichever version is on `PATH`). Each argument supports
+  environment placeholders such as `${CONFIG_INGRESS_EXPORTER}` and `${VDEV_BIN}`.
+  A non-zero exit, spawn error, or timeout fails the lifecycle; on timeout, vdev kills and
+  reaps the direct child process.
 
 See [datadog-traces](datadog-traces/config/test.yaml) and
 [opentelemetry-traces-multiservice](opentelemetry-traces-multiservice/config/test.yaml).

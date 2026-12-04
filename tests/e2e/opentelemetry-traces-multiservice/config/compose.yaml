@@ -794,17 +794,6 @@ services:
         condition: service_healthy
     volumes:
       - "../data/vector.yaml:/etc/vector/vector.yaml:ro"
-  # Run by vdev's lifecycle after Vector stops; profiles keep `up` from starting it.
-  drain-check:
-    # Reuse the demo's pinned Python runtime without starting Locust.
-    image: ghcr.io/open-telemetry/demo:3.1.0-load-generator
-    profiles: [lifecycle]
-    entrypoint: ["python", "/usr/src/app/drain_check.py"]
-    environment:
-      - CONFIG_INGRESS_EXPORTER=${CONFIG_INGRESS_EXPORTER}
-    volumes:
-      - "../data/drain_check.py:/usr/src/app/drain_check.py:ro"
-      - opentelemetry_traces_multiservice_evidence:/output/opentelemetry-traces-multiservice
   # Stays running after the lifecycle stops every other service, so vdev still sees the
   # environment as up and `vdev e2e test` can be rerun against the captures.
   demo-ready:

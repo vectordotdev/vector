@@ -4,7 +4,8 @@
 use std::{
     collections::BTreeSet,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -16,10 +17,10 @@ use super::Compose;
 use crate::{
     app::{self, CommandExt as _},
     testing::{
-        config::{LifecycleStep, RunService, StopGroup, WaitForSuccess},
-        docker::docker_command,
+        config::{Exec, LifecycleStep, RunService, StopGroup, WaitForSuccess},
+        docker::{compose_containers, docker_command},
     },
-    utils::environment::{Environment, extract_present},
+    utils::environment::{Environment, extract_present, resolve_placeholders},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -58,6 +59,7 @@ pub(super) fn run(
             }
             LifecycleStep::Stop(group) => steps_runner.stop(group),
             LifecycleStep::Run(service) => steps_runner.run_service(service),
+            LifecycleStep::Exec(exec) => steps_runner.exec(exec),
         }
         .with_context(|| format!("lifecycle step {} ({}) failed", index + 1, describe(step)))?;
     }
@@ -79,6 +81,7 @@ fn describe(step: &LifecycleStep) -> String {
             format!("stop {}", targets.cloned().collect::<Vec<_>>().join(", "))
         }
         LifecycleStep::Run(service) => format!("run {}", service.service),
+        LifecycleStep::Exec(exec) => format!("exec {}", exec.command.join(" ")),
     }
 }
 
@@ -126,17 +129,8 @@ impl Steps<'_> {
         command
     }
 
-    /// This project's containers with `label`, excluding `compose run` one-offs.
     fn containers(&self, label: &str) -> Result<Vec<String>> {
-        let output = docker_command(["ps", "--all", "--quiet"])
-            .args([
-                "--filter",
-                &format!("label=com.docker.compose.project={}", self.project_name),
-            ])
-            .args(["--filter", "label=com.docker.compose.oneoff=False"])
-            .args(["--filter", &format!("label={label}")])
-            .check_output()?;
-        Ok(output.split_whitespace().map(str::to_owned).collect())
+        compose_containers(self.project_name, label)
     }
 
     fn inspect(container: &str) -> Result<(String, ContainerState)> {
@@ -229,37 +223,189 @@ impl Steps<'_> {
         }
     }
 
+    fn exec(&self, exec: &Exec) -> Result<()> {
+        let mut command = exec_command(
+            exec,
+            self.environment,
+            self.project_name,
+            &self.compose.test_dir,
+        )?;
+        run_command(&mut command, exec.timeout_secs)
+    }
+
     fn run_service(&self, service: &RunService) -> Result<()> {
-        let mut child = self
-            .compose_command()
-            .args(["run", "--rm", "--no-deps", &service.service])
-            .spawn()
-            .with_context(|| format!("failed to run {}", service.service))?;
-        let deadline = Instant::now() + Duration::from_secs(service.timeout_secs);
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if status.success() {
-                    return Ok(());
-                }
-                bail!("{} exited with {status}", service.service);
+        run_command(
+            self.compose_command()
+                .args(["run", "--rm", "--no-deps", &service.service]),
+            service.timeout_secs,
+        )
+    }
+}
+
+fn exec_command(
+    exec: &Exec,
+    environment: &Environment,
+    project: &str,
+    directory: &Path,
+) -> Result<Command> {
+    let mut environment = environment.clone();
+    let executable = std::env::current_exe()?;
+    environment.insert(
+        "VDEV_BIN".into(),
+        Some(
+            executable
+                .to_str()
+                .context("vdev executable path is not UTF-8")?
+                .to_owned(),
+        ),
+    );
+    environment.insert("VDEV_COMPOSE_PROJECT".into(), Some(project.to_owned()));
+    let (program, args) = exec
+        .command
+        .split_first()
+        .context("exec command is empty")?;
+    let mut command = Command::new(resolve_placeholders(program, &environment));
+    command
+        .args(
+            args.iter()
+                .map(|arg| resolve_placeholders(arg, &environment)),
+        )
+        .envs(extract_present(&environment))
+        .current_dir(directory);
+    Ok(command)
+}
+
+fn run_command(command: &mut Command, timeout_secs: u64) -> Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to run {program}"))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
             }
-            if Instant::now() >= deadline {
-                // Compose `down` removes the run container during cleanup.
-                child.kill().ok();
-                bail!(
-                    "{} did not finish within {}s",
-                    service.service,
-                    service.timeout_secs
-                );
-            }
-            thread::sleep(POLL_INTERVAL);
+            bail!("{program} exited with {status}");
         }
+        if Instant::now() >= deadline {
+            // Reap the direct child too; Compose `down` handles one-off containers during cleanup.
+            child
+                .kill()
+                .with_context(|| format!("failed to kill {program} after timeout"))?;
+            child.wait()?;
+            bail!("{program} did not finish within {timeout_secs}s");
+        }
+        thread::sleep(POLL_INTERVAL);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_command(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "testing::integration::lifecycle::tests::command_fixture",
+                "--nocapture",
+            ])
+            .env("VDEV_EXEC_FIXTURE_MODE", mode);
+        command
+    }
+
+    #[test]
+    fn command_fixture() {
+        match std::env::var("VDEV_EXEC_FIXTURE_MODE").as_deref() {
+            Ok("fail") => std::process::exit(7),
+            Ok("sleep") => thread::sleep(Duration::from_secs(10)),
+            Ok("write") => {
+                let output = std::env::var("VDEV_EXEC_FIXTURE_OUTPUT").unwrap();
+                let context = serde_json::json!({
+                    "project": std::env::var("VDEV_COMPOSE_PROJECT").unwrap(),
+                    "binary": std::env::var("VDEV_BIN").unwrap(),
+                    "matrix": std::env::var("CONFIG_CHECK").unwrap(),
+                    "directory": std::env::current_dir().unwrap(),
+                });
+                fs::write(output, context.to_string()).unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn exec_preserves_arguments_and_passes_context() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("context.json");
+        let environment = Environment::from([
+            ("CONFIG_CHECK".into(), Some("selected-case".into())),
+            (
+                "CONFIG_LITERAL".into(),
+                Some("literal $CONFIG_CHECK".into()),
+            ),
+            ("VDEV_EXEC_FIXTURE_MODE".into(), Some("write".into())),
+            (
+                "VDEV_EXEC_FIXTURE_OUTPUT".into(),
+                Some(output.to_str().unwrap().into()),
+            ),
+        ]);
+        let mut exec = Exec {
+            command: vec![
+                "${VDEV_BIN}".into(),
+                "${CONFIG_CHECK}".into(),
+                "${CONFIG_LITERAL}".into(),
+                "argument with spaces; $(exit 1)".into(),
+            ],
+            timeout_secs: 5,
+        };
+        let command =
+            exec_command(&exec, &environment, "fixture-project", directory.path()).unwrap();
+        assert_eq!(command.get_program(), std::env::current_exe().unwrap());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "selected-case",
+                "literal $CONFIG_CHECK",
+                "argument with spaces; $(exit 1)"
+            ]
+        );
+        exec.command = vec![
+            "${VDEV_BIN}".into(),
+            "--exact".into(),
+            "testing::integration::lifecycle::tests::command_fixture".into(),
+            "--nocapture".into(),
+        ];
+        let mut command =
+            exec_command(&exec, &environment, "fixture-project", directory.path()).unwrap();
+        run_command(&mut command, exec.timeout_secs).unwrap();
+        let context: serde_json::Value =
+            serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(context["project"], "fixture-project");
+        assert_eq!(context["matrix"], "selected-case");
+        assert_eq!(
+            context["binary"],
+            std::env::current_exe().unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            context["directory"],
+            directory.path().canonicalize().unwrap().to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn commands_fail_on_exit_spawn_error_and_timeout() {
+        let error = run_command(&mut fixture_command("fail"), 5).unwrap_err();
+        assert!(error.to_string().contains("exited with"));
+        assert!(error.to_string().contains('7'));
+        let error = run_command(&mut fixture_command("sleep"), 0).unwrap_err();
+        assert!(error.to_string().contains("did not finish within 0s"));
+        let directory = tempfile::tempdir().unwrap();
+        let error =
+            run_command(&mut Command::new(directory.path().join("missing")), 5).unwrap_err();
+        assert!(error.to_string().contains("failed to run"));
+    }
 
     fn state(status: &str, exit_code: i64, oom_killed: bool) -> ContainerState {
         ContainerState {
