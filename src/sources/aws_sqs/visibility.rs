@@ -10,6 +10,9 @@ use crate::internal_events::SqsVisibilityRenewalError;
 const MAX_RECEIPT_LIFETIME: Duration = Duration::from_hours(12);
 // Leave room for the request to reach AWS near the lifetime limit.
 const DEADLINE_MARGIN: Duration = Duration::from_secs(10);
+const MAX_REQUEST_DURATION: Duration = Duration::from_secs(5);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MIN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub(super) struct VisibilityRenewal(JoinHandle<()>);
@@ -28,6 +31,7 @@ impl VisibilityRenewal {
         visibility_secs: u32,
         received_at: Instant,
     ) -> Self {
+        let receipt_count = receipts.len();
         Self(crate::spawn_in_current_span(renew_until_finalized(
             visibility_secs,
             received_at,
@@ -57,6 +61,13 @@ impl VisibilityRenewal {
                                     code: failure.code(),
                                 });
                             }
+                            let complete = response.successful().len() == receipt_count;
+                            if !complete && response.failed().is_empty() {
+                                emit(SqsVisibilityRenewalError {
+                                    code: "IncompleteBatchResponse",
+                                });
+                            }
+                            complete && response.failed().is_empty()
                         }
                         Err(error) => {
                             let code = error
@@ -64,6 +75,7 @@ impl VisibilityRenewal {
                                 .and_then(|error| error.meta().code())
                                 .unwrap_or("TransportError");
                             emit(SqsVisibilityRenewalError { code });
+                            false
                         }
                     }
                 }
@@ -83,29 +95,54 @@ fn renewal_seconds(configured: u32, received_at: Instant, now: Instant) -> Optio
 async fn renew_until_finalized<F, Fut>(visibility_secs: u32, received_at: Instant, mut renew: F)
 where
     F: FnMut(u32) -> Fut,
-    Fut: Future<Output = ()>,
+    Fut: Future<Output = bool>,
 {
-    let period = Duration::from_secs(u64::from(visibility_secs)) / 2;
-    let mut next = received_at + period;
+    let window = Duration::from_secs(u64::from(visibility_secs));
+    let mut lease_until = received_at + window;
+    let mut next = received_at + window / 2;
     loop {
         tokio::time::sleep_until(next).await;
-        let Some(seconds) = renewal_seconds(visibility_secs, received_at, Instant::now()) else {
+        let requested_at = Instant::now();
+        let Some(seconds) = renewal_seconds(visibility_secs, received_at, requested_at) else {
             emit(SqsVisibilityRenewalError {
                 code: "ReceiptLifetimeExceeded",
             });
             return;
         };
-        // Do not let slow SDK retries consume the entire remaining lease.
-        let interval = period.min(Duration::from_secs(u64::from(seconds)) / 2);
-        if tokio::time::timeout(interval.min(Duration::from_secs(10)) / 2, renew(seconds))
-            .await
-            .is_err()
-        {
+        // Leave time for another attempt within the last confirmed lease. If that
+        // lease is already exhausted, keep trying with a bounded request budget.
+        let remaining = lease_until.saturating_duration_since(requested_at);
+        let budget = if remaining > MIN_RETRY_DELAY {
+            remaining / 2
+        } else {
+            window / 4
+        }
+        .min(MAX_REQUEST_DURATION);
+        let renewed = if let Ok(renewed) = tokio::time::timeout(budget, renew(seconds)).await {
+            renewed
+        } else {
             emit(SqsVisibilityRenewalError {
                 code: "RequestTimeout",
             });
+            false
+        };
+        let now = Instant::now();
+        if renewed {
+            // Conservatively measure from request start, not response completion.
+            // Partial success does not advance this batch-wide lower bound: retry
+            // the whole batch so failed entries retain the earlier deadline.
+            lease_until = requested_at + Duration::from_secs(u64::from(seconds));
+            next = now + lease_until.saturating_duration_since(now) / 2;
+        } else {
+            let remaining = lease_until.saturating_duration_since(now);
+            let delay = if remaining > MIN_RETRY_DELAY {
+                (remaining / 4).clamp(MIN_RETRY_DELAY, MAX_RETRY_DELAY)
+            } else {
+                // Avoid a tight retry loop once the confirmed lease is exhausted.
+                MAX_RETRY_DELAY
+            };
+            next = now + delay;
         }
-        next = Instant::now() + interval;
     }
 }
 
@@ -143,7 +180,7 @@ mod tests {
             Instant::now(),
             move |seconds| {
                 observed.lock().unwrap().push(seconds);
-                std::future::ready(())
+                std::future::ready(true)
             },
         )));
         tokio::task::yield_now().await;
@@ -165,7 +202,7 @@ mod tests {
         let received_at = Instant::now() - Duration::from_secs(43189);
         renew_until_finalized(2, received_at, move |seconds| {
             observed.lock().unwrap().push(seconds);
-            std::future::ready(())
+            std::future::ready(true)
         })
         .await;
         assert_eq!(*calls.lock().unwrap(), vec![1]);
@@ -180,7 +217,7 @@ mod tests {
             Instant::now(),
             move |_| {
                 *observed.lock().unwrap() += 1;
-                std::future::pending::<()>()
+                std::future::pending::<bool>()
             },
         )));
         tokio::task::yield_now().await;
@@ -189,6 +226,71 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(*calls.lock().unwrap() >= 2);
+        drop(guard);
+    }
+
+    #[rstest::rstest]
+    #[case::immediate_failure(Some(Duration::ZERO))]
+    #[case::delayed_failure(Some(Duration::from_secs(2)))]
+    #[case::request_timeout(None)]
+    #[tokio::test(start_paused = true)]
+    async fn retries_before_the_last_confirmed_lease_expires(
+        #[case] fail_after: Option<Duration>,
+        #[values(1, 2)] fail_on: usize,
+    ) {
+        let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let mut count = 0;
+        let guard = VisibilityRenewal(tokio::spawn(renew_until_finalized(
+            30,
+            Instant::now(),
+            move |_| {
+                count += 1;
+                attempts.send((count, Instant::now())).unwrap();
+                let fail = count == fail_on;
+                async move {
+                    if fail {
+                        if let Some(delay) = fail_after {
+                            tokio::time::sleep(delay).await;
+                            false
+                        } else {
+                            std::future::pending().await
+                        }
+                    } else {
+                        true
+                    }
+                }
+            },
+        )));
+        let failed_at = loop {
+            let (attempt, at) = observed.recv().await.unwrap();
+            if attempt == fail_on {
+                break at;
+            }
+        };
+        // The failure occurs halfway through either the initial lease or a
+        // successfully renewed lease. It must not move that lease's deadline.
+        let (_, retried_at) = observed.recv().await.unwrap();
+        assert!(retried_at > failed_at);
+        assert!(retried_at < failed_at + Duration::from_secs(15));
+        let (_, normal_at) = observed.recv().await.unwrap();
+        assert_eq!(normal_at - retried_at, Duration::from_secs(15));
+        drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_failures_do_not_spin_after_lease_expiry() {
+        let calls = Arc::new(Mutex::new(0));
+        let observed = Arc::clone(&calls);
+        let guard = VisibilityRenewal(tokio::spawn(renew_until_finalized(
+            30,
+            Instant::now(),
+            move |_| {
+                *observed.lock().unwrap() += 1;
+                std::future::ready(false)
+            },
+        )));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!((2..100).contains(&*calls.lock().unwrap()));
         drop(guard);
     }
 }

@@ -532,6 +532,7 @@ mod tests {
         drop(first);
         stop.cancel();
         // Outlive the original one-second visibility window while shutdown is pending.
+        tokio::time::sleep(Duration::from_secs(2)).await;
         wait_for_calls(&server, "ChangeMessageVisibilityBatch", 3).await;
         assert!(futures::poll!(&mut done).is_pending());
         assert!(calls(&server, "DeleteMessageBatch").await.is_empty());
@@ -570,6 +571,73 @@ mod tests {
             calls(&server, "ChangeMessageVisibilityBatch").await.len(),
             stopped_count
         );
+    }
+
+    #[rstest::rstest]
+    #[case::request_failure(false)]
+    #[case::partial_batch_failure(true)]
+    #[tokio::test]
+    async fn retries_transient_renewal_failures_before_visibility_expires(
+        #[case] partial_failure: bool,
+    ) {
+        let server = queue(json!({"Successful": [{"Id": "0"}, {"Id": "1"}]})).await;
+        let failure = if partial_failure {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "Successful": [{"Id": "0"}],
+                "Failed": [{"Id": "1", "Code": "RequestThrottled", "SenderFault": false}]
+            }))
+        } else {
+            ResponseTemplate::new(503).set_body_json(json!({
+                "__type": "ServiceUnavailable", "message": "Retry this request"
+            }))
+        };
+        Mock::given(header(
+            "x-amz-target",
+            "AmazonSQS.ChangeMessageVisibilityBatch",
+        ))
+        .respond_with(failure)
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+        let (out, mut receiver) = SourceSender::new_test();
+        let (stop, shutdown, done) = ShutdownSignal::new_wired();
+        let mut cx = SourceContext::new_test(out, None);
+        cx.shutdown = shutdown;
+        cx.acknowledgements = true;
+        let mut config = renewal_config(&server);
+        config.visibility_timeout_secs = 4;
+        let task = tokio::spawn(config.build(cx).await.unwrap());
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            events.push(
+                tokio::time::timeout(Duration::from_secs(5), receiver.next())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        stop.cancel();
+        wait_for_calls(&server, "ChangeMessageVisibilityBatch", 1).await;
+        // The normal two-second cadence would let the original lease expire.
+        // Both HTTP errors and failed entries must take the faster retry path.
+        tokio::time::timeout(
+            Duration::from_millis(1500),
+            wait_for_calls(&server, "ChangeMessageVisibilityBatch", 2),
+        )
+        .await
+        .unwrap();
+        assert!(calls(&server, "DeleteMessageBatch").await.is_empty());
+        let requests = calls(&server, "ChangeMessageVisibilityBatch").await;
+        assert_eq!(requests[0].body, requests[1].body);
+        for event in events {
+            event.metadata().update_status(EventStatus::Delivered);
+        }
+        tokio::time::timeout(Duration::from_secs(2), done)
+            .await
+            .unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(calls(&server, "DeleteMessageBatch").await.len(), 1);
     }
 
     #[test]
