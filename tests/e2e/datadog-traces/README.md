@@ -23,7 +23,7 @@ flowchart TB
         input["fakeintake-agent<br/>input payloads"]
         output["fakeintake-vector<br/>output payloads"]
         coverage["Input must be rich enough<br/><br/>Every tracer, service and trace shape<br/>the test requires must appear"]
-        preservation["Every span record must come out<br/>with expected fields and multiplicity<br/><br/>Agent envelope, tracer metadata,<br/>chunk context and unchanged span"]
+        preservation["Every span record must come out<br/>with expected fields and multiplicity<br/><br/>Agent envelope, tracer metadata,<br/>chunk context and span, unchanged<br/>apart from _dd.p.tid normalization"]
     end
     input --> coverage
     input --> preservation
@@ -74,10 +74,13 @@ The [Rust test](../datadog/traces/mod.rs) verifies:
   payloads, multi-service chunks, several chunks in one tracer payload, error spans with
   `error.message`, `_dd.p.tid` (128-bit trace IDs), native span links and span events.
 - Preservation: flatten each span and its enclosing Agent, tracer and chunk fields into
-  a record, keyed by wire trace ID and span ID. Compare records as a multiset, retaining
-  duplicate counts while ignoring grouping and order. Spans remain byte-for-byte
-  unchanged; enclosing fields must match the input-only `expected_mapping` below.
-  Missing, extra, duplicate and changed records fail.
+  a record, keyed by full 128-bit trace ID and span ID. Compare records as a multiset,
+  retaining duplicate counts while ignoring grouping and order. Enclosing fields must
+  match the input-only `expected_mapping` below. Spans remain byte-for-byte unchanged,
+  apart from RFC 25329 `_dd.p.tid` normalization. A span with nonzero high trace ID bits
+  may carry the canonical lowercase 16-digit tag, including one inherited from a tagged
+  sibling in its chunk. Empty or all-zero tags are removed, and spans with an invalid tag
+  or ambiguous siblings are dropped. Missing, extra, duplicate and changed records fail.
 
 Results are written to the `datadog_traces_evidence` volume: `summary.md`,
 `coverage.json`, `differences.txt` and the decoded `input.txt` and `output.txt`. CI does
