@@ -34,6 +34,18 @@ pub enum PrometheusRemoteWriteAuth {
     #[cfg(feature = "aws-core")]
     /// Amazon Prometheus Service-specific authentication.
     Aws(crate::aws::AwsAuthentication),
+
+    /// OAuth 2.0 client credentials.
+    ///
+    /// Vector requests an access token from `token_endpoint`. Vector caches the access token and
+    /// refreshes it before it expires. Vector sends the access token as a bearer token. Set
+    /// `client_secret` to use the standard grant. Set `tls` with a client certificate to use mutual
+    /// TLS ([RFC 8705][rfc8705]).
+    ///
+    /// [rfc8705]: https://datatracker.ietf.org/doc/html/rfc8705
+    // `rename_all` alone turns `OAuth2` into `o_auth2`.
+    #[serde(rename = "oauth2")]
+    OAuth2(crate::http::OAuth2Config),
 }
 
 fn default_histogram_buckets() -> Vec<f64> {
