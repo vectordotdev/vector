@@ -95,7 +95,7 @@ impl ConfigLoader for ConfigBuilderLoader {
         let sources = match scope {
             ConfigScope::Root => map.get("sources").and_then(serde_json::Value::as_object),
             ConfigScope::Component(ComponentHint::Source) => Some(&map),
-            _ => None,
+            ConfigScope::Component(_) => None,
         };
         if let Some(sources) = sources {
             let errors: Vec<_> = sources

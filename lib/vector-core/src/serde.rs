@@ -88,7 +88,7 @@ impl<'de> Deserialize<'de> for AsciiChar {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
     use vector_config::{configurable_component, schema::generate_root_schema};
 
     use super::AsciiChar;
