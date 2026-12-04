@@ -124,8 +124,7 @@ fn convert_chunk(
     let Some(map) = legacy.value().as_object() else {
         return Vec::new();
     };
-    let span_mechanisms = span_sampling_mechanisms(map);
-    let incoming = incoming_spans(map, reporter);
+    let (incoming, span_mechanisms) = incoming_spans(map, reporter);
     let resolved = resolve_trace_ids(incoming, reporter);
     let groups = partition_first_seen(resolved);
     let mut envelope = ChunkEnvelope::from_event(legacy, map);
@@ -217,21 +216,28 @@ impl ChunkEnvelope {
 fn incoming_spans(
     map: &ObjectMap,
     reporter: &mut impl TraceConversionReporter,
-) -> Vec<IncomingSpan> {
-    map.get("spans")
+) -> (Vec<IncomingSpan>, Vec<u32>) {
+    let mut mechanisms = Vec::new();
+    let spans = map
+        .get("spans")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|value| IncomingSpan::from_value(value, reporter))
-        .collect()
+        .filter_map(|value| IncomingSpan::from_value(value, &mut mechanisms, reporter))
+        .collect();
+    (spans, mechanisms)
 }
 
 impl IncomingSpan {
-    fn from_value(value: &Value, reporter: &mut impl TraceConversionReporter) -> Option<Self> {
+    fn from_value(
+        value: &Value,
+        mechanisms: &mut Vec<u32>,
+        reporter: &mut impl TraceConversionReporter,
+    ) -> Option<Self> {
         let span = value.as_object()?;
         let low = integer_id(span.get("trace_id")).unwrap_or(0);
         let mut meta = object_field(span, "meta").cloned().unwrap_or_default();
-        let _ = consume_parseable_mechanism(&mut meta);
+        mechanisms.extend(consume_parseable_mechanism(&mut meta));
         let Ok(high) = high_from_tid(&meta) else {
             reporter.report(TraceConversionIssue::MalformedField { field: TID_TAG });
             return None;
@@ -451,21 +457,6 @@ fn parse_sampling_mechanism(text: &str) -> Option<u32> {
         .flatten()
 }
 
-fn span_sampling_mechanisms(map: &ObjectMap) -> Vec<Option<u32>> {
-    map.get("spans")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|value| {
-            value
-                .as_object()
-                .and_then(|span| object_field(span, "meta"))
-                .and_then(|meta| meta.get(DM_TAG))
-                .and_then(|value| parse_sampling_mechanism(&value_to_string(value)))
-        })
-        .collect()
-}
-
 fn consume_parseable_mechanism(meta: &mut ObjectMap) -> Option<u32> {
     let mechanism = meta
         .get(DM_TAG)
@@ -476,10 +467,10 @@ fn consume_parseable_mechanism(meta: &mut ObjectMap) -> Option<u32> {
 
 fn resolve_sampling_mechanism(
     mut chosen: Option<u32>,
-    spans: &[Option<u32>],
+    spans: &[u32],
     reporter: &mut impl TraceConversionReporter,
 ) -> Option<u32> {
-    for mechanism in spans.iter().copied().flatten() {
+    for mechanism in spans.iter().copied() {
         match chosen {
             None => chosen = Some(mechanism),
             Some(current) if current != mechanism => {
@@ -889,6 +880,29 @@ mod tests {
                 .get(DM_TAG)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn chunk_tag_sampling_mechanism_wins_over_a_differing_span() {
+        let mut legacy = from_datadog_chunk(vec![with_service_meta(
+            datadog_span("api", 1, 10, "root"),
+            DM_TAG,
+            "-4",
+        )]);
+        object_mut(legacy.value_mut()).insert(
+            "tags".into(),
+            Value::Object(ObjectMap::from([(DM_TAG.into(), Value::from("-3"))])),
+        );
+        let (typed, counts) = converted(&legacy);
+        assert_eq!(
+            typed[0]
+                .datadog()
+                .chunk()
+                .and_then(|chunk| chunk.sampling_mechanism),
+            Some(3)
+        );
+        assert_eq!(counts.conflicting_chunk_contexts, 1);
+        assert!(typed[0].spans()[0].attributes.get(DM_TAG).is_none());
     }
 
     #[test]

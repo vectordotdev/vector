@@ -585,58 +585,84 @@ mod tests {
         assert_eq!(issues.unexpected.len(), 0);
     }
 
-    fn assert_sampling_mechanism_wire(
+    struct SamplingWire {
         mechanism: Option<u32>,
-        chunk_tag: Option<&str>,
-        span_attribute: Option<&str>,
-        wire: Option<&str>,
+        chunk_tag: Option<&'static str>,
+        span_attribute: Option<&'static str>,
+        wire: Option<&'static str>,
         collisions: usize,
-    ) {
+    }
+
+    fn assert_sampling_mechanism_wire(case: SamplingWire) {
         let mut traced = event(1, Some("a"), vec![span(1, "a")]);
-        if let Some(value) = span_attribute {
+        if let Some(value) = case.span_attribute {
             traced.spans_mut()[0]
                 .attributes
                 .insert("_dd.p.dm", AttrValue::String(value.to_owned()));
         }
         let mut tags = Attributes::new();
-        if let Some(value) = chunk_tag {
+        if let Some(value) = case.chunk_tag {
             tags.insert("_dd.p.dm", AttrValue::String(value.to_owned()));
         }
         traced.datadog_mut().set_chunk(Some(DatadogChunkContext {
-            sampling_mechanism: mechanism,
+            sampling_mechanism: case.mechanism,
             tags,
             ..DatadogChunkContext::default()
         }));
         let (groups, issues) = group(vec![traced]);
         let payload = groups[0].encode();
         let chunk = &payload.tracer_payloads[0].chunks[0];
-        assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), wire);
+        assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), case.wire);
         assert_eq!(
             chunk.spans[0].meta.get("_dd.p.dm").map(String::as_str),
-            wire
+            case.wire
         );
-        assert_eq!(issues.collisions.len(), collisions);
+        assert_eq!(issues.collisions.len(), case.collisions);
         assert_eq!(issues.unexpected.len(), 0);
     }
 
     #[test]
     fn sampling_mechanism_replaces_a_span_attribute() {
-        assert_sampling_mechanism_wire(Some(3), None, Some("custom"), Some("-3"), 1);
+        assert_sampling_mechanism_wire(SamplingWire {
+            mechanism: Some(3),
+            chunk_tag: None,
+            span_attribute: Some("custom"),
+            wire: Some("-3"),
+            collisions: 1,
+        });
     }
 
     #[test]
     fn sampling_mechanism_replaces_a_chunk_tag() {
-        assert_sampling_mechanism_wire(Some(3), Some("custom"), None, Some("-3"), 1);
+        assert_sampling_mechanism_wire(SamplingWire {
+            mechanism: Some(3),
+            chunk_tag: Some("custom"),
+            span_attribute: None,
+            wire: Some("-3"),
+            collisions: 1,
+        });
     }
 
     #[test]
     fn absent_sampling_mechanism_removes_a_span_attribute() {
-        assert_sampling_mechanism_wire(None, None, Some("custom"), None, 1);
+        assert_sampling_mechanism_wire(SamplingWire {
+            mechanism: None,
+            chunk_tag: None,
+            span_attribute: Some("custom"),
+            wire: None,
+            collisions: 1,
+        });
     }
 
     #[test]
     fn absent_sampling_mechanism_removes_an_unparseable_chunk_tag() {
-        assert_sampling_mechanism_wire(None, Some("+3"), None, None, 1);
+        assert_sampling_mechanism_wire(SamplingWire {
+            mechanism: None,
+            chunk_tag: Some("+3"),
+            span_attribute: None,
+            wire: None,
+            collisions: 1,
+        });
     }
 
     #[test]
