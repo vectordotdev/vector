@@ -94,6 +94,8 @@ struct NotifyWakeup {
     rename_paths_incomplete: bool,
     #[cfg(test)]
     event_identity_scans: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(test)]
+    rename_tree_identity_scans: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 #[derive(Debug, Default)]
@@ -466,41 +468,110 @@ impl TrackedPathIndex {
     }
 }
 
-async fn find_renamed_path_with_cached_tree(
+#[derive(Default)]
+struct RenameIdentityCache {
+    event_paths: Option<HashSet<PathBuf>>,
+    event_identities: Option<HashMap<crate::file_watcher::FileIdentity, Vec<PathBuf>>>,
+    event_identities_initialized: bool,
+    event_identities_refreshed: bool,
+    tree_identities_by_root:
+        HashMap<PathBuf, HashMap<crate::file_watcher::FileIdentity, Vec<PathBuf>>>,
+    refreshed_tree_roots: HashSet<PathBuf>,
+    #[cfg(test)]
+    event_identity_scans: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(test)]
+    tree_identity_scans: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl RenameIdentityCache {
+    async fn find_renamed_path(&mut self, watcher: &FileWatcher, root: &Path) -> Option<PathBuf> {
+        if !self.event_identities_initialized {
+            self.refresh_event_identities().await;
+            self.event_identities_initialized = true;
+        }
+        if !self.tree_identities_by_root.contains_key(root) {
+            self.refresh_tree_identities(root).await;
+        }
+
+        let cached = find_renamed_path_in_cached_identities(
+            watcher,
+            self.event_identities.as_ref(),
+            self.tree_identities_by_root.get(root),
+        )
+        .await;
+        if cached.is_some() {
+            return cached;
+        }
+
+        // A filesystem can change while this pass is running. Refresh each shared index at most
+        // once after its initial scan, then retry against those shared snapshots for every reader.
+        if !self.event_identities_refreshed {
+            self.refresh_event_identities().await;
+            self.event_identities_refreshed = true;
+        }
+        if self.refreshed_tree_roots.insert(root.to_path_buf()) {
+            self.refresh_tree_identities(root).await;
+        }
+
+        find_renamed_path_in_cached_identities(
+            watcher,
+            self.event_identities.as_ref(),
+            self.tree_identities_by_root.get(root),
+        )
+        .await
+    }
+
+    async fn refresh_event_identities(&mut self) {
+        let Some(paths) = self.event_paths.clone() else {
+            self.event_identities = None;
+            return;
+        };
+        #[cfg(test)]
+        if let Some(scans) = &self.event_identity_scans {
+            scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.event_identities = Some(identify_event_paths(&paths).await);
+    }
+
+    async fn refresh_tree_identities(&mut self, root: &Path) {
+        #[cfg(test)]
+        if let Some(scans) = &self.tree_identity_scans {
+            scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.tree_identities_by_root
+            .insert(root.to_path_buf(), identify_paths_in_tree(root).await);
+    }
+}
+
+async fn find_renamed_path_in_cached_identities(
     watcher: &FileWatcher,
     event_identities: Option<&HashMap<crate::file_watcher::FileIdentity, Vec<PathBuf>>>,
     tree_identities: Option<&HashMap<crate::file_watcher::FileIdentity, Vec<PathBuf>>>,
 ) -> Option<PathBuf> {
     let cached = watcher
-        .find_renamed_path_with_identities(event_identities, tree_identities)
-        .await;
-    let Some(cached) = cached else {
-        tree_identities?;
-        return watcher
-            .find_renamed_path_with_identities(event_identities, None)
-            .await;
-    };
-    if watcher.candidate_has_tracked_identity(cached.clone()).await {
+        .find_renamed_path_in_identities(event_identities)
+        .or_else(|| watcher.find_renamed_path_in_identities(tree_identities));
+    if let Some(cached) = cached
+        && watcher.candidate_has_tracked_identity(cached.clone()).await
+    {
         return Some(cached);
     }
 
-    if let Some(identity) = watcher.identity() {
-        let cwd = std::env::current_dir().ok();
-        let current_path = crate::absolutize(&watcher.path, cwd.as_deref());
-        for identities in [event_identities, tree_identities].into_iter().flatten() {
-            for candidate in identities.get(&identity).into_iter().flatten() {
-                if crate::absolutize(candidate, cwd.as_deref()) != current_path
-                    && watcher
-                        .candidate_has_tracked_identity(candidate.clone())
-                        .await
-                {
-                    return Some(candidate.clone());
-                }
+    let identity = watcher.identity()?;
+    let cwd = std::env::current_dir().ok();
+    let current_path = crate::absolutize(&watcher.path, cwd.as_deref());
+    for identities in [event_identities, tree_identities].into_iter().flatten() {
+        for candidate in identities.get(&identity).into_iter().flatten() {
+            if crate::absolutize(candidate, cwd.as_deref()) != current_path
+                && watcher
+                    .candidate_has_tracked_identity(candidate.clone())
+                    .await
+            {
+                return Some(candidate.clone());
             }
         }
     }
-
-    watcher.find_renamed_path_with_identities(None, None).await
+    None
 }
 
 fn finish_watcher_fingerprint(
@@ -1860,9 +1931,14 @@ where
             .flatten();
 
         let mut tracked_path_index = TrackedPathIndex::default();
-        let mut event_identities_by_path = None;
-        let mut event_identities_initialized = false;
-        let mut rename_tree_identities_by_root = HashMap::new();
+        let mut rename_identity_cache = RenameIdentityCache {
+            event_paths: notify_wakeup.named_paths().cloned(),
+            #[cfg(test)]
+            event_identity_scans: notify_wakeup.event_identity_scans.clone(),
+            #[cfg(test)]
+            tree_identity_scans: notify_wakeup.rename_tree_identity_scans.clone(),
+            ..RenameIdentityCache::default()
+        };
         let prefix_wanted = if fp_map.values().any(FileWatcher::rewind_pending) {
             PrefixWanted::Yes
         } else {
@@ -2049,37 +2125,8 @@ where
                                     .get(&old_key)
                                     .and_then(FileWatcher::rename_search_root);
                                 if let Some(root) = root {
-                                    if !event_identities_initialized {
-                                        event_identities_by_path = match notify_wakeup.named_paths()
-                                        {
-                                            Some(paths) => {
-                                                #[cfg(test)]
-                                                if let Some(scans) =
-                                                    &notify_wakeup.event_identity_scans
-                                                {
-                                                    scans.fetch_add(
-                                                        1,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                }
-                                                Some(identify_event_paths(paths).await)
-                                            }
-                                            None => None,
-                                        };
-                                        event_identities_initialized = true;
-                                    }
-                                    if !rename_tree_identities_by_root.contains_key(&root) {
-                                        rename_tree_identities_by_root.insert(
-                                            root.clone(),
-                                            identify_paths_in_tree(&root).await,
-                                        );
-                                    }
                                     let search = fp_map.get(&old_key).map(|watcher| {
-                                        find_renamed_path_with_cached_tree(
-                                            watcher,
-                                            event_identities_by_path.as_ref(),
-                                            rename_tree_identities_by_root.get(&root),
-                                        )
+                                        rename_identity_cache.find_renamed_path(watcher, &root)
                                     });
                                     match search {
                                         Some(search) => search.await,
@@ -3673,8 +3720,15 @@ mod tests {
         std::fs::rename(&path, &archive).unwrap();
         std::fs::write(&path, b"replacement\n").unwrap();
 
+        let mut rename_cache = RenameIdentityCache {
+            tree_identities_by_root: HashMap::from([(directory.path().to_path_buf(), cached_tree)]),
+            event_identities_initialized: true,
+            ..RenameIdentityCache::default()
+        };
         assert_eq!(
-            find_renamed_path_with_cached_tree(&watcher, None, Some(&cached_tree)).await,
+            rename_cache
+                .find_renamed_path(&watcher, directory.path())
+                .await,
             Some(archive),
             "a stale cache miss must retry against the current tree"
         );
@@ -3702,10 +3756,67 @@ mod tests {
         let cached_tree = identify_paths_in_tree(directory.path()).await;
         std::fs::rename(&first_archive, &current_archive).unwrap();
 
+        let mut rename_cache = RenameIdentityCache {
+            tree_identities_by_root: HashMap::from([(directory.path().to_path_buf(), cached_tree)]),
+            event_identities_initialized: true,
+            ..RenameIdentityCache::default()
+        };
         assert_eq!(
-            find_renamed_path_with_cached_tree(&watcher, None, Some(&cached_tree)).await,
+            rename_cache
+                .find_renamed_path(&watcher, directory.path())
+                .await,
             Some(current_archive),
             "a stale positive cache hit must be verified and retried against the current tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_rename_lookup_refreshes_named_paths_after_a_miss() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let first_archive = outside.path().join("app.log.1");
+        let current_archive = outside.path().join("app.log.2");
+        std::fs::write(&path, b"old\n").unwrap();
+        let watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let identity = watcher.identity().unwrap();
+
+        std::fs::rename(&path, &first_archive).unwrap();
+        let event_paths = HashSet::from([first_archive.clone(), current_archive.clone()]);
+        let stale_event_identities = identify_event_paths(&event_paths).await;
+        let stale_tree_identities = identify_paths_in_tree(directory.path()).await;
+        std::fs::rename(&first_archive, &current_archive).unwrap();
+
+        assert_eq!(
+            stale_event_identities.get(&identity),
+            Some(&vec![first_archive]),
+            "the event cache must describe the earlier notify snapshot"
+        );
+        let mut rename_cache = RenameIdentityCache {
+            event_paths: Some(event_paths),
+            event_identities: Some(stale_event_identities),
+            event_identities_initialized: true,
+            tree_identities_by_root: HashMap::from([(
+                directory.path().to_path_buf(),
+                stale_tree_identities,
+            )]),
+            ..RenameIdentityCache::default()
+        };
+        assert_eq!(
+            rename_cache
+                .find_renamed_path(&watcher, directory.path())
+                .await,
+            Some(current_archive),
+            "a renamed inode outside its parent tree must be found in refreshed named paths"
         );
     }
 
@@ -3740,13 +3851,16 @@ mod tests {
         let event_identities =
             HashMap::from([(identity, vec![stale_candidate, live_candidate.clone()])]);
 
+        let mut rename_cache = RenameIdentityCache {
+            event_identities: Some(event_identities),
+            event_identities_initialized: true,
+            tree_identities_by_root: HashMap::from([(directory.path().to_path_buf(), cached_tree)]),
+            ..RenameIdentityCache::default()
+        };
         assert_eq!(
-            find_renamed_path_with_cached_tree(
-                &watcher,
-                Some(&event_identities),
-                Some(&cached_tree),
-            )
-            .await,
+            rename_cache
+                .find_renamed_path(&watcher, directory.path())
+                .await,
             Some(live_candidate),
             "a valid event destination outside the rename root must survive a stale first candidate"
         );
@@ -4500,6 +4614,16 @@ mod tests {
             ..NotifyWakeup::default()
         };
         (wakeup, event_identity_scans)
+    }
+
+    fn notify_wakeup_with_tree_scan_counter() -> (NotifyWakeup, Arc<std::sync::atomic::AtomicUsize>)
+    {
+        let rename_tree_identity_scans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakeup = NotifyWakeup {
+            rename_tree_identity_scans: Some(rename_tree_identity_scans.clone()),
+            ..NotifyWakeup::default()
+        };
+        (wakeup, rename_tree_identity_scans)
     }
 
     /// Regression test for a review finding: rotation replaces the file at a tracked path, and
@@ -5947,6 +6071,71 @@ mod tests {
         assert!(readers.contains_key(&replacement_keys));
         assert!(readers.contains_key(&second_replacement_key));
         assert_eq!(readers.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn discover_refreshes_a_missing_rename_tree_once_per_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::new();
+        let old_contents = [b"old-a\n".as_slice(), b"old-b\n", b"old-c\n", b"old-d\n"];
+
+        for (index, contents) in old_contents.iter().enumerate() {
+            let path = directory.path().join(format!("{index}.log"));
+            std::fs::write(&path, contents).unwrap();
+            let key = server
+                .fingerprinter
+                .fingerprint_or_emit(&path, &mut small, &NoopEmitter)
+                .await
+                .unwrap();
+            let mut watcher = FileWatcher::new(
+                path,
+                ReadFrom::Beginning,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+            .await
+            .unwrap();
+            while watcher.read_line().await.unwrap().raw_line.is_some() {}
+            watcher.deactivate().await;
+            checkpoints.register_reader(
+                Some(key),
+                watcher.generation(),
+                watcher.get_file_position(),
+            );
+            readers.insert(key, watcher);
+        }
+
+        for (index, contents) in [b"new-a\n".as_slice(), b"new-b\n", b"new-c\n", b"new-d\n"]
+            .iter()
+            .enumerate()
+        {
+            let path = directory.path().join(format!("{index}.log"));
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+
+        let (wakeup, tree_scans) = notify_wakeup_with_tree_scan_counter();
+        let _ = server
+            .discover(&mut readers, &mut small, &checkpoints, None, &wakeup)
+            .await;
+
+        assert_eq!(
+            tree_scans.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "one initial index and one shared refresh must cover all missing readers in this root"
+        );
     }
 
     #[tokio::test]
