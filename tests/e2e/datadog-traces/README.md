@@ -77,10 +77,11 @@ The [Rust test](../datadog/traces/mod.rs) verifies:
   a record, keyed by full 128-bit trace ID and span ID. Compare records as a multiset,
   retaining duplicate counts while ignoring grouping and order. Enclosing fields must
   match the input-only `expected_mapping` below. Spans remain byte-for-byte unchanged,
-  apart from RFC 25329 `_dd.p.tid` normalization. A span with nonzero high trace ID bits
-  may carry the canonical lowercase 16-digit tag, including one inherited from a tagged
-  sibling in its chunk. Empty or all-zero tags are removed, and spans with an invalid tag
-  or ambiguous siblings are dropped. Missing, extra, duplicate and changed records fail.
+  apart from RFC 25329 `_dd.p.tid` normalization and the "metrics wins" rule below. A span
+  with nonzero high trace ID bits may carry the canonical lowercase 16-digit tag, including
+  one inherited from a tagged sibling in its chunk. Empty or all-zero tags are removed, and
+  spans with an invalid tag or ambiguous siblings are dropped. Missing, extra, duplicate and
+  changed records fail.
 
 Results are written to the `datadog_traces_evidence` volume: `summary.md`,
 `coverage.json`, `differences.txt` and the decoded `input.txt` and `output.txt`. CI does
@@ -101,6 +102,8 @@ Each loss is a gap between today's relay and the target behavior in the
   rather than this configuration's default `host` field.
 - Tags merge with precedence Agent > tracer > chunk, then appear on both tracer and
   chunk; Agent tags become empty.
+- A span key present in both `meta` and `metrics` keeps only the numeric `metrics` value,
+  per the RFC's "metrics wins" rule. dd-trace-rs sends `http.status_code` in both.
 - Tracer `containerDebug` is dropped. Unlike the legacy losses above, this diagnostic
   is explicitly out of scope for the RFC and remains an expected exclusion.
 

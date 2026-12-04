@@ -101,6 +101,11 @@ fn expected_mapping(mut record: AgentPayload) -> AgentPayload {
     tracer.tags.clone_from(&chunk.tags);
     // Permanent RFC exclusion (container diagnostics), NOT a loss to fix.
     tracer.container_debug = None;
+    // RFC "metrics wins": a key in both span maps survives only as the numeric metric. The
+    // tracers under test are not known to send both, but dd-trace-rs does for `http.status_code`.
+    for span in &mut chunk.spans {
+        span.meta.retain(|key, _| !span.metrics.contains_key(key));
+    }
     record
 }
 
@@ -656,7 +661,17 @@ mod tests {
                         ("shared".into(), "chunk-loses".into()),
                         ("tracer-chunk".into(), "chunk-loses".into()),
                     ]),
-                    spans: vec![span("service", 1, 2, 0)],
+                    spans: vec![Span {
+                        meta: BTreeMap::from([
+                            ("http.status_code".into(), "200".into()),
+                            ("only-meta".into(), "m".into()),
+                        ]),
+                        metrics: BTreeMap::from([
+                            ("http.status_code".into(), 200.0),
+                            ("only-metric".into(), 1.0),
+                        ]),
+                        ..span("service", 1, 2, 0)
+                    }],
                 }],
             }],
             idx_tracer_payloads: vec![],
@@ -679,6 +694,7 @@ mod tests {
             ("tracer-chunk".into(), "tracer-wins".into()),
         ]);
         tracer.chunks[0].tags = tracer.tags.clone();
+        tracer.chunks[0].spans[0].meta = BTreeMap::from([("only-meta".into(), "m".into())]);
         output
     }
 
@@ -725,6 +741,8 @@ mod tests {
         changed!(tracer_payloads[0].chunks[0].dropped_trace => false);
         changed!(tracer_payloads[0].chunks[0].tags => BTreeMap::new());
         changed!(tracer_payloads[0].chunks[0].spans[0].service => "wrong".into());
+        changed!(tracer_payloads[0].chunks[0].spans[0].meta => full_record().tracer_payloads[0].chunks[0].spans[0].meta.clone());
+        changed!(tracer_payloads[0].chunks[0].spans[0].metrics => BTreeMap::new());
     }
 
     fn expected_covered_output(input: &[AgentPayload]) -> Vec<AgentPayload> {
@@ -1034,6 +1052,10 @@ mod tests {
         output.tracer_payloads[0].chunks[0]
             .spans
             .clone_from(&input.tracer_payloads[0].chunks[0].spans);
+        // The fixture's `http.status_code` metric wins over its meta entry.
+        output.tracer_payloads[0].chunks[0].spans[0]
+            .meta
+            .remove("http.status_code");
         assert_eq!(compare(&[input.clone()], &[output]), Vec::<String>::new());
 
         // An unmapped envelope must fail for the legacy untagged child too.
