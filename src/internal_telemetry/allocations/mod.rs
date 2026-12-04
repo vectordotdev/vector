@@ -46,6 +46,10 @@ pub static REPORTING_INTERVAL_MS: AtomicU64 = AtomicU64::new(5000);
 /// A registry for tracking each thread's group memory statistics.
 static THREAD_LOCAL_REFS: Mutex<Vec<&'static GroupMemStatsStorage>> = Mutex::new(Vec::new());
 
+/// Storages released by exited threads. They stay in [`THREAD_LOCAL_REFS`], so undrained counts
+/// are still reported.
+static FREE_STATS: Mutex<Vec<&'static GroupMemStatsStorage>> = Mutex::new(Vec::new());
+
 /// Group memory statistics per thread.
 struct GroupMemStats {
     stats: &'static GroupMemStatsStorage,
@@ -54,7 +58,12 @@ struct GroupMemStats {
 impl GroupMemStats {
     /// Allocates a [`GroupMemStatsStorage`], and updates the global [`THREAD_LOCAL_REFS`] registry
     /// with a reference to this newly allocated memory.
+    ///
+    /// Reuses a storage released by an exited thread instead, if one is available.
     pub(crate) fn new() -> Self {
+        if let Some(stats) = FREE_STATS.lock().unwrap().pop() {
+            return GroupMemStats { stats };
+        }
         let mut mutex = THREAD_LOCAL_REFS.lock().unwrap();
         let stats_ref: &'static GroupMemStatsStorage = Box::leak(Box::new(GroupMemStatsStorage {
             allocations: arr![AtomicU64::new(0) ; 256],
@@ -63,6 +72,13 @@ impl GroupMemStats {
         let group_mem_stats = GroupMemStats { stats: stats_ref };
         mutex.push(stats_ref);
         group_mem_stats
+    }
+}
+
+impl Drop for GroupMemStats {
+    /// Releases the storage for reuse when the thread exits.
+    fn drop(&mut self) {
+        FREE_STATS.lock().unwrap().push(self.stats);
     }
 }
 
@@ -237,6 +253,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn exited_thread_storage_is_reused() {
+        const THREADS: usize = 100;
+        let registered = || THREAD_LOCAL_REFS.lock().unwrap().len();
+
+        let before = registered();
+        for _ in 0..THREADS {
+            thread::spawn(|| MainTracer.trace_allocation(1, AllocationGroupId::ROOT))
+                .join()
+                .unwrap();
+        }
+        let grown = registered() - before;
+
+        // Each thread should reuse the previous one's storage; slack covers concurrent tests.
+        assert!(
+            grown <= 3,
+            "{THREADS} sequential threads registered {grown} new storages"
+        );
+    }
 
     #[test]
     fn reports_thread_totals_and_drains_each_interval() {
