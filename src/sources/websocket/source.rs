@@ -1,21 +1,21 @@
-use std::{borrow::Cow, fs, path::PathBuf, pin::Pin};
+use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, time::Duration};
+use tokio_stream::wrappers::IntervalStream;
 use vector_lib::internal_event::{emit, register};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{Sink, Stream, StreamExt, pin_mut, sink::SinkExt};
-use snafu::{ResultExt, Snafu};
+use futures::{Sink, Stream, StreamExt, pin_mut, sink::SinkExt, stream};
+use snafu::Snafu;
 use tempfile::NamedTempFile;
-use tokio::{sync::mpsc::Sender, time};
+use tokio::time::{self, Instant, interval};
 use tokio_tungstenite::tungstenite::{
     Message, error::Error as TungsteniteError, protocol::CloseFrame,
 };
-use tokio_util::{codec::Encoder, time::FutureExt};
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
-    codecs::{DecoderFramedRead, encoding::Serializer},
+    codecs::DecoderFramedRead,
     config::LogNamespace,
-    event::{Event, EventMetadata, LogEvent},
+    event::{Event, LogEvent},
     internal_event::{CountByteSize, EventsReceived, InternalEventHandle as _},
 };
 use vrl::{core::Value, prelude::VrlValueConvert};
@@ -60,7 +60,6 @@ pub(crate) struct WebSocketSource {
     config: WebSocketConfig,
     params: WebSocketSourceParams,
     last_received_message_id: Option<String>,
-    ack_serializer: Option<Serializer>,
 }
 
 #[derive(Debug, Snafu)]
@@ -85,16 +84,8 @@ pub enum WebSocketSourceError {
     #[snafu(display("Connection timed out while waiting for a pong response"))]
     PongTimeout,
 
-    #[snafu(display("Server did not process the ACK message in time"))]
-    AckTimeout,
-
     #[snafu(display("A WebSocket error occurred: {}", source))]
     Tungstenite { source: TungsteniteError },
-}
-
-enum WebsocketStateMessage {
-    Message(Message),
-    Ping,
 }
 
 impl WebSocketSource {
@@ -139,17 +130,10 @@ impl WebSocketSource {
                 None
             }
         };
-        let mut ack_serializer = None;
-        if let Some(replay_config) = &config.replay
-            && let Some(replay_ack_config) = &replay_config.ack
-        {
-            ack_serializer = Some(replay_ack_config.encoding.build()?);
-        }
         Ok(Self {
             config,
             params,
             last_received_message_id,
-            ack_serializer,
         })
     }
 
@@ -159,35 +143,43 @@ impl WebSocketSource {
 
         let mut out = cx.out;
 
-        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel(10);
-        let (ws_sink, ws_source) = self.connect(ack_tx.clone(), &mut out).await?;
+        let (ws_sink, ws_source) = self.connect(&mut out).await?;
 
         pin_mut!(ws_sink, ws_source);
 
-        let stateful = self.config.replay.as_ref().is_some_and(|r| r.stateful);
+        let mut persist_interval: Pin<Box<dyn Stream<Item = Instant> + Send>> = self
+            .config
+            .replay
+            .clone()
+            .and_then(|r| r.persist_interval_secs)
+            .map(NonZeroU64::get)
+            .map(Duration::from_secs)
+            .map_or::<Pin<Box<dyn Stream<Item = Instant> + Send>>, _>(
+                Box::pin(stream::empty()),
+                |d| Box::pin(IntervalStream::new(interval(d))),
+            );
 
         loop {
             let result = tokio::select! {
-                biased;
-
                 _ = cx.shutdown.clone() => {
                     info!("Received shutdown signal.");
                     break;
                 },
 
-                Some(ack) = ack_rx.recv() => {
-                    self.handle_ack(&mut ws_sink, ack, stateful).await
-                }
+                Some(_) = persist_interval.next() => {
+                    self.store_last_message_id().await;
+                    continue;
+                },
 
-                // Split "fairly" between pings and incoming messages
-                res = self.new_message_or_ping(
-                    &mut ws_source,
-                    &mut ws_sink,
-                    &mut ping_manager) => {
-                    match res {
-                        Ok(WebsocketStateMessage::Message(msg)) => self.handle_message(msg, &mut ping_manager, ack_tx.clone(), &mut out).await,
-                        Ok(WebsocketStateMessage::Ping) => Ok(()),
-                        err => err.map(|_| ())
+                res = ping_manager.tick(&mut ws_sink) => res,
+
+                Some(msg_result) = ws_source.next() => {
+                    match msg_result {
+                        Ok(msg) => self.handle_message(msg, &mut ping_manager, &mut out).await,
+                        Err(error) => {
+                            emit(WebSocketReceiveError { error: &error });
+                            Err(WebSocketSourceError::Tungstenite { source: error })
+                        }
                     }
                 }
             };
@@ -204,10 +196,6 @@ impl WebSocketSource {
                     }
                     WebSocketSourceError::RemoteClosedEmpty => {
                         warn!("Connection closed by server without a close frame.");
-                        emit(WebSocketConnectionShutdown);
-                    }
-                    WebSocketSourceError::AckTimeout => {
-                        warn!("Timeout while sending ACK message.");
                         emit(WebSocketConnectionShutdown);
                     }
                     WebSocketSourceError::PongTimeout => {
@@ -237,9 +225,8 @@ impl WebSocketSource {
                         );
                     }
                 }
-
                 if self
-                    .reconnect(ack_tx.clone(), &mut out, &mut ws_sink, &mut ws_source)
+                    .reconnect(&mut out, &mut ws_sink, &mut ws_source)
                     .await
                     .is_err()
                 {
@@ -247,30 +234,7 @@ impl WebSocketSource {
                 }
             }
         }
-
-        drop(ack_tx);
-        while let Some(ack) = ack_rx.recv().await {
-            // Ignore failures on shutdown, just try to send ACK if possible
-            _ = self.handle_ack(&mut ws_sink, ack, stateful).await;
-        }
-
         Ok(())
-    }
-
-    async fn new_message_or_ping(
-        &mut self,
-        ws_source: &mut WebSocketStream,
-        ws_sink: &mut WebSocketSink,
-        ping_manager: &mut PingManager,
-    ) -> Result<WebsocketStateMessage, WebSocketSourceError> {
-        tokio::select! {
-            Some(msg_result) = ws_source.next() =>
-                Ok(WebsocketStateMessage::Message(msg_result
-                        .inspect_err(|error| emit(WebSocketReceiveError { error }))
-                        .context(TungsteniteSnafu)?)),
-
-            res = ping_manager.tick(ws_sink) => res.map(|()| WebsocketStateMessage::Ping),
-        }
     }
 
     async fn store_last_message_id(&self) {
@@ -307,10 +271,9 @@ impl WebSocketSource {
     }
 
     async fn handle_message(
-        &self,
+        &mut self,
         msg: Message,
         ping_manager: &mut PingManager,
-        ack_tx: Sender<String>,
         out: &mut SourceSender,
     ) -> Result<(), WebSocketSourceError> {
         match msg {
@@ -323,13 +286,13 @@ impl WebSocketSource {
                     ping_manager.record_pong();
                     debug!("Received custom pong response.");
                 } else {
-                    self.process_message(&msg_txt, WebSocketKind::Text, ack_tx, out)
+                    self.process_message(&msg_txt, WebSocketKind::Text, out)
                         .await;
                 }
                 Ok(())
             }
             Message::Binary(msg_bytes) => {
-                self.process_message(&msg_bytes, WebSocketKind::Binary, ack_tx, out)
+                self.process_message(&msg_bytes, WebSocketKind::Binary, out)
                     .await;
                 Ok(())
             }
@@ -342,13 +305,8 @@ impl WebSocketSource {
         }
     }
 
-    async fn process_message<T>(
-        &self,
-        payload: &T,
-        kind: WebSocketKind,
-        ack_tx: Sender<String>,
-        out: &mut SourceSender,
-    ) where
+    async fn process_message<T>(&mut self, payload: &T, kind: WebSocketKind, out: &mut SourceSender)
+    where
         T: AsRef<[u8]> + ?Sized,
     {
         let payload_bytes = payload.as_ref();
@@ -360,8 +318,6 @@ impl WebSocketSource {
             kind,
         });
         let mut stream = DecoderFramedRead::new(payload_bytes, self.params.decoder.clone());
-
-        let mut last_received_message_id = None;
 
         while let Some(result) = stream.next().await {
             match result {
@@ -397,10 +353,9 @@ impl WebSocketSource {
                     if let Err(error) = out.send_batch(events_with_meta).await {
                         error!(message = "Error sending events.", %error);
                     } else {
-                        // Only ACK on successful send
                         // We only care about the latest message ID, because it is used to replay
                         if let Some(last_message_id) = message_ids.last() {
-                            last_received_message_id = Some(last_message_id.clone());
+                            self.last_received_message_id = Some(last_message_id.clone());
                         }
                     }
                 }
@@ -410,11 +365,6 @@ impl WebSocketSource {
                     }
                 }
             }
-        }
-
-        // Finally send the ACK for latest received message ID
-        if let Some(last_message_id) = last_received_message_id {
-            _ = ack_tx.send(last_message_id).await;
         }
     }
 
@@ -447,22 +397,6 @@ impl WebSocketSource {
         message_ids
     }
 
-    async fn handle_ack(
-        &mut self,
-        ws_sink: &mut WebSocketSink,
-        ack: String,
-        stateful: bool,
-    ) -> Result<(), WebSocketSourceError> {
-        self.last_received_message_id = Some(ack.clone());
-
-        if stateful {
-            self.store_last_message_id().await;
-        }
-
-        // Ignore failed acks
-        self.send_ack(ws_sink, ack).await
-    }
-
     fn add_metadata(&self, event: &mut LogEvent, now: DateTime<Utc>) {
         self.params
             .log_namespace
@@ -470,15 +404,14 @@ impl WebSocketSource {
     }
 
     async fn reconnect(
-        &self,
-        ack_tx: Sender<String>,
+        &mut self,
         out: &mut SourceSender,
         ws_sink: &mut WebSocketSink,
         ws_source: &mut WebSocketStream,
     ) -> Result<(), WebSocketSourceError> {
         info!("Reconnecting to WebSocket...");
 
-        let (new_sink, new_source) = self.connect(ack_tx, out).await?;
+        let (new_sink, new_source) = self.connect(out).await?;
 
         *ws_sink = new_sink;
         *ws_source = new_source;
@@ -489,14 +422,13 @@ impl WebSocketSource {
     }
 
     async fn connect(
-        &self,
-        ack_tx: Sender<String>,
+        &mut self,
         out: &mut SourceSender,
     ) -> Result<(WebSocketSink, WebSocketStream), WebSocketSourceError> {
         let (mut ws_sink, mut ws_source) = self.try_create_sink_and_stream().await?;
 
         if self.config.initial_message.is_some() {
-            self.send_initial_message(&mut ws_sink, &mut ws_source, ack_tx, out)
+            self.send_initial_message(&mut ws_sink, &mut ws_source, out)
                 .await?;
         }
 
@@ -541,10 +473,9 @@ impl WebSocketSource {
     }
 
     async fn send_initial_message(
-        &self,
+        &mut self,
         ws_sink: &mut WebSocketSink,
         ws_source: &mut WebSocketStream,
-        ack_tx: Sender<String>,
         out: &mut SourceSender,
     ) -> Result<(), WebSocketSourceError> {
         let initial_message = self.config.initial_message.as_ref().unwrap();
@@ -572,13 +503,11 @@ impl WebSocketSource {
 
         match message {
             Message::Text(txt) => {
-                self.process_message(&txt, WebSocketKind::Text, ack_tx, out)
-                    .await;
+                self.process_message(&txt, WebSocketKind::Text, out).await;
                 Ok(())
             }
             Message::Binary(bin) => {
-                self.process_message(&bin, WebSocketKind::Binary, ack_tx, out)
-                    .await;
+                self.process_message(&bin, WebSocketKind::Binary, out).await;
                 Ok(())
             }
             Message::Close(frame) => Self::handle_close_frame(frame),
@@ -609,59 +538,6 @@ impl WebSocketSource {
         emit(WebSocketReceiveError { error: &error });
 
         Err(specific_error)
-    }
-
-    async fn send_ack(
-        &mut self,
-        ws_sink: &mut WebSocketSink,
-        message_id: impl Into<Value>,
-    ) -> Result<(), WebSocketSourceError> {
-        if let Some(replay_config) = &self.config.replay
-            && let Some(replay_ack_config) = &replay_config.ack
-            && let Some(ack_serializer) = &mut self.ack_serializer
-        {
-            let mut value = Value::Null;
-            value.insert(&replay_ack_config.message_id_path, message_id);
-
-            let mut message_bytes = BytesMut::new();
-            if let Err(err) = ack_serializer.encode(
-                match (&*ack_serializer, value) {
-                    (Serializer::Text(_) | Serializer::RawMessage(_), Value::Bytes(bytes)) => {
-                        LogEvent::from_bytes_legacy(&bytes).into()
-                    }
-                    (Serializer::Text(_) | Serializer::RawMessage(_), Value::String(string)) => {
-                        LogEvent::from_bytes_legacy(string.as_bytes()).into()
-                    }
-                    (_, value) => LogEvent::from_parts(value, EventMetadata::default()).into(),
-                },
-                &mut message_bytes,
-            ) {
-                // Ignoring serialization errors
-                debug!(message = "Encoding ACK message failed.", %err);
-                return Ok(());
-            }
-            let message = if ack_serializer.is_binary() {
-                Message::binary(message_bytes)
-            } else {
-                Message::text(String::from_utf8_lossy(&message_bytes).as_ref())
-            };
-
-            ws_sink
-                .send(message)
-                .timeout(replay_ack_config.timeout)
-                .await
-                .map_err(|_| WebSocketSourceError::AckTimeout)
-                .inspect_err(|err| warn!(message = "Timeout occurred while sending ACK.", %err))?
-                .map_err(|error| {
-                    emit(WebSocketSendError { error: &error });
-                    WebSocketSourceError::Tungstenite { source: error }
-                })
-                .inspect_err(
-                    |err| warn!(message = "WebSocket error occurred while sending ACK.", %err),
-                )?;
-        }
-
-        Ok(())
     }
 
     fn is_custom_pong(&self, msg_txt: &str) -> bool {
@@ -721,7 +597,7 @@ mod tests {
 
     use futures::{StreamExt, sink::SinkExt};
     use tempfile::TempDir;
-    use tokio::{net::TcpListener, task::JoinHandle, time::Duration};
+    use tokio::{net::TcpListener, time::Duration};
     use tokio_tungstenite::{
         accept_async, accept_hdr_async,
         tungstenite::{
@@ -731,14 +607,12 @@ mod tests {
         },
     };
     use url::Url;
-    use vector_lib::codecs::{
-        TextSerializerConfig, decoding::DeserializerConfig, encoding::SerializerConfig,
-    };
+    use vector_lib::codecs::decoding::DeserializerConfig;
 
     use crate::{
         common::websocket::WebSocketCommonConfig,
         sources::websocket::{
-            config::{MessageReplayConfig, PongMessage, ReplayAckConfig, WebSocketConfig},
+            config::{MessageReplayConfig, PongMessage, WebSocketConfig},
             source::LAST_RECEIVED_MESSAGE_ID_FILE_NAME,
         },
         test_util::{
@@ -1013,60 +887,6 @@ mod tests {
         run_and_assert_source_error(config, Duration::from_secs(5), &SOURCE_TAGS).await;
     }
 
-    async fn start_ack_supported_server() -> (String, JoinHandle<()>) {
-        let (_guard, addr) = next_addr();
-        let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
-        let server_addr = format!("ws://{}", listener.local_addr().unwrap());
-
-        let handle = tokio::spawn(async move {
-            // First connection
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut websocket = accept_async(stream).await.expect("Failed to accept");
-            websocket
-                .send(Message::text("message1".to_string()))
-                .await
-                .unwrap();
-            // Wait for ack
-            let Some(Ok(Message::Text(ack))) = websocket.next().await else {
-                panic!("Didn't receive ack!");
-            };
-            assert_eq!(ack, "message1");
-            websocket
-                .send(Message::text("message2".to_string()))
-                .await
-                .unwrap();
-            // Wait for ack
-            let Some(Ok(Message::Text(ack))) = websocket.next().await else {
-                panic!("Didn't receive ack!");
-            };
-            assert_eq!(ack, "message2");
-        });
-
-        (server_addr, handle)
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn websocket_source_can_send_acks() {
-        let (server_addr, server_handle) = start_ack_supported_server().await;
-        let mut config = make_config(&server_addr);
-        config.replay = Some(MessageReplayConfig {
-            message_id_path: ".".into(),
-            ack: Some(ReplayAckConfig {
-                encoding: SerializerConfig::Text(TextSerializerConfig::default()).into(),
-                message_id_path: ".".into(),
-                timeout: Duration::from_secs(30),
-            }),
-            data_dir: None,
-            stateful: false,
-        });
-
-        let events =
-            run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
-
-        assert!(!events.is_empty(), "No events received from source");
-        assert!(server_handle.await.is_ok());
-    }
-
     async fn start_reconnect_server_with_last_received() -> String {
         let (_guard, addr) = next_addr();
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
@@ -1116,9 +936,8 @@ mod tests {
         let mut config = make_config(&server_addr);
         config.replay = Some(MessageReplayConfig {
             message_id_path: ".".into(),
-            ack: None,
             data_dir: None,
-            stateful: false,
+            persist_interval_secs: None,
         });
 
         let events =
@@ -1135,9 +954,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         config.replay = Some(MessageReplayConfig {
             message_id_path: ".".into(),
-            ack: None,
             data_dir: temp_dir.path().to_owned().into(),
-            stateful: true,
+            persist_interval_secs: NonZeroU64::new(1),
         });
 
         let events =

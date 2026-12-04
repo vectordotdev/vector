@@ -1,14 +1,11 @@
-use std::{path::PathBuf, time::Duration};
+use std::{num::NonZeroU64, path::PathBuf, time::Duration};
 
 use futures::TryFutureExt;
 use serde_with::serde_as;
 use snafu::ResultExt;
 use vector_config::configurable_component;
 use vector_lib::{
-    codecs::{
-        EncodingConfig,
-        decoding::{DeserializerConfig, FramingConfig},
-    },
+    codecs::decoding::{DeserializerConfig, FramingConfig},
     config::{LogNamespace, SourceOutput},
     lookup::lookup_v2::ConfigValuePath,
 };
@@ -79,36 +76,6 @@ impl PongValidation {
     }
 }
 
-/// Configuration for ACK support for message replay.
-///
-/// Enabling ACK support removes the need for client to keep track of latest received message.
-/// It moves the burden of tracking latest received messages from this component to the server.
-/// This will only work if the server has it enabled. This will make the client respond to received
-/// messages with an ACK.
-#[serde_as]
-#[configurable_component]
-#[derive(Clone, Debug, Derivative)]
-pub struct ReplayAckConfig {
-    pub encoding: EncodingConfig,
-
-    // Clippy wants backticks around ACKed
-    #[allow(clippy::doc_markdown)]
-    /// Name of the field that should contain the ACKed message ID.
-    ///
-    /// Use "." if message ID is the root of the message.
-    pub message_id_path: ConfigValuePath,
-
-    /// Number of seconds before timing out while sending ACK.
-    #[serde_as(as = "serde_with::DurationSeconds<u64>")]
-    #[serde(default = "default_ack_timeout_secs")]
-    #[configurable(metadata(docs::examples = 10))]
-    pub timeout: Duration,
-}
-
-const fn default_ack_timeout_secs() -> Duration {
-    Duration::from_secs(10)
-}
-
 /// Configuration for message replay which allows replaying missed messages from servers that
 /// support message buffering.
 #[configurable_component]
@@ -121,7 +88,7 @@ pub struct MessageReplayConfig {
     ///
     /// If this directory is specified, then Vector will attempt to create it.
     ///
-    /// This is only in effect if [`Self::stateful`] is enabled.
+    /// This is only in effect if [`Self::persist_interval`] is defined.
     ///
     /// [global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
     #[serde(default)]
@@ -129,17 +96,16 @@ pub struct MessageReplayConfig {
     #[configurable(metadata(docs::human_name = "Data Directory"))]
     pub data_dir: Option<PathBuf>,
 
-    /// Whether the latest received message ID should be kept across Vector restarts.
+    /// The interval for persisting latest received message ID, in seconds.
     #[serde(default)]
-    pub stateful: bool,
+    #[configurable(metadata(docs::human_name = "Persist Interval"))]
+    pub persist_interval_secs: Option<NonZeroU64>,
 
     /// Message ID path.
     ///
     /// This has to be defined to read message ID from messages. Using that ID,
     /// replay can be requested at reconnection and ACK messages can be sent.
     pub message_id_path: ConfigValuePath,
-
-    pub ack: Option<ReplayAckConfig>,
 }
 
 /// Configuration for the `websocket` source.
@@ -239,15 +205,18 @@ impl SourceConfig for WebSocketConfig {
                 "Found forbidden query param '{LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME}' found in connection URI. This query param is used for replay option."
             ).into());
         }
-        let headers = WebSocketConnector::parse_headers(&self.common.headers)?;
-        let connector =
-            WebSocketConnector::from_validated(uri, tls, self.common.auth.clone(), headers);
+        let connector = WebSocketConnector::from_validated(uri, tls, self.common.auth.clone());
+
         let log_namespace = cx.log_namespace(self.log_namespace);
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
 
-        let data_dir = if self.replay.as_ref().is_some_and(|r| r.stateful) {
+        let data_dir = if self
+            .replay
+            .as_ref()
+            .is_some_and(|r| r.persist_interval_secs.is_some())
+        {
             // add the source name as a subdir, so that multiple sources can
             // operate within the same given data_dir (e.g. the global one)
             Some(cx.globals.resolve_and_make_data_subdir(
