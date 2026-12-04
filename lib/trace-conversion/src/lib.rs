@@ -47,8 +47,7 @@ impl std::error::Error for SelectError {}
 ///
 /// Zero typed outputs is success (for example an empty Datadog chunk).
 ///
-/// Conversion issues found while decoding an OTLP-shaped record are sent to `reporter`.
-/// Datadog conversion currently does not emit conversion issues.
+/// Conversion issues found while decoding are sent to `reporter`.
 ///
 /// # Errors
 ///
@@ -60,7 +59,7 @@ pub fn convert_legacy(
 ) -> Result<Vec<TraceEvent>, SelectError> {
     match legacy.metadata().trace_layout() {
         Some(TraceLayout::Datadog) => {
-            datadog::legacy_to_typed(legacy).map_err(|_| SelectError::UnrecognizedLayout)
+            datadog::legacy_to_typed(legacy, reporter).map_err(|_| SelectError::UnrecognizedLayout)
         }
         Some(TraceLayout::OtlpResourceSpans | TraceLayout::OtelFlattened) => {
             convert_otlp(legacy, reporter)
@@ -73,8 +72,7 @@ pub fn convert_legacy(
 /// Converts `legacy`, or returns it unchanged when conversion fails.
 ///
 /// An empty typed output is success and does not return the original event.
-/// Conversion issues found while decoding an OTLP-shaped record are sent to `reporter`.
-/// Datadog conversion currently does not emit conversion issues.
+/// Conversion issues found while decoding are sent to `reporter`.
 ///
 /// # Errors
 ///
@@ -99,7 +97,7 @@ fn detect_and_convert(
     ) {
         (true, false) => convert_otlp(legacy, reporter),
         (false, true) => {
-            datadog::legacy_to_typed(legacy).map_err(|_| SelectError::UnrecognizedLayout)
+            datadog::legacy_to_typed(legacy, reporter).map_err(|_| SelectError::UnrecognizedLayout)
         }
         (true, true) => Err(SelectError::AmbiguousLayout),
         (false, false) => Err(SelectError::UnrecognizedLayout),

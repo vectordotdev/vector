@@ -13,13 +13,13 @@ use std::{
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
-use tracing::debug;
 use vector_core::event::{
     TraceEvent as LegacyTraceEvent, TraceLayout,
     typed_trace::{
         AttrValue, Attributes, DatadogAgentEnvelope, DatadogChunkContext, DatadogEventContext,
-        DatadogSpanContext, DroppedCount, OtlpSpanFlags, Resource, SamplingPriority, Span,
-        SpanEvent, SpanId, SpanLink, SpanStatus, TraceEvent, TraceId, TraceState,
+        DatadogSpanContext, DroppedCount, IdField, InvalidIdError, OtlpSpanFlags, Resource,
+        SamplingPriority, Span, SpanEvent, SpanId, SpanLink, SpanStatus, TraceConversionIssue,
+        TraceConversionReporter, TraceEvent, TraceId, TraceState,
     },
 };
 use vrl::path::PathPrefix;
@@ -85,14 +85,18 @@ fn looks_like_datadog_span(value: &Value) -> bool {
 /// Converts a Datadog historical chunk into typed events.
 ///
 /// Partitioning is by reconstructed [`TraceId`] and `Span.service`, in first-seen
-/// pair order. Empty `spans` is success with zero outputs.
+/// pair order. Empty `spans` is success with zero outputs and reports nothing.
+/// Dropped spans, links, and attributes are reported through `reporter`.
 ///
 /// # Errors
 ///
 /// Returns [`ConversionError::NotDatadogLayout`] when the record is not a Datadog chunk.
-pub fn legacy_to_typed(legacy: &LegacyTraceEvent) -> Result<Vec<TraceEvent>, ConversionError> {
+pub fn legacy_to_typed(
+    legacy: &LegacyTraceEvent,
+    reporter: &mut impl TraceConversionReporter,
+) -> Result<Vec<TraceEvent>, ConversionError> {
     if is_historical_datadog_layout(legacy) {
-        Ok(convert_chunk(legacy))
+        Ok(convert_chunk(legacy, reporter))
     } else {
         Err(ConversionError::NotDatadogLayout)
     }
@@ -104,19 +108,23 @@ pub fn legacy_to_typed(legacy: &LegacyTraceEvent) -> Result<Vec<TraceEvent>, Con
 #[must_use]
 pub fn hinted_legacy_to_typed(
     legacy: &LegacyTraceEvent,
+    reporter: &mut impl TraceConversionReporter,
 ) -> Option<Result<Vec<TraceEvent>, ConversionError>> {
     match legacy.metadata().trace_layout() {
-        Some(TraceLayout::Datadog) => Some(legacy_to_typed(legacy)),
+        Some(TraceLayout::Datadog) => Some(legacy_to_typed(legacy, reporter)),
         Some(_) | None => None,
     }
 }
 
-fn convert_chunk(legacy: &LegacyTraceEvent) -> Vec<TraceEvent> {
+fn convert_chunk(
+    legacy: &LegacyTraceEvent,
+    reporter: &mut impl TraceConversionReporter,
+) -> Vec<TraceEvent> {
     let Some(map) = legacy.value().as_object() else {
         return Vec::new();
     };
-    let incoming = incoming_spans(map);
-    let resolved = resolve_trace_ids(incoming);
+    let incoming = incoming_spans(map, reporter);
+    let resolved = resolve_trace_ids(incoming, reporter);
     let groups = partition_first_seen(resolved);
     let envelope = ChunkEnvelope::from_event(legacy, map);
     let source_chunk_id = next_source_chunk_id();
@@ -199,43 +207,55 @@ impl ChunkEnvelope {
     }
 }
 
-fn incoming_spans(map: &ObjectMap) -> Vec<IncomingSpan> {
+fn incoming_spans(
+    map: &ObjectMap,
+    reporter: &mut impl TraceConversionReporter,
+) -> Vec<IncomingSpan> {
     map.get("spans")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(IncomingSpan::from_value)
+        .filter_map(|value| IncomingSpan::from_value(value, reporter))
         .collect()
 }
 
 impl IncomingSpan {
-    fn from_value(value: &Value) -> Option<Self> {
+    fn from_value(value: &Value, reporter: &mut impl TraceConversionReporter) -> Option<Self> {
         let span = value.as_object()?;
         let low = integer_id(span.get("trace_id")).unwrap_or(0);
         let mut meta = object_field(span, "meta").cloned().unwrap_or_default();
-        let high = high_from_tid(&meta)
-            .inspect_err(|()| {
-                debug!(message = "Dropping Datadog span with malformed _dd.p.tid.");
-            })
-            .ok()?;
+        let Ok(high) = high_from_tid(&meta) else {
+            reporter.report(TraceConversionIssue::MalformedField { field: TID_TAG });
+            return None;
+        };
         meta.remove(TID_TAG);
 
-        let span_id = SpanId::new(integer_id(span.get("span_id")).unwrap_or(0))
-            .inspect_err(|_| {
-                debug!(message = "Dropping Datadog span with zero span id.");
-            })
-            .ok()?;
+        let span_id = match SpanId::new(integer_id(span.get("span_id")).unwrap_or(0)) {
+            Ok(span_id) => span_id,
+            Err(error) => {
+                reporter.report(TraceConversionIssue::RejectedSpan {
+                    field: IdField::SpanId,
+                    error,
+                });
+                return None;
+            }
+        };
 
         Some(Self {
             low,
             high,
             service: string_field(span, "service").unwrap_or_default(),
-            span: span_from_datadog_fields(span_id, span, &meta),
+            span: span_from_datadog_fields(span_id, span, &meta, reporter),
         })
     }
 }
 
-fn span_from_datadog_fields(span_id: SpanId, map: &ObjectMap, meta: &ObjectMap) -> Span {
+fn span_from_datadog_fields(
+    span_id: SpanId,
+    map: &ObjectMap,
+    meta: &ObjectMap,
+    reporter: &mut impl TraceConversionReporter,
+) -> Span {
     let error = integer_id(map.get("error")).unwrap_or(0);
     let error_message = string_field(meta, ERROR_MESSAGE).unwrap_or_default();
     let status = if error == 0 {
@@ -244,9 +264,10 @@ fn span_from_datadog_fields(span_id: SpanId, map: &ObjectMap, meta: &ObjectMap) 
         SpanStatus::Error(error_message)
     };
 
-    let (attributes, dropped_attributes_count) = merge_meta_metrics(meta, map.get("metrics"));
-    let (events, dropped_events_count) = span_events(map.get("span_events"));
-    let (links, dropped_links_count) = span_links(map.get("span_links"));
+    let (attributes, dropped_attributes_count) =
+        merge_meta_metrics(meta, map.get("metrics"), reporter);
+    let (events, dropped_events_count) = span_events(map.get("span_events"), reporter);
+    let (links, dropped_links_count) = span_links(map.get("span_links"), reporter);
     Span {
         parent_span_id: SpanId::new(integer_id(map.get("parent_id")).unwrap_or(0)).ok(),
         start_time: timestamp_field(map, "start").unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
@@ -278,12 +299,15 @@ fn high_from_tid(meta: &ObjectMap) -> Result<Option<u64>, ()> {
     parse_hex_u64(&text).map(Some).ok_or(())
 }
 
-fn resolve_trace_ids(spans: Vec<IncomingSpan>) -> Vec<(TraceId, IncomingSpan)> {
+fn resolve_trace_ids(
+    spans: Vec<IncomingSpan>,
+    reporter: &mut impl TraceConversionReporter,
+) -> Vec<(TraceId, IncomingSpan)> {
     let tagged_by_low = tagged_ids_by_low(&spans);
     spans
         .into_iter()
         .filter_map(|incoming| {
-            let trace_id = assign_trace_id(&incoming, &tagged_by_low)?;
+            let trace_id = assign_trace_id(&incoming, &tagged_by_low, reporter)?;
             Some((trace_id, incoming))
         })
         .collect()
@@ -303,24 +327,28 @@ fn tagged_ids_by_low(spans: &[IncomingSpan]) -> HashMap<u64, HashSet<u128>> {
 fn assign_trace_id(
     span: &IncomingSpan,
     tagged_by_low: &HashMap<u64, HashSet<u128>>,
+    reporter: &mut impl TraceConversionReporter,
 ) -> Option<TraceId> {
     let tagged = tagged_by_low.get(&span.low);
     let combined = match (span.high, tagged) {
         (Some(high), _) => (u128::from(high) << 64) | u128::from(span.low),
         (None, Some(ids)) if ids.len() == 1 => *ids.iter().next().expect("len == 1"),
         (None, Some(_)) => {
-            debug!(
-                message = "Dropping Datadog span that omitted _dd.p.tid while siblings reconstructed to more than one 128-bit id."
-            );
+            reporter.report(TraceConversionIssue::MalformedField { field: TID_TAG });
             return None;
         }
         (None, None) => u128::from(span.low),
     };
-    TraceId::new(combined)
-        .inspect_err(|_| {
-            debug!(message = "Dropping Datadog span with a combined zero trace id.");
-        })
-        .ok()
+    match TraceId::new(combined) {
+        Ok(trace_id) => Some(trace_id),
+        Err(error) => {
+            reporter.report(TraceConversionIssue::RejectedSpan {
+                field: IdField::TraceId,
+                error,
+            });
+            None
+        }
+    }
 }
 
 fn partition_first_seen(
@@ -423,7 +451,11 @@ fn parse_sampling_mechanism(text: &str) -> Option<u32> {
     text.strip_prefix('-').unwrap_or(text).parse().ok()
 }
 
-fn merge_meta_metrics(meta: &ObjectMap, metrics: Option<&Value>) -> (Attributes, DroppedCount) {
+fn merge_meta_metrics(
+    meta: &ObjectMap,
+    metrics: Option<&Value>,
+    reporter: &mut impl TraceConversionReporter,
+) -> (Attributes, DroppedCount) {
     let mut attributes = Attributes::new();
     let mut dropped = DroppedCount::ZERO;
     for (key, value) in meta {
@@ -439,10 +471,7 @@ fn merge_meta_metrics(meta: &ObjectMap, metrics: Option<&Value>) -> (Attributes,
                 .is_some()
             {
                 dropped.increment(1);
-                debug!(
-                    message = "Datadog metrics key collided with meta; metrics won.",
-                    %key
-                );
+                reporter.report(TraceConversionIssue::DuplicateAttribute { key: key.as_str() });
             }
         }
     }
@@ -461,17 +490,26 @@ fn meta_struct_field(value: Option<&Value>) -> std::collections::BTreeMap<KeyStr
         .collect()
 }
 
-fn span_events(value: Option<&Value>) -> (Vec<SpanEvent>, DroppedCount) {
+fn span_events(
+    value: Option<&Value>,
+    reporter: &mut impl TraceConversionReporter,
+) -> (Vec<SpanEvent>, DroppedCount) {
     let Some(array) = value.and_then(Value::as_array) else {
         return (Vec::new(), DroppedCount::ZERO);
     };
-    let events = array.iter().filter_map(span_event_from_datadog).collect();
+    let events = array
+        .iter()
+        .filter_map(|value| span_event_from_datadog(value, reporter))
+        .collect();
     (events, DroppedCount::ZERO)
 }
 
-fn span_event_from_datadog(value: &Value) -> Option<SpanEvent> {
+fn span_event_from_datadog(
+    value: &Value,
+    reporter: &mut impl TraceConversionReporter,
+) -> Option<SpanEvent> {
     let map = value.as_object()?;
-    let (attributes, dropped_attributes_count) = event_attributes(map.get("attributes"));
+    let (attributes, dropped_attributes_count) = event_attributes(map.get("attributes"), reporter);
     Some(SpanEvent {
         name: string_field(map, "name").unwrap_or_default(),
         time: timestamp_field(map, "time_unix_nano").unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
@@ -480,7 +518,10 @@ fn span_event_from_datadog(value: &Value) -> Option<SpanEvent> {
     })
 }
 
-fn event_attributes(value: Option<&Value>) -> (Attributes, DroppedCount) {
+fn event_attributes(
+    value: Option<&Value>,
+    reporter: &mut impl TraceConversionReporter,
+) -> (Attributes, DroppedCount) {
     let mut attributes = Attributes::new();
     let mut dropped = DroppedCount::ZERO;
     let Some(map) = value.and_then(Value::as_object) else {
@@ -491,10 +532,7 @@ fn event_attributes(value: Option<&Value>) -> (Attributes, DroppedCount) {
             attributes.insert(key.clone(), attr);
         } else {
             dropped.increment(1);
-            debug!(
-                message = "Dropping unrepresentable Datadog span event attribute.",
-                %key
-            );
+            reporter.report(TraceConversionIssue::MalformedAttribute);
         }
     }
     (attributes, dropped)
@@ -526,7 +564,10 @@ fn attr_from_array_element(value: &Value) -> Option<AttrValue> {
     }
 }
 
-fn span_links(value: Option<&Value>) -> (Vec<SpanLink>, DroppedCount) {
+fn span_links(
+    value: Option<&Value>,
+    reporter: &mut impl TraceConversionReporter,
+) -> (Vec<SpanLink>, DroppedCount) {
     let Some(array) = value.and_then(Value::as_array) else {
         return (Vec::new(), DroppedCount::ZERO);
     };
@@ -534,22 +575,40 @@ fn span_links(value: Option<&Value>) -> (Vec<SpanLink>, DroppedCount) {
     let links = array
         .iter()
         .filter_map(|item| {
-            span_link_from_datadog(item).or_else(|| {
+            let link = span_link_from_datadog(item, reporter);
+            if link.is_none() {
                 dropped.increment(1);
-                debug!(message = "Dropping Datadog span link with a zero identifier.");
-                None
-            })
+            }
+            link
         })
         .collect();
     (links, dropped)
 }
 
-fn span_link_from_datadog(value: &Value) -> Option<SpanLink> {
-    let map = value.as_object()?;
+fn span_link_from_datadog(
+    value: &Value,
+    reporter: &mut impl TraceConversionReporter,
+) -> Option<SpanLink> {
+    let Some(map) = value.as_object() else {
+        report_dropped_link(reporter, IdField::TraceId, InvalidIdError::Zero);
+        return None;
+    };
     let low = decode_u64(map.get("trace_id"));
     let high = decode_u64(map.get("trace_id_high"));
-    let trace_id = TraceId::from_datadog(low, high).ok()?;
-    let span_id = SpanId::new(decode_u64(map.get("span_id"))).ok()?;
+    let trace_id = match TraceId::from_datadog(low, high) {
+        Ok(trace_id) => trace_id,
+        Err(error) => {
+            report_dropped_link(reporter, IdField::TraceId, error);
+            return None;
+        }
+    };
+    let span_id = match SpanId::new(decode_u64(map.get("span_id"))) {
+        Ok(span_id) => span_id,
+        Err(error) => {
+            report_dropped_link(reporter, IdField::SpanId, error);
+            return None;
+        }
+    };
     Some(SpanLink {
         trace_id,
         span_id,
@@ -561,6 +620,14 @@ fn span_link_from_datadog(value: &Value) -> Option<SpanLink> {
         attributes: string_map_attributes(map.get("attributes")),
         dropped_attributes_count: DroppedCount::ZERO,
     })
+}
+
+fn report_dropped_link(
+    reporter: &mut impl TraceConversionReporter,
+    field: IdField,
+    error: InvalidIdError,
+) {
+    reporter.report(TraceConversionIssue::DroppedLink { field, error });
 }
 
 fn string_map_attributes(value: Option<&Value>) -> Attributes {
@@ -634,7 +701,13 @@ mod tests {
 
     use ordered_float::NotNan;
 
+    use vector_core::event::typed_trace::TraceConversionCounts;
+
     use super::*;
+
+    fn typed_from(legacy: &LegacyTraceEvent) -> Vec<TraceEvent> {
+        legacy_to_typed(legacy, &mut TraceConversionCounts::default()).unwrap()
+    }
 
     fn from_datadog_chunk(spans: Vec<Value>) -> LegacyTraceEvent {
         let mut event = LegacyTraceEvent::from(ObjectMap::from([
@@ -693,8 +766,17 @@ mod tests {
     #[test]
     fn empty_chunk_is_success_with_zero_events() {
         let legacy = from_datadog_chunk(Vec::new());
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         assert_eq!(typed, Vec::new());
+    }
+
+    #[test]
+    fn zero_span_id_is_rejected() {
+        let legacy = from_datadog_chunk(vec![datadog_span("api", 1, 0, "root")]);
+        let mut counts = TraceConversionCounts::default();
+        let typed = legacy_to_typed(&legacy, &mut counts).unwrap();
+        assert_eq!(typed, Vec::new());
+        assert_eq!(counts.rejected_spans, 1);
     }
 
     #[test]
@@ -705,7 +787,7 @@ mod tests {
             Value::Object(ObjectMap::from([("_dd.p.dm".into(), Value::from("-3"))])),
         );
 
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         let chunk = typed[0].datadog().chunk().expect("chunk");
         assert_eq!(chunk.sampling_mechanism, Some(3));
         assert!(chunk.tags.get("_dd.p.dm").is_none());
@@ -721,7 +803,7 @@ mod tests {
             Value::Object(ObjectMap::from([("env".into(), Value::from("prod"))])),
         );
 
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         let datadog = typed[0].datadog();
 
         assert_eq!(datadog.chunk().and_then(|chunk| chunk.priority), None);
@@ -742,7 +824,7 @@ mod tests {
         let mut legacy = from_datadog_chunk(vec![datadog_span("api", 1, 10, "root")]);
         object_mut(legacy.value_mut()).insert("priority".into(), Value::from("ffffffff"));
 
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
 
         assert_eq!(
             typed[0].datadog().chunk().and_then(|chunk| chunk.priority),
@@ -758,8 +840,8 @@ mod tests {
         ]);
         let second = from_datadog_chunk(vec![datadog_span("api", 1, 12, "a2")]);
 
-        let first = legacy_to_typed(&first).unwrap();
-        let second = legacy_to_typed(&second).unwrap();
+        let first = typed_from(&first);
+        let second = typed_from(&second);
 
         assert_eq!(first.len(), 2);
         assert_eq!(
@@ -780,7 +862,7 @@ mod tests {
             datadog_span("api", 2, 20, "a2"),
             datadog_span("api", 1, 12, "a3"),
         ]);
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         assert_eq!(typed.len(), 3);
         assert_eq!(typed[0].trace_id(), TraceId::from_datadog(1, 0).unwrap());
         assert_eq!(typed[0].resource().service.as_deref(), Some("api"));
@@ -800,7 +882,7 @@ mod tests {
     fn reconstructs_128_bit_id_and_consumes_tid_tag() {
         let span = with_tid(datadog_span("api", 1, 10, "root"), 0xabc);
         let legacy = from_datadog_chunk(vec![span]);
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         assert_eq!(
             typed[0].trace_id(),
             TraceId::from_datadog(1, 0xabc).unwrap()
@@ -812,7 +894,7 @@ mod tests {
     fn recovers_low_64_from_i64_bit_pattern() {
         let span = datadog_span("api", u64::MAX, 10, "root");
         let legacy = from_datadog_chunk(vec![span]);
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         assert_eq!(
             typed[0].trace_id(),
             TraceId::from_datadog(u64::MAX, 0).unwrap()
@@ -824,7 +906,7 @@ mod tests {
         let tagged = with_tid(datadog_span("api", 7, 1, "a"), 5);
         let untagged = datadog_span("api", 7, 2, "b");
         let legacy = from_datadog_chunk(vec![tagged, untagged]);
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         assert_eq!(typed.len(), 1);
         assert_eq!(typed[0].trace_id(), TraceId::from_datadog(7, 5).unwrap());
         assert_eq!(typed[0].spans().len(), 2);
@@ -836,7 +918,7 @@ mod tests {
         let b = with_tid(datadog_span("api", 7, 2, "b"), 2);
         let untagged = datadog_span("api", 7, 3, "c");
         let legacy = from_datadog_chunk(vec![a, b, untagged]);
-        let typed = legacy_to_typed(&legacy).unwrap();
+        let typed = typed_from(&legacy);
         assert_eq!(typed.len(), 2);
         assert_eq!(typed.iter().map(|e| e.spans().len()).sum::<usize>(), 2);
     }
@@ -852,7 +934,7 @@ mod tests {
             ERROR_MESSAGE,
             "boom",
         );
-        let typed = legacy_to_typed(&from_datadog_chunk(vec![span])).unwrap();
+        let typed = typed_from(&from_datadog_chunk(vec![span]));
         assert_eq!(typed[0].spans()[0].status, SpanStatus::Error("boom".into()));
         assert_eq!(
             typed[0].spans()[0].attributes.get(ERROR_MESSAGE),
@@ -880,7 +962,7 @@ mod tests {
                 Value::Float(NotNan::new(1.5).unwrap()),
             )])),
         );
-        let typed = legacy_to_typed(&from_datadog_chunk(vec![span])).unwrap();
+        let typed = typed_from(&from_datadog_chunk(vec![span]));
         assert_eq!(
             typed[0].spans()[0].attributes.get("shared"),
             Some(&AttrValue::Float(1.5))
@@ -899,7 +981,7 @@ mod tests {
             datadog_span("web", 1, 11, "w"),
         ]);
         legacy.add_finalizer(EventFinalizer::new(batch));
-        let mut typed = legacy_to_typed(&legacy).unwrap();
+        let mut typed = typed_from(&legacy);
         assert_eq!(typed.len(), 2);
         assert_eq!(typed[0].metadata().finalizers().len(), 1);
         assert_eq!(typed[1].metadata().finalizers().len(), 1);
@@ -930,6 +1012,6 @@ mod tests {
         legacy
             .metadata_mut()
             .set_trace_layout(TraceLayout::OtlpResourceSpans);
-        assert!(hinted_legacy_to_typed(&legacy).is_none());
+        assert!(hinted_legacy_to_typed(&legacy, &mut TraceConversionCounts::default()).is_none());
     }
 }
