@@ -3375,6 +3375,15 @@ where
                     );
                     return;
                 }
+                if startup
+                    && watcher.identity().is_some_and(|identity| {
+                        fp_map
+                            .get(&file_id)
+                            .is_some_and(|previous| previous.identity() == Some(identity))
+                    })
+                {
+                    return;
+                }
                 if let ReadFrom::Checkpoint(file_position) = read_from {
                     self.emitter.emit_file_resumed(&path, file_position);
                 } else {
@@ -8025,6 +8034,51 @@ mod tests {
             checkpoints.get(file_id),
             Some(6),
             "a newly watched file must be able to record its progress"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_startup_paths_keep_one_checkpoint_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"first\nsecond\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut small, &NoopEmitter)
+            .await
+            .expect("the file must fingerprint");
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::new();
+
+        server
+            .watch_new_file(path.clone(), file_id, &mut readers, &checkpoints, true)
+            .await;
+        let first_generation = readers.get(&file_id).unwrap().generation();
+        server
+            .watch_new_file(path, file_id, &mut readers, &checkpoints, true)
+            .await;
+
+        let reader = readers.get(&file_id).unwrap();
+        assert_eq!(
+            reader.generation(),
+            first_generation,
+            "the same inode must not create another startup generation"
+        );
+        checkpoints.acknowledge_reader(reader.generation(), 6);
+        assert_eq!(
+            checkpoints.get(file_id),
+            Some(6),
+            "a discarded duplicate must not pin the persisted position"
         );
     }
 
