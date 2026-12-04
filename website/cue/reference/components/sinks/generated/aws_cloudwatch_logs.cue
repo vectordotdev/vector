@@ -146,7 +146,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 		required: true
 		type: string: {
 			examples: ["group-name", "group-{{ file }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	kms_key: {
@@ -214,7 +214,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 		required: true
 		type: string: {
 			examples: ["stream-{{ host }}", "%Y-%m-%d", "stream-name"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tags: {

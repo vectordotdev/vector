@@ -36,16 +36,16 @@ releases: "0.29.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["databend sink"]
 			description: """
 				A new `databend` sink was added to forward logs to [Databend](https://databend.rs/).
 				"""
 			contributors: ["everpcpc"]
-			pr_numbers: [15898, 16829]
+			pr_numbers:   [15898, 16829]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector components can now bind to the same port on different IP addresses including
@@ -53,10 +53,10 @@ releases: "0.29.0": {
 				conflicted.
 				"""
 			contributors: ["ruhi-stripe"]
-			pr_numbers: [14187]
+			pr_numbers:   [14187]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["amqp source", "amqp sink"]
 			description: """
 				The `amqp` source and sink now support TLS connections.
@@ -64,16 +64,16 @@ releases: "0.29.0": {
 			pr_numbers: [16604]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http_server source"]
 			description: """
 				The `http_server` source now supports receiving requests using `zstd` compression.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16587]
+			pr_numbers:   [16587]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["socket source"]
 			description: """
 				The `socket` source now has a `max_connection_duration_secs` option that will
@@ -81,10 +81,10 @@ releases: "0.29.0": {
 				clients to reconnect when connecting through a load balancer.
 				"""
 			contributors: ["joscha-alisch"]
-			pr_numbers: [16489]
+			pr_numbers:   [16489]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["webhdfs sink"]
 			description: """
 				A new `webhdfs` sink was added to send log data to HDFS via the
@@ -96,10 +96,10 @@ releases: "0.29.0": {
 				storage support.
 				"""
 			contributors: ["Xuanwo"]
-			pr_numbers: [16557]
+			pr_numbers:   [16557]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				Support for AWS credential files was re-added for all AWS components. This was
@@ -107,10 +107,10 @@ releases: "0.29.0": {
 				official Rust SDK.
 				"""
 			contributors: ["protochron"]
-			pr_numbers: [16633]
+			pr_numbers:   [16633]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["loki sink"]
 			description: """
 				The `loki` sink now supports sending a field containing a map as labels with
@@ -124,20 +124,20 @@ releases: "0.29.0": {
 				to send the key/value map stored at `labels` as the set of labels to Loki.
 				"""
 			contributors: ["hargut"]
-			pr_numbers: [16591]
+			pr_numbers:   [16591]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws provider"]
 			description: """
 				AWS components can now also assume-role whenever static credentials are provided in the
 				configuration file through the `auth.assume_role` option.
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [16715]
+			pr_numbers:   [16715]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["codecs", "sinks"]
 			description: """
 				A new `csv` encoding option was added for sinks. Example configuration:
@@ -157,30 +157,30 @@ releases: "0.29.0": {
 				added in the future.
 				"""
 			contributors: ["everpcpc"]
-			pr_numbers: [16603, 16828]
+			pr_numbers:   [16603, 16828]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog provider"]
 			description: """
 				The deprecated `api_key` option was removed from Datadog sinks. It had been replaced
 				by `default_api_key`.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [16750]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_s3 source"]
 			description: """
 				The `aws_s3` source no longer deadlocks under low `client_concurrency` when
 				`acknowledgements` are enabled.
 				"""
 			contributors: ["mdeltito"]
-			pr_numbers: [16742]
+			pr_numbers:   [16742]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["socket source"]
 			description: """
 				The `socket` source `max_length` option was deprecated in-lieu of the options
@@ -193,67 +193,67 @@ releases: "0.29.0": {
 			pr_numbers: [16752]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now adds `container_image_id` as metadata to log
 				events.
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [16769]
+			pr_numbers:   [16769]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["statsd sink"]
 			description: """
 				The `statsd` sink now supports encoding aggregate histograms. Not supported, yet, is
 				encoding sketches as histograms.
 				"""
 			contributors: ["pedro-stanaka"]
-			pr_numbers: [14762]
+			pr_numbers:   [14762]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				Encoding of timestamps by the `gelf` codec was fixed to correctly encode as an
 				integer rather than an RFC3339 string.
 				"""
 			contributors: ["scMarkus"]
-			pr_numbers: [16749]
+			pr_numbers:   [16749]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["releasing"]
 			description: """
 				The distributed SystemD unit file now has `Restart` set to `Always` to match
 				expected user behavior when Vector exits.
 				"""
 			contributors: ["KannarFr"]
-			pr_numbers: [16822]
+			pr_numbers:   [16822]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				Vector now logs signals that it receives, and handles, at the INFO level. Unhandled
 				signals are ignored.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16835]
+			pr_numbers:   [16835]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl: stdlib"]
 			description: """
 				An `hmac` function was added to VRL to calculate
 				[HMACs](https://en.wikipedia.org/wiki/HMAC).
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [15371]
+			pr_numbers:   [15371]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["core"]
 			description: """
 				Comparisons of float fields in Vector was fixed to completely compare the value.
@@ -264,17 +264,17 @@ releases: "0.29.0": {
 			pr_numbers: [16926]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now handles larger counts for summary metrics (up to
 				uint64 instead of uint32).
 				"""
 			contributors: ["uralmetal"]
-			pr_numbers: [16946, 16508]
+			pr_numbers:   [16946, 16508]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl: stdlib"]
 			description: """
 				A few functions to generate random values were added to VRL:
@@ -286,16 +286,16 @@ releases: "0.29.0": {
 			pr_numbers: [16768]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["aws_ecs_metrics source"]
 			description: """
 				The `aws_ecs_metrics` source now collects `precpu_online_cpus` stats.
 				"""
 			contributors: ["asingh072318"]
-			pr_numbers: [16768]
+			pr_numbers:   [16768]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["file source"]
 			description: """
 				The `file` source now handles acknowledgements when Vector is shutting down and
@@ -303,10 +303,10 @@ releases: "0.29.0": {
 				acknowledgements once Vector starts to shut down.
 				"""
 			contributors: ["jches"]
-			pr_numbers: [16928]
+			pr_numbers:   [16928]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now backs-off when retrying failed requests to the
@@ -314,17 +314,17 @@ releases: "0.29.0": {
 				events.
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [17009]
+			pr_numbers:   [17009]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["appsignal sink"]
 			description: """
 				A new `appsignal` sink was added to forward logs and metrics to
 				[AppSignal](https://www.appsignal.com/).
 				"""
 			contributors: ["tombruijn"]
-			pr_numbers: [16650]
+			pr_numbers:   [16650]
 		},
 	]
 

@@ -351,6 +351,11 @@ jobs:
               - ".github/actions/setup/**"
             cross-yml:
               - ".github/workflows/cross.yml"
+              - "Cross.toml"
+              - "Makefile"
+              - "scripts/cross/**"
+              - "scripts/environment/download.sh"
+              - "scripts/environment/install-protoc.sh"
               - ".github/workflows/changes.yml"
             unit_mac-yml:
               - ".github/workflows/unit_mac.yml"
