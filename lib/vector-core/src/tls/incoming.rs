@@ -74,8 +74,7 @@ impl MaybeTlsSettings {
         self.listen_reloadable(listener, reloader)
     }
 
-    /// Like [`bind_reloadable`](Self::bind_reloadable), but wraps an already-bound listener
-    /// instead of binding a new one, for listeners inherited from outside Vector (e.g. systemd).
+    /// Like [`bind_reloadable`](Self::bind_reloadable), but for an already-bound listener.
     pub fn listen_reloadable(
         &self,
         listener: TcpListener,

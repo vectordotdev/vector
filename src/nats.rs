@@ -159,9 +159,6 @@ pub(crate) fn validate_tls_cert_key_pair(
 pub(crate) fn validate_tls_protocol_versions(
     tls_config: &TlsEnableableConfig,
 ) -> Result<(), NatsConfigError> {
-    if !tls_config.enabled.unwrap_or(false) {
-        return Ok(());
-    }
     vector_lib::tls::enforce_protocol_version_bounds(
         tls_config.options.min_version,
         tls_config.options.max_version,
@@ -360,6 +357,24 @@ mod tests {
         };
         let error = from_tls_auth_config("test", None, Some(&tls_config))
             .expect_err("async-nats cannot enforce a TLS v1.3 minimum");
+        assert!(
+            matches!(error, NatsConfigError::ProtocolVersion { .. }),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_tls_protocol_versions_checks_bounds_without_tls_enabled() {
+        let tls_config = TlsEnableableConfig {
+            enabled: None,
+            options: crate::tls::TlsConfig {
+                min_version: Some(crate::tls::TlsVersion::Tls13),
+                ..Default::default()
+            },
+        };
+        let error = validate_tls_protocol_versions(&tls_config).expect_err(
+            "a `tls://` URL turns TLS on, so the bound must be checked even without `enabled`",
+        );
         assert!(
             matches!(error, NatsConfigError::ProtocolVersion { .. }),
             "unexpected error: {error}"

@@ -164,26 +164,27 @@ impl KafkaAuthConfig {
         &self,
         client: &ClientConfig,
     ) -> crate::Result<()> {
-        let Some(tls) = self.tls.as_ref().filter(|tls| tls.enabled.unwrap_or(false)) else {
-            return Ok(());
-        };
-        if tls.options.min_version.is_none() && tls.options.max_version.is_none() {
+        let tls_in_use = client.get("security.protocol").is_some_and(|protocol| {
+            protocol.eq_ignore_ascii_case("ssl") || protocol.eq_ignore_ascii_case("sasl_ssl")
+        });
+        if !tls_in_use {
             return Ok(());
         }
-        // librdkafka applies `ssl.cipher.suites` itself, and its last `@SECLEVEL=n` sets the level.
+        let Some(options) = self.tls.as_ref().map(|tls| &tls.options) else {
+            return Ok(());
+        };
+        if options.min_version.is_none() && options.max_version.is_none() {
+            return Ok(());
+        }
+        // OpenSSL parses the list itself, as librdkafka does, so directives resolve as at runtime.
         let security_level = client
             .get("ssl.cipher.suites")
-            .and_then(|ciphers| ciphers.rsplit_once("@SECLEVEL="))
-            .and_then(|(_, rest)| {
-                let digits = rest
-                    .find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(rest.len());
-                rest.get(..digits)?.parse().ok()
-            });
+            .map(vector_lib::tls::cipher_list_security_level)
+            .transpose()?;
         // librdkafka has no protocol version settings, so only host policy can enforce a bound.
         vector_lib::tls::enforce_protocol_version_bounds(
-            tls.options.min_version,
-            tls.options.max_version,
+            options.min_version,
+            options.max_version,
             "librdkafka",
             vector_lib::tls::host_protocol_version_range(security_level)?,
         )?;
@@ -270,5 +271,32 @@ mod tests {
         client_config.set("ssl.cipher.suites", "DEFAULT:@SECLEVEL=0:@SECLEVEL=2");
         auth.enforce_protocol_version_bounds(&client_config)
             .expect("level 2 refuses TLS v1.0 and v1.1 again");
+    }
+
+    #[test]
+    fn tls_turned_on_only_via_security_protocol_is_still_enforced() {
+        let auth = KafkaAuthConfig {
+            tls: Some(TlsEnableableConfig {
+                enabled: None,
+                options: TlsConfig {
+                    min_version: Some(TlsVersion::Tls13),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        };
+        let mut client_config = ClientConfig::new();
+        client_config.set("security.protocol", "ssl");
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect_err("security.protocol alone turns TLS on, so the bound must still be checked");
+    }
+
+    #[test]
+    fn bounds_are_ignored_when_tls_is_not_in_use() {
+        let auth = auth_with_min_version(TlsVersion::Tls13);
+        let mut client_config = ClientConfig::new();
+        client_config.set("security.protocol", "plaintext");
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect("plaintext never negotiates TLS, so the bound is moot");
     }
 }

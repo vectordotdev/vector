@@ -30,7 +30,7 @@ pub use settings::{
     MaybeTlsSettings, PEM_START_MARKER, TEST_PEM_CA_PATH, TEST_PEM_CLIENT_CRT_PATH,
     TEST_PEM_CLIENT_KEY_PATH, TEST_PEM_CRT_PATH, TEST_PEM_INTERMEDIATE_CA_PATH, TEST_PEM_KEY_PATH,
     TlsConfig, TlsEnableableConfig, TlsSettings, TlsSourceConfig, TlsVersion,
-    host_protocol_version_range,
+    cipher_list_security_level, host_protocol_version_range,
 };
 
 /// Install the built-in process-wide Rustls provider if none is already installed.
@@ -169,12 +169,19 @@ pub enum TlsError {
     SetVerifyCert { source: ErrorStack },
     #[snafu(display("Error setting the TLS protocol version: {}", source))]
     SetTlsVersion { source: ErrorStack },
+    #[snafu(display("Invalid `ssl.cipher.suites`: {}", source))]
+    InvalidCipherList { source: ErrorStack },
     #[snafu(display(
         "`min_version` ({}) must not be greater than `max_version` ({})",
         min,
         max
     ))]
     InvalidTlsVersionRange { min: TlsVersion, max: TlsVersion },
+    #[snafu(display(
+        "`tls.min_version` and `tls.max_version` require `tls.enabled: true`. Without it, the \
+         component skips TLS or uses its TLS library's defaults."
+    ))]
+    ProtocolVersionWithoutTls,
     #[snafu(display(
         "No TLS protocol version is usable: the host's OpenSSL configuration allows none within \
          `min_version`/`max_version`. OpenSSL security levels above 0 also disable TLS v1.0 and \

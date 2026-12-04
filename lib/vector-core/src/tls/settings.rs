@@ -10,8 +10,8 @@ use std::{
 use super::{
     AddCertToStoreSnafu, AddExtraChainCertSnafu, CaStackPushSnafu, ClientCertVerifier,
     CreateAcceptorSnafu, EncodeAlpnProtocolsSnafu, FileOpenFailedSnafu, FileReadFailedSnafu,
-    MaybeTls, NewCaStackSnafu, NewStoreBuilderSnafu, ParsePkcs12Snafu, PrivateKeyParseSnafu,
-    Result, SetAlpnProtocolsSnafu, SetCertificateSnafu, SetPrivateKeySnafu,
+    InvalidCipherListSnafu, MaybeTls, NewCaStackSnafu, NewStoreBuilderSnafu, ParsePkcs12Snafu,
+    PrivateKeyParseSnafu, Result, SetAlpnProtocolsSnafu, SetCertificateSnafu, SetPrivateKeySnafu,
     SetSessionIdContextSnafu, SetTlsVersionSnafu, SetVerifyCertSnafu, SslBuildSnafu, TlsError,
     X509ParseSnafu, client_cert_verifier::verify_client_cert,
 };
@@ -365,7 +365,7 @@ impl TlsSettings {
             return Err(TlsError::InvalidTlsVersionRange { min, max });
         }
 
-        Ok(Self {
+        let settings = Self {
             verify_certificate: options.verify_certificate.unwrap_or(!for_server),
             verify_hostname: options.verify_hostname.unwrap_or(!for_server),
             authorities: options.load_authorities()?,
@@ -376,7 +376,14 @@ impl TlsSettings {
             min_version: options.min_version,
             max_version: options.max_version,
             client_cert_verifier: None,
-        })
+        };
+
+        // Fail at construction, not on the first connection attempt, if the window is empty.
+        if settings.min_version.is_some() || settings.max_version.is_some() {
+            settings.apply_protocol_versions(&mut host_context()?, for_server)?;
+        }
+
+        Ok(settings)
     }
 
     /// Authorize TLS clients with `verifier`, on top of chain validation. Server only.
@@ -690,6 +697,15 @@ fn host_security_level() -> Result<u32> {
     Ok(host_context()?.build().security_level())
 }
 
+/// The OpenSSL security level that applying `ciphers` to a fresh host context ends up at.
+pub fn cipher_list_security_level(ciphers: &str) -> Result<u32> {
+    let mut context = host_context()?;
+    context
+        .set_cipher_list(ciphers)
+        .context(InvalidCipherListSnafu)?;
+    Ok(context.build().security_level())
+}
+
 /// The lowest and highest TLS versions `context` can still negotiate, or `None` if none is left.
 fn negotiable_range(
     context: &mut SslContextBuilder,
@@ -965,6 +981,10 @@ impl MaybeTlsSettings {
                         (true, None) => Err(TlsError::MissingRequiredIdentity),
                         _ => Ok(Self::Tls(tls)),
                     }
+                } else if config.options.min_version.is_some()
+                    || config.options.max_version.is_some()
+                {
+                    Err(TlsError::ProtocolVersionWithoutTls)
                 } else {
                     Ok(Self::Raw(())) // Explicitly disabled, still no TLS settings
                 }
@@ -1500,16 +1520,11 @@ mod test {
     // The bundled OpenSSL defaults to security level 2, which refuses TLS v1.0 and v1.1.
     #[test]
     fn security_level_counts_against_the_window() {
-        let settings = TlsSettings::from_options(Some(&TlsConfig {
+        let error = TlsSettings::from_options(Some(&TlsConfig {
             max_version: Some(TlsVersion::Tls11),
             ..Default::default()
         }))
-        .unwrap();
-
-        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-        let error = settings
-            .apply_context(&mut builder)
-            .expect_err("TLS v1.0 and v1.1 are unusable at the default security level");
+        .expect_err("TLS v1.0 and v1.1 are unusable at the default security level");
         assert!(
             matches!(error, TlsError::EmptyTlsVersionWindow),
             "unexpected error: {error}"
@@ -1693,6 +1708,29 @@ mod test {
     fn from_config_with_certificate() {
         let config = settings_from_config(Some(true), true, true, true);
         assert!(config.is_tls());
+    }
+
+    #[test]
+    fn from_config_requires_tls_enabled_for_version_bounds() {
+        let bounded = |enabled| TlsEnableableConfig {
+            enabled,
+            options: TlsConfig {
+                min_version: Some(TlsVersion::Tls12),
+                ..Default::default()
+            },
+        };
+
+        for enabled in [None, Some(false)] {
+            let error = MaybeTlsSettings::from_config(Some(&bounded(enabled)), false)
+                .expect_err("version bounds without `tls.enabled: true` must be rejected");
+            assert!(
+                matches!(error, TlsError::ProtocolVersionWithoutTls),
+                "unexpected error: {error}"
+            );
+        }
+
+        MaybeTlsSettings::from_config(Some(&bounded(Some(true))), false)
+            .expect("version bounds with `tls.enabled: true` should be accepted");
     }
 
     fn settings_from_config(
