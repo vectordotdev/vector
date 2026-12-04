@@ -201,6 +201,10 @@ impl WebSocketSource {
             };
 
             if let Err(error) = result {
+                // Store last_message_id early, in case reconnect takes too long, or we exit early
+                // due to some unrecoverable error
+                self.store_last_message_id().await;
+
                 match error {
                     WebSocketSourceError::RemoteClosed { frame } => {
                         warn!(
@@ -241,9 +245,6 @@ impl WebSocketSource {
                         );
                     }
                 }
-
-                // Store last_message_id early, in case reconnect takes too long
-                self.store_last_message_id().await;
 
                 if self
                     .reconnect(&mut out, &mut ws_sink, &mut ws_source)
