@@ -13605,6 +13605,7 @@ dependencies = [
  "enumflags2",
  "env-test-util",
  "float_eq",
+ "foreign-types",
  "futures",
  "futures-util",
  "indexmap 2.14.2",
