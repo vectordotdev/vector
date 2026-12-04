@@ -192,36 +192,10 @@ impl HttpSinkConfig {
         validate_headers(&request.headers, self.auth.is_some())?;
 
         if let Some(HttpSinkAuth::OAuth2(config)) = &self.auth {
-            config.validate()?;
-
-            // Without a client secret and without a client certificate, the token endpoint
-            // cannot authenticate the client, and each request fails at runtime.
-            if config.client_secret.is_none() && !self.has_client_certificate() {
-                return Err(
-                    "`auth.client_secret` is required unless a client certificate is set in \
-                     `auth.tls` or `tls`"
-                        .into(),
-                );
-            }
+            config.validate_for_sink(self.tls.as_ref())?;
         }
 
         Ok(())
-    }
-
-    /// Returns `true` when a client certificate is configured for the token endpoint.
-    ///
-    /// `auth.tls` replaces `tls` for the token endpoint. It does not merge with it. Thus a set
-    /// `auth.tls` decides alone whether the token endpoint sees a client certificate.
-    fn has_client_certificate(&self) -> bool {
-        let Some(HttpSinkAuth::OAuth2(config)) = &self.auth else {
-            return false;
-        };
-
-        config
-            .tls
-            .as_ref()
-            .or(self.tls.as_ref())
-            .is_some_and(|tls| tls.crt_file.is_some())
     }
 
     #[cfg(test)]

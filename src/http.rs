@@ -325,6 +325,30 @@ impl HttpSinkAuth {
 }
 
 impl OAuth2Config {
+    /// Checks these settings and the sink TLS settings.
+    ///
+    /// Vector rejects a configuration that cannot authenticate the client to the token endpoint:
+    /// it has no client secret and no client certificate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`OAuth2Config::validate`]. Returns an error when the client has no
+    /// way to authenticate.
+    pub fn validate_for_sink(&self, sink_tls: Option<&TlsConfig>) -> crate::Result<()> {
+        self.validate()?;
+
+        let tls = self.tls.as_ref().or(sink_tls);
+        if self.client_secret.is_none() && tls.is_none_or(|tls| tls.crt_file.is_none()) {
+            return Err(
+                "`auth.client_secret` is required unless a client certificate is set in \
+                 `auth.tls` or `tls`"
+                    .into(),
+            );
+        }
+
+        Ok(())
+    }
+
     /// Checks these settings.
     ///
     /// # Errors
