@@ -234,6 +234,8 @@ impl WebSocketSource {
                 }
             }
         }
+
+        self.store_last_message_id().await;
         Ok(())
     }
 
