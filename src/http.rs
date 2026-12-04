@@ -14,7 +14,10 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use serde_with::serde_as;
-use tokio::{net::TcpStream, time::Instant};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::Instant,
+};
 use tower::{Layer, Service};
 use tower_http::{
     classify::{ServerErrorsAsFailures, SharedClassifier},
@@ -23,12 +26,8 @@ use tower_http::{
 use tracing::Span;
 use vector_http::CpuTimedExecutor;
 use vector_lib::{
-    configurable::configurable_component,
-    cpu_time::spawn_timed_without_span,
-    internal_event::emit,
-    sensitive_string::SensitiveString,
-    tcp::TcpKeepaliveConfig,
-    tls::{MaybeTlsIncomingStream, TlsError},
+    configurable::configurable_component, cpu_time::spawn_timed_without_span, internal_event::emit,
+    sensitive_string::SensitiveString, tcp::TcpKeepaliveConfig,
 };
 
 #[cfg(feature = "aws-core")]
@@ -379,8 +378,8 @@ where
 }
 
 /// Serves HTTP/1.1 and HTTP/2 (prior knowledge or ALPN) on the connections from `incoming`
-/// (usually `MaybeTlsListener::accept_stream`) until `shutdown` resolves, then drops `incoming`
-/// and waits for the open connections to finish.
+/// (usually `MaybeTlsListener::accept_stream`, or a Unix domain socket listener stream) until
+/// `shutdown` resolves, then drops `incoming` and waits for the open connections to finish.
 ///
 /// `make_service` builds the service for each accepted connection. Connection errors are
 /// logged at debug level and do not stop the server.
@@ -392,14 +391,15 @@ where
 ///
 /// Returns an error if accepting a connection fails. Connections that are already open keep
 /// running.
-pub async fn serve<I, F, S, B>(
+pub async fn serve<I, C, E, F, S, B>(
     incoming: I,
     shutdown: impl Future<Output = ()>,
     mut make_service: F,
-) -> Result<(), TlsError>
+) -> Result<(), E>
 where
-    I: Stream<Item = Result<MaybeTlsIncomingStream<TcpStream>, TlsError>>,
-    F: FnMut(&MaybeTlsIncomingStream<TcpStream>) -> S,
+    I: Stream<Item = Result<C, E>>,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnMut(&C) -> S,
     S: Service<Request<Incoming>, Response = Response<B>> + Clone + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Into<Box<dyn StdError + Send + Sync>>,

@@ -1,12 +1,28 @@
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+use std::fs::remove_file;
 use std::{collections::HashMap, fmt, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use futures::{FutureExt, TryFutureExt};
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+use tokio::net::UnixListener;
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+use tokio_stream::wrappers::UnixListenerStream;
 use tower::ServiceBuilder;
 use tracing::Span;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     config::{LogNamespace, SourceAcknowledgementsConfig},
+    configurable::configurable_component,
     event::{BatchNotifier, BatchStatus, BatchStatusReceiver, Event},
     internal_event::emit,
 };
@@ -22,6 +38,11 @@ use warp::{
 };
 
 use super::encoding::{capped_body, decompress_body};
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+use crate::internal_events::UnixSocketFileDeleteError;
 use crate::{
     SourceSender,
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
@@ -33,6 +54,41 @@ use crate::{
     sources::util::http::HttpMethod,
     tls::{MaybeTlsSettings, TlsAcceptorReloader, TlsEnableableConfig, TlsError},
 };
+
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+use crate::sources::util::{change_socket_ownership, change_socket_permissions};
+
+/// Configuration for listening on a Unix domain socket.
+#[configurable_component]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnixSocketConfig {
+    /// The Unix domain socket path to listen for connections on.
+    #[configurable(metadata(docs::examples = "/var/run/vector-http.sock"))]
+    pub path: std::path::PathBuf,
+
+    /// Unix file mode bits to apply to the Unix socket file.
+    ///
+    /// Note: The file mode value can be specified in any numeric format supported by your configuration
+    /// language, but it is most intuitive to use an octal number.
+    #[configurable(metadata(docs::examples = 0o660))]
+    #[configurable(metadata(docs::examples = 0o666))]
+    #[serde(default)]
+    pub file_mode: Option<u32>,
+
+    /// User ID to own the Unix socket file.
+    #[configurable(metadata(docs::examples = 1000))]
+    #[serde(default)]
+    pub file_uid: Option<u32>,
+
+    /// Group ID to own the Unix socket file.
+    #[configurable(metadata(docs::examples = 1000))]
+    #[serde(default)]
+    pub file_gid: Option<u32>,
+}
 
 pub trait HttpSource: Clone + Send + Sync + 'static {
     // This function can be defined to enrich events with additional HTTP
@@ -132,7 +188,8 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
     #[allow(clippy::too_many_arguments)]
     fn run(
         self,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
+        #[cfg(unix)] socket: Option<&UnixSocketConfig>,
         path: &str,
         method: HttpMethod,
         response_code: StatusCode,
@@ -144,6 +201,23 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
         acknowledgements: SourceAcknowledgementsConfig,
         keepalive_settings: KeepaliveConfig,
     ) -> crate::Result<crate::sources::Source> {
+        #[cfg(unix)]
+        if socket.is_some() && tls.and_then(|config| config.enabled).unwrap_or(false) {
+            return Err("`tls` cannot be used when `socket` is configured.".into());
+        }
+        #[cfg(all(
+            unix,
+            not(any(feature = "sources-socket", feature = "sources-utils-net-unix"))
+        ))]
+        if socket.is_some() {
+            return Err("Unix socket support is not enabled in this build.".into());
+        }
+        #[cfg(all(
+            unix,
+            any(feature = "sources-socket", feature = "sources-utils-net-unix")
+        ))]
+        let socket = socket.cloned();
+
         let tls = MaybeTlsSettings::from_config(tls, true)?;
         // Binding would catch this too, but only once the source runs.
         if tls_reloader.is_some() && tls.is_raw() {
@@ -270,39 +344,84 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
             });
 
             let span = Span::current();
+            if let Some(address) = address {
+                info!(message = "Building HTTP server.", address = %address);
 
-            info!(message = "Building HTTP server.", address = %address);
+                let listener = tls
+                    .bind_reloadable(&address, tls_reloader)
+                    .await
+                    .inspect_err(|err| error!("An error occurred: {err:?}."))?
+                    .with_keepalive(keepalive_settings.tcp_keepalive);
 
-            let listener = tls
-                .bind_reloadable(&address, tls_reloader)
+                serve(
+                    listener.accept_stream(),
+                    cx.shutdown.map(|_| ()),
+                    move |conn| {
+                        let remote_addr = conn.peer_addr();
+                        ServiceBuilder::new()
+                            .layer(build_http_trace_layer(span.clone()))
+                            .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
+                                MaxConnectionAgeLayer::new(
+                                    Duration::from_secs(secs),
+                                    keepalive_settings.max_connection_age_jitter_factor,
+                                    remote_addr,
+                                )
+                            }))
+                            .map_request(move |mut request: http::Request<_>| {
+                                request.extensions_mut().insert(PeerAddr::new(remote_addr));
+
+                                request
+                            })
+                            .service(warp::service(routes.clone()))
+                    },
+                )
                 .await
-                .inspect_err(|err| error!("An error occurred: {err:?}."))?
-                .with_keepalive(keepalive_settings.tcp_keepalive);
+                .inspect_err(|err| error!("An error occurred: {err:?}."))?;
+            } else {
+                #[cfg(all(
+                    unix,
+                    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+                ))]
+                if let Some(UnixSocketConfig {
+                    path,
+                    file_mode,
+                    file_uid,
+                    file_gid,
+                }) = socket
+                {
+                    let listener = UnixListener::bind(&path).inspect_err(|err| {
+                        error!(message = "Failed to bind Unix socket.", ?path, %err);
+                    })?;
 
-            serve(
-                listener.accept_stream(),
-                cx.shutdown.map(|_| ()),
-                move |conn| {
-                    let remote_addr = conn.peer_addr();
-                    ServiceBuilder::new()
-                        .layer(build_http_trace_layer(span.clone()))
-                        .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
-                            MaxConnectionAgeLayer::new(
-                                Duration::from_secs(secs),
-                                keepalive_settings.max_connection_age_jitter_factor,
-                                remote_addr,
-                            )
-                        }))
-                        .map_request(move |mut request: http::Request<_>| {
-                            request.extensions_mut().insert(PeerAddr::new(remote_addr));
+                    if let Err(error) = change_socket_ownership(&path, file_uid, file_gid) {
+                        error!(message = "Failed to set socket ownership.", ?path, %error);
+                        return Err(error);
+                    }
 
-                            request
-                        })
-                        .service(warp::service(routes.clone()))
-                },
-            )
-            .await
-            .inspect_err(|err| error!("An error occurred: {err:?}."))?;
+                    if let Err(error) = change_socket_permissions(&path, file_mode) {
+                        error!(message = "Failed to set socket permissions.", ?path, %error);
+                        return Err(error);
+                    }
+
+                    info!(message = "Building HTTP server.", path = %path.display());
+
+                    // Removes the socket file even if the topology drops this future before
+                    // `serve` finishes draining connections.
+                    let _socket_file = SocketFileGuard(&path);
+
+                    serve(
+                        UnixListenerStream::new(listener),
+                        cx.shutdown.map(|_| ()),
+                        move |_conn| {
+                            ServiceBuilder::new()
+                                .layer(build_http_trace_layer(span.clone()))
+                                .service(warp::service(routes.clone()))
+                        },
+                    )
+                    .await
+                    .inspect_err(|err| error!("An error occurred: {err:?}."))?;
+                }
+            }
 
             Ok(())
         }))
@@ -320,6 +439,27 @@ struct PeerAddr(SocketAddr);
 impl PeerAddr {
     const fn new(addr: SocketAddr) -> Self {
         Self(addr)
+    }
+}
+
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+struct SocketFileGuard<'a>(&'a std::path::Path);
+
+#[cfg(all(
+    unix,
+    any(feature = "sources-socket", feature = "sources-utils-net-unix")
+))]
+impl Drop for SocketFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = remove_file(self.0) {
+            emit(UnixSocketFileDeleteError {
+                path: self.0,
+                error,
+            });
+        }
     }
 }
 
