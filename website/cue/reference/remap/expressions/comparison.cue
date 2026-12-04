@@ -1,7 +1,7 @@
 package metadata
 
 remap: expressions: comparison: {
-	title:       "Comparison"
+	title: "Comparison"
 	description: """
 		A _comparison_ expression compares two expressions (operands) and produces a Boolean as defined by the
 		operator. Please refer to the [match function](\(urls.vrl_match_function)) for matching a string against a regex.

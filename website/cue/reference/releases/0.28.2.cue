@@ -12,7 +12,7 @@ releases: "0.28.2": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source", "logstash source", "fluent source"]
 			description: """
 				TCP-based sources like `socket`, `logstash`, and `fluent` would sometimes panic when
@@ -20,10 +20,10 @@ releases: "0.28.2": {
 				connections than 2, which is intended to be the minimum limit.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16858]
+			pr_numbers:   [16858]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http_server source"]
 			description: """
 				The `http_server` source again has the correct default accept `method` of `POST`
@@ -32,27 +32,27 @@ releases: "0.28.2": {
 			pr_numbers: [16746]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["elasticsearch sink"]
 			description: """
 				The `elasticsearch` sink no longer panics when `bulk.index` is unspecified and the
 				default `mode` of `bulk` is used. Instead it defaults again to `vector-%Y.%m.%d`.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16723]
+			pr_numbers:   [16723]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["syslog source"]
 			description: """
 				The `syslog` source again correctly inserts the source IP of the connection that
 				events come in on as `source_ip` rather than `source_id`.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16836, 16837]
+			pr_numbers:   [16836, 16837]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				The `log_schema.timestamp_key` can again be set to `""` to suppress adding of
@@ -75,11 +75,17 @@ releases: "0.28.2": {
 		{sha: "721ee1b880395106cb6b5c53c7ba262700100c2b", date: "2023-03-21 00:46:53 UTC", description: "bump openssl from 0.10.46 to 0.10.47", pr_number: 16863, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 3, insertions_count: 6, deletions_count: 6},
 		{sha: "a34edf45aaaac0eb57c72640b06b583483875009", date: "2023-03-24 19:43:11 UTC", description: "bump openssl from 0.10.47 to 0.10.48", pr_number: 16941, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 3, insertions_count: 6, deletions_count: 6},
 		{sha: "0913470c7b41edffce93dec7b26547ace9ed3853", date: "2023-03-27 23:32:28 UTC", description: "Ignore RUSTSEC-2023-0029", pr_number: 16969, scopes: ["ci"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 9, deletions_count: 0},
-		{sha: "168a1fc450ca389f297e71345a04406d6dc6b97d", date: "2023-03-01 03:11:16 UTC"
-			description: "bump tempfile from 3.3.0 to 3.4.0", pr_number: 16602, scopes: ["deps"]
-			type:             "chore", breaking_change: false, author: "dependabot[bot]"
+		{sha:              "168a1fc450ca389f297e71345a04406d6dc6b97d"
+			date:             "2023-03-01 03:11:16 UTC"
+			description:      "bump tempfile from 3.3.0 to 3.4.0"
+			pr_number:        16602
+			scopes:           ["deps"]
+			type:             "chore"
+			breaking_change:  false
+			author:           "dependabot[bot]"
 			files_count:      3
-			insertions_count: 6, deletions_count: 16
+			insertions_count: 6
+			deletions_count:  16
 		},
 	]
 }
