@@ -621,17 +621,19 @@ impl Service<OtlpGrpcRequest> for OtlpGrpcService {
     }
 }
 
-fn report_partial_success(rejected: i64, message: &str, signal: &str) -> bool {
-    if rejected <= 0 {
-        return false;
+fn report_partial_success(rejected: i64, error_message: &str, signal: &str) -> bool {
+    if rejected > 0 {
+        warn!(
+            rejected,
+            error_message, signal, "OTLP collector rejected records."
+        );
+    } else if !error_message.is_empty() {
+        warn!(
+            error_message,
+            signal, "OTLP collector accepted the request with a warning."
+        );
     }
-
-    // The driver accounts for the rejected Vector events.
-    warn!(
-        rejected,
-        message, signal, "OTLP collector rejected records."
-    );
-    true
+    rejected > 0
 }
 
 // ── Sink ─────────────────────────────────────────────────────────────────────
@@ -1004,8 +1006,23 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
     use tonic_types::ErrorDetails;
-    use vector_lib::event::{LogEvent, Metric, MetricKind, MetricValue, TraceEvent};
+    use tracing::instrument::WithSubscriber as _;
+    use vector_lib::{
+        event::{
+            BatchNotifier, BatchStatus, LogEvent, Metric, MetricKind, MetricValue, TraceEvent,
+        },
+        opentelemetry::proto::collector::logs::v1::{
+            ExportLogsPartialSuccess, ExportLogsServiceResponse,
+            logs_service_server::{LogsService, LogsServiceServer},
+        },
+    };
+
+    use super::super::OpenTelemetryConfig;
+    use crate::config::SinkConfig as _;
 
     #[test]
     fn grpc_origin_defaults_to_http() {
@@ -1085,6 +1102,98 @@ mod tests {
             "unexpected error message: {message}"
         );
         assert_eq!(format!("{error:?}"), message);
+    }
+
+    struct PartialSuccessCollector {
+        response: ExportLogsPartialSuccess,
+        exports: mpsc::UnboundedSender<usize>,
+    }
+
+    #[async_trait]
+    impl LogsService for PartialSuccessCollector {
+        async fn export(
+            &self,
+            request: tonic::Request<ExportLogsServiceRequest>,
+        ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+            let record_count = request
+                .into_inner()
+                .resource_logs
+                .into_iter()
+                .flat_map(|resource| resource.scope_logs)
+                .map(|scope| scope.log_records.len())
+                .sum();
+            self.exports.send(record_count).unwrap();
+            Ok(tonic::Response::new(ExportLogsServiceResponse {
+                partial_success: Some(self.response.clone()),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn handles_partial_success_without_retrying_exports() {
+        for (rejected, expected_status, expected_warning) in [
+            (1, BatchStatus::Rejected, "OTLP collector rejected records."),
+            (
+                0,
+                BatchStatus::Delivered,
+                "OTLP collector accepted the request with a warning.",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (exports, mut received_exports) = mpsc::unbounded_channel();
+            let collector = PartialSuccessCollector {
+                response: ExportLogsPartialSuccess {
+                    rejected_log_records: rejected,
+                    error_message: "mock collector detail".to_owned(),
+                },
+                exports,
+            };
+            let server = tokio::spawn(
+                Server::builder()
+                    .add_service(LogsServiceServer::new(collector))
+                    .serve_with_incoming(TcpListenerStream::new(listener)),
+            );
+            let config: OpenTelemetryConfig = serde_yaml::from_str(&format!(
+                "protocol: grpc\nuri: http://{address}\nbatch:\n  max_events: 2\nrequest:\n  retry_attempts: 1\n"
+            )).unwrap();
+            let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+            let event = |message| {
+                let (batch, receiver) = BatchNotifier::new_with_receiver();
+                (
+                    Event::Log(LogEvent::from(message).with_batch_notifier(&batch)),
+                    receiver,
+                )
+            };
+            let (first, mut first_status) = event("first log");
+            let (second, mut second_status) = event("second log");
+
+            let logs = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.reopen().unwrap())
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                sink.run_events([first, second]).with_subscriber(subscriber),
+            )
+            .await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            result.expect("sink should finish").unwrap();
+
+            assert_eq!(received_exports.try_recv(), Ok(2));
+            assert!(received_exports.try_recv().is_err(), "batch was retried");
+            assert_eq!(first_status.try_recv(), Ok(expected_status));
+            assert_eq!(second_status.try_recv(), Ok(expected_status));
+            let logs = std::fs::read_to_string(logs.path()).unwrap();
+            assert!(logs.contains(expected_warning), "{logs}");
+            assert!(logs.contains("mock collector detail"), "{logs}");
+            if rejected > 0 {
+                assert!(logs.contains("rejected=1"), "{logs}");
+            }
+        }
     }
 
     #[test]
