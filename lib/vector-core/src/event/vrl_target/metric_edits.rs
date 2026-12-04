@@ -16,8 +16,8 @@ use vrl::{
 };
 
 use super::{
-    METRIC_VALUE_FIELDS, MetricTagMode, metric_tags_to_vrl_value, metric_value_field,
-    metric_value_to_vrl_value, sample_from_vrl_value,
+    METRIC_VALUE_FIELDS, MetricTagMode, metric_float_to_vrl_value, metric_tags_to_vrl_value,
+    metric_value_field, metric_value_to_vrl_value,
 };
 use crate::event::{
     EventMetadata, Metric, MetricKind, MetricValue,
@@ -31,6 +31,12 @@ pub struct MetricEdits {
     fields: SmallVec<[KeyString; 4]>,
     /// Whether the program replaced or deleted the whole metric.
     root: bool,
+    /// Whether the program deleted `.tags`.
+    tags_deleted: bool,
+    /// The tags that the program deleted one by one, such as with `del(.tags.host)`.
+    deleted_tags: SmallVec<[KeyString; 2]>,
+    /// The field that holds a counter's or a gauge's value in the draft, once `.type` moved it.
+    value_field: Option<&'static str>,
     /// The metadata before the program first changed it.
     original_metadata: Option<EventMetadata>,
 }
@@ -38,6 +44,23 @@ pub struct MetricEdits {
 impl MetricEdits {
     fn touched(&self, field: &str) -> bool {
         self.root || self.fields.iter().any(|touched| touched.as_str() == field)
+    }
+
+    /// Records the deletion of `.tags` or of a single tag.
+    ///
+    /// The draft can't tell these apart from `.tags` disappearing because `compact` removed it once
+    /// it was empty, and a tag that VRL doesn't show, such as a bare tag in `single` mode, isn't in
+    /// the draft at all.
+    pub(super) fn record_deletion(&mut self, path: &OwnedValuePath) {
+        match path.segments.as_slice() {
+            [OwnedSegment::Field(field)] if field.as_str() == "tags" => self.tags_deleted = true,
+            [OwnedSegment::Field(field), OwnedSegment::Field(name)]
+                if field.as_str() == "tags" && !self.deleted_tags.contains(name) =>
+            {
+                self.deleted_tags.push(name.clone());
+            }
+            _ => {}
+        }
     }
 
     /// Keeps a copy of the metadata before its first change, to restore it on rollback.
@@ -52,9 +75,7 @@ impl MetricEdits {
     }
 
     pub(super) fn clear(&mut self) {
-        self.fields.clear();
-        self.root = false;
-        self.original_metadata = None;
+        *self = Self::default();
     }
 }
 
@@ -113,6 +134,10 @@ pub(super) fn touch(
 
 /// After `.type` is set to `counter` or `gauge`, moves the value to the field for the new type, so
 /// that the program reads it there, as `.counter.value` after `.type = "counter"`.
+///
+/// The value only moves when the type differs from the one whose field holds it. An invalid or
+/// deleted `.type` doesn't move it, so `.type = "invalid"` followed by `.type = "gauge"` on a gauge
+/// is no conversion. A value that the program already wrote under the new type is kept instead.
 pub(super) fn follow_type_change(
     metric: &Metric,
     draft: &mut Value,
@@ -129,11 +154,18 @@ pub(super) fn follow_type_change(
         .as_object()
         .and_then(|draft| draft.get("type"))
         .and_then(Value::to_str_lossy);
-    let (from, to) = match new_type.as_deref() {
-        Some("counter") => ("gauge", "counter"),
-        Some("gauge") => ("counter", "gauge"),
+    let to = match new_type.as_deref() {
+        Some("counter") => "counter",
+        Some("gauge") => "gauge",
         _ => return,
     };
+    let from = edits
+        .value_field
+        .unwrap_or_else(|| metric_value_field(metric.value()));
+    if from == to {
+        return;
+    }
+    edits.value_field = Some(to);
     for field in [from, to] {
         touch(
             metric,
@@ -145,6 +177,7 @@ pub(super) fn follow_type_change(
     }
     if let Value::Object(map) = draft
         && let Some(value) = map.remove(from)
+        && present(map.get(to)).is_none()
     {
         map.insert(to.into(), value);
     }
@@ -177,6 +210,11 @@ pub(super) fn commit(
     };
     Changes::parse(metric, draft, edits, tag_mode)?.apply(metric);
     Ok(())
+}
+
+/// Returns a field of the draft, treating `null` as absent.
+fn present(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| !value.is_null())
 }
 
 /// How the program changed a field: a new value, or its removal.
@@ -221,12 +259,12 @@ struct Changes {
     tags: Option<TagChanges>,
 }
 
-enum TagChanges {
-    RemoveAll,
-    Edit {
-        removed: Vec<String>,
-        set: Vec<(String, Vec<TagValue>)>,
-    },
+#[derive(Default)]
+struct TagChanges {
+    /// Whether to remove every tag first, for `del(.tags)`.
+    remove_all: bool,
+    removed: Vec<String>,
+    set: Vec<(String, Vec<TagValue>)>,
 }
 
 impl Changes {
@@ -241,8 +279,15 @@ impl Changes {
             if !edits.touched(field) {
                 return None;
             }
-            let new = draft.get(field);
-            if new == field_view(metric, field, tag_mode).as_ref() {
+            let view = field_view(metric, field, tag_mode);
+            // A field that the metric doesn't have reads as `null`, so writing that back doesn't
+            // add it. A field that the metric has can't be removed by setting it to `null`.
+            let new = if view.is_none() {
+                present(draft.get(field))
+            } else {
+                draft.get(field)
+            };
+            if new == view.as_ref() {
                 return None;
             }
             Some(new.map_or(Edit::Remove, Edit::Set))
@@ -280,12 +325,8 @@ impl Changes {
 
         changes.value = parse_value(metric, draft, edits, edit_of("type"))?;
 
-        if let Some(edit) = edit_of("tags") {
-            changes.tags = Some(match edit {
-                Edit::Remove => TagChanges::RemoveAll,
-                Edit::Set(Value::Object(new)) => parse_tags(metric, new, tag_mode)?,
-                Edit::Set(other) => return Err(expected("tags", "an object", other)),
-            });
+        if edits.touched("tags") {
+            changes.tags = parse_tags(metric, draft.get("tags"), edits, tag_mode)?;
         }
 
         Ok(changes)
@@ -310,16 +351,15 @@ impl Changes {
         if let Some(value) = self.value {
             *metric.value_mut() = value;
         }
-        match self.tags {
-            None => {}
-            Some(TagChanges::RemoveAll) => metric.remove_tags(),
-            Some(TagChanges::Edit { removed, set }) => {
-                for name in removed {
-                    metric.remove_tag_set(&name);
-                }
-                for (name, values) in set {
-                    metric.set_multi_value_tag(name, values);
-                }
+        if let Some(tags) = self.tags {
+            if tags.remove_all {
+                metric.remove_tags();
+            }
+            for name in tags.removed {
+                metric.remove_tag_set(&name);
+            }
+            for (name, values) in tags.set {
+                metric.set_multi_value_tag(name, values);
             }
         }
     }
@@ -327,7 +367,8 @@ impl Changes {
 
 /// Parses the metric's value, which `.type` and the value fields decide together.
 ///
-/// `type_edit` is how the program changed `.type`, if it did.
+/// `type_edit` is how the program changed `.type`, if it did. A value that the program didn't
+/// change keeps the original, which VRL can't always represent exactly, such as NaN.
 fn parse_value(
     metric: &Metric,
     draft: &ObjectMap,
@@ -358,33 +399,34 @@ fn parse_value(
     };
     let field = new_type.unwrap_or_else(|| metric_value_field(current));
 
-    if !METRIC_VALUE_FIELDS.iter().any(|field| edits.touched(field)) {
-        // The value moves to the new type unchanged.
-        return Ok(new_type.map(|new_type| scalar_value(new_type, scalar(current))));
-    }
     for other in METRIC_VALUE_FIELDS {
-        if other != field && edits.touched(other) && draft.contains_key(other) {
+        if other != field && edits.touched(other) && present(draft.get(other)).is_some() {
             return Err(format!("a {field} metric has no `{other}` field"));
         }
     }
-    let new = draft.get(field).ok_or_else(|| required(field))?;
-    if new_type.is_none() && *new == metric_value_to_vrl_value(current) {
+    let new = if edits.touched(field) {
+        present(draft.get(field)).ok_or_else(|| required(field))?
+    } else if new_type.is_none() {
+        // Only the fields of other types were touched, and they stayed empty.
         return Ok(None);
+    } else {
+        // `.type` changed without `follow_type_change`, such as by replacing the whole metric.
+        return Ok(new_type.map(|new_type| scalar_value(new_type, scalar(current))));
+    };
+    if *new == metric_value_to_vrl_value(current) {
+        // Unchanged, or only moved to the field of the new type.
+        return Ok(new_type.map(|new_type| scalar_value(new_type, scalar(current))));
     }
 
-    match (new_type, current) {
-        (Some(new_type), _) => Ok(Some(scalar_value(new_type, parse_scalar(field, new)?))),
-        (None, MetricValue::Counter { .. } | MetricValue::Gauge { .. }) => {
-            Ok(Some(scalar_value(field, parse_scalar(field, new)?)))
+    match current {
+        MetricValue::Counter { value } | MetricValue::Gauge { value } => {
+            Ok(Some(scalar_value(field, parse_scalar(field, new, *value)?)))
         }
-        (None, MetricValue::Distribution { statistic, .. }) => {
-            let samples = parse_distribution(new, *statistic)?;
-            Ok(Some(MetricValue::Distribution {
-                samples,
-                statistic: *statistic,
-            }))
-        }
-        (None, _) => Err(format!("`{field}` is read-only")),
+        MetricValue::Distribution { samples, statistic } => Ok(Some(MetricValue::Distribution {
+            samples: parse_distribution(new, samples, *statistic)?,
+            statistic: *statistic,
+        })),
+        _ => Err(format!("`{field}` is read-only")),
     }
 }
 
@@ -404,7 +446,10 @@ fn scalar_value(field: &str, value: f64) -> MetricValue {
 }
 
 /// Parses `{"value": <number>}`, the value of a counter or a gauge.
-fn parse_scalar(field: &str, new: &Value) -> Result<f64, String> {
+///
+/// A value equal to `original` as VRL reads it keeps `original`, including the exact bits of a
+/// NaN, such as the one that Prometheus uses to mark stale samples.
+fn parse_scalar(field: &str, new: &Value, original: f64) -> Result<f64, String> {
     let object = new
         .as_object()
         .ok_or_else(|| expected(field, "an object", new))?;
@@ -412,14 +457,26 @@ fn parse_scalar(field: &str, new: &Value) -> Result<f64, String> {
     let value = object
         .get("value")
         .ok_or_else(|| required(&format!("{field}.value")))?;
-    value
-        .clone()
-        .try_into_f64()
-        .map_err(|_| expected(&format!("{field}.value"), "a number", value))
+    if *value == metric_float_to_vrl_value(original) {
+        return Ok(original);
+    }
+    parse_float(value).ok_or_else(|| expected(&format!("{field}.value"), "a number", value))
+}
+
+/// Parses a float, or `"NaN"`, which is how VRL reads a NaN value.
+fn parse_float(value: &Value) -> Option<f64> {
+    if value.to_str_lossy().as_deref() == Some("NaN") {
+        return Some(f64::NAN);
+    }
+    value.clone().try_into_f64().ok()
 }
 
 /// Parses `{"samples": [...], "statistic": ...}`, where only the samples can change.
-fn parse_distribution(new: &Value, statistic: StatisticKind) -> Result<Vec<Sample>, String> {
+fn parse_distribution(
+    new: &Value,
+    original: &[Sample],
+    statistic: StatisticKind,
+) -> Result<Vec<Sample>, String> {
     let object = new
         .as_object()
         .ok_or_else(|| expected("distribution", "an object", new))?;
@@ -441,11 +498,13 @@ fn parse_distribution(new: &Value, statistic: StatisticKind) -> Result<Vec<Sampl
     let samples = object
         .get("samples")
         .ok_or_else(|| required("distribution.samples"))?;
+    // A sample whose value is unchanged at the same index keeps the original float.
     let samples = samples
         .as_array()
         .ok_or_else(|| expected("distribution.samples", "an array", samples))?
         .iter()
-        .map(sample_from_vrl_value)
+        .enumerate()
+        .map(|(index, sample)| parse_sample(sample, original.get(index)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("`distribution.samples`: {error}"))?;
     // Statistics add up the rates as a `u32`, so the total must fit too.
@@ -456,31 +515,92 @@ fn parse_distribution(new: &Value, statistic: StatisticKind) -> Result<Vec<Sampl
     Ok(samples)
 }
 
+/// Parses a sample, which must have exactly a `value` and a `rate`.
+///
+/// The rate must be an integer of at least 1. A rate of 0 would be skipped by statistics but
+/// written as `@inf` by the StatsD encoder. A value equal to that of `original` keeps the original
+/// float, as in `parse_scalar`.
+fn parse_sample(new: &Value, original: Option<&Sample>) -> Result<Sample, String> {
+    const EXPECTED: &str = "a sample must be an object with exactly the `value` and `rate` fields";
+    let sample = new.as_object().ok_or(EXPECTED)?;
+    let (Some(sample_value), Some(rate), 2) =
+        (sample.get("value"), sample.get("rate"), sample.len())
+    else {
+        return Err(EXPECTED.to_owned());
+    };
+    let value = match original {
+        Some(original) if *sample_value == metric_float_to_vrl_value(original.value) => {
+            original.value
+        }
+        _ => parse_float(sample_value).ok_or_else(|| {
+            format!(
+                "a sample value must be a number, got {}",
+                sample_value.kind_str()
+            )
+        })?,
+    };
+    let rate = rate
+        .as_integer()
+        .and_then(|rate| u32::try_from(rate).ok())
+        .filter(|rate| *rate > 0)
+        .ok_or("a sample rate must be an integer from 1 to 4294967295")?;
+    Ok(Sample { value, rate })
+}
+
 /// Compares the draft of `.tags` with the metric's tags one by one.
 ///
 /// A tag whose draft equals its view keeps all its values, even the ones that the view doesn't
-/// show, such as the other values of a multi-value tag in `single` mode.
+/// show, such as the other values of a multi-value tag in `single` mode. Tags that the view
+/// doesn't show at all, such as bare tags in `single` mode, are only removed by deleting them, or
+/// by deleting `.tags`.
 fn parse_tags(
     metric: &Metric,
-    new: &ObjectMap,
+    new: Option<&Value>,
+    edits: &MetricEdits,
     tag_mode: MetricTagMode,
-) -> Result<TagChanges, String> {
+) -> Result<Option<TagChanges>, String> {
     let view = match field_view(metric, "tags", tag_mode) {
-        Some(Value::Object(view)) => view,
-        _ => ObjectMap::default(),
+        Some(Value::Object(view)) => Some(view),
+        _ => None,
     };
-    let removed = view
-        .keys()
-        .filter(|name| !new.contains_key(name.as_str()))
-        .map(ToString::to_string)
-        .collect();
-    let mut set = Vec::new();
-    for (name, value) in new {
-        if view.get(name) != Some(value) {
-            set.push((name.to_string(), parse_tag_values(name, value, tag_mode)?));
+    let new = match (new, &view) {
+        (Some(Value::Object(new)), _) => Some(new),
+        // A metric without tags reads `.tags` as `null`, so writing that back changes nothing.
+        (None, _) | (Some(Value::Null), None) => None,
+        (Some(other), _) => return Err(expected("tags", "an object", other)),
+    };
+
+    let mut changes = TagChanges::default();
+    if edits.tags_deleted {
+        changes.remove_all = true;
+        for (name, value) in new.into_iter().flatten() {
+            changes
+                .set
+                .push((name.to_string(), parse_tag_values(name, value, tag_mode)?));
+        }
+        return Ok(Some(changes));
+    }
+
+    let empty = ObjectMap::default();
+    let new = new.unwrap_or(&empty);
+    let view = view.unwrap_or_default();
+    let deleted = edits
+        .deleted_tags
+        .iter()
+        .filter(|name| !view.contains_key(name.as_str()));
+    for name in view.keys().chain(deleted) {
+        if !new.contains_key(name) {
+            changes.removed.push(name.to_string());
         }
     }
-    Ok(TagChanges::Edit { removed, set })
+    for (name, value) in new {
+        if view.get(name) != Some(value) {
+            changes
+                .set
+                .push((name.to_string(), parse_tag_values(name, value, tag_mode)?));
+        }
+    }
+    Ok((!changes.removed.is_empty() || !changes.set.is_empty()).then_some(changes))
 }
 
 fn parse_tag_values(

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, convert::TryFrom, marker::PhantomData};
 use lookup::{OwnedTargetPath, PathPrefix, lookup_v2::OwnedSegment};
 use smallvec::SmallVec;
 use vrl::{
-    compiler::{ProgramInfo, SecretTarget, Target, value::VrlValueConvert},
+    compiler::{ProgramInfo, SecretTarget, Target},
     prelude::Collection,
     value::{Kind, ObjectMap, Value},
 };
@@ -331,27 +331,6 @@ fn merge_array_definitions(mut definition: Definition) -> Definition {
     definition
 }
 
-/// Parses a sample that VRL assigns, which must have exactly a `value` and a `rate`.
-///
-/// The rate must be an integer of at least 1. A rate of 0 would be skipped by statistics but
-/// written as `@inf` by the StatsD encoder.
-fn sample_from_vrl_value(value: &Value) -> Result<Sample, String> {
-    const EXPECTED: &str = "a sample must be an object with exactly the `value` and `rate` fields";
-    let sample = value.as_object().ok_or(EXPECTED)?;
-    let (Some(sample_value), Some(rate), 2) =
-        (sample.get("value"), sample.get("rate"), sample.len())
-    else {
-        return Err(EXPECTED.to_owned());
-    };
-    let value = sample_value.try_into_f64().map_err(|e| e.to_string())?;
-    let rate = rate
-        .as_integer()
-        .and_then(|rate| u32::try_from(rate).ok())
-        .filter(|rate| *rate > 0)
-        .ok_or("a sample rate must be an integer from 1 to 4294967295")?;
-    Ok(Sample { value, rate })
-}
-
 impl Target for VrlTarget {
     fn target_insert(&mut self, target_path: &OwnedTargetPath, value: Value) -> Result<(), String> {
         let path = &target_path.path;
@@ -444,6 +423,7 @@ impl Target for VrlTarget {
                     edits,
                 } => {
                     metric_edits::touch(metric, draft, edits, *tag_mode, &target_path.path);
+                    edits.record_deletion(&target_path.path);
                     if target_path.path.is_root() {
                         Ok(Some(std::mem::replace(
                             draft,
@@ -2598,16 +2578,26 @@ mod test {
         tag_mode: MetricTagMode,
         source: &str,
     ) -> (VrlTarget, Value) {
+        let metric = Metric::new("m", MetricKind::Absolute, value).with_tags(Some(tags));
+        run_program_on_metric(metric, tag_mode, source)
+    }
+
+    fn run_program_on_metric(
+        metric: Metric,
+        tag_mode: MetricTagMode,
+        source: &str,
+    ) -> (VrlTarget, Value) {
         // Only the functions these tests use, since `vector_vrl_functions` depends on this crate.
         let fns: Vec<Box<dyn vrl::compiler::Function>> = vec![
             Box::new(vrl::stdlib::Contains),
+            Box::new(vrl::stdlib::Del),
             Box::new(vrl::stdlib::EncodeJson),
             Box::new(vrl::stdlib::Exists),
             Box::new(vrl::stdlib::Get),
+            Box::new(vrl::stdlib::Merge),
             Box::new(vrl::stdlib::Unnest),
         ];
         let program = vrl::compiler::compile(source, &fns).unwrap().program;
-        let metric = Metric::new("m", MetricKind::Absolute, value).with_tags(Some(tags));
         let mut target = VrlTarget::new(Event::Metric(metric), program.info(), tag_mode);
         let result = vrl::compiler::runtime::Runtime::default()
             .resolve(&mut target, &program, &vrl::compiler::TimeZone::default())
@@ -3134,5 +3124,274 @@ mod test {
                 statistic: StatisticKind::Histogram,
             }
         );
+    }
+
+    /// Runs a program on a metric, commits its edits, and returns the committed metric.
+    fn commit_program(
+        metric: Metric,
+        tag_mode: MetricTagMode,
+        source: &str,
+    ) -> Result<Metric, String> {
+        let (mut target, _) = run_program_on_metric(metric, tag_mode, source);
+        target.commit()?;
+        Ok(into_metric(target))
+    }
+
+    fn gauge_metric(value: f64) -> Metric {
+        Metric::new("m", MetricKind::Absolute, MetricValue::Gauge { value })
+    }
+
+    #[test]
+    fn metric_edits_of_absent_fields() {
+        // A field that the metric doesn't have reads as `null`. Writing that back, or deleting a
+        // field that isn't there, changes nothing. The value of a gauge isn't read here, so the
+        // draft doesn't hold it.
+        for source in [
+            ".tags = .tags",
+            ".namespace = .namespace",
+            ".counter = .counter",
+            "del(.counter)",
+            "del(.namespace)",
+        ] {
+            assert_eq!(
+                commit_program(gauge_metric(1.0), MetricTagMode::Single, source),
+                Ok(gauge_metric(1.0)),
+                "{source}"
+            );
+        }
+
+        let result = commit_program(
+            gauge_metric(1.0),
+            MetricTagMode::Single,
+            r#".tags.env = "prod"
+            del(.counter)"#,
+        )
+        .unwrap();
+        assert_eq!(result.tag_value("env"), Some("prod".to_owned()));
+        assert_eq!(result.value(), &MetricValue::Gauge { value: 1.0 });
+
+        // `null` isn't a deletion, so it's invalid for a field that the metric has.
+        let metric = gauge_metric(1.0)
+            .with_namespace(Some("ns"))
+            .with_tags(Some(metric_tags!("host" => "a")));
+        for (source, error) in [
+            (
+                ".namespace = null",
+                "`namespace` must be a string, got null",
+            ),
+            (".tags = null", "`tags` must be an object, got null"),
+            (".name = null", "`name` must be a string, got null"),
+            (".gauge = null", "`gauge` is required"),
+        ] {
+            assert_eq!(
+                commit_program(metric.clone(), MetricTagMode::Single, source),
+                Err(error.to_owned()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn metric_edits_keep_unchanged_floats() {
+        // Prometheus marks stale samples with this NaN. VRL reads every NaN as "NaN", so a value
+        // that the program didn't change keeps the original bits.
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        let distribution = |samples: Vec<Sample>| {
+            Metric::new(
+                "m",
+                MetricKind::Incremental,
+                MetricValue::Distribution {
+                    samples,
+                    statistic: StatisticKind::Histogram,
+                },
+            )
+        };
+        let samples = |metric: Metric| match metric.value() {
+            MetricValue::Distribution { samples, .. } => samples.clone(),
+            _ => panic!("must be a distribution"),
+        };
+
+        let counter = commit_program(
+            gauge_metric(stale),
+            MetricTagMode::Single,
+            r#".type = "counter""#,
+        )
+        .unwrap();
+        assert!(
+            matches!(counter.value(), MetricValue::Counter { value } if value.to_bits() == stale.to_bits())
+        );
+
+        let result = commit_program(
+            distribution(vec![
+                Sample {
+                    value: stale,
+                    rate: 1,
+                },
+                Sample {
+                    value: 2.0,
+                    rate: 1,
+                },
+            ]),
+            MetricTagMode::Single,
+            ".distribution.samples[0].rate = 3",
+        )
+        .map(samples)
+        .unwrap();
+        assert_eq!(result[0].value.to_bits(), stale.to_bits());
+        assert_eq!(result[0].rate, 3);
+        assert_eq!(
+            result[1],
+            Sample {
+                value: 2.0,
+                rate: 1
+            }
+        );
+
+        // A NaN that moves to another index, or that the program writes as "NaN", is a NaN.
+        let result = commit_program(
+            distribution(vec![
+                Sample {
+                    value: 2.0,
+                    rate: 1,
+                },
+                Sample {
+                    value: stale,
+                    rate: 1,
+                },
+            ]),
+            MetricTagMode::Single,
+            "del(.distribution.samples[0])",
+        )
+        .map(samples)
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].value.is_nan());
+
+        let gauge = commit_program(
+            gauge_metric(1.0),
+            MetricTagMode::Single,
+            r#".gauge.value = "NaN""#,
+        )
+        .unwrap();
+        assert!(matches!(gauge.value(), MetricValue::Gauge { value } if value.is_nan()));
+        assert_eq!(
+            commit_program(
+                gauge_metric(1.0),
+                MetricTagMode::Single,
+                r#".gauge.value = "nan""#,
+            ),
+            Err("`gauge.value` must be a number, got string".to_owned())
+        );
+    }
+
+    #[test]
+    fn metric_type_change_keeps_the_written_value() {
+        for (source, expected) in [
+            // The value that the program writes for the new type wins, in either order.
+            (
+                r#".counter.value = 7
+                .type = "counter""#,
+                Ok(MetricValue::Counter { value: 7.0 }),
+            ),
+            (
+                r#".type = "counter"
+                .counter.value = 7"#,
+                Ok(MetricValue::Counter { value: 7.0 }),
+            ),
+            // Without one, the value moves to the new type.
+            (
+                r#".gauge.value = 5
+                .type = "counter""#,
+                Ok(MetricValue::Counter { value: 5.0 }),
+            ),
+            // Writing back the current type doesn't move anything, so a gauge still can't have a
+            // counter value. A `.type` that's invalid or deleted for a while keeps the last valid
+            // type.
+            (
+                ".counter.value = 7
+                .type = .type",
+                Err("a gauge metric has no `counter` field".to_owned()),
+            ),
+            (
+                r#".counter.value = 7
+                .type = "invalid"
+                .type = "gauge""#,
+                Err("a gauge metric has no `counter` field".to_owned()),
+            ),
+            (
+                r#".counter.value = 7
+                del(.type)
+                .type = "gauge""#,
+                Err("a gauge metric has no `counter` field".to_owned()),
+            ),
+            // A real conversion back moves the value that the program wrote in between.
+            (
+                r#".type = "counter"
+                .counter.value = 7
+                .type = "invalid"
+                .type = "gauge""#,
+                Ok(MetricValue::Gauge { value: 7.0 }),
+            ),
+        ] {
+            assert_eq!(
+                commit_program(gauge_metric(42.0), MetricTagMode::Single, source)
+                    .map(|metric| metric.value().clone()),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn metric_tag_deletions_in_single_mode() {
+        let tags = |tags: &[(&str, Option<&str>)]| {
+            MetricTags(
+                tags.iter()
+                    .map(|(name, value)| {
+                        let value =
+                            value.map_or(TagValue::Bare, |value| TagValue::from(value.to_owned()));
+                        ((*name).to_owned(), TagValueSet::from(vec![value]))
+                    })
+                    .collect(),
+            )
+        };
+        // In `single` mode, a bare tag such as `flag` doesn't appear in `.tags`.
+        let metric =
+            gauge_metric(1.0).with_tags(Some(tags(&[("host", Some("a")), ("flag", None)])));
+
+        for (source, expected) in [
+            // Deleting a tag removes it, even one that VRL doesn't show.
+            ("del(.tags.flag)", Some(tags(&[("host", Some("a"))]))),
+            // Deleting the last visible tag compacts `.tags` away, but only removes that tag.
+            (
+                "del(.tags.host, compact: true)",
+                Some(tags(&[("flag", None)])),
+            ),
+            // A deleted tag that the program sets again takes the new value.
+            (
+                r#"del(.tags.flag)
+                .tags.flag = "on""#,
+                Some(tags(&[("host", Some("a")), ("flag", Some("on"))])),
+            ),
+            // `del(.tags)` removes every tag.
+            ("del(.tags)", None),
+            // Assigning an object to `.tags`, or replacing the whole metric, only changes the tags
+            // that VRL shows.
+            (".tags = {}", Some(tags(&[("flag", None)]))),
+            (
+                r#". = merge!(., {"processed": true})"#,
+                Some(tags(&[("host", Some("a")), ("flag", None)])),
+            ),
+        ] {
+            let result = commit_program(metric.clone(), MetricTagMode::Single, source).unwrap();
+            assert_eq!(result.tags(), expected.as_ref(), "{source}");
+        }
+
+        let (target, _) = run_program_on_metric(
+            metric,
+            MetricTagMode::Single,
+            "del(.tags.host, compact: true)",
+        );
+        assert_eq!(get(&target, owned_value_path!("tags")), None);
     }
 }
