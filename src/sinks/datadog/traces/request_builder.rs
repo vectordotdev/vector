@@ -257,7 +257,7 @@ impl IncrementalRequestBuilder<(PartitionKey, Vec<TraceEvent>)> for DatadogTrace
             );
         }
 
-        encode_typed_groups(&groups, self.max_size)
+        encode_typed_groups(groups, self.max_size)
             .into_iter()
             .map(|result| {
                 let (payload, mut processed) = match result {
@@ -319,22 +319,25 @@ impl IncrementalRequestBuilder<(PartitionKey, Vec<TraceEvent>)> for DatadogTrace
 }
 
 #[cfg(feature = "typed-trace")]
-fn encode_typed_groups(groups: &[super::typed::AgentGroup], max_size: usize) -> Vec<EncodeResult> {
+fn encode_typed_groups(
+    groups: Vec<super::typed::AgentGroup>,
+    max_size: usize,
+) -> Vec<EncodeResult> {
     groups
-        .iter()
+        .into_iter()
         .flat_map(|group| encode_typed_group(group, max_size))
         .collect()
 }
 
 #[cfg(feature = "typed-trace")]
-fn encode_typed_group(group: &super::typed::AgentGroup, max_size: usize) -> Vec<EncodeResult> {
+fn encode_typed_group(group: super::typed::AgentGroup, max_size: usize) -> Vec<EncodeResult> {
     let encoded = group.encode();
     if encoded.encoded_len() < max_size {
-        return vec![Ok((encoded.encode_to_vec(), group.events.clone()))];
+        return vec![Ok((encoded.encode_to_vec(), group.events))];
     }
 
     let mut results = Vec::new();
-    let mut payload = empty_agent(group);
+    let mut payload = empty_agent(&group);
     let mut processed = Vec::new();
     let remember = |processed: &mut Vec<TraceEvent>, chunk: &super::typed::ChunkGroup| {
         processed.extend(
@@ -362,7 +365,7 @@ fn encode_typed_group(group: &super::typed::AgentGroup, max_size: usize) -> Vec<
                     payload.encode_to_vec(),
                     std::mem::take(&mut processed),
                 )));
-                payload = empty_agent(group);
+                payload = empty_agent(&group);
             }
             payload.tracer_payloads.push(oversized);
             if payload.encoded_len() >= max_size {
@@ -971,14 +974,26 @@ mod typed_size {
     }
 
     #[test]
+    fn fitting_group_returns_its_events() {
+        let groups = group_typed_traces(vec![traced(1, 1, "small")], &mut Quiet);
+        let mut results = encode_typed_group(groups.into_iter().next().expect("group"), 1_000_000);
+        assert_eq!(results.len(), 1);
+        let (body, processed) = results.remove(0).expect("fits");
+        assert_eq!(processed.len(), 1);
+        assert_eq!(processed[0].spans()[0].span_id.get(), 1);
+        let payload = dd_proto::AgentPayload::decode(body.as_slice()).unwrap();
+        assert_eq!(payload.tracer_payloads[0].chunks[0].spans[0].span_id, 1);
+    }
+
+    #[test]
     fn drops_only_the_chunk_that_alone_exceeds_the_limit() {
         let big = "x".repeat(4_000);
         for (events, kept_index) in [
             (vec![traced(1, 1, "small"), traced(2, 2, &big)], 0),
             (vec![traced(2, 2, &big), traced(1, 1, "small")], 1),
         ] {
-            let groups = group_typed_traces(events, &mut Quiet);
-            let results = encode_typed_group(&groups[0], 1_000);
+            let mut groups = group_typed_traces(events, &mut Quiet);
+            let results = encode_typed_group(groups.remove(0), 1_000);
             assert_eq!(results.len(), 2);
             let (body, processed) = results[kept_index].as_ref().expect("small chunk fits");
             assert_eq!(processed.len(), 1);
