@@ -2074,6 +2074,15 @@ where
                 && let Some(old_key) = existing_key
             {
                 let watcher = fp_map.get_mut(&old_key).expect("indexed path exists");
+                let copied_fingerprint = watcher.path != path
+                    && outcome.fingerprint() == Some(old_key)
+                    && !self.ignore_checkpoints;
+                let saved_position = if copied_fingerprint {
+                    checkpoints.get(old_key)
+                } else {
+                    None
+                };
+                let read_from = saved_position.map_or(ReadFrom::Beginning, ReadFrom::Checkpoint);
                 if !watcher.candidate_has_tracked_identity(path.clone()).await {
                     let new_key = outcome.fingerprint().unwrap_or(old_key);
                     if new_key != old_key && fp_map.contains_key(&new_key) {
@@ -2081,7 +2090,7 @@ where
                     }
                     let replacement = FileWatcher::new(
                         path.clone(),
-                        ReadFrom::Beginning,
+                        read_from,
                         None,
                         self.max_line_bytes,
                         self.line_delimiter.clone(),
@@ -2225,7 +2234,7 @@ where
                             }
 
                             let old = fp_map.get_mut(&old_key).expect("replacement owner exists");
-                            checkpoints.replace_reader(
+                            checkpoints.replace_reader_at_position(
                                 ReaderCheckpoint {
                                     fingerprint: old_key,
                                     generation: old.generation(),
@@ -2233,6 +2242,7 @@ where
                                 },
                                 outcome.fingerprint(),
                                 replacement.generation(),
+                                replacement.get_file_position(),
                                 old.emitted_position,
                             );
                             replacement.mark_found();
@@ -6635,6 +6645,98 @@ mod tests {
             fp_map.values().next().unwrap().path,
             first,
             "the tracked watcher must still be the one it was"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copied_archive_matching_the_current_fingerprint_keeps_its_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&current, b"delivered\npending\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log*")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the current file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            watcher.read_line().await.unwrap().raw_line.unwrap().bytes,
+            b"delivered".as_slice()
+        );
+        let saved_position = watcher.get_file_position();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), watcher.generation(), saved_position);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::copy(&current, &archive).unwrap();
+        let archive_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap();
+        archive_file
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let watcher = readers
+            .get(&file_id)
+            .expect("the fingerprint stays tracked");
+        assert_eq!(watcher.path, archive);
+        assert_eq!(
+            watcher.get_file_position(),
+            saved_position,
+            "the copied archive must resume at the original reader's saved position"
+        );
+        assert_eq!(
+            checkpoints.get(file_id),
+            Some(saved_position),
+            "the replacement generation must keep the original checkpoint"
+        );
+        assert_eq!(
+            readers
+                .get_mut(&file_id)
+                .unwrap()
+                .read_line()
+                .await
+                .unwrap()
+                .raw_line
+                .unwrap()
+                .bytes,
+            b"pending".as_slice(),
+            "the copied tail must be read once without replaying the delivered prefix"
         );
     }
 

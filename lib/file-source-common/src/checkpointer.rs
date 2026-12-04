@@ -236,6 +236,25 @@ impl CheckpointsView {
         generation: OwnerGeneration,
         emitted_position: FilePosition,
     ) {
+        self.replace_reader_at_position(previous, fingerprint, generation, 0, emitted_position);
+    }
+
+    /// Publish a replacement reader that starts at an already acknowledged position.
+    ///
+    /// This is used when a copied path has the same fingerprint as the reader it replaces. The
+    /// previous reader's saved position applies to the copied prefix too.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn replace_reader_at_position(
+        &self,
+        previous: ReaderCheckpoint,
+        fingerprint: Option<FileFingerprint>,
+        generation: OwnerGeneration,
+        position: FilePosition,
+        emitted_position: FilePosition,
+    ) {
         let mut readers = self.readers.write().expect("reader checkpoints poisoned");
         if let Some(reader) = readers.get_mut(&previous.generation) {
             reader.read_position = previous.position;
@@ -249,9 +268,9 @@ impl CheckpointsView {
             GenerationCheckpoint {
                 fingerprint,
                 provisional_fingerprint: fingerprint.is_none().then_some(previous.fingerprint),
-                acknowledged: 0,
-                read_position: 0,
-                acknowledgement_target: 0,
+                acknowledged: position,
+                read_position: position,
+                acknowledgement_target: position,
                 completed_at: None,
                 modified: Utc::now(),
             },
