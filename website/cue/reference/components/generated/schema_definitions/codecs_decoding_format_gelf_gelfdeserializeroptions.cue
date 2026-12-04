@@ -1,6 +1,23 @@
 package metadata
 
 _schemaDefinitions: "codecs::decoding::format::gelf::GelfDeserializerOptions": object: options: {
+	decompression: {
+		description: """
+			Configures the decompression of compressed frames on stream transports.
+
+			Compressed frames are decompressed before parsing; set this to `None` to reject
+			them. Does not apply with the `chunked_gelf` framing, which follows its own
+			`framing.chunked_gelf.decompression` setting.
+			"""
+		required: false
+		type: string: {
+			default: "Auto"
+			enum: {
+				Auto: "Detect compression from the magic bytes and decompress before parsing."
+				None: "Do not decompress; compressed messages are rejected as invalid JSON."
+			}
+		}
+	}
 	lossy: {
 		description: """
 			Determines whether to replace invalid UTF-8 sequences instead of failing.

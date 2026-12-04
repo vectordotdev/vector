@@ -19,6 +19,7 @@ use vrl::value::{Kind, Value, kind::Collection};
 use super::{Deserializer, default_lossy};
 use crate::{
     VALID_FIELD_REGEX,
+    decoding::framing::ChunkedGelfDecompression,
     gelf::GELF_TARGET_PATHS,
     gelf_fields::{
         FACILITY, FILE, FULL_MESSAGE, GELF_VERSION, HOST, LEVEL, LINE, SHORT_MESSAGE, TIMESTAMP,
@@ -63,6 +64,20 @@ pub enum ValidationMode {
     Relaxed,
 }
 
+/// Configures the decompression of compressed frames in the GELF decoder.
+///
+/// Has no effect with the `chunked_gelf` framing: there, decompression is controlled by
+/// `framing.chunked_gelf.decompression` alone.
+#[configurable_component]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GelfDecompressionMode {
+    /// Detect compression from the magic bytes and decompress before parsing.
+    #[default]
+    Auto,
+    /// Do not decompress; compressed messages are rejected as invalid JSON.
+    None,
+}
+
 impl GelfDeserializerConfig {
     /// Creates a new `GelfDeserializerConfig`.
     #[must_use]
@@ -76,6 +91,7 @@ impl GelfDeserializerConfig {
         GelfDeserializer {
             lossy: self.gelf.lossy,
             validation: self.gelf.validation,
+            decompression: self.gelf.decompression,
         }
     }
 
@@ -128,6 +144,14 @@ pub struct GelfDeserializerOptions {
     /// Configures the decoding validation mode.
     #[serde(default, skip_serializing_if = "vector_core::serde::is_default")]
     pub validation: ValidationMode,
+
+    /// Configures the decompression of compressed frames on stream transports.
+    ///
+    /// Compressed frames are decompressed before parsing; set this to `None` to reject
+    /// them. Does not apply with the `chunked_gelf` framing, which follows its own
+    /// `framing.chunked_gelf.decompression` setting.
+    #[serde(default, skip_serializing_if = "vector_core::serde::is_default")]
+    pub decompression: GelfDecompressionMode,
 }
 
 /// Deserializer that builds an `Event` from a byte frame containing a GELF log message.
@@ -138,13 +162,23 @@ pub struct GelfDeserializer {
     lossy: bool,
 
     validation: ValidationMode,
+
+    decompression: GelfDecompressionMode,
 }
 
 impl GelfDeserializer {
     /// Create a new `GelfDeserializer`.
     #[must_use]
-    pub fn new(lossy: bool, validation: ValidationMode) -> GelfDeserializer {
-        GelfDeserializer { lossy, validation }
+    pub fn new(
+        lossy: bool,
+        validation: ValidationMode,
+        decompression: GelfDecompressionMode,
+    ) -> GelfDeserializer {
+        GelfDeserializer {
+            lossy,
+            validation,
+            decompression,
+        }
     }
 
     /// Builds a `LogEvent` from the parsed `GelfMessage`.
@@ -302,6 +336,19 @@ impl Deserializer for GelfDeserializer {
         bytes: Bytes,
         _log_namespace: LogNamespace,
     ) -> vector_common::Result<SmallVec<[Event; 1]>> {
+        // Stream transports deliver compressed GELF frames as-is (datagram transports
+        // decompress in the `chunked_gelf` framing), so decompress them here before
+        // JSON parsing, honoring the `decompression` option. No-op for uncompressed JSON.
+        let bytes = match self.decompression {
+            GelfDecompressionMode::None => bytes,
+            GelfDecompressionMode::Auto => match ChunkedGelfDecompression::from_magic(&bytes) {
+                ChunkedGelfDecompression::None => bytes,
+                compression => compression
+                    .decompress(bytes)
+                    .map_err(|error| format!("failed decompressing GELF message: {error}"))?,
+            },
+        };
+
         let parsed = GelfMessage::from_frame(&bytes, self.lossy, self.validation)?;
         let event = self.message_to_event(&parsed)?;
 
@@ -544,6 +591,138 @@ mod tests {
         );
     }
 
+    fn compress_zlib(payload: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn compress_gzip(payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Validates that gzip/zlib-compressed GELF frames are decompressed before parsing.
+    #[test]
+    fn gelf_deserialize_compressed() {
+        let input = json!({
+            VERSION: "1.1",
+            HOST: "example.org",
+            SHORT_MESSAGE: "foobar",
+            LEVEL: 6,
+        });
+        let payload = serde_json::to_vec(&input).unwrap();
+
+        let deserializer = GelfDeserializerConfig::default().build();
+        for (compression, compressed) in [
+            ("zlib", compress_zlib(&payload)),
+            ("gzip", compress_gzip(&payload)),
+        ] {
+            let events = deserializer
+                .parse(Bytes::from(compressed), LogNamespace::Legacy)
+                .unwrap_or_else(|error| panic!("{compression} frame must decode: {error}"));
+            assert_eq!(events.len(), 1);
+            let log = events[0].as_log();
+            assert_eq!(
+                log.get(event_path!(VERSION)),
+                Some(&Value::from_static_str("1.1"))
+            );
+            assert_eq!(
+                log.get(log_schema().message_key_target_path().unwrap()),
+                Some(&Value::from_static_str("foobar"))
+            );
+        }
+    }
+
+    /// Validates that a corrupt compressed frame surfaces a decompression error instead of a
+    /// JSON parse error.
+    #[test]
+    fn gelf_deserialize_corrupt_compression_err() {
+        // Valid zlib magic bytes (CMF/FLG) followed by a garbage body.
+        let mut corrupt = vec![0x78, 0x9c];
+        corrupt.extend_from_slice(b"not a zlib stream");
+
+        let deserializer = GelfDeserializerConfig::default().build();
+        let error = deserializer
+            .parse(Bytes::from(corrupt), LogNamespace::Legacy)
+            .expect_err("corrupt compressed frame must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("failed decompressing GELF message"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Validates that `decompression: None` keeps compressed frames rejected as invalid JSON.
+    #[test]
+    fn gelf_deserialize_compressed_disabled() {
+        let input = json!({
+            VERSION: "1.1",
+            HOST: "example.org",
+            SHORT_MESSAGE: "foobar",
+        });
+        let compressed = compress_zlib(&serde_json::to_vec(&input).unwrap());
+
+        let deserializer = GelfDeserializerConfig::new(GelfDeserializerOptions {
+            decompression: GelfDecompressionMode::None,
+            ..Default::default()
+        })
+        .build();
+        let error = deserializer
+            .parse(Bytes::from(compressed), LogNamespace::Legacy)
+            .expect_err("compressed frame must fail without decompression");
+        assert!(
+            error.to_string().contains("expected value"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// With `chunked_gelf` framing, its setting alone decides: `None` rejects, `Auto` accepts.
+    #[test]
+    fn gelf_chunked_framing_owns_decompression() {
+        use crate::decoding::framing::{
+            ChunkedGelfDecoderConfig, ChunkedGelfDecoderOptions, ChunkedGelfDecompressionConfig,
+        };
+        use crate::decoding::{DecodingConfig, FramingConfig};
+        use tokio_util::codec::Decoder as _;
+
+        let input = json!({
+            VERSION: "1.1",
+            HOST: "example.org",
+            SHORT_MESSAGE: "foobar",
+        });
+        let compressed = compress_zlib(&serde_json::to_vec(&input).unwrap());
+
+        for (framing, accepted) in [
+            (ChunkedGelfDecompressionConfig::None, false),
+            (ChunkedGelfDecompressionConfig::Auto, true),
+        ] {
+            let options = ChunkedGelfDecoderOptions {
+                decompression: framing,
+                ..Default::default()
+            };
+            let mut decoder = DecodingConfig::new(
+                FramingConfig::ChunkedGelf(ChunkedGelfDecoderConfig {
+                    chunked_gelf: options,
+                }),
+                GelfDeserializerConfig::default().into(),
+                LogNamespace::Legacy,
+            )
+            .build()
+            .unwrap();
+
+            let result = decoder.decode_eof(&mut bytes::BytesMut::from(compressed.as_slice()));
+            assert_eq!(
+                result.ok().flatten().is_some(),
+                accepted,
+                "framing.chunked_gelf.decompression: {framing:?}"
+            );
+        }
+    }
+
     /// Validates the relaxed validation mode coerces numeric strings for numeric fields.
     #[test]
     fn gelf_deserialize_relaxed_numeric_strings() {
@@ -609,15 +788,19 @@ mod tests {
             br#"{"version":"1.1","host":"example.org","short_message":"foobar","level":1,"level":2}"#,
         );
 
-        assert!(
-            GelfDeserializer::new(false, ValidationMode::Strict)
-                .parse(buffer.clone(), LogNamespace::Legacy)
-                .is_err()
-        );
+        let strict = GelfDeserializerConfig::new(GelfDeserializerOptions {
+            validation: ValidationMode::Strict,
+            ..Default::default()
+        })
+        .build();
+        assert!(strict.parse(buffer.clone(), LogNamespace::Legacy).is_err());
 
-        let events = GelfDeserializer::new(false, ValidationMode::Relaxed)
-            .parse(buffer, LogNamespace::Legacy)
-            .unwrap();
+        let relaxed = GelfDeserializerConfig::new(GelfDeserializerOptions {
+            validation: ValidationMode::Relaxed,
+            ..Default::default()
+        })
+        .build();
+        let events = relaxed.parse(buffer, LogNamespace::Legacy).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].as_log().get(event_path!(LEVEL)),
