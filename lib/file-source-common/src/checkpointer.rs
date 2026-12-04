@@ -49,8 +49,12 @@ pub struct Checkpointer {
     last: Mutex<Option<State>>,
 }
 
-/// A thread-safe handle for reading and writing checkpoints in-memory across
-/// multiple threads.
+/// Records the read position for fng.
+///
+/// This doesn't cancel a pending expiry from [`Self::set_dead`].
+/// A position can be saved after the file was marked dead
+/// So its last lines are sent on after `set_dead`, and acknowledgments can arrive later still.
+/// Only [`Self::set_alive`] cancels an expiry.
 #[derive(Debug, Default)]
 pub struct CheckpointsView {
     checkpoints: DashMap<FileFingerprint, FilePosition>,
@@ -62,7 +66,6 @@ impl CheckpointsView {
     pub fn update(&self, fng: FileFingerprint, pos: FilePosition) {
         self.checkpoints.insert(fng, pos);
         self.modified_times.insert(fng, Utc::now());
-        self.removed_times.remove(&fng);
     }
 
     #[must_use]
@@ -70,8 +73,19 @@ impl CheckpointsView {
         self.checkpoints.get(&fng).map(|r| *r.value())
     }
 
+    /// Returns when the checkpoint for fng was last saved.
+    #[must_use]
+    pub fn get_modified(&self, fng: FileFingerprint) -> Option<DateTime<Utc>> {
+        self.modified_times.get(&fng).map(|r| *r.value())
+    }
+
     pub fn set_dead(&self, fng: FileFingerprint) {
         self.removed_times.insert(fng, Utc::now());
+    }
+
+    /// Cancels a pending expiry because the file server is watching fng again.
+    pub fn set_alive(&self, fng: FileFingerprint) {
+        self.removed_times.remove(&fng);
     }
 
     pub fn update_key(&self, old: FileFingerprint, new: FileFingerprint) {
@@ -454,7 +468,9 @@ mod test {
             assert_eq!(chkptr.get_checkpoint(fingerprint), Some(position));
         }
 
-        // Update one that would otherwise be expired to ensure it sticks around
+        // A file that is watched again keeps its checkpoint, even though it was
+        // dead long enough to expire. A position update alone no longer does this.
+        chkptr.checkpoints.set_alive(cases[2].0);
         chkptr.update_checkpoint(cases[2].0, 42);
 
         // Expiration is piggybacked on the persistence interval, so do a write to trigger it
@@ -688,5 +704,56 @@ mod test {
         chkptr.checkpoints.update_key(fingerprint, fingerprint2);
         assert_eq!(chkptr.get_checkpoint(fingerprint), None);
         assert_eq!(chkptr.get_checkpoint(fingerprint2), Some(position));
+    }
+
+    #[test]
+    fn test_checkpointer_update_after_set_dead_still_expires() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let data_dir = tempdir().unwrap();
+        let mut chkptr = Checkpointer::new(data_dir.path());
+
+        chkptr.update_checkpoint(fingerprint, 100);
+        chkptr.checkpoints.set_dead(fingerprint);
+        // The file server sends a dead file's last lines after `set_dead`, so
+        // their position is saved after it.
+        chkptr.update_checkpoint(fingerprint, 200);
+        assert_eq!(chkptr.get_checkpoint(fingerprint), Some(200));
+
+        // Move the time of death 61 seconds into the past. Use `get_mut`, not `insert`:
+        // `insert` would add an expiry back even if `update_checkpoint` wrongly cleared it.
+        if let Some(mut removed_at) = chkptr.checkpoints.removed_times.get_mut(&fingerprint) {
+            *removed_at -= Duration::seconds(61);
+        }
+        chkptr.checkpoints.remove_expired();
+        assert_eq!(chkptr.get_checkpoint(fingerprint), None);
+    }
+
+    #[test]
+    fn test_checkpointer_set_alive_cancels_expiration() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let data_dir = tempdir().unwrap();
+        let mut chkptr = Checkpointer::new(data_dir.path());
+
+        chkptr.update_checkpoint(fingerprint, 100);
+        chkptr
+            .checkpoints
+            .removed_times
+            .insert(fingerprint, Utc::now() - Duration::seconds(61));
+        chkptr.checkpoints.set_alive(fingerprint);
+        chkptr.checkpoints.remove_expired();
+        assert_eq!(chkptr.get_checkpoint(fingerprint), Some(100));
+    }
+
+    #[test]
+    fn test_checkpointer_get_modified() {
+        let fingerprint = FileFingerprint::DevInode(1, 2);
+        let data_dir = tempdir().unwrap();
+        let mut chkptr = Checkpointer::new(data_dir.path());
+        assert_eq!(chkptr.checkpoints.get_modified(fingerprint), None);
+
+        let before = Utc::now();
+        chkptr.update_checkpoint(fingerprint, 100);
+        let modified = chkptr.checkpoints.get_modified(fingerprint).unwrap();
+        assert!(before <= modified && modified <= Utc::now());
     }
 }
