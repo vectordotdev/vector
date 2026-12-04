@@ -14,7 +14,7 @@ use super::{
     string::dd_value_to_string,
 };
 use crate::event::typed_trace::{
-    AttrValue, Attributes, Resource, Span, SpanEvent, SpanId, SpanLink, SpanStatus,
+    AttrValue, Attributes, Resource, Span, SpanEvent, SpanId, SpanKind, SpanLink, SpanStatus,
     TraceConversionIssue, TraceConversionReporter, TraceId,
 };
 
@@ -33,6 +33,15 @@ pub(super) fn encode_span(
     let (mut meta, mut metrics) = span_maps(resource, span, reporter);
     apply_trace_id_high(&mut meta, &mut metrics, resource, span, trace_id, reporter);
     apply_status(&mut meta, &mut metrics, resource, span, reporter);
+    let mut meta_struct = wire_meta_struct(span);
+    apply_span_kind(
+        &mut meta,
+        &mut metrics,
+        &mut meta_struct,
+        resource,
+        span,
+        reporter,
+    );
 
     dd_proto::Span {
         service: service.to_owned(),
@@ -56,7 +65,7 @@ pub(super) fn encode_span(
         duration: duration_to_i64_nanos(span.duration, reporter),
         meta,
         metrics,
-        meta_struct: wire_meta_struct(span),
+        meta_struct,
         span_links: span
             .links
             .iter()
@@ -166,6 +175,30 @@ fn apply_trace_id_high(
     if high != 0 {
         meta.insert(TID_TAG.to_owned(), format!("{high:016x}"));
     }
+}
+
+fn apply_span_kind(
+    meta: &mut BTreeMap<String, String>,
+    metrics: &mut BTreeMap<String, f64>,
+    meta_struct: &mut BTreeMap<String, Vec<u8>>,
+    resource: &Resource,
+    span: &Span,
+    reporter: &mut impl TraceConversionReporter,
+) {
+    let kind = match span.kind {
+        SpanKind::Internal => "internal",
+        SpanKind::Server => "server",
+        SpanKind::Client => "client",
+        SpanKind::Producer => "producer",
+        SpanKind::Consumer => "consumer",
+        SpanKind::Unspecified | SpanKind::Other(_) => return,
+    };
+    if carries_key(span, resource, meta, metrics, "span.kind") {
+        reporter.report(TraceConversionIssue::AttributeCollision { key: "span.kind" });
+        remove_key(meta, metrics, "span.kind");
+        meta_struct.remove("span.kind");
+    }
+    meta.insert("span.kind".to_owned(), kind.to_owned());
 }
 
 fn apply_status(
@@ -399,6 +432,70 @@ mod tests {
 
     fn sample_span() -> Span {
         Span::new(span_id(7), "GET /users")
+    }
+
+    fn assert_known_span_kind(kind: SpanKind, wire: &str) {
+        let mut span = sample_span();
+        span.kind = kind;
+        let (encoded, issues) = encode(&span, &Resource::default());
+        assert_eq!(
+            encoded.meta.get("span.kind").map(String::as_str),
+            Some(wire)
+        );
+        assert_eq!(issues.collisions.len(), 0);
+    }
+
+    #[test]
+    fn span_kind_internal_is_written() {
+        assert_known_span_kind(SpanKind::Internal, "internal");
+    }
+
+    #[test]
+    fn span_kind_server_is_written() {
+        assert_known_span_kind(SpanKind::Server, "server");
+    }
+
+    #[test]
+    fn span_kind_client_is_written() {
+        assert_known_span_kind(SpanKind::Client, "client");
+    }
+
+    #[test]
+    fn span_kind_producer_is_written() {
+        assert_known_span_kind(SpanKind::Producer, "producer");
+    }
+
+    #[test]
+    fn span_kind_consumer_is_written() {
+        assert_known_span_kind(SpanKind::Consumer, "consumer");
+    }
+
+    #[test]
+    fn unspecified_span_kind_leaves_an_attribute() {
+        let mut span = sample_span();
+        span.kind = SpanKind::Unspecified;
+        span.attributes
+            .insert("span.kind", AttrValue::String("custom".into()));
+        let (encoded, issues) = encode(&span, &Resource::default());
+        assert_eq!(
+            encoded.meta.get("span.kind").map(String::as_str),
+            Some("custom")
+        );
+        assert_eq!(issues.collisions.len(), 0);
+    }
+
+    #[test]
+    fn known_span_kind_replaces_an_attribute() {
+        let mut span = sample_span();
+        span.kind = SpanKind::Producer;
+        span.attributes
+            .insert("span.kind", AttrValue::String("consumer".into()));
+        let (encoded, issues) = encode(&span, &Resource::default());
+        assert_eq!(
+            encoded.meta.get("span.kind").map(String::as_str),
+            Some("producer")
+        );
+        assert_eq!(issues.collisions, vec!["span.kind".to_owned()]);
     }
 
     #[test]
