@@ -208,7 +208,7 @@ fn encode_metric_to_v3(
 ) -> Result<(), EncoderError> {
     // Mirrors V2's `series_to_proto_message`: a Counter with an interval is sent as a
     // per-second-scaled Rate, not a raw Count.
-    let maybe_interval = metric.interval_ms().map(|i| i.get() / 1000);
+    let maybe_interval = metric.interval_ms().map(|i| (i.get() / 1000).max(1));
 
     let metric_type = match metric.value() {
         MetricValue::Counter { .. } if maybe_interval.is_some() => V3MetricType::Rate,
@@ -549,6 +549,45 @@ mod tests {
             plain_result.into_payload(),
             "a counter with an interval must encode differently than a plain count"
         );
+    }
+
+    #[test]
+    fn v3_counter_with_interval_round_trips_the_count() {
+        for (count, interval_ms, expected_interval) in
+            [(3.0, 500, 1), (3.0, 1_500, 1), (40.0, 10_001, 10)]
+        {
+            let metric =
+                counter("rate.counter", count).with_interval_ms(NonZeroU32::new(interval_ms));
+            let mut writer = V3Writer::new();
+            encode_metric_to_v3(
+                &mut writer,
+                &metric,
+                &None,
+                log_schema(),
+                *ORIGIN_PRODUCT_VALUE,
+            )
+            .unwrap();
+            let data = MetricData::decode(writer.finalize().unwrap().payload.as_slice()).unwrap();
+
+            assert_eq!(
+                data.intervals,
+                [expected_interval],
+                "interval_ms = {interval_ms}"
+            );
+            let value = data
+                .vals_float64
+                .first()
+                .copied()
+                .or_else(|| data.vals_float32.first().map(|v| f64::from(*v)))
+                .or_else(|| {
+                    data.vals_sint64
+                        .first()
+                        .map(|v| f64::from(i32::try_from(*v).unwrap()))
+                })
+                .expect("one point");
+            let interval = f64::from(u32::try_from(expected_interval).unwrap());
+            assert_eq!(value * interval, count, "interval_ms = {interval_ms}");
+        }
     }
 
     #[test]

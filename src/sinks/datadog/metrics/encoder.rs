@@ -679,7 +679,7 @@ fn series_to_proto_message(
     let timestamp = encode_timestamp(metric.timestamp());
 
     // our internal representation is in milliseconds but the expected output is in seconds
-    let maybe_interval = metric.interval_ms().map(|i| i.get() / 1000);
+    let maybe_interval = metric.interval_ms().map(|i| (i.get() / 1000).max(1));
 
     let (points, metric_type) = match metric.value() {
         MetricValue::Counter { value } => {
@@ -1292,6 +1292,37 @@ mod tests {
     }
 
     // https://github.com/vectordotdev/vector/issues/23659
+    #[test]
+    fn encode_counter_with_interval_round_trips_the_count() {
+        // The `datadog_agent` source rebuilds the count as `value * interval`.
+        for (count, interval_ms, expected_interval) in [
+            (3.0, 500, 1),
+            (3.0, 1_000, 1),
+            (3.0, 1_500, 1),
+            (40.0, 10_000, 10),
+            (40.0, 10_001, 10),
+        ] {
+            let series_proto = series_to_proto_message(
+                &get_simple_rate_counter(count, interval_ms),
+                &None,
+                log_schema(),
+                DEFAULT_DD_ORIGIN_PRODUCT_VALUE,
+            )
+            .unwrap();
+            assert_eq!(series_proto.r#type, 2, "interval_ms = {interval_ms}");
+            assert_eq!(
+                series_proto.interval, expected_interval,
+                "interval_ms = {interval_ms}"
+            );
+            let interval = f64::from(i32::try_from(series_proto.interval).unwrap());
+            assert_eq!(
+                series_proto.points[0].value * interval,
+                count,
+                "interval_ms = {interval_ms}"
+            );
+        }
+    }
+
     #[test]
     fn encode_non_rate_metric_with_interval() {
         // It is possible that the Agent sends Gauges with an interval set. This
