@@ -1,9 +1,4 @@
-//! Splitting items whose encoded form exceeds the maximum record size.
-//!
-//! The disk-v2 writer stores an item as one record and drops the whole record when it encodes to
-//! more than the maximum record size. A batch of events that is only too large *together* used to
-//! be lost in full; the sender now splits it via `Bufferable::split_in_half` so that only an event
-//! too large on its own is dropped.
+//! Splitting records whose encoded form exceeds the maximum record size.
 
 use std::{error, fmt, time::Duration};
 
@@ -12,7 +7,8 @@ use tokio::time::timeout;
 use vector_common::{
     byte_size_of::ByteSizeOf,
     finalization::{
-        AddBatchNotifier, BatchNotifier, EventFinalizers, Finalizable, MergeFinalizable,
+        AddBatchNotifier, BatchNotifier, BatchStatus, EventFinalizers, Finalizable,
+        MergeFinalizable,
     },
 };
 
@@ -22,17 +18,19 @@ use super::{
 };
 use crate::{
     Bufferable, EventCount, WhenFull,
-    encoding::FixedEncodable,
-    test::{install_tracing_helpers, with_temp_dir},
+    encoding::{EncodeFailure, FixedEncodable},
+    test::{SizedRecord, install_tracing_helpers, with_temp_dir},
     topology::channel::{BufferSender, SenderAdapter},
-    variants::disk_v2::{BufferReader, Filesystem, TryWriteOutcome},
+    variants::disk_v2::{
+        BufferReader, Filesystem, TryWriteOutcome,
+        writer::{error_unwritten_pieces, split_oversized_record},
+    },
 };
 
 /// Bytes of payload carried by a regular item in these tests.
 const ITEM_LEN: u32 = 100;
 
-/// A batch of numbered items, each carrying `len` bytes of payload. Its in-memory size equals its
-/// encoded size, so the sender's size-based split decisions line up with what the writer accepts.
+/// A batch of numbered items, each carrying `len` bytes of payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Batch {
     items: Vec<(u32, u32)>,
@@ -56,8 +54,6 @@ impl AddBatchNotifier for Batch {
     }
 }
 
-// This fixture carries no finalizers; splitting moves each event's own finalizers along with it,
-// which `EventArray` gets for free because they live in the events' metadata.
 impl Finalizable for Batch {
     fn take_finalizers(&mut self) -> EventFinalizers {
         EventFinalizers::default()
@@ -137,17 +133,28 @@ impl FixedEncodable for Batch {
 }
 
 impl Bufferable for Batch {
-    fn split_in_half(mut self) -> Result<(Self, Self), Self> {
-        if self.items.len() < 2 {
-            return Err(self);
+    fn encode_recoverable<B: BufMut>(
+        self,
+        buf: &mut B,
+    ) -> Result<(), EncodeFailure<Self, CodecError>> {
+        let required_len = self.encoded_size().expect("always known");
+        if buf.remaining_mut() < required_len {
+            return Err(EncodeFailure::TooLarge {
+                value: self,
+                required_len,
+            });
         }
-        let back = self.items.split_off(self.items.len() / 2);
-        Ok((self, Self { items: back }))
+        FixedEncodable::encode(self, buf).map_err(EncodeFailure::Other)
     }
 
-    fn rejoin(mut self, back: Self) -> Self {
-        self.items.extend(back.items);
-        self
+    fn split_off(&mut self, at: usize) -> Option<Self> {
+        (0 < at && at < self.items.len()).then(|| Self {
+            items: self.items.split_off(at),
+        })
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.items.append(&mut other.items);
     }
 }
 
@@ -167,8 +174,7 @@ where
     ids
 }
 
-/// An item that is over the record limit only because of how many events it holds is written as
-/// several records, and every event reaches the reader in order.
+/// A record over the limit only because of how many events it holds is written as several records.
 #[tokio::test]
 async fn item_over_the_record_limit_is_written_as_several_records() {
     let _a = install_tracing_helpers();
@@ -205,8 +211,7 @@ async fn item_over_the_record_limit_is_written_as_several_records() {
     .await;
 }
 
-/// When one event is over the record limit on its own, only that event is dropped; its siblings in
-/// the same item are written.
+/// Only an event over the record limit on its own is dropped.
 #[tokio::test]
 async fn only_the_event_over_the_record_limit_is_dropped() {
     let _a = install_tracing_helpers();
@@ -243,9 +248,8 @@ async fn only_the_event_over_the_record_limit_is_dropped() {
     .await;
 }
 
-/// A non-blocking send that runs out of room partway through a split item writes the pieces that
-/// fit and hands back the rest as one item, in order, so drop-newest or overflow only ever sees
-/// what is not on disk.
+/// A non-blocking send that runs out of room partway through a split record returns the unwritten
+/// pieces as one record.
 #[tokio::test]
 async fn try_send_returns_the_unwritten_rest_of_a_split_item() {
     let _a = install_tracing_helpers();
@@ -289,4 +293,75 @@ async fn try_send_returns_the_unwritten_rest_of_a_split_item() {
         }
     })
     .await;
+}
+
+/// A blocking send that runs out of room partway through a split record waits for the reader.
+#[tokio::test]
+async fn blocking_send_waits_for_room_between_pieces() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let max_data_file_size =
+                get_minimum_data_file_size_for_record_payload(&Batch::of(&[ITEM_LEN, ITEM_LEN]));
+            let (writer, mut reader, _ledger) = create_buffer_v2_with_data_file_count_limit::<
+                _,
+                Batch,
+            >(data_dir, max_data_file_size, 3)
+            .await;
+            let mut sender = BufferSender::new(SenderAdapter::from(writer), WhenFull::Block);
+
+            let send = async {
+                sender
+                    .send(Batch::of(&[ITEM_LEN; 16]), None)
+                    .await
+                    .expect("send should succeed");
+                sender.flush().await.expect("flush should succeed");
+            };
+            let ((), ids) = timeout(Duration::from_secs(10), async {
+                tokio::join!(send, read_ids(&mut reader, 16))
+            })
+            .await
+            .expect("the send should complete as the reader frees room");
+
+            assert_eq!(ids, (0..16).collect::<Vec<_>>());
+        }
+    })
+    .await;
+}
+
+#[test]
+fn oversized_record_splits_into_balanced_pieces() {
+    let batch = Batch::of(&[ITEM_LEN; 10]);
+    let encoded_len = batch.encoded_size().unwrap();
+
+    let pieces = split_oversized_record(batch, encoded_len, encoded_len / 3);
+
+    let pieces: Vec<_> = pieces.iter().rev().map(Batch::ids).collect();
+    assert_eq!(
+        pieces,
+        vec![vec![0, 1], vec![2, 3, 4], vec![5, 6], vec![7, 8, 9]]
+    );
+}
+
+#[tokio::test]
+async fn unwritten_pieces_resolve_as_errored() {
+    let mut receivers = Vec::new();
+    let pieces: Vec<_> = (0..2)
+        .map(|value| {
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            let mut piece = SizedRecord::new(value);
+            piece.add_batch_notifier(batch);
+            receivers.push(receiver);
+            piece
+        })
+        .collect();
+
+    error_unwritten_pieces(pieces);
+
+    for receiver in receivers {
+        assert_eq!(receiver.await, BatchStatus::Errored);
+    }
 }

@@ -6,7 +6,7 @@ use prost::Message;
 use quickcheck::{QuickCheck, TestResult};
 use regex::Regex;
 use similar_asserts::assert_eq;
-use vector_buffers::encoding::Encodable;
+use vector_buffers::encoding::{Encodable, EncodeFailure};
 use vector_core_proto_013::{
     event_array_decodes as previous_array_decodes,
     event_wrapper_decodes as previous_wrapper_decodes,
@@ -977,26 +977,23 @@ fn nan_float_is_rejected_by_encodable_decode() {
     );
 }
 
-// Splitting an EventArray for the disk buffer keeps every event, in order, and rejoining the
-// halves gives back the original array.
 #[test]
-fn eventarray_split_in_half_round_trips() {
-    fn inner(events: EventArray) -> TestResult {
+fn eventarray_split_off_and_append_round_trip() {
+    fn inner(events: EventArray, at: usize) -> TestResult {
         let expected = events.clone();
         let count = events.event_count();
+        let at = at % (count + 2);
 
-        match events.split_in_half() {
-            Ok((front, back)) => {
-                assert!(count >= 2, "an array of {count} events must not split");
-                assert_eq!(front.event_count(), count / 2);
-                assert_eq!(back.event_count(), count - count / 2);
-                assert_eq!(front.rejoin(back), expected);
-            }
-            Err(unsplit) => {
-                assert!(count < 2, "an array of {count} events should split");
-                assert_eq!(unsplit, expected);
-            }
+        let mut front = events;
+        if let Some(back) = front.split_off(at) {
+            assert!(0 < at && at < count);
+            assert_eq!(front.event_count(), at);
+            assert_eq!(back.event_count(), count - at);
+            front.append(back);
+        } else {
+            assert!(at == 0 || at >= count);
         }
+        assert_eq!(front, expected);
 
         TestResult::passed()
     }
@@ -1004,18 +1001,36 @@ fn eventarray_split_in_half_round_trips() {
     QuickCheck::new()
         .tests(1_000)
         .max_tests(10_000)
-        .quickcheck(inner as fn(EventArray) -> TestResult);
+        .quickcheck(inner as fn(EventArray, usize) -> TestResult);
 }
 
 #[test]
-fn eventarray_split_in_half_keeps_event_order() {
-    let logs: Vec<LogEvent> = (0..5)
-        .map(|i| LogEvent::from(format!("line {i}")))
-        .collect();
-    let (front, back) = EventArray::Logs(logs.clone())
-        .split_in_half()
-        .expect("five events should split");
+fn eventarray_encode_recoverable_returns_oversized_array() {
+    let events = EventArray::Logs(
+        (0..100)
+            .map(|i| LogEvent::from(format!("line {i}")))
+            .collect(),
+    );
+    let mut encoded = BytesMut::new();
+    events.clone().encode(&mut encoded).unwrap();
 
-    assert_eq!(front, EventArray::Logs(logs[..2].to_vec()));
-    assert_eq!(back, EventArray::Logs(logs[2..].to_vec()));
+    let mut buffer = BytesMut::new();
+    let result = events
+        .clone()
+        .encode_recoverable(&mut (&mut buffer).limit(encoded.len() - 1));
+    let Err(EncodeFailure::TooLarge {
+        value,
+        required_len,
+    }) = result
+    else {
+        panic!("expected the array back, got {result:?}");
+    };
+    assert_eq!(value, events);
+    assert_eq!(required_len, encoded.len());
+    assert!(buffer.is_empty());
+
+    events
+        .encode_recoverable(&mut (&mut buffer).limit(encoded.len()))
+        .unwrap();
+    assert_eq!(buffer, encoded);
 }

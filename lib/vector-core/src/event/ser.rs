@@ -4,7 +4,7 @@ use prost::Message;
 use snafu::Snafu;
 use vector_buffers::{
     Bufferable, EventCount,
-    encoding::{AsMetadata, Encodable},
+    encoding::{AsMetadata, Encodable, EncodeFailure},
 };
 use vector_common::internal_event::{self, ComponentEventsDropped, UNINTENTIONAL};
 use vrl::value::Value;
@@ -312,43 +312,48 @@ impl Bufferable for EventArray {
         check_event_array_nesting_cost(self).is_ok()
     }
 
-    fn split_in_half(self) -> Result<(Self, Self), Self> {
-        fn halve<E>(mut events: Vec<E>) -> Result<(Vec<E>, Vec<E>), Vec<E>> {
-            if events.len() < 2 {
-                return Err(events);
-            }
-            let back = events.split_off(events.len() / 2);
-            Ok((events, back))
+    /// Prost checks the buffer size before writing anything, so on failure the protobuf array is
+    /// still whole and can be converted back.
+    fn encode_recoverable<B>(
+        self,
+        buffer: &mut B,
+    ) -> Result<(), EncodeFailure<Self, Self::EncodeError>>
+    where
+        B: BufMut,
+    {
+        check_event_array_nesting_cost(&self).map_err(EncodeFailure::Other)?;
+
+        let array = proto::EventArray::from(self);
+        let required_len = match array.encode(buffer) {
+            Ok(()) => return Ok(()),
+            Err(error) => error.required_capacity(),
+        };
+        let value =
+            Self::try_from(array).map_err(|_| EncodeFailure::Other(EncodeError::BufferTooSmall))?;
+        Err(EncodeFailure::TooLarge {
+            value,
+            required_len,
+        })
+    }
+
+    fn split_off(&mut self, at: usize) -> Option<Self> {
+        fn split<E>(events: &mut Vec<E>, at: usize) -> Option<Vec<E>> {
+            (0 < at && at < events.len()).then(|| events.split_off(at))
         }
 
         match self {
-            EventArray::Logs(logs) => halve(logs)
-                .map(|(front, back)| (EventArray::Logs(front), EventArray::Logs(back)))
-                .map_err(EventArray::Logs),
-            EventArray::Metrics(metrics) => halve(metrics)
-                .map(|(front, back)| (EventArray::Metrics(front), EventArray::Metrics(back)))
-                .map_err(EventArray::Metrics),
-            EventArray::Traces(traces) => halve(traces)
-                .map(|(front, back)| (EventArray::Traces(front), EventArray::Traces(back)))
-                .map_err(EventArray::Traces),
+            EventArray::Logs(logs) => split(logs, at).map(EventArray::Logs),
+            EventArray::Metrics(metrics) => split(metrics, at).map(EventArray::Metrics),
+            EventArray::Traces(traces) => split(traces, at).map(EventArray::Traces),
         }
     }
 
-    fn rejoin(self, back: Self) -> Self {
-        match (self, back) {
-            (EventArray::Logs(mut front), EventArray::Logs(back)) => {
-                front.extend(back);
-                EventArray::Logs(front)
-            }
-            (EventArray::Metrics(mut front), EventArray::Metrics(back)) => {
-                front.extend(back);
-                EventArray::Metrics(front)
-            }
-            (EventArray::Traces(mut front), EventArray::Traces(back)) => {
-                front.extend(back);
-                EventArray::Traces(front)
-            }
-            _ => unreachable!("halves of one `EventArray` always share its variant"),
+    fn append(&mut self, other: Self) {
+        match (self, other) {
+            (EventArray::Logs(front), EventArray::Logs(mut back)) => front.append(&mut back),
+            (EventArray::Metrics(front), EventArray::Metrics(mut back)) => front.append(&mut back),
+            (EventArray::Traces(front), EventArray::Traces(mut back)) => front.append(&mut back),
+            _ => unreachable!("pieces of one `EventArray` always share its variant"),
         }
     }
 

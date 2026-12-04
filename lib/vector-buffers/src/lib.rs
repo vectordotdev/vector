@@ -14,7 +14,7 @@ mod buffer_usage_data;
 
 pub mod config;
 pub use config::{BufferConfig, BufferType, MemoryBufferSize};
-use encoding::Encodable;
+use encoding::{Encodable, EncodeFailure};
 pub(crate) use vector_common::Result;
 use vector_config::configurable_component;
 
@@ -35,6 +35,8 @@ pub use variants::disk_v2::DiskBufferUsageSnapshot;
 pub use variants::disk_v2::common::DEFAULT_WRITE_BUFFER_SIZE as WRITE_BUFFER_SIZE_V2;
 
 use std::fmt::Debug;
+
+use bytes::BufMut;
 
 #[cfg(test)]
 use quickcheck::{Arbitrary, Gen};
@@ -182,35 +184,35 @@ pub trait Bufferable: InMemoryBufferable + Encodable + GroupedFinalizable {
         true
     }
 
-    /// Splits this item into a front and a back half, each holding at least one sub-item, with
-    /// the sub-items in their original order.
+    /// Encodes this item like [`Encodable::encode`], but hands it back if it does not fit in the
+    /// buffer.
     ///
-    /// The disk-v2 sender uses this to persist an item whose encoded form would exceed the
-    /// maximum record size: rather than dropping every sub-item along with the record, it writes
-    /// the halves as separate records, splitting again until each fits or holds a single
-    /// sub-item. Each sub-item keeps its own finalizers, so splitting does not change how
-    /// acknowledgements resolve.
-    ///
-    /// Returns the item unchanged in `Err` when it cannot be split, either because it holds fewer
-    /// than two sub-items or because the type does not support splitting, which is the default.
-    /// An unsplittable oversized item is dropped by the writer exactly as before.
+    /// The disk-v2 writer uses this to split an item whose encoded form exceeds the maximum record
+    /// size, rather than dropping it whole. Implementations returning
+    /// [`EncodeFailure::TooLarge`] must also implement [`Bufferable::split_off`] and
+    /// [`Bufferable::append`]. The default never hands the item back.
     ///
     /// # Errors
     ///
-    /// Returns the unchanged item when it cannot be split.
-    fn split_in_half(self) -> std::result::Result<(Self, Self), Self> {
-        Err(self)
+    /// Returns [`EncodeFailure::TooLarge`] with the item if it does not fit in the buffer, or
+    /// [`EncodeFailure::Other`] if encoding fails for any other reason.
+    fn encode_recoverable<B: BufMut>(
+        self,
+        buffer: &mut B,
+    ) -> std::result::Result<(), EncodeFailure<Self, Self::EncodeError>> {
+        self.encode(buffer).map_err(EncodeFailure::Other)
     }
 
-    /// Joins the two halves returned by [`Bufferable::split_in_half`], `self` being the front.
+    /// Splits this item at sub-item index `at`, keeping `[0, at)` and returning `[at, len)`.
     ///
-    /// The sender calls this to hand back, as one item, the part of a split item that did not fit
-    /// in the buffer. It is only ever called on halves produced by `split_in_half`, so a type
-    /// that does not override `split_in_half` never reaches it. Implementors overriding one must
-    /// override both.
-    #[must_use]
-    fn rejoin(self, _back: Self) -> Self {
-        unreachable!("`rejoin` is only called on halves produced by `split_in_half`")
+    /// Returns `None` if `at` is not strictly between zero and the number of sub-items.
+    fn split_off(&mut self, _at: usize) -> Option<Self> {
+        None
+    }
+
+    /// Moves all sub-items of `other` to the end of this item, undoing [`Bufferable::split_off`].
+    fn append(&mut self, _other: Self) {
+        unimplemented!("`append` must be implemented along with `split_off`")
     }
 }
 
