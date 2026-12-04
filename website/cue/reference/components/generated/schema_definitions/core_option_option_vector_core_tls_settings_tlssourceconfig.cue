@@ -65,6 +65,60 @@ _schemaDefinitions: "core::option::Option<vector_core::tls::settings::TlsSourceC
 		required: false
 		type: string: examples: ["${KEY_PASS_ENV_VAR}", "PassWord1"]
 	}
+	max_version: {
+		description: """
+			Maximum TLS protocol version to negotiate.
+
+			Use this option only for peers that advertise a TLS version they cannot negotiate.
+			If unset, the component's TLS library determines the maximum version.
+
+			By default, components that accept connections do not offer TLS v1.3. Setting
+			`min_version`, `max_version`, or both enables every version in the resulting range. For
+			example, `min_version: TLSv1.2` also enables TLS v1.3.
+
+			This option can only narrow the range that the host's OpenSSL configuration allows
+			(`MinProtocol` and `MaxProtocol` in `openssl.cnf`). It never enables a version that the
+			host disables. If no version is left in the range, Vector fails to start.
+
+			The `kafka`, `nats`, `amqp`, `mqtt`, `databend`, and `greptimedb_metrics` components
+			cannot enforce this option. They fail validation if the configured bound is narrower than
+			what their TLS implementation already guarantees.
+			"""
+		required: false
+		type: string: enum: {
+			TLSv1:     "TLS v1.0, deprecated by RFC 8996."
+			"TLSv1.1": "TLS v1.1, deprecated by RFC 8996."
+			"TLSv1.2": "TLS v1.2."
+			"TLSv1.3": "TLS v1.3."
+		}
+	}
+	min_version: {
+		description: """
+			Minimum TLS protocol version to negotiate.
+
+			Peers that cannot negotiate at least this version are rejected during the handshake. If
+			unset, the component's TLS library determines the minimum version.
+
+			By default, components that accept connections do not offer TLS v1.3. Setting
+			`min_version`, `max_version`, or both enables every version in the resulting range. For
+			example, `min_version: TLSv1.2` also enables TLS v1.3.
+
+			This option can only narrow the range that the host's OpenSSL configuration allows
+			(`MinProtocol` and `MaxProtocol` in `openssl.cnf`). It never enables a version that the
+			host disables. If no version is left in the range, Vector fails to start.
+
+			The `kafka`, `nats`, `amqp`, `mqtt`, `databend`, and `greptimedb_metrics` components
+			cannot enforce this option. They fail validation if the configured bound is narrower than
+			what their TLS implementation already guarantees.
+			"""
+		required: false
+		type: string: enum: {
+			TLSv1:     "TLS v1.0, deprecated by RFC 8996."
+			"TLSv1.1": "TLS v1.1, deprecated by RFC 8996."
+			"TLSv1.2": "TLS v1.2."
+			"TLSv1.3": "TLS v1.3."
+		}
+	}
 	server_name: {
 		description: """
 			Server name to use when using Server Name Indication (SNI).

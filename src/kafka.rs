@@ -158,6 +158,38 @@ impl KafkaAuthConfig {
 
         Ok(())
     }
+
+    /// Fails unless librdkafka, configured as `client`, can only negotiate within the TLS bounds.
+    pub(crate) fn enforce_protocol_version_bounds(
+        &self,
+        client: &ClientConfig,
+    ) -> crate::Result<()> {
+        let tls_in_use = client.get("security.protocol").is_some_and(|protocol| {
+            protocol.eq_ignore_ascii_case("ssl") || protocol.eq_ignore_ascii_case("sasl_ssl")
+        });
+        if !tls_in_use {
+            return Ok(());
+        }
+        let Some(options) = self.tls.as_ref().map(|tls| &tls.options) else {
+            return Ok(());
+        };
+        if options.min_version.is_none() && options.max_version.is_none() {
+            return Ok(());
+        }
+        // OpenSSL parses the list itself, as librdkafka does, so directives resolve as at runtime.
+        let security_level = client
+            .get("ssl.cipher.suites")
+            .map(vector_lib::tls::cipher_list_security_level)
+            .transpose()?;
+        // librdkafka has no protocol version settings, so only host policy can enforce a bound.
+        vector_lib::tls::enforce_protocol_version_bounds(
+            options.min_version,
+            options.max_version,
+            "librdkafka",
+            vector_lib::tls::host_protocol_version_range(security_level)?,
+        )?;
+        Ok(())
+    }
 }
 
 fn pathbuf_to_string(path: &Path) -> crate::Result<&str> {
@@ -183,3 +215,88 @@ impl ClientContext for KafkaStatisticsContext {
 }
 
 impl ConsumerContext for KafkaStatisticsContext {}
+
+#[cfg(test)]
+mod tests {
+    use vector_lib::tls::{TlsConfig, TlsVersion};
+
+    use super::*;
+
+    fn auth_with_min_version(min_version: TlsVersion) -> KafkaAuthConfig {
+        KafkaAuthConfig {
+            tls: Some(TlsEnableableConfig {
+                enabled: Some(true),
+                options: TlsConfig {
+                    min_version: Some(min_version),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn apply_rejects_a_minimum_the_host_policy_cannot_guarantee() {
+        let mut client_config = ClientConfig::new();
+        let auth = auth_with_min_version(TlsVersion::Tls13);
+        auth.apply(&mut client_config).unwrap();
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect_err("librdkafka cannot enforce a TLS v1.3 minimum beyond host policy");
+    }
+
+    #[test]
+    fn apply_accepts_a_minimum_the_host_policy_already_guarantees() {
+        let mut client_config = ClientConfig::new();
+        let auth = auth_with_min_version(TlsVersion::Tls12);
+        auth.apply(&mut client_config).unwrap();
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect("the default security level already refuses TLS v1.0 and v1.1");
+    }
+
+    #[test]
+    fn a_librdkafka_security_level_override_voids_the_host_guarantee() {
+        let auth = auth_with_min_version(TlsVersion::Tls12);
+        let mut client_config = ClientConfig::new();
+        auth.apply(&mut client_config).unwrap();
+        client_config.set("ssl.cipher.suites", "DEFAULT:@SECLEVEL=0");
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect_err("SECLEVEL=0 lets librdkafka negotiate TLS v1.0 again");
+    }
+
+    #[test]
+    fn the_last_librdkafka_security_level_override_wins() {
+        let auth = auth_with_min_version(TlsVersion::Tls12);
+        let mut client_config = ClientConfig::new();
+        auth.apply(&mut client_config).unwrap();
+        client_config.set("ssl.cipher.suites", "DEFAULT:@SECLEVEL=0:@SECLEVEL=2");
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect("level 2 refuses TLS v1.0 and v1.1 again");
+    }
+
+    #[test]
+    fn tls_turned_on_only_via_security_protocol_is_still_enforced() {
+        let auth = KafkaAuthConfig {
+            tls: Some(TlsEnableableConfig {
+                enabled: None,
+                options: TlsConfig {
+                    min_version: Some(TlsVersion::Tls13),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        };
+        let mut client_config = ClientConfig::new();
+        client_config.set("security.protocol", "ssl");
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect_err("security.protocol alone turns TLS on, so the bound must still be checked");
+    }
+
+    #[test]
+    fn bounds_are_ignored_when_tls_is_not_in_use() {
+        let auth = auth_with_min_version(TlsVersion::Tls13);
+        let mut client_config = ClientConfig::new();
+        client_config.set("security.protocol", "plaintext");
+        auth.enforce_protocol_version_bounds(&client_config)
+            .expect("plaintext never negotiates TLS, so the bound is moot");
+    }
+}
