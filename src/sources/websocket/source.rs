@@ -260,7 +260,7 @@ impl WebSocketSource {
         Ok(())
     }
 
-    async fn store_last_message_id(&self) {
+    async fn store_last_message_id(&mut self) {
         if let Some(path) = self
             .params
             .data_dir
@@ -288,6 +288,8 @@ impl WebSocketSource {
                         }
                         if let Err(err) = temp.persist(path) {
                             error!(message = "Persisting last received message id failed.", %err);
+                        } else {
+                            self.pending_last_received_message_id = None;
                         }
                     }
                     Err(err) => warn!(
