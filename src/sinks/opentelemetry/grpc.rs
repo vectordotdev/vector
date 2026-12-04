@@ -1,5 +1,6 @@
 use std::{
     convert::Infallible,
+    error::Error as _,
     fmt,
     num::NonZeroUsize,
     task::{Context, Poll},
@@ -19,12 +20,11 @@ use tonic_health::pb::{
 };
 use tonic_types::StatusExt;
 use tower::{Service, ServiceBuilder};
-use vector_http::{CpuTimedExecutor, GrpcTransport, Http2Client};
+use vector_http::{CpuTimedExecutor, GrpcTransport, Http2Client, HttpError};
 use vector_lib::{
     ByteSizeOf, EstimatedJsonEncodedSizeOf,
     codecs::encoding::format::OtlpSerializer,
     config::telemetry,
-    configurable::configurable_component,
     internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit},
     opentelemetry::{
         logs::log_event_to_export_request,
@@ -47,7 +47,7 @@ use vector_lib::{
 use vrl::event_path;
 
 use crate::{
-    config::{AcknowledgementsConfig, SinkContext, SinkHealthcheckOptions},
+    config::{SinkContext, SinkHealthcheckOptions},
     event::{Event, EventFinalizers, EventStatus, Finalizable},
     internal_events::{EndpointBytesSent, SinkRequestBuildError},
     sinks::{
@@ -62,75 +62,13 @@ use crate::{
     tls::{MaybeTlsSettings, TlsConfig},
 };
 
-/// Compression codec for gRPC transport.
-#[configurable_component]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum GrpcCompression {
-    /// No compression.
-    #[default]
-    None,
-
-    /// [Gzip][gzip] compression.
-    ///
-    /// [gzip]: https://www.gzip.org/
-    Gzip,
-
-    /// [Zstandard][zstd] compression.
-    ///
-    /// [zstd]: https://facebook.github.io/zstd/
-    Zstd,
-}
-
-impl GrpcCompression {
-    const fn as_tonic_encoding(self) -> Option<tonic::codec::CompressionEncoding> {
-        match self {
-            Self::None => None,
-            Self::Gzip => Some(tonic::codec::CompressionEncoding::Gzip),
-            Self::Zstd => Some(tonic::codec::CompressionEncoding::Zstd),
-        }
-    }
-}
-
-/// Configuration for the OpenTelemetry sink's gRPC transport.
-#[configurable_component]
-#[derive(Clone, Debug)]
+/// Settings for the validated gRPC transport, derived from the sink config.
 pub(super) struct GrpcSinkConfig {
-    /// The URI to send gRPC requests to.
-    ///
-    /// The URI _must_ include a port. If the scheme is omitted, `http` is used unless
-    /// TLS options are configured, in which case `https` is used.
-    ///
-    /// # Examples
-    ///
-    /// - `http://localhost:4317`
-    /// - `https://otelcol.example.com:4317`
-    #[configurable(metadata(docs::examples = "http://localhost:4317"))]
-    #[configurable(metadata(
-        docs::warnings = "When using template syntax, the rendered URI is taken from event data. Only use dynamic URIs with trusted event sources to avoid directing Vector to unintended internal network destinations."
-    ))]
     pub uri: UriTemplate,
-
-    #[serde(default)]
-    pub compression: GrpcCompression,
-
-    #[serde(default)]
+    pub compression: Option<tonic::codec::CompressionEncoding>,
     pub batch: BatchConfig<RealtimeEventBasedDefaultBatchSettings>,
-
-    #[serde(default)]
     pub request: RequestConfig,
-
-    #[serde(default)]
     pub tls: Option<TlsConfig>,
-
-    #[serde(
-        default,
-        deserialize_with = "crate::serde::bool_or_struct",
-        skip_serializing_if = "crate::serde::is_default"
-    )]
-    pub acknowledgements: AcknowledgementsConfig,
-
-    #[serde(flatten)]
     pub confinement: ConfinementConfig,
 }
 
@@ -274,8 +212,6 @@ impl GrpcSinkConfig {
             .get_or_insert_with(|| vec!["h2".to_owned()]);
         let tls = MaybeTlsSettings::tls_client(Some(&tls))?;
 
-        let compression = self.compression.as_tonic_encoding();
-
         let client = new_grpc_client(&tls, cx.proxy())?;
         // An explicit override can be checked with static metadata. The default check
         // requires a static destination and all headers to be available at startup.
@@ -305,7 +241,7 @@ impl GrpcSinkConfig {
             static_grpc_headers.clone(),
             cx.healthcheck,
         ));
-        let service = OtlpGrpcService::new(client, compression, static_grpc_headers);
+        let service = OtlpGrpcService::new(client, self.compression, static_grpc_headers);
 
         let request_settings = self.request.tower.into_settings();
         let batch_settings = validated.batch_settings;
@@ -410,6 +346,12 @@ impl RetryLogic for OtlpGrpcRetryLogic {
 
     fn is_retriable_error(&self, err: &Self::Error) -> bool {
         let OtlpGrpcError::Request { source } = err;
+        // Tonic can wrap a local connection failure in a synthetic UNKNOWN status.
+        if let Some(error) = std::iter::successors(source.source(), |&error| error.source())
+            .find_map(|error| error.downcast_ref::<HttpError>())
+        {
+            return error.is_retriable();
+        }
         // See the OTLP retry table at https://opentelemetry.io/docs/specs/otlp/#failures.
         match source.code() {
             Code::Cancelled
@@ -1027,59 +969,6 @@ mod tests {
     use vector_lib::event::{LogEvent, Metric, MetricKind, MetricValue, TraceEvent};
 
     #[test]
-    fn generate_grpc_config() {
-        let config: GrpcSinkConfig = toml::from_str(
-            r#"
-            uri = "http://localhost:4317"
-        "#,
-        )
-        .unwrap();
-        assert_eq!(config.uri.get_ref(), "http://localhost:4317");
-        assert_eq!(config.compression, GrpcCompression::default());
-    }
-
-    #[test]
-    fn grpc_config_with_gzip() {
-        let config: GrpcSinkConfig = toml::from_str(
-            r#"
-            uri = "https://otelcol.example.com:4317"
-            compression = "gzip"
-        "#,
-        )
-        .unwrap();
-        assert_eq!(config.uri.get_ref(), "https://otelcol.example.com:4317");
-        assert_eq!(config.compression, GrpcCompression::Gzip);
-    }
-
-    #[test]
-    fn grpc_config_with_zstd() {
-        let config: GrpcSinkConfig = toml::from_str(
-            r#"
-            uri = "https://otelcol.example.com:4317"
-            compression = "zstd"
-        "#,
-        )
-        .unwrap();
-        assert_eq!(config.uri.get_ref(), "https://otelcol.example.com:4317");
-        assert_eq!(config.compression, GrpcCompression::Zstd);
-    }
-
-    #[test]
-    fn grpc_compression_maps_to_tonic_encoding() {
-        use tonic::codec::CompressionEncoding;
-
-        assert!(GrpcCompression::None.as_tonic_encoding().is_none());
-        assert!(matches!(
-            GrpcCompression::Gzip.as_tonic_encoding(),
-            Some(CompressionEncoding::Gzip)
-        ));
-        assert!(matches!(
-            GrpcCompression::Zstd.as_tonic_encoding(),
-            Some(CompressionEncoding::Zstd)
-        ));
-    }
-
-    #[test]
     fn grpc_origin_defaults_to_http() {
         let uri = grpc_origin(&"localhost:4317".parse().unwrap(), false).unwrap();
         assert_eq!(uri.scheme_str(), Some("http"));
@@ -1094,9 +983,14 @@ mod tests {
     #[test]
     fn validates_schemeless_uri_with_default_confinement() {
         for (tls, scheme) in [(None, "http"), (Some(TlsConfig::default()), "https")] {
-            let mut config: GrpcSinkConfig =
-                toml::from_str(r#"uri = "localhost:4317/otlp""#).unwrap();
-            config.tls = tls;
+            let config = GrpcSinkConfig {
+                uri: UriTemplate::try_from("localhost:4317/otlp").unwrap(),
+                compression: None,
+                batch: BatchConfig::default(),
+                request: RequestConfig::default(),
+                tls,
+                confinement: ConfinementConfig::default(),
+            };
             let validated = config.validate().unwrap();
             assert_eq!(
                 validated.static_uri.unwrap().to_string(),
@@ -1133,6 +1027,14 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    #[test]
+    fn retries_local_connection_errors() {
+        let error = HttpError::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        let source = tonic::Status::from_error(Box::new(error));
+        assert_eq!(source.code(), Code::Unknown);
+        assert!(OtlpGrpcRetryLogic.is_retriable_error(&OtlpGrpcError::Request { source }));
     }
 
     #[test]

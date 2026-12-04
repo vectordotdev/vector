@@ -5,6 +5,7 @@ mod integration_tests;
 
 use indoc::indoc;
 use serde::{Deserialize, Deserializer, de::Error as _};
+use tonic::codec::CompressionEncoding;
 use vector_config::component::GenerateConfig;
 use vector_lib::{codecs::encoding::SerializerConfig, configurable::configurable_component};
 
@@ -25,7 +26,6 @@ use crate::{
     tls::TlsConfig,
 };
 
-pub use grpc::GrpcCompression;
 use grpc::GrpcSinkConfig;
 
 /// Transport protocol for the OpenTelemetry sink.
@@ -219,9 +219,17 @@ impl<'de> Deserialize<'de> for OpenTelemetryConfigInput {
                 .map_err(D::Error::custom)
         } else {
             if value.get("protocol").and_then(serde_json::Value::as_str) == Some("grpc")
-                && let Some(field) = ["encoding", "framing", "retry_strategy", "auth"]
-                    .into_iter()
-                    .find(|field| value.get(*field).is_some())
+                && let Some(field) = [
+                    "encoding",
+                    "framing",
+                    "retry_strategy",
+                    "auth",
+                    "method",
+                    "payload_prefix",
+                    "payload_suffix",
+                ]
+                .into_iter()
+                .find(|field| value.get(*field).is_some())
             {
                 return Err(D::Error::custom(format!(
                     "`{field}` is only valid when `protocol` is `http`"
@@ -318,9 +326,9 @@ impl ValidatedSink for OpenTelemetryConfig {
             }
             OtlpProtocol::Grpc { batch } => {
                 let grpc_compression = match self.0.compression {
-                    Compression::None => GrpcCompression::None,
-                    Compression::Gzip(_) => GrpcCompression::Gzip,
-                    Compression::Zstd(_) => GrpcCompression::Zstd,
+                    Compression::None => None,
+                    Compression::Gzip(_) => Some(CompressionEncoding::Gzip),
+                    Compression::Zstd(_) => Some(CompressionEncoding::Zstd),
                     other => return Err(format!(
                         "gRPC transport only supports 'none', 'gzip', or 'zstd' compression, got '{other}'"
                     )
@@ -332,7 +340,6 @@ impl ValidatedSink for OpenTelemetryConfig {
                     batch: *batch,
                     request: self.0.request.clone(),
                     tls: self.0.tls.clone(),
-                    acknowledgements: self.0.acknowledgements,
                     confinement: self.0.confinement.clone(),
                 };
                 let validated = config.validate()?;
@@ -518,18 +525,6 @@ mod test {
     }
 
     #[test]
-    fn flat_grpc_format_parses() {
-        let config: OpenTelemetryConfig = toml::from_str(indoc! {r#"
-            protocol = "grpc"
-            uri = "http://localhost:4317"
-        "#})
-        .unwrap();
-
-        assert_eq!(config.0.uri.to_string(), "http://localhost:4317");
-        assert!(matches!(config.0.protocol, OtlpProtocol::Grpc { .. }));
-    }
-
-    #[test]
     fn legacy_format_parses_and_maps_to_flat_equivalent() {
         let legacy: OpenTelemetryConfig = toml::from_str(indoc! {r#"
             [protocol]
@@ -599,6 +594,8 @@ mod test {
             retry_strategy.status_codes = [502]
         "#});
         assert_eq!(legacy, flat);
+        assert_eq!(legacy["protocol"], "http");
+        assert_eq!(legacy["uri"], "http://localhost:4318/v1/logs");
         assert!(
             std::fs::read_to_string(logs.path())
                 .unwrap()
@@ -657,26 +654,6 @@ mod test {
     }
 
     #[test]
-    fn legacy_decoded_config_serializes_to_flat_format() {
-        let config: OpenTelemetryConfig = toml::from_str(indoc! {r#"
-            [protocol]
-            type = "http"
-            uri = "http://localhost:8889/write"
-            method = "post"
-            encoding.codec = "json"
-        "#})
-        .unwrap();
-
-        let serialized = config_to_json(&config);
-        assert_eq!(serialized.get("protocol"), Some(&json!("http")));
-        assert!(serialized.get("protocol").unwrap().is_string());
-        assert_eq!(
-            serialized.get("uri"),
-            Some(&json!("http://localhost:8889/write"))
-        );
-    }
-
-    #[test]
     fn flat_http_retry_strategy_parses() {
         let config: OpenTelemetryConfig = toml::from_str(indoc! {r#"
             protocol = "http"
@@ -701,84 +678,55 @@ mod test {
     }
 
     #[test]
-    fn legacy_retry_strategy_maps_to_flat_equivalent() {
-        let legacy: OpenTelemetryConfig = toml::from_str(indoc! {r#"
-            [protocol]
-            type = "http"
-            uri = "http://localhost:8889/write"
-            encoding.codec = "json"
-            retry_strategy.type = "custom"
-            retry_strategy.status_codes = [502]
-        "#})
-        .unwrap();
-
-        let flat: OpenTelemetryConfig = toml::from_str(indoc! {r#"
-            protocol = "http"
-            uri = "http://localhost:8889/write"
-            encoding.codec = "json"
-            retry_strategy.type = "custom"
-            retry_strategy.status_codes = [502]
-        "#})
-        .unwrap();
-
-        assert_eq!(config_to_json(&legacy), config_to_json(&flat));
+    fn grpc_compression_uses_the_sink_config() {
+        for (compression, expected) in [
+            ("none", None),
+            ("gzip", Some(CompressionEncoding::Gzip)),
+            ("zstd", Some(CompressionEncoding::Zstd)),
+        ] {
+            let config: OpenTelemetryConfig = serde_json::from_value(json!({
+                "protocol": "grpc",
+                "uri": "http://localhost:4317",
+                "compression": compression,
+            }))
+            .unwrap();
+            let ValidatedOpenTelemetry(ValidatedProtocol::Grpc { config, .. }) =
+                config.validate().unwrap()
+            else {
+                panic!("expected gRPC configuration");
+            };
+            assert_eq!(config.compression, expected);
+        }
     }
 
     #[test]
-    fn config_loader_rejects_http_encoding_for_grpc() {
-        let input = indoc! {r#"
-            [sinks.otel]
-            type = "opentelemetry"
-            inputs = ["in"]
-            protocol = "grpc"
-            uri = "http://localhost:4317"
-            encoding.codec = "otlp"
-            encoding.except_fields = ["example_field"]
-        "#};
-        let errors = ConfigBuilderLoader::default()
-            .load_from_input(input.as_bytes(), Format::Toml)
-            .unwrap_err();
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.contains("`encoding` is only valid when `protocol` is `http`"))
-        );
-    }
-
-    #[test]
-    fn config_loader_rejects_auth_for_grpc() {
-        let input = indoc! {"
+    fn config_loader_rejects_http_only_fields_for_grpc() {
+        let config = indoc! {"
             sinks:
               otel:
                 type: opentelemetry
                 inputs: [in]
                 uri: http://localhost:4317
                 protocol: grpc
-                auth:
-                  strategy: bearer
-                  token: test-token
         "};
-        let errors = ConfigBuilderLoader::default()
-            .load_from_input(input.as_bytes(), Format::Yaml)
-            .unwrap_err();
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.contains("`auth` is only valid when `protocol` is `http`")),
-            "unexpected errors: {errors:?}"
-        );
-    }
-
-    #[test]
-    fn flat_grpc_rejects_retry_strategy() {
-        let err = toml::from_str::<OpenTelemetryConfig>(indoc! {r#"
-            protocol = "grpc"
-            uri = "http://localhost:4317"
-            retry_strategy.type = "custom"
-            retry_strategy.status_codes = [502]
-        "#})
-        .unwrap_err();
-
-        assert!(err.to_string().contains("retry_strategy"));
+        for (field, value) in [
+            ("auth", "{strategy: bearer, token: test-token}"),
+            ("encoding", "{codec: otlp, except_fields: [example_field]}"),
+            ("framing", "{method: bytes}"),
+            ("method", "post"),
+            ("payload_prefix", "prefix"),
+            ("payload_suffix", "suffix"),
+            ("retry_strategy", "{type: custom, status_codes: [502]}"),
+        ] {
+            let input = format!("{config}    {field}: {value}\n");
+            let errors = ConfigBuilderLoader::default()
+                .load_from_input(input.as_bytes(), Format::Yaml)
+                .unwrap_err();
+            let expected = format!("`{field}` is only valid when `protocol` is `http`");
+            assert!(
+                errors.iter().any(|error| error.contains(&expected)),
+                "unexpected errors: {errors:?}"
+            );
+        }
     }
 }

@@ -24,10 +24,10 @@ fn sink_grpc_address() -> String {
         .unwrap_or_else(|_| "opentelemetry-collector:4317".to_owned())
 }
 
-fn otlp_log_event_with_host(host: &str) -> vector_lib::event::Event {
+fn otlp_log_event_with_collector(address: &str) -> vector_lib::event::Event {
     let mut event = otlp_log_event();
     if let vector_lib::event::Event::Log(ref mut log) = event {
-        log.insert(vrl::event_path!("host"), host.to_owned());
+        log.insert(vrl::event_path!("collector"), address.to_owned());
     }
     event
 }
@@ -89,13 +89,13 @@ async fn delivers_logs_via_grpc() {
 
 #[tokio::test]
 async fn delivers_logs_via_grpc_template_uri() {
-    let host = sink_grpc_address();
-    wait_for_tcp(host.clone()).await;
+    let address = sink_grpc_address();
+    wait_for_tcp(address.clone()).await;
 
     let config: OpenTelemetryConfig = toml::from_str(
         r#"
         protocol = "grpc"
-        uri = "http://{{ host }}:4317"
+        uri = "http://{{ collector }}"
         dangerously_allow_unconfined_template_resolution = true
     "#,
     )
@@ -108,7 +108,6 @@ async fn delivers_logs_via_grpc_template_uri() {
         .await
         .expect("gRPC healthcheck failed unexpectedly for dynamic URI");
 
-    // The event carries `host` so the template renders to the collector address.
-    let events = vec![otlp_log_event_with_host(host.split(':').next().unwrap())];
+    let events = vec![otlp_log_event_with_collector(&address)];
     run_and_assert_sink_compliance(sink, stream::iter(events), &HTTP_SINK_TAGS).await;
 }

@@ -38,15 +38,18 @@ components: sinks: opentelemetry: {
 			[Remap](\(urls.vector_remap_transform)) to prepare events for ingestion.
 			"""]
 		warnings: [
-			"The gRPC transport accepts logs and metrics. Use the HTTP transport for traces.",
+			"""
+				The gRPC transport accepts logs and metrics and defaults to batching up to 1,000
+				Vector events with no byte limit. Use the HTTP transport for traces.
+				""",
 			"""
 				The nested `protocol` block for OTLP/HTTP is deprecated. Use `protocol: http` and move
 				its settings to the sink's top level. See the
 				[migration guide](/deprecations/#opentelemetry-nested-protocol).
 				""",
 			"""
-				Batching only works with `encoding.codec: otlp`, which encodes events as protobuf
-				and supports native batching (recommended). The legacy `encoding.codec: json` path
+				For OTLP/HTTP, batching requires `encoding.codec: otlp`, which encodes events as
+				protobuf. The legacy `encoding.codec: json` path
 				produces newline-delimited JSON, which is not a valid OTLP request body, so on
 				that path you must either set `batch.max_events: 1` or merge events into a single
 				envelope upstream with the [`reduce`](\(urls.vector_reduce_transform)) transform.
