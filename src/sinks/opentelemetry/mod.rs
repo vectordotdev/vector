@@ -133,6 +133,7 @@ struct FlatOpenTelemetryConfig {
 #[configurable_component(no_deser)]
 #[derive(Debug)]
 #[serde(untagged)]
+#[configurable(metadata(serde::untagged_discriminant = "protocol"))]
 enum OpenTelemetryConfigInput {
     Flat(FlatOpenTelemetryConfig),
     #[configurable(deprecated, metadata(docs::hidden))]
@@ -601,6 +602,62 @@ mod test {
                 .unwrap()
                 .contains("DEPRECATED: The nested `protocol` block for OTLP/HTTP")
         );
+    }
+
+    #[test]
+    fn config_loader_preserves_opentelemetry_field_errors() {
+        for (options, expected) in [
+            (
+                json!({
+                    "protocol": "http",
+                    "uri": "http://localhost:4318/v1/logs",
+                    "encoding": {"codec": "otlp"},
+                    "compression": "invalid",
+                }),
+                "sinks.otel.compression",
+            ),
+            (
+                json!({
+                    "protocol": "grpc",
+                    "uri": "http://localhost:4317",
+                    "batch": {"max_events": "invalid"},
+                }),
+                "Coercion failed at 'sinks.otel.batch.max_events': Expected integer",
+            ),
+            (
+                json!({
+                    "protocol": {
+                        "type": "http",
+                        "uri": "http://localhost:4318/v1/logs",
+                        "encoding": {"codec": "otlp"},
+                        "batch": {"max_events": "invalid"},
+                    }
+                }),
+                "Coercion failed at 'sinks.otel.protocol.batch.max_events': Expected integer",
+            ),
+            (
+                json!({"protocol": "http", "uri": "http://localhost:4318/v1/logs"}),
+                "Missing required property 'encoding'",
+            ),
+            (
+                json!({"protocol": "grpc"}),
+                "Missing required property 'uri'",
+            ),
+        ] {
+            let mut config = json!({"sinks": {"otel": options}});
+            let sink = config["sinks"]["otel"].as_object_mut().unwrap();
+            sink.insert("type".to_owned(), json!("opentelemetry"));
+            sink.insert("inputs".to_owned(), json!(["in"]));
+
+            let input = serde_yaml::to_string(&config).unwrap();
+            let errors = ConfigBuilderLoader::default()
+                .load_from_input(input.as_bytes(), Format::Yaml)
+                .expect_err("invalid OpenTelemetry config should fail to load");
+            assert!(
+                errors.iter().any(|error| error.contains(expected)),
+                "expected {expected:?}, got {errors:?} for {input}"
+            );
+        }
     }
 
     #[test]
