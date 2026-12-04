@@ -90,6 +90,10 @@ struct NotifyWakeup {
     /// Paths whose first canonicalization attempt failed. These are retried once after the current
     /// notify debounce batch, rather than once for every event in that batch.
     canonical_paths_retry: HashSet<PathBuf>,
+    #[cfg(test)]
+    canonical_paths_resolution_started: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    canonical_paths_resolution_gate: Option<Arc<tokio::sync::Semaphore>>,
     rename_paths: HashSet<PathBuf>,
     rename_paths_incomplete: bool,
     #[cfg(test)]
@@ -164,12 +168,21 @@ impl NotifyWakeup {
         if paths.is_empty() {
             return;
         }
-        self.canonical_paths_pending.clear();
+
+        #[cfg(test)]
+        if let (Some(started), Some(gate)) = (
+            &self.canonical_paths_resolution_started,
+            &self.canonical_paths_resolution_gate,
+        ) {
+            started.notify_one();
+            let _permit = gate.acquire().await.expect("test gate is not closed");
+        }
 
         let canonical_paths = join_all(paths.iter().map(fs::canonicalize))
             .await
             .into_iter();
         for (path, canonical) in paths.into_iter().zip(canonical_paths) {
+            self.canonical_paths_pending.remove(&path);
             if let Ok(canonical) = canonical {
                 self.canonical_paths.insert(canonical);
                 self.canonical_paths_retry.remove(&path);
@@ -182,12 +195,15 @@ impl NotifyWakeup {
         }
     }
 
-    /// Retry paths that were missing during the first canonicalization attempt once the current
-    /// notify debounce batch is complete. A rename can make one of these paths available again,
-    /// but retrying it for every event in the batch makes a missing path increasingly expensive.
+    /// Retry unresolved paths once the current notify debounce batch is complete. A rename can make
+    /// a missing path available again, and a canceled drain can leave paths in the pending set.
     async fn retry_canonical_paths(&mut self) {
         let paths: Vec<PathBuf> = match &self.state {
-            NotifyWakeupState::Paths(_) => self.canonical_paths_retry.iter().cloned().collect(),
+            NotifyWakeupState::Paths(_) => self
+                .canonical_paths_retry
+                .union(&self.canonical_paths_pending)
+                .cloned()
+                .collect(),
             NotifyWakeupState::None | NotifyWakeupState::All => return,
         };
         if paths.is_empty() {
@@ -198,9 +214,12 @@ impl NotifyWakeup {
             .await
             .into_iter();
         for (path, canonical) in paths.into_iter().zip(canonical_paths) {
+            self.canonical_paths_pending.remove(&path);
             if let Ok(canonical) = canonical {
                 self.canonical_paths.insert(canonical);
                 self.canonical_paths_retry.remove(&path);
+            } else {
+                self.canonical_paths_retry.insert(path);
             }
         }
         if self.canonical_paths.len() > NOTIFY_WAKEUP_PATH_LIMIT {
@@ -4567,6 +4586,39 @@ mod tests {
             wakeup
                 .canonical_paths
                 .contains(&std::fs::canonicalize(&missing_path).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn canceled_canonicalization_keeps_paths_pending_for_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"line\n").unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut wakeup = NotifyWakeup::default();
+        wakeup.add_paths([path.clone()]);
+        wakeup.canonical_paths_resolution_started = Some(Arc::clone(&started));
+        wakeup.canonical_paths_resolution_gate = Some(gate);
+
+        let mut resolving = Box::pin(wakeup.resolve_canonical_paths());
+        tokio::select! {
+            () = &mut resolving => panic!("the test gate should hold canonicalization"),
+            () = started.notified() => {},
+        }
+        drop(resolving);
+
+        assert!(
+            wakeup.canonical_paths_pending.contains(&path),
+            "a canceled debounce drain must leave its paths eligible for the batch-end retry"
+        );
+        wakeup.retry_canonical_paths().await;
+        assert!(!wakeup.canonical_paths_pending.contains(&path));
+        assert!(
+            wakeup
+                .canonical_paths
+                .contains(&std::fs::canonicalize(&path).unwrap()),
+            "the batch-end retry must resolve a path left in flight by cancellation"
         );
     }
 
