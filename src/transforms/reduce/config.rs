@@ -67,11 +67,11 @@ pub struct ReduceConfig {
     ///
     /// This option has no effect when `group_by` is empty, because all events then belong to a
     /// single group that one task reduces. The maximum value is `128`.
-    #[serde(default = "default_shards")]
-    #[derivative(Default(value = "default_shards()"))]
-    #[configurable(metadata(docs::human_name = "Shards"))]
+    #[serde(default = "default_concurrency")]
+    #[derivative(Default(value = "default_concurrency()"))]
+    #[configurable(metadata(docs::human_name = "Concurrency"))]
     #[configurable(validation(range(min = 1, max = 128)))]
-    pub shards: NonZeroUsize,
+    pub concurrency: NonZeroUsize,
 
     /// An ordered list of fields by which to group events.
     ///
@@ -130,7 +130,7 @@ const fn default_flush_period_ms() -> Duration {
 
 impl_generate_config_from_default!(ReduceConfig);
 
-const fn default_shards() -> NonZeroUsize {
+const fn default_concurrency() -> NonZeroUsize {
     NonZeroUsize::MIN
 }
 
@@ -139,8 +139,8 @@ const fn default_shards() -> NonZeroUsize {
 impl TransformConfig for ReduceConfig {
     async fn build(&self, context: &TransformContext) -> crate::Result<Transform> {
         let reduce = Reduce::new(self, &context.enrichment_tables, &context.metrics_storage)?;
-        Ok(if self.shards.get() > 1 && reduce.has_group_by() {
-            Transform::event_task(ShardedReduce::new(reduce, self.shards))
+        Ok(if self.concurrency.get() > 1 && reduce.has_group_by() {
+            Transform::event_task(ShardedReduce::new(reduce, self.concurrency))
         } else {
             Transform::event_task(reduce)
         })
@@ -260,8 +260,8 @@ impl TransformConfig for ReduceConfig {
             errors.push("only one of `ends_when` and `starts_when` can be provided".to_string());
         }
 
-        if self.shards.get() > MAX_SHARDS {
-            errors.push(format!("`shards` must be at most {MAX_SHARDS}"));
+        if self.concurrency.get() > MAX_SHARDS {
+            errors.push(format!("`concurrency` must be at most {MAX_SHARDS}"));
         }
 
         for (path, _) in &self.merge_strategies {
@@ -317,15 +317,15 @@ mod test {
     }
 
     #[test]
-    fn shards_are_capped() {
-        let config = |shards: usize| {
-            serde_yaml::from_str::<ReduceConfig>(&format!("shards: {shards}\n")).unwrap()
+    fn concurrency_is_capped() {
+        let config = |concurrency: usize| {
+            serde_yaml::from_str::<ReduceConfig>(&format!("concurrency: {concurrency}\n")).unwrap()
         };
 
         assert_eq!(config(128).validate_structure(), Ok(()));
         assert_eq!(
             config(129).validate_structure(),
-            Err(vec!["`shards` must be at most 128".to_string()])
+            Err(vec!["`concurrency` must be at most 128".to_string()])
         );
     }
 }
