@@ -241,6 +241,10 @@ impl WebSocketSource {
                         );
                     }
                 }
+
+                // Store last_message_id early, in case reconnect takes too long
+                self.store_last_message_id().await;
+
                 if self
                     .reconnect(&mut out, &mut ws_sink, &mut ws_source)
                     .await
