@@ -157,9 +157,14 @@ impl InternalEvent for AuthExtensionError<'_> {
             error_type = error_type::REQUEST_FAILED,
             stage = error_stage::PROCESSING,
         );
-        // The label is static. The error message can contain text from the authorization server.
-        // That text must not go into a metric label.
-        counter!(CounterName::HttpClientErrorsTotal, "error_kind" => "oauth2_token").increment(1);
+        // The error message can contain text from the authorization server. That text must not go
+        // into a metric label. The tags are static.
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_type" => error_type::REQUEST_FAILED,
+            "stage" => error_stage::PROCESSING,
+        )
+        .increment(1);
     }
 }
 

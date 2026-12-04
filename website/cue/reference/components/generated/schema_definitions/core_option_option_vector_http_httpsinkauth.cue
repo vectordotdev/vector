@@ -8,19 +8,19 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 			Vector sends this value as the `audience` parameter of the token request. Some
 			authorization servers reject a token request without it.
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      false
 		type: string: examples: ["${AUDIENCE}"]
 	}
 	auth: {
 		description:   "The AWS authentication configuration."
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      true
 		type:          _schemaDefinitions["vector::aws::auth::AwsAuthentication"]
 	}
 	client_id: {
 		description:   "The client identifier from the authorization server."
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      true
 		type: string: examples: ["${CLIENT_ID}"]
 	}
@@ -32,7 +32,7 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 			authentication (RFC 6749, section 2.3.1). When this field is unset, Vector authenticates to
 			the token endpoint with a client certificate.
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      false
 		type: string: examples: ["${CLIENT_SECRET}"]
 	}
@@ -43,7 +43,7 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 			When this value is equal to or larger than the access token lifetime, Vector requests a new
 			access token for each request.
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      false
 		type: uint: {
 			default: 60
@@ -52,7 +52,7 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 	}
 	password: {
 		description:   "The basic authentication password."
-		relevant_when: "strategy = \"basic\""
+		relevant_when: #"strategy = "basic""#
 		required:      true
 		type: string: examples: ["${PASSWORD}"]
 	}
@@ -65,7 +65,7 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 
 			[rfc8707]: https://datatracker.ietf.org/doc/html/rfc8707
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      false
 		type: string: examples: ["${RESOURCE}"]
 	}
@@ -76,7 +76,7 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 			Some authorization servers require a scope. Vector sends this value as the `scope`
 			parameter of the token request.
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      false
 		type: string: examples: [
 			"${SCOPE}"
@@ -84,7 +84,7 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 	}
 	service: {
 		description:   "The AWS service name to use for signing."
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      true
 		type: string: {}
 	}
@@ -125,7 +125,7 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 			A stalled authorization server cannot hold the refresh lock and block the requests of the
 			sink for longer than this value. A value of `0` is rejected.
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      false
 		type: uint: {
 			default: 10
@@ -140,13 +140,13 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 			field. A client certificate is an example. When this field is unset, the sink `tls` field
 			applies.
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsConfig>"]
 	}
 	token: {
 		description:   "The bearer authentication token."
-		relevant_when: "strategy = \"bearer\""
+		relevant_when: #"strategy = "bearer""#
 		required:      true
 		type: string: {}
 	}
@@ -157,19 +157,19 @@ _schemaDefinitions: "core::option::Option<vector::http::HttpSinkAuth>": object: 
 			Vector sends the client credential to this endpoint. Use a URI with the `https` scheme
 			unless the endpoint is on a trusted network.
 			"""
-		relevant_when: "strategy = \"oauth2\""
+		relevant_when: #"strategy = "oauth2""#
 		required:      true
 		type: string: examples: ["https://auth.example.com/oauth/token"]
 	}
 	user: {
 		description:   "The basic authentication username."
-		relevant_when: "strategy = \"basic\""
+		relevant_when: #"strategy = "basic""#
 		required:      true
 		type: string: examples: ["${USERNAME}"]
 	}
 	value: {
 		description:   "Custom string value of the Authorization header."
-		relevant_when: "strategy = \"custom\""
+		relevant_when: #"strategy = "custom""#
 		required:      true
 		type: string: examples: ["${AUTH_HEADER_VALUE}"]
 	}

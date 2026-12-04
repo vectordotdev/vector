@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 use vector_lib::internal_event::emit;
 
 use http::{
@@ -41,7 +41,11 @@ pub struct HttpClient {
     user_agent: HeaderValue,
     /// The OAuth 2.0 credentials that Vector applies to each request. `None` selects a plain
     /// client.
-    oauth2: Option<OAuth2Extension>,
+    ///
+    /// The value is boxed to keep [`HttpClient`] small. The field is inlined into every sink
+    /// build future, and the inline `OAuth2Config` would push some of those futures over the
+    /// `clippy::large_futures` limit.
+    oauth2: Option<Arc<OAuth2Extension>>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -90,7 +94,7 @@ impl HttpClient {
     /// Clones share the token cache. Thus one access token serves all their requests.
     #[must_use]
     pub fn with_oauth2(mut self, oauth2: OAuth2Extension) -> Self {
-        self.oauth2 = Some(oauth2);
+        self.oauth2 = Some(Arc::new(oauth2));
         self
     }
 
