@@ -410,19 +410,18 @@ impl RetryLogic for OtlpGrpcRetryLogic {
 
     fn is_retriable_error(&self, err: &Self::Error) -> bool {
         let OtlpGrpcError::Request { source } = err;
+        // See the OTLP retry table at https://opentelemetry.io/docs/specs/otlp/#failures.
         match source.code() {
+            Code::Cancelled
+            | Code::DeadlineExceeded
+            | Code::Aborted
+            | Code::OutOfRange
+            | Code::Unavailable
+            | Code::DataLoss => true,
             // OTLP uses RetryInfo to distinguish recoverable throttling from permanent
             // failures such as oversized requests.
             Code::ResourceExhausted => source.get_details_retry_info().is_some(),
-            Code::NotFound
-            | Code::InvalidArgument
-            | Code::AlreadyExists
-            | Code::PermissionDenied
-            | Code::OutOfRange
-            | Code::Unimplemented
-            | Code::Unauthenticated
-            | Code::DataLoss => false,
-            _ => true,
+            _ => false,
         }
     }
 }
@@ -1102,6 +1101,36 @@ mod tests {
             assert_eq!(
                 validated.static_uri.unwrap().to_string(),
                 format!("{scheme}://localhost:4317/otlp")
+            );
+        }
+    }
+
+    #[test]
+    fn matches_otlp_grpc_retry_statuses() {
+        for (code, retryable) in [
+            (Code::Cancelled, true),
+            (Code::Unknown, false),
+            (Code::InvalidArgument, false),
+            (Code::DeadlineExceeded, true),
+            (Code::NotFound, false),
+            (Code::AlreadyExists, false),
+            (Code::PermissionDenied, false),
+            (Code::Unauthenticated, false),
+            (Code::FailedPrecondition, false),
+            (Code::Aborted, true),
+            (Code::OutOfRange, true),
+            (Code::Unimplemented, false),
+            (Code::Internal, false),
+            (Code::Unavailable, true),
+            (Code::DataLoss, true),
+        ] {
+            let error = OtlpGrpcError::Request {
+                source: tonic::Status::new(code, "export failed"),
+            };
+            assert_eq!(
+                OtlpGrpcRetryLogic.is_retriable_error(&error),
+                retryable,
+                "{code:?}"
             );
         }
     }
