@@ -43,12 +43,16 @@ generated: components: sources: pulsar: configuration: {
 					}
 					credentials_url: {
 						description: """
-																The credentials URL.
+							The credentials URL.
 
-																A data URL is also supported.
-																"""
+							A data URL is also supported.
+							"""
 						required: true
-						type: string: examples: ["${OAUTH2_CREDENTIALS_URL}", "file:///oauth2_credentials", "data:application/json;base64,cHVsc2FyCg=="]
+						type: string: examples: [
+							"${OAUTH2_CREDENTIALS_URL}",
+							"file:///oauth2_credentials",
+							"data:application/json;base64,cHVsc2FyCg==",
+						]
 					}
 					issuer_url: {
 						description: "The issuer URL."
@@ -106,7 +110,7 @@ generated: components: sources: pulsar: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::2c0db0ef1f05c78303bd4391"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
 	}
 	endpoint: {
 		description: "The endpoint to which the Pulsar client should connect to."

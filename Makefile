@@ -138,15 +138,17 @@ CARGO_HANDLES_FRESHNESS:
 	${EMPTY}
 
 # Pinned digests for ghcr.io/cross-rs/<target>:edge.
-# Refresh with: crane digest ghcr.io/cross-rs/<target>:edge
+# Keep the GNU pins on their existing target sysroots. The Ubuntu 24.04
+# upstream GNU images raise the minimum glibc required by built binaries.
+# Refresh musl pins with: crane digest ghcr.io/cross-rs/<target>:edge
 CROSS_DIGEST_x86_64-unknown-linux-gnu       := sha256:13f7a68e55cb05a19e840bce65834fc785dc069e0c2218d12b8fdb8f8a1519d5
 CROSS_DIGEST_aarch64-unknown-linux-gnu      := sha256:3bf094d22fc4f73c9bdce45ddd7a8bbae349efdbd51b4d4b5ee1bedd8454466b
-CROSS_DIGEST_x86_64-unknown-linux-musl      := sha256:c59deede3efcd7cb6f6a57641241ba1c63cfe35b7965be09a851242b4209639d
-CROSS_DIGEST_aarch64-unknown-linux-musl     := sha256:dad492e0f040c6e712d4be9b970c9de5f3b8ef9cde6b9a2b437d56d1dabeb808
+CROSS_DIGEST_x86_64-unknown-linux-musl      := sha256:793f4e51a12e5cf2513000b16c39c0665cc9c1db23d82ddf2e4cf3e6a3a86376
+CROSS_DIGEST_aarch64-unknown-linux-musl     := sha256:f5078e4b9f09da5db33152452498b44a25623a2fa756a91ada0a739466226e69
 CROSS_DIGEST_armv7-unknown-linux-gnueabihf  := sha256:73294ebb06e077e49bbbecfe8f17507e9e0b733a2a1ba23056abcd9c0ba617c9
-CROSS_DIGEST_armv7-unknown-linux-musleabihf := sha256:49bdc9a4cf2f1bcb385389c85be8f43c4399fa6d6fe22883702ef13eb921e443
+CROSS_DIGEST_armv7-unknown-linux-musleabihf := sha256:b55c6fed6ea897f76714b6161c7bed01e4d78d2e03c2d4cb4476ae26f1414491
 CROSS_DIGEST_arm-unknown-linux-gnueabi      := sha256:0c70b0e54724bd599dff00a2888f8ea176a5b6c85af47aad9ad25296f63e2967
-CROSS_DIGEST_arm-unknown-linux-musleabi     := sha256:0ca8f4afcc29fb5964aa63e482452e8869311a610c5868f22ded400c4e483328
+CROSS_DIGEST_arm-unknown-linux-musleabi     := sha256:d5778490622137542818dc382f88a11252b794c06312457bd29d2f1d6f9e67fa
 
 # GNU Make < 3.82 pattern matching priority depends on the definition order
 # so cross-image-% must be defined before cross-%
@@ -282,7 +284,7 @@ endif
 
 .PHONY: test-e2e-kubernetes
 test-e2e-kubernetes: ## Runs Kubernetes E2E tests
-	scripts/test-e2e-kubernetes.sh
+	$(VDEV) e2e kubernetes
 
 .PHONY: test-cli
 test-cli: ## Runs cli tests

@@ -31,8 +31,14 @@ generated: components: sources: journald: configuration: {
 		}
 	}
 	current_boot_only: {
-		description: "Only include entries that occurred after the current boot of the system."
-		required:    false
+		description: """
+			Only include entries that occurred after the current boot of the system.
+
+			Setting this to `false` requires systemd 258 or later, or a version older than 250.
+			Versions 250 through 257 are not supported. For container deployments, this
+			requirement applies to the `journalctl` inside the container image.
+			"""
+		required: false
 		type: bool: default: true
 	}
 	data_dir: {
@@ -70,7 +76,7 @@ generated: components: sources: journald: configuration: {
 		type: object: {
 			examples: [{
 				"_SYSTEMD_UNIT": ["sshd.service", "ntpd.service"]
-				"_TRANSPORT": ["kernel"]
+				"_TRANSPORT":    ["kernel"]
 			}]
 			options: "*": {
 				description: "The set of field values to match in journal entries that are to be excluded."
@@ -116,7 +122,7 @@ generated: components: sources: journald: configuration: {
 		type: object: {
 			examples: [{
 				"_SYSTEMD_UNIT": ["sshd.service", "ntpd.service"]
-				"_TRANSPORT": ["kernel"]
+				"_TRANSPORT":    ["kernel"]
 			}]
 			options: "*": {
 				description: "The set of field values to match in journal entries that are to be included."
