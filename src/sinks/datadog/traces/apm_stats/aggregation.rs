@@ -74,11 +74,7 @@ impl AggregationKey {
         payload_key: PayloadAggregationKey,
         synthetics: bool,
     ) -> Self {
-        let status_code = span
-            .meta
-            .get("http.status_code")
-            .and_then(|code| code.parse().ok())
-            .unwrap_or(0);
+        let status_code = wire_status_code(span);
         Self {
             payload_key,
             bucket_key: BucketAggregationKey {
@@ -90,6 +86,26 @@ impl AggregationKey {
                 synthetics,
             },
         }
+    }
+}
+
+/// Typed encoding puts numeric attributes in `metrics`. The Agent checks `metrics` before `meta`.
+#[cfg(feature = "typed-trace")]
+fn wire_status_code(span: &super::super::dd_proto::Span) -> u32 {
+    const KEY: &str = "http.status_code";
+    match span.metrics.get(KEY) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "The range is checked; fractional codes truncate like the Agent's conversion."
+        )]
+        Some(code) if (0.0..=f64::from(u32::MAX)).contains(code) => *code as u32,
+        Some(_) => 0,
+        None => span
+            .meta
+            .get(KEY)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0),
     }
 }
 
@@ -535,5 +551,43 @@ fn is_partial_snapshot(span: &ObjectMap) -> bool {
     match get_metric_value_float(span, PARTIAL_VERSION_KEY) {
         Some(f) => f >= 0.0,
         None => false,
+    }
+}
+
+#[cfg(all(test, feature = "typed-trace"))]
+mod typed_status_code {
+    use super::wire_status_code;
+    use crate::sinks::datadog::traces::dd_proto;
+
+    fn status_code(meta: Option<&str>, metric: Option<f64>) -> u32 {
+        let mut span = dd_proto::Span::default();
+        if let Some(code) = meta {
+            span.meta
+                .insert("http.status_code".to_owned(), code.to_owned());
+        }
+        if let Some(code) = metric {
+            span.metrics.insert("http.status_code".to_owned(), code);
+        }
+        wire_status_code(&span)
+    }
+
+    #[test]
+    fn reads_a_string_status_code_from_meta() {
+        assert_eq!(status_code(Some("500"), None), 500);
+    }
+
+    #[test]
+    fn reads_a_numeric_status_code_from_metrics() {
+        assert_eq!(status_code(None, Some(404.0)), 404);
+    }
+
+    #[test]
+    fn metrics_status_code_wins_over_meta() {
+        assert_eq!(status_code(Some("500"), Some(200.0)), 200);
+    }
+
+    #[test]
+    fn out_of_range_metric_status_code_is_zero() {
+        assert_eq!(status_code(None, Some(-1.0)), 0);
     }
 }
