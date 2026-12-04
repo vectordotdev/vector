@@ -455,7 +455,7 @@ mod tests {
     use std::num::NonZeroU64;
     use vector_lib::{codecs::decoding::JsonDeserializerConfig, event_test_util};
 
-    use futures::{StreamExt, sink::SinkExt};
+    use futures::{StreamExt, sink::SinkExt, stream::FusedStream};
     use tokio::{net::TcpListener, pin, time::Duration};
     use tokio_tungstenite::{
         accept_async,
@@ -777,7 +777,7 @@ mod tests {
         run_and_assert_source_error(config, Duration::from_secs(5), &SOURCE_TAGS).await;
     }
 
-    async fn start_responsive_on_reconnect_server() -> String {
+    async fn start_responsive_on_reconnect_server(single_session: bool) -> String {
         let (_guard, addr) = next_addr();
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
@@ -793,11 +793,19 @@ mod tests {
             _ = websocket.next().await.unwrap();
             // Wait a bit and then close the connection to force a reconnect
             tokio::time::sleep(Duration::from_millis(600)).await;
-            let close_frame = CloseFrame {
-                code: CloseCode::Error,
-                reason: "Reconnect please".into(),
-            };
-            websocket.close(Some(close_frame)).await.ok(); // connection may already be gone
+            if single_session {
+                loop {
+                    if websocket.next().await.is_none() && websocket.is_terminated() {
+                        break;
+                    }
+                }
+            } else {
+                let close_frame = CloseFrame {
+                    code: CloseCode::Error,
+                    reason: "Reconnect please".into(),
+                };
+                websocket.close(Some(close_frame)).await.ok(); // connection may already be gone
+            }
 
             // Wait for reconnect
             let (stream, _) = listener.accept().await.unwrap();
@@ -822,7 +830,35 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn websocket_source_restarts_ping_timeout_on_reconnect() {
-        let server_addr = start_responsive_on_reconnect_server().await;
+        let server_addr = start_responsive_on_reconnect_server(false).await;
+
+        let mut config = make_config(&server_addr);
+        config.common.ping_interval = NonZeroU64::new(6);
+        config.common.ping_timeout = NonZeroU64::new(1);
+        config.ping_message = Some("ping".to_string());
+        config.pong_message = Some(PongMessage::Simple("pong".to_string()));
+
+        // The source should work because the server sends back pong after reconnect
+        let events =
+            run_and_assert_source_compliance(config, Duration::from_secs(3), &SOURCE_TAGS).await;
+
+        assert_eq!(
+            events.len(),
+            2,
+            "Should have received messages from both connections"
+        );
+
+        let event = events[0].as_log();
+        assert_eq!(event["message"], "first message".into());
+
+        let event = events[1].as_log();
+        assert_eq!(event["message"], "second message".into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_source_restarts_ping_timeout_on_reconnect_when_servers_acceps_only_one_session()
+     {
+        let server_addr = start_responsive_on_reconnect_server(true).await;
 
         let mut config = make_config(&server_addr);
         config.common.ping_interval = NonZeroU64::new(6);
