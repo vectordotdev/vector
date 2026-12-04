@@ -70,6 +70,17 @@ impl MaybeTlsSettings {
         addr: &SocketAddr,
         reloader: Option<TlsAcceptorReloader>,
     ) -> crate::tls::Result<MaybeTlsListener> {
+        let listener = TcpListener::bind(addr).await.context(TcpBindSnafu)?;
+        self.listen_reloadable(listener, reloader)
+    }
+
+    /// Like [`bind_reloadable`](Self::bind_reloadable), but wraps an already-bound listener
+    /// instead of binding a new one, for listeners inherited from outside Vector (e.g. systemd).
+    pub fn listen_reloadable(
+        &self,
+        listener: TcpListener,
+        reloader: Option<TlsAcceptorReloader>,
+    ) -> crate::tls::Result<MaybeTlsListener> {
         let acceptor = match (self, reloader) {
             (Self::Raw(()), Some(_)) => return Err(TlsError::ReloaderWithoutTls),
             (Self::Raw(()), None) => None,
@@ -78,7 +89,6 @@ impl MaybeTlsSettings {
                 tls, None,
             )?))),
         };
-        let listener = TcpListener::bind(addr).await.context(TcpBindSnafu)?;
 
         Ok(MaybeTlsListener {
             listener,
@@ -668,5 +678,58 @@ mod test {
             "DNS:example.com,email:admin@example.com,URI:https://example.com,IP Address:1.2.3.4",
             metadata.subject_altnames()
         );
+    }
+
+    #[tokio::test]
+    async fn listen_reloadable_applies_tls_to_an_already_bound_listener() {
+        use std::pin::Pin;
+
+        use openssl::ssl::SslConnector;
+
+        use crate::tls::{
+            TEST_PEM_CRT_PATH, TEST_PEM_INTERMEDIATE_CA_PATH, TEST_PEM_KEY_PATH, TlsConfig,
+            TlsEnableableConfig,
+        };
+
+        let server = MaybeTlsSettings::from_config(
+            Some(&TlsEnableableConfig {
+                enabled: Some(true),
+                options: TlsConfig {
+                    crt_file: Some(TEST_PEM_CRT_PATH.into()),
+                    key_file: Some(TEST_PEM_KEY_PATH.into()),
+                    ..Default::default()
+                },
+            }),
+            true,
+        )
+        .unwrap();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let mut listener = server
+            .listen_reloadable(TcpListener::from_std(std_listener).unwrap(), None)
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let accept =
+            tokio::spawn(async move { listener.accept().await.unwrap().handshake().await });
+
+        let client = TlsSettings::from_options(Some(&TlsConfig {
+            ca_file: Some(TEST_PEM_INTERMEDIATE_CA_PATH.into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        client.apply_context(&mut builder).unwrap();
+        let ssl = builder
+            .build()
+            .configure()
+            .unwrap()
+            .into_ssl("localhost")
+            .unwrap();
+        let mut stream = SslStream::new(ssl, tcp).unwrap();
+        Pin::new(&mut stream).connect().await.unwrap();
+
+        accept.await.unwrap().unwrap();
     }
 }

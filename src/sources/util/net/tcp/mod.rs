@@ -69,8 +69,7 @@ pub async fn try_bind_tcp_listener(
         SocketListenAddr::SystemdFd(offset) => match listenfd.take_tcp_listener(offset)? {
             Some(listener) => {
                 listener.set_nonblocking(true)?;
-                TcpListener::from_std(listener)
-                    .map(Into::into)
+                tls.listen_reloadable(TcpListener::from_std(listener)?, tls_reloader)
                     .map_err(Into::into)
             }
             None => {
