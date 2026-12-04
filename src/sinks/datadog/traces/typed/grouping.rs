@@ -572,8 +572,8 @@ mod tests {
         let payload = groups[0].encode();
         let chunks = &payload.tracer_payloads[0].chunks;
         assert_eq!(chunks.len(), 2);
-        assert!(chunks[0].tags.get("_dd.p.dm").is_none());
-        assert!(chunks[0].spans[0].meta.get("_dd.p.dm").is_none());
+        assert!(!chunks[0].tags.contains_key("_dd.p.dm"));
+        assert!(!chunks[0].spans[0].meta.contains_key("_dd.p.dm"));
         assert_eq!(
             chunks[1].tags.get("_dd.p.dm").map(String::as_str),
             Some("-3")
@@ -593,7 +593,7 @@ mod tests {
         collisions: usize,
     }
 
-    fn assert_sampling_mechanism_wire(case: SamplingWire) {
+    fn assert_sampling_mechanism_wire(case: &SamplingWire) {
         let mut traced = event(1, Some("a"), vec![span(1, "a")]);
         if let Some(value) = case.span_attribute {
             traced.spans_mut()[0]
@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn sampling_mechanism_replaces_a_span_attribute() {
-        assert_sampling_mechanism_wire(SamplingWire {
+        assert_sampling_mechanism_wire(&SamplingWire {
             mechanism: Some(3),
             chunk_tag: None,
             span_attribute: Some("custom"),
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn sampling_mechanism_replaces_a_chunk_tag() {
-        assert_sampling_mechanism_wire(SamplingWire {
+        assert_sampling_mechanism_wire(&SamplingWire {
             mechanism: Some(3),
             chunk_tag: Some("custom"),
             span_attribute: None,
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn absent_sampling_mechanism_removes_a_span_attribute() {
-        assert_sampling_mechanism_wire(SamplingWire {
+        assert_sampling_mechanism_wire(&SamplingWire {
             mechanism: None,
             chunk_tag: None,
             span_attribute: Some("custom"),
@@ -656,7 +656,7 @@ mod tests {
 
     #[test]
     fn absent_sampling_mechanism_removes_an_unparseable_chunk_tag() {
-        assert_sampling_mechanism_wire(SamplingWire {
+        assert_sampling_mechanism_wire(&SamplingWire {
             mechanism: None,
             chunk_tag: Some("+3"),
             span_attribute: None,

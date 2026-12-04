@@ -71,6 +71,47 @@ mod tests {
         }
     }
 
+    fn expected_derived_chunk() -> dd_proto::TraceChunk {
+        dd_proto::TraceChunk {
+            priority: 1,
+            spans: vec![
+                derived_span(
+                    "web",
+                    "GET /health",
+                    "GET /health",
+                    "web",
+                    1,
+                    &[
+                        ("http.request.method", "GET"),
+                        ("http.route", "/health"),
+                        ("span.kind", "server"),
+                    ],
+                ),
+                derived_span(
+                    "db",
+                    "query",
+                    "select 1",
+                    "db",
+                    2,
+                    &[
+                        ("db.statement", "select 1"),
+                        ("db.system", "postgresql"),
+                        ("span.kind", "client"),
+                    ],
+                ),
+                derived_span(
+                    "cache",
+                    "get",
+                    "get",
+                    "cache",
+                    3,
+                    &[("db.system", "redis"), ("span.kind", "client")],
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
     /// Cross-format cases aligned with current Datadog Agent `main`
     /// (`SpanKind2Type` and `GetOTelResourceV2` in `pkg/trace/transform/otelutil.go`,
     /// read 2026-10-23). These are the committed fixtures for OTLP-derived egress.
@@ -137,29 +178,7 @@ mod tests {
         assert_eq!(derived.target_tps.to_bits(), 0.0f64.to_bits());
         assert_eq!(
             derived.tracer_payloads[0].chunks[0],
-            dd_proto::TraceChunk {
-                priority: 1,
-                spans: vec![
-                    derived_span(
-                        "web",
-                        "GET /health",
-                        "GET /health",
-                        "web",
-                        1,
-                        &[("http.request.method", "GET"), ("http.route", "/health"),],
-                    ),
-                    derived_span(
-                        "db",
-                        "query",
-                        "select 1",
-                        "db",
-                        2,
-                        &[("db.statement", "select 1"), ("db.system", "postgresql")],
-                    ),
-                    derived_span("cache", "get", "get", "cache", 3, &[("db.system", "redis")]),
-                ],
-                ..Default::default()
-            }
+            expected_derived_chunk()
         );
 
         let owned = groups[1].encode();
