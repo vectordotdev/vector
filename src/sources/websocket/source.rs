@@ -101,8 +101,16 @@ impl WebSocketSource {
                 .as_ref()
                 .map(|p| p.join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME))
             {
-                let message_id = match fs::read_to_string(&path) {
-                    Ok(contents) => contents,
+                let (uri, message_id) = match fs::read_to_string(&path).map(|contents| {
+                    contents
+                        .split_once('\n')
+                        .map(|(l, r)| (l.to_string(), r.to_string()))
+                }) {
+                    Ok(Some(values)) => values,
+                    Ok(None) => {
+                        warn!("Invalid format found in message replay persistence file. Ignoring.");
+                        break 'restore None;
+                    }
                     Err(err) => match err.kind() {
                         std::io::ErrorKind::NotFound => {
                             if let Some(parent) = path.parent()
@@ -127,7 +135,12 @@ impl WebSocketSource {
                         }
                     },
                 };
-                Some(message_id)
+                if uri == config.common.uri {
+                    Some(message_id)
+                } else {
+                    warn!("URI has changed and the persisted message replay file is ignored.");
+                    None
+                }
             } else {
                 None
             }
@@ -136,7 +149,7 @@ impl WebSocketSource {
             config,
             params,
             last_received_message_id,
-            None
+            pending_last_received_message_id: None,
         })
     }
 
@@ -259,7 +272,12 @@ impl WebSocketSource {
 
                 match NamedTempFile::new_in(parent) {
                     Ok(temp) => {
-                        if let Err(err) = tokio::fs::write(temp.path(), last_message_id).await {
+                        if let Err(err) = tokio::fs::write(
+                            temp.path(),
+                            format!("{}\n{}", self.config.common.uri, last_message_id),
+                        )
+                        .await
+                        {
                             error!(message = "Persisting last received message id failed.", %err);
                             return;
                         }
@@ -361,7 +379,8 @@ impl WebSocketSource {
                         // We only care about the latest message ID, because it is used to replay
                         if let Some(last_message_id) = message_ids.last() {
                             self.last_received_message_id = Some(last_message_id.clone());
-                            self.pending_last_received_message_id = self.last_received_message_id;
+                            self.pending_last_received_message_id
+                                .clone_from(&self.last_received_message_id);
                         }
                     }
                 }
@@ -896,12 +915,21 @@ mod tests {
     async fn start_reconnect_server_with_last_received() -> String {
         let (_guard, addr) = next_addr();
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
-        let server_addr = format!("ws://{}", listener.local_addr().unwrap());
+        let server_addr = format!("ws://{}/", listener.local_addr().unwrap());
 
         tokio::spawn(async move {
-            // First connection
+            // First connection - no last message received
             let (stream, _) = listener.accept().await.unwrap();
-            let mut websocket = accept_async(stream).await.expect("Failed to accept");
+            let mut websocket = accept_hdr_async(stream, move |req: &Request, res: Response| {
+                if req.uri().query().is_some() {
+                    return Err(ErrorResponse::new(Some(
+                        "found unexpected last_received param".to_string(),
+                    )));
+                };
+                Ok(res)
+            })
+            .await
+            .expect("Failed to accept");
             websocket
                 .send(Message::text("message1".to_string()))
                 .await
@@ -979,7 +1007,46 @@ mod tests {
                     .join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME)
             )
             .unwrap(),
-            "message2"
+            format!("{}\n{}", server_addr, "message2")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_ignores_persisted_last_received_message_if_uri_changes() {
+        let server_addr = start_reconnect_server_with_last_received().await;
+        let mut config = make_config(&server_addr);
+        let temp_dir = TempDir::new().unwrap();
+        config.replay = Some(MessageReplayConfig {
+            message_id_path: ".".into(),
+            data_dir: temp_dir.path().to_owned().into(),
+            persist_interval_secs: NonZeroU64::new(1),
+        });
+
+        let events =
+            run_and_assert_source_compliance(config.clone(), Duration::from_secs(2), &SOURCE_TAGS)
+                .await;
+
+        assert!(!events.is_empty(), "No events received from source");
+        assert_eq!(events.len(), 2);
+
+        // Now that we have some events, we will send last_received query param
+        // The configured server will reject intial connection with last_received query param
+        run_and_assert_source_error(config, Duration::from_secs(2), &SOURCE_TAGS).await;
+
+        let server_addr = start_reconnect_server_with_last_received().await;
+        let mut config = make_config(&server_addr);
+        config.replay = Some(MessageReplayConfig {
+            message_id_path: ".".into(),
+            data_dir: temp_dir.path().to_owned().into(),
+            persist_interval_secs: NonZeroU64::new(1),
+        });
+
+        // Another run but with exactly same events. URI has changed though, meaning we should get
+        // the same events as on first connection
+        let events =
+            run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
+
+        assert!(!events.is_empty(), "No events received from source");
+        assert_eq!(events.len(), 2);
     }
 }
