@@ -122,7 +122,7 @@ pub struct SplunkConfig {
 
     tls: Option<TlsEnableableConfig>,
 
-    #[serde(deserialize_with = "crate::serde::bool_or_struct")]
+    #[serde(deserialize_with = "crate::serde::object_only")]
     acknowledgements: HecAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global settings.

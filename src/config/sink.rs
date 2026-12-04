@@ -72,7 +72,7 @@ where
     #[configurable(deprecated, metadata(docs::hidden), validation(format = "uri"))]
     pub healthcheck_uri: Option<UriSerde>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
+    #[serde(default, deserialize_with = "crate::serde::object_only")]
     pub healthcheck: SinkHealthcheckOptions,
 
     #[serde(default, skip_serializing_if = "vector_lib::serde::is_default")]

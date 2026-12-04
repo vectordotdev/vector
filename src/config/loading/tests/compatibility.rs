@@ -84,7 +84,7 @@ fn no_proxy_preserves_string_and_list_matching() {
 }
 
 #[test]
-fn healthchecks_accept_boolean_shorthand_and_objects() {
+fn healthchecks_require_objects_and_coerce_enabled() {
     struct Case {
         name: &'static str,
         input: Value,
@@ -95,12 +95,12 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         Case {
             name: "false",
             input: json!(false),
-            enabled: Some(false),
+            enabled: None,
         },
         Case {
             name: "true",
             input: json!(true),
-            enabled: Some(true),
+            enabled: None,
         },
         Case {
             name: "object false",
@@ -115,11 +115,21 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         Case {
             name: "interpolated environment boolean shorthand",
             input: json!("${VECTOR_TEST_COMPAT_UNSET:-false}"),
+            enabled: None,
+        },
+        Case {
+            name: "interpolated environment boolean in enabled",
+            input: json!({"enabled": "${VECTOR_TEST_COMPAT_UNSET:-false}"}),
             enabled: Some(false),
         },
         Case {
             name: "interpolated secret boolean shorthand",
             input: json!("SECRET[backend.healthcheck]"),
+            enabled: None,
+        },
+        Case {
+            name: "interpolated secret boolean in enabled",
+            input: json!({"enabled": "SECRET[backend.healthcheck]"}),
             enabled: Some(false),
         },
         Case {

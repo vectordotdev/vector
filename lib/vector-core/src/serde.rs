@@ -9,11 +9,41 @@ pub fn is_default<E: Default + PartialEq>(e: &E) -> bool {
     e == &E::default()
 }
 
+/// Deserializes a configuration object and rejects positional sequences.
+///
+/// # Errors
+///
+/// Returns an error if the input is not a map or the underlying type cannot be deserialized.
+pub fn object_only<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct Object<T>(PhantomData<fn() -> T>);
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a configuration object")
+        }
+
+        fn visit_map<M>(self, map: M) -> Result<T, M::Error>
+        where
+            M: de::MapAccess<'de>,
+        {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
 /// Enables deserializing from a value that could be a bool or a struct.
 ///
 /// Example:
-/// healthcheck: bool
-/// healthcheck.enabled: bool
+/// acknowledgements: bool
+/// acknowledgements.enabled: bool
 /// Both are accepted.
 ///
 /// For `Configurable` fields, use the qualified `crate::serde::bool_or_struct` path
