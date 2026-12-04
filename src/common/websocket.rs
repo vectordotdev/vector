@@ -80,6 +80,7 @@ impl WebSocketConnector {
     }
 
     /// Construct a connector from an existing connector, with a new URI.
+    #[cfg(feature = "sources-websocket")]
     pub(crate) fn with_new_uri(self, new_uri: Uri) -> Self {
         Self {
             uri: new_uri,
