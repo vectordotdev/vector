@@ -56,6 +56,8 @@ pub struct AwsSqsConfig {
     /// takes longer than `visibility_timeout_secs` to process and delete the message from the queue, it is made available again for another consumer.
     ///
     /// This can happen if there is an issue between consuming a message and deleting it.
+    /// With `auto_visibility_renewal` enabled, Vector extends this timeout while
+    /// acknowledgements are pending.
     // NOTE: We restrict this to u32 for safe conversion to i32 later.
     // NOTE: This value isn't used as a `Duration` downstream, so we don't bother using `serde_with`
     #[serde(default = "default_visibility_timeout_secs")]
@@ -63,6 +65,17 @@ pub struct AwsSqsConfig {
     #[configurable(metadata(docs::type_unit = "seconds"))]
     #[configurable(metadata(docs::human_name = "Visibility Timeout"))]
     pub(super) visibility_timeout_secs: u32,
+
+    /// Renew message visibility while waiting for end-to-end acknowledgements.
+    ///
+    /// Requires acknowledgements, `delete_message = true`, a visibility timeout
+    /// between 1 and 43200 seconds, and `sqs:ChangeMessageVisibility` permission.
+    /// Renewal covers downstream backpressure and retries, but cannot exceed
+    /// SQS's 12-hour limit from receipt. Failures can still cause redelivery;
+    /// destinations must tolerate duplicates. Disk buffers acknowledge durable
+    /// acceptance, not destination delivery; use memory buffers to wait for the sink.
+    #[serde(default)]
+    pub auto_visibility_renewal: bool,
 
     /// Whether to delete the message once it is processed.
     ///
@@ -107,12 +120,12 @@ impl SourceConfig for AwsSqsConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<crate::sources::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
 
+        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        self.validate_renewal(acknowledgements)?;
         let client = self.build_client(&cx).await?;
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
-
         Ok(crate::sources::opaque_source(
             SqsSource {
                 client,
@@ -124,6 +137,7 @@ impl SourceConfig for AwsSqsConfig {
                     .map_or_else(vector_lib::num_threads, NonZeroUsize::get),
                 visibility_timeout_secs: self.visibility_timeout_secs,
                 delete_message: self.delete_message,
+                auto_visibility_renewal: self.auto_visibility_renewal,
                 acknowledgements,
                 log_namespace,
             }
@@ -156,6 +170,17 @@ impl SourceConfig for AwsSqsConfig {
 }
 
 impl AwsSqsConfig {
+    fn validate_renewal(&self, acknowledgements: bool) -> crate::Result<()> {
+        if self.auto_visibility_renewal
+            && (!acknowledgements
+                || !self.delete_message
+                || !(1..=43200).contains(&self.visibility_timeout_secs))
+        {
+            return Err("auto_visibility_renewal requires acknowledgements, delete_message=true, and visibility_timeout_secs in 1..=43200".into());
+        }
+        Ok(())
+    }
+
     async fn build_client(&self, cx: &SourceContext) -> crate::Result<aws_sdk_sqs::Client> {
         create_client::<SqsClientBuilder>(
             &SqsClientBuilder {},
@@ -183,3 +208,30 @@ const fn default_true() -> bool {
 }
 
 impl_generate_config_from_default!(AwsSqsConfig);
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+
+    #[test]
+    fn renewal_requires_acknowledged_deletion_and_a_bounded_timeout() {
+        let mut config = AwsSqsConfig {
+            auto_visibility_renewal: true,
+            ..Default::default()
+        };
+        assert!(config.validate_renewal(true).is_ok());
+        assert!(config.validate_renewal(false).is_err());
+        for timeout in [0, 43201, u32::MAX] {
+            config.visibility_timeout_secs = timeout;
+            assert!(config.validate_renewal(true).is_err());
+        }
+        for timeout in [1, 43200] {
+            config.visibility_timeout_secs = timeout;
+            assert!(config.validate_renewal(true).is_ok());
+        }
+        config.delete_message = false;
+        assert!(config.validate_renewal(true).is_err());
+        config.auto_visibility_renewal = false;
+        assert!(config.validate_renewal(false).is_ok());
+    }
+}
