@@ -1,11 +1,13 @@
-use std::pin::Pin;
+use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, time::Duration};
+use tokio_stream::wrappers::IntervalStream;
 use vector_lib::internal_event::{emit, register};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{Sink, Stream, StreamExt, pin_mut, sink::SinkExt};
+use futures::{Sink, Stream, StreamExt, pin_mut, sink::SinkExt, stream};
 use snafu::Snafu;
-use tokio::time;
+use tempfile::NamedTempFile;
+use tokio::time::{self, Instant, interval};
 use tokio_tungstenite::tungstenite::{
     Message, error::Error as TungsteniteError, protocol::CloseFrame,
 };
@@ -16,6 +18,7 @@ use vector_lib::{
     event::{Event, LogEvent},
     internal_event::{CountByteSize, EventsReceived, InternalEventHandle as _},
 };
+use vrl::{core::Value, prelude::VrlValueConvert};
 
 use crate::{
     SourceSender,
@@ -43,15 +46,22 @@ macro_rules! fail_with_event {
 type WebSocketSink = Pin<Box<dyn Sink<Message, Error = TungsteniteError> + Send>>;
 type WebSocketStream = Pin<Box<dyn Stream<Item = Result<Message, TungsteniteError>> + Send>>;
 
+const LAST_RECEIVED_MESSAGE_ID_FILE_NAME: &str = "last_received_message_id";
+pub(crate) const LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME: &str = "last_received";
+
 pub(crate) struct WebSocketSourceParams {
     pub connector: WebSocketConnector,
     pub decoder: Decoder,
     pub log_namespace: LogNamespace,
+    pub data_dir: Option<PathBuf>,
 }
 
 pub(crate) struct WebSocketSource {
     config: WebSocketConfig,
     params: WebSocketSourceParams,
+    last_received_message_id: Option<String>,
+    /// Holds last received non-persisted message ID
+    pending_last_received_message_id: Option<String>,
 }
 
 #[derive(Debug, Snafu)]
@@ -81,11 +91,69 @@ pub enum WebSocketSourceError {
 }
 
 impl WebSocketSource {
-    pub(crate) const fn new(config: WebSocketConfig, params: WebSocketSourceParams) -> Self {
-        Self { config, params }
+    pub(crate) fn new(
+        config: WebSocketConfig,
+        params: WebSocketSourceParams,
+    ) -> crate::Result<Self> {
+        let last_received_message_id = 'restore: {
+            if let Some(path) = params
+                .data_dir
+                .as_ref()
+                .map(|p| p.join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME))
+            {
+                let (uri, message_id) = match fs::read_to_string(&path).map(|contents| {
+                    contents
+                        .split_once('\n')
+                        .map(|(l, r)| (l.to_string(), r.to_string()))
+                }) {
+                    Ok(Some(values)) => values,
+                    Ok(None) => {
+                        warn!("Invalid format found in message replay persistence file. Ignoring.");
+                        break 'restore None;
+                    }
+                    Err(err) => match err.kind() {
+                        std::io::ErrorKind::NotFound => {
+                            if let Some(parent) = path.parent()
+                                && parent != ""
+                                && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
+                            {
+                                return Err(format!(
+                                    "Message replay persistence path directory ({}) doesn't exist. This will prevent persisting last received message. Fix the `persistence_path` to ensure export works.",
+                                    parent.to_str().unwrap_or(""),
+                                )
+                                .into());
+                            }
+                            break 'restore None;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Couldn't open \"{}\" to read latest message received. {}",
+                                path.to_str().unwrap_or(""),
+                                err
+                            )
+                            .into());
+                        }
+                    },
+                };
+                if uri == config.common.uri {
+                    Some(message_id)
+                } else {
+                    warn!("URI has changed and the persisted message replay file is ignored.");
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        Ok(Self {
+            config,
+            params,
+            last_received_message_id,
+            pending_last_received_message_id: None,
+        })
     }
 
-    pub(crate) async fn run(self, cx: SourceContext) -> Result<(), WebSocketSourceError> {
+    pub(crate) async fn run(mut self, cx: SourceContext) -> Result<(), WebSocketSourceError> {
         let _open_token = OpenGauge::new().open(|count| emit(ConnectionOpen { count }));
         let mut ping_manager = PingManager::new(&self.config);
 
@@ -95,11 +163,28 @@ impl WebSocketSource {
 
         pin_mut!(ws_sink, ws_source);
 
+        let mut persist_interval: Pin<Box<dyn Stream<Item = Instant> + Send>> = self
+            .config
+            .replay
+            .clone()
+            .and_then(|r| r.persist_interval_secs)
+            .map(NonZeroU64::get)
+            .map(Duration::from_secs)
+            .map_or::<Pin<Box<dyn Stream<Item = Instant> + Send>>, _>(
+                Box::pin(stream::empty()),
+                |d| Box::pin(IntervalStream::new(interval(d))),
+            );
+
         loop {
             let result = tokio::select! {
                 _ = cx.shutdown.clone() => {
                     info!("Received shutdown signal.");
                     break;
+                },
+
+                Some(_) = persist_interval.next() => {
+                    self.store_last_message_id().await;
+                    continue;
                 },
 
                 res = ping_manager.tick(&mut ws_sink) => res,
@@ -116,6 +201,10 @@ impl WebSocketSource {
             };
 
             if let Err(error) = result {
+                // Store last_message_id early, in case reconnect takes too long, or we exit early
+                // due to some unrecoverable error
+                self.store_last_message_id().await;
+
                 match error {
                     WebSocketSourceError::RemoteClosed { frame } => {
                         warn!(
@@ -156,6 +245,7 @@ impl WebSocketSource {
                         );
                     }
                 }
+
                 if self
                     .reconnect(&mut out, &mut ws_sink, &mut ws_source)
                     .await
@@ -165,11 +255,53 @@ impl WebSocketSource {
                 }
             }
         }
+
+        self.store_last_message_id().await;
         Ok(())
     }
 
+    async fn store_last_message_id(&mut self) {
+        if let Some(path) = self
+            .params
+            .data_dir
+            .as_ref()
+            .map(|p| p.join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME))
+            && let Some(last_message_id) = &self.pending_last_received_message_id
+        {
+            let mut parent = path.clone();
+
+            if parent.pop() {
+                if parent == *"" {
+                    parent = ".".into();
+                }
+
+                match NamedTempFile::new_in(parent) {
+                    Ok(temp) => {
+                        if let Err(err) = tokio::fs::write(
+                            temp.path(),
+                            format!("{}\n{}", self.config.common.uri, last_message_id),
+                        )
+                        .await
+                        {
+                            error!(message = "Persisting last received message id failed.", %err);
+                            return;
+                        }
+                        if let Err(err) = temp.persist(path) {
+                            error!(message = "Persisting last received message id failed.", %err);
+                        } else {
+                            self.pending_last_received_message_id = None;
+                        }
+                    }
+                    Err(err) => warn!(
+                        message = "Persisting last received message id failed. Couldn't open temporary file.", %err
+                    ),
+                }
+            }
+        }
+    }
+
     async fn handle_message(
-        &self,
+        &mut self,
         msg: Message,
         ping_manager: &mut PingManager,
         out: &mut SourceSender,
@@ -203,7 +335,7 @@ impl WebSocketSource {
         }
     }
 
-    async fn process_message<T>(&self, payload: &T, kind: WebSocketKind, out: &mut SourceSender)
+    async fn process_message<T>(&mut self, payload: &T, kind: WebSocketKind, out: &mut SourceSender)
     where
         T: AsRef<[u8]> + ?Sized,
     {
@@ -237,6 +369,10 @@ impl WebSocketSource {
                     });
 
                     let now = Utc::now();
+
+                    // Extract message IDs to remember the last one and to send ACKs if needed
+                    let message_ids = self.extract_message_ids(events.iter());
+
                     let events_with_meta = events.into_iter().map(|mut event| {
                         if let Event::Log(event) = &mut event {
                             self.add_metadata(event, now);
@@ -246,6 +382,13 @@ impl WebSocketSource {
 
                     if let Err(error) = out.send_batch(events_with_meta).await {
                         error!(message = "Error sending events.", %error);
+                    } else {
+                        // We only care about the latest message ID, because it is used to replay
+                        if let Some(last_message_id) = message_ids.last() {
+                            self.last_received_message_id = Some(last_message_id.clone());
+                            self.pending_last_received_message_id
+                                .clone_from(&self.last_received_message_id);
+                        }
                     }
                 }
                 Err(error) => {
@@ -257,6 +400,35 @@ impl WebSocketSource {
         }
     }
 
+    fn extract_message_ids<'a>(&self, events: impl Iterator<Item = &'a Event>) -> Vec<String> {
+        let mut message_ids = Vec::new();
+        if let Some(replay_config) = &self.config.replay {
+            message_ids.extend(events
+                .filter_map(|event| {
+                    if let Event::Log(event) = event {
+                        event
+                            .value()
+                            .get(&replay_config.message_id_path)
+                            .filter(|value| matches!(value, Value::Bytes(_) | Value::String(_)))
+                            .or_else(|| {
+                                event
+                                    .get_message()
+                                    .and_then(|message| message.get(&replay_config.message_id_path))
+                            })
+                            .and_then(|v| {
+                                v.try_bytes_utf8_lossy()
+                                    .inspect_err(|err| debug!(message = "Message ID is not a valid string.", %err))
+                                    .ok()
+                            })
+                            .map(Cow::into_owned)
+                    } else {
+                        None
+                    }
+                }));
+        }
+        message_ids
+    }
+
     fn add_metadata(&self, event: &mut LogEvent, now: DateTime<Utc>) {
         self.params
             .log_namespace
@@ -264,7 +436,7 @@ impl WebSocketSource {
     }
 
     async fn reconnect(
-        &self,
+        &mut self,
         out: &mut SourceSender,
         ws_sink: &mut WebSocketSink,
         ws_source: &mut WebSocketStream,
@@ -282,7 +454,7 @@ impl WebSocketSource {
     }
 
     async fn connect(
-        &self,
+        &mut self,
         out: &mut SourceSender,
     ) -> Result<(WebSocketSink, WebSocketStream), WebSocketSourceError> {
         let (mut ws_sink, mut ws_source) = self.try_create_sink_and_stream().await?;
@@ -298,9 +470,32 @@ impl WebSocketSource {
     async fn try_create_sink_and_stream(
         &self,
     ) -> Result<(WebSocketSink, WebSocketStream), WebSocketSourceError> {
-        let ws_stream = self
-            .params
-            .connector
+        // Create a new connector with `last_received` query param in the URL
+        // If needed
+        let last_received_message_connector =
+            self.last_received_message_id
+                .as_ref()
+                .and_then(|last_received_message_id| {
+                    let mut new_uri = url::Url::parse(&self.config.common.uri).ok()?;
+                    new_uri.query_pairs_mut().append_pair(
+                        LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME,
+                        last_received_message_id,
+                    );
+                    let new_uri = WebSocketConnector::parse_uri(new_uri.as_str())
+                        .inspect_err(|err| {
+                            warn!(message = "Sending last_received message ID to the server failed.", %err);
+                        })
+                        .ok()?;
+                    Some(self.params.connector.clone().with_new_uri(new_uri))
+                });
+        let connector = if self.config.replay.is_some() {
+            last_received_message_connector
+                .as_ref()
+                .unwrap_or(&self.params.connector)
+        } else {
+            &self.params.connector
+        };
+        let ws_stream = connector
             .connect_backoff_with_timeout(self.config.connect_timeout_secs)
             .await;
 
@@ -310,7 +505,7 @@ impl WebSocketSource {
     }
 
     async fn send_initial_message(
-        &self,
+        &mut self,
         ws_sink: &mut WebSocketSink,
         ws_source: &mut WebSocketStream,
         out: &mut SourceSender,
@@ -433,11 +628,13 @@ mod tests {
     use vector_lib::codecs::decoding::JsonDeserializerConfig;
 
     use futures::{StreamExt, sink::SinkExt};
+    use tempfile::TempDir;
     use tokio::{net::TcpListener, time::Duration};
     use tokio_tungstenite::{
-        accept_async,
+        accept_async, accept_hdr_async,
         tungstenite::{
             Message,
+            handshake::server::{ErrorResponse, Request, Response},
             protocol::frame::{CloseFrame, coding::CloseCode},
         },
     };
@@ -446,7 +643,10 @@ mod tests {
 
     use crate::{
         common::websocket::WebSocketCommonConfig,
-        sources::websocket::config::{PongMessage, WebSocketConfig},
+        sources::websocket::{
+            config::{MessageReplayConfig, PongMessage, WebSocketConfig},
+            source::LAST_RECEIVED_MESSAGE_ID_FILE_NAME,
+        },
         test_util::{
             addr::next_addr,
             components::{
@@ -717,5 +917,143 @@ mod tests {
         config.connect_timeout_secs = Duration::from_secs(1);
 
         run_and_assert_source_error(config, Duration::from_secs(5), &SOURCE_TAGS).await;
+    }
+
+    async fn start_reconnect_server_with_last_received() -> String {
+        let (_guard, addr) = next_addr();
+        let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
+        let server_addr = format!("ws://{}/", listener.local_addr().unwrap());
+
+        tokio::spawn(async move {
+            // First connection - no last message received
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_hdr_async(stream, move |req: &Request, res: Response| {
+                if req.uri().query().is_some() {
+                    return Err(ErrorResponse::new(Some(
+                        "found unexpected last_received param".to_string(),
+                    )));
+                }
+                Ok(res)
+            })
+            .await
+            .expect("Failed to accept");
+            websocket
+                .send(Message::text("message1".to_string()))
+                .await
+                .unwrap();
+            // Close the connection to force a reconnect from the client
+            websocket.close(None).await.unwrap();
+
+            // Second connection
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_hdr_async(stream, move |req: &Request, res: Response| {
+                let Some(query_params) = req.uri().query() else {
+                    return Err(ErrorResponse::new(Some(
+                        "missing last_received".to_string(),
+                    )));
+                };
+                if !query_params.contains("last_received=message1") {
+                    return Err(ErrorResponse::new(Some(
+                        "missing last_received".to_string(),
+                    )));
+                }
+                Ok(res)
+            })
+            .await
+            .expect("Failed to accept");
+            websocket
+                .send(Message::text("message2".to_string()))
+                .await
+                .unwrap();
+            let _ = websocket.next().await;
+        });
+
+        server_addr
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_can_send_last_received_message_on_reconnect() {
+        let server_addr = start_reconnect_server_with_last_received().await;
+        let mut config = make_config(&server_addr);
+        config.replay = Some(MessageReplayConfig {
+            message_id_path: ".".into(),
+            data_dir: None,
+            persist_interval_secs: None,
+        });
+
+        let events =
+            run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
+
+        assert!(!events.is_empty(), "No events received from source");
+        assert_eq!(2, events.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_can_persist_last_received_message_in_a_file() {
+        let server_addr = start_reconnect_server_with_last_received().await;
+        let mut config = make_config(&server_addr);
+        let temp_dir = TempDir::new().unwrap();
+        config.replay = Some(MessageReplayConfig {
+            message_id_path: ".".into(),
+            data_dir: temp_dir.path().to_owned().into(),
+            persist_interval_secs: NonZeroU64::new(1),
+        });
+
+        let events =
+            run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
+
+        assert!(!events.is_empty(), "No events received from source");
+        assert_eq!(events.len(), 2);
+
+        // Check stored last_message_id
+        assert_eq!(
+            std::fs::read_to_string(
+                temp_dir
+                    .path()
+                    .join("default")
+                    .join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME)
+            )
+            .unwrap(),
+            format!("{}\n{}", server_addr, "message2")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_ignores_persisted_last_received_message_if_uri_changes() {
+        let server_addr = start_reconnect_server_with_last_received().await;
+        let mut config = make_config(&server_addr);
+        let temp_dir = TempDir::new().unwrap();
+        config.replay = Some(MessageReplayConfig {
+            message_id_path: ".".into(),
+            data_dir: temp_dir.path().to_owned().into(),
+            persist_interval_secs: NonZeroU64::new(1),
+        });
+
+        let events =
+            run_and_assert_source_compliance(config.clone(), Duration::from_secs(2), &SOURCE_TAGS)
+                .await;
+
+        assert!(!events.is_empty(), "No events received from source");
+        assert_eq!(events.len(), 2);
+
+        // Now that we have some events, we will send last_received query param
+        // The configured server will reject intial connection with last_received query param
+        run_and_assert_source_error(config, Duration::from_secs(2), &SOURCE_TAGS).await;
+
+        let server_addr = start_reconnect_server_with_last_received().await;
+        let mut config = make_config(&server_addr);
+        config.replay = Some(MessageReplayConfig {
+            message_id_path: ".".into(),
+            data_dir: temp_dir.path().to_owned().into(),
+            persist_interval_secs: NonZeroU64::new(1),
+        });
+
+        // Another run but with exactly same events. URI has changed though, meaning we should get
+        // the same events as on first connection
+        let events =
+            run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
+
+        assert!(!events.is_empty(), "No events received from source");
+        assert_eq!(events.len(), 2);
     }
 }
