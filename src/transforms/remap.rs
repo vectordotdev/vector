@@ -649,32 +649,39 @@ where
             }
             Err(reason) => {
                 let (reason, error, drop) = match reason {
-                    Terminate::Abort(error) => {
-                        if !self.reroute_dropped {
-                            emit(RemapMappingAbort {
-                                event_dropped: self.drop_on_abort,
-                                error: &error,
-                            });
-                        }
-                        ("abort", error, self.drop_on_abort)
-                    }
-                    Terminate::Error(error) => {
-                        if !self.reroute_dropped {
-                            emit(RemapMappingError {
-                                error: error.to_string(),
-                                event_dropped: self.drop_on_error,
-                            });
-                        }
-                        ("error", error, self.drop_on_error)
-                    }
+                    Terminate::Abort(error) => ("abort", error, self.drop_on_abort),
+                    Terminate::Error(error) => ("error", error, self.drop_on_error),
                     Terminate::Interrupted => unreachable!("interruptions are handled above"),
                 };
+                let forward = !drop || self.reroute_dropped;
 
-                if !drop || self.reroute_dropped {
-                    let mut event = original_event
-                        .or_else(|| target.into_original_event())
-                        .expect("event will be set");
+                // Metric targets keep their original, so only logs and traces need the copy made above,
+                // which is only kept when the compiler says the program can fail or abort. If one
+                // fails anyway, there's nothing to forward, so drop the event instead.
+                let original_event = original_event.or_else(|| target.into_original_event());
+                if forward && original_event.is_none() {
+                    emit(RemapMappingError {
+                        error: format!("{error} (internal error: no original event to forward)"),
+                        event_dropped: true,
+                    });
+                    return;
+                }
 
+                if !self.reroute_dropped {
+                    if reason == "abort" {
+                        emit(RemapMappingAbort {
+                            event_dropped: drop,
+                            error: &error,
+                        });
+                    } else {
+                        emit(RemapMappingError {
+                            error: error.to_string(),
+                            event_dropped: drop,
+                        });
+                    }
+                }
+
+                if let Some(mut event) = original_event.filter(|_| forward) {
                     if drop {
                         self.annotate_dropped(&mut event, reason, &error);
                         push_dropped(event, output);
@@ -822,6 +829,29 @@ mod tests {
         }
     }
 
+    /// Fails the first event, even if the program can't fail, then runs the program normally.
+    #[derive(Default)]
+    struct FailFirstRunner {
+        failed: bool,
+        runner: AstRunner,
+    }
+
+    impl VrlRunner for FailFirstRunner {
+        fn run(
+            &mut self,
+            target: &mut VrlTarget,
+            program: &Program,
+            timezone: &TimeZone,
+        ) -> std::result::Result<Value, Terminate> {
+            if self.failed {
+                self.runner.run(target, program, timezone)
+            } else {
+                self.failed = true;
+                Err(Terminate::Error("unexpected failure".into()))
+            }
+        }
+    }
+
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<RemapConfig>();
@@ -907,6 +937,71 @@ mod tests {
                 output.named.values().map(OutputBuffer::len).sum::<usize>(),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn missing_original_event_is_dropped() {
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().expect("no controller");
+        let counter = |metrics: &[Metric], name: &str| -> f64 {
+            metrics
+                .iter()
+                .filter(|metric| metric.name() == name)
+                .map(|metric| match metric.value() {
+                    MetricValue::Counter { value } => *value,
+                    value => panic!("{name} is not a counter: {value:?}"),
+                })
+                .sum()
+        };
+
+        // Forward to the default output, then to `dropped`.
+        for (drop_on_error, reroute_dropped) in [(false, false), (true, true)] {
+            controller.reset();
+            let config = RemapConfig {
+                source: Some(".foo = 1".to_owned()),
+                drop_on_error,
+                reroute_dropped,
+                ..Default::default()
+            };
+            let transform = remap_with_runner::<FailFirstRunner>(config).unwrap();
+            assert!(!transform.program.info().fallible);
+            let mut state = transform.new_state();
+
+            let output =
+                collect_outputs(&transform, &mut state, Event::from(LogEvent::from("first")));
+            assert_eq!(output.primary.len(), 0);
+            assert_eq!(
+                output.named.values().map(OutputBuffer::len).sum::<usize>(),
+                0
+            );
+
+            let metrics = controller.capture_metrics();
+            assert_eq!(counter(&metrics, "component_errors_total"), 1.0);
+            let discarded = metrics
+                .iter()
+                .find(|metric| metric.name() == "component_discarded_events_total")
+                .expect("dropped event is counted");
+            assert_eq!(discarded.tag_value("intentional").as_deref(), Some("false"));
+            assert_eq!(counter(&metrics, "component_discarded_events_total"), 1.0);
+
+            let output = collect_outputs(
+                &transform,
+                &mut state,
+                Event::from(LogEvent::from("second")),
+            );
+            assert_eq!(
+                output.named.values().map(OutputBuffer::len).sum::<usize>(),
+                0
+            );
+            let events = output.primary.into_events().collect::<Vec<_>>();
+            assert_eq!(events.len(), 1);
+            let log = events[0].as_log();
+            assert_eq!(
+                log.get(event_path!("message")),
+                Some(&Value::from("second"))
+            );
+            assert_eq!(log.get(event_path!("foo")), Some(&Value::from(1)));
         }
     }
 
@@ -1620,11 +1715,16 @@ mod tests {
     }
 
     /// The tag and metadata edits are valid, but the gauge value isn't, so none of them apply.
+    ///
+    /// The last line used to make `remap` panic. The compiler treats the program as infallible, but
+    /// the rejected write left a float that `upcase` failed on, and no original was kept. Now the
+    /// program reads the string that it wrote, and the commit fails instead.
     const INVALID_METRIC_EDIT: &str = r#"
         .tags.env = "prod"
         del(.tags.region)
         %custom = "set by the program"
         .gauge.value = "abc"
+        .tags.shout = upcase(.gauge.value)
     "#;
 
     #[test]
@@ -1636,10 +1736,13 @@ mod tests {
         .unwrap();
         let mut tform_state = tform.new_state();
 
-        let original = gauge_with_tags(metric_tags!("region" => "us"));
-        let result = transform_one(&tform, &mut tform_state, original.clone()).unwrap();
-        assert_eq!(result, original);
-        assert_eq!(result.metadata().value().get(path!("custom")), None);
+        // Two events in a row: the transform keeps running after the first error.
+        for _ in 0..2 {
+            let original = gauge_with_tags(metric_tags!("region" => "us"));
+            let result = transform_one(&tform, &mut tform_state, original.clone()).unwrap();
+            assert_eq!(result, original);
+            assert_eq!(result.metadata().value().get(path!("custom")), None);
+        }
     }
 
     #[test]
@@ -1659,6 +1762,7 @@ mod tests {
         // Rerouting adds `metadata.dropped.*` tags, so check the original tags one by one.
         assert_eq!(tag_values(&dropped, "region"), ["us"]);
         assert_eq!(tag_values(&dropped, "env"), Vec::<String>::new());
+        assert_eq!(tag_values(&dropped, "shout"), Vec::<String>::new());
         assert_eq!(dropped.as_metric().value(), original.as_metric().value());
         assert_eq!(dropped.metadata().value().get(path!("custom")), None);
     }
