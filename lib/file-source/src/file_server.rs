@@ -2336,7 +2336,10 @@ where
                                 old.emitted_position,
                             );
                             replacement.mark_found();
-                            if !copy_handoff {
+                            if copy_handoff {
+                                checkpoints
+                                    .finish_reader(old.generation(), old.get_file_position());
+                            } else {
                                 fp_map.retire(old_key);
                             }
                             fp_map.insert(new_key, replacement);
@@ -7081,6 +7084,110 @@ mod tests {
             emitted,
             vec![Bytes::from_static(b"pending")],
             "the copied tail must be emitted once across all readers"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_handoff_completes_the_displaced_checkpoint_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&current, b"header\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log*")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the current file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let old_generation = watcher.generation();
+        let checkpoint_directory = tempfile::tempdir().unwrap();
+        let checkpointer = Checkpointer::new(checkpoint_directory.path());
+        let checkpoints = checkpointer.view();
+        checkpoints.register_reader(Some(file_id), old_generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_batch, usize::MAX, |_| {})
+            .await
+            .unwrap();
+        let first_end = first_batch.last().unwrap().end_offset;
+        checkpoints.record_read(old_generation, watcher.get_file_position(), Some(first_end));
+        checkpoints.acknowledge_reader(old_generation, first_end);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::write(&archive, b"header\ncopy-tail\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let mut copied_lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            checkpoints.record_read(
+                watcher.generation(),
+                watcher.get_file_position(),
+                batch.last().map(|line| line.end_offset),
+            );
+            for line in &batch {
+                checkpoints.acknowledge_reader(line.generation, line.end_offset);
+            }
+            copied_lines.extend(batch);
+        }
+        let copied_end = copied_lines.last().unwrap().end_offset;
+        assert_eq!(
+            copied_lines
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<Vec<_>>(),
+            vec![&b"copy-tail"[..]]
+        );
+
+        checkpoints.remove_expired_before(Utc::now() + chrono::Duration::seconds(61));
+        assert_eq!(checkpointer.write_checkpoints().await.unwrap(), 1);
+        let mut restored = Checkpointer::new(checkpoint_directory.path());
+        restored.read_checkpoints(None).await;
+
+        assert_eq!(
+            restored.view().get(file_id),
+            Some(copied_end),
+            "the persisted state must advance after the displaced generation expires"
         );
     }
 

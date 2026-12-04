@@ -510,7 +510,8 @@ impl CheckpointsView {
     }
 
     /// [`Self::remove_expired`] against a given instant, so a test need not wait out the window.
-    fn remove_expired_before(&self, now: DateTime<Utc>) {
+    #[doc(hidden)]
+    pub fn remove_expired_before(&self, now: DateTime<Utc>) {
         self.readers
             .write()
             .expect("reader checkpoints poisoned")
