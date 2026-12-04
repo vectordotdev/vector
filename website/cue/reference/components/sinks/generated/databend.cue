@@ -53,21 +53,21 @@ generated: components: sinks: databend: configuration: {
 					default: "json"
 					enum: {
 						csv: """
-															Encodes an event as a CSV message.
+							Encodes an event as a CSV message.
 
-															This codec must be configured with fields to encode.
-															"""
+							This codec must be configured with fields to encode.
+							"""
 						json: """
-															Encodes an event as [JSON][json].
+							Encodes an event as [JSON][json].
 
-															[json]: https://www.json.org/
-															"""
+							[json]: https://www.json.org/
+							"""
 					}
 				}
 			}
 			csv: {
 				description:   "The CSV Serializer Options."
-				relevant_when: "codec = \"csv\""
+				relevant_when: #"codec = "csv""#
 				required:      true
 				type:          _schemaDefinitions["codecs::encoding::format::csv::CsvSerializerOptions"]
 			}
@@ -78,7 +78,7 @@ generated: components: sinks: databend: configuration: {
 			}
 			json: {
 				description:   "Options for the JsonSerializer."
-				relevant_when: "codec = \"json\""
+				relevant_when: #"codec = "json""#
 				required:      false
 				type:          _schemaDefinitions["codecs::encoding::format::json::JsonSerializerOptions"]
 			}
@@ -90,22 +90,22 @@ generated: components: sinks: databend: configuration: {
 					metric. When set to `full`, all metric tags are exposed as separate assignments.
 					When set to `auto`, tag values are encoded using their underlying shape.
 					"""
-				relevant_when: "codec = \"json\""
+				relevant_when: #"codec = "json""#
 				required:      false
 				type: string: {
 					default: "single"
 					enum: {
 						auto: """
-															Tag values are exposed using their underlying shape: single-value tags as strings,
-															multi-value tags as arrays. A length-1 array round-trips as a scalar; use `Full` to
-															force array shape.
-															"""
+							Tag values are exposed using their underlying shape: single-value tags as strings,
+							multi-value tags as arrays. A length-1 array round-trips as a scalar; use `Full` to
+							force array shape.
+							"""
 						full: "All tags are exposed as arrays of either string or null values."
 						single: """
-															Tag values are exposed as single strings, the same as they were before this config
-															option. Tags with multiple values show the last assigned value, and null values
-															are ignored.
-															"""
+							Tag values are exposed as single strings, the same as they were before this config
+							option. Tags with multiple values show the last assigned value, and null values
+							are ignored.
+							"""
 					}
 				}
 			}

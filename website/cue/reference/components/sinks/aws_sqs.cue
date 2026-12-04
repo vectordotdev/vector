@@ -4,11 +4,11 @@ components: sinks: aws_sqs: components._aws & {
 	title: "Amazon Simple Queue Service (SQS)"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: ["AWS"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -21,7 +21,7 @@ components: sinks: aws_sqs: components._aws & {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -52,7 +52,7 @@ components: sinks: aws_sqs: components._aws & {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -61,7 +61,7 @@ components: sinks: aws_sqs: components._aws & {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.aws_sqs.configuration & {
@@ -82,7 +82,7 @@ components: sinks: aws_sqs: components._aws & {
 
 			policies: [
 				{
-					_action: "GetQueueAttributes"
+					_action:      "GetQueueAttributes"
 					required_for: ["healthcheck"]
 				},
 				{

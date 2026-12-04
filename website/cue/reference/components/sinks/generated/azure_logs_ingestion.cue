@@ -87,7 +87,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "TimeGenerated"
+			default:  "TimeGenerated"
 			examples: ["EventStartTime", "Timestamp"]
 		}
 	}
@@ -104,7 +104,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "https://monitor.azure.com/.default"
+			default:  "https://monitor.azure.com/.default"
 			examples: ["https://monitor.azure.us/.default", "https://monitor.azure.cn/.default"]
 		}
 	}

@@ -161,8 +161,8 @@ generated: components: sinks: opensearch: configuration: {
 
 			Exactly one of `endpoint` or `endpoints` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoint", "endpoints"]
+		required:              false
+		required_one_of:       ["endpoint", "endpoints"]
 		required_one_of_group: "endpoint"
 		type: string: {}
 	}
@@ -181,12 +181,16 @@ generated: components: sinks: opensearch: configuration: {
 
 			Exactly one of `endpoint` or `endpoints` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoint", "endpoints"]
+		required:              false
+		required_one_of:       ["endpoint", "endpoints"]
 		required_one_of_group: "endpoint"
 		type: array: {
 			default: []
-			items: type: string: examples: ["http://10.24.32.122:9000", "https://example.com", "https://user:password@example.com"]
+			items: type: string: examples: [
+				"http://10.24.32.122:9000",
+				"https://example.com",
+				"https://user:password@example.com",
+			]
 		}
 	}
 	id_key: {
