@@ -60,6 +60,8 @@ pub(crate) struct WebSocketSource {
     config: WebSocketConfig,
     params: WebSocketSourceParams,
     last_received_message_id: Option<String>,
+    /// Holds last received non-persisted message ID
+    pending_last_received_message_id: Option<String>,
 }
 
 #[derive(Debug, Snafu)]
@@ -134,6 +136,7 @@ impl WebSocketSource {
             config,
             params,
             last_received_message_id,
+            None
         })
     }
 
@@ -245,7 +248,7 @@ impl WebSocketSource {
             .data_dir
             .as_ref()
             .map(|p| p.join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME))
-            && let Some(last_message_id) = &self.last_received_message_id
+            && let Some(last_message_id) = &self.pending_last_received_message_id
         {
             let mut parent = path.clone();
 
@@ -358,6 +361,7 @@ impl WebSocketSource {
                         // We only care about the latest message ID, because it is used to replay
                         if let Some(last_message_id) = message_ids.last() {
                             self.last_received_message_id = Some(last_message_id.clone());
+                            self.pending_last_received_message_id = self.last_received_message_id;
                         }
                     }
                 }
