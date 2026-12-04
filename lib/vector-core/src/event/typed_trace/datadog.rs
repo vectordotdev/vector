@@ -22,6 +22,11 @@ pub struct DatadogEventContext {
     pub tracer: DatadogTracerContext,
     /// Chunk-scoped sampling state. Boxed for the same reason as [`Self::agent`].
     chunk: Option<Box<DatadogChunkContext>>,
+    /// Groups service partitions that came from one Datadog source chunk.
+    ///
+    /// `None` means the producer did not assign one. Grouping then joins events by
+    /// chunk context alone. The id is not a wire field.
+    source_chunk_id: Option<u64>,
 }
 
 impl DatadogEventContext {
@@ -65,6 +70,17 @@ impl DatadogEventContext {
     /// Removes and returns the chunk context.
     pub fn take_chunk(&mut self) -> Option<DatadogChunkContext> {
         self.chunk.take().map(|chunk| *chunk)
+    }
+
+    /// Identity of the Datadog source chunk that produced this event.
+    #[must_use]
+    pub const fn source_chunk_id(&self) -> Option<u64> {
+        self.source_chunk_id
+    }
+
+    /// Records the Datadog source chunk that produced this event.
+    pub const fn set_source_chunk_id(&mut self, id: Option<u64>) {
+        self.source_chunk_id = id;
     }
 }
 

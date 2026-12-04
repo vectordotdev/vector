@@ -6,6 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -118,14 +119,27 @@ fn convert_chunk(legacy: &LegacyTraceEvent) -> Vec<TraceEvent> {
     let resolved = resolve_trace_ids(incoming);
     let groups = partition_first_seen(resolved);
     let envelope = ChunkEnvelope::from_event(legacy, map);
+    let source_chunk_id = next_source_chunk_id();
     groups
         .into_iter()
         .map(|((trace_id, service), spans)| {
-            envelope
-                .clone()
-                .into_trace_event(trace_id, service, spans, legacy.metadata().clone())
+            let mut event = envelope.clone().into_trace_event(
+                trace_id,
+                service,
+                spans,
+                legacy.metadata().clone(),
+            );
+            event
+                .datadog_mut()
+                .set_source_chunk_id(Some(source_chunk_id));
+            event
         })
         .collect()
+}
+
+fn next_source_chunk_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 struct IncomingSpan {
@@ -698,6 +712,28 @@ mod tests {
         assert_eq!(
             typed[0].datadog().chunk().and_then(|chunk| chunk.priority),
             Some(SamplingPriority::UserReject)
+        );
+    }
+
+    #[test]
+    fn service_partitions_of_one_chunk_share_a_source_chunk_id() {
+        let first = from_datadog_chunk(vec![
+            datadog_span("api", 1, 10, "a"),
+            datadog_span("web", 1, 11, "w"),
+        ]);
+        let second = from_datadog_chunk(vec![datadog_span("api", 1, 12, "a2")]);
+
+        let first = legacy_to_typed(&first).unwrap();
+        let second = legacy_to_typed(&second).unwrap();
+
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first[0].datadog().source_chunk_id(),
+            first[1].datadog().source_chunk_id()
+        );
+        assert_ne!(
+            first[0].datadog().source_chunk_id(),
+            second[0].datadog().source_chunk_id()
         );
     }
 

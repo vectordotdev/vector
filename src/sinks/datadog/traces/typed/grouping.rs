@@ -338,6 +338,9 @@ struct ChunkKey {
     dropped: bool,
     tags: BTreeMap<String, String>,
     trace_id: TraceId,
+    /// `Some` joins only events from that Datadog source chunk. `None` keeps the
+    /// context-only join used by events that have no source-chunk id.
+    source_chunk_id: Option<u64>,
 }
 
 fn agent_parts(
@@ -399,6 +402,7 @@ fn chunk_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) ->
             .map(|chunk| normalize_tags(&chunk.tags, reporter))
             .unwrap_or_default(),
         trace_id: event.trace_id(),
+        source_chunk_id: event.datadog().source_chunk_id(),
     }
 }
 
@@ -483,6 +487,21 @@ mod tests {
         assert_eq!(chunk.priority, 1);
         assert_eq!(issues.unexpected.len(), 0);
         assert_eq!(issues.empty_events, 0);
+    }
+
+    #[test]
+    fn datadog_source_chunk_id_keeps_a_later_service_with_its_own_chunk() {
+        let mut first = event(1, Some("a"), vec![span(1, "a1")]);
+        let mut second_a = event(1, Some("a"), vec![span(2, "a2")]);
+        let mut second_b = event(1, Some("b"), vec![span(3, "b2")]);
+        first.datadog_mut().set_source_chunk_id(Some(1));
+        second_a.datadog_mut().set_source_chunk_id(Some(2));
+        second_b.datadog_mut().set_source_chunk_id(Some(2));
+
+        let (groups, _) = group(vec![first, second_a, second_b]);
+        let chunks = &groups[0].tracers[0].chunks;
+        assert_eq!(span_ids(&chunks[0]), vec![1]);
+        assert_eq!(span_ids(&chunks[1]), vec![2, 3]);
     }
 
     #[test]
