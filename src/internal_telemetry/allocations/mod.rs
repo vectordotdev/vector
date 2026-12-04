@@ -2,6 +2,7 @@
 
 mod allocator;
 use std::{
+    cell::Cell,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -62,6 +63,7 @@ impl GroupMemStats {
     /// Reuses a storage released by an exited thread instead, if one is available.
     pub(crate) fn new() -> Self {
         if let Some(stats) = FREE_STATS.lock().unwrap().pop() {
+            _ = STATS_RELEASE.try_with(|release| release.0.set(Some(stats)));
             return GroupMemStats { stats };
         }
         let mut mutex = THREAD_LOCAL_REFS.lock().unwrap();
@@ -71,19 +73,30 @@ impl GroupMemStats {
         }));
         let group_mem_stats = GroupMemStats { stats: stats_ref };
         mutex.push(stats_ref);
+        _ = STATS_RELEASE.try_with(|release| release.0.set(Some(stats_ref)));
         group_mem_stats
     }
 }
 
-impl Drop for GroupMemStats {
-    /// Releases the storage for reuse when the thread exits.
+/// Returns this thread's storage to [`FREE_STATS`] when the thread exits.
+///
+/// This is kept separate from [`GroupMemStats`], which must not implement `Drop`: a destructor
+/// would make `GROUP_MEM_STATS` inaccessible to (de)allocations made by later thread-local
+/// destructors. Those keep writing to the released storage, which is safe because the counters
+/// are atomic and only ever summed.
+struct StatsRelease(Cell<Option<&'static GroupMemStatsStorage>>);
+
+impl Drop for StatsRelease {
     fn drop(&mut self) {
-        FREE_STATS.lock().unwrap().push(self.stats);
+        if let Some(stats) = self.0.take() {
+            FREE_STATS.lock().unwrap().push(stats);
+        }
     }
 }
 
 thread_local! {
     static GROUP_MEM_STATS: GroupMemStats = GroupMemStats::new();
+    static STATS_RELEASE: StatsRelease = const { StatsRelease(Cell::new(None)) };
 }
 
 struct GroupInfo {
@@ -253,6 +266,36 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn deallocation_during_thread_teardown_is_counted() {
+        struct LateFree(AllocationGroupId);
+        impl Drop for LateFree {
+            fn drop(&mut self) {
+                MainTracer.trace_deallocation(7, self.0);
+            }
+        }
+        thread_local! {
+            static LATE_FREE: Cell<Option<LateFree>> = const { Cell::new(None) };
+        }
+
+        let group = AllocationGroupId::register().unwrap();
+        thread::spawn(move || {
+            // Registered before `STATS_RELEASE`, so this runs after the storage is released.
+            LATE_FREE.with(|late| late.set(Some(LateFree(group))));
+            MainTracer.trace_allocation(7, group);
+        })
+        .join()
+        .unwrap();
+
+        let deallocated: u64 = THREAD_LOCAL_REFS
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|stats| stats.deallocations[group.as_raw() as usize].load(Ordering::Relaxed))
+            .sum();
+        assert_eq!(deallocated, 7);
+    }
 
     #[test]
     fn exited_thread_storage_is_reused() {
