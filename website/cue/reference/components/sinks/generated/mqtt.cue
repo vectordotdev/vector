@@ -72,6 +72,17 @@ generated: components: sinks: mqtt: configuration: {
 		required:    false
 		type: uint: default: 1883
 	}
+	proxy_ca_file: {
+		description: """
+			CA certificate used to verify an `https://` proxy, in PEM or DER format.
+
+			Only used with `use_proxy`. When set, this is the only CA trusted for the proxy; when unset,
+			the proxy's certificate is verified against the system root certificates. The `tls`
+			settings apply to the broker only.
+			"""
+		required: false
+		type: string: examples: ["/path/to/proxy_ca.pem"]
+	}
 	quality_of_service: {
 		description: "Supported Quality of Service types for MQTT."
 		required:    false
@@ -98,6 +109,17 @@ generated: components: sinks: mqtt: configuration: {
 		description: "MQTT publish topic (templates allowed)"
 		required:    true
 		type: string: syntax: "template"
+	}
+	use_proxy: {
+		description: """
+			Connect to the broker through the configured `proxy`.
+
+			When enabled, the `proxy` settings (this sink's, the global ones, and the `HTTP_PROXY`,
+			`HTTPS_PROXY`, and `NO_PROXY` environment variables) apply as they do for the `http` sink.
+			Disabled by default, so existing sinks keep connecting directly.
+			"""
+		required: false
+		type: bool: default: false
 	}
 	user: {
 		description: "MQTT username."

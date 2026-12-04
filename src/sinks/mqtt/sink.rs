@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
 use rumqttc::{ConnectionError, EventLoop};
@@ -10,7 +12,11 @@ use super::{
     request_builder::{MqttEncoder, MqttRequestBuilder},
     service::MqttService,
 };
-use crate::{common::mqtt::MqttConnector, internal_events::MqttConnectionError, sinks::prelude::*};
+use crate::{
+    common::{backoff::ExponentialBackoff, mqtt::MqttConnector},
+    internal_events::MqttConnectionError,
+    sinks::prelude::*,
+};
 
 pub(super) struct MqttSink {
     transformer: Transformer,
@@ -126,14 +132,21 @@ async fn drive_event_loop(
         }
     }
 
+    // rumqttc reconnects on the next poll without any delay. Back off so an unreachable broker,
+    // or a proxy rejecting credentials, is not retried in a tight loop.
+    let mut backoff = ExponentialBackoff::default().max_delay(Duration::from_secs(30));
     loop {
         match connection.poll().await {
-            Ok(_) => {}
+            Ok(_) => backoff.reset(),
             Err(ConnectionError::RequestsDone) => return Ok(()),
             Err(error) => {
                 emit(MqttConnectionError { error });
                 if input_done.is_cancelled() {
                     return Ok(());
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(backoff.next().unwrap_or_default()) => {}
+                    () = input_done.cancelled() => {}
                 }
             }
         }
@@ -536,6 +549,28 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnects_back_off() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_client, connection) = client(listener.local_addr().unwrap().port(), 1);
+        let task = tokio::spawn(drive_event_loop(connection, CancellationToken::new()));
+        let mut attempts = 0;
+        let accepting = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                drop(listener.accept().await.unwrap());
+                attempts += 1;
+            }
+        })
+        .await;
+        assert!(accepting.is_err(), "the accept loop only ends on timeout");
+        task.abort();
+        // Without a delay, rumqttc reconnects hundreds of times per second.
+        assert!(
+            (1..=3).contains(&attempts),
+            "{attempts} connection attempts in 1s"
+        );
     }
 
     #[tokio::test]
