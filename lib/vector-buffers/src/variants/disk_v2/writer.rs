@@ -376,6 +376,9 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
         // If the given buffer is too large to be buffered at all, then bypass the internal buffer.
         if buf.len() >= self.buf.capacity() {
             self.inner.write_all(buf).await?;
+            // tokio's `File` writes on a background thread, so flush to make the bytes visible to
+            // the reader's file handle before the caller notifies it.
+            self.inner.flush().await?;
 
             let flush_result = flush_result.get_or_insert(FlushResult::default());
             flush_result.events_flushed += event_count as u64;
@@ -412,13 +415,18 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
         let result = self.inner.write_all(&self.buf[..]).await;
         self.unflushed_events = 0;
         self.buf.clear();
+        result?;
 
-        result.map(|()| {
-            Some(FlushResult {
-                events_flushed,
-                bytes_flushed,
-            })
-        })
+        // tokio's `File` runs writes on a background thread and only guarantees the bytes are
+        // visible to another file handle once flushed. Without this, the writer can notify the
+        // reader before the write lands, so the reader observes an empty file and re-parks,
+        // leaving the record stuck until the next write drains the in-flight one.
+        self.inner.flush().await?;
+
+        Ok(Some(FlushResult {
+            events_flushed,
+            bytes_flushed,
+        }))
     }
 
     /// Gets a reference to the underlying writer.
@@ -1925,9 +1933,9 @@ where
     #[instrument(skip(self), level = "debug")]
     async fn flush_inner(&mut self, force_full_flush: bool) -> io::Result<()> {
         // We always flush the `BufWriter` when this is called, but we don't always flush to disk or
-        // flush the ledger.  This is enough for readers on Linux since the file ends up in the page
-        // cache, as we don't do any O_DIRECT fanciness, and the new contents can be immediately
-        // read.
+        // flush the ledger.  Flushing the `BufWriter` also flushes the underlying file, which waits
+        // for any in-flight write to complete. After that, the bytes are in the page cache, as we
+        // don't do any O_DIRECT fanciness, so readers can immediately read the new contents.
         //
         // TODO: Windows has a page cache as well, and macOS _should_, but we should verify this
         // behavior works on those platforms as well.
@@ -2002,5 +2010,93 @@ where
 {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::Pin,
+        sync::{Arc, Mutex},
+        task::{Context, Poll},
+    };
+
+    use tokio::io::AsyncWrite;
+
+    use super::TrackingBufWriter;
+
+    /// Writer that mimics `tokio::fs::File`: `poll_write` accepts bytes into a pending buffer, but
+    /// they only become visible to a reader (the committed buffer) once `poll_flush` runs.
+    struct DeferredVisibilityWriter {
+        pending: Vec<u8>,
+        committed: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for DeferredVisibilityWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.pending.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let pending = std::mem::take(&mut self.pending);
+            self.committed.lock().expect("poisoned").extend(pending);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    // Regression test for https://github.com/vectordotdev/vector/issues/22946: a flushed record
+    // must be visible to the reader's file handle, otherwise the reader is notified, reads an empty
+    // file, and re-parks, leaving a single buffered event stuck until the next write.
+    #[tokio::test]
+    async fn flush_makes_record_visible_to_reader() {
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let writer = DeferredVisibilityWriter {
+            pending: Vec::new(),
+            committed: Arc::clone(&committed),
+        };
+        let mut buffered = TrackingBufWriter::with_capacity(256, writer);
+
+        // A small record is only buffered, so nothing is visible yet.
+        let record = b"stuck-event";
+        assert!(buffered.write(1, record).await.expect("write").is_none());
+        assert!(committed.lock().expect("poisoned").is_empty());
+
+        // After flushing, the bytes must be committed (readable), not left in-flight.
+        assert!(buffered.flush().await.expect("flush").is_some());
+        assert_eq!(committed.lock().expect("poisoned").as_slice(), record);
+    }
+
+    // A record at least as large as the internal buffer bypasses it and is written straight to the
+    // inner writer, so that path must flush too before the caller notifies the reader.
+    #[tokio::test]
+    async fn oversized_write_is_visible_to_reader() {
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let writer = DeferredVisibilityWriter {
+            pending: Vec::new(),
+            committed: Arc::clone(&committed),
+        };
+        let mut buffered = TrackingBufWriter::with_capacity(8, writer);
+
+        let record = b"larger-than-the-buffer";
+        let flush_result = buffered
+            .write(1, record)
+            .await
+            .expect("write")
+            .expect("oversized write reports a flush");
+        assert_eq!(flush_result.events_flushed, 1);
+        assert_eq!(flush_result.bytes_flushed, record.len() as u64);
+        assert_eq!(committed.lock().expect("poisoned").as_slice(), record);
     }
 }
