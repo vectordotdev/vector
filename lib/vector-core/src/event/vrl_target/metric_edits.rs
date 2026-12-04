@@ -35,7 +35,8 @@ pub struct MetricEdits {
     tags_deleted: bool,
     /// The tags that the program deleted one by one, such as with `del(.tags.host)`.
     deleted_tags: SmallVec<[KeyString; 2]>,
-    /// The field that holds a counter's or a gauge's value in the draft, once `.type` moved it.
+    /// The field that holds a counter's or a gauge's value in the draft, once `.type` moved it or
+    /// the program replaced the whole metric.
     value_field: Option<&'static str>,
     /// The metadata before the program first changed it.
     original_metadata: Option<EventMetadata>,
@@ -51,7 +52,7 @@ impl MetricEdits {
     /// The draft can't tell these apart from `.tags` disappearing because `compact` removed it once
     /// it was empty, and a tag that VRL doesn't show, such as a bare tag in `single` mode, isn't in
     /// the draft at all.
-    pub(super) fn record_deletion(&mut self, path: &OwnedValuePath) {
+    fn record_deletion(&mut self, path: &OwnedValuePath) {
         match path.segments.as_slice() {
             [OwnedSegment::Field(field)] if field.as_str() == "tags" => self.tags_deleted = true,
             [OwnedSegment::Field(field), OwnedSegment::Field(name)]
@@ -101,6 +102,49 @@ pub(super) fn field_view(metric: &Metric, field: &str, tag_mode: MetricTagMode) 
     }
 }
 
+/// Applies an assignment to the draft.
+pub(super) fn insert(
+    metric: &Metric,
+    draft: &mut Value,
+    edits: &mut MetricEdits,
+    tag_mode: MetricTagMode,
+    path: &OwnedValuePath,
+    value: Value,
+) {
+    touch(metric, draft, edits, tag_mode, path);
+    if path.is_root() {
+        *draft = value;
+        edits.value_field = held_value_field(metric, draft);
+        return;
+    }
+    draft.insert(path, value);
+    if matches!(path.segments.as_slice(), [OwnedSegment::Field(field)] if field.as_str() == "type")
+    {
+        follow_type_change(metric, draft, edits, tag_mode);
+    }
+}
+
+/// Applies a deletion to the draft, and returns the deleted value.
+pub(super) fn remove(
+    metric: &Metric,
+    draft: &mut Value,
+    edits: &mut MetricEdits,
+    tag_mode: MetricTagMode,
+    path: &OwnedValuePath,
+    compact: bool,
+) -> Option<Value> {
+    touch(metric, draft, edits, tag_mode, path);
+    edits.record_deletion(path);
+    if path.is_root() {
+        edits.value_field = None;
+        return Some(std::mem::replace(
+            draft,
+            Value::Object(ObjectMap::default()),
+        ));
+    }
+    draft.remove(path, compact)
+}
+
 /// Records that the program edits `path`, and makes sure that the draft holds the whole field.
 ///
 /// Before the program runs, the draft only holds the fields that the program reads, and only the
@@ -138,7 +182,7 @@ pub(super) fn touch(
 /// The value only moves when the type differs from the one whose field holds it. An invalid or
 /// deleted `.type` doesn't move it, so `.type = "invalid"` followed by `.type = "gauge"` on a gauge
 /// is no conversion. A value that the program already wrote under the new type is kept instead.
-pub(super) fn follow_type_change(
+fn follow_type_change(
     metric: &Metric,
     draft: &mut Value,
     edits: &mut MetricEdits,
@@ -180,6 +224,27 @@ pub(super) fn follow_type_change(
         && present(map.get(to)).is_none()
     {
         map.insert(to.into(), value);
+    }
+}
+
+/// Returns the field that holds a counter's or a gauge's value in a draft that replaced the whole
+/// metric, if only one of `counter` and `gauge` does.
+fn held_value_field(metric: &Metric, draft: &Value) -> Option<&'static str> {
+    if !matches!(
+        metric.value(),
+        MetricValue::Counter { .. } | MetricValue::Gauge { .. }
+    ) {
+        return None;
+    }
+    let holds = |field| {
+        draft
+            .as_object()
+            .is_some_and(|draft| present(draft.get(field)).is_some())
+    };
+    match (holds("counter"), holds("gauge")) {
+        (true, false) => Some("counter"),
+        (false, true) => Some("gauge"),
+        _ => None,
     }
 }
 

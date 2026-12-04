@@ -346,15 +346,7 @@ impl Target for VrlTarget {
                     tag_mode,
                     edits,
                 } => {
-                    metric_edits::touch(metric, draft, edits, *tag_mode, path);
-                    if path.is_root() {
-                        *draft = value;
-                    } else {
-                        draft.insert(path, value);
-                    }
-                    if is_metric_type_path(target_path) {
-                        metric_edits::follow_type_change(metric, draft, edits, *tag_mode);
-                    }
+                    metric_edits::insert(metric, draft, edits, *tag_mode, path, value);
                     Ok(())
                 }
             },
@@ -421,18 +413,14 @@ impl Target for VrlTarget {
                     value: draft,
                     tag_mode,
                     edits,
-                } => {
-                    metric_edits::touch(metric, draft, edits, *tag_mode, &target_path.path);
-                    edits.record_deletion(&target_path.path);
-                    if target_path.path.is_root() {
-                        Ok(Some(std::mem::replace(
-                            draft,
-                            Value::Object(ObjectMap::default()),
-                        )))
-                    } else {
-                        Ok(draft.remove(&target_path.path, compact))
-                    }
-                }
+                } => Ok(metric_edits::remove(
+                    metric,
+                    draft,
+                    edits,
+                    *tag_mode,
+                    &target_path.path,
+                    compact,
+                )),
             },
             PathPrefix::Metadata => {
                 self.save_original_metadata();
@@ -3329,6 +3317,16 @@ mod test {
                 r#".type = "counter"
                 .counter.value = 7
                 .type = "invalid"
+                .type = "gauge""#,
+                Ok(MetricValue::Gauge { value: 7.0 }),
+            ),
+            // After the whole metric is replaced, the value is wherever the new one holds it.
+            (
+                r#". = {"name": "m", "kind": "absolute", "type": "counter", "counter": {"value": 7}}"#,
+                Ok(MetricValue::Counter { value: 7.0 }),
+            ),
+            (
+                r#". = {"name": "m", "kind": "absolute", "type": "counter", "counter": {"value": 7}}
                 .type = "gauge""#,
                 Ok(MetricValue::Gauge { value: 7.0 }),
             ),
