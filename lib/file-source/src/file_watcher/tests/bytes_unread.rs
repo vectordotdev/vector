@@ -212,3 +212,54 @@ async fn test_bytes_unread_skipped_gzip_is_unknown() {
         assert_eq!(info.bytes_unread, None);
     }
 }
+
+/// A stored position past the end of a plain file can't belong to that file.
+#[tokio::test]
+async fn test_position_past_end_plain() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.log");
+    fs::write(&path, b"line1\nline2\n").unwrap(); // 12 bytes
+
+    for (position, past_end) in [
+        (0, false),
+        (6, false),
+        (12, false),
+        (13, true),
+        (390_000_000, true),
+    ] {
+        let fw = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Checkpoint(position),
+            None,
+            100_000,
+            Bytes::from_static(b"\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fw.position_past_end().await,
+            past_end,
+            "position {position}"
+        );
+    }
+}
+
+/// Gzipped files count positions in uncompressed bytes, so they are never compared
+/// with the size on disk.
+#[tokio::test]
+async fn test_position_past_end_gzip_is_never_past_end() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.gz");
+    write_gzip(&path).await;
+
+    let fw = FileWatcher::new(
+        path,
+        ReadFrom::Checkpoint(1_000_000),
+        None,
+        100_000,
+        Bytes::from_static(b"\n"),
+    )
+    .await
+    .unwrap();
+    assert!(!fw.position_past_end().await);
+}
