@@ -441,7 +441,6 @@ enum_dispatch = { version = "0.3.13", default-features = false }
 evmap = { version = "10.0.2", default-features = false, optional = true }
 evmap-derive = { version = "0.2.0", default-features = false, optional = true }
 exitcode.workspace = true
-fixed_decimal = { workspace = true, optional = true }
 flate2.workspace = true
 futures-util.workspace = true
 glob.workspace = true
@@ -788,7 +787,7 @@ sources-aws_ecs_metrics = ["sources-utils-http-client"]
 sources-aws_kinesis_firehose = ["dep:base64", "sources-http_server", "sources-utils-http-encoding"]
 sources-aws_s3 = ["aws-core", "dep:aws-sdk-sqs", "dep:aws-sdk-s3", "dep:async-compression", "sources-aws_sqs", "tokio-util/io"]
 sources-aws_sqs = ["aws-core", "dep:aws-sdk-sqs"]
-sources-datadog_agent = ["sources-utils-http-encoding", "dep:base64", "dep:datadog-proto", "dep:fixed_decimal", "dep:prost"]
+sources-datadog_agent = ["sources-utils-http-encoding", "dep:datadog-proto", "datadog-proto/vector-events", "dep:prost"]
 sources-demo_logs = ["dep:fakedata"]
 sources-dnstap = ["sources-utils-net-tcp", "dep:base64", "dep:dnsmsg-parser", "dep:dnstap-parser", "protobuf-build", "dep:prost", "vector-vrl-functions/dnstap"]
 sources-docker_logs = ["docker"]
@@ -1003,7 +1002,7 @@ sinks-databricks_zerobus = ["dep:databricks-zerobus-ingest-sdk", "codecs-arrow",
 sinks-datadog_events = []
 sinks-datadog_logs = []
 sinks-datadog_metrics = ["dep:datadog-proto", "dep:prost", "dep:prost-reflect", "dep:datadog-agent-metrics-v3", "dep:protobuf"]
-sinks-datadog_traces = ["protobuf-build", "dep:datadog-proto", "dep:prost", "dep:rmpv", "dep:rmp-serde", "dep:serde_bytes"]
+sinks-datadog_traces = ["protobuf-build", "dep:datadog-proto", "datadog-proto/vector-events", "dep:prost", "dep:rmpv", "dep:rmp-serde", "dep:serde_bytes"]
 sinks-doris = ["sqlx/mysql"]
 sinks-elasticsearch = ["transforms-metric_to_log"]
 sinks-file = ["dep:async-compression"]

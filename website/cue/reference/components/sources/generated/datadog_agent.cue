@@ -97,6 +97,35 @@ generated: components: sources: datadog_agent: configuration: {
 		required: false
 		type:     _schemaDefinitions["derived::codecs::decoding::FramingConfig::2a4f9b813a8f495175f80ccf"]
 	}
+	idx_traces_layout: {
+		description: """
+			The event layout used for traces received in the Datadog indexed (`idx`) format.
+
+			`legacy` converts idx traces into the same events as the legacy trace format.
+			`native` keeps idx types, such as bools and arrays, and marks the events so the
+			`datadog_traces` sink can send them back as indexed payloads. An unset tag becomes
+			an empty string, and an unset span attribute is omitted. Legacy tracer payloads
+			are unaffected.
+			"""
+		required: false
+		type: string: {
+			default: "legacy"
+			enum: {
+				legacy: """
+					The legacy Datadog trace event shape.
+
+					Indexed traces are converted into the same events as the legacy trace format.
+					"""
+				native: """
+					The idx-native event shape.
+
+					Bools, numbers, arrays, and key-value lists keep their types. An unset tag becomes
+					an empty string, and an unset span attribute is omitted. The `datadog_traces`
+					sink sends these events as indexed payloads.
+					"""
+			}
+		}
+	}
 	keepalive: {
 		description: "Configuration of HTTP server keepalive parameters."
 		required:    false
@@ -111,9 +140,9 @@ generated: components: sources: datadog_agent: configuration: {
 			request body. A string is stored once and referenced from any number of spans, and each
 			reference becomes its own copy. Numbers, booleans, and ids that become tag strings or list
 			elements also take more bytes than they did on the wire: the double `5e-324` is an 8-byte
-			value in a payload but a 326-byte tag. This limit counts the bytes of all of these copies and
-			conversions. Requests that would exceed it are rejected with an HTTP 422 Unprocessable
-			Entity response as soon as the conversion reaches the limit.
+			value in a payload but a 326-byte tag. This limit counts the bytes of the converted events
+			and of the intermediate values built while converting them.
+			Requests that would exceed it are rejected with an HTTP 422 Unprocessable Entity response.
 			"""
 		required: false
 		type: uint: {

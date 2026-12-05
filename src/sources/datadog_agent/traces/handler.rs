@@ -16,7 +16,7 @@ use warp::{Filter, Rejection, Reply, filters::BoxedFilter, path, path::FullPath,
 
 use super::{
     super::{ApiKeyQueryParams, DatadogAgentSource, RequestHandler, TRACES, ddtrace_proto},
-    idx::{ExpansionBudget, IdxConversionError, convert_idx_tracer_payload},
+    idx::{ExpansionBudget, IdxConversionError, convert_idx_tracer_payload_with_layout},
 };
 use crate::{
     common::{datadog::encode_u64_id_hex, http::ErrorMessage},
@@ -126,7 +126,7 @@ fn handle_dd_trace_payload(
     let has_idx_payloads = !decoded_payload.idx_tracer_payloads.is_empty();
     let budget = ExpansionBudget::new(source.max_trace_expansion_bytes);
     for payload in decoded_payload.idx_tracer_payloads {
-        match convert_idx_tracer_payload(payload, &budget) {
+        match convert_idx_tracer_payload_with_layout(payload, &budget, source.idx_traces_layout) {
             Ok(events) => trace_events.extend(events),
             Err(error) => {
                 match &error {
@@ -192,7 +192,14 @@ fn enrich_trace_event(
         &source.log_schema_source_type_key,
         Value::from_static_str("datadog_agent"),
     );
-    trace_event.insert(event_path!("payload_version"), "v2".to_string());
+    let payload_version = match trace_event.metadata().trace_layout() {
+        Some(TraceLayout::DatadogIdx) => "idx",
+        _ => "v2",
+    };
+    trace_event.insert(
+        event_path!("payload_version"),
+        Value::from_static_str(payload_version),
+    );
     trace_event.insert(&source.log_schema_host_key, fields.hostname.to_owned());
     trace_event.insert(event_path!("env"), fields.env.to_owned());
     trace_event.insert(

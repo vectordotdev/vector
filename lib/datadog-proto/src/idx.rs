@@ -78,6 +78,15 @@ pub fn split_trace_id(trace_id: &[u8]) -> (u64, u64) {
     (u64::from_be_bytes(high), u64::from_be_bytes(low))
 }
 
+/// Encode a Datadog 64-bit identifier as 16 lowercase hexadecimal characters.
+///
+/// Vector's integer `Value` is `i64`, so casting a Datadog `uint64` ID would wrap any value
+/// above `i64::MAX`. A fixed-width hex string preserves the full unsigned range.
+#[must_use]
+pub fn encode_u64_id_hex(id: u64) -> String {
+    format!("{id:016x}")
+}
+
 /// Joins the high and low halves of a trace ID into a 16-byte big-endian ID.
 #[must_use]
 pub fn join_trace_id(high: u64, low: u64) -> [u8; 16] {

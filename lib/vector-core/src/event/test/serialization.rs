@@ -144,10 +144,9 @@ mod histogram_sum {
     }
 }
 
-#[test]
-fn disk_buffer_preserves_trace_layout_metadata() {
+fn assert_disk_buffer_preserves_trace_layout(layout: TraceLayout) {
     let mut trace = TraceEvent::default();
-    trace.metadata_mut().set_trace_layout(TraceLayout::Datadog);
+    trace.metadata_mut().set_trace_layout(layout);
     let expected = EventArray::from(Event::Trace(trace));
 
     let mut buffer = BytesMut::with_capacity(64);
@@ -157,31 +156,22 @@ fn disk_buffer_preserves_trace_layout_metadata() {
     let EventArray::Traces(traces) = actual else {
         panic!("expected a traces array");
     };
-    assert_eq!(
-        traces[0].metadata().trace_layout(),
-        Some(TraceLayout::Datadog)
-    );
+    assert_eq!(traces[0].metadata().trace_layout(), Some(layout));
+}
+
+#[test]
+fn disk_buffer_preserves_trace_layout_metadata() {
+    assert_disk_buffer_preserves_trace_layout(TraceLayout::Datadog);
+}
+
+#[test]
+fn disk_buffer_preserves_datadog_idx_trace_layout() {
+    assert_disk_buffer_preserves_trace_layout(TraceLayout::DatadogIdx);
 }
 
 #[test]
 fn disk_buffer_preserves_unrecognized_trace_layout() {
-    let mut trace = TraceEvent::default();
-    trace
-        .metadata_mut()
-        .set_trace_layout(TraceLayout::Unrecognized(99));
-    let expected = EventArray::from(Event::Trace(trace));
-
-    let mut buffer = BytesMut::with_capacity(64);
-    encode_value(expected, &mut buffer);
-    let actual = decode_value::<EventArray, _>(buffer);
-
-    let EventArray::Traces(traces) = actual else {
-        panic!("expected a traces array");
-    };
-    assert_eq!(
-        traces[0].metadata().trace_layout(),
-        Some(TraceLayout::Unrecognized(99))
-    );
+    assert_disk_buffer_preserves_trace_layout(TraceLayout::Unrecognized(99));
 }
 
 #[test]
