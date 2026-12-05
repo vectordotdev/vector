@@ -370,6 +370,9 @@ impl FileWatcher {
     /// Moves a plain file's reader to `read_from` on the file that is already open. Opening
     /// the path again could open a different file if the path was replaced in the meantime.
     /// Other readers keep their position: their offsets count uncompressed bytes or nothing.
+    ///
+    /// # Errors
+    /// Returns an error if seeking in the already-open file fails.
     pub async fn reset_position(&mut self, read_from: ReadFrom) -> io::Result<()> {
         if let FileReader::Plain(reader) = &mut self.reader {
             let target = match read_from {
