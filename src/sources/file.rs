@@ -1948,7 +1948,7 @@ mod tests {
             vec!["shared first line", "new line"]
         );
 
-        // The stale checkpoint was replaced, so a restart resumes right after "new line".
+        // The new file's position was saved, so a restart resumes right after "new line".
         let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
             sleep_500_millis().await;
             writeln!(&mut file, "newest line").unwrap();
@@ -1997,6 +1997,128 @@ mod tests {
         let new_file_lines = lines.split_off(101);
         assert_eq!(lines.len(), 101);
         assert_eq!(new_file_lines, vec!["shared first line", "new line"]);
+    }
+
+    /// Files with the same checksum fingerprint share one checkpoint, and startup keeps only
+    /// the newest of them. An older, shorter one must not reset the checkpoint the newer
+    /// file resumes from, or the newer file is read again on every restart.
+    #[tokio::test]
+    async fn file_checkpoint_kept_for_newer_file_with_same_fingerprint() {
+        let dir = tempdir().unwrap();
+        {
+            let mut older = File::create(dir.path().join("a_older")).unwrap();
+            writeln!(&mut older, "shared first line").unwrap();
+            older.flush().unwrap();
+        }
+        // Startup handles files in creation order, so create the newer file a little later.
+        sleep(Duration::from_millis(50)).await;
+        let mut newer = File::create(dir.path().join("b_newer")).unwrap();
+        writeln!(&mut newer, "shared first line").unwrap();
+        for i in 0..100 {
+            writeln!(&mut newer, "line {i}").unwrap();
+        }
+        newer.flush().unwrap();
+
+        // The first run sees only the newer file and leaves its checkpoint at the end.
+        let config = file::FileConfig {
+            include: vec![dir.path().join("b_newer")],
+            ..test_default_file_config(&dir)
+        };
+        let received = run_file_source(
+            &config,
+            NoAcks,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(received.len(), 101);
+
+        // After a restart that also sees the older file, the newer one resumes where it stopped.
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            ..test_default_file_config(&dir)
+        };
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
+            sleep_500_millis().await;
+            writeln!(&mut newer, "newest line").unwrap();
+            newer.flush().unwrap();
+            sleep_500_millis().await;
+        })
+        .await;
+        assert_eq!(extract_messages_string(received), vec!["newest line"]);
+    }
+
+    /// A gzipped file can't resume from any checkpoint, so a discarded checkpoint must not be
+    /// replaced by a fresh one before the file's first acknowledgement. Otherwise a restart
+    /// skips the whole file.
+    #[cfg(unix)] // `MetadataExt` provides the device and inode numbers.
+    #[tokio::test]
+    async fn file_discarded_gzip_checkpoint_is_not_replaced_before_ack() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            fingerprint: FingerprintConfig::DevInode,
+            ..test_default_file_config(&dir)
+        };
+        let path = dir.path().join("file.gz");
+        fs::copy("tests/data/gzipped.log", &path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+
+        if vector_lib::file_source::file_server::file_created_time(&path)
+            .await
+            .is_none()
+        {
+            // Without creation times the creation-time check is skipped, so there is nothing
+            // to test.
+            return;
+        }
+
+        // A checkpoint for this device and inode, saved long before the file existed, stands
+        // in for a deleted gzipped file whose inode this one reused.
+        let stale = serde_json::json!({
+            "version": "1",
+            "checkpoints": [{
+                "fingerprint": { "dev_inode": [metadata.dev(), metadata.ino()] },
+                "position": 0,
+                "modified": "2000-01-01T00:00:00Z"
+            }]
+        });
+        let checkpoints_path = config.data_dir.as_ref().unwrap().join("checkpoints.json");
+        fs::write(checkpoints_path, stale.to_string()).unwrap();
+
+        let expected = [
+            "this is a simple file",
+            "i have been compressed",
+            "in order to make me smaller",
+            "but you can still read me",
+            "hooray",
+        ];
+
+        // The first run reads the file, but `Unfinalized` rejects every event, so no position
+        // is saved.
+        let received = run_file_source(
+            &config,
+            Unfinalized,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(extract_messages_string(received), expected);
+
+        // After a restart the whole file is read again instead of being skipped.
+        let received = run_file_source(
+            &config,
+            Acks,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(extract_messages_string(received), expected);
     }
 
     #[tokio::test]

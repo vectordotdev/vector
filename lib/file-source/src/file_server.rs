@@ -24,7 +24,7 @@ use tokio::{
 };
 
 use tokio_util::task::JoinMap;
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     file_watcher::{FileWatcher, RawLineResult},
@@ -491,7 +491,6 @@ where
                 .get(file_id)
                 .map_or(fallback, ReadFrom::Checkpoint)
         };
-        let mut discarded_checkpoint = false;
 
         // A stored checkpoint can belong to an earlier file with the same fingerprint, such as
         // a deleted file whose inode number the filesystem gave to this one. Resuming from it
@@ -506,7 +505,6 @@ where
                 CHECKPOINT_OLDER_THAN_FILE,
             );
             read_from = fallback;
-            discarded_checkpoint = true;
         }
 
         let mut watcher = match self.open_watcher(path.clone(), read_from).await {
@@ -527,20 +525,19 @@ where
                 CHECKPOINT_PAST_END_OF_FILE,
             );
             read_from = fallback;
-            discarded_checkpoint = true;
-            watcher = match self.open_watcher(path.clone(), read_from).await {
-                Ok(watcher) => watcher,
-                Err(error) => {
-                    self.emitter.emit_file_watch_error(&path, error);
-                    return;
-                }
-            };
+            // Rewind the file that is already open. Opening the path again could open a
+            // different file if the path was replaced in the meantime.
+            if let Err(error) = watcher.reset_position(read_from).await {
+                self.emitter.emit_file_watch_error(&path, error);
+                return;
+            }
         }
 
-        if discarded_checkpoint {
-            // Replace the stale position right away, so a restart can't resume from it.
-            checkpoints.update(file_id, watcher.get_file_position());
-        }
+        // A discarded checkpoint stays in place on purpose. The file's first saved position
+        // replaces it, and if Vector restarts before then, the checks above discard it again.
+        // Writing a position here would reset a checkpoint that a newer file with the same
+        // fingerprint resumes from, and would make a restart skip a gzipped file entirely.
+        //
         // Watching this fingerprint again cancels any pending expiry of its checkpoint.
         checkpoints.set_alive(file_id);
 
@@ -569,6 +566,35 @@ where
     }
 }
 
+/// Returns when the file at `path` was created, or `None` where that isn't known.
+///
+/// On Linux this calls `statx` directly. Rust's standard library only does that on glibc
+/// builds, so `Metadata::created()` always fails on musl builds such as the `-alpine` images.
+#[cfg(target_os = "linux")]
+pub async fn file_created_time(path: &Path) -> Option<DateTime<Utc>> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        // Old kernels and some sandboxes refuse `statx`: treat that as unknown.
+        let stat = statx(CWD, path.as_path(), AtFlags::empty(), StatxFlags::BTIME).ok()?;
+        // The filesystem may not record creation times, as with some network filesystems
+        if stat.stx_mask & StatxFlags::BTIME.bits() == 0 {
+            return None;
+        }
+        DateTime::from_timestamp(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Elsewhere, the standard library's creation time is used where the platform has one
+#[cfg(not(target_os = "linux"))]
+pub async fn file_created_time(path: &Path) -> Option<DateTime<Utc>> {
+    let metadata = fs::metadata(path).await.ok()?;
+    metadata.created().ok().map(DateTime::<Utc>::from)
+}
+
 /// Returns `true` when the stored checkpoint for a `device_and_inode` fingerprint was last
 /// saved before the file at `path` was created.
 ///
@@ -586,13 +612,25 @@ async fn checkpoint_predates_file(
     else {
         return false;
     };
-    let Ok(created) = fs::metadata(path)
-        .await
-        .and_then(|metadata| metadata.created())
-    else {
+    let Some(created) = file_created_time(path).await else {
+        // A file can disappear between being found and being checked. Only a file that is
+        // still there shows that creation times are unavailable.
+        if fs::try_exists(path).await.unwrap_or(false) {
+            warn_creation_time_unavailable(path);
+        }
         return false;
     };
-    checkpoint_modified < DateTime::<Utc>::from(created)
+    checkpoint_modified < created
+}
+
+fn warn_creation_time_unavailable(path: &Path) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        warn!(
+            message = "File creation times are not available, so stored checkpoints are only checked against the file size.",
+            file = %path.display(),
+        );
+    });
 }
 
 async fn checkpoint_writer(
@@ -719,11 +757,12 @@ pub struct Line {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, Utc};
     use std::time::Duration;
 
     use file_source_common::{CheckpointsView, FileFingerprint};
 
-    use super::checkpoint_predates_file;
+    use super::{checkpoint_predates_file, file_created_time};
 
     #[tokio::test]
     async fn checkpoint_predates_file_checks_device_and_inode_only() {
@@ -740,8 +779,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         std::fs::write(&path, b"line\n").unwrap();
 
-        if std::fs::metadata(&path).unwrap().created().is_err() {
-            // No creation time on this filesystem, so the check never fires.
+        if file_created_time(&path).await.is_none() {
+            // This filesystem doesn't record creation times, so the check never fires.
             assert!(!checkpoint_predates_file(&path, inode, &checkpoints).await);
             return;
         }
@@ -766,5 +805,49 @@ mod tests {
         checkpoints.update(inode, 100);
         let missing = dir.path().join("missing.log");
         assert!(!checkpoint_predates_file(&missing, inode, &checkpoints).await);
+    }
+
+    /// On linux builds this calls `statx` itself so this runs on musl builds as well, where
+    /// `Metadata::created()` always fails.
+    #[tokio::test]
+    async fn file_created_time_is_the_new_files_birth_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.log");
+
+        // File timestamps come from a coarse clock, so allow a second either side.
+        let before = Utc::now() - chrono::Duration::seconds(1);
+        std::fs::write(&path, b"line\n").unwrap();
+        let after = Utc::now() + chrono::Duration::seconds(1);
+
+        let Some(created) = file_created_time(&path).await else {
+            eprintln!(
+                "Skipped: {} doesn't record creation time.",
+                dir.path().display()
+            );
+            return;
+        };
+        assert!(
+            (before..=after).contains(&created),
+            "{created} is not between {before} and {after}"
+        );
+    }
+
+    /// Wherever the standard library knows the creation time (glibc builds, macOS, windows),
+    /// the helper must agree with it to the nanosecond.
+    #[tokio::test]
+    async fn file_created_time_matches_std_where_std_knows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.log");
+        std::fs::write(&path, b"line\n").unwrap();
+
+        let Ok(std_created) = std::fs::metadata(&path).unwrap().created() else {
+            // On musl builds or filesystems without creation times, there is nothing to compare with.
+            // The test above covers those.
+            return;
+        };
+        assert_eq!(
+            file_created_time(&path).await,
+            Some(DateTime::<Utc>::from(std_created))
+        );
     }
 }
