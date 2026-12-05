@@ -29,8 +29,8 @@ use vector_lib::{
     configurable::configurable_component,
     internal_event::{ByteSize, BytesReceived, InternalEventHandle as _, Protocol, Registered},
     lookup::{
-        OwnedValuePath, PathPrefix, lookup_v2::OptionalValuePath, metadata_path, owned_value_path,
-        path,
+        OwnedTargetPath, OwnedValuePath, PathPrefix, lookup_v2::OptionalValuePath, metadata_path,
+        owned_value_path, path,
     },
 };
 use vrl::{
@@ -1224,6 +1224,16 @@ impl ContainerLogInfo {
         let log = if auto_partial_merge {
             // Partial event events merging logic.
 
+            // Depending on the log namespace the actual contents of the log "message" will be
+            // found in either the root of the event, or at the globally configured "message_key".
+            let message_path = || match log_namespace {
+                LogNamespace::Vector => OwnedTargetPath::event_root(),
+                LogNamespace::Legacy => log_schema()
+                    .message_key_target_path()
+                    .expect("global log_schema.message_key to be valid path")
+                    .clone(),
+            };
+
             // If event is partial, stash it and return `None`.
             if is_partial {
                 // If we already have a partial event merge state, the current
@@ -1231,22 +1241,7 @@ impl ContainerLogInfo {
                 // Otherwise, create a new partial event merge state with the
                 // current message being the initial one.
                 if let Some(partial_event_merge_state) = partial_event_merge_state {
-                    // Depending on the log namespace the actual contents of the log "message" will be
-                    // found in either the root of the event ("."), or at the globally configured "message_key".
-                    match log_namespace {
-                        LogNamespace::Vector => {
-                            partial_event_merge_state.merge_in_next_event(log, &["."]);
-                        }
-                        LogNamespace::Legacy => {
-                            partial_event_merge_state.merge_in_next_event(
-                                log,
-                                &[log_schema()
-                                    .message_key()
-                                    .expect("global log_schema.message_key to be valid path")
-                                    .to_string()],
-                            );
-                        }
-                    }
+                    partial_event_merge_state.merge_in_next_event(log, &[message_path()]);
                 } else {
                     *partial_event_merge_state = Some(LogEventMergeState::new(log));
                 }
@@ -1258,20 +1253,9 @@ impl ContainerLogInfo {
             // would give us a merged event we can return.
             // Otherwise it's just a regular event that we return as-is.
             match partial_event_merge_state.take() {
-                // Depending on the log namespace the actual contents of the log "message" will be
-                // found in either the root of the event ("."), or at the globally configured "message_key".
-                Some(partial_event_merge_state) => match log_namespace {
-                    LogNamespace::Vector => {
-                        partial_event_merge_state.merge_in_final_event(log, &["."])
-                    }
-                    LogNamespace::Legacy => partial_event_merge_state.merge_in_final_event(
-                        log,
-                        &[log_schema()
-                            .message_key()
-                            .expect("global log_schema.message_key to be valid path")
-                            .to_string()],
-                    ),
-                },
+                Some(partial_event_merge_state) => {
+                    partial_event_merge_state.merge_in_final_event(log, &[message_path()])
+                }
                 None => log,
             }
         } else {
