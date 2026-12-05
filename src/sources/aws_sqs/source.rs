@@ -640,6 +640,76 @@ mod tests {
         assert_eq!(calls(&server, "DeleteMessageBatch").await.len(), 1);
     }
 
+    #[tokio::test]
+    async fn short_window_retries_preserve_successful_entries_in_partial_batches() {
+        let server = queue(json!({})).await;
+        let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        Mock::given(header(
+            "x-amz-target",
+            "AmazonSQS.ChangeMessageVisibilityBatch",
+        ))
+        .respond_with(move |_: &Request| {
+            attempts.send(tokio::time::Instant::now()).unwrap();
+            // Receipt 0 is extended when SQS processes the request, before the
+            // response arrives. Receipt 1 keeps the batch-wide deadline stale.
+            ResponseTemplate::new(200)
+                .set_body_json(json!({
+                    "Successful": [{"Id": "0"}],
+                    "Failed": [{"Id": "1", "Code": "RequestThrottled", "SenderFault": false}]
+                }))
+                .set_delay(Duration::from_millis(50))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+        let (out, mut receiver) = SourceSender::new_test();
+        let (stop, shutdown, done) = ShutdownSignal::new_wired();
+        let mut cx = SourceContext::new_test(out, None);
+        cx.shutdown = shutdown;
+        cx.acknowledgements = true;
+        let task = tokio::spawn(renewal_config(&server).build(cx).await.unwrap());
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            events.push(
+                tokio::time::timeout(Duration::from_secs(5), receiver.next())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        stop.cancel();
+        let requests = tokio::time::timeout(Duration::from_secs(5), async {
+            let first = observed.recv().await.unwrap();
+            let mut requests = vec![first];
+            loop {
+                let at = observed.recv().await.unwrap();
+                requests.push(at);
+                // Continue well past the original one-second batch deadline.
+                if at - first >= Duration::from_secs(2) {
+                    break requests;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(calls(&server, "DeleteMessageBatch").await.is_empty());
+        for event in events {
+            event.metadata().update_status(EventStatus::Delivered);
+        }
+        tokio::time::timeout(Duration::from_secs(2), done)
+            .await
+            .unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(calls(&server, "DeleteMessageBatch").await.len(), 1);
+        for pair in requests.windows(2) {
+            assert!(
+                pair[1] - pair[0] < Duration::from_secs(1),
+                "the successfully renewed receipt expired between attempts: {:?}",
+                pair[1] - pair[0]
+            );
+        }
+    }
+
     #[test]
     fn test_get_timestamp() {
         let attributes = HashMap::from([(

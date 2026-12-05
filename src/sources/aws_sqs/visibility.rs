@@ -138,8 +138,8 @@ where
             let delay = if remaining > MIN_RETRY_DELAY {
                 (remaining / 4).clamp(MIN_RETRY_DELAY, MAX_RETRY_DELAY)
             } else {
-                // Avoid a tight retry loop once the confirmed lease is exhausted.
-                MAX_RETRY_DELAY
+                // Keep retries bounded without outwaiting short visibility windows.
+                MAX_RETRY_DELAY.min(window / 4)
             };
             next = now + delay;
         }
@@ -274,6 +274,47 @@ mod tests {
         assert!(retried_at < failed_at + Duration::from_secs(15));
         let (_, normal_at) = observed.recv().await.unwrap();
         assert_eq!(normal_at - retried_at, Duration::from_secs(15));
+        drop(guard);
+    }
+
+    #[rstest::rstest]
+    #[case::immediate_failure(Some(Duration::ZERO))]
+    #[case::delayed_failure(Some(Duration::from_millis(50)))]
+    #[case::request_timeout(None)]
+    #[tokio::test(start_paused = true)]
+    async fn short_window_retries_after_a_long_poll(#[case] fail_after: Option<Duration>) {
+        let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        // A message arrives at the end of a long poll. The conservative receive
+        // timestamp predates its actual one-second visibility lease.
+        let arrived_at = Instant::now();
+        let mut first = true;
+        let guard = VisibilityRenewal(tokio::spawn(renew_until_finalized(
+            1,
+            arrived_at - Duration::from_secs(20),
+            move |_| {
+                attempts.send(Instant::now()).unwrap();
+                let fail = std::mem::take(&mut first);
+                async move {
+                    if fail {
+                        if let Some(delay) = fail_after {
+                            tokio::time::sleep(delay).await;
+                            false
+                        } else {
+                            std::future::pending().await
+                        }
+                    } else {
+                        true
+                    }
+                }
+            },
+        )));
+        let first_at = observed.recv().await.unwrap();
+        let retry_at = observed.recv().await.unwrap();
+        assert_eq!(first_at, arrived_at);
+        assert!(retry_at > first_at);
+        assert!(retry_at < arrived_at + Duration::from_secs(1));
+        let normal_at = observed.recv().await.unwrap();
+        assert_eq!(normal_at - retry_at, Duration::from_millis(500));
         drop(guard);
     }
 
