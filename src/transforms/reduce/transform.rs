@@ -42,7 +42,7 @@ fn is_covered_by_strategy(
 ) -> bool {
     let mut current = OwnedTargetPath::event_root();
     for component in &path.path.segments {
-        current = current.with_field_appended(&component.to_string());
+        current.path.push_segment(component.clone());
         if strategies.contains_key(&current) {
             return true;
         }
@@ -98,21 +98,9 @@ impl ReduceState {
                     continue;
                 }
 
-                let maybe_strategy = strategies.get(&parsed_path);
                 match self.fields.entry(parsed_path) {
                     Entry::Vacant(entry) => {
-                        if let Some(strategy) = maybe_strategy {
-                            match get_value_merger(value.clone(), strategy) {
-                                Ok(m) => {
-                                    entry.insert(m);
-                                }
-                                Err(error) => {
-                                    warn!(message = "Failed to merge value.", %error);
-                                }
-                            }
-                        } else {
-                            entry.insert(value.clone().into());
-                        }
+                        entry.insert(value.clone().into());
                     }
                     Entry::Occupied(mut entry) => {
                         if let Err(error) = entry.get_mut().add(value.clone()) {
@@ -145,7 +133,7 @@ pub struct Reduce {
     expire_after: Duration,
     flush_period: Duration,
     end_every_period: Option<Duration>,
-    group_by: Vec<String>,
+    group_by: Vec<OwnedTargetPath>,
     merge_strategies: IndexMap<OwnedTargetPath, MergeStrategy>,
     merge_states: HashMap<Discriminant, ReduceState>,
     ends_when: Option<Condition>,
@@ -196,7 +184,11 @@ impl Reduce {
             .as_ref()
             .map(|c| c.build(enrichment_tables, metrics_storage))
             .transpose()?;
-        let group_by = config.group_by.clone().into_iter().collect();
+        let group_by = config
+            .group_by
+            .iter()
+            .filter_map(|field| parse_target_path(field).ok())
+            .collect();
         let max_events = config.max_events.map(std::convert::Into::into);
 
         validate_merge_strategies(&config.merge_strategies)?;
@@ -944,6 +936,19 @@ mod test {
             error.to_string(),
             "Merge strategies with indexes are currently not supported. Path: `nested.msg[0]`"
         );
+    }
+
+    #[test]
+    fn quoted_field_strategy_applies_once() {
+        let path = parse_target_path("\"a-b\"").unwrap();
+        let strategies = IndexMap::from([(path.clone(), MergeStrategy::Sum)]);
+        let mut state = ReduceState::new();
+        for value in [1, 2] {
+            let mut event = LogEvent::default();
+            event.insert(&path, value);
+            state.add_event(&event, &strategies);
+        }
+        assert_eq!(state.flush().get(&path), Some(&Value::from(3)));
     }
 
     #[tokio::test]

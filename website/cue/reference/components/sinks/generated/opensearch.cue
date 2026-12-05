@@ -113,9 +113,20 @@ generated: components: sinks: opensearch: configuration: {
 		type: bool: default: false
 	}
 	data_stream: {
-		description: "Elasticsearch data stream mode configuration."
-		required:    false
-		type:        _schemaDefinitions["core::option::Option<vector::sinks::elasticsearch::config::DataStreamConfig>"]
+		description: """
+			Elasticsearch data stream mode configuration.
+
+			Template confinement checks each component separately. If a component references event fields
+			but has no literal prefix, the complete `<type>-<dataset>-<namespace>` name must provide one.
+			For example, `type: logs`, `dataset: system`, and `namespace: "{{ service }}"` use `logs-system-`
+			as the fallback boundary, including for auto-routed destinations. Existing component prefixes
+			remain enforced. Configurations that do not need this fallback retain their existing routing
+			behavior; static component values are fallbacks for auto-routing, not destination restrictions.
+			Names without a usable confinement prefix require
+			`dangerously_allow_unconfined_template_resolution: true`.
+			"""
+		required: false
+		type:     _schemaDefinitions["core::option::Option<vector::sinks::elasticsearch::config::DataStreamConfig>"]
 	}
 	distribution: {
 		description: "Options for determining the health of an endpoint."
@@ -150,8 +161,8 @@ generated: components: sinks: opensearch: configuration: {
 
 			Exactly one of `endpoint` or `endpoints` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoint", "endpoints"]
+		required:              false
+		required_one_of:       ["endpoint", "endpoints"]
 		required_one_of_group: "endpoint"
 		type: string: {}
 	}
@@ -170,12 +181,16 @@ generated: components: sinks: opensearch: configuration: {
 
 			Exactly one of `endpoint` or `endpoints` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoint", "endpoints"]
+		required:              false
+		required_one_of:       ["endpoint", "endpoints"]
 		required_one_of_group: "endpoint"
 		type: array: {
 			default: []
-			items: type: string: examples: ["http://10.24.32.122:9000", "https://example.com", "https://user:password@example.com"]
+			items: type: string: examples: [
+				"http://10.24.32.122:9000",
+				"https://example.com",
+				"https://user:password@example.com",
+			]
 		}
 	}
 	id_key: {

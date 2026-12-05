@@ -24,7 +24,7 @@ generated: components: transforms: aggregate: configuration: {
 					"""
 				required: false
 				type: uint: {
-					default: 0
+					default:  0
 					examples: [0, 5000, 30000]
 				}
 			}
@@ -48,17 +48,17 @@ generated: components: transforms: aggregate: configuration: {
 				type: object: options: {
 					metric_types: {
 						description: """
-																Metric types that may be forwarded.
+							Metric types that may be forwarded.
 
-																When set, a late event is forwarded only if its type is listed and it is incremental; all
-																other late events are dropped and counted via `component_discarded_events_total`.
-																Requiring incremental events keeps late absolute counters and histograms from resetting
-																the baseline of sinks that convert absolute metrics to deltas. The rule applies to every
-																type, so absolute gauges are dropped too; gauges are usually absolute, so listing `gauge`
-																rarely forwards anything. When unset, every late event is forwarded.
+							When set, a late event is forwarded only if its type is listed and it is incremental; all
+							other late events are dropped and counted via `component_discarded_events_total`.
+							Requiring incremental events keeps late absolute counters and histograms from resetting
+							the baseline of sinks that convert absolute metrics to deltas. The rule applies to every
+							type, so absolute gauges are dropped too; gauges are usually absolute, so listing `gauge`
+							rarely forwards anything. When unset, every late event is forwarded.
 
-																Only valid when `strategy` is `forward`.
-																"""
+							Only valid when `strategy` is `forward`.
+							"""
 						required: false
 						type: array: items: type: string: {
 							enum: {
@@ -98,7 +98,7 @@ generated: components: transforms: aggregate: configuration: {
 					"""
 				required: false
 				type: uint: {
-					default: 10000
+					default:  10000
 					examples: [0, 60000, 300000]
 				}
 			}
@@ -126,7 +126,7 @@ generated: components: transforms: aggregate: configuration: {
 		description: """
 			The interval between flushes, in milliseconds.
 
-			Must be greater than zero. During this time frame, metrics (beta) with the same series data
+			Must be greater than zero. During this time frame, metrics with the same series data
 			(name, namespace, tags, and so on) are aggregated.
 			"""
 		required: false

@@ -57,7 +57,7 @@ generated: components: sources: prometheus_remote_write: configuration: {
 		description: "The URL path on which metric POST requests are accepted."
 		required:    false
 		type: string: {
-			default: "/"
+			default:  "/"
 			examples: ["/api/v1/write", "/remote-write"]
 		}
 	}
