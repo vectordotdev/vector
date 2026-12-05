@@ -820,10 +820,7 @@ mod tests {
         let after = Utc::now() + chrono::Duration::seconds(1);
 
         let Some(created) = file_created_time(&path).await else {
-            eprintln!(
-                "Skipped: {} doesn't record creation time.",
-                dir.path().display()
-            );
+            // This filesystem doesn't record creation times, so there is nothing to check.
             return;
         };
         assert!(
