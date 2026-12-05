@@ -23,6 +23,20 @@ generated: components: sources: aws_sqs: configuration: {
 		required:    false
 		type:        _schemaDefinitions["vector::aws::auth::AwsAuthentication"]
 	}
+	auto_visibility_renewal: {
+		description: """
+			Renew message visibility while waiting for end-to-end acknowledgements.
+
+			Requires acknowledgements, `delete_message = true`, a visibility timeout
+			between 1 and 43200 seconds, and `sqs:ChangeMessageVisibility` permission.
+			Renewal covers downstream backpressure and retries, but cannot exceed
+			SQS's 12-hour limit from receipt. Failures can still cause redelivery;
+			destinations must tolerate duplicates. Disk buffers acknowledge durable
+			acceptance, not destination delivery; use memory buffers to wait for the sink.
+			"""
+		required: false
+		type: bool: default: false
+	}
 	client_concurrency: {
 		description: """
 			Number of concurrent tasks to create for polling the queue for messages.
@@ -111,6 +125,8 @@ generated: components: sources: aws_sqs: configuration: {
 			takes longer than `visibility_timeout_secs` to process and delete the message from the queue, it is made available again for another consumer.
 
 			This can happen if there is an issue between consuming a message and deleting it.
+			With `auto_visibility_renewal` enabled, Vector extends this timeout while
+			acknowledgements are pending.
 			"""
 		required: false
 		type: uint: {
