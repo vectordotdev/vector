@@ -192,6 +192,7 @@ make fmt
 echo "Running pre-push checks..."
 make check-licenses
 make check-fmt
+make check-events
 make check-clippy
 make check-actionlint
 make check-markdown
