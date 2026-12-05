@@ -367,6 +367,21 @@ impl FileWatcher {
             .is_some_and(|size| self.file_position > size)
     }
 
+    /// Moves a plain file's reader to `read_from` on the file that is already open. Opening
+    /// the path again could open a different file if the path was replaced in the meantime.
+    /// Other readers keep their position: their offsets count uncompressed bytes or nothing.
+    pub async fn reset_position(&mut self, read_from: ReadFrom) -> io::Result<()> {
+        if let FileReader::Plain(reader) = &mut self.reader {
+            let target = match read_from {
+                ReadFrom::Beginning => SeekFrom::Start(0),
+                ReadFrom::End => SeekFrom::End(0),
+                ReadFrom::Checkpoint(position) => SeekFrom::Start(position),
+            };
+            self.file_position = reader.seek(target).await?;
+        }
+        Ok(())
+    }
+
     /// Returns information about this file for metric emission when unwatching.
     /// This provides a consistent interface for all unwatch scenarios.
     pub async fn get_unwatch_info(&self) -> FileUnwatchInfo {
