@@ -666,6 +666,117 @@ mod test {
         assert_eq!(valid_metric.value(), &MetricValue::Gauge { value: 42.0 });
     }
 
+    // A healthy histogram series and one whose samples are all stale markers.
+    fn create_stale_histogram_request_body() -> Vec<u8> {
+        use prost::Message;
+        use vector_lib::prometheus::parser::proto;
+
+        let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        // One timestamp for every sample, since the parser groups a histogram's series by timestamp.
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let series = |name: &str, extra: &[(&str, &str)], value: f64| proto::TimeSeries {
+            labels: std::iter::once(("__name__", name))
+                .chain(extra.iter().copied())
+                .map(|(name, value)| proto::Label {
+                    name: name.into(),
+                    value: value.into(),
+                })
+                .collect(),
+            samples: vec![proto::Sample { value, timestamp }],
+        };
+        let histogram = |job: &str, bucket: f64, count: f64, sum: f64| {
+            vec![
+                series(
+                    "test_histogram_bucket",
+                    &[("job", job), ("le", "1")],
+                    bucket,
+                ),
+                series(
+                    "test_histogram_bucket",
+                    &[("job", job), ("le", "+Inf")],
+                    count,
+                ),
+                series("test_histogram_sum", &[("job", job)], sum),
+                series("test_histogram_count", &[("job", job)], count),
+            ]
+        };
+
+        let mut timeseries = histogram("stale", stale_nan, stale_nan, stale_nan);
+        timeseries.extend(histogram("ok", 1.0, 2.0, 3.0));
+        let request = proto::WriteRequest {
+            metadata: vec![proto::MetricMetadata {
+                r#type: proto::MetricType::Histogram as i32,
+                metric_family_name: "test_histogram".into(),
+                help: String::default(),
+                unit: String::default(),
+            }],
+            timeseries,
+        };
+
+        let mut buf = Vec::new();
+        request.encode(&mut buf).unwrap();
+
+        // Compress with snappy as expected by the remote_write endpoint
+        snap::raw::Encoder::new().compress_vec(&buf).unwrap()
+    }
+
+    async fn send_stale_histogram(skip_nan_values: bool) -> (u16, Vec<Event>) {
+        let (_guard, address) = test_util::addr::next_addr();
+        let (tx, rx) = SourceSender::new_test_finalize(EventStatus::Delivered);
+
+        let source = PrometheusRemoteWriteConfig {
+            address,
+            path: default_path(),
+            auth: None,
+            tls: None,
+            metadata_conflict_strategy: MetadataConflictStrategy::default(),
+            acknowledgements: SourceAcknowledgementsConfig::default(),
+            keepalive: KeepaliveConfig::default(),
+            skip_nan_values,
+        };
+        let source = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(source);
+        wait_for_tcp(address).await;
+
+        let response = reqwest::Client::new()
+            .post(format!(
+                "http://localhost:{}{}",
+                address.port(),
+                default_path()
+            ))
+            .header("Content-Type", "application/x-protobuf")
+            .header("Content-Encoding", "snappy")
+            .body(create_stale_histogram_request_body())
+            .send()
+            .await
+            .unwrap();
+
+        (response.status().as_u16(), test_util::collect_ready(rx))
+    }
+
+    #[tokio::test]
+    async fn test_skip_nan_histogram_counts_enabled() {
+        let (status, output) = send_stale_histogram(true).await;
+
+        // The stale series is skipped and the healthy one still arrives.
+        assert_eq!(status, 200);
+        assert_eq!(output.len(), 1);
+        let metric = output[0].as_metric();
+        assert_eq!(metric.name(), "test_histogram");
+        assert_eq!(metric.tags().unwrap().get("job"), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn test_skip_nan_histogram_counts_disabled() {
+        let (status, output) = send_stale_histogram(false).await;
+
+        assert_eq!(status, 400);
+        assert_eq!(output.len(), 0);
+    }
+
     #[tokio::test]
     async fn receives_metrics_on_custom_path() {
         let (_guard, address) = test_util::addr::next_addr();
