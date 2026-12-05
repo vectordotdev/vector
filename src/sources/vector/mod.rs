@@ -31,7 +31,7 @@ use crate::{
             grpc::{GrpcKeepaliveConfig, run_grpc_server_with_routes},
         },
     },
-    tls::{MaybeTlsSettings, TlsEnableableConfig},
+    tls::{MaybeTlsSettings, TlsAcceptorReloader, TlsEnableableConfig, TlsError},
 };
 
 /// Marker type for version two of the configuration for the `vector` source.
@@ -166,32 +166,30 @@ impl VectorConfig {
             ..Default::default()
         }
     }
-}
 
-impl Default for VectorConfig {
-    fn default() -> Self {
-        Self {
-            version: None,
-            address: "0.0.0.0:6000".parse().unwrap(),
-            tls: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
-            keepalive: GrpcKeepaliveConfig::default(),
-            log_namespace: None,
-        }
+    /// The source's TLS configuration, if any. Exposed so a wrapping source can build a
+    /// [`TlsAcceptorReloader`] and watch the certificate files for rotation.
+    #[must_use]
+    pub const fn tls_config(&self) -> Option<&TlsEnableableConfig> {
+        self.tls.as_ref()
     }
-}
 
-impl GenerateConfig for VectorConfig {
-    fn generate_config() -> serde_json::Value {
-        serde_json::to_value(VectorConfig::default()).unwrap()
-    }
-}
-
-#[async_trait::async_trait]
-#[typetag::serde(name = "vector")]
-impl SourceConfig for VectorConfig {
-    async fn build(&self, cx: SourceContext) -> crate::Result<Source> {
+    /// Build the source serving a runtime-swappable TLS acceptor when `tls_reloader` is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if TLS cannot be configured, or if `tls_reloader` is set but TLS is
+    /// disabled.
+    pub async fn build_with_tls_reloader(
+        &self,
+        cx: SourceContext,
+        tls_reloader: Option<TlsAcceptorReloader>,
+    ) -> crate::Result<Source> {
         let tls_settings = MaybeTlsSettings::from_config(self.tls.as_ref(), true)?;
+        // Binding would catch this too, but only once the source runs.
+        if tls_reloader.is_some() && tls_settings.is_raw() {
+            return Err(TlsError::ReloaderWithoutTls.into());
+        }
         let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
         let log_namespace = cx.log_namespace(self.log_namespace);
 
@@ -227,7 +225,7 @@ impl SourceConfig for VectorConfig {
         let source = run_grpc_server_with_routes(
             self.address,
             tls_settings,
-            None,
+            tls_reloader,
             builder.routes(),
             self.keepalive.clone(),
             cx.shutdown,
@@ -239,6 +237,33 @@ impl SourceConfig for VectorConfig {
         });
 
         Ok(Box::pin(source))
+    }
+}
+
+impl Default for VectorConfig {
+    fn default() -> Self {
+        Self {
+            version: None,
+            address: "0.0.0.0:6000".parse().unwrap(),
+            tls: None,
+            acknowledgements: SourceAcknowledgementsConfig::default(),
+            keepalive: GrpcKeepaliveConfig::default(),
+            log_namespace: None,
+        }
+    }
+}
+
+impl GenerateConfig for VectorConfig {
+    fn generate_config() -> serde_json::Value {
+        serde_json::to_value(VectorConfig::default()).unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "vector")]
+impl SourceConfig for VectorConfig {
+    async fn build(&self, cx: SourceContext) -> crate::Result<Source> {
+        self.build_with_tls_reloader(cx, None).await
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -383,6 +408,169 @@ mod test {
         .with_event_field(&owned_value_path!("timestamp"), Kind::timestamp(), None);
 
         assert_eq!(definitions, Some(expected_definition));
+    }
+
+    #[tokio::test]
+    async fn tls_reloader_requires_tls() {
+        use crate::tls::{MaybeTlsSettings, TlsEnableableConfig, TlsError};
+
+        assert!(VectorConfig::default().tls_config().is_none());
+
+        let reloader =
+            MaybeTlsSettings::from_config(Some(&TlsEnableableConfig::test_config()), true)
+                .unwrap()
+                .reloadable_acceptor()
+                .unwrap();
+        assert!(reloader.is_some());
+
+        let (tx, _rx) = SourceSender::new_test();
+        let result = VectorConfig::default()
+            .build_with_tls_reloader(SourceContext::new_test(tx, None), reloader)
+            .await;
+        let error = result.err().expect("must not silently serve plaintext");
+        assert!(
+            matches!(error.downcast_ref(), Some(TlsError::ReloaderWithoutTls)),
+            "unexpected error: {error}"
+        );
+    }
+
+    fn self_signed_cert(
+        common_name: &str,
+    ) -> (
+        openssl::x509::X509,
+        openssl::pkey::PKey<openssl::pkey::Private>,
+    ) {
+        use openssl::{
+            asn1::Asn1Time,
+            bn::{BigNum, MsbOption},
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{X509, X509NameBuilder},
+        };
+
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", common_name).unwrap();
+        let name = name.build();
+
+        let mut serial = BigNum::new().unwrap();
+        serial.rand(128, MsbOption::MAYBE_ZERO, false).unwrap();
+
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder
+            .set_serial_number(&serial.to_asn1_integer().unwrap())
+            .unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+
+        (builder.build(), key)
+    }
+
+    fn inline_tls_config(
+        crt: &openssl::x509::X509Ref,
+        key: &openssl::pkey::PKeyRef<openssl::pkey::Private>,
+    ) -> crate::tls::TlsEnableableConfig {
+        use crate::tls::{TlsConfig, TlsEnableableConfig};
+
+        let crt_pem = String::from_utf8(crt.to_pem().unwrap()).unwrap();
+        let key_pem = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        TlsEnableableConfig {
+            enabled: Some(true),
+            options: TlsConfig {
+                crt_file: Some(crt_pem.into()),
+                key_file: Some(key_pem.into()),
+                ..Default::default()
+            },
+        }
+    }
+
+    async fn served_common_name(addr: std::net::SocketAddr) -> String {
+        use std::pin::Pin;
+
+        use openssl::{
+            nid::Nid,
+            ssl::{SslConnector, SslMethod, SslVerifyMode},
+        };
+        use tokio::net::TcpStream;
+        use tokio_openssl::SslStream;
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        builder.set_verify(SslVerifyMode::NONE);
+        let mut config = builder.build().configure().unwrap();
+        config.set_verify_hostname(false);
+        let ssl = config.into_ssl("localhost").unwrap();
+
+        let mut stream = SslStream::new(ssl, tcp).unwrap();
+        Pin::new(&mut stream).connect().await.unwrap();
+
+        let cert = stream
+            .ssl()
+            .peer_certificate()
+            .expect("server presents a certificate");
+        cert.subject_name()
+            .entries_by_nid(Nid::COMMONNAME)
+            .next()
+            .unwrap()
+            .data()
+            .to_string()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tls_reloader_swaps_served_certificate() {
+        use vector_lib::tls::MaybeTls;
+
+        use crate::tls::MaybeTlsSettings;
+
+        let (crt_a, key_a) = self_signed_cert("old.example");
+        let (crt_b, key_b) = self_signed_cert("new.example");
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source = VectorConfig {
+            address: addr,
+            tls: Some(inline_tls_config(&crt_a, &key_a)),
+            ..Default::default()
+        };
+
+        let reloader = MaybeTlsSettings::from_config(source.tls_config(), true)
+            .unwrap()
+            .reloadable_acceptor()
+            .unwrap()
+            .expect("tls enabled, so an acceptor should exist");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build_with_tls_reloader(SourceContext::new_test(tx, None), Some(reloader.clone()))
+            .await
+            .unwrap();
+        let server_handle = tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        assert_eq!(served_common_name(addr).await, "old.example");
+
+        let new_tls_config = inline_tls_config(&crt_b, &key_b);
+        let new_settings = MaybeTlsSettings::from_config(Some(&new_tls_config), true).unwrap();
+        let new_tls = match &new_settings {
+            MaybeTls::Tls(tls) => tls,
+            MaybeTls::Raw(()) => unreachable!(),
+        };
+        reloader.reload(new_tls).unwrap();
+
+        assert_eq!(served_common_name(addr).await, "new.example");
+
+        server_handle.abort();
     }
 }
 
