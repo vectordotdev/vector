@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     fs,
     path::Path,
 };
@@ -86,25 +87,113 @@ fn combine_trace_id(high: u64, low: u64) -> u128 {
     (u128::from(high) << 64) | u128::from(low)
 }
 
-/// Today's legacy relay losses versus the Datadog mapping RFC. Apply ONLY to input: when a
-/// migration fixes a loss, delete its rule. Expects a singleton record from `record`.
-fn expected_mapping(mut record: AgentPayload) -> AgentPayload {
-    let tracer = &mut record.tracer_payloads[0];
-    let chunk = &mut tracer.chunks[0];
+const DATADOG_MAPPING_RFC: &str = "https://github.com/vectordotdev/vector/blob/master/rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md";
 
-    // Source discards tracer env and hostname; sink uses Agent env, reads `hostname` not `host`.
-    tracer.env.clone_from(&record.env);
-    tracer.hostname.clear();
+#[derive(Clone, Copy)]
+enum RuleKind {
+    /// Required by the Datadog mapping RFC.
+    Target,
+    /// Where today's relay differs from the target, owned by the component that must fix it.
+    Gap { owner: &'static str },
+}
+
+struct Rule {
+    id: &'static str,
+    kind: RuleKind,
+    /// Section anchor in the Datadog mapping RFC.
+    rfc: &'static str,
+    /// Maps an expected singleton record; the first argument is the record before any rule.
+    apply: fn(&AgentPayload, &mut AgentPayload),
+}
+
+/// Expected output is the input with every rule applied in order: the RFC target, then
+/// today's gaps from it. Apply ONLY to input. A PR that fixes a gap deletes it, and the run
+/// fails while a fixed gap remains. Adding a gap or changing a target rule needs
+/// justification against the RFC.
+const RULES: &[Rule] = &[
+    // Container diagnostics are out of scope for the RFC, so this is never a gap to fix.
+    Rule {
+        id: "container-debug-excluded",
+        kind: RuleKind::Target,
+        rfc: "#out-of-scope",
+        apply: |_, record| record.tracer_payloads[0].container_debug = None,
+    },
+    // A key in both `meta` and `metrics` keeps only the `metrics` value.
+    Rule {
+        id: "meta-metrics-collision",
+        kind: RuleKind::Target,
+        rfc: "#datadog-attribute-partitions-convention-versus-invariant",
+        apply: |_, record| {
+            let Span { meta, metrics, .. } = &mut record.tracer_payloads[0].chunks[0].spans[0];
+            meta.retain(|key, _| !metrics.contains_key(key));
+        },
+    },
+    // The source discards tracer env, and the sink writes the Agent env instead.
+    Rule {
+        id: "tracer-env-replaced",
+        kind: RuleKind::Gap { owner: "source" },
+        rfc: "#ingress-and-egress-mapping",
+        apply: |_, record| record.tracer_payloads[0].env.clone_from(&record.env),
+    },
+    // The source drops tracer hostname, and the sink reads `hostname` rather than `host`.
+    Rule {
+        id: "tracer-hostname-cleared",
+        kind: RuleKind::Gap {
+            owner: "source and sink",
+        },
+        rfc: "#ingress-and-egress-mapping",
+        apply: |_, record| record.tracer_payloads[0].hostname.clear(),
+    },
     // Tags collapse Agent > tracer > chunk onto tracer and chunk; Agent tags are lost.
-    chunk.tags.extend(std::mem::take(&mut tracer.tags));
-    chunk.tags.extend(std::mem::take(&mut record.tags));
-    tracer.tags.clone_from(&chunk.tags);
-    // Source stores TPS as Float, partitioner reads Integer; rare-sampler flag is omitted.
-    record.target_tps = 0.0;
-    record.error_tps = 0.0;
-    record.rare_sampler_enabled = false;
-    // Permanent RFC exclusion (container diagnostics), NOT a loss to fix.
-    tracer.container_debug = None;
+    Rule {
+        id: "tags-collapsed",
+        kind: RuleKind::Gap { owner: "source" },
+        rfc: "#datadog-event-scoped-state",
+        apply: |_, record| {
+            let tracer = &mut record.tracer_payloads[0];
+            let chunk = &mut tracer.chunks[0];
+            chunk.tags.extend(std::mem::take(&mut tracer.tags));
+            chunk.tags.extend(std::mem::take(&mut record.tags));
+            tracer.tags.clone_from(&chunk.tags);
+        },
+    },
+    // The source stores TPS as Float, but the sink partitioner reads Integer.
+    Rule {
+        id: "tps-zeroed",
+        kind: RuleKind::Gap { owner: "sink" },
+        rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
+        apply: |_, record| {
+            record.target_tps = 0.0;
+            record.error_tps = 0.0;
+        },
+    },
+    Rule {
+        id: "rare-sampler-dropped",
+        kind: RuleKind::Gap { owner: "sink" },
+        rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
+        apply: |_, record| record.rare_sampler_enabled = false,
+    },
+    // The legacy relay keeps both values of a key in `meta` and `metrics`.
+    Rule {
+        id: "collision-meta-kept",
+        kind: RuleKind::Gap {
+            owner: "source and sink",
+        },
+        rfc: "#datadog-attribute-partitions-convention-versus-invariant",
+        apply: |original, record| {
+            record.tracer_payloads[0].chunks[0].spans[0]
+                .meta
+                .clone_from(&original.tracer_payloads[0].chunks[0].spans[0].meta);
+        },
+    },
+];
+
+/// Applies `RULES` to a singleton record from `record`, except the rule named `skip`.
+fn expected_mapping(mut record: AgentPayload, skip: Option<&str>) -> AgentPayload {
+    let original = record.clone();
+    for rule in RULES.iter().filter(|rule| Some(rule.id) != skip) {
+        (rule.apply)(&original, &mut record);
+    }
     record
 }
 
@@ -134,7 +223,10 @@ struct ExpectedOccurrence {
 
 /// Expected records, resolving chunk-scoped 128-bit trace IDs and canonicalizing
 /// `_dd.p.tid` per RFC 25329 before `expected_mapping`.
-fn input_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOccurrence>> {
+fn input_records(
+    payloads: &[AgentPayload],
+    skip: Option<&str>,
+) -> BTreeMap<SpanKey, Vec<ExpectedOccurrence>> {
     let mut records: BTreeMap<SpanKey, Vec<ExpectedOccurrence>> = BTreeMap::new();
     for agent in payloads {
         for tracer in &agent.tracer_payloads {
@@ -172,14 +264,18 @@ fn input_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<ExpectedOcc
                         normalized.meta.remove(TRACE_ID_HIGH_TAG);
                     }
                     let legacy_untagged = (tag == TidTag::Absent && high != 0).then(|| {
-                        expected_mapping(record(agent, tracer, chunk, span.clone())).encode_to_vec()
+                        expected_mapping(record(agent, tracer, chunk, span.clone()), skip)
+                            .encode_to_vec()
                     });
                     records
                         .entry((combined, span.span_id))
                         .or_default()
                         .push(ExpectedOccurrence {
-                            normalized: expected_mapping(record(agent, tracer, chunk, normalized))
-                                .encode_to_vec(),
+                            normalized: expected_mapping(
+                                record(agent, tracer, chunk, normalized),
+                                skip,
+                            )
+                            .encode_to_vec(),
                             legacy_untagged,
                         });
                 }
@@ -236,8 +332,11 @@ fn take_matching_occurrence(occurrences: &mut Vec<Vec<u8>>, target: &[u8]) -> bo
     }
 }
 
-fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
-    let input = input_records(input);
+/// Unmatched expected and actual records per span identity.
+type Mismatches = BTreeMap<SpanKey, (Vec<AgentPayload>, Vec<AgentPayload>)>;
+
+fn mismatches(input: &[AgentPayload], output: &[AgentPayload], skip: Option<&str>) -> Mismatches {
+    let input = input_records(input, skip);
     let mut actual_by_key = output_records(output);
     let mut unmatched_expected: BTreeMap<SpanKey, Vec<Vec<u8>>> = BTreeMap::new();
 
@@ -270,30 +369,136 @@ fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
         .chain(actual_by_key.keys())
         .copied()
         .collect();
+    let decode = |records: Vec<Vec<u8>>| {
+        records
+            .iter()
+            .map(|record| AgentPayload::decode(record.as_slice()).unwrap())
+            .collect::<Vec<_>>()
+    };
     keys.into_iter()
         .map(|key| {
             let expected = unmatched_expected.remove(&key).unwrap_or_default();
             let actual = actual_by_key.remove(&key).unwrap_or_default();
-            let decode = |records: Vec<Vec<u8>>| {
-                records
-                    .iter()
-                    .map(|record| AgentPayload::decode(record.as_slice()).unwrap())
-                    .collect::<Vec<_>>()
-            };
+            (key, (decode(expected), decode(actual)))
+        })
+        .collect()
+}
+
+fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
+    mismatches(input, output, None)
+        .into_iter()
+        .map(|(key, (expected, actual))| {
             // Contextual diff keeps changed fields visible in CI logs; strip terminal styling.
             strip_ansi_escapes::strip_str(format!(
                 "trace={:032x} span={:016x}\n{}",
                 key.0,
                 key.1,
                 SimpleDiff::from_str(
-                    &format!("{:#?}", decode(expected)),
-                    &format!("{:#?}", decode(actual)),
+                    &format!("{expected:#?}"),
+                    &format!("{actual:#?}"),
                     "expected",
                     "actual",
                 ),
             ))
         })
         .collect()
+}
+
+/// Lines that differ between the debug forms of unmatched expected and actual records.
+fn distance(mismatches: &Mismatches) -> usize {
+    mismatches
+        .values()
+        .map(|(expected, actual)| {
+            let (expected, actual) = (format!("{expected:#?}"), format!("{actual:#?}"));
+            let mut counts = BTreeMap::<&str, isize>::new();
+            for line in expected.lines() {
+                *counts.entry(line).or_default() += 1;
+            }
+            for line in actual.lines() {
+                *counts.entry(line).or_default() -= 1;
+            }
+            counts
+                .values()
+                .map(|count| count.unsigned_abs())
+                .sum::<usize>()
+        })
+        .sum()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleStatus {
+    /// A target rule that changed at least one input record.
+    Applied,
+    /// A gap the output still shows: removing it moves the expected records further away.
+    Observed,
+    /// A gap the output no longer shows, so it must be deleted.
+    Stale,
+    /// No input record is changed by the rule, so this workload can't check it.
+    NotExercised,
+}
+
+/// Rules that change at least one input record where they apply. A gap can undo a target
+/// rule, so skipping a rule is not enough to tell.
+fn exercised_rules(payloads: &[AgentPayload]) -> BTreeSet<&'static str> {
+    let mut exercised = BTreeSet::new();
+    for agent in payloads {
+        for tracer in &agent.tracer_payloads {
+            for chunk in &tracer.chunks {
+                for span in &chunk.spans {
+                    let original = record(agent, tracer, chunk, span.clone());
+                    let mut current = original.clone();
+                    for rule in RULES {
+                        let before = current.clone();
+                        (rule.apply)(&original, &mut current);
+                        if current != before {
+                            exercised.insert(rule.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    exercised
+}
+
+fn rule_statuses(
+    input: &[AgentPayload],
+    output: &[AgentPayload],
+) -> Vec<(&'static Rule, RuleStatus)> {
+    let exercised = exercised_rules(input);
+    let baseline = distance(&mismatches(input, output, None));
+    RULES
+        .iter()
+        .map(|rule| {
+            let status = if !exercised.contains(rule.id) {
+                RuleStatus::NotExercised
+            } else if let RuleKind::Target = rule.kind {
+                RuleStatus::Applied
+            } else if distance(&mismatches(input, output, Some(rule.id))) > baseline {
+                RuleStatus::Observed
+            } else {
+                RuleStatus::Stale
+            };
+            (rule, status)
+        })
+        .collect()
+}
+
+fn rules_table(statuses: &[(&Rule, RuleStatus)]) -> String {
+    let mut table = String::from("| Rule | Kind | Status | RFC |\n| --- | --- | --- | --- |\n");
+    for (rule, status) in statuses {
+        let kind = match rule.kind {
+            RuleKind::Target => "target".to_string(),
+            RuleKind::Gap { owner } => format!("gap ({owner})"),
+        };
+        writeln!(
+            table,
+            "| `{}` | {kind} | {status:?} | [{}]({DATADOG_MAPPING_RFC}{}) |",
+            rule.id, rule.rfc, rule.rfc
+        )
+        .expect("writing to a String cannot fail");
+    }
+    table
 }
 
 #[derive(Default, Serialize)]
@@ -450,7 +655,7 @@ fn validate_captures(
     directory: &Path,
     input: &[AgentPayload],
     output: &[AgentPayload],
-) -> Result<(), String> {
+) -> Result<String, String> {
     write(directory, "input.txt", &format!("{input:#?}"))?;
     write(directory, "output.txt", &format!("{output:#?}"))?;
     let coverage = Coverage::new(input);
@@ -474,19 +679,29 @@ fn validate_captures(
             differences.len()
         ));
     }
+    let statuses = rule_statuses(input, output);
+    for (rule, status) in &statuses {
+        if let (RuleKind::Gap { owner }, RuleStatus::Stale) = (rule.kind, status) {
+            failures.push(format!(
+                "Known gap `{}` ({owner}) is no longer observed: delete it from RULES",
+                rule.id
+            ));
+        }
+    }
+    let rules = rules_table(&statuses);
     let result = if failures.is_empty() {
-        "PASS: every span record reached the output with unchanged multiplicity and expected envelope, tracer, chunk and span fields.".to_string()
+        "PASS: every span record matches the RFC target apart from the observed known gaps, with unchanged multiplicity.".to_string()
     } else {
         failures.join("\n")
     };
-    write(
-        directory,
-        "summary.md",
-        &format!("# Datadog Agent trace validation\n\n```json\n{coverage_json}\n```\n\n{result}\n"),
-    )?;
+    let summary = format!(
+        "# Datadog Agent trace validation\n\n```json\n{coverage_json}\n```\n\n{rules}\n{result}\n"
+    );
+    write(directory, "summary.md", &summary)?;
     if failures.is_empty() {
-        return Ok(());
+        return Ok(summary);
     }
+    failures.push(rules);
     for difference in differences.iter().take(LOGGED_DIFFERENCES) {
         failures.push(truncate(difference, LOGGED_DIFFERENCE_BYTES));
     }
@@ -508,11 +723,18 @@ async fn captured_payloads(base: &str) -> Vec<AgentPayload> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::print_stdout,
+    reason = "vdev runs nextest with --no-capture, so the rules table reaches the CI log."
+)]
 async fn trace_relay() {
     vector::test_util::trace_init();
     let input = captured_payloads(&fake_intake_agent_address()).await;
     let output = captured_payloads(&fake_intake_vector_address()).await;
-    validate_captures(Path::new(OUTPUT), &input, &output).unwrap_or_else(|error| panic!("{error}"));
+    match validate_captures(Path::new(OUTPUT), &input, &output) {
+        Ok(summary) => println!("{summary}"),
+        Err(error) => panic!("{error}"),
+    }
 }
 
 #[cfg(test)]
@@ -620,8 +842,14 @@ mod tests {
         );
     }
 
-    /// Non-default values exercise losses the native workload may not produce.
+    /// Non-default values exercise rules the native workload may not produce.
     fn full_record() -> AgentPayload {
+        let mut span = span("service", 1, 2, 0);
+        span.meta = BTreeMap::from([
+            ("http.status_code".into(), "200".into()),
+            ("only.meta".into(), "kept".into()),
+        ]);
+        span.metrics = BTreeMap::from([("http.status_code".into(), 200.0)]);
         AgentPayload {
             host_name: "agent-host".into(),
             env: "agent-env".into(),
@@ -660,14 +888,24 @@ mod tests {
                         ("shared".into(), "chunk-loses".into()),
                         ("tracer-chunk".into(), "chunk-loses".into()),
                     ]),
-                    spans: vec![span("service", 1, 2, 0)],
+                    spans: vec![span],
                 }],
             }],
             idx_tracer_payloads: vec![],
         }
     }
 
-    /// Expected wire output written independently of `expected_mapping`.
+    /// RFC target output, written independently of `RULES`.
+    fn target_record() -> AgentPayload {
+        let mut output = full_record();
+        output.tracer_payloads[0].container_debug = None;
+        output.tracer_payloads[0].chunks[0].spans[0]
+            .meta
+            .remove("http.status_code");
+        output
+    }
+
+    /// Today's relay output, written independently of `RULES`. The collision is kept.
     fn relayed_record() -> AgentPayload {
         let mut output = full_record();
         output.tags.clear();
@@ -690,8 +928,8 @@ mod tests {
     }
 
     #[test]
-    fn expected_mapping_covers_legacy_losses_and_tag_precedence() {
-        assert_eq!(expected_mapping(full_record()), relayed_record());
+    fn expected_mapping_covers_target_gaps_and_tag_precedence() {
+        assert_eq!(expected_mapping(full_record(), None), relayed_record());
         assert_eq!(
             compare(&[full_record()], &[relayed_record()]),
             Vec::<String>::new()
@@ -699,9 +937,103 @@ mod tests {
     }
 
     #[test]
+    fn every_rule_is_exercised_by_full_record() {
+        let ids: BTreeSet<_> = RULES.iter().map(|rule| rule.id).collect();
+        assert_eq!(ids.len(), RULES.len(), "duplicate rule ids");
+        assert_eq!(exercised_rules(&[full_record()]), ids);
+    }
+
+    fn statuses(output: AgentPayload) -> BTreeMap<&'static str, RuleStatus> {
+        rule_statuses(&[full_record()], &[output])
+            .into_iter()
+            .map(|(rule, status)| (rule.id, status))
+            .collect()
+    }
+
+    #[test]
+    fn rule_statuses_flag_fixed_gaps_as_stale() {
+        use RuleStatus::{Applied, Observed, Stale};
+        let unfixed = |rule: &Rule| match rule.kind {
+            RuleKind::Target => Applied,
+            RuleKind::Gap { .. } => Observed,
+        };
+        let relayed = statuses(relayed_record());
+        for rule in RULES {
+            assert_eq!(relayed[rule.id], unfixed(rule), "{}", rule.id);
+        }
+
+        // Every gap fixed, as the fully migrated relay should behave.
+        let target = statuses(target_record());
+        for rule in RULES {
+            let expected = match rule.kind {
+                RuleKind::Target => Applied,
+                RuleKind::Gap { .. } => Stale,
+            };
+            assert_eq!(target[rule.id], expected, "{}", rule.id);
+        }
+
+        // Fixing one gap flags only that gap.
+        for fixed in RULES {
+            if let RuleKind::Target = fixed.kind {
+                continue;
+            }
+            let statuses = statuses(expected_mapping(full_record(), Some(fixed.id)));
+            for rule in RULES {
+                let expected = if rule.id == fixed.id {
+                    Stale
+                } else {
+                    unfixed(rule)
+                };
+                assert_eq!(statuses[rule.id], expected, "{} fixed", fixed.id);
+            }
+        }
+    }
+
+    #[test]
+    fn rule_statuses_report_unexercised_rules() {
+        // Default envelopes exercise no envelope rule.
+        let input = covered();
+        let statuses = rule_statuses(&input, &expected_covered_output(&input));
+        assert!(
+            statuses
+                .iter()
+                .all(|(_, status)| *status == RuleStatus::NotExercised),
+            "{:?}",
+            statuses
+                .iter()
+                .map(|(rule, status)| (rule.id, status))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stale_gaps_fail_validation() {
+        // Nothing to check once every gap is fixed.
+        let Some((gap, owner)) = RULES.iter().find_map(|rule| match rule.kind {
+            RuleKind::Gap { owner } => Some((rule, owner)),
+            RuleKind::Target => None,
+        }) else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let output = expected_mapping(full_record(), Some(gap.id));
+        let error = validate_captures(directory.path(), &[full_record()], &[output]).unwrap_err();
+        let id = gap.id;
+        assert!(
+            error.contains(&format!("Known gap `{id}` ({owner}) is no longer observed")),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("| `{id}` | gap ({owner}) | Stale |")),
+            "{error}"
+        );
+        assert_eq!(error.matches("Known gap").count(), 1, "{error}");
+    }
+
+    #[test]
     fn comparison_detects_changes_at_every_scope_including_legacy_fixes() {
-        // Mutate OUTPUT, including fields with expected losses: normalizing both sides
-        // would incorrectly let these changes (and future fixes) pass unnoticed.
+        // Mutate OUTPUT, including fields with known gaps, to values neither the target nor a
+        // gap produces. Normalizing both sides would let these changes pass unnoticed.
         macro_rules! changed {
             ($($field:ident $([$index:literal])?).+ => $value:expr) => {{
                 let mut output = relayed_record();
@@ -714,17 +1046,17 @@ mod tests {
         changed!(env => "wrong".into());
         changed!(agent_version => "wrong".into());
         changed!(tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
-        changed!(target_tps => 123.5);
-        changed!(error_tps => 45.5);
-        changed!(rare_sampler_enabled => true);
+        changed!(target_tps => 7.0);
+        changed!(error_tps => 7.0);
+        changed!(rare_sampler_enabled => !relayed_record().rare_sampler_enabled);
         changed!(tracer_payloads[0].container_id => "wrong".into());
         changed!(tracer_payloads[0].language_name => "wrong".into());
         changed!(tracer_payloads[0].language_version => "wrong".into());
         changed!(tracer_payloads[0].tracer_version => "wrong".into());
         changed!(tracer_payloads[0].runtime_id => "wrong".into());
         changed!(tracer_payloads[0].app_version => "wrong".into());
-        changed!(tracer_payloads[0].env => "tracer-env".into());
-        changed!(tracer_payloads[0].hostname => "tracer-host".into());
+        changed!(tracer_payloads[0].env => "wrong".into());
+        changed!(tracer_payloads[0].hostname => "wrong".into());
         changed!(tracer_payloads[0].tags => BTreeMap::new());
         changed!(tracer_payloads[0].container_debug => full_record().tracer_payloads[0].container_debug.clone());
         changed!(tracer_payloads[0].chunks[0].priority => 0);
@@ -1038,9 +1370,11 @@ mod tests {
             .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
         spans.push(span("service", 1, 3, 2));
         let mut output = relayed_record();
-        output.tracer_payloads[0].chunks[0]
-            .spans
-            .clone_from(&input.tracer_payloads[0].chunks[0].spans);
+        let output_spans = &mut output.tracer_payloads[0].chunks[0].spans;
+        output_spans[0]
+            .meta
+            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
+        output_spans.push(span("service", 1, 3, 2));
         assert_eq!(compare(&[input.clone()], &[output]), Vec::<String>::new());
 
         // An unmapped envelope must fail for the legacy untagged child too.
