@@ -1,10 +1,14 @@
 use std::time::Duration;
 
+use chrono::Utc;
 use criterion::{
     BatchSize, BenchmarkGroup, Criterion, SamplingMode, criterion_group, measurement::WallTime,
 };
 use lookup::event_path;
-use vector_core::event::LogEvent;
+use vector_core::{
+    EstimatedJsonEncodedSizeOf,
+    event::{LogEvent, Value},
+};
 
 fn default_log_event() -> LogEvent {
     let mut log_event = LogEvent::default();
@@ -40,6 +44,42 @@ fn rename_key_flat(c: &mut Criterion) {
     });
 }
 
+/// A source's pattern: size the decoded event, add a few top-level fields, size it again.
+fn size_after_enrich(c: &mut Criterion) {
+    let decoded: Value = serde_json::from_str(
+        r#"{"message":"GET /api/v2/series 202 1532 0.003","status":"info","service":"api",
+            "host":"i-0abc123","ddsource":"nginx","ddtags":"env:prod,team:core,version:1.2.3",
+            "http":{"method":"GET","url":"/api/v2/series","status_code":202,"bytes":1532,
+            "useragent":"datadog-agent/7.50.0","referer":"-"},
+            "network":{"client":{"ip":"10.0.0.12","port":51234}},
+            "duration":3021000,"trace_id":"5523342378923834","span_id":"883423984",
+            "user":{"id":"u-123","org":"o-42"},"tags":["a","b","c","d"]}"#,
+    )
+    .unwrap();
+
+    c.bench_function(
+        "vector_core::event::log_event::LogEvent::size_after_enrich",
+        move |b| {
+            b.iter_batched(
+                || {
+                    // A freshly decoded event: owned by one `LogEvent`, size computed on receive.
+                    let log = LogEvent::from(decoded.clone());
+                    log.estimated_json_encoded_size_of();
+                    log
+                },
+                |mut log| {
+                    log.try_insert(event_path!("source_type"), "http_server");
+                    log.insert(event_path!("timestamp"), Utc::now());
+                    log.insert(event_path!("path"), "/v1/input");
+                    let size = log.estimated_json_encoded_size_of();
+                    (log, size) // dropped outside the measurement
+                },
+                BatchSize::SmallInput,
+            );
+        },
+    );
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -55,5 +95,5 @@ criterion_group!(
         .nresamples(100_000)
         // total samples to collect within the set measurement time
         .sample_size(150);
-    targets = rename_key_flat
+    targets = rename_key_flat, size_after_enrich
 );
