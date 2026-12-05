@@ -13404,6 +13404,7 @@ dependencies = [
  "tracing 0.1.44",
  "tracing-core 0.1.36",
  "tracing-limit",
+ "tracing-log",
  "tracing-subscriber",
  "tracing-tower",
  "typetag",

@@ -4,8 +4,8 @@ use std::{
     marker::PhantomData,
     str::FromStr,
     sync::{
-        LazyLock, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        LazyLock, Mutex, MutexGuard, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -16,12 +16,13 @@ use tokio::sync::{
     oneshot,
 };
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
-use tracing::{Event, Subscriber};
+use tracing::{Event, Metadata, Subscriber};
 use tracing_limit::RateLimitedLayer;
+use tracing_log::AsLog;
 use tracing_subscriber::{
-    Layer,
-    filter::LevelFilter,
-    layer::{Context, SubscriberExt},
+    Layer, Registry,
+    filter::{LevelFilter, Targets},
+    layer::{Context, Filter, SubscriberExt},
     registry::LookupSpan,
     util::SubscriberInitExt,
 };
@@ -62,6 +63,193 @@ static SUBSCRIBERS: Mutex<Option<Vec<oneshot::Sender<Vec<LogEvent>>>>> =
 /// has been initialized.
 static SENDER: OnceLock<Sender<LogEvent>> = OnceLock::new();
 
+/// BROADCAST_MAX_LEVEL caches the maximum verbosity of log events delivered to the broadcast
+/// channel that feeds `internal_logs` sources, encoded as a usize (see [`level_filter_to_usize`]).
+/// It is recomputed by [`recompute_broadcast_max_level`] whenever one of its inputs changes: the
+/// levels registered by running `internal_logs` sources (via [`register_broadcast_level`]) and,
+/// while early buffering is active, [`STARTUP_BROADCAST_LEVEL`]. This keeps the log events
+/// delivered to `internal_logs` sources decoupled from the console log level (`VECTOR_LOG`,
+/// `--verbose`, `--quiet`).
+static BROADCAST_MAX_LEVEL: AtomicUsize = AtomicUsize::new(DEFAULT_BROADCAST_MAX_LEVEL);
+
+/// The default broadcast verbosity (3 = `INFO`).
+const DEFAULT_BROADCAST_MAX_LEVEL: usize = 3;
+
+/// STARTUP_BROADCAST_LEVEL holds the verbosity of log events captured while early buffering is
+/// active, before the configuration has been loaded and thus before the `level` of any
+/// `internal_logs` source is known. It is seeded by [`init`] from the console log level, with a
+/// floor of `INFO` so that an `internal_logs` source with the default `level` receives its
+/// startup log events even when the console is quieter.
+static STARTUP_BROADCAST_LEVEL: AtomicUsize = AtomicUsize::new(DEFAULT_BROADCAST_MAX_LEVEL);
+
+/// STARTUP_FILTER_LEVEL is the maximum verbosity [`STARTUP_FILTER`] can enable, without the floor
+/// applied to [`STARTUP_BROADCAST_LEVEL`].
+static STARTUP_FILTER_LEVEL: AtomicUsize = AtomicUsize::new(0);
+
+/// BROADCAST_LEVEL_REGISTRY counts the running `internal_logs` sources registered at each encoded
+/// level, updated by [`register_broadcast_level`] and [`BroadcastLevelRegistration`]'s `Drop`.
+static BROADCAST_LEVEL_REGISTRY: Mutex<[usize; 7]> = Mutex::new([0; 7]);
+
+/// The slot of [`BROADCAST_LEVEL_REGISTRY`] counting the running `internal_logs` sources that
+/// inherit the startup log filter, rather than declaring a level of their own.
+const INHERIT_SLOT: usize = 6;
+
+/// STARTUP_FILTER is the full log filter Vector was started with (`VECTOR_LOG`, `--verbose`, and
+/// `--quiet`), including any target-specific directives. It is applied to the events of
+/// `internal_logs` sources that do not set a `level`.
+static STARTUP_FILTER: RwLock<Option<Targets>> = RwLock::new(None);
+
+/// INHERIT_LEVEL is the maximum verbosity the startup filter can enable, or 0 when no running
+/// source inherits it.
+static INHERIT_LEVEL: AtomicUsize = AtomicUsize::new(0);
+
+/// Checks whether the startup log filter enables an event with the given target and level.
+pub fn startup_filter_enables(target: &str, level: tracing::Level) -> bool {
+    STARTUP_FILTER
+        .read()
+        .expect("Couldn't acquire lock on startup filter")
+        .as_ref()
+        .is_some_and(|filter| filter.would_enable(target, &level))
+}
+
+/// Encodes a [`LevelFilter`] as a usize such that greater values are more verbose, allowing
+/// levels to be compared numerically and stored atomically.
+const fn level_filter_to_usize(level: LevelFilter) -> usize {
+    match level.into_level() {
+        None => 0,
+        Some(tracing::Level::ERROR) => 1,
+        Some(tracing::Level::WARN) => 2,
+        Some(tracing::Level::INFO) => 3,
+        Some(tracing::Level::DEBUG) => 4,
+        Some(tracing::Level::TRACE) => 5,
+    }
+}
+
+const fn usize_to_level_filter(level: usize) -> LevelFilter {
+    match level {
+        0 => LevelFilter::OFF,
+        1 => LevelFilter::ERROR,
+        2 => LevelFilter::WARN,
+        3 => LevelFilter::INFO,
+        4 => LevelFilter::DEBUG,
+        _ => LevelFilter::TRACE,
+    }
+}
+
+fn broadcast_max_level() -> LevelFilter {
+    usize_to_level_filter(BROADCAST_MAX_LEVEL.load(Ordering::Relaxed))
+}
+
+fn startup_filter_level() -> LevelFilter {
+    usize_to_level_filter(STARTUP_FILTER_LEVEL.load(Ordering::Relaxed))
+}
+
+fn inherit_level() -> LevelFilter {
+    usize_to_level_filter(INHERIT_LEVEL.load(Ordering::Relaxed))
+}
+
+fn get_broadcast_level_registry() -> MutexGuard<'static, [usize; 7]> {
+    BROADCAST_LEVEL_REGISTRY
+        .lock()
+        .expect("Couldn't acquire lock on broadcast level registry")
+}
+
+/// Recomputes [`BROADCAST_MAX_LEVEL`] from the levels registered by running `internal_logs`
+/// sources and, while early buffering is active, [`STARTUP_BROADCAST_LEVEL`]. With no registered
+/// sources and early buffering stopped, the level is `OFF` and the broadcast layer is disabled
+/// entirely.
+///
+/// Rebuilding the callsite interest cache prompts `tracing` to re-evaluate which callsites are
+/// enabled (including the global max level hint), so a change takes effect even though the
+/// subscriber was installed earlier.
+fn recompute_broadcast_max_level(registry: &[usize; 7]) {
+    let registered = registry[..INHERIT_SLOT]
+        .iter()
+        .rposition(|&sources| sources > 0)
+        .unwrap_or(0);
+    let startup = if SHOULD_BUFFER.load(Ordering::Acquire) {
+        STARTUP_BROADCAST_LEVEL.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let new = registered.max(startup);
+    let old = BROADCAST_MAX_LEVEL.swap(new, Ordering::SeqCst);
+    let inherit = if registry[INHERIT_SLOT] > 0 {
+        STARTUP_FILTER_LEVEL.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let old_inherit = INHERIT_LEVEL.swap(inherit, Ordering::SeqCst);
+    if new != old || inherit != old_inherit {
+        tracing_core::callsite::rebuild_interest_cache();
+        // `log` records are discarded below `log::max_level` before reaching `tracing`, and that
+        // ceiling is only set once, when the subscriber is installed.
+        tracing_log::log::set_max_level(LevelFilter::current().as_log());
+    }
+}
+
+/// Registers a verbosity level of log events to deliver to `internal_logs` sources, for the
+/// lifetime of the returned registration. `None` inherits the full startup log filter.
+///
+/// The broadcast channel is shared by all `internal_logs` sources, so it carries events for the
+/// most verbose of them, and each source is responsible for dropping events below its own
+/// configured level. Dropping the registration — when its source is stopped or removed by a
+/// configuration reload — recomputes the level, so the process does not keep paying for a
+/// verbosity that no running source asks for.
+pub fn register_broadcast_level(level: Option<LevelFilter>) -> BroadcastLevelRegistration {
+    let level = level.map_or(INHERIT_SLOT, level_filter_to_usize);
+    let mut registry = get_broadcast_level_registry();
+    registry[level] += 1;
+    recompute_broadcast_max_level(&registry);
+    BroadcastLevelRegistration { level }
+}
+
+/// A running `internal_logs` source's interest in log events at a given level, created by
+/// [`register_broadcast_level`]. Dropping it deregisters the level and recomputes the verbosity
+/// of the broadcast channel.
+#[derive(Debug)]
+pub struct BroadcastLevelRegistration {
+    level: usize,
+}
+
+impl Drop for BroadcastLevelRegistration {
+    fn drop(&mut self) {
+        let mut registry = get_broadcast_level_registry();
+        registry[self.level] = registry[self.level].saturating_sub(1);
+        recompute_broadcast_max_level(&registry);
+    }
+}
+
+/// A level filter for the broadcast layer that reads [`BROADCAST_MAX_LEVEL`] on every check,
+/// so that it can be raised at runtime, after the subscriber has been installed.
+///
+/// Spans follow the startup log filter regardless of the event levels, and `ERROR` spans, which
+/// include the component spans, are always enabled: their fields are captured when they are
+/// created, so a component spawned while no `internal_logs` source is running would otherwise lack
+/// them if such a source were added by a later reload.
+struct BroadcastFilter;
+
+impl<S: Subscriber> Filter<S> for BroadcastFilter {
+    fn enabled(&self, metadata: &Metadata<'_>, _cx: &Context<'_, S>) -> bool {
+        let level = *metadata.level();
+        (metadata.is_span() && level == tracing::Level::ERROR)
+            || broadcast_max_level() >= level
+            || (inherit_level() >= level && startup_filter_enables(metadata.target(), level))
+            || (metadata.is_span()
+                && startup_filter_level() >= level
+                && startup_filter_enables(metadata.target(), level))
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(
+            broadcast_max_level()
+                .max(inherit_level())
+                .max(startup_filter_level())
+                .max(LevelFilter::ERROR),
+        )
+    }
+}
+
 fn metrics_layer_enabled() -> bool {
     !matches!(std::env::var("DISABLE_INTERNAL_METRICS_TRACING_INTEGRATION"), Ok(x) if x == "true")
 }
@@ -79,12 +267,35 @@ pub fn init(
         "logging filter targets were not formatted correctly or did not specify a valid level",
     );
 
+    // Seed the verbosity of the early-buffering window: the `level` of any `internal_logs`
+    // sources is not known until the configuration has been loaded, so startup log events are
+    // captured at the console log level, with a floor of `INFO` to match the default
+    // `internal_logs` level. Once early buffering stops, only registered source levels apply.
+    let startup_level = Filter::<Registry>::max_level_hint(&fmt_filter).map_or(
+        level_filter_to_usize(LevelFilter::TRACE),
+        level_filter_to_usize,
+    );
+    STARTUP_BROADCAST_LEVEL.store(
+        startup_level.max(DEFAULT_BROADCAST_MAX_LEVEL),
+        Ordering::Relaxed,
+    );
+    STARTUP_FILTER_LEVEL.store(startup_level, Ordering::Relaxed);
+    *STARTUP_FILTER
+        .write()
+        .expect("Couldn't acquire lock on startup filter") = Some(fmt_filter.clone());
+    recompute_broadcast_max_level(&get_broadcast_level_registry());
+
     let metrics_layer =
         metrics_layer_enabled().then(|| MetricsLayer::new().with_filter(LevelFilter::INFO));
 
     // The broadcast layer feeds the internal_logs source. By default it is NOT rate limited so
     // that users can capture ALL internal Vector logs for debugging/monitoring. Rate limiting can
     // be opted into by passing `Some(rate)` for `broadcast_rate_limit`.
+    //
+    // It is filtered by `BroadcastFilter` rather than the console filter so that the log events
+    // delivered to `internal_logs` sources are decoupled from the console log level: each such
+    // source declares its own `level` (defaulting to `INFO`) and registers it for its lifetime
+    // when it is built.
     //
     // Two separate `Option<Layer>` values are used rather than a single branch because
     // `RateLimitedLayer<BroadcastLayer<S>>` and `BroadcastLayer<S>` are distinct types.
@@ -93,11 +304,11 @@ pub fn init(
     let rate_limited_broadcast = broadcast_rate_limit.map(|rate| {
         RateLimitedLayer::new(BroadcastLayer::new())
             .with_default_limit(rate.get())
-            .with_filter(fmt_filter.clone())
+            .with_filter(BroadcastFilter)
     });
     let unlimited_broadcast = broadcast_rate_limit
         .is_none()
-        .then(|| BroadcastLayer::new().with_filter(fmt_filter.clone()));
+        .then(|| BroadcastLayer::new().with_filter(BroadcastFilter));
     debug_assert_ne!(
         rate_limited_broadcast.is_some(),
         unlimited_broadcast.is_some()
@@ -152,10 +363,17 @@ pub fn init(
     }
 }
 
+/// Resets the early-buffering machinery to its process-start state, so that each test can
+/// exercise the full startup lifecycle regardless of which tests ran in the same process before
+/// it.
 #[cfg(test)]
 #[expect(clippy::must_use_candidate, reason = "Previous contents are optional")]
 pub fn reset_early_buffer() -> Option<Vec<LogEvent>> {
-    get_early_buffer().replace(Vec::new())
+    *get_trace_subscriber_list() = Some(Vec::new());
+    SHOULD_BUFFER.store(true, Ordering::Release);
+    let events = get_early_buffer().replace(Vec::new());
+    recompute_broadcast_max_level(&get_broadcast_level_registry());
+    events
 }
 
 #[cfg(all(test, feature = "sources-internal_logs", feature = "sources-socket"))]
@@ -281,6 +499,10 @@ pub fn stop_early_buffering() {
             _ = subscriber_tx.send(buffered_events.clone());
         }
     }
+
+    // The startup level only applies while early buffering is active; from here on, the broadcast
+    // level reflects only the levels registered by running `internal_logs` sources.
+    recompute_broadcast_max_level(&get_broadcast_level_registry());
 }
 
 /// A subscription to the log events flowing in via `tracing`, in the Vector native format.
@@ -562,5 +784,39 @@ mod tests {
             messages[2]
         );
         assert_eq!(messages[3], "Rate limited broadcast message.");
+    }
+
+    /// The broadcast level must track the levels of the registered `internal_logs` sources —
+    /// dropping down again as registrations are dropped, and all the way to `OFF` when none
+    /// remain — plus the startup level while early buffering is active.
+    #[test]
+    #[serial]
+    fn broadcast_level_follows_registrations() {
+        // Simulate startup being complete, so that only registrations count.
+        SHOULD_BUFFER.store(false, Ordering::Release);
+        recompute_broadcast_max_level(&get_broadcast_level_registry());
+        assert_eq!(broadcast_max_level(), LevelFilter::OFF);
+
+        let info_registration = register_broadcast_level(Some(LevelFilter::INFO));
+        assert_eq!(broadcast_max_level(), LevelFilter::INFO);
+
+        let trace_registration = register_broadcast_level(Some(LevelFilter::TRACE));
+        assert_eq!(broadcast_max_level(), LevelFilter::TRACE);
+
+        drop(trace_registration);
+        assert_eq!(broadcast_max_level(), LevelFilter::INFO);
+
+        drop(info_registration);
+        assert_eq!(broadcast_max_level(), LevelFilter::OFF);
+
+        // While early buffering is active, the startup level applies even with no registrations.
+        STARTUP_BROADCAST_LEVEL.store(level_filter_to_usize(LevelFilter::DEBUG), Ordering::Relaxed);
+        SHOULD_BUFFER.store(true, Ordering::Release);
+        recompute_broadcast_max_level(&get_broadcast_level_registry());
+        assert_eq!(broadcast_max_level(), LevelFilter::DEBUG);
+
+        // Leave the process-global state as a fresh test expects it.
+        STARTUP_BROADCAST_LEVEL.store(DEFAULT_BROADCAST_MAX_LEVEL, Ordering::Relaxed);
+        recompute_broadcast_max_level(&get_broadcast_level_registry());
     }
 }
