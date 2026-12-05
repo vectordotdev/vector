@@ -257,6 +257,51 @@ impl PodMetadataAnnotator {
     }
 }
 
+/// Removes the [`Pod`] fields that are not used to annotate events or to find log files,
+/// to reduce the memory used by the pod store. Pods read from the store are trimmed, so
+/// update this function before reading a new field.
+pub(super) fn trim_pod(pod: &mut Pod) {
+    pod.metadata.managed_fields = None;
+
+    if let Some(spec) = pod.spec.take() {
+        pod.spec = Some(PodSpec {
+            node_name: spec.node_name,
+            containers: spec
+                .containers
+                .into_iter()
+                .map(|container| Container {
+                    name: container.name,
+                    image: container.image,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+
+    if let Some(status) = pod.status.take() {
+        pod.status = Some(PodStatus {
+            pod_ip: status.pod_ip,
+            pod_ips: status.pod_ips,
+            container_statuses: status.container_statuses.map(|statuses| {
+                statuses
+                    .into_iter()
+                    .map(|status| ContainerStatus {
+                        name: status.name,
+                        image: status.image,
+                        image_id: status.image_id,
+                        container_id: status.container_id,
+                        ready: status.ready,
+                        restart_count: status.restart_count,
+                        ..Default::default()
+                    })
+                    .collect()
+            }),
+            ..Default::default()
+        });
+    }
+}
+
 fn annotate_from_file_info(
     log: &mut LogEvent,
     fields_spec: &FieldsSpec,
@@ -543,9 +588,13 @@ fn annotate_from_container(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::BTreeMap, path::PathBuf};
 
-    use k8s_openapi::api::core::v1::PodIP;
+    use k8s_openapi::{
+        api::core::v1::{EnvVar, PodCondition, PodIP, Volume},
+        apimachinery::pkg::apis::meta::v1::{ManagedFieldsEntry, OwnerReference},
+    };
+    use kube::runtime::{reflector, watcher};
     use similar_asserts::assert_eq;
     use vector_lib::lookup::{event_path, metadata_path};
 
@@ -1174,6 +1223,145 @@ mod tests {
             let mut log = LogEvent::default();
             annotate_from_container(&mut log, &fields_spec, &container, log_namespace);
             assert_eq!(log, expected);
+        }
+    }
+
+    fn container(name: &str) -> Container {
+        Container {
+            name: name.to_owned(),
+            image: Some(format!("{name}-image")),
+            args: Some(vec!["--flag".to_owned()]),
+            env: Some(vec![EnvVar {
+                name: "SCRIPT".to_owned(),
+                value: Some("echo hello".to_owned()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    }
+
+    fn container_status(name: &str) -> ContainerStatus {
+        ContainerStatus {
+            name: name.to_owned(),
+            image: format!("{name}-image"),
+            image_id: format!("{name}-image-id"),
+            container_id: Some(format!("{name}-id")),
+            ready: true,
+            restart_count: 3,
+            ..Default::default()
+        }
+    }
+
+    fn untrimmed_pod() -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                name: Some("sandbox0-name".to_owned()),
+                namespace: Some("sandbox0-ns".to_owned()),
+                uid: Some("sandbox0-uid".to_owned()),
+                labels: Some(BTreeMap::from([("app".to_owned(), "web".to_owned())])),
+                annotations: Some(BTreeMap::from([("note".to_owned(), "x".to_owned())])),
+                owner_references: Some(vec![OwnerReference {
+                    kind: "TaskRun".to_owned(),
+                    name: "run-1".to_owned(),
+                    ..Default::default()
+                }]),
+                managed_fields: Some(vec![ManagedFieldsEntry {
+                    manager: Some("kubelet".to_owned()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            spec: Some(PodSpec {
+                node_name: Some("node-1".to_owned()),
+                containers: vec![container("sandbox0-container0-name"), container("sidecar")],
+                init_containers: Some(vec![container("init")]),
+                volumes: Some(vec![Volume {
+                    name: "workspace".to_owned(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            status: Some(PodStatus {
+                phase: Some("Running".to_owned()),
+                pod_ip: Some("10.0.0.1".to_owned()),
+                pod_ips: Some(vec![PodIP {
+                    ip: "10.0.0.1".to_owned(),
+                }]),
+                container_statuses: Some(vec![
+                    container_status("sandbox0-container0-name"),
+                    container_status("sidecar"),
+                ]),
+                init_container_statuses: Some(vec![container_status("init")]),
+                conditions: Some(vec![PodCondition {
+                    type_: "Ready".to_owned(),
+                    status: "True".to_owned(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn annotate_from_store(pod: &Pod, container: &str, log_namespace: LogNamespace) -> Event {
+        let mut writer = reflector::store::Writer::default();
+        writer.apply_watcher_event(&watcher::Event::Apply(pod.clone()));
+        let annotator =
+            PodMetadataAnnotator::new(writer.as_reader(), FieldsSpec::default(), log_namespace);
+        let mut event = Event::Log(LogEvent::default());
+        let file =
+            format!("/var/log/pods/sandbox0-ns_sandbox0-name_sandbox0-uid/{container}/1.log");
+        annotator
+            .annotate(&mut event, &file)
+            .expect("valid log file path");
+        event
+    }
+
+    #[test]
+    fn trim_pod_drops_unused_fields() {
+        let mut pod = untrimmed_pod();
+        trim_pod(&mut pod);
+
+        assert!(pod.metadata.managed_fields.is_none());
+        let spec = pod.spec.as_ref().unwrap();
+        assert!(spec.init_containers.is_none());
+        assert!(spec.volumes.is_none());
+        assert!(
+            spec.containers
+                .iter()
+                .all(|c| c.env.is_none() && c.args.is_none())
+        );
+        let status = pod.status.as_ref().unwrap();
+        assert!(status.conditions.is_none());
+        assert!(status.init_container_statuses.is_none());
+        assert!(
+            status
+                .container_statuses
+                .iter()
+                .flatten()
+                .all(|s| s.ready && s.restart_count == 3)
+        );
+    }
+
+    #[test]
+    fn trim_pod_keeps_annotated_fields() {
+        let pod_without_spec_or_status = Pod {
+            spec: None,
+            status: None,
+            ..untrimmed_pod()
+        };
+
+        for pod in [untrimmed_pod(), pod_without_spec_or_status] {
+            let mut trimmed = pod.clone();
+            trim_pod(&mut trimmed);
+
+            for container in ["sandbox0-container0-name", "init"] {
+                for log_namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+                    assert_eq!(
+                        annotate_from_store(&trimmed, container, log_namespace),
+                        annotate_from_store(&pod, container, log_namespace)
+                    );
+                }
+            }
         }
     }
 }
