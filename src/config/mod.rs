@@ -801,7 +801,7 @@ mod tests {
     #[tokio::test]
     #[cfg(all(unix, feature = "sources-file_descriptor"))]
     async fn no_conflict_fd_resources() {
-        use crate::sources::file_descriptors::file_descriptor::null_fd;
+        use crate::sources::file_descriptor::null_fd;
         let fd1 = null_fd().unwrap();
         let fd2 = null_fd().unwrap();
         let result = load(
