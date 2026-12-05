@@ -55,9 +55,15 @@ pub mod elasticsearch;
 pub mod file;
 #[cfg(feature = "sinks-gcp")]
 pub mod gcp;
-#[cfg(feature = "sinks-gcp-chronicle")]
+#[cfg(any(feature = "sinks-gcp-chronicle", feature = "sinks-gcp_secops_logs"))]
 pub mod gcp_chronicle_unstructured;
-#[cfg(any(feature = "sinks-gcp-chronicle", feature = "sinks-gcp"))]
+#[cfg(feature = "sinks-gcp_secops_logs")]
+pub mod gcp_secops_logs;
+#[cfg(any(
+    feature = "sinks-gcp-chronicle",
+    feature = "sinks-gcp",
+    feature = "sinks-gcp_secops_logs"
+))]
 pub mod gcs_common;
 #[cfg(any(
     feature = "sinks-greptimedb_metrics",
