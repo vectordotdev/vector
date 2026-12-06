@@ -150,7 +150,6 @@ impl CharacterDelimitedDecoder {
     }
 
     /// Whether the decoder is skipping the rest of an oversized frame.
-    #[cfg(test)]
     pub(super) const fn is_discarding(&self) -> bool {
         self.discarding
     }
