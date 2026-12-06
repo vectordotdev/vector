@@ -576,6 +576,26 @@ mod tests {
     }
 
     #[test]
+    fn non_octet_decode_keeps_frame_after_bare_delimiter_of_oversized_tail() {
+        let mut decoder = OctetCountingDecoder::new_with_max_length(4);
+        let mut buffer = BytesMut::new();
+
+        // As above, but the oversized frame ends with a delimiter that arrives
+        // on its own, directly followed by a valid line.
+        buffer.put(&b"xxxxx\nyyyyy"[..]);
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+        buffer.put(&b"zzzzz"[..]);
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+
+        buffer.put(&b"\nok\n"[..]);
+        assert_eq!(
+            Ok(Some("ok".into())),
+            decoder.decode(&mut buffer).map_err(|_| false)
+        );
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+    }
+
+    #[test]
     fn non_octet_decode_accepts_exactly_max_length_line() {
         let mut decoder = OctetCountingDecoder::new_with_max_length(16);
 
