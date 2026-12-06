@@ -109,6 +109,8 @@ pub struct CharacterDelimitedDecoder {
     pub max_length: usize,
     /// The behavior when a frame exceeds `max_length`.
     pub oversized_action: OversizedAction,
+    /// Whether the decoder is skipping the rest of an oversized frame, up to the next delimiter.
+    discarding: bool,
 }
 
 impl CharacterDelimitedDecoder {
@@ -119,6 +121,7 @@ impl CharacterDelimitedDecoder {
             delimiter,
             max_length: usize::MAX,
             oversized_action: OversizedAction::Drop,
+            discarding: false,
         }
     }
 
@@ -145,6 +148,42 @@ impl CharacterDelimitedDecoder {
     pub const fn max_length(&self) -> usize {
         self.max_length
     }
+
+    /// Whether the decoder is skipping the rest of an oversized frame.
+    #[cfg(test)]
+    pub(super) const fn is_discarding(&self) -> bool {
+        self.discarding
+    }
+}
+
+impl CharacterDelimitedDecoder {
+    /// Handles a buffer that already holds more than `max_length` bytes without a delimiter.
+    ///
+    /// The buffered bytes are released and the rest of the frame is discarded as it arrives, so
+    /// a peer that never sends a delimiter cannot grow the buffer without bound.
+    fn handle_oversized_partial_frame(&mut self, buf: &mut BytesMut) -> Option<Bytes> {
+        self.discarding = true;
+        match self.oversized_action {
+            OversizedAction::Drop => {
+                emit(DecoderFrameTooLongError {
+                    length: buf.len(),
+                    max_length: self.max_length,
+                });
+                buf.clear();
+                None
+            }
+            OversizedAction::Truncate => {
+                warn!(
+                    message = "Truncating frame larger than max_length.",
+                    buffered_len = buf.len(),
+                    max_length = self.max_length,
+                );
+                let frame = buf.split_to(self.max_length).freeze();
+                buf.clear();
+                Some(frame)
+            }
+        }
+    }
 }
 
 impl Decoder for CharacterDelimitedDecoder {
@@ -157,11 +196,29 @@ impl Decoder for CharacterDelimitedDecoder {
             // sub-buffers delimited by `self.delimiter` with size no more than
             // `self.max_length`. If a sub-buffer is found that exceeds
             // `self.max_length` we either discard it or truncate it (depending
-            // on `self.oversized_action`), else we return it. At the end of
-            // the buffer if the delimiter is not present the remainder of the
-            // buffer is discarded.
+            // on `self.oversized_action`), else we return it.
+            //
+            // The limit is enforced as data arrives: once more than
+            // `self.max_length` bytes are buffered without a delimiter, the
+            // frame is handled as oversized and the rest of it is skipped up to
+            // the next delimiter, instead of being buffered.
+            if self.discarding {
+                let Some(next_delimiter_idx) = memchr(self.delimiter, buf) else {
+                    buf.clear();
+                    return Ok(None);
+                };
+                buf.advance(next_delimiter_idx + 1);
+                self.discarding = false;
+                continue;
+            }
+
             match memchr(self.delimiter, buf) {
-                None => return Ok(None),
+                None => {
+                    if buf.len() > self.max_length {
+                        return Ok(self.handle_oversized_partial_frame(buf));
+                    }
+                    return Ok(None);
+                }
                 Some(next_delimiter_idx) => {
                     if next_delimiter_idx > self.max_length {
                         match self.oversized_action {
@@ -199,37 +256,17 @@ impl Decoder for CharacterDelimitedDecoder {
     }
 
     fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<Bytes>, Self::Error> {
-        match self.decode(buf)? {
-            Some(frame) => Ok(Some(frame)),
-            None => {
-                if buf.is_empty() {
-                    Ok(None)
-                } else if buf.len() > self.max_length {
-                    match self.oversized_action {
-                        OversizedAction::Drop => {
-                            emit(DecoderFrameTooLongError {
-                                length: buf.len(),
-                                max_length: self.max_length,
-                            });
-                            buf.clear();
-                            Ok(None)
-                        }
-                        OversizedAction::Truncate => {
-                            warn!(
-                                message = "Truncating frame larger than max_length.",
-                                original_len = buf.len(),
-                                max_length = self.max_length,
-                            );
-                            let frame = buf.split_to(self.max_length).freeze();
-                            buf.clear();
-                            Ok(Some(frame))
-                        }
-                    }
-                } else {
-                    let bytes: Bytes = buf.split_to(buf.len()).freeze();
-                    Ok(Some(bytes))
-                }
-            }
+        // `decode` handles oversized frames, so whatever it leaves behind fits in `max_length`.
+        if let Some(frame) = self.decode(buf)? {
+            return Ok(Some(frame));
+        }
+        // The stream ended, so there is no tail of an oversized frame left to skip.
+        self.discarding = false;
+        if buf.is_empty() {
+            Ok(None)
+        } else {
+            let bytes: Bytes = buf.split_to(buf.len()).freeze();
+            Ok(Some(bytes))
         }
     }
 }
@@ -352,6 +389,66 @@ mod tests {
         assert!(codec.decode(buf).unwrap().is_none());
         buf.put(&b"a"[..]);
         assert!(codec.decode(buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn decode_bounds_buffer_without_delimiter() {
+        const MAX_LENGTH: usize = 8;
+
+        let mut codec = CharacterDelimitedDecoder::new_with_max_length(b'\n', MAX_LENGTH);
+        let buf = &mut BytesMut::new();
+
+        // A peer that never sends a delimiter must not be able to grow the buffer.
+        for _ in 0..1_000 {
+            buf.put_slice(b"aaaa");
+            assert_eq!(codec.decode(buf).unwrap(), None);
+            assert!(buf.len() <= MAX_LENGTH);
+        }
+
+        // The tail of the oversized frame is skipped, and the next frame is intact.
+        buf.put_slice(b"tail\nok\n");
+        assert_eq!(codec.decode(buf).unwrap(), Some(Bytes::from("ok")));
+        assert_eq!(codec.decode(buf).unwrap(), None);
+    }
+
+    #[test]
+    fn decode_truncate_bounds_buffer_without_delimiter() {
+        const MAX_LENGTH: usize = 4;
+
+        let mut codec = CharacterDelimitedDecoder::new_with_max_length(b'\n', MAX_LENGTH)
+            .with_oversized_action(OversizedAction::Truncate);
+        let buf = &mut BytesMut::new();
+
+        // The truncated frame is emitted once the limit is exceeded, before the delimiter arrives.
+        buf.put_slice(b"abcdefgh");
+        assert_eq!(codec.decode(buf).unwrap(), Some(Bytes::from("abcd")));
+        assert!(buf.is_empty());
+
+        // The rest of that frame is discarded as it arrives.
+        buf.put_slice(b"ijkl");
+        assert_eq!(codec.decode(buf).unwrap(), None);
+        assert!(buf.is_empty());
+
+        buf.put_slice(b"mn\nok\n");
+        assert_eq!(codec.decode(buf).unwrap(), Some(Bytes::from("ok")));
+        assert_eq!(codec.decode(buf).unwrap(), None);
+    }
+
+    #[test]
+    fn decode_eof_ends_discarding() {
+        const MAX_LENGTH: usize = 4;
+
+        let mut codec = CharacterDelimitedDecoder::new_with_max_length(b'\n', MAX_LENGTH);
+        let buf = &mut BytesMut::new();
+
+        buf.put_slice(b"toolong");
+        assert_eq!(codec.decode(buf).unwrap(), None);
+        buf.put_slice(b"more");
+        assert_eq!(codec.decode_eof(buf).unwrap(), None);
+
+        // After the end of the stream the decoder starts on a fresh frame.
+        buf.put_slice(b"ok");
+        assert_eq!(codec.decode_eof(buf).unwrap(), Some(Bytes::from("ok")));
     }
 
     #[test]

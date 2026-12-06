@@ -244,11 +244,12 @@ impl OctetCountingDecoder {
             .map(|state| self.octet_decode(state, src))
     }
 
-    /// Newline fallback on raw bytes. Enforces `max_length` incrementally,
-    /// unlike the underlying decoder (which only checks at the delimiter):
+    /// Newline fallback on raw bytes. Enforces `max_length` incrementally:
     /// past the limit with no newline in sight, discard up to the next
     /// newline (as `LinesCodec` did), so a never-terminating sender cannot
-    /// grow the buffer unbounded.
+    /// grow the buffer unbounded. The underlying decoder enforces the same
+    /// limit, and takes over the discarding when it is the one that meets an
+    /// oversized partial tail after skipping a line.
     fn newline_decode(&mut self, src: &mut BytesMut) -> Result<Option<Bytes>, BoxedFramingError> {
         loop {
             if self.newline_discarding {
@@ -541,7 +542,7 @@ mod tests {
         buffer.put(&vec![b'y'; 4096][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty(), "oversized partial tail must be consumed");
-        assert!(decoder.newline_discarding);
+        assert!(decoder.newline_discarding || decoder.other.is_discarding());
 
         // The rest of the discarded frame is dropped up to its newline...
         buffer.put(&b"tail\n"[..]);
@@ -589,7 +590,7 @@ mod tests {
         buffer.put(&vec![b'y'; 100][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty());
-        assert!(decoder.newline_discarding);
+        assert!(decoder.newline_discarding || decoder.other.is_discarding());
     }
 
     #[test]
