@@ -278,6 +278,7 @@ impl WebSocketSource {
     ) -> Result<(), WebSocketSourceError> {
         info!("Reconnecting to WebSocket...");
 
+        _ = ws_sink.close().await;
         let (new_sink, new_source) = self.connect(out).await?;
 
         *ws_sink = new_sink;
@@ -695,12 +696,14 @@ mod tests {
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
         tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                // Accept the connection to establish the WebSocket.
-                let mut websocket = accept_async(stream).await.expect("Failed to accept");
-                // Simply wait forever without responding to pings.
-                while websocket.next().await.is_some() {
-                    // Do nothing
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    // Accept the connection to establish the WebSocket.
+                    let mut websocket = accept_async(stream).await.expect("Failed to accept");
+                    // Simply wait forever without responding to pings.
+                    while websocket.next().await.is_some() {
+                        // Do nothing
+                    }
                 }
             }
         });
