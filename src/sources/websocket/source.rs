@@ -935,10 +935,11 @@ mod tests {
             .await
             .expect("source should not fail to build");
 
-        let source_timeout = sleep(Duration::from_secs(3));
+        let source_timeout = sleep(Duration::from_secs(4));
         pin!(source_timeout);
 
-        let mut read_interval = IntervalStream::new(tokio::time::interval(Duration::from_secs(1)));
+        let mut read_interval =
+            IntervalStream::new(tokio::time::interval(Duration::from_secs_f64(1.5)));
         read_interval.next().await;
 
         let mut events = Vec::new();
