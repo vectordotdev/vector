@@ -97,23 +97,36 @@ impl ReaderRegistry {
     pub(crate) fn insert(&mut self, fingerprint: FileFingerprint, watcher: FileWatcher) {
         // Preserve the current discovery policy for duplicate fingerprints. Rotation will use
         // explicit reader lifecycle operations rather than treating this index as ownership.
-        let position = self
-            .reader_id(&fingerprint)
-            .map_or(self.readers.len(), |old_id| {
-                let position = self
-                    .readers
-                    .get_index_of(&old_id)
-                    .expect("indexed reader exists");
-                self.forget(old_id);
-                position
-            });
-        let id = ReaderId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .expect("reader identity exhausted");
-        self.readers.shift_insert(
-            position,
+        if let Some(old_id) = self.reader_id(&fingerprint) {
+            let position = self
+                .readers
+                .get_index_of(&old_id)
+                .expect("indexed reader exists");
+            let id = self.allocate_reader_id();
+            self.readers
+                .replace_index(position, id)
+                .expect("new reader identity is unique");
+            let (_, previous) = self
+                .readers
+                .get_index_mut(position)
+                .expect("replaced reader slot exists");
+            let previous = std::mem::replace(
+                previous,
+                TrackedReader {
+                    fingerprint,
+                    watcher,
+                },
+            );
+            self.retired.remove(&old_id);
+            if self.by_fingerprint.get(&previous.fingerprint) == Some(&old_id) {
+                self.by_fingerprint.remove(&previous.fingerprint);
+            }
+            self.by_fingerprint.insert(fingerprint, id);
+            return;
+        }
+
+        let id = self.allocate_reader_id();
+        self.readers.insert(
             id,
             TrackedReader {
                 fingerprint,
@@ -123,18 +136,13 @@ impl ReaderRegistry {
         self.by_fingerprint.insert(fingerprint, id);
     }
 
-    /// Drop a reader and every index entry that referred to it.
-    ///
-    /// The only place a reader leaves the table. Removing it from `readers` alone would leave a
-    /// dangling id behind in `retired`, and the lookup there resolves ids with `expect`.
-    fn forget(&mut self, id: ReaderId) {
-        let Some(reader) = self.readers.shift_remove(&id) else {
-            return;
-        };
-        self.retired.remove(&id);
-        if self.by_fingerprint.get(&reader.fingerprint) == Some(&id) {
-            self.by_fingerprint.remove(&reader.fingerprint);
-        }
+    fn allocate_reader_id(&mut self) -> ReaderId {
+        let id = ReaderId(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("reader identity exhausted");
+        id
     }
 
     pub(crate) fn rekey(&mut self, old: FileFingerprint, new: FileFingerprint) -> bool {
@@ -506,18 +514,34 @@ mod tests {
         };
         let first = FileFingerprint::FirstLinesChecksum(1);
         let second = FileFingerprint::FirstLinesChecksum(2);
+        let third = FileFingerprint::FirstLinesChecksum(3);
         let mut registry = ReaderRegistry::new();
         registry.insert(first, make().await.unwrap());
         registry.insert(second, make().await.unwrap());
+        registry.insert(third, make().await.unwrap());
         let retired_id = registry.reader_id(&first).unwrap();
         let second_id = registry.reader_id(&second).unwrap();
+        let third_id = registry.reader_id(&third).unwrap();
+        let second_position = registry.readers.get_index_of(&second_id).unwrap();
+        let third_position = registry.readers.get_index_of(&third_id).unwrap();
         registry.insert(first, make().await.unwrap());
-        assert_ne!(registry.reader_id(&first), Some(retired_id));
+        let replacement_id = registry.reader_id(&first).unwrap();
+        assert_ne!(replacement_id, retired_id);
+        assert_eq!(registry.readers.get_index_of(&replacement_id), Some(0));
         assert!(registry.get_by_id_mut(retired_id).is_none());
         assert_eq!(registry.reader_id(&second), Some(second_id));
         assert_eq!(
+            registry.readers.get_index_of(&second_id),
+            Some(second_position)
+        );
+        assert_eq!(registry.reader_id(&third), Some(third_id));
+        assert_eq!(
+            registry.readers.get_index_of(&third_id),
+            Some(third_position)
+        );
+        assert_eq!(
             registry.keys().copied().collect::<Vec<_>>(),
-            vec![first, second]
+            vec![first, second, third]
         );
         assert!(!registry.rekey(first, second));
         assert_eq!(registry.reader_id(&second), Some(second_id));
