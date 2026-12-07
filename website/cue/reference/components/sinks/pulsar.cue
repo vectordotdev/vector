@@ -4,11 +4,11 @@ components: sinks: pulsar: {
 	title: "Apache Pulsar"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -17,16 +17,16 @@ components: sinks: pulsar: {
 		healthcheck: enabled: true
 		send: {
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "lz4", "zlib", "zstd", "snappy"]
-				levels: ["none"]
+				levels:     ["none"]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["text", "json", "avro"]
+					enum:    ["text", "json", "avro"]
 				}
 			}
 			request: enabled: false
@@ -42,7 +42,7 @@ components: sinks: pulsar: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "disabled"
+						ssl:       "disabled"
 					}
 				}
 			}
@@ -51,7 +51,7 @@ components: sinks: pulsar: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.pulsar.configuration

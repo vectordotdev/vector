@@ -3,8 +3,7 @@ sinks:
     type: opentelemetry
     inputs:
       - my-source-or-transform-id
-    protocol:
-      encoding:
-        codec: json
-      type: http
-      uri: https://10.22.212.22:9000/endpoint
+    encoding:
+      codec: otlp
+    protocol: http
+    uri: https://10.22.212.22:9000/endpoint
