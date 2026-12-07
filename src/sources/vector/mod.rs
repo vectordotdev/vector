@@ -1,5 +1,6 @@
 //! The `vector` source. See [`VectorConfig`].
 use std::net::SocketAddr;
+use vector_lib::internal_event::{emit, register};
 
 use chrono::Utc;
 use futures::TryFutureExt;
@@ -17,10 +18,7 @@ use vector_lib::{
 
 use crate::{
     SourceSender,
-    config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput,
-    },
+    config::{DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
     internal_events::{EventsReceived, GrpcEventDecodeError, StreamClosedError},
     proto::vector as proto,
     sources::{
@@ -61,7 +59,7 @@ impl proto::Service for Service {
             match Event::try_from(wrapper) {
                 Ok(event) => events.push(event),
                 Err(error) => {
-                    emit!(GrpcEventDecodeError { error: &error });
+                    emit(GrpcEventDecodeError { error: &error });
                     return Err(Status::invalid_argument(error.to_string()));
                 }
             }
@@ -83,7 +81,7 @@ impl proto::Service for Service {
 
         let count = events.len();
         let byte_size = events.estimated_json_encoded_size_of();
-        let events_received = register!(EventsReceived);
+        let events_received = register(EventsReceived);
         events_received.emit(CountByteSize(count, byte_size));
 
         let receiver = BatchNotifier::maybe_apply_to(self.acknowledgements, &mut events);
@@ -93,7 +91,7 @@ impl proto::Service for Service {
             .send_batch(events)
             .map_err(|error| {
                 let message = error.to_string();
-                emit!(StreamClosedError { count });
+                emit(StreamClosedError { count });
                 Status::unavailable(message)
             })
             .and_then(|()| handle_batch_status(receiver))
@@ -144,9 +142,6 @@ pub struct VectorConfig {
     #[serde(default)]
     tls: Option<TlsEnableableConfig>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     #[serde(default)]
     keepalive: GrpcKeepaliveConfig,
 
@@ -173,7 +168,6 @@ impl Default for VectorConfig {
             version: None,
             address: "0.0.0.0:6000".parse().unwrap(),
             tls: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: GrpcKeepaliveConfig::default(),
             log_namespace: None,
         }
@@ -191,7 +185,7 @@ impl GenerateConfig for VectorConfig {
 impl SourceConfig for VectorConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<Source> {
         let tls_settings = MaybeTlsSettings::from_config(self.tls.as_ref(), true)?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         // Create the custom Vector service (existing).
@@ -597,7 +591,7 @@ mod tests {
             proto::ServingStatus::Serving as i32
         );
         let observations_before_expiry = max_connection_age_connection_observations();
-        assert!(!observations_before_expiry.is_empty());
+        assert_ne!(observations_before_expiry, [] as [std::net::SocketAddr; 0]);
 
         sleep(Duration::from_millis(1500)).await;
 

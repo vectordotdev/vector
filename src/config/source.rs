@@ -9,10 +9,7 @@ use vector_config_common::{
 };
 use vector_config_macros::configurable_component;
 use vector_lib::{
-    config::{
-        AcknowledgementsConfig, GlobalOptions, LogNamespace, SourceAcknowledgementsConfig,
-        SourceOutput,
-    },
+    config::{GlobalOptions, LogNamespace, SourceOutput},
     source::Source,
 };
 use vector_vrl_metrics::MetricsStorage;
@@ -92,6 +89,19 @@ pub trait SourceConfig: DynClone + NamedComponent + core::fmt::Debug + Send + Sy
     /// If an error occurs while building the source, an error variant explaining the issue is
     /// returned.
     async fn build(&self, cx: SourceContext) -> crate::Result<Source>;
+
+    /// Validates structural constraints on the source configuration that do not require
+    /// environment resources.
+    ///
+    /// Called during config compilation so errors are reported before the topology is built.
+    ///
+    /// # Errors
+    ///
+    /// If validation does not succeed, an error variant containing a list of all validation errors
+    /// is returned.
+    fn validate_structure(&self) -> Result<(), Vec<String>> {
+        Ok(())
+    }
 
     /// Gets the list of outputs exposed by this source.
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput>;
@@ -208,21 +218,6 @@ impl SourceContext {
             schema: Default::default(),
             extra_context: ExtraContext::default(),
         }
-    }
-
-    pub fn do_acknowledgements(&self, config: SourceAcknowledgementsConfig) -> bool {
-        let config = AcknowledgementsConfig::from(config);
-        if config.enabled() {
-            warn!(
-                message = "Enabling `acknowledgements` on sources themselves is deprecated in favor of enabling them in the sink configuration, and will be removed in a future version.",
-                component_id = self.key.id(),
-            );
-        }
-
-        config
-            .merge_default(&self.globals.acknowledgements)
-            .merge_default(&self.acknowledgements.into())
-            .enabled()
     }
 
     /// Gets the log namespacing to use. The passed in value is from the source itself

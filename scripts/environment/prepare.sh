@@ -2,18 +2,23 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(realpath "$(dirname "${BASH_SOURCE[0]}")")
+# shellcheck source=scripts/environment/download.sh
+source "${SCRIPT_DIR}/download.sh"
 
 # Tool versions. Keep pins here so CI and local setup use the same versions.
+# rustup 1.29.3 bootstrap script; update the commit and checksum together.
+RUSTUP_INIT_COMMIT="edbc831cec44dc2858a4a4dce768c74361d027dc"
+RUSTUP_INIT_SHA256="d890e2fef6fa991b19cde2e608199bc1dca4e37f41f884edf8849ff693048de6"
 CARGO_DEB_VERSION="3.6.2"
 CROSS_VERSION="0.2.5"
-CARGO_NEXTEST_VERSION="0.9.95"
+CARGO_NEXTEST_VERSION="0.9.152"
 CARGO_DENY_VERSION="0.20.2"
 CARGO_MSRV_VERSION="0.18.4"
 CARGO_HACK_VERSION="0.6.43"
 DD_RUST_LICENSE_TOOL_VERSION="1.0.7"
 CARGO_LLVM_COV_VERSION="0.8.4"
 WASM_PACK_VERSION="0.15.0"
-CUE_VERSION="0.17.1"
+CUE_VERSION="0.18.0"
 MOLD_VERSION="2.40.4"
 # Update the publisher version and archive SHA-256 together, independently of developer vdev.
 # Published by https://github.com/vectordotdev/vector/actions/runs/40552518149.
@@ -138,7 +143,19 @@ parse_args() {
 
 ensure_active_toolchain_is_installed() {
   if ! command -v rustup >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+    (
+      rustup_init="$(mktemp)" || exit 1
+      trap 'rm -f "$rustup_init"' EXIT
+      curl --proto '=https' --tlsv1.2 -fsSL \
+        "https://raw.githubusercontent.com/rust-lang/rustup/${RUSTUP_INIT_COMMIT}/rustup-init.sh" \
+        -o "$rustup_init" || exit 1
+      if command -v sha256sum >/dev/null 2>&1; then
+        echo "$RUSTUP_INIT_SHA256  $rustup_init" | sha256sum --check || exit 1
+      else
+        echo "$RUSTUP_INIT_SHA256  $rustup_init" | shasum -a 256 --check || exit 1
+      fi
+      sh "$rustup_init" -y --default-toolchain stable
+    ) || return $?
   fi
 
   # Ensure cargo/rustup are on PATH even if rustup was preinstalled in the image
@@ -284,8 +301,8 @@ install_cue() {
   install_dir=$(install_bin_dir)
   mkdir -p "$install_dir"
 
-  curl -fsSL "https://github.com/cue-lang/cue/releases/download/v${CUE_VERSION}/${archive}" \
-    --output "${temp}/${archive}"
+  download_with_retry "https://github.com/cue-lang/cue/releases/download/v${CUE_VERSION}/${archive}" \
+    "${temp}/${archive}" --retry 5 --retry-delay 2
   tar -xzf "${temp}/${archive}" -C "$temp" cue
   install -m 0755 "${temp}/cue" "${install_dir}/cue"
   rm -rf "$temp"
@@ -312,8 +329,8 @@ install_mold() {
   install_dir=$(install_bin_dir)
   mkdir -p "$install_dir"
 
-  curl -fsSL "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/${archive}" \
-    --output "${temp}/${archive}"
+  download_with_retry "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/${archive}" \
+    "${temp}/${archive}" --retry 5 --retry-delay 2
   tar -xzf "${temp}/${archive}" -C "$temp"
   install -m 0755 "${temp}/${target}/bin/mold" "${install_dir}/mold"
   install -m 0755 "${temp}/${target}/lib/mold/mold-wrapper.so" "${install_dir}/mold-wrapper.so"
@@ -387,7 +404,8 @@ install_system_packages() {
         return 1
       fi
 
-      run_privileged_with_timeout apt-get update
+      # Do not silently reuse stale indexes when any repository failed to update.
+      run_privileged_with_timeout apt-get update --error-on=any
       run_privileged_with_timeout apt-get install -y --no-install-recommends "${packages[@]}"
       ;;
     Darwin)

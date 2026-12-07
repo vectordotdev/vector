@@ -4,11 +4,11 @@ components: sources: eventstoredb_metrics: {
 	title: "EventStoreDB Metrics"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "beta"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -25,7 +25,7 @@ components: sources: eventstoredb_metrics: {
 					}
 					direction: "outgoing"
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			proxy: enabled: true
@@ -35,7 +35,7 @@ components: sources: eventstoredb_metrics: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -49,12 +49,12 @@ components: sources: eventstoredb_metrics: {
 			id: {
 				description: "The process id of the EventStoreDB node."
 				required:    true
-				examples: ["1234567"]
+				examples:    ["1234567"]
 			}
 			path: {
 				description: "Location of the EventStoreDB node data directory."
 				required:    false
-				examples: ["/foo/bar/baz"]
+				examples:    ["/foo/bar/baz"]
 			}
 		}
 

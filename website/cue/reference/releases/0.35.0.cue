@@ -28,7 +28,7 @@ releases: "0.35.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kafka source", "kafka sink"]
 			description: """
 				The `kafka` source and sink now add component tags to published Kafka consumer and
@@ -37,17 +37,17 @@ releases: "0.35.0": {
 			pr_numbers: [19082]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["aws_cloudwatch_logs sink"]
 			description: """
 				The `aws_cloudwatch_logs` sink now allows for the log group retention to be
 				configured for any log groups created by Vector via the new `retention` options.
 				"""
 			contributors: ["AndrewChubatiuk"]
-			pr_numbers: [18865]
+			pr_numbers:   [18865]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				The `heroku_logs`, `http_server`, `prometheus_remote_write`, and `splunk_hec`
@@ -57,7 +57,7 @@ releases: "0.35.0": {
 			pr_numbers: [19048]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["elasticsearch sink"]
 			description: """
 				Memory use by the `elasticsearch` sink was improved through reduced buffering.
@@ -65,7 +65,7 @@ releases: "0.35.0": {
 			pr_numbers: [18699]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				The `appsignal`, `datadog_metrics`, `greptimedb`, `gcp_stackdriver`, `honeycomb`,
@@ -75,7 +75,7 @@ releases: "0.35.0": {
 			pr_numbers: [19060]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				A new component-level internal metric, `buffer_send_duration_max_seconds`, was added
@@ -85,8 +85,8 @@ releases: "0.35.0": {
 			pr_numbers: [19022]
 		},
 		{
-			type: "enhancement"
-			scopes: ["observability", "throttle transform"]
+			type:     "enhancement"
+			scopes:   ["observability", "throttle transform"]
 			breaking: true
 			description: """
 				For the `throttle` transform, make the `key` tag added to `events_discarded_total`
@@ -100,8 +100,8 @@ releases: "0.35.0": {
 			pr_numbers: [19083]
 		},
 		{
-			type: "enhancement"
-			scopes: ["observability", "throttle transform"]
+			type:     "enhancement"
+			scopes:   ["observability", "throttle transform"]
 			breaking: true
 			description: """
 				File-based components (`file` source,  `kubernetes_logs` source, `file` sink) now
@@ -117,7 +117,7 @@ releases: "0.35.0": {
 			pr_numbers: [19145]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["file sink", "aws_s3 sink", "gcp_cloud_storage sink"]
 			description: """
 				The `file`, `aws_s3`, and `gcp_cloud_storage` sink now use the configured timezone
@@ -126,10 +126,10 @@ releases: "0.35.0": {
 				of these sinks. Previously it always used UTC when templating timestamps.
 				"""
 			contributors: ["kates"]
-			pr_numbers: [18506]
+			pr_numbers:   [18506]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["networking", "sinks"]
 			description: """
 				Sinks with retries now add jitter to the retries to spread out retries. This
@@ -138,7 +138,7 @@ releases: "0.35.0": {
 			pr_numbers: [19106]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["networking", "sinks"]
 			description: """
 				Sink request behavior was improved by:
@@ -153,7 +153,7 @@ releases: "0.35.0": {
 			pr_numbers: [19101]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http source"]
 			description: """
 				HTTP server-based sources include a new `keepalive.max_connection_age_secs`
@@ -167,7 +167,7 @@ releases: "0.35.0": {
 			pr_numbers: [19141]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["log_to_metric transform"]
 			description: """
 				The `log_to_metric` now has the ability to convert logs that have the same structure
@@ -177,10 +177,10 @@ releases: "0.35.0": {
 				codec](https://github.com/vectordotdev/vector/blob/aa6fd40ae9fda3279cbfd4f4ec3bdbb7debde691/lib/codecs/tests/data/native_encoding/schema.cue).
 				"""
 			contributors: ["dygfloyd"]
-			pr_numbers: [19160]
+			pr_numbers:   [19160]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["unit test"]
 			description: """
 				Vector configuration [unit tests](/docs/reference/configuration/unit-tests) now have the
@@ -190,20 +190,20 @@ releases: "0.35.0": {
 				details.
 				"""
 			contributors: ["MichaHoffmann"]
-			pr_numbers: [19107]
+			pr_numbers:   [19107]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kafka source", "kafka sink"]
 			description: """
 				The `kafka` source and sink now correctly propagate the component-level
 				`tls.verify_certificate` setting. Previously this was always set to `true`.
 				"""
 			contributors: ["zjj"]
-			pr_numbers: [19117]
+			pr_numbers:   [19117]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["splunk_hec_logs sink", "splunk_hec_metrics sink", "humio sink"]
 			description: """
 				The `splunk_hec_logs`, `splunk_hec_metrics`, and `humio` sinks now allow accessing
@@ -211,19 +211,19 @@ releases: "0.35.0": {
 				namespacing](https://vector.dev/blog/log-namespacing/) is enabled.
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [19086]
+			pr_numbers:   [19086]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["cli", "performance"]
 			description: """
 				`vector tap` now performs better by not recompiling glob matches on each fetch interval.
 				"""
 			contributors: ["aholmberg"]
-			pr_numbers: [19356]
+			pr_numbers:   [19356]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["tag_cardinality_limit transform"]
 			description: """
 				The `tag_cardinality_limit` transform has improved performance in `probabilistic`
@@ -232,7 +232,7 @@ releases: "0.35.0": {
 			pr_numbers: [19281]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["remap transform"]
 			description: """
 				The `remap` transform no longer emits errors or increments
@@ -243,17 +243,17 @@ releases: "0.35.0": {
 			pr_numbers: [19296]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["file source"]
 			description: """
 				The `file` source now emits logs with the correct `offset` field when aggregating
 				multiline events.
 				"""
 			contributors: ["jches"]
-			pr_numbers: [19065]
+			pr_numbers:   [19065]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http_server source"]
 			description: """
 				The `http_server` source now allows a glob wildcard to be used when specifying the
@@ -263,10 +263,10 @@ releases: "0.35.0": {
 				namespacing](https://vector.dev/blog/log-namespacing/) is enabled).
 				"""
 			contributors: ["sonnens"]
-			pr_numbers: [18922]
+			pr_numbers:   [18922]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog provider"]
 			description: """
 				The `datadog_logs`,`datadog_metrics`, and `datadog_traces` sinks now default the
@@ -276,7 +276,7 @@ releases: "0.35.0": {
 			pr_numbers: [18929]
 		},
 		{
-			type: "enhancement"
+			type:   "perf"
 			scopes: ["performance"]
 			description: """
 				The `jemalloc` memory allocator, which Vector uses on Linux systems, is now also
@@ -284,10 +284,10 @@ releases: "0.35.0": {
 				results in improved memory use by, for example, the `kafka` source and sink.
 				"""
 			contributors: ["Ilmarii"]
-			pr_numbers: [19340]
+			pr_numbers:   [19340]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_kinesis_firehose sink"]
 			description: """
 				The `aws_kinesis_firehose` sink now has a `partition_key_field` that can be used to
@@ -295,10 +295,10 @@ releases: "0.35.0": {
 				will use a unique identifier.
 				"""
 			contributors: ["gromnsk"]
-			pr_numbers: [19108]
+			pr_numbers:   [19108]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["security", "remap transform"]
 			description: """
 				The `remap` transform now filters out the source contents from error messages when
@@ -309,7 +309,7 @@ releases: "0.35.0": {
 			pr_numbers: [19356]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Running Vector with `-v` and `-vv` to output `debug` and `trace` logs, respectively,
@@ -321,7 +321,7 @@ releases: "0.35.0": {
 			pr_numbers: [19359]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl"]
 			description: """
 				VRL was updated to 0.9.1. This includes the following changes:
@@ -333,7 +333,7 @@ releases: "0.35.0": {
 			pr_numbers: [19368]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["codecs"]
 			description: """
 				Support for decoding AVRO data in sources was added via a new codec configurable by
@@ -341,11 +341,11 @@ releases: "0.35.0": {
 				AVRO-specific codec options are configurable via `decoding.avro`.
 				"""
 			contributors: ["Ion-manden"]
-			pr_numbers: [19342]
+			pr_numbers:   [19342]
 		},
 		{
-			type: "chore"
-			scopes: ["observability"]
+			type:     "chore"
+			scopes:   ["observability"]
 			breaking: true
 			description: """
 				The `requests_completed_total`, `request_duration_seconds`, and
@@ -359,7 +359,7 @@ releases: "0.35.0": {
 			pr_numbers: [19447]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["cli", "config"]
 			description: """
 				Vector now has the ability to turn all undefined variable warnings into errors by

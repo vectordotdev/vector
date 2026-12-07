@@ -3,10 +3,24 @@ import tocbot from "tocbot";
 // Table of contents for documentation pages
 const tableOfContents = () => {
   if (document.getElementById("toc")) {
+    const content = document.getElementById("page-content");
     tocbot.init({
       tocSelector: "#toc",
       contentSelector: "#page-content",
-      headingSelector: "h2,h3,h4,h5",
+      headingSelector: content?.dataset.tocHeadings || "h2,h3,h4,h5",
+      includeTitleTags: Boolean(content?.dataset.tocHeadings),
+      headingObjectCallback: (heading, element) => {
+        // Notice cards sit below their section; headings inside their bodies are excluded.
+        if (element.matches(".changelog-card")) {
+          return {
+            ...heading,
+            nodeName: "H3",
+            headingLevel: 3,
+            textContent: element.querySelector("[data-toc-title]").textContent.trim()
+          };
+        }
+        return heading;
+      },
       scrollSmoothDuration: 400,
       headingsOffset: 80,
       scrollSmoothOffset: -80,
@@ -15,16 +29,7 @@ const tableOfContents = () => {
   }
 };
 
-const showCodeFilename = () => {
-  var els = document.getElementsByClassName("highlight");
-  for (var i = 0; i < els.length; i++) {
-    if (els[i].title.length) {
-      var newNode = document.createElement("div");
-      newNode.innerHTML = `<span class="code-sample-filename">${els[i].title}</span>`;
-      els[i].parentNode.insertBefore(newNode, els[i]);
-    }
-  }
-};
+document.addEventListener("deprecations-sorted", tableOfContents);
 
 // Animate the open/close of collapsible content so its height transitions in sync with the
 // chevron rotation, instead of the native instant show/hide. Duration scales with the height
@@ -167,7 +172,7 @@ const addSourceLink = (url, controls) => {
   controls.append(link);
 };
 
-// Longer snippets, and snippets with a filename, get a collapsible header.
+// Embedded files and longer snippets get a collapsible header.
 const collapsibleCodeLineCount = 20;
 
 const addCodeControls = () => {
@@ -186,10 +191,12 @@ const addCodeControls = () => {
 
     const lineCount = text.split("\n").length;
     const collapsedByDefault = block.parentElement.dataset.codeCollapsed === "true";
-    const filename = block.parentElement.dataset.codeFilename;
-    const collapsible = collapsedByDefault || Boolean(filename) || lineCount > collapsibleCodeLineCount;
+    const codeFilename = block.parentElement.dataset.codeFilename;
+    const filename = block.title || codeFilename;
+    const collapsible = collapsedByDefault || Boolean(codeFilename) || lineCount > collapsibleCodeLineCount;
     const canCopy = Boolean(navigator.clipboard?.writeText);
-    if (!collapsible && !canCopy) return;
+    const hasHeader = Boolean(filename) || collapsible;
+    if (!hasHeader && !canCopy) return;
 
     const content = block.firstElementChild;
     content.classList.add("code-block-content");
@@ -198,43 +205,54 @@ const addCodeControls = () => {
     const controls = document.createElement("div");
     controls.className = "code-block-controls";
 
-    if (collapsible) {
-      block.classList.add("is-collapsible");
-
-      // Animate a wrapper: the content scrolls horizontally, so clipping it would add a vertical scrollbar.
-      const wrapper = document.createElement("div");
-      wrapper.className = "disclosure-content";
-      wrapper.id = `code-block-content-${index}`;
-      wrapper.hidden = collapsedByDefault;
-      content.replaceWith(wrapper);
-      wrapper.append(content);
-
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "code-toggle-button";
-      toggle.innerHTML = chevronIcon;
-      toggle.setAttribute("aria-expanded", String(!wrapper.hidden));
-      toggle.setAttribute("aria-controls", wrapper.id);
-      toggle.title = wrapper.hidden ? "Expand" : "Collapse";
-
-      const chevron = toggle.firstElementChild;
-      chevron.classList.toggle("is-expanded", !wrapper.hidden);
-
+    if (hasHeader) {
+      block.classList.add("has-code-header");
       const label = document.createElement("span");
       label.className = "code-line-count";
-      label.textContent = filename ? `${filename} · ${lineCount} lines` : `${lineCount} lines`;
-      toggle.append(label);
+      if (filename) {
+        const title = document.createElement("span");
+        title.className = "code-sample-filename";
+        title.textContent = filename;
+        label.append(title);
+      }
 
-      toggle.addEventListener("click", () => {
-        const expand = toggle.getAttribute("aria-expanded") === "false";
-        toggle.setAttribute("aria-expanded", String(expand));
-        toggle.title = expand ? "Collapse" : "Expand";
-        toggleDisclosure(wrapper, chevron, expand, (visible) => {
-          wrapper.hidden = !visible;
+      if (collapsible) {
+        label.append(`${filename ? " · " : ""}${lineCount} lines`);
+        block.classList.add("is-collapsible");
+
+        // Animate a wrapper: the content scrolls horizontally, so clipping it would add a vertical scrollbar.
+        const wrapper = document.createElement("div");
+        wrapper.className = "disclosure-content";
+        wrapper.id = `code-block-content-${index}`;
+        wrapper.hidden = collapsedByDefault;
+        content.replaceWith(wrapper);
+        wrapper.append(content);
+
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "code-toggle-button";
+        toggle.innerHTML = chevronIcon;
+        toggle.setAttribute("aria-expanded", String(!wrapper.hidden));
+        toggle.setAttribute("aria-controls", wrapper.id);
+        toggle.title = wrapper.hidden ? "Expand" : "Collapse";
+
+        const chevron = toggle.firstElementChild;
+        chevron.classList.toggle("is-expanded", !wrapper.hidden);
+        toggle.append(label);
+
+        toggle.addEventListener("click", () => {
+          const expand = toggle.getAttribute("aria-expanded") === "false";
+          toggle.setAttribute("aria-expanded", String(expand));
+          toggle.title = expand ? "Collapse" : "Expand";
+          toggleDisclosure(wrapper, chevron, expand, (visible) => {
+            wrapper.hidden = !visible;
+          });
         });
-      });
 
-      controls.append(toggle);
+        controls.append(toggle);
+      } else {
+        controls.append(label);
+      }
       block.prepend(controls);
     } else {
       block.append(controls);
@@ -250,7 +268,6 @@ document.addEventListener("DOMContentLoaded", () => {
   // search.start();
 
   tableOfContents();
-  showCodeFilename();
   animateDisclosureDetails();
   addCodeControls();
 

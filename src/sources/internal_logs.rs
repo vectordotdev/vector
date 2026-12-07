@@ -4,6 +4,7 @@ use vector_lib::{
     codecs::BytesDeserializerConfig,
     config::{LegacyKey, LogNamespace, log_schema},
     configurable::configurable_component,
+    internal_event::emit,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
     schema::Definition,
 };
@@ -169,8 +170,8 @@ async fn run(
         let byte_size = log.estimated_json_encoded_size_of().get();
         let json_byte_size = log.estimated_json_encoded_size_of();
         // This event doesn't emit any log
-        emit!(InternalLogsBytesReceived { byte_size });
-        emit!(InternalLogsEventsReceived {
+        emit(InternalLogsBytesReceived { byte_size });
+        emit(InternalLogsEventsReceived {
             count: 1,
             byte_size: json_byte_size,
         });
@@ -203,7 +204,7 @@ async fn run(
 
         if let Err(error) = out.send_event(Event::from(log)).await {
             // this wont trigger any infinite loop considering it stops the component
-            emit!(StreamClosedError { count: 1 });
+            emit(StreamClosedError { count: 1 });
             return Err(error);
         }
     }
@@ -229,6 +230,20 @@ mod tests {
             components::{SOURCE_TAGS, assert_source_compliance},
         },
         trace,
+    };
+    #[cfg(feature = "sources-socket")]
+    use {
+        crate::{
+            sources::socket::SocketConfig,
+            test_util::{addr::next_addr, wait_for_tcp},
+        },
+        socket2::SockRef,
+        tokio::{
+            io::AsyncWriteExt,
+            net::{TcpStream, UdpSocket},
+            time::timeout,
+        },
+        tracing_subscriber::filter::LevelFilter,
     };
 
     #[test]
@@ -358,6 +373,119 @@ mod tests {
         sleep(Duration::from_millis(1)).await;
         trace::stop_early_buffering();
         rx
+    }
+
+    #[cfg(feature = "sources-socket")]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn tcp_framing_error_includes_peer_addr() {
+        // Source and connection tasks share this test thread and its subscriber.
+        let _subscriber = tracing::subscriber::set_default(trace::internal_logs_test_subscriber(
+            LevelFilter::WARN,
+        ));
+        trace::reset_early_buffer();
+        let logs = start_source().await;
+
+        let (guard, addr) = next_addr();
+        let (tx, mut events) = SourceSender::new_test();
+        let source = SocketConfig::make_basic_tcp_config(addr)
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(source);
+        wait_for_tcp(addr).await;
+        drop(guard);
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let peer_addr = client.local_addr().unwrap();
+        client.write_all(b"ready\npartial").await.unwrap();
+        timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Reset with an incomplete frame in the decoder so it reports a framing error.
+        SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+
+        let error_code = Value::from("decoder_frame");
+        let mut logs = logs.filter(|event| {
+            futures::future::ready(
+                event.as_log().get(event_path!("error_code")) == Some(&error_code),
+            )
+        });
+        let event = timeout(Duration::from_secs(5), logs.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let log = event.as_log();
+        assert_eq!(log["peer_addr"], peer_addr.to_string().into());
+        assert_eq!(log["metadata.target"], "codecs::internal_events".into());
+    }
+
+    #[cfg(feature = "sources-socket")]
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn udp_datagram_logs_include_sender() {
+        let _subscriber = tracing::subscriber::set_default(trace::internal_logs_test_subscriber(
+            LevelFilter::INFO,
+        ));
+        trace::reset_early_buffer();
+        let mut logs = start_source().await.filter(|event| {
+            futures::future::ready(event.as_log().get(event_path!("message")).is_some_and(
+                |message| {
+                    matches!(
+                        message.to_string_lossy().as_ref(),
+                        "Listening."
+                            | "Failed deserializing frame."
+                            | "Discarding frame larger than max_length."
+                    )
+                },
+            ))
+        });
+
+        let (guard, addr) = next_addr();
+        let config: SocketConfig = serde_yaml::from_str(&format!(
+            "mode: udp\naddress: {addr}\nmax_length: 2\ndecoding:\n  codec: json"
+        ))
+        .unwrap();
+        let (tx, _events) = SourceSender::new_test();
+        let source = config
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(source);
+
+        let wait = Duration::from_secs(5);
+        let listening = timeout(wait, logs.next()).await.unwrap().unwrap();
+        let log = listening.as_log();
+        assert_eq!(log["message"], "Listening.".into());
+        assert_eq!(log["address"], addr.to_string().into());
+        assert!(log.get(event_path!("peer_addr")).is_none());
+        drop(guard);
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (sender, payload, message) in [
+            (&first, &b"x"[..], "Failed deserializing frame."),
+            (&second, &b"y"[..], "Failed deserializing frame."),
+            (
+                &second,
+                &b"{} "[..],
+                "Discarding frame larger than max_length.",
+            ),
+        ] {
+            sender.send_to(payload, addr).await.unwrap();
+            let event = timeout(wait, logs.next()).await.unwrap().unwrap();
+            let log = event.as_log();
+            assert_eq!(log["message"], message.into());
+            assert_eq!(
+                log["peer_addr"],
+                sender.local_addr().unwrap().to_string().into()
+            );
+        }
     }
 
     // Register a span field through the same macro downstream crates would use, then verify

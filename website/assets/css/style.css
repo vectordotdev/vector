@@ -289,13 +289,13 @@
 
 @layer components {
   .code-sample-filename {
-    @apply font-semibold font-mono tracking-wide text-gray-200 dark:text-gray-200 bg-dark dark:bg-black py-1.5 px-2 rounded text-sm;
+    @apply font-semibold font-mono tracking-wide text-gray-200 text-sm;
+    overflow-wrap: anywhere;
   }
 }
 
-/* Code controls added by below.js. Long snippets and snippets with a filename
-   get a collapsible header, while short snippets keep the copy button
-   alongside the code. */
+/* Named and collapsible snippets share a header. Short unnamed snippets keep
+   the copy button alongside the code. */
 @layer prose {
 
 .has-code-controls {
@@ -317,11 +317,11 @@
   @apply m-2.5 flex flex-none items-center gap-2;
 }
 
-.has-code-controls.is-collapsible {
+.has-code-controls.has-code-header {
   @apply flex-col items-stretch;
 }
 
-.is-collapsible .code-block-controls {
+.has-code-header .code-block-controls {
   @apply m-0 border-b border-gray-800 px-3 py-2;
 }
 
@@ -334,7 +334,8 @@
   @apply mr-auto flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded py-1.5 text-left font-sans text-xs text-gray-400;
 }
 
-.code-toggle-button:hover {
+.code-toggle-button:hover,
+.code-toggle-button:hover .code-sample-filename {
   @apply text-white;
 }
 
@@ -343,7 +344,11 @@
 }
 
 .code-line-count {
-  @apply min-w-0 truncate;
+  @apply mr-auto min-w-0 font-sans text-xs text-gray-400;
+}
+
+.code-toggle-button .code-line-count {
+  @apply mr-0 truncate text-inherit;
 }
 
 .code-copy-button,
@@ -667,4 +672,39 @@ a[type="button"] {
   margin-right: 0.4em;
   padding-bottom: 1px;
   width: 20px;
+}
+
+@media (min-width: 64rem) {
+  .deprecations-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(16rem, 24vw, 18rem);
+    gap: 2.5rem;
+  }
+}
+
+.deprecations-toc #toc {
+  max-height: calc(100vh - 12rem);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.deprecations-toc .toc-list .toc-list > li + li {
+  margin-top: 0.5rem;
+}
+
+.deprecations-toc .toc-list.is-collapsed {
+  display: none;
+}
+
+.deprecations-toc #toc > .toc-list > li > a {
+  font-weight: 600;
+}
+
+.deprecations-toc .toc-list .toc-list a {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 0.8125rem;
+  line-height: 1.5;
 }
