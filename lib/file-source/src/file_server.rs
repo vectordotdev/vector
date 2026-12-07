@@ -885,6 +885,16 @@ fn take_discovery_wakeup(
     wakeup
 }
 
+fn schedule_full_scan_required(
+    notify_discovery: Option<&NotifyDiscovery>,
+    pending_notify_wakeup: &mut NotifyWakeup,
+) {
+    // A watcher rebuild after reconciliation can drop events that the completed scan did not see.
+    if notify_discovery.is_some_and(NotifyDiscovery::full_scan_required) {
+        pending_notify_wakeup.mark_all();
+    }
+}
+
 fn update_rename_recovery_deadline(
     deadline: Option<time::Instant>,
     incomplete: bool,
@@ -1467,6 +1477,7 @@ where
                     // this never runs `notify`'s own (possibly blocking/panicking) `Drop` here.
                     notify_discovery = None;
                 }
+                schedule_full_scan_required(notify_discovery.as_ref(), &mut pending_notify_wakeup);
                 stats.record("discovery", start.elapsed());
 
                 let start = time::Instant::now();
@@ -4315,6 +4326,84 @@ mod tests {
         assert!(matches!(&wakeup.state, NotifyWakeupState::All));
         assert!(wakeup.requires_broad_rename_scan());
         assert!(wakeup.names(&PathBuf::from("/var/log/other.log"), None));
+    }
+
+    #[tokio::test]
+    async fn post_discovery_watch_rebuild_queues_a_coarse_throttled_wakeup() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        let old_target_dir = root.path().join("old-target");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::create_dir(&old_target_dir).unwrap();
+        let pattern = logs.join("*.log");
+        let mut discovery = NotifyDiscovery::new(std::slice::from_ref(&pattern), &NoopEmitter)
+            .await
+            .unwrap();
+        assert!(!discovery.take_full_scan_required());
+
+        // A prior scan watched this target; the current scan no longer finds that symlink.
+        assert!(
+            discovery
+                .update_matched_file_symlink_targets(
+                    std::slice::from_ref(&pattern),
+                    HashSet::from([old_target_dir.join("app.log")]),
+                    false,
+                    &NoopEmitter,
+                )
+                .await
+        );
+        assert!(!discovery.full_scan_required());
+
+        // This is the post-scan update: dropping the stale target watch rebuilds the receiver and
+        // leaves a full pass owed after the glob snapshot has already been taken.
+        assert!(
+            discovery
+                .update_matched_file_symlink_targets(
+                    std::slice::from_ref(&pattern),
+                    HashSet::new(),
+                    false,
+                    &NoopEmitter,
+                )
+                .await
+        );
+        assert!(discovery.full_scan_required());
+
+        let now = time::Instant::now();
+        let next_notify_discovery_time = schedule_after(now, MIN_NOTIFY_DISCOVERY_INTERVAL, now);
+        let mut pending = NotifyWakeup::default();
+        pending.add_paths([logs.join("named.log")]);
+        schedule_full_scan_required(Some(&discovery), &mut pending);
+
+        assert!(matches!(pending.state, NotifyWakeupState::All));
+        assert!(!pending.has_specific_paths());
+        assert!(pending.requires_broad_rename_scan());
+        assert!(pending.names(&logs.join("other.log"), None));
+        assert!(
+            next_notify_discovery_time > time::Instant::now(),
+            "the queued pass remains subject to MIN_NOTIFY_DISCOVERY_INTERVAL"
+        );
+
+        // `discover` resyncs first, then consumes the outstanding request for its full pass.
+        assert!(
+            discovery
+                .resync_watches(std::slice::from_ref(&pattern), &NoopEmitter)
+                .await
+        );
+        assert!(discovery.take_full_scan_required());
+        assert!(!discovery.full_scan_required());
+
+        // The post-scan update is idempotent when its target set is unchanged, so the loop settles.
+        assert!(
+            discovery
+                .update_matched_file_symlink_targets(
+                    std::slice::from_ref(&pattern),
+                    HashSet::new(),
+                    false,
+                    &NoopEmitter,
+                )
+                .await
+        );
+        assert!(!discovery.full_scan_required());
     }
 
     #[test]

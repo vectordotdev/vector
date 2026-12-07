@@ -911,16 +911,14 @@ impl NotifyDiscovery {
         }
     }
 
-    /// Whether a full glob/fingerprint pass is owed, without consuming the demand. Used by the main
-    /// loop to schedule that pass immediately; `take_full_scan_required` then consumes it inside
-    /// `discover`.
+    /// Whether a full glob/fingerprint pass is owed, without consuming the demand. The main loop
+    /// queues a coarse notify wakeup, subject to its normal discovery throttle.
     #[must_use]
     pub fn full_scan_required(&self) -> bool {
         self.full_scan_required
     }
 
-    /// Whether a full glob/fingerprint pass is owed because registrations were rebuilt after a
-    /// lost-event signal, clearing the flag. A targeted notify pass only fingerprints the paths an
+    /// Consume the pending full-pass request. A targeted notify pass only fingerprints the paths an
     /// event named, so it cannot discover a file whose creation event was among the lost ones.
     pub fn take_full_scan_required(&mut self) -> bool {
         std::mem::take(&mut self.full_scan_required)
