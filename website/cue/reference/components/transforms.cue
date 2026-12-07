@@ -1,6 +1,6 @@
 package metadata
 
-components: transforms: [Name=string]: {
+components: transforms: [string]~(Name,_): {
 	_remap_deprecation_notice: """
 		This transform has been deprecated in favor of the [`remap`](\(urls.vector_remap_transform))
 		transform, which enables you to use [Vector Remap Language](\(urls.vrl_reference)) (VRL for short) to
@@ -22,8 +22,6 @@ components: transforms: [Name=string]: {
 		component_received_events_total:      components.sources.internal_metrics.output.metrics.component_received_events_total
 		component_sent_event_bytes_total:     components.sources.internal_metrics.output.metrics.component_sent_event_bytes_total
 		component_sent_events_total:          components.sources.internal_metrics.output.metrics.component_sent_events_total
-		transform_buffer_max_byte_size:       components.sources.internal_metrics.output.metrics.transform_buffer_max_byte_size
-		transform_buffer_max_event_size:      components.sources.internal_metrics.output.metrics.transform_buffer_max_event_size
 		transform_buffer_max_size_bytes:      components.sources.internal_metrics.output.metrics.transform_buffer_max_size_bytes
 		transform_buffer_max_size_events:     components.sources.internal_metrics.output.metrics.transform_buffer_max_size_events
 		transform_buffer_utilization:         components.sources.internal_metrics.output.metrics.transform_buffer_utilization

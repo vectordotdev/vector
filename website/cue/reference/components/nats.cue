@@ -13,7 +13,7 @@ components: _nats: {
 					direction: "incoming"
 					port:      4222
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 		}
@@ -28,7 +28,7 @@ components: _nats: {
 					}
 					direction: "outgoing"
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 		}
@@ -36,13 +36,13 @@ components: _nats: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	how_it_works: {
 		nats_rs: {
 			title: "nats.rs"
-			body:  """
+			body: """
 				The `nats` source/sink uses [`nats.rs`](\(urls.nats_rs)) under the hood.
 				"""
 		}

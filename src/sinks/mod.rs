@@ -9,6 +9,8 @@ pub mod util;
 pub mod amqp;
 #[cfg(feature = "sinks-appsignal")]
 pub mod appsignal;
+#[cfg(feature = "sinks-aws_sqs")]
+pub mod aws;
 #[cfg(feature = "sinks-aws_cloudwatch_logs")]
 pub mod aws_cloudwatch_logs;
 #[cfg(feature = "sinks-aws_cloudwatch_metrics")]
@@ -20,8 +22,6 @@ pub mod aws_cloudwatch_metrics;
 pub mod aws_kinesis;
 #[cfg(feature = "sinks-aws_s3")]
 pub mod aws_s3;
-#[cfg(feature = "sinks-aws_sqs")]
-pub mod aws_s_s;
 #[cfg(feature = "sinks-axiom")]
 pub mod axiom;
 #[cfg(feature = "sinks-azure_blob")]
@@ -56,7 +56,7 @@ pub mod file;
 #[cfg(feature = "sinks-gcp")]
 pub mod gcp;
 #[cfg(feature = "sinks-gcp-chronicle")]
-pub mod gcp_chronicle;
+pub mod gcp_chronicle_unstructured;
 #[cfg(any(feature = "sinks-gcp-chronicle", feature = "sinks-gcp"))]
 pub mod gcs_common;
 #[cfg(any(
@@ -137,7 +137,7 @@ pub enum BuildError {
     #[snafu(display("URI parse error: {}", source))]
     UriParseError { source: ::http::uri::InvalidUri },
     #[snafu(display("HTTP request build error: {}", source))]
-    HTTPV1RequestBuilderError { source: ::http::Error },
+    HTTPRequestBuilderError { source: ::http::Error },
 }
 
 /// Common healthcheck errors

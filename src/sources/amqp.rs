@@ -1,6 +1,7 @@
 //! `AMQP` source.
 //! Handles version AMQP 0.9.1 which is used by `RabbitMQ`.
 use std::{io::Cursor, pin::Pin};
+use vector_lib::internal_event::{emit, register};
 
 use async_stream::stream;
 use bytes::Bytes;
@@ -15,7 +16,7 @@ use vector_lib::{
         DecoderFramedRead,
         decoding::{DeserializerConfig, FramingConfig},
     },
-    config::{LegacyKey, LogNamespace, SourceAcknowledgementsConfig, log_schema},
+    config::{LegacyKey, LogNamespace, log_schema},
     configurable::configurable_component,
     event::{Event, LogEvent},
     finalizer::UnorderedFinalizer,
@@ -37,6 +38,11 @@ use crate::{
     serde::{default_decoding, default_framing_message_based},
     shutdown::ShutdownSignal,
 };
+
+const TIMESTAMP: &str = "timestamp";
+const ROUTING: &str = "routing";
+const EXCHANGE: &str = "exchange";
+const OFFSET: &str = "offset";
 
 #[derive(Debug, Snafu)]
 enum BuildError {
@@ -97,9 +103,6 @@ pub struct AmqpSourceConfig {
     #[derivative(Default(value = "default_decoding()"))]
     pub(crate) decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub(crate) acknowledgements: SourceAcknowledgementsConfig,
-
     /// Maximum number of unacknowledged messages the broker will deliver to this consumer.
     ///
     /// This controls flow control via AMQP QoS prefetch. Lower values limit memory usage and
@@ -121,15 +124,15 @@ fn default_consumer() -> String {
 }
 
 fn default_routing_key_field() -> OptionalValuePath {
-    OptionalValuePath::from(owned_value_path!("routing"))
+    OptionalValuePath::from(owned_value_path!(ROUTING))
 }
 
 fn default_exchange_key() -> OptionalValuePath {
-    OptionalValuePath::from(owned_value_path!("exchange"))
+    OptionalValuePath::from(owned_value_path!(EXCHANGE))
 }
 
 fn default_offset_key() -> OptionalValuePath {
-    OptionalValuePath::from(owned_value_path!("offset"))
+    OptionalValuePath::from(owned_value_path!(OFFSET))
 }
 
 impl_generate_config_from_default!(AmqpSourceConfig);
@@ -145,7 +148,7 @@ impl AmqpSourceConfig {
 impl SourceConfig for AmqpSourceConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         amqp_source(self, cx.shutdown, cx.out, log_namespace, acknowledgements).await
     }
@@ -159,9 +162,9 @@ impl SourceConfig for AmqpSourceConfig {
             .with_source_metadata(
                 AmqpSourceConfig::NAME,
                 None,
-                &owned_value_path!("timestamp"),
+                &owned_value_path!(TIMESTAMP),
                 Kind::timestamp(),
-                Some("timestamp"),
+                Some(TIMESTAMP),
             )
             .with_source_metadata(
                 AmqpSourceConfig::NAME,
@@ -169,21 +172,21 @@ impl SourceConfig for AmqpSourceConfig {
                     .path
                     .clone()
                     .map(LegacyKey::InsertIfEmpty),
-                &owned_value_path!("routing"),
+                &owned_value_path!(ROUTING),
                 Kind::bytes(),
                 None,
             )
             .with_source_metadata(
                 AmqpSourceConfig::NAME,
                 self.exchange_key.path.clone().map(LegacyKey::InsertIfEmpty),
-                &owned_value_path!("exchange"),
+                &owned_value_path!(EXCHANGE),
                 Kind::bytes(),
                 None,
             )
             .with_source_metadata(
                 AmqpSourceConfig::NAME,
                 self.offset_key.path.clone().map(LegacyKey::InsertIfEmpty),
-                &owned_value_path!("offset"),
+                &owned_value_path!(OFFSET),
                 Kind::integer(),
                 None,
             );
@@ -259,7 +262,7 @@ fn populate_log_event(
             .path
             .as_ref()
             .map(LegacyKey::InsertIfEmpty),
-        path!("routing"),
+        path!(ROUTING),
         keys.routing.to_string(),
     );
 
@@ -270,7 +273,7 @@ fn populate_log_event(
             .path
             .as_ref()
             .map(LegacyKey::InsertIfEmpty),
-        path!("exchange"),
+        path!(EXCHANGE),
         keys.exchange.to_string(),
     );
 
@@ -278,7 +281,7 @@ fn populate_log_event(
         AmqpSourceConfig::NAME,
         log,
         keys.offset_key.path.as_ref().map(LegacyKey::InsertIfEmpty),
-        path!("offset"),
+        path!(OFFSET),
         keys.delivery_tag,
     );
 
@@ -295,10 +298,7 @@ fn populate_log_event(
     match log_namespace {
         LogNamespace::Vector => {
             if let Some(timestamp) = timestamp {
-                log.insert(
-                    metadata_path!(AmqpSourceConfig::NAME, "timestamp"),
-                    timestamp,
-                );
+                log.insert(metadata_path!(AmqpSourceConfig::NAME, TIMESTAMP), timestamp);
             }
 
             log.insert(metadata_path!("vector", "ingest_timestamp"), Utc::now());
@@ -343,13 +343,13 @@ async fn receive_event(
         exchange: &exchange,
         delivery_tag: msg.delivery_tag as i64,
     };
-    let events_received = register!(EventsReceived);
+    let events_received = register(EventsReceived);
 
     let stream = stream! {
         while let Some(result) = stream.next().await {
             match result {
                 Ok((events, byte_size)) => {
-                    emit!(AmqpBytesReceived {
+                    emit(AmqpBytesReceived {
                         byte_size,
                         protocol: "amqp_0_9_1",
                     });
@@ -403,7 +403,7 @@ async fn finalize_event_stream(
 
             match out.send_event_stream(&mut stream).await {
                 Err(_) => {
-                    emit!(StreamClosedError { count: 1 });
+                    emit(StreamClosedError { count: 1 });
                 }
                 Ok(()) => {
                     finalizer.add(msg.into(), receiver);
@@ -412,11 +412,11 @@ async fn finalize_event_stream(
         }
         None => {
             if out.send_event_stream(&mut stream).await.is_err() {
-                emit!(StreamClosedError { count: 1 });
+                emit(StreamClosedError { count: 1 });
             } else {
                 let ack_options = lapin::options::BasicAckOptions::default();
                 if let Err(error) = msg.acker.ack(ack_options).await {
-                    emit!(AmqpAckError { error });
+                    emit(AmqpAckError { error });
                 }
             }
         }
@@ -474,7 +474,7 @@ async fn run_amqp_source(
                 if let Some(try_m) = opt_m {
                     match try_m {
                         Err(error) => {
-                            emit!(AmqpEventError { error: &error });
+                            emit(AmqpEventError { error: &error });
                             return Err(crate::sources::SourceError::from(error));
                         }
                         Ok(msg) => {
@@ -496,13 +496,13 @@ async fn handle_ack(status: BatchStatus, entry: FinalizerEntry) {
         BatchStatus::Delivered => {
             let ack_options = lapin::options::BasicAckOptions::default();
             if let Err(error) = entry.acker.ack(ack_options).await {
-                emit!(AmqpAckError { error });
+                emit(AmqpAckError { error });
             }
         }
         BatchStatus::Errored | BatchStatus::Rejected => {
             let ack_options = lapin::options::BasicRejectOptions::default();
             if let Err(error) = entry.acker.reject(ack_options).await {
-                emit!(AmqpRejectError { error });
+                emit(AmqpRejectError { error });
             }
         }
     }
@@ -582,13 +582,13 @@ pub mod test {
                     None,
                 )
                 .with_metadata_field(
-                    &owned_value_path!("amqp", "timestamp"),
+                    &owned_value_path!("amqp", TIMESTAMP),
                     Kind::timestamp(),
-                    Some("timestamp"),
+                    Some(TIMESTAMP),
                 )
-                .with_metadata_field(&owned_value_path!("amqp", "routing"), Kind::bytes(), None)
-                .with_metadata_field(&owned_value_path!("amqp", "exchange"), Kind::bytes(), None)
-                .with_metadata_field(&owned_value_path!("amqp", "offset"), Kind::integer(), None);
+                .with_metadata_field(&owned_value_path!("amqp", ROUTING), Kind::bytes(), None)
+                .with_metadata_field(&owned_value_path!("amqp", EXCHANGE), Kind::bytes(), None)
+                .with_metadata_field(&owned_value_path!("amqp", OFFSET), Kind::integer(), None);
 
         assert_eq!(definition, Some(expected_definition));
     }
@@ -611,11 +611,11 @@ pub mod test {
             Kind::bytes(),
             Some("message"),
         )
-        .with_event_field(&owned_value_path!("timestamp"), Kind::timestamp(), None)
+        .with_event_field(&owned_value_path!(TIMESTAMP), Kind::timestamp(), None)
         .with_event_field(&owned_value_path!("source_type"), Kind::bytes(), None)
-        .with_event_field(&owned_value_path!("routing"), Kind::bytes(), None)
-        .with_event_field(&owned_value_path!("exchange"), Kind::bytes(), None)
-        .with_event_field(&owned_value_path!("offset"), Kind::integer(), None);
+        .with_event_field(&owned_value_path!(ROUTING), Kind::bytes(), None)
+        .with_event_field(&owned_value_path!(EXCHANGE), Kind::bytes(), None)
+        .with_event_field(&owned_value_path!(OFFSET), Kind::integer(), None);
 
         assert_eq!(definition, Some(expected_definition));
     }
@@ -768,18 +768,18 @@ mod integration_test {
         trace!("Receiving event...");
         let events =
             run_and_assert_source_compliance(config, Duration::from_secs(1), &SOURCE_TAGS).await;
-        assert!(!events.is_empty());
+        assert_ne!(events, [] as [vector_lib::event::Event; 0]);
 
         let log = events[0].as_log();
         trace!("{log:?}");
         assert_eq!(*log.get_message().unwrap(), "my message".into());
-        assert_eq!(log["routing"], routing_key.into());
+        assert_eq!(log[ROUTING], routing_key.into());
         assert_eq!(*log.get_source_type().unwrap(), "amqp".into());
         let log_ts = log[log_schema().timestamp_key().unwrap().to_string()]
             .as_timestamp()
             .unwrap();
         assert!(log_ts.signed_duration_since(now) < chrono::Duration::seconds(1));
-        assert_eq!(log["exchange"], exchange.as_str().into());
+        assert_eq!(log[EXCHANGE], exchange.as_str().into());
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ components: sinks: _splunk_hec: {
 	how_it_works: {
 		indexer_acknowledgements: {
 			title: "Indexer Acknowledgements"
-			body:  """
+			body: """
 				To provide more accurate end-to-end acknowledgements, this sink will automatically integrate (unless explicitly disabled) with
 				[Splunk HEC indexer acknowledgements](\(urls.splunk_hec_indexer_acknowledgements))
 				if the provided Splunk HEC token has the feature enabled. In other words, if `ackID`'s are present in Splunk
@@ -19,7 +19,7 @@ components: sinks: _splunk_hec: {
 		}
 		splunk_channel: {
 			title: "Splunk HEC Channel Header"
-			body:  """
+			body: """
 				Splunk HEC requests will include the `X-Splunk-Request-Channel` header with a randomly generated UUID as the channel value.
 				Splunk requires [a channel value](\(urls.splunk_hec_channel_header)) when using indexer acknowledgements, but also accepts
 				channel values when indexer acknowledgements is disabled. Thus, this channel value is included regardless of indexer

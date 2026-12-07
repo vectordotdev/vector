@@ -1,4 +1,5 @@
 use std::io;
+use vector_lib::internal_event::{emit, register};
 
 use async_stream::stream;
 use bytes::Bytes;
@@ -26,11 +27,6 @@ use crate::{
     internal_events::{EventsReceived, FileDescriptorReadError, StreamClosedError},
     shutdown::ShutdownSignal,
 };
-
-#[cfg(all(unix, feature = "sources-file_descriptor"))]
-pub mod file_descriptor;
-#[cfg(feature = "sources-stdin")]
-pub mod stdin;
 
 pub trait FileDescriptorConfig: NamedComponent {
     fn host_key(&self) -> Option<OptionalValuePath>;
@@ -127,11 +123,11 @@ async fn process_stream(
     hostname: Option<String>,
     log_namespace: LogNamespace,
 ) -> vector_lib::source_sender::SendResult {
-    let bytes_received = register!(BytesReceived::from(Protocol::NONE));
-    let events_received = register!(EventsReceived);
+    let bytes_received = register(BytesReceived::from(Protocol::NONE));
+    let events_received = register(EventsReceived);
     let stream = receiver.inspect(|result| {
         if let Err(error) = result {
-            emit!(FileDescriptorReadError { error: &error });
+            emit(FileDescriptorReadError { error: &error });
         }
     });
     let stream = StreamReader::new(stream);
@@ -196,7 +192,7 @@ async fn process_stream(
         }
         Err(error) => {
             let (count, _) = stream.size_hint();
-            emit!(StreamClosedError { count });
+            emit(StreamClosedError { count });
             Err(error)
         }
     }
@@ -204,7 +200,7 @@ async fn process_stream(
 
 /// Builds the `vector_lib::config::Outputs` for stdin and
 /// `file_descriptor` sources.
-fn outputs(
+pub(super) fn outputs(
     log_namespace: LogNamespace,
     host_key: Option<&OptionalValuePath>,
     decoding: &DeserializerConfig,

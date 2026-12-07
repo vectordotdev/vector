@@ -10,7 +10,7 @@ generated: components: sinks: redis: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	batch: {
 		description: "Event batching behavior."
@@ -84,7 +84,7 @@ generated: components: sinks: redis: configuration: {
 		required:    true
 		type: string: {
 			examples: ["syslog:{{ app }}", "vector"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	list_option: {
@@ -146,10 +146,10 @@ generated: components: sinks: redis: configuration: {
 						required:    true
 						type: string: enum: {
 							RESP2: """
-																			Use RESP2.
+								Use RESP2.
 
-																			This is the default.
-																			"""
+								This is the default.
+								"""
 							RESP3: "Use RESP3."
 						}
 					}
@@ -168,10 +168,10 @@ generated: components: sinks: redis: configuration: {
 					enum: {
 						insecure: "Enable TLS without certificate verification."
 						none: """
-															Don't use TLS.
+							Don't use TLS.
 
-															This is the default.
-															"""
+							This is the default.
+							"""
 						secure: "Enable TLS with certificate verification."
 					}
 				}

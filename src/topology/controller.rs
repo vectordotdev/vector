@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use vector_lib::internal_event::emit;
 
 use futures_util::FutureExt as _;
 use tokio::sync::{Mutex, MutexGuard};
@@ -114,8 +115,8 @@ impl TopologyController {
             .await
         {
             Ok(diff) => {
-                emit!(VectorReloaded {
-                    config_paths: &self.config_paths
+                emit(VectorReloaded {
+                    config_paths: &self.config_paths,
                 });
                 ReloadOutcome::Success(Box::new(diff))
             }
@@ -125,7 +126,7 @@ impl TopologyController {
                     changed_fields = %changed_fields.join(", "),
                     internal_log_rate_limit = false,
                 );
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "global_options_changed",
                 });
                 ReloadOutcome::RolledBack
@@ -136,22 +137,22 @@ impl TopologyController {
                     error = %source,
                     internal_log_rate_limit = false,
                 );
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "global_diff_failed",
                 });
                 ReloadOutcome::RolledBack
             }
             Err(ReloadError::TopologyBuildFailed) => {
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "topology_build_failed",
                 });
                 ReloadOutcome::RolledBack
             }
             Err(ReloadError::FailedToRestore) => {
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "restore_failed",
                 });
-                emit!(VectorRecoveryError);
+                emit(VectorRecoveryError);
                 ReloadOutcome::FatalError(ShutdownError::ReloadFailedToRestore)
             }
         }

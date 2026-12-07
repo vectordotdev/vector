@@ -8,7 +8,7 @@ use vector_vrl_metrics::MetricsStorage;
 use vrl::{
     datadog_filter::{
         Filter, Matcher, Resolver, Run, build_matcher,
-        regex::{wildcard_regex, word_regex},
+        regex::{WildcardMatcher, word_regex},
     },
     datadog_search_syntax::{Comparison, ComparisonValue, Field, QueryNode},
     path::PathParseError,
@@ -221,20 +221,24 @@ impl Filter<LogEvent> for EventFilter {
                 string_match(field, move |value| re.is_match(&value))
             }
             Field::Tag(tag) => {
-                let re = wildcard_regex(&format!("{tag}:{wildcard}"));
+                let matcher = WildcardMatcher::new(&format!("{tag}:{wildcard}"));
 
-                any_string_match_multiple(vec!["ddtags", "tags"], move |value| re.is_match(&value))
+                any_string_match_multiple(vec!["ddtags", "tags"], move |value| {
+                    matcher.is_match(&value)
+                })
             }
             // A literal "source" field should string match in "source" and "ddsource" fields (OR condition).
             Field::Reserved(field) if field == "source" => {
-                let re = wildcard_regex(wildcard);
+                let matcher = WildcardMatcher::new(wildcard);
 
-                string_match_multiple(vec!["ddsource", "source"], move |value| re.is_match(&value))
+                string_match_multiple(vec!["ddsource", "source"], move |value| {
+                    matcher.is_match(&value)
+                })
             }
             Field::Reserved(field) | Field::Attribute(field) => {
-                let re = wildcard_regex(wildcard);
+                let matcher = WildcardMatcher::new(wildcard);
 
-                string_match(field, move |value| re.is_match(&value))
+                string_match(field, move |value| matcher.is_match(&value))
             }
         })
     }

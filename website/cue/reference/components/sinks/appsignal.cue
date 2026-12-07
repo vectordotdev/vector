@@ -4,11 +4,11 @@ components: sinks: appsignal: {
 	title: "AppSignal"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AppSignal"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -23,10 +23,10 @@ components: sinks: appsignal: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "gzip"
+				enabled:    true
+				default:    "gzip"
 				algorithms: ["gzip"]
-				levels: [6]
+				levels:     [6]
 			}
 			encoding: {
 				enabled: true
@@ -46,7 +46,7 @@ components: sinks: appsignal: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -55,7 +55,7 @@ components: sinks: appsignal: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.appsignal.configuration

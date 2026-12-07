@@ -11,12 +11,14 @@ use super::{
 };
 use crate::{
     config::ValidatedSink,
-    http::client_v1::HttpClient,
+    http::HttpClient,
     sinks::{
         prelude::*,
         prometheus::PrometheusRemoteWriteAuth,
         util::{
-            HttpEndpoint, auth::Auth, http::RetryStrategy, http_v1::http_response_retry_logic,
+            HttpEndpoint,
+            auth::Auth,
+            http::{RetryStrategy, http_response_retry_logic},
             service::TowerRequestConfig,
         },
     },
@@ -27,7 +29,7 @@ use crate::{
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Derivative)]
 #[derivative(Default)]
-pub struct RemoteWriteBatchConfig {
+pub(crate) struct RemoteWriteBatchConfig {
     #[serde(flatten)]
     pub batch_settings: BatchConfig<PrometheusRemoteWriteDefaultBatchSettings>,
 
@@ -45,7 +47,7 @@ pub struct RemoteWriteBatchConfig {
 #[derive(Clone, Debug, Derivative)]
 #[derivative(Default)]
 #[serde(deny_unknown_fields)]
-pub struct RemoteWriteConfig {
+pub(crate) struct RemoteWriteConfig {
     /// The endpoint to send data to.
     ///
     /// The endpoint should include the scheme and the path to write to.
@@ -96,7 +98,6 @@ pub struct RemoteWriteConfig {
     ///
     /// If unset, sending unique incremental metrics to this sink will cause indefinite memory growth.
     #[serde(skip_serializing_if = "crate::serde::is_default")]
-    #[configurable(metadata(docs::required = false))]
     pub expire_metrics_secs: Option<f64>,
 
     pub tls: Option<TlsConfig>,
@@ -108,7 +109,7 @@ pub struct RemoteWriteConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -138,7 +139,7 @@ impl_generate_config_from_default!(RemoteWriteConfig);
 #[configurable_component]
 #[derive(Clone, Debug, Default)]
 #[serde(default)]
-pub struct RemoteWriteRequestConfig {
+pub(crate) struct RemoteWriteRequestConfig {
     #[serde(flatten)]
     pub tower: TowerRequestConfig,
 
@@ -216,7 +217,7 @@ impl SinkConfig for RemoteWriteConfig {
 }
 
 #[derive(Clone, Debug)]
-pub struct ValidatedRemoteWrite {
+pub(crate) struct ValidatedRemoteWrite {
     tenant_id: Option<ConfinedTemplate>,
     validated_headers: CustomHeaders,
     batch_settings: BatcherSettings,
