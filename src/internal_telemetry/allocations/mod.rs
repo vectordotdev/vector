@@ -267,6 +267,9 @@ mod tests {
 
     use super::*;
 
+    /// Serializes tests that read counters, since `report_allocations` drains every group.
+    static COUNTERS_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn deallocation_during_thread_teardown_is_counted() {
         struct LateFree(AllocationGroupId);
@@ -279,6 +282,9 @@ mod tests {
             static LATE_FREE: Cell<Option<LateFree>> = const { Cell::new(None) };
         }
 
+        let _guard = COUNTERS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let group = AllocationGroupId::register().unwrap();
         thread::spawn(move || {
             // Registered before `STATS_RELEASE`, so this runs after the storage is released.
@@ -319,6 +325,9 @@ mod tests {
 
     #[test]
     fn reports_thread_totals_and_drains_each_interval() {
+        let _guard = COUNTERS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         init_test();
         let group = acquire_allocation_group_id(
             "allocation-test".into(),
