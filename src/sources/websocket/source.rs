@@ -843,7 +843,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(600)).await;
             if extra_message_before_pong {
                 websocket
-                    .send(Message::text("first message".to_string()))
+                    .send(Message::text("extra message".to_string()))
                     .await
                     .unwrap();
             }
