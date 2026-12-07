@@ -8,11 +8,11 @@ components: sources: demo_logs: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -28,7 +28,7 @@ components: sources: demo_logs: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {

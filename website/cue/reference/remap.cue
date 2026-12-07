@@ -9,7 +9,7 @@ package metadata
 		description: string
 	}
 
-	#Characteristics: [Name=string]: #Characteristic & {
+	#Characteristics: [string]~(Name,_): #Characteristic & {
 		name: Name
 	}
 
@@ -20,7 +20,7 @@ package metadata
 		return?: _
 		raises?: _
 
-		notes?: [string, ...string]
+		notes?:    [string, ...string]
 		warnings?: [string, ...string]
 
 		// whether to skip in doc tests
@@ -28,29 +28,29 @@ package metadata
 	}
 
 	#Example: {
-		#BaseExample
-		input?: #Event
+		#BaseExample...
+		input?:  #Event
 		output?: #Event | [#Event, ...#Event]
 	}
 
 	#FunctionExample: {
-		#BaseExample
+		#BaseExample...
 		input?: {...}
 	}
 
 	#Type: "any" | "array" | "boolean" | "float" | "integer" | "object" | "null" | "path" | "string" | "regex" | "timestamp"
 
-	concepts: _
-	errors:   _
-	examples: [#Example, ...#Example]
-	expressions: _
-	functions:   _
+	concepts:            _
+	errors:              _
+	examples:            [#Example, ...#Example]
+	expressions:         _
+	functions:           _
 	function_categories: [string, ...string]
-	how_it_works: #HowItWorks
-	literals:     _
-	principles:   _
-	syntax:       _
-	features:     _
+	how_it_works:        #HowItWorks
+	literals:            _
+	principles:          _
+	syntax:              _
+	features:            _
 }
 
 remap: #Remap & {

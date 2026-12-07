@@ -15,7 +15,7 @@ autobenches = false # our benchmarks are not runnable on their own either way
 rust-version = "1.95"
 
 [workspace.package]
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 
 [[bin]]
 name = "vector"
@@ -308,7 +308,7 @@ tokio = { workspace = true, features = ["full"] }
 tokio-openssl = { version = "0.6.5", default-features = false }
 tokio-stream = { workspace = true, features = ["net", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["io", "time"] }
-console-subscriber = { version = "0.4.1", default-features = false, optional = true }
+console-subscriber = { version = "0.5.0", default-features = false, optional = true }
 
 # Tracing
 tracing.workspace = true
@@ -395,6 +395,7 @@ databricks-zerobus-ingest-sdk = { version = "3.1.1", optional = true, features =
 # GCP
 goauth = { version = "0.16.0", optional = true }
 smpl_jwt = { version = "0.8.0", default-features = false, optional = true }
+google-cloud-auth = { version = "1.19.0", default-features = false, optional = true }
 
 # AMQP
 lapin = { version = "4.3.0", default-features = false, features = ["tokio", "native-tls"], optional = true }
@@ -411,8 +412,8 @@ greptimedb-ingester = { version = "0.19.1", default-features = false, features =
 # External libs
 arc-swap = { workspace = true, default-features = false }
 async-compression = { workspace = true, features = ["zstd"], optional = true }
-arrow = { version = "60.1.0", default-features = false, features = ["ipc"], optional = true }
-parquet = { version = "60.1.0", default-features = false, features = [
+arrow = { version = "60.2.0", default-features = false, features = ["ipc"], optional = true }
+parquet = { version = "60.2.0", default-features = false, features = [
   "arrow",
   "snap",
   "zstd",
@@ -461,11 +462,11 @@ inventory = { version = "0.3.20", default-features = false }
 ipnet = { version = "2", default-features = false, optional = true, features = ["serde", "std"] }
 itertools.workspace = true
 k8s-openapi = { version = "0.28.0", default-features = false, features = ["v1_32"], optional = true }
-kube = { version = "4.2.0", default-features = false, features = ["client", "openssl-tls", "runtime"], optional = true }
+kube = { version = "4.2.1", default-features = false, features = ["client", "openssl-tls", "runtime"], optional = true }
 listenfd = { version = "1.0.2", default-features = false, optional = true }
 libc.workspace = true
 lru = { version = "0.18.2", default-features = false }
-maxminddb = { version = "0.27.0", default-features = false, optional = true, features = ["simdutf8"] }
+maxminddb = { version = "0.28.1", default-features = false, optional = true, features = ["simdutf8"] }
 md-5 = { version = "0.10", default-features = false, optional = true }
 mongodb = { version = "3.7.0", default-features = false, optional = true, features = ["compat-3-0-0", "dns-resolver", "rustls-tls"] }
 async-nats = { version = "0.49.0", default-features = false, optional = true, features = ["ring", "websockets", "jetstream", "nkeys"] }
@@ -517,7 +518,7 @@ heim = { git = "https://github.com/vectordotdev/heim.git", branch = "update-deps
 
 # make sure to update the external docs when the Lua version changes
 mlua = { workspace = true, features = ["macros"], optional = true }
-sysinfo = "0.37.2"
+sysinfo = "0.38.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.0"
@@ -708,7 +709,7 @@ aws-core = [
 # Anything that requires Protocol Buffers.
 protobuf-build = ["dep:tonic-prost-build", "dep:prost-build"]
 
-gcp = ["dep:base64", "dep:goauth", "dep:smpl_jwt"]
+gcp = ["dep:base64", "dep:goauth", "dep:google-cloud-auth", "dep:smpl_jwt"]
 
 # Enrichment Tables
 enrichment-tables = ["enrichment-tables-geoip", "enrichment-tables-mmdb", "enrichment-tables-memory"]

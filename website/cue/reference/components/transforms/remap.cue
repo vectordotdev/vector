@@ -29,7 +29,7 @@ components: transforms: "remap": {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.remap.configuration
@@ -73,7 +73,7 @@ components: transforms: "remap": {
 	how_it_works: {
 		remap_language: {
 			title: "Vector Remap Language"
-			body:  #"""
+			body: #"""
 				The Vector Remap Language (VRL) is a restrictive, fast, and safe language we
 				designed specifically for mapping observability data. It avoids the need to
 				chain together many fundamental Vector transforms to accomplish rudimentary
@@ -88,7 +88,7 @@ components: transforms: "remap": {
 		}
 		event_data_model: {
 			title: "Event Data Model"
-			body:  """
+			body: """
 				You can use the remap transform to handle all event types (log, metric, trace).
 				The `remap` transform cannot convert from one event type to another, the input type must match the output type.
 				For example, a log event can only be remap-ed and outputted as a log event and cannot be converted to a metric.
@@ -112,9 +112,11 @@ components: transforms: "remap": {
 				`interval_ms` | Read/write/delete | You can assign it a non zero 32 byte unsigned interval
 				`namespace` | Read/write/delete |
 				`tags` | Read/write/delete | The `tags` field must be a [VRL object](\(urls.vrl_expressions)/#object) in which all keys and values are strings.
-				`counter`, `gauge` | Read | `.counter.value` or `.gauge.value`.
+				`counter`, `gauge` | Read | The whole object that holds the value of the metric's current type.
+				`counter.value`, `gauge.value` | Read/write | You can assign an integer or a float, but only under the metric's current type.
 				`set` | Read | `.set.values`, an array of strings.
-				`distribution` | Read | `.distribution.samples`, an array of `{value, rate}` objects, and `.distribution.statistic`, either `histogram` or `summary`.
+				`distribution` | Read | The whole object. `.distribution.statistic` is either `histogram` or `summary`.
+				`distribution.samples` | Read/write | An array of `{value, rate}` objects. You can replace the whole array, but not a single sample.
 				`aggregated_histogram` | Read | `.aggregated_histogram.buckets`, an array of `{upper_limit, count}` objects, plus `.aggregated_histogram.count` and `.aggregated_histogram.sum`. `sum` is left out when it isn't set, so it reads as `null` and `exists(.aggregated_histogram.sum)` is `false`.
 				`aggregated_summary` | Read | `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus `.aggregated_summary.count` and `.aggregated_summary.sum`.
 				`sketch` | Read | Summary statistics only: `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`.
@@ -136,8 +138,21 @@ components: transforms: "remap": {
 				histogram reports `aggregated histogram` in `.type` but exposes its count at
 				`.aggregated_histogram.count`.
 
-				These fields are read-only. Assigning to them or calling `del()` on them doesn't change the metric's value.
-				To convert between counters and gauges, set `type`.
+				You can assign an integer or a float to `.counter.value` or `.gauge.value` when it matches the metric's
+				current type, for example, `.gauge.value = 100`. The value is stored as a float, so it reads back as
+				`100.0`, and integers larger than `9007199254740992` (2^53) in absolute value might be rounded.
+				Assigning anything else, such as a string, the field of another type, or a whole object like `.gauge`,
+				leaves the value unchanged and the program keeps running. To convert between counters and gauges, set
+				`.type`.
+
+				You can replace `.distribution.samples` with a new array, for example,
+				`.distribution.samples = [{"value": 2.5, "rate": 1}]`. Each sample must be an object with exactly two
+				fields, `value` (an integer or a float) and `rate` (an integer from 1 to `4294967295`). The rates must also
+				add up to at most `4294967295`. An empty array removes all samples and keeps `.distribution.statistic`. If
+				any sample is invalid, the samples don't change. Individual samples and their fields are read-only.
+
+				The other value fields are read-only. `del()` on any value field returns `null` and leaves the value
+				unchanged.
 
 				Two kinds of numbers need special handling in VRL:
 
@@ -161,7 +176,7 @@ components: transforms: "remap": {
 		}
 		lazy_event_mutation: {
 			title: "Lazy Event Mutation"
-			body:  #"""
+			body: #"""
 				When you make changes to an event through VRL's path assignment syntax, the change
 				isn't immediately applied to the actual event. If the program fails to run to
 				completion, any changes made until that point are dropped and the event is kept in

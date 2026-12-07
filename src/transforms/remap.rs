@@ -42,7 +42,7 @@ use crate::{
     format_vrl_diagnostics,
     internal_events::{RemapMappingAbort, RemapMappingError},
     schema,
-    transforms::{SyncTransform, Transform, TransformOutputsBuf},
+    transforms::{StatefulTransform, Transform, TransformOutputsBuf},
 };
 
 const DROPPED: &str = "dropped";
@@ -264,7 +264,7 @@ impl TransformConfig for RemapConfig {
             VrlRuntime::Ast => {
                 // Cloning clears the schema-compilation cache before binding runtime state.
                 let (remap, warnings) = Remap::new_ast(&self.clone(), context)?;
-                (Transform::synchronous(remap), warnings)
+                (Transform::stateful(remap), warnings)
             }
         };
 
@@ -422,7 +422,7 @@ impl TransformConfig for RemapConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Remap<Runner>
 where
     Runner: VrlRunner,
@@ -433,14 +433,11 @@ where
     drop_on_error: bool,
     drop_on_abort: bool,
     reroute_dropped: bool,
-    runner: Runner,
+    runner: std::marker::PhantomData<fn() -> Runner>,
     metric_tag_values: MetricTagValues,
 }
 
-pub trait VrlRunner {
-    /// Creates a runner. Pass the transform build context for runner implementations that require it.
-    fn new(context: &TransformContext) -> Self;
-
+pub trait VrlRunner: Default {
     ///
     /// # Errors
     ///
@@ -453,26 +450,12 @@ pub trait VrlRunner {
     ) -> std::result::Result<Value, Terminate>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct AstRunner {
     pub runtime: Runtime,
 }
 
-impl Clone for AstRunner {
-    fn clone(&self) -> Self {
-        Self {
-            runtime: Runtime::default(),
-        }
-    }
-}
-
 impl VrlRunner for AstRunner {
-    fn new(_context: &TransformContext) -> Self {
-        Self {
-            runtime: Runtime::default(),
-        }
-    }
-
     fn run(
         &mut self,
         target: &mut VrlTarget,
@@ -513,8 +496,6 @@ where
             context.merged_schema_definition.clone(),
         )?;
 
-        let runner = Runner::new(context);
-
         Ok((
             Remap {
                 component_key: context.key.clone(),
@@ -525,16 +506,11 @@ where
                 drop_on_error: config.drop_on_error,
                 drop_on_abort: config.drop_on_abort,
                 reroute_dropped: config.reroute_dropped,
-                runner,
+                runner: std::marker::PhantomData,
                 metric_tag_values: config.metric_tag_values,
             },
             warnings,
         ))
-    }
-
-    #[cfg(test)]
-    const fn runner(&self) -> &Runner {
-        &self.runner
     }
 
     fn dropped_data(&self, reason: &str, error: &ExpressionError) -> serde_json::Value {
@@ -598,16 +574,26 @@ where
         }
     }
 
-    fn run_vrl(&mut self, target: &mut VrlTarget) -> std::result::Result<Value, Terminate> {
-        self.runner.run(target, &self.program, &self.timezone)
+    fn run_vrl(
+        &self,
+        runner: &mut Runner,
+        target: &mut VrlTarget,
+    ) -> std::result::Result<Value, Terminate> {
+        runner.run(target, &self.program, &self.timezone)
     }
 }
 
-impl<Runner> SyncTransform for Remap<Runner>
+impl<Runner> StatefulTransform for Remap<Runner>
 where
-    Runner: VrlRunner + Clone + Send + Sync,
+    Runner: VrlRunner + Send + 'static,
 {
-    fn transform(&mut self, event: Event, output: &mut TransformOutputsBuf) {
+    type State = Runner;
+
+    fn new_state(&self) -> Runner {
+        Runner::default()
+    }
+
+    fn transform(&self, runner: &mut Runner, event: Event, output: &mut TransformOutputsBuf) {
         // If a program can fail or abort at runtime and we know that we will still need to forward
         // the event in that case (either to the main output or `dropped`, depending on the
         // config), we need to clone the original event and keep it around, to allow us to discard
@@ -618,22 +604,33 @@ where
         // any mutations made by VRL will be ignored regardless. If they have configured
         // `reroute_dropped`, however, we still need to do the clone to ensure that we can forward
         // the event to the `dropped` output.
+        //
+        // A rejected metric edit can make a program that the compiler marked infallible fail at
+        // runtime. Check both path lists because `del()` paths are tracked as queries, and skip
+        // `%` paths because metadata edits are never rejected.
+        let info = self.program.info();
         let forward_on_error = !self.drop_on_error || self.reroute_dropped;
         let forward_on_abort = !self.drop_on_abort || self.reroute_dropped;
-        let original_event = if (self.program.info().fallible && forward_on_error)
-            || (self.program.info().abortable && forward_on_abort)
-        {
-            Some(event.clone())
-        } else {
-            None
-        };
+        let can_fail = info.fallible
+            || (matches!(event, Event::Metric(_))
+                && info
+                    .target_queries
+                    .iter()
+                    .chain(&info.target_assignments)
+                    .any(|path| path.prefix == PathPrefix::Event));
+        let original_event =
+            if (can_fail && forward_on_error) || (info.abortable && forward_on_abort) {
+                Some(event.clone())
+            } else {
+                None
+            };
 
         let log_namespace = event
             .maybe_as_log()
             .map_or(LogNamespace::Legacy, LogEvent::namespace);
 
         let mut target = VrlTarget::new(event, self.program.info(), self.metric_tag_values.into());
-        let result = self.run_vrl(&mut target);
+        let result = self.run_vrl(runner, &mut target);
 
         match result {
             Ok(_) => match target.into_events(log_namespace) {
@@ -651,36 +648,43 @@ where
             }
             Err(reason) => {
                 let (reason, error, drop) = match reason {
-                    Terminate::Abort(error) => {
-                        if !self.reroute_dropped {
-                            emit(RemapMappingAbort {
-                                event_dropped: self.drop_on_abort,
-                                error: &error,
-                            });
-                        }
-                        ("abort", error, self.drop_on_abort)
-                    }
-                    Terminate::Error(error) => {
-                        if !self.reroute_dropped {
-                            emit(RemapMappingError {
-                                error: error.to_string(),
-                                event_dropped: self.drop_on_error,
-                            });
-                        }
-                        ("error", error, self.drop_on_error)
-                    }
+                    Terminate::Abort(error) => ("abort", error, self.drop_on_abort),
+                    Terminate::Error(error) => ("error", error, self.drop_on_error),
                     Terminate::Interrupted => unreachable!("interruptions are handled above"),
                 };
+                let forward = !drop || self.reroute_dropped;
 
-                if !drop {
-                    let event = original_event.expect("event will be set");
+                // The original is only kept when the compiler says the program can fail or abort.
+                // If it fails anyway, there's nothing to forward, so drop the event instead.
+                if forward && original_event.is_none() {
+                    emit(RemapMappingError {
+                        error: format!("{error} (internal error: no original event to forward)"),
+                        event_dropped: true,
+                    });
+                    return;
+                }
 
-                    push_default(event, output);
-                } else if self.reroute_dropped {
-                    let mut event = original_event.expect("event will be set");
+                if !self.reroute_dropped {
+                    if reason == "abort" {
+                        emit(RemapMappingAbort {
+                            event_dropped: drop,
+                            error: &error,
+                        });
+                    } else {
+                        emit(RemapMappingError {
+                            error: error.to_string(),
+                            event_dropped: drop,
+                        });
+                    }
+                }
 
-                    self.annotate_dropped(&mut event, reason, &error);
-                    push_dropped(event, output);
+                if let Some(mut event) = original_event.filter(|_| forward) {
+                    if drop {
+                        self.annotate_dropped(&mut event, reason, &error);
+                        push_dropped(event, output);
+                    } else {
+                        push_default(event, output);
+                    }
                 }
             }
         }
@@ -808,14 +812,10 @@ mod tests {
         remap_with_runner(config)
     }
 
-    #[derive(Clone)]
+    #[derive(Default)]
     struct InterruptingRunner;
 
     impl VrlRunner for InterruptingRunner {
-        fn new(_context: &TransformContext) -> Self {
-            Self
-        }
-
         fn run(
             &mut self,
             _: &mut VrlTarget,
@@ -823,6 +823,29 @@ mod tests {
             _: &TimeZone,
         ) -> std::result::Result<Value, Terminate> {
             Err(Terminate::Interrupted)
+        }
+    }
+
+    /// Fails the first event, even if the program can't fail, then runs the program normally.
+    #[derive(Default)]
+    struct FailFirstRunner {
+        failed: bool,
+        runner: AstRunner,
+    }
+
+    impl VrlRunner for FailFirstRunner {
+        fn run(
+            &mut self,
+            target: &mut VrlTarget,
+            program: &Program,
+            timezone: &TimeZone,
+        ) -> std::result::Result<Value, Terminate> {
+            if self.failed {
+                self.runner.run(target, program, timezone)
+            } else {
+                self.failed = true;
+                Err(Terminate::Error("unexpected failure".into()))
+            }
         }
     }
 
@@ -846,8 +869,9 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
-        let result = transform_one(&mut tform, event).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
+        let result = transform_one(&tform, &mut tform_state, event).unwrap();
         let log = result.as_log();
         assert_eq!(log.namespace(), LogNamespace::Legacy);
         assert_eq!(log.metadata().trace_layout(), None);
@@ -896,15 +920,85 @@ mod tests {
                 reroute_dropped,
                 ..Default::default()
             };
-            let mut transform = remap_with_runner::<InterruptingRunner>(config).unwrap();
+            let transform = remap_with_runner::<InterruptingRunner>(config).unwrap();
+            let mut transform_state = transform.new_state();
 
-            let output = collect_outputs(&mut transform, Event::from(LogEvent::from("message")));
+            let output = collect_outputs(
+                &transform,
+                &mut transform_state,
+                Event::from(LogEvent::from("message")),
+            );
 
             assert_eq!(output.primary.len(), 0);
             assert_eq!(
                 output.named.values().map(OutputBuffer::len).sum::<usize>(),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn missing_original_event_is_dropped() {
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().expect("no controller");
+        let counter = |metrics: &[Metric], name: &str| -> f64 {
+            metrics
+                .iter()
+                .filter(|metric| metric.name() == name)
+                .map(|metric| match metric.value() {
+                    MetricValue::Counter { value } => *value,
+                    value => panic!("{name} is not a counter: {value:?}"),
+                })
+                .sum()
+        };
+
+        // Forward to the default output, then to `dropped`.
+        for (drop_on_error, reroute_dropped) in [(false, false), (true, true)] {
+            controller.reset();
+            let config = RemapConfig {
+                source: Some(".foo = 1".to_owned()),
+                drop_on_error,
+                reroute_dropped,
+                ..Default::default()
+            };
+            let transform = remap_with_runner::<FailFirstRunner>(config).unwrap();
+            assert!(!transform.program.info().fallible);
+            let mut state = transform.new_state();
+
+            let output =
+                collect_outputs(&transform, &mut state, Event::from(LogEvent::from("first")));
+            assert_eq!(output.primary.len(), 0);
+            assert_eq!(
+                output.named.values().map(OutputBuffer::len).sum::<usize>(),
+                0
+            );
+
+            let metrics = controller.capture_metrics();
+            assert_eq!(counter(&metrics, "component_errors_total"), 1.0);
+            let discarded = metrics
+                .iter()
+                .find(|metric| metric.name() == "component_discarded_events_total")
+                .expect("dropped event is counted");
+            assert_eq!(discarded.tag_value("intentional").as_deref(), Some("false"));
+            assert_eq!(counter(&metrics, "component_discarded_events_total"), 1.0);
+
+            let output = collect_outputs(
+                &transform,
+                &mut state,
+                Event::from(LogEvent::from("second")),
+            );
+            assert_eq!(
+                output.named.values().map(OutputBuffer::len).sum::<usize>(),
+                0
+            );
+            let events = output.primary.into_events().collect::<Vec<_>>();
+            assert_eq!(events.len(), 1);
+            let log = events[0].as_log();
+            assert_eq!(
+                log.get(event_path!("message")),
+                Some(&Value::from("second"))
+            );
+            assert_eq!(log.get(event_path!("foo")), Some(&Value::from(1)));
         }
     }
 
@@ -918,6 +1012,73 @@ mod tests {
     }
 
     #[test]
+    fn clears_runtime_after_success_error_and_abort() {
+        let definition = remap(RemapConfig {
+            source: Some(
+                indoc! {r#"
+                scratch = "value"
+                if .action == "abort" { abort }
+                if .action == "error" { .parsed = parse_json!(.message) }
+                .scratch = scratch
+            "#}
+                .to_owned(),
+            ),
+            drop_on_error: true,
+            drop_on_abort: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut state = definition.new_state();
+        for action in ["success", "error", "success", "abort", "success"] {
+            let mut log = LogEvent::from("not json");
+            log.insert(event_path!("action"), action);
+            let result = transform_one(&definition, &mut state, log.into());
+            assert_eq!(result.is_some(), action == "success");
+            assert!(
+                state.runtime.is_empty(),
+                "runtime retained variables after {action}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_batches_share_remap_and_keep_variables_private() {
+        use crate::transforms::ErasedSyncTransform;
+
+        let definition = Arc::new(
+            remap(RemapConfig {
+                source: Some("scratch = .message\n.copied = scratch".to_owned()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..8 {
+            let shared = Arc::clone(&definition);
+            tasks.spawn(async move {
+                let message = format!("batch-{index}");
+                let arrays = vec![
+                    Event::from(LogEvent::from(message.clone())).into(),
+                    Event::from(LogEvent::from(message.clone())).into(),
+                ];
+                let mut output = TransformOutputsBuf::new_with_capacity(
+                    vec![TransformOutput::new(DataType::Log, HashMap::new())],
+                    2,
+                );
+                shared.transform_batch(arrays, &mut output);
+                let output = output.take_primary().into_events().collect::<Vec<_>>();
+                assert_eq!(output.len(), 2);
+                for event in output {
+                    assert_eq!(get_field_string(&event, "copied"), message);
+                }
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    }
+
+    #[test]
     fn check_remap_doesnt_share_state_between_events() {
         let conf = RemapConfig {
             source: Some(".foo = .sentinel".to_string()),
@@ -926,27 +1087,28 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
-        assert!(tform.runner().runtime.is_empty());
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
+        assert!(tform_state.runtime.is_empty());
 
         let event1 = {
             let mut event1 = LogEvent::from("event1");
             event1.insert(vrl::event_path!("sentinel"), "bar");
             Event::from(event1)
         };
-        let result1 = transform_one(&mut tform, event1).unwrap();
+        let result1 = transform_one(&tform, &mut tform_state, event1).unwrap();
         assert_eq!(get_field_string(&result1, "message"), "event1");
         assert_eq!(get_field_string(&result1, "foo"), "bar");
-        assert!(tform.runner().runtime.is_empty());
+        assert!(tform_state.runtime.is_empty());
 
         let event2 = {
             let event2 = LogEvent::from("event2");
             Event::from(event2)
         };
-        let result2 = transform_one(&mut tform, event2).unwrap();
+        let result2 = transform_one(&tform, &mut tform_state, event2).unwrap();
         assert_eq!(get_field_string(&result2, "message"), "event2");
         assert_eq!(result2.as_log().get(event_path!("foo")), Some(&Value::Null));
-        assert!(tform.runner().runtime.is_empty());
+        assert!(tform_state.runtime.is_empty());
     }
 
     #[test]
@@ -973,8 +1135,9 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf.clone()).unwrap();
-        let result = transform_one(&mut tform, event).unwrap();
+        let tform = remap(conf.clone()).unwrap();
+        let mut tform_state = tform.new_state();
+        let result = transform_one(&tform, &mut tform_state, event).unwrap();
         assert_eq!(get_field_string(&result, "."), "root string");
 
         let mut outputs = conf.outputs(
@@ -1012,8 +1175,9 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
-        let result = transform_one(&mut tform, event).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
+        let result = transform_one(&tform, &mut tform_state, event).unwrap();
         assert_eq!(get_field_string(&result, "message"), "augment me");
         assert_eq!(get_field_string(&result, "copy_from"), "buz");
         assert_eq!(get_field_string(&result, "foo"), "bar");
@@ -1044,9 +1208,10 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
-        let out = collect_outputs(&mut tform, event);
+        let out = collect_outputs(&tform, &mut tform_state, event);
         assert_eq!(2, out.primary.len());
         let mut result = out.primary.into_events();
 
@@ -1075,9 +1240,10 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
-        let event = transform_one(&mut tform, event).unwrap();
+        let event = transform_one(&tform, &mut tform_state, event).unwrap();
 
         assert_eq!(
             event.as_log().get(event_path!("bar")),
@@ -1106,9 +1272,10 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
-        assert!(transform_one(&mut tform, event).is_none());
+        assert!(transform_one(&tform, &mut tform_state, event).is_none());
     }
 
     #[test]
@@ -1129,9 +1296,10 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
-        let event = transform_one(&mut tform, event).unwrap();
+        let event = transform_one(&tform, &mut tform_state, event).unwrap();
 
         assert_eq!(
             event.as_log().get(event_path!("foo")),
@@ -1166,9 +1334,10 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
-        let event = transform_one(&mut tform, event).unwrap();
+        let event = transform_one(&tform, &mut tform_state, event).unwrap();
 
         assert_eq!(
             event.as_log().get(event_path!("bar")),
@@ -1197,9 +1366,10 @@ mod tests {
             drop_on_abort: true,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
-        assert!(transform_one(&mut tform, event).is_none());
+        assert!(transform_one(&tform, &mut tform_state, event).is_none());
     }
 
     #[test]
@@ -1211,7 +1381,8 @@ mod tests {
             drop_on_abort: true,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
         let mut buffer = tempfile::tempfile().unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -1223,7 +1394,11 @@ mod tests {
             // Another test thread may have cached the callsite as disabled before this
             // subscriber existed.
             tracing::callsite::rebuild_interest_cache();
-            transform_one(&mut tform, Event::Log(LogEvent::from("message")))
+            transform_one(
+                &tform,
+                &mut tform_state,
+                Event::Log(LogEvent::from("message")),
+            )
         });
 
         assert!(output.is_none());
@@ -1259,9 +1434,10 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
-        let result = transform_one(&mut tform, metric).unwrap();
+        let result = transform_one(&tform, &mut tform_state, metric).unwrap();
         assert_eq!(
             result,
             Event::Metric(
@@ -1291,13 +1467,14 @@ mod tests {
 
     #[test]
     fn check_remap_metric_value_in_expression() {
-        let mut tform = remap(RemapConfig {
+        let tform = remap(RemapConfig {
             source: Some(".tags.scaled = to_string(float!(.gauge.value) * 100)".to_string()),
             drop_on_error: true,
             ..Default::default()
         })
         .unwrap();
-        let result = transform_one(&mut tform, gauge(0.5)).unwrap();
+        let mut state = tform.new_state();
+        let result = transform_one(&tform, &mut state, gauge(0.5)).unwrap();
         assert_eq!(
             result.as_metric().tag_value("scaled"),
             Some("50".to_owned())
@@ -1309,9 +1486,67 @@ mod tests {
     }
 
     #[test]
+    fn check_remap_metric_value_write() {
+        // An integer is stored as a float. `assert_eq!` tells `100` apart from `100.0`, unlike
+        // `==`, so it fails if the next read sees the assigned integer instead of the stored value.
+        let tform = remap(RemapConfig {
+            source: Some(
+                indoc! {r"
+                    .gauge.value = 100
+                    assert_eq!(.gauge.value, 100.0)
+                "}
+                .to_string(),
+            ),
+            drop_on_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut state = tform.new_state();
+        let result = transform_one(&tform, &mut state, gauge(0.5)).unwrap();
+        assert_eq!(
+            result.as_metric().value(),
+            &MetricValue::Gauge { value: 100.0 }
+        );
+    }
+
+    #[test]
+    fn check_remap_metric_value_samples_write() {
+        // Use `assert_eq!` to distinguish integers from floats.
+        let tform = remap(RemapConfig {
+            source: Some(
+                indoc! {r#"
+                    .distribution.samples = [{"value": 2, "rate": 1}, {"value": 4.5, "rate": 3}]
+                    assert_eq!(.distribution.samples, [{"value": 2.0, "rate": 1}, {"value": 4.5, "rate": 3}])
+                "#}
+                .to_string(),
+            ),
+            drop_on_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let distribution = Event::Metric(Metric::new(
+            "observations",
+            MetricKind::Incremental,
+            MetricValue::Distribution {
+                samples: vector_lib::samples![1.0 => 1],
+                statistic: StatisticKind::Summary,
+            },
+        ));
+        let mut state = tform.new_state();
+        let result = transform_one(&tform, &mut state, distribution).unwrap();
+        assert_eq!(
+            result.as_metric().value(),
+            &MetricValue::Distribution {
+                samples: vector_lib::samples![2.0 => 1, 4.5 => 3],
+                statistic: StatisticKind::Summary,
+            }
+        );
+    }
+
+    #[test]
     fn check_remap_metric_value_special_values() {
         // Reads of special values, and of the fields for other types.
-        let mut tform = remap(RemapConfig {
+        let tform = remap(RemapConfig {
             source: Some(
                 indoc! {r"
                     .tags.json = encode_json(.gauge)
@@ -1323,6 +1558,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        let mut state = tform.new_state();
         let cases = [
             (0.5, r#"{"value":0.5}"#),
             // VRL floats can't hold NaN, so it reads as the string "NaN".
@@ -1331,7 +1567,7 @@ mod tests {
             (f64::INFINITY, r#"{"value":null}"#),
         ];
         for (value, json) in cases {
-            let result = transform_one(&mut tform, gauge(value)).unwrap();
+            let result = transform_one(&tform, &mut state, gauge(value)).unwrap();
             let metric = result.as_metric();
             assert_eq!(metric.tag_value("json"), Some(json.to_owned()), "{value}");
             assert_eq!(metric.tag_value("is_counter"), Some("false".to_owned()));
@@ -1341,7 +1577,7 @@ mod tests {
     #[test]
     fn check_remap_metric_value_get() {
         // `get` with a dynamic path reads values from `.`, and `get` on another field still works.
-        let mut tform = remap(RemapConfig {
+        let tform = remap(RemapConfig {
             source: Some(
                 indoc! {r#"
                     .tags.value = to_string(float!(get!(., ["gauge", "value"])))
@@ -1353,12 +1589,13 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        let mut state = tform.new_state();
         let metric = gauge(0.5)
             .into_metric()
             .with_tags(Some(vector_lib::metric_tags!(
                 "region" => "us-east-1"
             )));
-        let result = transform_one(&mut tform, Event::Metric(metric)).unwrap();
+        let result = transform_one(&tform, &mut state, Event::Metric(metric)).unwrap();
         assert_eq!(
             result.as_metric().tag_value("value"),
             Some("0.5".to_owned())
@@ -1372,7 +1609,7 @@ mod tests {
     #[test]
     fn check_remap_metric_value_unnest() {
         // `unnest` keeps the other fields of the metric around each element.
-        let mut tform = remap(RemapConfig {
+        let tform = remap(RemapConfig {
             source: Some(
                 indoc! {r"
                     rows = unnest!(.distribution.samples)
@@ -1386,6 +1623,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        let mut state = tform.new_state();
         let distribution = Event::Metric(Metric::new(
             "observations",
             MetricKind::Incremental,
@@ -1394,7 +1632,7 @@ mod tests {
                 statistic: StatisticKind::Histogram,
             },
         ));
-        let result = transform_one(&mut tform, distribution).unwrap();
+        let result = transform_one(&tform, &mut state, distribution).unwrap();
         let metric = result.as_metric();
         assert_eq!(
             metric.tag_value("first_name"),
@@ -1416,7 +1654,8 @@ mod tests {
             drop_on_error: true,
             ..Default::default()
         };
-        let mut tform = remap(conf).unwrap();
+        let tform = remap(conf).unwrap();
+        let mut tform_state = tform.new_state();
 
         let distribution = MetricValue::Distribution {
             samples: vector_lib::samples![1.0 => 1],
@@ -1440,11 +1679,89 @@ mod tests {
 
         for (name, value, expected) in cases {
             let metric = Event::Metric(Metric::new(name, MetricKind::Absolute, value));
-            let result = transform_one(&mut tform, metric).unwrap();
+            let result = transform_one(&tform, &mut tform_state, metric).unwrap();
             let metric = result.as_metric();
             assert_eq!(metric.value(), &expected, "{name}");
             assert_eq!(metric.kind(), MetricKind::Absolute, "{name}");
         }
+    }
+
+    /// The metric rejects the string assigned to `.gauge.value`, so `upcase` fails although the
+    /// compiler considers the program infallible. The tag edits before it must not reach the output.
+    const REJECTED_METRIC_WRITE: &str = r#"
+        .tags.env = "prod"
+        del(.tags.region)
+        .gauge.value = "abc"
+        .tags.shout = upcase(.gauge.value)
+    "#;
+
+    fn gauge_with_region() -> Event {
+        Event::Metric(
+            Metric::new(
+                "queue_depth",
+                MetricKind::Absolute,
+                MetricValue::Gauge { value: 42.0 },
+            )
+            .with_tags(Some(metric_tags! { "region" => "us" })),
+        )
+    }
+
+    #[test]
+    fn remap_metric_rejected_write_forwards_original() {
+        let tform = remap(RemapConfig {
+            source: Some(REJECTED_METRIC_WRITE.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tform_state = tform.new_state();
+
+        // Two events in a row: the transform keeps running after the first error.
+        for _ in 0..2 {
+            let original = gauge_with_region();
+            let result = transform_one(&tform, &mut tform_state, original.clone()).unwrap();
+            assert_eq!(result, original);
+        }
+    }
+
+    #[test]
+    fn remap_metric_rejected_write_reroutes_original() {
+        let tform = remap(RemapConfig {
+            source: Some(REJECTED_METRIC_WRITE.to_string()),
+            drop_on_error: true,
+            reroute_dropped: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tform_state = tform.new_state();
+
+        let original = gauge_with_region();
+        let dropped = transform_one_fallible(&tform, &mut tform_state, original.clone())
+            .expect_err("the event should go to the dropped output");
+        // Rerouting adds `metadata.dropped.*` tags, so check the original tags one by one.
+        let tags = dropped
+            .as_metric()
+            .tags()
+            .expect("the metric should keep its tags");
+        assert_eq!(tags.get("region"), Some("us"));
+        assert!(!tags.contains_key("env"));
+        assert!(!tags.contains_key("shout"));
+        assert_eq!(dropped.as_metric().value(), original.as_metric().value());
+    }
+
+    #[test]
+    fn remap_metric_rejected_write_drops_event() {
+        let tform = remap(RemapConfig {
+            source: Some(REJECTED_METRIC_WRITE.to_string()),
+            drop_on_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut tform_state = tform.new_state();
+
+        assert_eq!(
+            transform_one(&tform, &mut tform_state, gauge_with_region()),
+            None
+        );
     }
 
     #[test]
@@ -1471,9 +1788,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let mut tform_state = tform.new_state();
 
-        let output = transform_one_fallible(&mut tform, error).unwrap();
+        let output = transform_one_fallible(&tform, &mut tform_state, error).unwrap();
         let log = output.as_log();
         assert_eq!(
             log["timestamp"],
@@ -1509,9 +1827,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let mut tform_state = tform.new_state();
 
-        let output = transform_one_fallible(&mut tform, error).unwrap();
+        let output = transform_one_fallible(&tform, &mut tform_state, error).unwrap();
         let log = output.as_log();
         assert_eq!(
             log["timestamp"],
@@ -1610,15 +1929,16 @@ mod tests {
             .with_event_field(&owned_value_path!("hello"), Kind::bytes(), None),
             ..Default::default()
         };
-        let mut tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let mut tform_state = tform.new_state();
 
-        let output = transform_one_fallible(&mut tform, happy).unwrap();
+        let output = transform_one_fallible(&tform, &mut tform_state, happy).unwrap();
         let log = output.as_log();
         assert_eq!(log["hello"], "world".into());
         assert_eq!(log["foo"], "bar".into());
         assert!(!log.contains(event_path!("metadata")));
 
-        let output = transform_one_fallible(&mut tform, abort).unwrap_err();
+        let output = transform_one_fallible(&tform, &mut tform_state, abort).unwrap_err();
         let log = output.as_log();
         assert_eq!(log["hello"], "goodbye".into());
         assert!(!log.contains(event_path!("foo")));
@@ -1637,7 +1957,7 @@ mod tests {
             .unwrap()
         );
 
-        let output = transform_one_fallible(&mut tform, error).unwrap_err();
+        let output = transform_one_fallible(&tform, &mut tform_state, error).unwrap_err();
         let log = output.as_log();
         assert_eq!(log["hello"], 42.into());
         assert!(!log.contains(event_path!("foo")));
@@ -1656,7 +1976,7 @@ mod tests {
             .unwrap()
         );
 
-        let output = transform_one_fallible(&mut tform, happy_metric).unwrap();
+        let output = transform_one_fallible(&tform, &mut tform_state, happy_metric).unwrap();
         similar_asserts::assert_eq!(
             output,
             Event::Metric(
@@ -1676,7 +1996,7 @@ mod tests {
             )
         );
 
-        let output = transform_one_fallible(&mut tform, abort_metric).unwrap_err();
+        let output = transform_one_fallible(&tform, &mut tform_state, abort_metric).unwrap_err();
         similar_asserts::assert_eq!(
             output,
             Event::Metric(
@@ -1699,7 +2019,7 @@ mod tests {
             )
         );
 
-        let output = transform_one_fallible(&mut tform, error_metric).unwrap_err();
+        let output = transform_one_fallible(&tform, &mut tform_state, error_metric).unwrap_err();
         similar_asserts::assert_eq!(
             output,
             Event::Metric(
@@ -1743,10 +2063,15 @@ mod tests {
             key: Some(ComponentKey::from("remapper")),
             ..Default::default()
         };
-        let mut tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let mut tform_state = tform.new_state();
 
-        let output =
-            transform_one_fallible(&mut tform, error_trigger_assert_custom_message).unwrap_err();
+        let output = transform_one_fallible(
+            &tform,
+            &mut tform_state,
+            error_trigger_assert_custom_message,
+        )
+        .unwrap_err();
         let log = output.as_log();
         assert_eq!(log["hello"], 42.into());
         assert!(!log.contains(event_path!("foo")));
@@ -1765,8 +2090,12 @@ mod tests {
             .unwrap()
         );
 
-        let output =
-            transform_one_fallible(&mut tform, error_trigger_default_assert_message).unwrap_err();
+        let output = transform_one_fallible(
+            &tform,
+            &mut tform_state,
+            error_trigger_default_assert_message,
+        )
+        .unwrap_err();
         let log = output.as_log();
         assert_eq!(log["hello"], 0.into());
         assert!(!log.contains(event_path!("foo")));
@@ -1803,9 +2132,10 @@ mod tests {
             key: Some(ComponentKey::from("remapper")),
             ..Default::default()
         };
-        let mut tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let mut tform_state = tform.new_state();
 
-        let output = transform_one_fallible(&mut tform, error).unwrap_err();
+        let output = transform_one_fallible(&tform, &mut tform_state, error).unwrap_err();
         let log = output.as_log();
         assert_eq!(log["hello"], 42.into());
         assert!(!log.contains(event_path!("foo")));
@@ -1888,19 +2218,20 @@ mod tests {
             key: Some(ComponentKey::from("remapper")),
             ..Default::default()
         };
-        let mut tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let tform = Remap::new_ast(&conf, &context).unwrap().0;
+        let mut tform_state = tform.new_state();
 
-        let output = transform_one_fallible(&mut tform, happy).unwrap();
+        let output = transform_one_fallible(&tform, &mut tform_state, happy).unwrap();
         let log = output.as_log();
         assert_eq!(log["hello"], "world".into());
         assert_eq!(log["foo"], "bar".into());
         assert!(!log.contains(event_path!("metadata")));
 
-        let out = collect_outputs(&mut tform, abort);
+        let out = collect_outputs(&tform, &mut tform_state, abort);
         assert!(out.primary.is_empty());
         assert!(out.named[DROPPED].is_empty());
 
-        let out = collect_outputs(&mut tform, error);
+        let out = collect_outputs(&tform, &mut tform_state, error);
         assert!(out.primary.is_empty());
         assert!(out.named[DROPPED].is_empty());
     }
@@ -1944,7 +2275,11 @@ mod tests {
         named: HashMap<String, OutputBuffer>,
     }
 
-    fn collect_outputs(ft: &mut dyn SyncTransform, event: Event) -> CollectedOutput {
+    fn collect_outputs<T: StatefulTransform>(
+        ft: &T,
+        state: &mut T::State,
+        event: Event,
+    ) -> CollectedOutput {
         let mut outputs = TransformOutputsBuf::new_with_capacity(
             vec![
                 TransformOutput::new(DataType::all_bits(), HashMap::new()),
@@ -1953,7 +2288,7 @@ mod tests {
             1,
         );
 
-        ft.transform(event, &mut outputs);
+        ft.transform(state, event, &mut outputs);
 
         CollectedOutput {
             primary: outputs.take_primary(),
@@ -1961,15 +2296,20 @@ mod tests {
         }
     }
 
-    fn transform_one(ft: &mut dyn SyncTransform, event: Event) -> Option<Event> {
-        let out = collect_outputs(ft, event);
+    fn transform_one<T: StatefulTransform>(
+        ft: &T,
+        state: &mut T::State,
+        event: Event,
+    ) -> Option<Event> {
+        let out = collect_outputs(ft, state, event);
         assert_eq!(0, out.named.values().map(OutputBuffer::len).sum::<usize>());
         assert!(out.primary.len() <= 1);
         out.primary.into_events().next()
     }
 
-    fn transform_one_fallible(
-        ft: &mut dyn SyncTransform,
+    fn transform_one_fallible<T: StatefulTransform>(
+        ft: &T,
+        state: &mut T::State,
         event: Event,
     ) -> std::result::Result<Event, Event> {
         let mut outputs = TransformOutputsBuf::new_with_capacity(
@@ -1980,7 +2320,7 @@ mod tests {
             1,
         );
 
-        ft.transform(event, &mut outputs);
+        ft.transform(state, event, &mut outputs);
 
         let mut buf = outputs.drain().collect::<Vec<_>>();
         let mut err_buf = outputs.drain_named(DROPPED).collect::<Vec<_>>();
@@ -2341,8 +2681,9 @@ mod tests {
             drop_on_abort: false,
             ..Default::default()
         };
-        let mut tform = remap(conf.clone()).unwrap();
-        let result = transform_one(&mut tform, event).unwrap();
+        let tform = remap(conf.clone()).unwrap();
+        let mut tform_state = tform.new_state();
+        let result = transform_one(&tform, &mut tform_state, event).unwrap();
 
         // Legacy namespace nests this under "message", Vector should set it as the root
         assert_eq!(result.as_log().get(event_path!()), Some(&Value::Null));
@@ -2377,10 +2718,12 @@ mod tests {
             reroute_dropped: true,
             ..Default::default()
         };
-        let mut ast_runner = remap(config).unwrap();
+        let ast_runner = remap(config).unwrap();
+        let mut ast_runner_state = ast_runner.new_state();
         let input_event =
             Event::from_json_value(serde_json::json!({"a": 42}), LogNamespace::Vector).unwrap();
-        let dropped_event = transform_one_fallible(&mut ast_runner, input_event).unwrap_err();
+        let dropped_event =
+            transform_one_fallible(&ast_runner, &mut ast_runner_state, input_event).unwrap_err();
         let dropped_log = dropped_event.as_log();
         assert_eq!(dropped_log.get(event_path!("a")), Some(&Value::from(42)));
 

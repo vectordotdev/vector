@@ -5,14 +5,14 @@ administration: {
 		name:         string
 		title:        string
 		description?: string
-		sub_roles: [SubName=string]: {
+		sub_roles: [string]~(SubName,_): {
 			name:        SubName
 			title:       string
 			description: string
 		}
 	}
 
-	#Roles: [Name=string]: #Role & {
+	#Roles: [string]~(Name,_): #Role & {
 		name: Name
 	}
 
