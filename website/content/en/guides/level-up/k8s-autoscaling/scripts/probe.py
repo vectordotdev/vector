@@ -362,6 +362,13 @@ class Probe:
             # stability and the HPA not planning a rescale (desiredReplicas,
             # which holds through the scaleDown stabilization window).
             if stable_count >= 5 and elapsed > 120:
+                deployment = kubectl("get", "deployment", "vector")
+                available = deployment["status"].get("availableReplicas") or 0
+                if available < replicas:
+                    log(f"Only {available}/{replicas} replicas Ready; waiting...")
+                    stable_count = 0
+                    time.sleep(15)
+                    continue
                 log(f"Equilibrium: {replicas} pods, {cpu}% CPU, {elapsed}s elapsed.")
                 return replicas, cpu, elapsed
             time.sleep(15)
