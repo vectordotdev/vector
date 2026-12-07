@@ -511,6 +511,7 @@ The Helm values, charts, and scripts used throughout this guide live in
 
 ### Tools and cluster requirements
 
+- Kubernetes 1.28 or later (required by the Vector Helm chart)
 - [`helm`](https://helm.sh/) version 3.0 or later, configured for the target cluster
 - [`kubectl`](https://kubernetes.io/docs/reference/kubectl/) for cluster inspection and port-forwarding
 - Python 3.12 or later and [Ansible Core](https://docs.ansible.com/ansible/latest/index.html) 2.20.5
@@ -521,7 +522,7 @@ The Helm values, charts, and scripts used throughout this guide live in
 - At least 9 allocatable CPUs: 8 for Vector at maximum scale, 0.5 for the
   consumer, and 0.2 for the producer
 
-You can use any Kubernetes cluster with enough capacity, including a local
+You can use any Kubernetes 1.28+ cluster with enough capacity, including a local
 cluster. The [`terraform/`](https://github.com/vectordotdev/vector/tree/master/website/content/en/guides/level-up/k8s-autoscaling/terraform)
 directory provisions the K3s single-node EC2 environment used for the published
 measurements if you want to reduce infrastructure variance.
