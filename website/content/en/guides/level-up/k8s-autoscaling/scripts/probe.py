@@ -372,19 +372,18 @@ class Probe:
         start = time.monotonic()
         if baseline is None:
             baseline = self.rescale_events()
-        replicas, cpu, elapsed = self.wait_equilibrium(start)
-        log("HPA: measuring equilibrium throughput...")
-        measurement, pod_count, retried = measure_stable_pods(self)
-        if retried:
-            # A rescale or restart happened during the measurement window:
-            # the pre-measurement equilibrium evidence is stale, so confirm
-            # the HPA has settled on the new pod set before reporting.
+        while True:
+            replicas, cpu, elapsed = self.wait_equilibrium(start)
+            log("HPA: measuring equilibrium throughput...")
+            measurement, pod_count, retried = measure_stable_pods(self)
+            if not retried and pod_count == replicas:
+                break
+            # A rescale or restart invalidates the previous equilibrium.
+            # Reconfirm it, then take a fresh measurement of the settled pods.
             log("HPA: pod set changed during measurement; re-checking equilibrium...")
-            replicas, cpu, elapsed = self.wait_equilibrium(time.monotonic())
-        # Re-read the HPA after the measurement window: a rescale during the
-        # retries means the pre-measurement values no longer describe the
-        # pod set the throughput was taken against.
-        _, _, cpu = self.hpa_status()
+        _, _, latest_cpu = self.hpa_status()
+        if latest_cpu is not None:
+            cpu = latest_cpu
         return {
             **measurement,
             "Avg CPU": f"{cpu}%" if cpu is not None else "?",
