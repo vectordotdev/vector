@@ -1,24 +1,13 @@
 use std::{
-    fmt,
-    future::Future,
-    io::Error as IoError,
-    marker::Unpin,
-    pin::Pin,
-    task::{Context, Poll, ready},
-    time::Duration,
+    fmt, future::Future, io::Error as IoError, marker::Unpin, pin::Pin, task::Poll, time::Duration,
 };
 
 use bytes::Bytes;
-use futures::{Sink, SinkExt, Stream, StreamExt, future::poll_fn, stream::FusedStream};
-use pin_project::{pin_project, pinned_drop};
+use futures::{SinkExt, Stream, StreamExt, future::poll_fn, stream::FusedStream};
 use stream_cancel::Tripwire;
 use tokio::{io::AsyncWrite, time::sleep};
 use tokio_util::codec::{BytesCodec, FramedWrite};
-use vector_lib::{
-    finalization::{EventFinalizers, EventStatus},
-    internal_event::emit,
-    json_size::JsonSize,
-};
+use vector_lib::{finalization::EventStatus, internal_event::emit, json_size::JsonSize};
 
 use super::EncodedEvent;
 use crate::{
@@ -71,24 +60,11 @@ pub(crate) fn is_peer_shutdown_error(error: &IoError) -> bool {
         .is_some()
 }
 
-/// [FramedWrite](https://docs.rs/tokio-util/0.3.1/tokio_util/codec/struct.FramedWrite.html) wrapper.
-/// Wrapper acts like [Sink](https://docs.rs/futures/0.3.7/futures/sink/trait.Sink.html) forwarding all
-/// calls to `FramedWrite`, but in addition:
-/// - Call `shutdown_check` at the start of each buffered batch (on `poll_ready` when the
-///   pending count is zero) and on each `poll_flush`, so we can stop sending if the other side
-///   disconnected. See [`BytesSink::check_peer`] for how end-of-stream is interpreted.
-/// - Flush all data on each `poll_ready` if total number of events in queue more than some limit.
-/// - Count event size on each `start_send`.
-/// - Ack all sent events on successful `poll_flush` and `poll_close` or on `Drop`.
-#[pin_project(PinnedDrop)]
-pub struct BytesSink<T>
-where
-    T: AsyncWrite + Unpin,
-{
-    #[pin]
+/// A buffered stream writer with a transport-specific peer shutdown check.
+pub struct BytesSink<T> {
     inner: FramedWrite<T, BytesCodec>,
     shutdown_check: Box<dyn Fn(&mut T) -> ShutdownCheck + Send>,
-    state: State,
+    socket_mode: SocketMode,
     /// Whether any event has been flushed on this connection.
     flushed: bool,
     /// Whether the peer is known to have shut down only its write half.
@@ -107,19 +83,13 @@ where
         Self {
             inner: FramedWrite::new(inner, BytesCodec::new()),
             shutdown_check: Box::new(shutdown_check),
-            state: State {
-                events_total: 0,
-                event_bytes: JsonSize::zero(),
-                bytes_total: 0,
-                socket_mode,
-                finalizers: Vec::new(),
-            },
+            socket_mode,
             flushed: false,
             peer_write_closed: false,
         }
     }
 
-    /// Runs `shutdown_check`, returning the reason if the peer has closed the connection.
+    /// Checks whether the peer has closed the connection.
     ///
     /// End-of-stream on the read side is ambiguous: the peer either closed the connection or
     /// only shut down its write half and is still reading. EOF observed before anything was
@@ -128,28 +98,41 @@ where
     /// EOF observed after data was flushed is treated as the peer closing an established (for
     /// example idle) connection, so the caller reconnects instead of writing into a socket that
     /// would only answer with a reset.
-    fn check_peer(self: Pin<&mut Self>) -> Result<Option<&'static str>, IoError> {
-        let this = self.project();
-        match (this.shutdown_check)(this.inner.get_mut().get_mut()) {
+    fn check_peer(&mut self) -> Result<(), IoError> {
+        match (self.shutdown_check)(self.inner.get_mut()) {
             ShutdownCheck::Error(error) => Err(error),
-            ShutdownCheck::Close(_) if *this.peer_write_closed => Ok(None),
-            ShutdownCheck::Close(_) if !*this.flushed => {
+            ShutdownCheck::Close(_) if self.peer_write_closed => Ok(()),
+            ShutdownCheck::Close(_) if !self.flushed => {
                 debug!(message = "Peer shut down its write half, continuing to send.");
-                *this.peer_write_closed = true;
-                Ok(None)
+                self.peer_write_closed = true;
+                Ok(())
             }
-            ShutdownCheck::Close(reason) => Ok(Some(reason)),
-            ShutdownCheck::Alive => Ok(None),
+            ShutdownCheck::Close(reason) => Err(peer_shutdown_io_error(reason)),
+            ShutdownCheck::Alive => Ok(()),
         }
     }
-}
 
-struct State {
-    socket_mode: SocketMode,
-    events_total: usize,
-    event_bytes: JsonSize,
-    bytes_total: usize,
-    finalizers: Vec<EventFinalizers>,
+    /// Writes one nonempty chunk of already framed records.
+    pub(super) async fn write_chunk(
+        &mut self,
+        frames: impl IntoIterator<Item = Bytes>,
+    ) -> Result<(), IoError> {
+        self.check_peer()?;
+        for frame in frames {
+            self.inner.feed(frame).await?;
+        }
+        poll_fn(|cx| {
+            self.check_peer()?;
+            SinkExt::<Bytes>::poll_flush_unpin(&mut self.inner, cx)
+        })
+        .await?;
+        self.flushed = true;
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), IoError> {
+        SinkExt::<Bytes>::close(&mut self.inner).await
+    }
 }
 
 /// In-memory resend queue for socket stream sinks.
@@ -195,21 +178,40 @@ impl PendingBatch {
         self.events.push(encoded);
     }
 
-    /// The first `count` queued events, for feeding into the socket.
-    pub(crate) fn head(&self, count: usize) -> &[EncodedEvent<Bytes>] {
-        &self.events[..count.min(self.events.len())]
+    /// The first `count` frames. Their finalizers stay in the batch until the flush succeeds.
+    fn frames(&self, count: usize) -> impl ExactSizeIterator<Item = Bytes> {
+        self.events
+            .iter()
+            .take(count)
+            .map(|event| event.item.clone())
     }
 
     /// Retire the first `count` events, marking them `Delivered`.
     ///
     /// Called after each successful flush so a partially flushed batch does not have to be
     /// resent from the start on the next reconnect.
-    pub(crate) fn ack_delivered(&mut self, count: usize) {
+    pub(crate) fn ack_delivered(&mut self, count: usize, mode: SocketMode) {
         let count = count.min(self.events.len());
+        if count == 0 {
+            return;
+        }
+        let mut json_bytes = JsonSize::zero();
+        let mut wire_bytes = 0;
         for encoded in self.events.drain(..count) {
-            self.encoded_bytes = self.encoded_bytes.saturating_sub(encoded.item.len());
+            json_bytes += encoded.json_byte_size;
+            wire_bytes += encoded.item.len();
             encoded.finalizers.update_status(EventStatus::Delivered);
         }
+        self.encoded_bytes = self.encoded_bytes.saturating_sub(wire_bytes);
+        emit(SocketEventsSent {
+            mode,
+            count: count as u64,
+            byte_size: json_bytes,
+        });
+        emit(SocketBytesSent {
+            mode,
+            byte_size: wire_bytes,
+        });
     }
 }
 
@@ -347,9 +349,8 @@ pub(crate) async fn run_stream_sink<S, T, C, F, E>(
             Err(error) => {
                 retrying = true;
                 on_error(&error);
-                if let Some((mut sink, _open_token)) = connection.take() {
-                    _ = sink.close().await;
-                }
+                // Closing would flush the failed chunk again. Replay it on a fresh connection.
+                connection = None;
 
                 if let Some(delay) = send_failure_backoff.next() {
                     tokio::select! {
@@ -451,151 +452,14 @@ where
 {
     while !batch.is_empty() {
         let chunk_len = (*flush_chunk).min(batch.len());
-        let result = async {
-            for encoded in batch.head(chunk_len) {
-                // The wire copy carries no finalizers: `PendingBatch` owns them until flushed.
-                sink.feed(EncodedEvent {
-                    item: encoded.item.clone(),
-                    finalizers: EventFinalizers::default(),
-                    byte_size: encoded.byte_size,
-                    json_byte_size: encoded.json_byte_size,
-                })
-                .await?;
-            }
-            sink.flush().await
-        }
-        .await;
-
-        if let Err(error) = result {
+        if let Err(error) = sink.write_chunk(batch.frames(chunk_len)).await {
             *flush_chunk = (chunk_len / 2).max(1);
             return Err(error);
         }
-        batch.ack_delivered(chunk_len);
+        batch.ack_delivered(chunk_len, sink.socket_mode);
         *flush_chunk = flush_chunk.saturating_mul(2).min(MAX_PENDING_ITEMS);
     }
     Ok(())
-}
-
-impl State {
-    fn ack(&mut self, status: EventStatus) {
-        if self.events_total > 0 {
-            for finalizer in std::mem::take(&mut self.finalizers) {
-                finalizer.update_status(status);
-            }
-
-            if status == EventStatus::Delivered {
-                emit(SocketEventsSent {
-                    mode: self.socket_mode,
-                    count: self.events_total as u64,
-                    byte_size: self.event_bytes,
-                });
-                emit(SocketBytesSent {
-                    mode: self.socket_mode,
-                    byte_size: self.bytes_total,
-                });
-            }
-
-            self.events_total = 0;
-            self.event_bytes = JsonSize::zero();
-            self.bytes_total = 0;
-        }
-    }
-}
-
-#[pinned_drop]
-impl<T> PinnedDrop for BytesSink<T>
-where
-    T: AsyncWrite + Unpin,
-{
-    fn drop(self: Pin<&mut Self>) {
-        self.get_mut().state.ack(EventStatus::Dropped);
-    }
-}
-
-impl<T> Sink<EncodedEvent<Bytes>> for BytesSink<T>
-where
-    T: AsyncWrite + Unpin,
-{
-    type Error = <FramedWrite<T, BytesCodec> as Sink<Bytes>>::Error;
-
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.as_mut().project().state.events_total == 0 {
-            // Detect peer shutdown before accepting the first item in a new batch so we avoid
-            // queuing fresh data while the peer is already gone.
-            if let Some(reason) = self.as_mut().check_peer()? {
-                // Close the transport only; do not use `BytesSink::poll_close`, which acks
-                // `Dropped` and would finalize in-flight events while the TCP sink may reconnect
-                // and retry.
-                let inner = self.as_mut().project().inner;
-                if let Err(error) = ready!(<FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_close(
-                    inner, cx
-                )) {
-                    return Poll::Ready(Err(error));
-                }
-                self.as_mut().get_mut().state.ack(EventStatus::Errored);
-                return Poll::Ready(Err(peer_shutdown_io_error(reason)));
-            }
-        }
-
-        if self.as_mut().project().state.events_total >= MAX_PENDING_ITEMS
-            && let Err(error) = ready!(self.as_mut().poll_flush(cx))
-        {
-            return Poll::Ready(Err(error));
-        }
-
-        let inner = self.project().inner;
-        <FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_ready(inner, cx)
-    }
-
-    fn start_send(self: Pin<&mut Self>, item: EncodedEvent<Bytes>) -> Result<(), Self::Error> {
-        let pinned = self.project();
-        pinned.state.finalizers.push(item.finalizers);
-        pinned.state.events_total += 1;
-        pinned.state.event_bytes += item.json_byte_size;
-        pinned.state.bytes_total += item.item.len();
-
-        let result = pinned.inner.start_send(item.item);
-        if result.is_err() {
-            pinned.state.ack(EventStatus::Errored);
-        }
-        result
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if let Some(reason) = self.as_mut().check_peer()? {
-            let inner = self.as_mut().project().inner;
-            if let Err(error) = ready!(<FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_close(
-                inner, cx
-            )) {
-                return Poll::Ready(Err(error));
-            }
-            self.as_mut().get_mut().state.ack(EventStatus::Errored);
-            return Poll::Ready(Err(peer_shutdown_io_error(reason)));
-        }
-
-        let inner = self.as_mut().project().inner;
-        let result = ready!(<FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_flush(
-            inner, cx
-        ));
-        let this = self.as_mut().get_mut();
-        if result.is_ok() && this.state.events_total > 0 {
-            this.flushed = true;
-        }
-        this.state.ack(match result {
-            Ok(()) => EventStatus::Delivered,
-            Err(_) => EventStatus::Errored,
-        });
-        Poll::Ready(result)
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let inner = self.as_mut().project().inner;
-        let result = ready!(<FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_close(
-            inner, cx
-        ));
-        self.as_mut().get_mut().state.ack(EventStatus::Dropped);
-        Poll::Ready(result)
-    }
 }
 
 #[cfg(test)]
@@ -603,8 +467,11 @@ mod tests {
     use std::io;
 
     use bytes::Bytes;
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventFinalizer};
-    use vector_lib::json_size::JsonSize;
+    use vector_lib::{
+        event::{BatchNotifier, BatchStatus, EventFinalizer},
+        finalization::EventFinalizers,
+        json_size::JsonSize,
+    };
 
     use super::{
         MAX_PENDING_BYTES, MAX_PENDING_ITEMS, PendingBatch, add_full_jitter,
@@ -616,7 +483,7 @@ mod tests {
     fn encoded(len: usize) -> EncodedEvent<Bytes> {
         EncodedEvent {
             item: Bytes::from(vec![b'x'; len]),
-            finalizers: super::EventFinalizers::default(),
+            finalizers: EventFinalizers::default(),
             byte_size: len,
             json_byte_size: JsonSize::zero(),
         }
@@ -637,7 +504,7 @@ mod tests {
     #[test]
     fn pending_batch_drop_marks_finalizers_errored() {
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
-        let finalizers = super::EventFinalizers::new(EventFinalizer::new(batch));
+        let finalizers = EventFinalizers::new(EventFinalizer::new(batch));
 
         {
             let mut pending = PendingBatch::new();
@@ -681,16 +548,16 @@ mod tests {
 
         let mut pending = PendingBatch::new();
         pending.push(EncodedEvent {
-            finalizers: super::EventFinalizers::new(EventFinalizer::new(batch)),
+            finalizers: EventFinalizers::new(EventFinalizer::new(batch)),
             ..encoded(MAX_PENDING_BYTES / 2)
         });
         pending.push(EncodedEvent {
-            finalizers: super::EventFinalizers::new(EventFinalizer::new(retained_batch)),
+            finalizers: EventFinalizers::new(EventFinalizer::new(retained_batch)),
             ..encoded(MAX_PENDING_BYTES / 2)
         });
         assert!(pending.is_full());
 
-        pending.ack_delivered(1);
+        pending.ack_delivered(1, super::SocketMode::Tcp);
 
         assert_eq!(delivered.try_recv(), Ok(BatchStatus::Delivered));
         assert_eq!(pending.len(), 1);
@@ -715,9 +582,9 @@ mod tests {
     }
 
     #[test]
-    fn pending_batch_head_is_clamped_to_length() {
+    fn pending_batch_frames_are_clamped_to_length() {
         let mut pending = PendingBatch::new();
         pending.push(encoded(4));
-        assert_eq!(pending.head(MAX_PENDING_ITEMS).len(), 1);
+        assert_eq!(pending.frames(MAX_PENDING_ITEMS).len(), 1);
     }
 }

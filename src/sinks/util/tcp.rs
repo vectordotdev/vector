@@ -377,7 +377,7 @@ where
 mod test {
     use std::{future::ready, time::Duration};
 
-    use futures::{SinkExt, stream};
+    use futures::stream;
     use socket2::SockRef;
     use stream_cancel::{StreamExt as _, Tripwire};
     use tokio::{
@@ -468,13 +468,7 @@ mod test {
             TcpSink::<crate::codecs::Encoder<Framer>>::shutdown_check,
             SocketMode::Tcp,
         );
-        let result = sink
-            .send(EncodedEvent::new(
-                Bytes::from_static(b"event\n"),
-                0,
-                JsonSize::zero(),
-            ))
-            .await;
+        let result = sink.write_chunk([Bytes::from_static(b"event\n")]).await;
         drop(sink);
 
         let mut received = Vec::new();
@@ -707,7 +701,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn successful_retry_does_not_report_discarded_events() {
+    async fn successful_retry_counts_delivery_once() {
         trace_init();
         Controller::get().unwrap().reset();
 
@@ -716,6 +710,7 @@ mod test {
         let (batch, batch_status) = BatchNotifier::new_with_receiver();
         let payload = "x".repeat(4 * 1_024 * 1_024);
         let event = Event::Log(LogEvent::from_str_legacy(&payload)).with_batch_notifier(&batch);
+        let json_bytes = u32::try_from(event.estimated_json_encoded_size_of().get()).unwrap();
         drop(batch);
 
         let receive = async {
@@ -741,6 +736,15 @@ mod test {
         assert_eq!(batch_status.await, BatchStatus::Delivered);
         assert!(counter_value("component_errors_total") >= 1.0);
         assert_eq!(counter_value("component_discarded_events_total"), 0.0);
+        assert_eq!(counter_value("component_sent_events_total"), 1.0);
+        assert_eq!(
+            counter_value("component_sent_event_bytes_total"),
+            f64::from(json_bytes)
+        );
+        assert_eq!(
+            counter_value("component_sent_bytes_total"),
+            f64::from(u32::try_from(received.len()).unwrap())
+        );
     }
 
     #[tokio::test]
