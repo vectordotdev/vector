@@ -388,7 +388,7 @@ mod test {
     };
     use vector_lib::{
         codecs::encoding::Framer,
-        event::{BatchNotifier, BatchStatus, LogEvent, MetricValue},
+        event::{BatchNotifier, BatchStatus, EventArray, LogEvent, MetricValue},
         metrics::Controller,
     };
 
@@ -534,6 +534,51 @@ mod test {
         );
         detached.unwrap().unwrap().unwrap();
         assert_eq!(receiver.await, BatchStatus::Errored);
+    }
+
+    #[tokio::test]
+    async fn detaching_errors_the_unsent_rest_of_an_event_array() {
+        trace_init();
+
+        let (_guard, addr) = next_addr();
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let (retry_tx, retry_rx) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            reset_connection(listener.accept().await.unwrap().0);
+            reset_connection(listener.accept().await.unwrap().0);
+            retry_tx.send(()).unwrap();
+            loop {
+                reset_connection(listener.accept().await.unwrap().0);
+            }
+        });
+
+        // The first event fills the pending batch on its own, so the second one is still inside
+        // the production `EventArray` adapter, which has already taken the whole array from the
+        // buffer, when the input is detached.
+        let (sent_batch, sent_status) = BatchNotifier::new_with_receiver();
+        let (unsent_batch, unsent_status) = BatchNotifier::new_with_receiver();
+        let array = EventArray::Logs(vec![
+            LogEvent::from_str_legacy("x".repeat(4 * 1_024 * 1_024))
+                .with_batch_notifier(&sent_batch),
+            LogEvent::from_str_legacy("unsent").with_batch_notifier(&unsent_batch),
+        ]);
+        drop((sent_batch, unsent_batch));
+
+        let (trigger, tripwire) = Tripwire::new();
+        let input = stream::once(ready(array))
+            .chain(stream::pending())
+            .take_until_if(tripwire.clone());
+        let sink = VectorSink::from_event_streamsink(*test_sink(addr, Some(tripwire)));
+        let task = tokio::spawn(sink.run(input));
+        timeout(TEST_TIMEOUT, retry_rx).await.unwrap().unwrap();
+
+        trigger.cancel();
+        timeout(TEST_TIMEOUT, task).await.unwrap().unwrap().unwrap();
+        peer.abort();
+
+        assert_eq!(sent_status.await, BatchStatus::Errored);
+        // Dropping the event without a status would report it as delivered.
+        assert_eq!(unsent_status.await, BatchStatus::Errored);
     }
 
     #[tokio::test]
