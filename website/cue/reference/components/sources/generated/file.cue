@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: file: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	data_dir: {
 		description: """
 			The directory used to persist file checkpoint positions.
@@ -99,7 +82,7 @@ generated: components: sources: file: configuration: {
 
 					This can be helpful if all files share a common header that should be skipped.
 					"""
-				relevant_when: "strategy = \"checksum\""
+				relevant_when: #"strategy = "checksum""#
 				required:      false
 				type: uint: {
 					default: 0
@@ -115,7 +98,7 @@ generated: components: sources: file: configuration: {
 
 					If the file has less than this amount of lines, it won’t be read at all.
 					"""
-				relevant_when: "strategy = \"checksum\""
+				relevant_when: #"strategy = "checksum""#
 				required:      false
 				type: uint: {
 					default: 1
@@ -134,10 +117,10 @@ generated: components: sources: file: configuration: {
 					enum: {
 						checksum: "Read lines from the beginning of the file and compute a checksum over them."
 						device_and_inode: """
-															Use the [device and inode][inode] as the identifier.
+							Use the [device and inode][inode] as the identifier.
 
-															[inode]: https://en.wikipedia.org/wiki/Inode
-															"""
+							[inode]: https://en.wikipedia.org/wiki/Inode
+							"""
 					}
 				}
 			}
@@ -212,9 +195,15 @@ generated: components: sources: file: configuration: {
 		description: "String sequence used to separate one file line from another."
 		required:    false
 		type: string: {
-			default: "\n"
+			default: """
+
+
+				"""
 			examples: [
-				"\r\n"
+				"""
+					\r
+
+					"""
 			]
 		}
 	}
@@ -291,7 +280,7 @@ generated: components: sources: file: configuration: {
 		required: false
 		type: uint: {
 			examples: [0, 5, 60]
-			unit: "seconds"
+			unit:     "seconds"
 		}
 	}
 	rotate_wait_secs: {

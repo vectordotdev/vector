@@ -77,7 +77,7 @@ pub struct WebHdfsConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -313,7 +313,10 @@ mod tests {
         event
             .as_mut_log()
             .insert(event_path!("tenant"), "../../escape");
-        assert!(partitioner.partition(&event).is_none());
+        assert!(matches!(
+            partitioner.partition(&event),
+            Ok(vector_lib::partition::PartitionDecision::Discard)
+        ));
     }
 
     #[test]

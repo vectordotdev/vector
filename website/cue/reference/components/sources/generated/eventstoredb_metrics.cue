@@ -14,7 +14,7 @@ generated: components: sources: eventstoredb_metrics: configuration: {
 		description: "Endpoint to scrape stats from."
 		required:    false
 		type: string: {
-			default: "https://localhost:2113/stats"
+			default:  "https://localhost:2113/stats"
 			examples: ["https://localhost:2113/stats"]
 		}
 	}

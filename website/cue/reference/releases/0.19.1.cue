@@ -16,7 +16,7 @@ releases: "0.19.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sources", "codecs"]
 			description: """
 				Fixed regression in `framing.character_delimited.delimiter`
@@ -25,7 +25,7 @@ releases: "0.19.1": {
 			pr_numbers: [10829]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sinks", "buffers"]
 			description: """
 				Fixed regression in disk buffers where Vector would not discover
@@ -36,7 +36,7 @@ releases: "0.19.1": {
 			pr_numbers: [10826]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["security"]
 			description: """
 				Fixed CVE-2022-21658 and RUSTSEC-2022-0006 by upgrading dependencies.
@@ -44,7 +44,7 @@ releases: "0.19.1": {
 			pr_numbers: [10941, 11001]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffers", "topology"]
 			description: """
 				Fixed issue with disk buffers where they would not flush events
