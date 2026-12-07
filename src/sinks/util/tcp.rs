@@ -537,6 +537,45 @@ mod test {
     }
 
     #[tokio::test]
+    async fn input_is_not_polled_after_it_ends() {
+        trace_init();
+
+        let (_guard, addr) = next_addr();
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let (batch, batch_status) = BatchNotifier::new_with_receiver();
+        let event = Event::Log(LogEvent::from_str_legacy("event")).with_batch_notifier(&batch);
+        drop(batch);
+
+        // Detach right after the first event is handed out, so the same collection pass sees the
+        // input end with a partial batch. `take_until_if` panics if it is polled again after
+        // returning `None`, so the sink must not poll its input once it has ended.
+        let (trigger, tripwire) = Tripwire::new();
+        let input = stream::once(async move {
+            trigger.cancel();
+            event
+        })
+        .chain(stream::pending())
+        .take_until_if(tripwire)
+        .boxed();
+
+        let receive = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            socket.read_to_end(&mut bytes).await.unwrap();
+            bytes
+        };
+        let (result, received) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(test_sink(addr, None).run(input), receive)
+        })
+        .await
+        .unwrap();
+
+        result.unwrap();
+        assert_eq!(received, b"event\n");
+        assert_eq!(batch_status.await, BatchStatus::Delivered);
+    }
+
+    #[tokio::test]
     async fn input_ending_during_retry_still_delivers() {
         trace_init();
 

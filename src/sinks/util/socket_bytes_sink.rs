@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{Sink, SinkExt, Stream, future::poll_fn};
+use futures::{Sink, SinkExt, Stream, StreamExt, future::poll_fn};
 use pin_project::{pin_project, pinned_drop};
 use stream_cancel::Tripwire;
 use tokio::{io::AsyncWrite, time::sleep};
@@ -269,7 +269,7 @@ type Connection<T> = (BytesSink<T>, OpenToken<fn(usize)>);
 /// events errored instead of retrying against a destination that is being reconfigured, so a
 /// configuration reload is not blocked by a failing destination.
 pub(crate) async fn run_stream_sink<S, T, C, F, E>(
-    mut input: S,
+    input: S,
     input_detach: Option<Tripwire>,
     mut connect: C,
     mut on_error: E,
@@ -280,6 +280,10 @@ pub(crate) async fn run_stream_sink<S, T, C, F, E>(
     F: Future<Output = BytesSink<T>>,
     E: FnMut(&IoError),
 {
+    // A batch collected when the input ends is still sent before the next collection pass, so
+    // the input may be polled again after it returned `None`. Fuse it: streams such as the
+    // topology's `take_until_if` detach adapter panic when polled after completion.
+    let mut input = input.fuse();
     let mut detached = Box::pin(wait_detached(input_detach));
     let mut pending_batch = PendingBatch::new();
     let mut connection: Option<Connection<T>> = None;
