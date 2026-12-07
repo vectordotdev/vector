@@ -154,10 +154,8 @@ so every pod receives a share of traffic as soon as it's Ready, independent of h
 
 {{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/ingress-chart/templates/ingress.yaml" dir=true collapsed=true >}}
 
-Note that `proxy-read-timeout` and `proxy-send-timeout` are left at their
-60-second defaults. Under overload, a stalled connection that exceeds those
-timeouts is closed by NGINX before Vector finishes processing it, losing
-that request's events rather than just delaying them.
+The Ingress uses the default 60-second `proxy-read-timeout` and `proxy-send-timeout`.
+See [Handling sudden bursts](#handling-sudden-bursts) for how these timeouts affect delivery.
 
 The producer is [lading](https://github.com/DataDog/lading), configured to
 generate `apache_common` log lines at 55 MiB/s across 100 parallel connections:
@@ -421,40 +419,39 @@ leaving each pod with roughly 53% of unused CPU capacity.
 
 ## Handling sudden bursts
 
-Consider a sudden burst that requires nine pods when only two are `Ready`. At the 70%
-target, the HPA formula therefore increases the recommendation through approximately
-2→3→5→8→9 instead of detecting the full nine-pod demand immediately. Since
-the HPA is a reactive controller, it can adjust capacity for sustained changes,
-but it cannot make new pods `Ready` immediately when a burst begins. Meaning that any data
-in between the time when the burst started and when pods are effectively available is
-susceptible to be lost if any timeout is hit, such as [NGINX Ingress Controller's
-proxy read and send
-timeouts](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/configmap/):
-**60 seconds by default**.
+A sudden burst puts logs at risk before the HPA can add capacity. If requests
+time out before Vector accepts their events, those events are lost: the producer
+in this setup does not retry. Even with a constant log stream of 55 MiB/s,
+the CPU was saturated on the single pod before scaling. The HPA scaled from
+1 to 2 to 3 to 5 pods, reaching five at 107 seconds.
 
+Consider a sudden burst that requires nine pods when only two are `Ready`.
+The HPA scales on CPU usage, not on how much traffic is waiting, and checks
+metrics every [15 seconds by default](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/).
+Even if you manually request all nine pods as soon as the burst begins,
+each new pod still needs to start and pass its readiness probe before it can receive traffic.
 
-HPA only reconciles and issues a scaling decision every [15 seconds by
-default](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/),
-and each new pod still needs to start and pass its readiness probe. Every scaling decision
-depends on another reconciliation cycle and fresh metrics, so using
-this guide's configuration data will inevitably be lost. Even in a scenario where 2→9 happens
-immediately (which would require manual intervention since the HPA won't do that on its own)
-data would **still** be lost due to NGINX's default configuration since each scaling takes
-about one minute or longer after pod startup and readiness are included.
+The ready pods could still process requests during scale-up. NGINX's
+[proxy read and send timeouts](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/configmap/)
+apply to individual requests, not to the time it takes to add capacity. By
+default, NGINX times out if it cannot make progress for 60 seconds while
+sending a request to Vector or reading the response.
 
-During that interval when Vector is overloaded, it'll apply backpressure and HTTP requests stall. If
-NGINX goes 60 seconds without progress while reading from or writing to the
-Vector upstream, it closes the connection. The events in that request are then
-lost. New replicas can accept later requests, but they cannot recover a request
-that has already timed out.
+This experiment disables [request buffering](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering).
+Once NGINX starts streaming a request body to Vector, it cannot replay the
+body to another pod. With buffering enabled, NGINX would store each request
+body in memory or a temporary file before forwarding it. The same upstream
+timeouts would still apply, and temporary files could exhaust the proxy's
+storage under sustained load.
 
-Even when running these experiments with a constant log stream of 55 MiB/s some
-logs were inevitably lost. The HPA took over 100 seconds to scale to 5 pods and
-the CPU was bottlenecked before scaling. A single pod receiving a large influx
-of data is essentially a burst — even if the throughput is constant it still
-overwhelms the single pod.
+If a connection fails before NGINX sends the `POST`, it can try another pod.
+By default, NGINX does not retry a `POST` it has already sent upstream. The
+[Lading HTTP generator](https://github.com/DataDog/lading/blob/v0.32.0/lading/src/generator/http.rs#L256-L283)
+does not retry failed requests. If Vector accepted the events but only the response timed out, the
+timeout does not imply event loss. The experiment did not establish whether
+any events were lost during scale-up.
 
-If sudden bursts must not lose data, use one or more of the following:
+To handle bursts:
 
 - **Put a durable queue before Vector:** Send events to [Kafka](/docs/reference/configuration/sources/kafka/),
   [Google Cloud Pub/Sub](/docs/reference/configuration/sources/gcp_pubsub/), or
@@ -467,10 +464,10 @@ If sudden bursts must not lose data, use one or more of the following:
   autoscaler reduces the time needed to drain it.
 - **Make producers retry safely:** Producers can retain unacknowledged events
   and retry failed requests. Account for possible duplicates when retrying.
-- **Increase proxy timeouts:** Set the read and send timeouts above the expected
-  scale-up and backlog-drain time. This keeps requests open longer but does not
-  provide durable storage, so it is not sufficient by itself.
-
+- **Tune proxy timeouts:** If requests stall under load, a longer timeout can
+  give Vector time to resume. It does not preserve events if the request fails.
+- **Do not rely on proxy buffering for durability:** Buffering decouples the
+  producer from Vector, but it does not retain failed requests for later delivery.
 
 ## Key takeaways
 
@@ -487,11 +484,10 @@ If sudden bursts must not lose data, use one or more of the following:
    required deployment from eight manually provisioned pods to five
    automatically managed pods.
 
-4. **Do not rely on the HPA alone for sudden bursts.** Repeated 15-second HPA
-   reconciliations plus pod startup and readiness can make scale-up take about
-   one minute or longer. That can exceed the NGINX Ingress Controller's
-   60-second default proxy timeouts and cause in-flight events to be lost. Keep
-   enough pods Ready to absorb the burst or put a durable queue before Vector.
+4. **Do not rely on the HPA alone for sudden bursts.** Requests can arrive
+   faster than the ready pods can process them while new pods start. Keep
+   enough pods ready for a predictable burst or put a durable queue before
+   Vector to hold events until it can process them.
 
 The experiments send Vector's output to a consumer that discards it, so the
 `socket` sink does not limit throughput. In production, a slow sink can apply
