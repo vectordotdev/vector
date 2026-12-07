@@ -439,6 +439,7 @@ impl CheckpointsView {
         let Some(previous) = readers.get_mut(&old) else {
             return false;
         };
+        let provisional_fingerprint = previous.fingerprint.or(previous.provisional_fingerprint);
         previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
         previous.completed_at = Some(Utc::now());
@@ -446,7 +447,7 @@ impl CheckpointsView {
             new,
             GenerationCheckpoint {
                 fingerprint: None,
-                provisional_fingerprint: None,
+                provisional_fingerprint,
                 acknowledged: 0,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -836,6 +837,25 @@ mod test {
 
         assert_eq!(view.get(old_key), Some(150));
         assert_eq!(view.get(new_key), Some(0));
+    }
+
+    #[test]
+    fn preserving_restart_persists_zero_without_lowering_the_archive_checkpoint() {
+        let view = CheckpointsView::default();
+        let key = FileFingerprint::FirstLinesChecksum(1);
+        let old = next_owner_generation();
+        let new = next_owner_generation();
+        view.register_reader(Some(key), old, 100);
+
+        assert!(view.restart_reader_preserving_previous_checkpoint_without_fingerprint(old, new));
+
+        assert_eq!(view.get(key), Some(100));
+        let State::V1 { checkpoints } = view.get_state();
+        let checkpoint = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.fingerprint == key)
+            .expect("the provisional generation must reserve the old fingerprint");
+        assert_eq!(checkpoint.position, 0);
     }
 
     #[test]
