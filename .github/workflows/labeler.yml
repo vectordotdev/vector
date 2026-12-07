@@ -90,19 +90,22 @@ jobs:
             const number = context.payload.pull_request.number;
             const files = (await github.paginate(github.rest.pulls.listFiles, { ...pull, pull_number: number, per_page: 100 }))
               .map((f) => f.filename);
+            // The API lists at most 3000 files. Past that, a label whose files are not listed would look
+            // unmatched, so labels are only added, never removed.
+            const filesCapped = files.length >= 3000;
 
             // Lost labels are found by event order, not by time: `seen` is the newest event before the
             // label read, and only later events count. Event IDs increase, so no clock is involved.
             const listEvents = () => github.paginate(github.rest.issues.listEvents, { ...pull, issue_number: number, per_page: 100 });
-            const seen = Math.max(0, ...(await listEvents()).map((e) => e.id));
+            const seen = (await listEvents()).reduce((max, e) => Math.max(max, e.id), 0);
             // Read the labels as late as possible, right before the write.
             const current = new Set((await github.paginate(github.rest.issues.listLabelsOnIssue, { ...pull, issue_number: number, per_page: 100 }))
               .map((l) => l.name));
             const matching = new Set([...rules].filter(([, globs]) => files.some((f) => globs.some((g) => g.test(f)))).map(([label]) => label));
             const toAdd = [...matching].filter((l) => !current.has(l));
-            const toRemove = [...current].filter((l) => rules.has(l) && !matching.has(l));
+            const toRemove = filesCapped ? [] : [...current].filter((l) => rules.has(l) && !matching.has(l));
 
-            core.info(`${files.length} changed files; matching: ${[...matching].join(', ') || 'none'}`);
+            core.info(`${files.length} changed files${filesCapped ? ' (API limit reached; not removing labels)' : ''}; matching: ${[...matching].join(', ') || 'none'}`);
             if (!toAdd.length && !toRemove.length) return;
             const labels = [...current].filter((l) => !toRemove.includes(l)).concat(toAdd);
             await github.rest.issues.setLabels({ ...pull, issue_number: number, labels });
