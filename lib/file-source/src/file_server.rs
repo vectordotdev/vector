@@ -2854,15 +2854,23 @@ where
             // path here would let it delete the target, outside the include and possibly shared.
             // Only for a tracked file: an untracked path has no configured spelling to prefer, and
             // the glob pass records it under one when it runs.
-            let configured_spelling = tracked_key
-                .and_then(|key| fp_map.get(&key))
-                .map(|watcher| watcher.path.clone());
+            let configured_watcher = tracked_key.and_then(|key| fp_map.get(&key));
+            let configured_spelling = configured_watcher.map(|watcher| watcher.path.clone());
+            let removal_authorized =
+                configured_watcher.is_none_or(FileWatcher::removal_is_authorized);
+            // Outside-glob identity recovery permits reading, but never remove_after ownership.
             let fingerprint_path = configured_spelling.as_deref().unwrap_or(path);
+            let mut ignored_small_files = file_source_common::KnownSmallFiles::default();
+            let fingerprint_small_files = if removal_authorized {
+                &mut *known_small_files
+            } else {
+                &mut ignored_small_files
+            };
             let outcome = self
                 .fingerprinter
                 .fingerprint_or_emit_detailed(
                     fingerprint_path,
-                    known_small_files,
+                    fingerprint_small_files,
                     &self.emitter,
                     if tracked_key.is_some() {
                         PrefixWanted::Yes
@@ -5031,6 +5039,34 @@ mod tests {
         fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: std::io::Error) {}
         fn emit_file_checkpointed(&self, _count: usize, _duration: Duration) {}
         fn emit_file_checksum_failed(&self, _path: &Path) {}
+        fn emit_file_checkpoint_write_error(&self, _error: std::io::Error) {}
+        fn emit_files_open(&self, _count: usize) {}
+        fn emit_files_idle(&self, _count: usize) {}
+        fn emit_path_globbing_failed(&self, _path: &Path, _error: &std::io::Error) {}
+        fn emit_file_line_too_long(&self, _buf: &bytes::BytesMut, _max_size: usize, _size: usize) {}
+    }
+
+    #[derive(Clone)]
+    struct ChecksumFailedCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl file_source_common::FileSourceInternalEvents for ChecksumFailedCounter {
+        fn emit_file_added(&self, _path: &Path) {}
+        fn emit_file_resumed(&self, _path: &Path, _file_position: u64) {}
+        fn emit_file_watch_error(&self, _path: &Path, _error: std::io::Error) {}
+        fn emit_file_unwatched(
+            &self,
+            _path: &Path,
+            _reached_eof: bool,
+            _bytes_unread: Option<u64>,
+        ) {
+        }
+        fn emit_file_deleted(&self, _path: &Path) {}
+        fn emit_file_delete_error(&self, _path: &Path, _error: std::io::Error) {}
+        fn emit_file_fingerprint_read_error(&self, _path: &Path, _error: std::io::Error) {}
+        fn emit_file_checkpointed(&self, _count: usize, _duration: Duration) {}
+        fn emit_file_checksum_failed(&self, _path: &Path) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         fn emit_file_checkpoint_write_error(&self, _error: std::io::Error) {}
         fn emit_files_open(&self, _count: usize) {}
         fn emit_files_idle(&self, _count: usize) {}
@@ -9687,6 +9723,67 @@ mod tests {
             1,
             "an included short file must still be tracked"
         );
+    }
+
+    #[tokio::test]
+    async fn targeted_outside_glob_reader_is_fingerprinted_without_remove_after_enrollment() {
+        let directory = tempfile::tempdir().unwrap();
+        let included = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&included, b"initial\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let checksum_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let emitter = ChecksumFailedCounter(Arc::clone(&checksum_failures));
+        let mut file_server =
+            test_file_server_with_emitter(paths_provider, directory.path().to_path_buf(), emitter);
+        file_server.remove_after = Some(Duration::ZERO);
+
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let mut watcher = idle_test_reader(included.clone()).await;
+        watcher.set_file_findable(false);
+        std::fs::rename(&included, &archive).unwrap();
+        std::fs::write(&included, b"replacement\n").unwrap();
+
+        let key = FileFingerprint::DevInode(0, 0);
+        let mut readers = ReaderRegistry::from([(key, watcher)]);
+        let mut wakeup = NotifyWakeup::default();
+        wakeup.add_removed_paths([archive.clone()]);
+        file_server
+            .poll_idle_watchers(&mut readers, &mut Vec::new(), &wakeup)
+            .await;
+        assert!(readers.get(&key).unwrap().path_is_outside_glob());
+
+        std::fs::write(&archive, b"partial").unwrap();
+        file_server
+            .discover_changed_paths(
+                &HashSet::from([archive.clone()]),
+                &mut readers,
+                &mut known_small_files,
+                &CheckpointsView::default(),
+            )
+            .await;
+        assert!(
+            checksum_failures.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the outside-glob reader must still be fingerprinted"
+        );
+        assert!(
+            known_small_files.is_empty(),
+            "an incomplete outside-glob fingerprint must not enter remove_after tracking"
+        );
+
+        // This is the same expiry/unlink decision `run` makes for remove_after = 0.
+        for (_, removal_path) in known_small_files.expired(Duration::ZERO) {
+            tokio::fs::remove_file(removal_path).await.unwrap();
+        }
+        assert!(archive.exists(), "remove_after must preserve the archive");
+        assert!(included.exists(), "the replacement must remain untouched");
     }
 
     #[tokio::test]
