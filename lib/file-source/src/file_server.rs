@@ -29,7 +29,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     file_watcher::{FileWatcher, RawLineResult, identify_event_paths, identify_paths_in_tree},
-    notify_watcher::{NotifyDiscovery, NotifyMessage},
+    notify_watcher::{NotifyDiscovery, NotifyMessage, matched_file_symlink_target},
     paths_provider::PathsProvider,
 };
 
@@ -1952,7 +1952,8 @@ where
         // own once a recursive watch is established on their ancestor.
         let mut keep_notify_discovery = true;
         let mut full_scan_required = false;
-        if let Some(discovery) = notify_discovery {
+        let mut notify_discovery = notify_discovery;
+        if let Some(discovery) = notify_discovery.as_deref_mut() {
             keep_notify_discovery = discovery
                 .resync_watches(&self.paths_provider.watch_roots(), &self.emitter)
                 .await;
@@ -2026,7 +2027,18 @@ where
             .all_values()
             .map(|watcher| (watcher.generation(), watcher.path.clone()))
             .collect::<HashMap<_, _>>();
+        let mut matched_file_symlink_targets = HashSet::new();
+        let mut unresolved_matched_file_symlinks = false;
         for path in self.paths_provider.paths() {
+            if notify_discovery.is_some() {
+                match matched_file_symlink_target(&path).await {
+                    Ok(Some(target)) => {
+                        matched_file_symlink_targets.insert(target);
+                    }
+                    Ok(None) => {}
+                    Err(_) => unresolved_matched_file_symlinks = true,
+                }
+            }
             let has_retired_identities = fp_map.has_retired_identities();
             let (outcome, fingerprint_identity) = if has_retired_identities {
                 self.fingerprinter
@@ -2616,6 +2628,16 @@ where
                 // reposition, so no branch can forget it.
                 restart_watcher_checkpoint(watcher, checkpoints, file_id);
             }
+        }
+        if keep_notify_discovery && let Some(discovery) = notify_discovery {
+            keep_notify_discovery = discovery
+                .update_matched_file_symlink_targets(
+                    &self.paths_provider.watch_roots(),
+                    matched_file_symlink_targets,
+                    unresolved_matched_file_symlinks,
+                    &self.emitter,
+                )
+                .await;
         }
         self.emit_open_and_idle_counts(fp_map);
         DiscoveryOutcome {

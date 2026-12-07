@@ -100,6 +100,8 @@ pub struct NotifyDiscovery {
     /// the logical path. These registrations are supplemental: they are retained even though
     /// they are not themselves implied by an include directory.
     symlink_parent_watches: HashSet<PathBuf>,
+    /// Canonical targets of file symlinks found during the most recent full discovery pass.
+    matched_file_symlink_targets: MatchedFileSymlinkTargets,
     receiver: mpsc::Receiver<NotifyMessage>,
     /// Set by `watcher`'s notify callback on a `BackendError`, regardless of whether the
     /// corresponding `NotifyMessage::BackendError` made it onto the (bounded) channel. A
@@ -373,6 +375,7 @@ impl NotifyDiscovery {
             watched_dirs: WantedDirs::new(),
             fallback_watches: HashMap::new(),
             symlink_parent_watches: HashSet::new(),
+            matched_file_symlink_targets: MatchedFileSymlinkTargets::default(),
             receiver,
             backend_error_pending,
             overflow_pending,
@@ -396,6 +399,25 @@ impl NotifyDiscovery {
 
     fn watcher_mut(&mut self) -> &mut RecommendedWatcher {
         self.watcher.as_mut().expect(WATCHER_INVARIANT)
+    }
+
+    /// Update target directories observed by a full discovery pass and reconcile their watches.
+    pub async fn update_matched_file_symlink_targets<E: FileSourceInternalEvents>(
+        &mut self,
+        include_patterns: &[PathBuf],
+        targets: HashSet<PathBuf>,
+        unresolved: bool,
+        emitter: &E,
+    ) -> bool {
+        let updated = MatchedFileSymlinkTargets {
+            targets,
+            unresolved,
+        };
+        if self.matched_file_symlink_targets == updated {
+            return true;
+        }
+        self.matched_file_symlink_targets = updated;
+        self.resync_watches(include_patterns, emitter).await
     }
 
     /// Recompute the set of directories that should be watched from `include_patterns`, and
@@ -431,7 +453,7 @@ impl NotifyDiscovery {
         // full channel can drop both the original event and the best-effort `Overflow` message.
         // Recomputed from scratch each pass: a directory that could not be watched last time may
         // well succeed now, and the retry happens below.
-        self.uncovered_roots = false;
+        self.uncovered_roots = self.matched_file_symlink_targets.unresolved;
         let backend_error_pending = self.backend_error_pending.swap(false, Ordering::Relaxed);
         let overflow_pending = self.overflow_pending.swap(false, Ordering::Relaxed);
         if overflow_pending {
@@ -458,8 +480,9 @@ impl NotifyDiscovery {
             .iter()
             .map(|p| crate::absolutize(p, cwd.as_deref()))
             .collect();
-        let (file_symlink_targets, unresolved_file_symlinks) =
+        let (mut file_symlink_targets, unresolved_file_symlinks) =
             find_literal_file_symlink_targets(&include_patterns).await;
+        file_symlink_targets.extend(self.matched_file_symlink_targets.targets.iter().cloned());
         let wanted = compute_watch_directories_with_file_symlink_targets(
             &include_patterns,
             &file_symlink_targets,
@@ -1008,8 +1031,8 @@ async fn find_symlink_parents(path: &Path) -> Vec<PathBuf> {
 
 async fn find_literal_file_symlink_targets(
     include_patterns: &[PathBuf],
-) -> (HashMap<PathBuf, PathBuf>, bool) {
-    let mut targets = HashMap::new();
+) -> (HashSet<PathBuf>, bool) {
+    let mut targets = HashSet::new();
     let mut unresolved = false;
     for path in include_patterns {
         if path
@@ -1032,7 +1055,7 @@ async fn find_literal_file_symlink_targets(
         match fs::canonicalize(path).await {
             Ok(target) => match fs::metadata(&target).await {
                 Ok(metadata) if metadata.is_file() => {
-                    targets.insert(path.clone(), target);
+                    targets.insert(target);
                 }
                 Ok(_) => {}
                 Err(_) => unresolved = true,
@@ -1041,6 +1064,26 @@ async fn find_literal_file_symlink_targets(
         }
     }
     (targets, unresolved)
+}
+
+pub(crate) async fn matched_file_symlink_target(
+    path: &Path,
+) -> Result<Option<PathBuf>, std::io::Error> {
+    let metadata = match fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_symlink() {
+        return Ok(None);
+    }
+
+    let target = fs::canonicalize(path).await?;
+    if fs::metadata(&target).await?.is_file() {
+        Ok(Some(target))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Canonicalize a watched directory when it exists, while preserving the unresolved suffix for a
@@ -1107,6 +1150,12 @@ async fn watch_directory_identity(path: &Path) -> Option<WatchDirectoryIdentity>
 /// way at a time. Keying on the pair would let both "versions" of the same directory coexist as
 /// distinct set members, which doesn't correspond to any real state `notify` can be in.
 type WantedDirs = HashMap<PathBuf, WatchMode>;
+
+#[derive(Default, PartialEq, Eq)]
+struct MatchedFileSymlinkTargets {
+    targets: HashSet<PathBuf>,
+    unresolved: bool,
+}
 
 /// Compute, for a set of glob include patterns, the directories that should be watched (and
 /// whether each should be watched recursively) in order to observe every path that could
@@ -1198,24 +1247,18 @@ fn compute_watch_directories(include_patterns: &[PathBuf]) -> WantedDirs {
 
 fn compute_watch_directories_with_file_symlink_targets(
     include_patterns: &[PathBuf],
-    file_symlink_targets: &HashMap<PathBuf, PathBuf>,
+    file_symlink_targets: &HashSet<PathBuf>,
 ) -> WantedDirs {
     let mut result = compute_watch_directories(include_patterns);
-    for (include, target) in file_symlink_targets {
-        if let Some(parent) = literal_file_symlink_target_parent(include, target) {
+    for target in file_symlink_targets {
+        if let Some(parent) = file_symlink_target_parent(target) {
             insert_merging_mode(&mut result, parent, WatchMode::NonRecursive);
         }
     }
     result
 }
 
-fn literal_file_symlink_target_parent(include: &Path, target: &Path) -> Option<PathBuf> {
-    if include
-        .components()
-        .any(|component| contains_glob_metachar(&component.as_os_str().to_string_lossy()))
-    {
-        return None;
-    }
+fn file_symlink_target_parent(target: &Path) -> Option<PathBuf> {
     target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1453,9 +1496,9 @@ mod tests {
     }
 
     #[test]
-    fn literal_file_symlink_also_watches_its_target_parent() {
+    fn matched_file_symlink_also_watches_its_target_parent() {
         let include = PathBuf::from("/logs/app.log");
-        let targets = HashMap::from([(include.clone(), PathBuf::from("/data/app.log"))]);
+        let targets = HashSet::from([PathBuf::from("/data/app.log")]);
         let dirs = compute_watch_directories_with_file_symlink_targets(&[include], &targets);
 
         assert!(
@@ -1468,11 +1511,14 @@ mod tests {
         );
 
         let glob = PathBuf::from("/logs/*.log");
-        let glob_targets = HashMap::from([(glob.clone(), PathBuf::from("/data/app.log"))]);
+        let glob_targets = HashSet::from([PathBuf::from("/data/app.log")]);
         let glob_dirs = compute_watch_directories_with_file_symlink_targets(&[glob], &glob_targets);
         assert!(
-            !glob_dirs.contains_key(Path::new("/data")),
-            "this target-parent expansion is limited to literal includes"
+            matches!(
+                glob_dirs.get(Path::new("/data")),
+                Some(WatchMode::NonRecursive)
+            ),
+            "a matched symlink under a glob must watch its target parent"
         );
     }
 
@@ -2463,6 +2509,86 @@ mod tests {
             wait_for_notify_path(&mut discovery, &second_target).await,
             "a write after retargeting must wake through the new target parent"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn glob_matched_file_symlink_watches_target_for_writes_and_retargeting() {
+        use std::io::Write as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let logical_dir = root.path().join("logs");
+        let first_target_dir = root.path().join("first-data");
+        let second_target_dir = root.path().join("second-data");
+        std::fs::create_dir(&logical_dir).unwrap();
+        std::fs::create_dir(&first_target_dir).unwrap();
+        std::fs::create_dir(&second_target_dir).unwrap();
+        let first_target = first_target_dir.join("app.log");
+        let second_target = second_target_dir.join("app.log");
+        std::fs::write(&first_target, b"first\n").unwrap();
+        std::fs::write(&second_target, b"second\n").unwrap();
+        let include = logical_dir.join("app.log");
+        let pattern = logical_dir.join("*.log");
+        std::os::unix::fs::symlink(&first_target, &include).unwrap();
+
+        let mut discovery = NotifyDiscovery::new(std::slice::from_ref(&pattern), &NoopEmitter)
+            .await
+            .unwrap();
+        assert!(discovery.is_watched_dir(&logical_dir));
+        assert!(!discovery.is_watched_dir(&first_target_dir));
+
+        let first_canonical = matched_file_symlink_target(&include)
+            .await
+            .unwrap()
+            .expect("the matched path is a file symlink");
+        assert!(
+            discovery
+                .update_matched_file_symlink_targets(
+                    std::slice::from_ref(&pattern),
+                    HashSet::from([first_canonical]),
+                    false,
+                    &NoopEmitter,
+                )
+                .await
+        );
+        assert!(discovery.is_watched_dir(&first_target_dir));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first_target)
+            .unwrap()
+            .write_all(b"first-write\n")
+            .unwrap();
+        assert!(wait_for_notify_path(&mut discovery, &first_target).await);
+
+        std::fs::remove_file(&include).unwrap();
+        std::os::unix::fs::symlink(&second_target, &include).unwrap();
+        let second_canonical = matched_file_symlink_target(&include)
+            .await
+            .unwrap()
+            .expect("the retargeted path is a file symlink");
+        assert!(
+            discovery
+                .update_matched_file_symlink_targets(
+                    std::slice::from_ref(&pattern),
+                    HashSet::from([second_canonical]),
+                    false,
+                    &NoopEmitter,
+                )
+                .await
+        );
+        assert!(discovery.is_watched_dir(&second_target_dir));
+        assert!(!discovery.is_watched_dir(&first_target_dir));
+        assert!(discovery.take_full_scan_required());
+
+        while discovery.receiver.try_recv().is_ok() {}
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&second_target)
+            .unwrap()
+            .write_all(b"second-write\n")
+            .unwrap();
+        assert!(wait_for_notify_path(&mut discovery, &second_target).await);
     }
 
     #[cfg(unix)]
