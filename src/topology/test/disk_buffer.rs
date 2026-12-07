@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     convert::Infallible,
-    num::{NonZeroU64, NonZeroUsize},
+    num::NonZeroU64,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -15,7 +15,7 @@ use tokio::{
 };
 use tokio_test::{assert_pending, task::spawn};
 use vector_lib::{
-    buffers::{BufferConfig, BufferType, MemoryBufferSize, WhenFull},
+    buffers::{BufferConfig, BufferType, WhenFull},
     config::{AcknowledgementsConfig, Input},
     configurable::configurable_component,
     event::{Event, LogEvent},
@@ -330,6 +330,10 @@ async fn topology_changes_disk_buffer_sink_behind_idle_function_transform() {
 #[cfg(feature = "transforms-route")]
 #[tokio::test]
 async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_output_blocked() {
+    use std::num::NonZeroUsize;
+
+    use vector_lib::buffers::MemoryBufferSize;
+
     use crate::transforms::route::RouteConfig;
 
     crate::test_util::trace_init();
