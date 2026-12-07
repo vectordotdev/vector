@@ -688,6 +688,17 @@ fn restart_watcher_checkpoint_preserving_previous_without_fingerprint(
     }
 }
 
+fn restart_reactivated_watchers(fp_map: &mut ReaderRegistry, checkpoints: &CheckpointsView) {
+    for (_, watcher) in &mut *fp_map {
+        if watcher.take_reader_restarted() {
+            restart_watcher_checkpoint_preserving_previous_without_fingerprint(
+                watcher,
+                checkpoints,
+            );
+        }
+    }
+}
+
 fn rekey_watcher(
     fp_map: &mut ReaderRegistry,
     checkpoints: &CheckpointsView,
@@ -1399,11 +1410,7 @@ where
                 // `remove_idle_watchers_due` can reactivate a file after its metadata changed.
                 // Reuse the same checkpoint handoff as the regular idle-poll path: a replacement
                 // inode or truncation must not read new content under the old generation/offset.
-                for (&file_id, watcher) in &mut fp_map {
-                    if watcher.take_reader_restarted() {
-                        restart_watcher_checkpoint(watcher, &checkpoints, file_id);
-                    }
-                }
+                restart_reactivated_watchers(&mut fp_map, &checkpoints);
             }
             if next_glob_time <= now_time || notify_wakeup_ready {
                 // Leave the wakeup queued (don't take it) if we're here only because the backstop
@@ -1478,11 +1485,7 @@ where
                 // replacement or to have been truncated, so the persisted offset belongs to content
                 // that is gone. Swept here for the same reason the discovery passes sweep: a restart
                 // before the first new line is acknowledged would otherwise resume past its prefix.
-                for (&file_id, watcher) in &mut fp_map {
-                    if watcher.take_reader_restarted() {
-                        restart_watcher_checkpoint(watcher, &checkpoints, file_id);
-                    }
-                }
+                restart_reactivated_watchers(&mut fp_map, &checkpoints);
                 stats.record("idle-poll", start.elapsed());
             }
 
@@ -5996,6 +5999,153 @@ mod tests {
             Some(archive.as_path()),
             "the next discovery pass must hand the old reader to its archive"
         );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The regression covers both idle recheck paths through archive discovery."
+    )]
+    async fn idle_reactivation_preserves_copytruncate_checkpoint_for_later_archive() {
+        #[allow(
+            clippy::too_many_lines,
+            reason = "The scenario keeps reactivation, discovery, and checkpoint assertions together."
+        )]
+        async fn exercise(timer_recheck: bool) {
+            let directory = tempfile::tempdir().unwrap();
+            let current = directory.path().join("a-current.log");
+            let archive = directory.path().join("z-archive.log");
+            let original = b"old-header\nold-tail\n";
+            std::fs::write(&current, original).unwrap();
+
+            let paths_provider = crate::paths_provider::Glob::new(
+                &[current.clone(), archive.clone()],
+                &[],
+                glob::MatchOptions::default(),
+                NoopEmitter,
+            )
+            .unwrap();
+            let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+            server.remove_after = Some(Duration::ZERO);
+            server.ignore_checkpoints = false;
+            server.fingerprinter = Fingerprinter::new(
+                file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                    ignored_header_bytes: 0,
+                    lines: 1,
+                },
+                1024,
+                true,
+            );
+            let mut known_small_files = file_source_common::KnownSmallFiles::default();
+            let old_key = server
+                .fingerprinter
+                .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+                .await
+                .expect("the original file must fingerprint");
+            let mut watcher = FileWatcher::new(
+                current.clone(),
+                ReadFrom::Beginning,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+            .await
+            .unwrap();
+            let generation = watcher.generation();
+            let checkpoints = CheckpointsView::default();
+            checkpoints.register_reader(Some(old_key), generation, 0);
+            let mut initial_lines = Vec::new();
+            read_watcher_batch(
+                &mut watcher,
+                old_key,
+                &mut initial_lines,
+                usize::MAX,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let old_position = watcher.get_file_position();
+            checkpoints.record_read(
+                generation,
+                old_position,
+                initial_lines.last().map(|line| line.end_offset),
+            );
+            for line in &initial_lines {
+                checkpoints.acknowledge_reader(line.generation, line.end_offset);
+            }
+            assert_eq!(old_position, original.len() as u64);
+            watcher.deactivate().await;
+            let mut readers = ReaderRegistry::from([(old_key, watcher)]);
+
+            std::fs::copy(&current, &archive).unwrap();
+            std::fs::write(&current, b"new\n").unwrap();
+            let new_key = server
+                .fingerprinter
+                .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+                .await
+                .expect("the rewritten file must fingerprint");
+            assert_ne!(old_key, new_key);
+
+            let mut lines = Vec::new();
+            if timer_recheck {
+                server
+                    .remove_idle_watchers_due(&mut readers, &mut lines)
+                    .await;
+            } else {
+                server
+                    .poll_idle_watchers(&mut readers, &mut lines, &NotifyWakeup::default())
+                    .await;
+            }
+            assert!(
+                readers.get(&old_key).unwrap().is_active(),
+                "the changed idle file must reactivate"
+            );
+            restart_reactivated_watchers(&mut readers, &checkpoints);
+
+            let _ = server
+                .discover(
+                    &mut readers,
+                    &mut known_small_files,
+                    &checkpoints,
+                    None,
+                    &NotifyWakeup::default(),
+                )
+                .await;
+
+            let archive_reader = readers
+                .get(&old_key)
+                .expect("the old fingerprint must remain available for the archive");
+            assert_eq!(archive_reader.path, archive);
+            assert_eq!(
+                archive_reader.get_file_position(),
+                old_position,
+                "the copied archive must resume after its acknowledged prefix"
+            );
+            assert!(
+                !checkpoints.reader_needs_fingerprint(readers.get(&new_key).unwrap().generation()),
+                "discovery must bind the restarted current-file generation"
+            );
+
+            for (&fingerprint, watcher) in readers.reading_mut() {
+                let mut batch = Vec::new();
+                read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                    .await
+                    .unwrap();
+                lines.extend(batch);
+            }
+            assert_eq!(
+                lines
+                    .iter()
+                    .map(|line| line.text.as_ref())
+                    .collect::<Vec<_>>(),
+                vec![&b"new"[..]],
+                "the current rewrite must emit, while the acknowledged archive prefix stays skipped"
+            );
+        }
+
+        exercise(true).await;
+        exercise(false).await;
     }
 
     #[tokio::test]
