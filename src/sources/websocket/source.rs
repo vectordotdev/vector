@@ -3,9 +3,9 @@ use vector_lib::internal_event::{emit, register};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{Sink, Stream, StreamExt, pin_mut, sink::SinkExt};
+use futures::{Sink, Stream, StreamExt, future::OptionFuture, pin_mut, sink::SinkExt};
 use snafu::Snafu;
-use tokio::time;
+use tokio::time::{self, Duration, Instant};
 use tokio_tungstenite::tungstenite::{
     Message, error::Error as TungsteniteError, protocol::CloseFrame,
 };
@@ -191,14 +191,18 @@ impl WebSocketSource {
                     ping_manager.record_pong();
                     debug!("Received custom pong response.");
                 } else {
+                    let processing_start = Instant::now();
                     self.process_message(&msg_txt, WebSocketKind::Text, out)
                         .await;
+                    ping_manager.extend_pong_timeout_by(processing_start.elapsed());
                 }
                 Ok(())
             }
             Message::Binary(msg_bytes) => {
+                let processing_start = Instant::now();
                 self.process_message(&msg_bytes, WebSocketKind::Binary, out)
                     .await;
+                ping_manager.extend_pong_timeout_by(processing_start.elapsed());
                 Ok(())
             }
             Message::Ping(_) => Ok(()),
@@ -395,8 +399,8 @@ impl WebSocketSource {
 
 struct PingManager {
     interval: PingInterval,
-    ping_timeout_interval: PingInterval,
-    waiting_for_pong: bool,
+    ping_timeout: Option<Duration>,
+    pong_deadline: Option<Instant>,
     message: Message,
 }
 
@@ -410,22 +414,31 @@ impl PingManager {
 
         Self {
             interval: PingInterval::new(config.common.ping_interval.map(u64::from)),
-            ping_timeout_interval: PingInterval::new(config.common.ping_timeout.map(u64::from)),
-            waiting_for_pong: false,
+            ping_timeout: config
+                .common
+                .ping_timeout
+                .map(u64::from)
+                .map(Duration::from_secs),
+            pong_deadline: None,
             message: ping_message,
         }
     }
 
-    fn record_pong(&mut self) {
-        self.waiting_for_pong = false;
-        self.ping_timeout_interval.reset();
+    const fn record_pong(&mut self) {
+        self.pong_deadline = None;
+    }
+
+    fn extend_pong_timeout_by(&mut self, extension: Duration) {
+        if let Some(deadline) = self.pong_deadline {
+            self.pong_deadline = Some(deadline + extension);
+        }
     }
 
     async fn tick(&mut self, ws_sink: &mut WebSocketSink) -> Result<(), WebSocketSourceError> {
         tokio::select! {
             _ = self.interval.tick() => {}
 
-            _ = self.ping_timeout_interval.tick(), if self.waiting_for_pong => {
+            Some(()) = OptionFuture::from(self.pong_deadline.map(tokio::time::sleep_until)), if self.pong_deadline.is_some() => {
                 return Err(WebSocketSourceError::PongTimeout);
             }
         }
@@ -438,15 +451,16 @@ impl PingManager {
                 }
             }
 
-            _ = self.ping_timeout_interval.tick(), if self.waiting_for_pong => {
+            _ = OptionFuture::from(self.pong_deadline.map(tokio::time::sleep_until)), if self.pong_deadline.is_some() => {
                 return Err(WebSocketSourceError::PongTimeout);
             }
         }
 
-        if !self.waiting_for_pong {
-            self.ping_timeout_interval.reset();
+        if self.pong_deadline.is_none()
+            && let Some(ping_timeout) = self.ping_timeout
+        {
+            self.pong_deadline = Some(Instant::now() + ping_timeout);
         }
-        self.waiting_for_pong = true;
         Ok(())
     }
 }
