@@ -6,8 +6,8 @@ name: "Pull Request Labeler"
 # in one call, adding matching labels and removing listed labels that no longer match. That call
 # replaces the whole set, so a label added by someone else between the read and the write is lost
 # (actions/labeler#763). Deleting labels one at a time avoids the race but costs one request per
-# label, so instead the run reads the PR's label events after its write and restores every label it
-# removed without meaning to: one that was not there when it read the labels and that it does not own.
+# label, so instead the run reads the PR's label events after its write and restores every label that
+# was added during the run and then removed by its write, unless it owns that label.
 on:
   pull_request_target:
 
@@ -88,9 +88,11 @@ jobs:
             const files = (await github.paginate(github.rest.pulls.listFiles, { ...pull, pull_number: number, per_page: 100 }))
               .map((f) => f.filename);
 
-            // Read the labels as late as possible, right before the write. `since` has a margin for clock
-            // skew between the runner and GitHub.
-            const since = Date.now() - 10000;
+            // Lost labels are found by event order, not by time: `seen` is the newest event before the
+            // label read, and only later events count. Event IDs increase, so no clock is involved.
+            const listEvents = () => github.paginate(github.rest.issues.listEvents, { ...pull, issue_number: number, per_page: 100 });
+            const seen = Math.max(0, ...(await listEvents()).map((e) => e.id));
+            // Read the labels as late as possible, right before the write.
             const current = new Set((await github.paginate(github.rest.issues.listLabelsOnIssue, { ...pull, issue_number: number, per_page: 100 }))
               .map((l) => l.name));
             const matching = new Set([...rules].filter(([, globs]) => files.some((f) => globs.some((g) => g.test(f)))).map(([label]) => label));
@@ -103,15 +105,19 @@ jobs:
             await github.rest.issues.setLabels({ ...pull, issue_number: number, labels });
             core.info(`added: ${toAdd.join(', ') || 'none'}; removed: ${toRemove.join(', ') || 'none'}`);
 
-            // GitHub records every label the write removed as an `unlabeled` event. A label this run
-            // removed that was not in `current` was added during the run; restore it unless it is owned
-            // by .github/labeler.yml. Wait first so the events of the write are visible.
+            // GitHub records every label the write removed as an `unlabeled` event. A label added after
+            // `seen` and then removed by a GITHUB_TOKEN actor was added during the run and lost to this
+            // write; restore it unless .github/labeler.yml owns it. A label that another workflow removed
+            // has no `labeled` event after `seen`, so it stays removed. Wait first so the events of the
+            // write are visible.
             await new Promise((resolve) => setTimeout(resolve, 5000));
-            const events = await github.paginate(github.rest.issues.listEvents, { ...pull, issue_number: number, per_page: 100 });
-            const lost = [...new Set(events
-              .filter((e) => e.event === 'unlabeled' && e.label && e.actor?.login === 'github-actions[bot]' && Date.parse(e.created_at) >= since)
-              .map((e) => e.label.name))]
-              .filter((l) => !current.has(l) && !rules.has(l));
+            const addedDuringRun = new Set();
+            const lostToWrite = new Set();
+            for (const e of (await listEvents()).filter((e) => e.id > seen && e.label).sort((a, b) => a.id - b.id)) {
+              if (e.event === 'labeled') addedDuringRun.add(e.label.name);
+              else if (e.event === 'unlabeled' && e.actor?.login === 'github-actions[bot]' && addedDuringRun.has(e.label.name)) lostToWrite.add(e.label.name);
+            }
+            const lost = [...lostToWrite].filter((l) => !current.has(l) && !rules.has(l));
             if (lost.length) {
               await github.rest.issues.addLabels({ ...pull, issue_number: number, labels: lost });
               core.warning(`restored labels removed by a concurrent label change: ${lost.join(', ')}`);
