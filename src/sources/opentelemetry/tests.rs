@@ -2351,14 +2351,22 @@ async fn health_checks_are_not_counted_as_received_bytes() {
     use crate::metrics::Controller;
     use tonic::transport::Channel;
     use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+    use tracing::Instrument;
 
-    // Sums `component_received_bytes_total` across whatever the source has recorded so far.
+    // The source runs in a span with this ID, so its metrics carry it as a tag. Other tests in the
+    // same process also record received bytes.
+    const COMPONENT_ID: &str = "health_checks_are_not_counted_as_received_bytes";
+
+    // Sums the `component_received_bytes_total` of this source.
     fn received_bytes() -> f64 {
         Controller::get()
             .unwrap()
             .capture_metrics()
             .iter()
-            .filter(|metric| metric.name() == "component_received_bytes_total")
+            .filter(|metric| {
+                metric.name() == "component_received_bytes_total"
+                    && metric.tag_value("component_id").as_deref() == Some(COMPONENT_ID)
+            })
             .map(|metric| match metric.value() {
                 MetricValue::Counter { value } => *value,
                 value => {
@@ -2376,11 +2384,13 @@ async fn health_checks_are_not_counted_as_received_bytes() {
     let source = get_source_config_with_headers(grpc_addr, http_addr, false);
 
     let (sender, logs_output, _) = new_source(EventStatus::Delivered, LOGS.to_string());
+    let span = tracing::info_span!("source", component_id = COMPONENT_ID);
     let server = source
         .build(SourceContext::new_test(sender, None))
+        .instrument(span.clone())
         .await
         .unwrap();
-    tokio::spawn(server);
+    tokio::spawn(server.instrument(span));
     test_util::wait_for_tcp(grpc_addr).await;
 
     let channel = Channel::from_shared(format!("http://{grpc_addr}"))
