@@ -454,10 +454,17 @@ impl PingManager {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
-    use vector_lib::{codecs::decoding::JsonDeserializerConfig, event_test_util};
+    use tokio_stream::wrappers::IntervalStream;
+    use vector_lib::{
+        codecs::decoding::JsonDeserializerConfig, event::EventContainer, event_test_util,
+    };
 
     use futures::{StreamExt, sink::SinkExt, stream::FusedStream};
-    use tokio::{net::TcpListener, pin, time::Duration};
+    use tokio::{
+        net::TcpListener,
+        pin,
+        time::{Duration, sleep},
+    };
     use tokio_tungstenite::{
         accept_async,
         tungstenite::{
@@ -872,6 +879,69 @@ mod tests {
         // The source should work because the server sends back pong after reconnect
         let events =
             run_and_assert_source_compliance(config, Duration::from_secs(3), &SOURCE_TAGS).await;
+
+        assert_eq!(
+            events.len(),
+            2,
+            "Should have received messages from both connections"
+        );
+
+        let event = events[0].as_log();
+        assert_eq!(event["message"], "first message".into());
+
+        let event = events[1].as_log();
+        assert_eq!(event["message"], "second message".into());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_source_extends_ping_timeout_by_time_lost_on_sending_events() {
+        let server_addr = start_responsive_on_reconnect_server(false).await;
+
+        let mut config = make_config(&server_addr);
+        config.common.ping_interval = NonZeroU64::new(6);
+        config.common.ping_timeout = NonZeroU64::new(1);
+        config.ping_message = Some("ping".to_string());
+        config.pong_message = Some(PongMessage::Simple("pong".to_string()));
+
+        // Limited buffer size, to waste some time on sends
+        let (tx, mut rx) = SourceSender::new_test_sender_with_options(1, None);
+        let context = SourceContext::new_test(tx, None);
+
+        let mut source = config
+            .build(context)
+            .await
+            .expect("source should not fail to build");
+
+        let source_timeout = sleep(Duration::from_secs(3));
+        pin!(source_timeout);
+
+        let mut read_interval = IntervalStream::new(tokio::time::interval(Duration::from_secs(1)));
+        read_interval.next().await;
+
+        let mut events = Vec::new();
+
+        loop {
+            tokio::select! {
+                () = &mut source_timeout => break,
+                _ = read_interval.next() => {
+                    if let Some(event) = rx.next().await {
+                        for ev in event.into_events() {
+                            events.push(ev);
+                        }
+                    }
+                },
+                _ = &mut source => break,
+            }
+        }
+
+        drop(source);
+
+        // Drain any remaining events that we didn't get to before our timeout.
+        while let Some(event) = rx.next().await {
+            for ev in event.into_events() {
+                events.push(ev);
+            }
+        }
 
         assert_eq!(
             events.len(),
