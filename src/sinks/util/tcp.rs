@@ -493,7 +493,11 @@ mod test {
         let listener = TcpListener::bind(addr).await.unwrap();
         let (stalled_tx, stalled_rx) = oneshot::channel();
         let peer = tokio::spawn(async move {
-            reset_connection(listener.accept().await.unwrap().0);
+            // Read before resetting so the first attempt fails mid-send rather than while
+            // connecting, which `connect_backoff` would retry without the batch ever failing.
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.read_exact(&mut [0; 1]).await.unwrap();
+            reset_connection(first);
             // Accept the retry but never read from it, so the large event can't be written.
             let (stalled, _) = listener.accept().await.unwrap();
             stalled_tx.send(()).unwrap();
