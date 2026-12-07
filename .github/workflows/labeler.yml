@@ -72,17 +72,30 @@ jobs:
               return globs;
             };
             const rules = new Map(Object.entries(config).map(([label, entries]) => [label, parseGlobs(label, entries)]));
+            const withRetry = async (fn, { maxAttempts = 4, baseDelayMs = 1000 } = {}) => {
+              for (let attempt = 1; ; attempt++) {
+                try {
+                  return await fn();
+                } catch (err) {
+                  const is5xx = err && typeof err.status === 'number' && err.status >= 500 && err.status < 600;
+                  if (!is5xx || attempt >= maxAttempts) throw err;
+                  const delayMs = baseDelayMs * 2 ** (attempt - 1);
+                  core.warning(`GitHub API ${err.status}; retrying in ${delayMs}ms (attempt ${attempt}/${maxAttempts})`);
+                  await new Promise((resolve) => setTimeout(resolve, delayMs));
+                }
+              }
+            };
 
             const pull = { owner: context.repo.owner, repo: context.repo.repo };
             const number = context.payload.pull_request.number;
-            const files = (await github.paginate(github.rest.pulls.listFiles, { ...pull, pull_number: number, per_page: 100 }))
+            const files = (await withRetry(() => github.paginate(github.rest.pulls.listFiles, { ...pull, pull_number: number, per_page: 100 })))
               .map((f) => f.filename);
             // The API lists at most 3000 files. Past that, a label whose files are not listed would look
             // unmatched, so labels are only added, never removed.
             const filesCapped = files.length >= 3000;
 
             const current = new Set(
-              (await github.paginate(github.rest.issues.listLabelsOnIssue, { ...pull, issue_number: number, per_page: 100 }))
+              (await withRetry(() => github.paginate(github.rest.issues.listLabelsOnIssue, { ...pull, issue_number: number, per_page: 100 })))
                 .map((l) => l.name),
             );
             const matching = new Set(
@@ -102,13 +115,13 @@ jobs:
             const removed = [];
             for (const name of toRemove) {
               try {
-                await github.rest.issues.removeLabel({ ...pull, issue_number: number, name });
+                await withRetry(() => github.rest.issues.removeLabel({ ...pull, issue_number: number, name }));
                 removed.push(name);
               } catch (err) {
                 if (err.status !== 404) throw err;
               }
             }
             if (toAdd.length) {
-              await github.rest.issues.addLabels({ ...pull, issue_number: number, labels: toAdd });
+              await withRetry(() => github.rest.issues.addLabels({ ...pull, issue_number: number, labels: toAdd }));
             }
             core.info(`added: ${toAdd.join(', ') || 'none'}; removed: ${removed.join(', ') || 'none'}`);
