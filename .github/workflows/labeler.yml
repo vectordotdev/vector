@@ -50,23 +50,27 @@ jobs:
               const re = glob.replace(/\*\*\/|\*\*|\*|\?|[.^$|\\]/g, (m) => (
                 m === '**/' ? '(?:.*/)?' : m === '**' ? '.*' : m === '*' ? '[^/]*' : m === '?' ? '[^/]' : `\\${m}`
               ));
-              return new RegExp(`^${re}$`);
+              return new RegExp(`^${re}$`, 's');
             };
             // Supports the subset of the actions/labeler format that .github/labeler.yml uses:
             //   "<label>": [{ changed-files: [{ any-glob-to-any-file: [<glob>, ...] }] }]
-            const parseGlobs = (label, entries) => entries.flatMap((entry) => {
-              const keys = Object.keys(entry);
-              if (keys.length !== 1 || keys[0] !== 'changed-files') {
-                throw new Error(`${label}: unsupported rule ${keys.join(', ') || '(empty)'}`);
-              }
-              return entry['changed-files'].flatMap((matcher) => {
-                const kinds = Object.keys(matcher);
-                if (kinds.length !== 1 || kinds[0] !== 'any-glob-to-any-file') {
-                  throw new Error(`${label}: unsupported matcher ${kinds.join(', ') || '(empty)'}`);
+            const parseGlobs = (label, entries) => {
+              const globs = entries.flatMap((entry) => {
+                const keys = Object.keys(entry);
+                if (keys.length !== 1 || keys[0] !== 'changed-files') {
+                  throw new Error(`${label}: unsupported rule ${keys.join(', ') || '(empty)'}`);
                 }
-                return [].concat(matcher['any-glob-to-any-file']).map(globToRegExp);
+                return entry['changed-files'].flatMap((matcher) => {
+                  const kinds = Object.keys(matcher);
+                  if (kinds.length !== 1 || kinds[0] !== 'any-glob-to-any-file') {
+                    throw new Error(`${label}: unsupported matcher ${kinds.join(', ') || '(empty)'}`);
+                  }
+                  return [].concat(matcher['any-glob-to-any-file']).map(globToRegExp);
+                });
               });
-            });
+              if (!globs.length) throw new Error(`${label}: empty rule`);
+              return globs;
+            };
             const rules = new Map(Object.entries(config).map(([label, entries]) => [label, parseGlobs(label, entries)]));
 
             const pull = { owner: context.repo.owner, repo: context.repo.repo };
@@ -86,8 +90,13 @@ jobs:
                 .filter(([, globs]) => files.some((f) => globs.some((g) => g.test(f))))
                 .map(([label]) => label),
             );
-            const toAdd = [...matching].filter((l) => !current.has(l));
             const toRemove = filesCapped ? [] : [...current.keys()].filter((l) => rules.has(l) && !matching.has(l));
+            const remaining = Math.max(0, 100 - (current.size - toRemove.length));
+            const missing = [...matching].filter((l) => !current.has(l));
+            const toAdd = missing.slice(0, remaining);
+            if (missing.length > toAdd.length) {
+              core.warning(`PR label limit (100) reached; skipped: ${missing.slice(remaining).join(', ')}`);
+            }
 
             core.info(`${files.length} changed files${filesCapped ? ' (API limit reached; not removing labels)' : ''}; matching: ${[...matching].join(', ') || 'none'}`);
             if (toRemove.length) {
