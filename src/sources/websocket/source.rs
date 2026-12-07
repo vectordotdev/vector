@@ -801,7 +801,10 @@ mod tests {
         run_and_assert_source_error(config, Duration::from_secs(5), &SOURCE_TAGS).await;
     }
 
-    async fn start_responsive_on_reconnect_server(single_session: bool) -> String {
+    async fn start_responsive_on_reconnect_server(
+        single_session: bool,
+        extra_message_before_pong: bool,
+    ) -> String {
         let (_guard, addr) = next_addr();
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
@@ -838,6 +841,12 @@ mod tests {
             _ = websocket.next().await.unwrap();
             // Wait a bit before sending back pong
             tokio::time::sleep(Duration::from_millis(600)).await;
+            if extra_message_before_pong {
+                websocket
+                    .send(Message::text("first message".to_string()))
+                    .await
+                    .unwrap();
+            }
             websocket
                 .send(Message::text("pong".to_string()))
                 .await
@@ -854,7 +863,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn websocket_source_restarts_ping_timeout_on_reconnect() {
-        let server_addr = start_responsive_on_reconnect_server(false).await;
+        let server_addr = start_responsive_on_reconnect_server(false, false).await;
 
         let mut config = make_config(&server_addr);
         config.common.ping_interval = NonZeroU64::new(6);
@@ -882,7 +891,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn websocket_source_restarts_ping_timeout_on_reconnect_when_servers_acceps_only_one_session()
      {
-        let server_addr = start_responsive_on_reconnect_server(true).await;
+        let server_addr = start_responsive_on_reconnect_server(true, false).await;
 
         let mut config = make_config(&server_addr);
         config.common.ping_interval = NonZeroU64::new(6);
@@ -909,7 +918,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn websocket_source_extends_ping_timeout_by_time_lost_on_sending_events() {
-        let server_addr = start_responsive_on_reconnect_server(false).await;
+        let server_addr = start_responsive_on_reconnect_server(false, true).await;
 
         let mut config = make_config(&server_addr);
         config.common.ping_interval = NonZeroU64::new(6);
@@ -962,7 +971,7 @@ mod tests {
 
         assert_eq!(
             events.len(),
-            2,
+            3,
             "Should have received messages from both connections"
         );
 
@@ -970,6 +979,9 @@ mod tests {
         assert_eq!(event["message"], "first message".into());
 
         let event = events[1].as_log();
+        assert_eq!(event["message"], "extra message".into());
+
+        let event = events[2].as_log();
         assert_eq!(event["message"], "second message".into());
     }
 
