@@ -16,7 +16,7 @@ use vector_lib::{
         DecoderFramedRead,
         decoding::{DeserializerConfig, FramingConfig},
     },
-    config::{LegacyKey, LogNamespace, SourceAcknowledgementsConfig, log_schema},
+    config::{LegacyKey, LogNamespace, log_schema},
     configurable::configurable_component,
     event::{Event, LogEvent},
     finalizer::UnorderedFinalizer,
@@ -103,9 +103,6 @@ pub struct AmqpSourceConfig {
     #[derivative(Default(value = "default_decoding()"))]
     pub(crate) decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub(crate) acknowledgements: SourceAcknowledgementsConfig,
-
     /// Maximum number of unacknowledged messages the broker will deliver to this consumer.
     ///
     /// This controls flow control via AMQP QoS prefetch. Lower values limit memory usage and
@@ -151,7 +148,7 @@ impl AmqpSourceConfig {
 impl SourceConfig for AmqpSourceConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         amqp_source(self, cx.shutdown, cx.out, log_namespace, acknowledgements).await
     }
