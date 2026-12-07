@@ -39,6 +39,11 @@ components: sinks: opentelemetry: {
 			"""]
 		warnings: [
 			"""
+				The nested `protocol` block for OTLP/HTTP is deprecated. Use `protocol: http` and move
+				its settings to the sink's top level. See the
+				[migration guide](/deprecations/#opentelemetry-nested-protocol).
+				""",
+			"""
 				Batching only works with `encoding.codec: otlp`, which encodes events as protobuf
 				and supports native batching (recommended). The legacy `encoding.codec: json` path
 				produces newline-delimited JSON, which is not a valid OTLP request body, so on
@@ -50,6 +55,11 @@ components: sinks: opentelemetry: {
 	}
 
 	configuration: generated.components.sinks.opentelemetry.configuration
+	configuration: {
+		encoding: type: object: examples: [{codec: "otlp"}]
+		payload_prefix: relevant_when: #"encoding.codec = "json""#
+		payload_suffix: relevant_when: #"encoding.codec = "json""#
+	}
 	how_it_works: {
 		otlp_root_fields: {
 			title: "Events with the OTLP structure"
@@ -219,14 +229,14 @@ components: sinks: opentelemetry: {
 					emit_syslog:
 						inputs: ["remap_syslog"]
 						type: opentelemetry
-						protocol:
-							type: http
-							uri: http://localhost:5318/v1/logs
-							method: post
-							encoding:
-								codec: json
-							framing:
-								method: newline_delimited
+						protocol: http
+						uri: http://localhost:5318/v1/logs
+						method: post
+						encoding:
+							codec: json
+						framing:
+							method: newline_delimited
+						request:
 							headers:
 								content-type: application/json
 				```
