@@ -41,7 +41,9 @@ use crate::{
 use vector_lib::configurable::configurable_component;
 
 mod decompression;
+mod health;
 pub use self::decompression::{DecompressionAndMetrics, DecompressionAndMetricsLayer};
+pub(crate) use self::health::health_routes;
 
 #[cfg(test)]
 static MAX_CONNECTION_AGE_CONNECTION_OBSERVATIONS: std::sync::Mutex<Vec<SocketAddr>> =

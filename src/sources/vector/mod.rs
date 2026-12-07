@@ -4,8 +4,7 @@ use vector_lib::internal_event::{emit, register};
 
 use chrono::Utc;
 use futures::TryFutureExt;
-use tonic::{Request, Response, Status, service::RoutesBuilder};
-use tonic_health::server::health_reporter;
+use tonic::{Request, Response, Status, server::NamedService};
 use tower::layer::util::Identity;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
@@ -28,7 +27,7 @@ use crate::{
         Source,
         util::{
             decompression::max_decompressed_size_bytes,
-            grpc::{GrpcKeepaliveConfig, run_grpc_server_with_routes},
+            grpc::{GrpcKeepaliveConfig, health_routes, run_grpc_server_with_routes},
         },
     },
     tls::{MaybeTlsSettings, TlsEnableableConfig},
@@ -210,19 +209,9 @@ impl SourceConfig for VectorConfig {
         // allocation on this unauthenticated listener.
         .max_decoding_message_size(max_decompressed_size_bytes());
 
-        // Create the standard gRPC health service
-        let (health_reporter, health_service) = health_reporter();
-
-        // Register the Vector service as serving in the health reporter
-        health_reporter
-            .set_service_status("vector.Vector", tonic_health::ServingStatus::Serving)
-            .await;
-
-        // Combine both services using RoutesBuilder
-        let mut builder = RoutesBuilder::default();
-        builder
-            .add_service(health_service)
-            .add_service(vector_service);
+        let names = [<proto::Server<Service> as NamedService>::NAME];
+        let mut builder = health_routes(&names, cx.shutdown.clone()).await;
+        builder.add_service(vector_service);
 
         let source = run_grpc_server_with_routes(
             self.address,

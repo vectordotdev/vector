@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     SourceSender,
-    config::{OutputId, SourceConfig, SourceContext},
+    config::{ComponentKey, OutputId, SourceConfig, SourceContext},
     event::{
         Event, EventStatus, LogEvent, Metric as MetricEvent, MetricKind, MetricTags, MetricValue,
         ObjectMap, TraceLayout, Value, into_event_stream,
@@ -2297,6 +2297,53 @@ async fn standard_grpc_health_check_works() {
         .await
         .expect_err("expected an error for an unregistered service");
     assert_eq!(status.code(), tonic::Code::NotFound);
+}
+
+/// An open `Health/Watch` stream must not hold up the shutdown of the source, or it delays every
+/// config reload until the shutdown deadline.
+#[tokio::test]
+async fn health_watch_ends_when_the_source_shuts_down() {
+    use tonic::transport::Channel;
+    use tonic_health::pb::{
+        HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
+    };
+
+    let (_guard_0, grpc_addr) = next_addr();
+    let (_guard_1, http_addr) = next_addr();
+    let config = get_source_config_with_headers(grpc_addr, http_addr, false);
+
+    let key = ComponentKey::from("otel");
+    let (sender, _output, _) = new_source(EventStatus::Delivered, LOGS.to_string());
+    let (context, mut shutdown) = SourceContext::new_shutdown(&key, sender);
+    let source = tokio::spawn(config.build(context).await.unwrap());
+    test_util::wait_for_tcp(grpc_addr).await;
+
+    let channel = Channel::from_shared(format!("http://{grpc_addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut watch = HealthClient::new(channel)
+        .watch(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let first = watch.message().await.unwrap().unwrap();
+    assert_eq!(first.status, ServingStatus::Serving as i32);
+
+    // The client stays subscribed while the source shuts down.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    assert!(
+        shutdown.shutdown_source(&key, deadline).await,
+        "the source must shut down before the deadline"
+    );
+    source.await.unwrap().unwrap();
+
+    let last = watch.message().await.unwrap().unwrap();
+    assert_eq!(last.status, ServingStatus::NotServing as i32);
+    assert!(watch.message().await.unwrap().is_none());
 }
 
 #[tokio::test]

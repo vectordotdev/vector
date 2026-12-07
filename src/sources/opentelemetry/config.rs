@@ -19,7 +19,7 @@ use crate::{
         },
         util::{
             decompression::max_decompressed_size_bytes,
-            grpc::{GrpcKeepaliveConfig, run_grpc_server_with_routes},
+            grpc::{GrpcKeepaliveConfig, health_routes, run_grpc_server_with_routes},
         },
     },
 };
@@ -27,8 +27,7 @@ use futures::FutureExt;
 use futures_util::{TryFutureExt, future::join};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use tokio::sync::Semaphore;
-use tonic::{server::NamedService, service::RoutesBuilder};
-use tonic_health::server::health_reporter;
+use tonic::server::NamedService;
 use vector_config::indexmap::IndexSet;
 use vector_lib::{
     codecs::decoding::{OtlpDeserializer, OtlpDeserializerConfig, OtlpSignalType},
@@ -378,11 +377,11 @@ impl OpentelemetryConfig {
 }
 
 impl OpentelemetryConfig {
+    /// Build the source serving runtime-swappable TLS acceptors for the gRPC and/or HTTP listeners.
     ///
     /// # Errors
     ///
     /// Returns an error if TLS, decoding, request limits, or header matching cannot be configured.
-    /// Build the source serving runtime-swappable TLS acceptors for the gRPC and/or HTTP listeners.
     pub async fn build_with_tls_reloaders(
         &self,
         cx: SourceContext,
@@ -452,7 +451,12 @@ impl OpentelemetryConfig {
         })
         .max_decoding_message_size(max_decompressed_size_bytes());
 
-        let mut builder = routes_with_health_service().await;
+        // These steps can fail, so they come before `health_routes` starts its shutdown task.
+        let http_tls_settings = MaybeTlsSettings::from_config(self.http.tls.as_ref(), true)?;
+        let headers =
+            build_param_matcher(&remove_duplicates(self.http.headers.clone(), "headers"))?;
+
+        let mut builder = health_routes(&OTLP_SERVICES, cx.shutdown.clone()).await;
         builder
             .add_service(log_service)
             .add_service(metrics_service)
@@ -471,11 +475,8 @@ impl OpentelemetryConfig {
             error!(message = "OpenTelemetry source gRPC server failed.", %error);
         });
 
-        let http_tls_settings = MaybeTlsSettings::from_config(self.http.tls.as_ref(), true)?;
         let protocol = http_tls_settings.http_protocol_name();
         let bytes_received = register(BytesReceived::from(Protocol::from(protocol)));
-        let headers =
-            build_param_matcher(&remove_duplicates(self.http.headers.clone(), "headers"))?;
 
         let filters = build_warp_filter(
             acknowledgements,
@@ -506,30 +507,14 @@ impl OpentelemetryConfig {
     }
 }
 
-// Serve the standard `grpc.health.v1.Health` service, as the `vector` source does, so a health check
-// on this port gets a real gRPC status instead of the bare HTTP 404 that an unrouted method returns.
-// The reporter already reports the aggregate (empty) service name as serving, and that is the name a
-// probe sends unless it is told otherwise.
-async fn routes_with_health_service() -> RoutesBuilder {
-    let (health_reporter, health_service) = health_reporter();
-
-    // Report each OTLP service by name as well, so a probe can target a single signal. The names
-    // come from the generated `NamedService` implementations because a hand-written string could
-    // drift from the routes the source registers.
-    for service_name in [
-        <LogsServiceServer<Service> as NamedService>::NAME,
-        <MetricsServiceServer<Service> as NamedService>::NAME,
-        <TraceServiceServer<Service> as NamedService>::NAME,
-    ] {
-        health_reporter
-            .set_service_status(service_name, tonic_health::ServingStatus::Serving)
-            .await;
-    }
-
-    let mut builder = RoutesBuilder::default();
-    builder.add_service(health_service);
-    builder
-}
+// The health service reports each OTLP service by name, so a probe can target a single signal. The
+// names come from the generated `NamedService` implementations because a hand-written string could
+// drift from the routes the source registers.
+const OTLP_SERVICES: [&str; 3] = [
+    <LogsServiceServer<Service> as NamedService>::NAME,
+    <MetricsServiceServer<Service> as NamedService>::NAME,
+    <TraceServiceServer<Service> as NamedService>::NAME,
+];
 
 #[async_trait::async_trait]
 #[typetag::serde(name = "opentelemetry")]

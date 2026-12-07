@@ -19,22 +19,18 @@ use http_body_util::{
     channel::{Channel, Sender},
 };
 use tokio::{pin, select};
-use tonic::{Status, body::Body as TonicBody, metadata::AsciiMetadataValue, server::NamedService};
-use tonic_health::{pb::health_server::HealthServer, server::HealthService};
+use tonic::{Status, body::Body as TonicBody, metadata::AsciiMetadataValue};
 use tower::{Layer, Service};
 use vector_lib::internal_event::{
     ByteSize, BytesReceived, InternalEventHandle as _, Protocol, Registered,
 };
 
+use super::health::is_health_check;
 use crate::internal_events::{GrpcError, GrpcInvalidCompressionSchemeError};
 use crate::sources::util::decompression::{
     CappedDecoder, DecompressedSizeLimitExceeded, is_decompressed_size_limit_error,
     max_decompressed_size_bytes, max_zlib_compressed_frame_size_bytes,
 };
-
-// The `grpc.health.v1.Health` service, which sources register alongside their data services on the
-// same listener. Taken from the generated service rather than written out so it cannot drift.
-const HEALTH_SERVICE_NAME: &str = <HealthServer<HealthService> as NamedService>::NAME;
 
 // Every gRPC message has a five byte header:
 // - a compressed flag (u8, 0/1 for compressed/decompressed)
@@ -504,13 +500,6 @@ impl MessageDecoder {
 
         Ok(buf.into())
     }
-}
-
-// Whether a request path belongs to the health service, i.e. `/grpc.health.v1.Health/Check`.
-fn is_health_check(path: &str) -> bool {
-    path.strip_prefix('/')
-        .and_then(|path| path.strip_prefix(HEALTH_SERVICE_NAME))
-        .is_some_and(|method| method.starts_with('/'))
 }
 
 /// Creates the channel to the inner service. It holds one unread message, so the upstream body
