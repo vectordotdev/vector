@@ -70,40 +70,7 @@ cluster on an [Amazon EC2](https://aws.amazon.com/ec2/) `c5.4xlarge` instance
 measurements. A local Kubernetes cluster with enough capacity also works,
 although the results may be less consistent.
 
-```goat
-+-----------------------------------------------+
-|                  lading pod                   |
-|      (100 parallel connections, 55 MiB/s)     |
-+----------------------+------------------------+
-                       |
-                       | HTTP POST
-                       v ingress-nginx ClusterIP :80
-+-----------------------------------------------+
-|          NGINX Ingress Controller             |
-|        (L7 round-robin per request)           |
-+----------------------+------------------------+                +----------------------------------+
-                       |                                        /                                  /
-                       | distributes requests                  /     Vector pod configuration     /
-                       | across available pods                |                                  |
-                       |                                      |       1 vCPU · 2 GiB each        |
-         .-------------+-------------------.                  |                                  |
-        |              |                    |     .-----------+   +---------------------------+  |
-        v              v                    v    |            |   | source: http_server :9000 |  |
-    +--------+     +--------+    .-.    +--------|-+          |   +-----------+---------------+  |
-    | Vector |     | Vector |   | … |   | Vector   |          |               |                  |
-    +---+----+     +---+----+    '-'    +---+------+          |               v                  |
-        |              |                    |                 |  +----------------------------+  |
-         '-------------+---+---------------'                  |  |  transform: parse_regex!() |  |
-                       |                                      |  | (Apache Common Log Format) |  |
-                       |                                      |  +------------+---------------+  |
-                       | TCP consumer service                 |               |                  |
-                       v                                      |               v                  |
-        +---------------------------------+                   |  +--------------------------+    |
-        |          consumer pod           |                   |  |     sink: socket (TCP)   |    |
-        | (socat -u, drains to /dev/null) |                  /   +--------------------------+   /
-        +---------------------------------+                 /                                  /
-                                                           +----------------------------------+
-```
+{{< svg "/img/guides/k8s-autoscaling-architecture.svg" >}}
 
 Every run uses the same load and pod settings. [lading](https://github.com/DataDog/lading)
 sends [Apache Common Log Format](https://httpd.apache.org/docs/current/logs.html#common)
