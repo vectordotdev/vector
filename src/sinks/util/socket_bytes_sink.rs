@@ -265,9 +265,10 @@ type Connection<T> = (BytesSink<T>, OpenToken<fn(usize)>);
 ///
 /// The end of the input does not stop retries: queued events are still delivered once the
 /// destination recovers. Only `input_detach` (see `SinkContext::input_detach`) does. When it
-/// fires while the sink is connecting or waiting to retry, the sink stops and marks the queued
-/// events errored instead of retrying against a destination that is being reconfigured, so a
-/// configuration reload is not blocked by a failing destination.
+/// fires while the sink is connecting, waiting to retry, or resending a batch that already
+/// failed, the sink stops and marks the queued events errored instead of retrying against a
+/// destination that is being reconfigured, so a configuration reload is not blocked by a
+/// failing destination. A first attempt to send a batch is left to finish.
 pub(crate) async fn run_stream_sink<S, T, C, F, E>(
     input: S,
     input_detach: Option<Tripwire>,
@@ -289,6 +290,8 @@ pub(crate) async fn run_stream_sink<S, T, C, F, E>(
     let mut connection: Option<Connection<T>> = None;
     let mut send_failure_backoff = fresh_send_failure_backoff();
     let mut flush_chunk = MAX_PENDING_ITEMS;
+    // Whether the queued batch has already failed at least once.
+    let mut retrying = false;
 
     loop {
         if pending_batch.is_empty() {
@@ -319,9 +322,30 @@ pub(crate) async fn run_stream_sink<S, T, C, F, E>(
             .as_mut()
             .expect("connection should be initialized before send");
 
-        match send_pending(sink, &mut pending_batch, &mut flush_chunk).await {
-            Ok(()) => send_failure_backoff.reset(),
+        let send = send_pending(sink, &mut pending_batch, &mut flush_chunk);
+        let result = if retrying {
+            // A retry can stall indefinitely on a peer that accepts the connection but stops
+            // reading. A first attempt is not interrupted, so a reload does not cut short a
+            // send to a healthy destination.
+            tokio::select! {
+                result = send => Some(result),
+                () = &mut detached => None,
+            }
+        } else {
+            Some(send.await)
+        };
+        let Some(result) = result else {
+            discard_detached(&mut input, &pending_batch).await;
+            break;
+        };
+
+        match result {
+            Ok(()) => {
+                send_failure_backoff.reset();
+                retrying = false;
+            }
             Err(error) => {
+                retrying = true;
                 on_error(&error);
                 if let Some((mut sink, _open_token)) = connection.take() {
                     _ = sink.close().await;

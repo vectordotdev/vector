@@ -486,6 +486,46 @@ mod test {
     }
 
     #[tokio::test]
+    async fn detaching_interrupts_a_stalled_retry() {
+        trace_init();
+
+        let (_guard, addr) = next_addr();
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let (stalled_tx, stalled_rx) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            reset_connection(listener.accept().await.unwrap().0);
+            // Accept the retry but never read from it, so the large event can't be written.
+            let (stalled, _) = listener.accept().await.unwrap();
+            stalled_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(stalled);
+        });
+
+        let (batch, batch_status) = BatchNotifier::new_with_receiver();
+        let event = Event::Log(LogEvent::from_str_legacy("x".repeat(4 * 1_024 * 1_024)))
+            .with_batch_notifier(&batch);
+        drop(batch);
+        let (trigger, tripwire) = Tripwire::new();
+        let input = stream::once(ready(event))
+            .chain(stream::pending())
+            .take_until_if(tripwire.clone())
+            .boxed();
+        let task = tokio::spawn(test_sink(addr, Some(tripwire)).run(input));
+        timeout(TEST_TIMEOUT, stalled_rx).await.unwrap().unwrap();
+
+        trigger.cancel();
+        let detached = timeout(TEST_TIMEOUT, task).await;
+        peer.abort();
+
+        assert!(
+            detached.is_ok(),
+            "a retry stalled on a peer that stopped reading blocked detachment"
+        );
+        detached.unwrap().unwrap().unwrap();
+        assert_eq!(batch_status.await, BatchStatus::Errored);
+    }
+
+    #[tokio::test]
     async fn retrying_sink_observes_input_detachment() {
         trace_init();
 

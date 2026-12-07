@@ -792,7 +792,11 @@ mod test {
         let (_guard, addr) = next_addr();
         let config = SocketSinkConfig {
             mode: Mode::Tcp(TcpMode {
-                config: TcpSinkConfig::from_address(addr.to_string()),
+                // A small send buffer keeps the first batch in flight until the first listener
+                // disconnects. With kernel-autotuned buffers the whole batch can be flushed into
+                // the local socket before the disconnect, and a reset then loses it with nothing
+                // left to retry (see `tcp::test::flush_does_not_wait_for_peer_to_read`).
+                config: TcpSinkConfig::new(addr.to_string(), None, None, Some(16 * 1_024)),
                 encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             }),
             acknowledgements: AcknowledgementsConfig::default(),
