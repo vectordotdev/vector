@@ -40,7 +40,7 @@ setup and scaling sections. The sections on
 [burst handling](#handling-sudden-bursts) and
 [HPA rounding and stabilization](#deep-dive-why-the-hpa-can-stabilize-at-six-pods)
 are useful when diagnosing slow scale-up or an unexpected steady-state replica
-count; the walkthrough is not a comprehensive production operations guide.
+count.
 
 All steps in this guide are reproducible. See [Replicating the experiments](#replicating-the-experiments)
 for the manifests and Helm values used.
