@@ -32,6 +32,14 @@ pub(crate) struct ReaderRegistry {
     next_id: u64,
 }
 
+/// Per-discovery identity index for retired readers; the registry itself remains the owner.
+#[derive(Default)]
+pub(crate) struct RetiredIdentityIndex {
+    by_identity: Option<HashMap<FileIdentity, Vec<ReaderId>>>,
+    #[cfg(test)]
+    visits: usize,
+}
+
 fn pair(reader: &TrackedReader) -> (&FileFingerprint, &FileWatcher) {
     (&reader.fingerprint, &reader.watcher)
 }
@@ -186,42 +194,13 @@ impl ReaderRegistry {
         !self.retired.is_empty()
     }
 
-    /// The reader still draining the file at `identity`, if one is.
-    ///
-    /// Read from retired watchers rather than from an index keyed by identity: `reactivate` can
-    /// reassign a reader's identity after retirement. Their registry positions preserve age order.
-    ///
-    /// The oldest is returned when several share an identity, so a chain of rotations over one inode
-    /// is drained in the order it happened.
-    pub(crate) fn retired_with_identity(&self, identity: FileIdentity) -> Option<ReaderId> {
-        self.retired_with_identity_visiting(identity, || {})
-    }
-
-    fn retired_with_identity_visiting(
-        &self,
-        identity: FileIdentity,
-        mut visit: impl FnMut(),
-    ) -> Option<ReaderId> {
-        self.retired
-            .iter()
-            .filter_map(|id| {
-                visit();
-                let position = self.readers.get_index_of(id)?;
-                let reader = self.readers.get(id)?;
-                (reader.watcher.identity() == Some(identity)).then_some((position, *id))
-            })
-            .min_by_key(|(position, _)| *position)
-            .map(|(_, id)| id)
-    }
-
     #[cfg(test)]
     fn retired_with_identity_and_visits(
         &self,
+        index: &mut RetiredIdentityIndex,
         identity: FileIdentity,
     ) -> (Option<ReaderId>, usize) {
-        let mut visits = 0;
-        let reader = self.retired_with_identity_visiting(identity, || visits += 1);
-        (reader, visits)
+        index.lookup_with_visits(self, identity)
     }
 
     /// With oldest-first scheduling, a retired reader cannot bypass an earlier active reader,
@@ -325,6 +304,110 @@ impl ReaderRegistry {
     }
 }
 
+impl RetiredIdentityIndex {
+    fn build(&mut self, registry: &ReaderRegistry) {
+        let mut entries: HashMap<FileIdentity, Vec<ReaderId>> = HashMap::new();
+        for &id in &registry.retired {
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            let Some(identity) = registry
+                .readers
+                .get(&id)
+                .and_then(|reader| reader.watcher.identity())
+            else {
+                continue;
+            };
+            entries.entry(identity).or_default().push(id);
+        }
+        self.by_identity = Some(entries);
+    }
+
+    /// The oldest retired reader (by registry position) still draining the file at `identity`.
+    ///
+    /// Within one discovery pass a retired reader is reactivated only through
+    /// `reactivate_at_path_if_same_identity`, so it cannot gain a new identity and the snapshot has
+    /// no false misses; every hit is still checked against the live watcher.
+    pub(crate) fn find(
+        &mut self,
+        registry: &ReaderRegistry,
+        identity: FileIdentity,
+    ) -> Option<ReaderId> {
+        if self.by_identity.is_none() {
+            self.build(registry);
+        }
+
+        let by_identity = self.by_identity.as_mut().expect("index was built");
+        let mut bucket = by_identity.remove(&identity)?;
+        #[cfg(test)]
+        let mut visits = 0;
+        let mut oldest: Option<(usize, ReaderId)> = None;
+        bucket.retain(|id| {
+            #[cfg(test)]
+            {
+                visits += 1;
+            }
+            if !registry.retired.contains(id) {
+                return false;
+            }
+            let Some(position) = registry.readers.get_index_of(id) else {
+                return false;
+            };
+            let Some(reader) = registry.readers.get(id) else {
+                return false;
+            };
+            if reader.watcher.identity() != Some(identity) {
+                return false;
+            }
+            if oldest.is_none_or(|(oldest_position, _)| position < oldest_position) {
+                oldest = Some((position, *id));
+            }
+            true
+        });
+        if !bucket.is_empty() {
+            by_identity.insert(identity, bucket);
+        }
+        #[cfg(test)]
+        {
+            self.visits += visits;
+        }
+        oldest.map(|(_, id)| id)
+    }
+
+    /// Add readers retired after the lazy snapshot was built.
+    pub(crate) fn retire(
+        &mut self,
+        registry: &mut ReaderRegistry,
+        fingerprint: FileFingerprint,
+    ) -> bool {
+        let id = registry.reader_id(&fingerprint);
+        if !registry.retire(fingerprint) {
+            return false;
+        }
+        if let (Some(by_identity), Some(id)) = (&mut self.by_identity, id)
+            && let Some(identity) = registry
+                .readers
+                .get(&id)
+                .and_then(|reader| reader.watcher.identity())
+        {
+            by_identity.entry(identity).or_default().push(id);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn lookup_with_visits(
+        &mut self,
+        registry: &ReaderRegistry,
+        identity: FileIdentity,
+    ) -> (Option<ReaderId>, usize) {
+        let visits_before = self.visits;
+        let reader = self.find(registry, identity);
+        (reader, self.visits - visits_before)
+    }
+}
+
 impl<'a> IntoIterator for &'a ReaderRegistry {
     type Item = (&'a FileFingerprint, &'a FileWatcher);
     type IntoIter = Iter<'a>;
@@ -364,10 +447,28 @@ impl<const N: usize> From<[(FileFingerprint, FileWatcher); N]> for ReaderRegistr
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use bytes::Bytes;
     use file_source_common::ReadFrom;
 
     use super::*;
+
+    fn linear_retired_with_identity(
+        registry: &ReaderRegistry,
+        identity: FileIdentity,
+    ) -> Option<ReaderId> {
+        registry
+            .retired
+            .iter()
+            .filter_map(|id| {
+                let position = registry.readers.get_index_of(id)?;
+                let reader = registry.readers.get(id)?;
+                (reader.watcher.identity() == Some(identity)).then_some((position, *id))
+            })
+            .min_by_key(|(position, _)| *position)
+            .map(|(_, id)| id)
+    }
 
     #[tokio::test]
     async fn retired_identity_index_survives_aliases_and_partial_removal() {
@@ -395,27 +496,32 @@ mod tests {
         }
         std::fs::rename(&path, &archive).unwrap();
         let identity = crate::file_watcher::path_identity(&archive).await.unwrap();
-        assert!(ids.contains(&registry.retired_with_identity(identity).unwrap()));
+        let mut index = RetiredIdentityIndex::default();
+        assert_eq!(
+            index.find(&registry, identity),
+            linear_retired_with_identity(&registry, identity)
+        );
+        assert!(ids.contains(&index.find(&registry, identity).unwrap()));
         // Identical content at the original path is not the archived inode.
         std::fs::write(&path, b"header\n").unwrap();
         let replacement = crate::file_watcher::path_identity(&path).await.unwrap();
-        assert_eq!(registry.retired_with_identity(replacement), None);
+        assert_eq!(index.find(&registry, replacement), None);
         registry.get_by_id_mut(ids[0]).unwrap().set_dead();
         registry.retain(|_, watcher| !watcher.dead());
-        assert_eq!(registry.retired_with_identity(identity), Some(ids[1]));
+        assert_eq!(index.find(&registry, identity), Some(ids[1]));
         registry.retain(|_, _| false);
-        assert_eq!(registry.retired_with_identity(identity), None);
+        assert_eq!(index.find(&registry, identity), None);
         assert!(!registry.has_retired_identities());
     }
 
     #[tokio::test]
-    async fn retired_identity_lookup_visits_only_retired_readers() {
+    async fn retired_identity_index_visits_each_distinct_identity_once_per_lookup() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("app.log");
-        std::fs::write(&path, b"header\n").unwrap();
         let mut registry = ReaderRegistry::new();
         let mut retired_readers = Vec::new();
         for index in 0..64 {
+            let path = directory.path().join(format!("{index}.log"));
+            std::fs::write(&path, format!("header {index}\n")).unwrap();
             let key = FileFingerprint::FirstLinesChecksum(index);
             let watcher = FileWatcher::new(
                 path.clone(),
@@ -428,18 +534,144 @@ mod tests {
             .await
             .unwrap();
             registry.insert(key, watcher);
-            if index >= 62 {
-                retired_readers.push((key, registry.reader_id(&key).unwrap()));
-            }
-        }
-        for (key, _) in retired_readers.iter().rev() {
-            assert!(registry.retire(*key));
+            let id = registry.reader_id(&key).unwrap();
+            assert!(registry.retire(key));
+            let identity = crate::file_watcher::path_identity(&path).await.unwrap();
+            retired_readers.push((id, identity));
         }
 
-        let identity = crate::file_watcher::path_identity(&path).await.unwrap();
-        let (found, visits) = registry.retired_with_identity_and_visits(identity);
-        assert_eq!(found, Some(retired_readers[0].1));
-        assert_eq!(visits, 2);
+        let mut index = RetiredIdentityIndex::default();
+        let mut visits = 0;
+        for &(reader_id, identity) in &retired_readers {
+            let (found, lookup_visits) =
+                registry.retired_with_identity_and_visits(&mut index, identity);
+            assert_eq!(found, Some(reader_id));
+            assert_eq!(found, linear_retired_with_identity(&registry, identity));
+            visits += lookup_visits;
+        }
+        assert!(
+            visits <= 64 + 64,
+            "one retired-reader index build plus one visit per distinct identity expected, got {visits} visits"
+        );
+
+        // Restored readers leave stale entries that are discarded lazily in their own buckets.
+        for &(reader_id, _) in &retired_readers[..63] {
+            assert!(registry.restore_retired(reader_id, None));
+        }
+        let (reader_id, identity) = retired_readers[63];
+        let (found, lookup_visits) =
+            registry.retired_with_identity_and_visits(&mut index, identity);
+        assert_eq!(found, Some(reader_id));
+        assert_eq!(lookup_visits, 1);
+    }
+
+    #[tokio::test]
+    async fn retired_identity_index_tracks_registry_lifecycle_and_identity_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.log");
+        let second = directory.path().join("second.log");
+        let third = directory.path().join("third.log");
+        std::fs::write(&first, b"first\n").unwrap();
+        std::fs::write(&second, b"second\n").unwrap();
+        std::fs::write(&third, b"third\n").unwrap();
+        let make = |path: PathBuf| {
+            FileWatcher::new(
+                path,
+                ReadFrom::Beginning,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+        };
+
+        let older_key = FileFingerprint::FirstLinesChecksum(1);
+        let newer_key = FileFingerprint::FirstLinesChecksum(2);
+        let active_key = FileFingerprint::FirstLinesChecksum(3);
+        let mut registry = ReaderRegistry::new();
+        registry.insert(older_key, make(first.clone()).await.unwrap());
+        let older_id = registry.reader_id(&older_key).unwrap();
+        registry.insert(newer_key, make(first.clone()).await.unwrap());
+        let newer_id = registry.reader_id(&newer_key).unwrap();
+        assert!(registry.retire(newer_key));
+
+        let first_identity = crate::file_watcher::path_identity(&first).await.unwrap();
+        let second_identity = crate::file_watcher::path_identity(&second).await.unwrap();
+        let third_identity = crate::file_watcher::path_identity(&third).await.unwrap();
+        let mut index = RetiredIdentityIndex::default();
+        assert_eq!(index.find(&registry, first_identity), Some(newer_id));
+        assert_eq!(
+            index.find(&registry, first_identity),
+            linear_retired_with_identity(&registry, first_identity)
+        );
+
+        // A later retirement can still be older in registry order than the existing bucket entry.
+        assert!(index.retire(&mut registry, older_key));
+        assert_eq!(index.find(&registry, first_identity), Some(older_id));
+        assert_eq!(
+            index.find(&registry, first_identity),
+            linear_retired_with_identity(&registry, first_identity)
+        );
+
+        assert!(registry.restore_retired(older_id, None));
+        assert_eq!(index.find(&registry, first_identity), Some(newer_id));
+        assert!(index.retire(&mut registry, older_key));
+        assert_eq!(index.find(&registry, first_identity), Some(older_id));
+        assert!(registry.restore_retired(older_id, None));
+        assert_eq!(index.find(&registry, first_identity), Some(newer_id));
+        assert_eq!(
+            index.find(&registry, first_identity),
+            linear_retired_with_identity(&registry, first_identity)
+        );
+
+        registry.insert(active_key, make(second.clone()).await.unwrap());
+        let active_id = registry.reader_id(&active_key).unwrap();
+        assert!(index.retire(&mut registry, active_key));
+        assert_eq!(index.find(&registry, second_identity), Some(active_id));
+        assert_eq!(
+            index.find(&registry, second_identity),
+            linear_retired_with_identity(&registry, second_identity)
+        );
+
+        // Replacing a restored reader leaves a stale entry that the next lookup discards.
+        assert!(registry.restore_retired(active_id, None));
+        registry.insert(active_key, make(second.clone()).await.unwrap());
+        let replacement_id = registry.reader_id(&active_key).unwrap();
+        assert_ne!(replacement_id, active_id);
+        assert_eq!(index.find(&registry, second_identity), None);
+        assert_eq!(
+            index.find(&registry, second_identity),
+            linear_retired_with_identity(&registry, second_identity)
+        );
+        assert!(index.retire(&mut registry, active_key));
+        assert_eq!(index.find(&registry, second_identity), Some(replacement_id));
+        assert_eq!(
+            index.find(&registry, second_identity),
+            linear_retired_with_identity(&registry, second_identity)
+        );
+
+        // A fresh pass index picks up identities changed since the preceding pass.
+        registry
+            .get_by_id_mut(newer_id)
+            .unwrap()
+            .update_path(third.clone())
+            .await
+            .unwrap();
+        let mut index = RetiredIdentityIndex::default();
+        assert_eq!(index.find(&registry, first_identity), None);
+        assert_eq!(index.find(&registry, third_identity), Some(newer_id));
+        assert_eq!(
+            index.find(&registry, third_identity),
+            linear_retired_with_identity(&registry, third_identity)
+        );
+
+        registry.retain(|_, watcher| watcher.path != third);
+        assert_eq!(index.find(&registry, third_identity), None);
+        assert_eq!(index.find(&registry, second_identity), Some(replacement_id));
+        assert_eq!(
+            index.find(&registry, second_identity),
+            linear_retired_with_identity(&registry, second_identity)
+        );
     }
 
     /// Review finding: `insert` displaces the reader holding a fingerprint, and a rotation whose
@@ -488,10 +720,11 @@ mod tests {
         // The archived inode still resolves to its own reader, and the replacement at the original
         // path does not: the two are separate files that merely hash alike.
         let archived = crate::file_watcher::path_identity(&archive).await.unwrap();
-        assert_eq!(registry.retired_with_identity(archived), Some(displaced));
+        let mut index = RetiredIdentityIndex::default();
+        assert_eq!(index.find(&registry, archived), Some(displaced));
         let replacement = crate::file_watcher::path_identity(&path).await.unwrap();
         assert_eq!(
-            registry.retired_with_identity(replacement),
+            index.find(&registry, replacement),
             None,
             "the live replacement is not a retired reader"
         );

@@ -6,7 +6,7 @@ use std::{
     time::{self, Duration},
 };
 
-use crate::reader_registry::ReaderRegistry;
+use crate::reader_registry::{ReaderRegistry, RetiredIdentityIndex};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use file_source_common::{
@@ -2040,6 +2040,7 @@ where
             .collect::<HashMap<_, _>>();
         let mut matched_file_symlink_targets = HashSet::new();
         let mut unresolved_matched_file_symlinks = false;
+        let mut retired_identity_index = RetiredIdentityIndex::default();
         for path in self.paths_provider.paths() {
             if notify_discovery.is_some() {
                 match matched_file_symlink_target(&path).await {
@@ -2086,8 +2087,8 @@ where
                     None => crate::file_watcher::path_identity(&path).await,
                 };
                 identity.and_then(|identity| {
-                    fp_map
-                        .retired_with_identity(identity)
+                    retired_identity_index
+                        .find(fp_map, identity)
                         .map(|reader_id| (reader_id, identity))
                 })
             } else {
@@ -2317,7 +2318,7 @@ where
                                         replacement.get_file_position(),
                                     );
                                     if new_key == old_key {
-                                        fp_map.retire(old_key);
+                                        retired_identity_index.retire(fp_map, old_key);
                                     }
                                     fp_map.insert(new_key, replacement);
                                     if new_key == old_key {
@@ -2389,7 +2390,7 @@ where
                                 checkpoints
                                     .finish_reader(old.generation(), old.get_file_position());
                             } else {
-                                fp_map.retire(old_key);
+                                retired_identity_index.retire(fp_map, old_key);
                             }
                             fp_map.insert(new_key, replacement);
                             tracked_path_index.replaced(
@@ -11430,7 +11431,9 @@ mod tests {
             )
             .await;
 
-        let retired_id = readers.retired_with_identity(old_identity).unwrap();
+        let retired_id = RetiredIdentityIndex::default()
+            .find(&readers, old_identity)
+            .unwrap();
         let watcher = readers.get_by_id_mut(retired_id).unwrap();
         let rewritten_generation = watcher.generation();
         assert_ne!(rewritten_generation, old_generation);
