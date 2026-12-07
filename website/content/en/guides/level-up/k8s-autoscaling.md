@@ -307,7 +307,7 @@ Time to equilibrium: **169 seconds (approximately 3 minutes)**, 3 scale events, 
 The HPA settles at five pods: CPU converges from 99% during the 3→5
 scale-up event to 70%, within the ±10% tolerance band (63–77%) set by the
 [`--horizontal-pod-autoscaler-tolerance`](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
-flag's `0.1` default, and holds stable for three consecutive 15-second intervals.
+flag's `0.1` default, and holds stable for four consecutive 15-second intervals (60 seconds).
 
 <!-- RESULTS-HPA-END -->
 
