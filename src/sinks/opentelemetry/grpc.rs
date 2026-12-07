@@ -11,7 +11,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::{StreamExt, TryFutureExt, future::BoxFuture, stream::BoxStream};
-use http::{Uri, uri::Scheme};
+use http::{StatusCode, Uri, uri::Scheme};
 use hyper_util::client::legacy::Builder;
 use prost::Message;
 use snafu::Snafu;
@@ -21,7 +21,7 @@ use tonic_health::pb::{
     HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
 };
 use tonic_types::StatusExt;
-use tower::{Service, ServiceBuilder};
+use tower::{Service, ServiceBuilder, ServiceExt as _};
 use vector_http::{CpuTimedExecutor, GrpcTransport, Http2Client, HttpError};
 use vector_lib::{
     ByteSizeOf, EstimatedJsonEncodedSizeOf,
@@ -54,7 +54,7 @@ use crate::{
     event::{Event, EventFinalizers, EventStatus, Finalizable},
     internal_events::{EndpointBytesSent, LargeEventDroppedError, SinkRequestBuildError},
     sinks::{
-        Healthcheck, VectorSink,
+        Healthcheck, HealthcheckError, VectorSink,
         util::{
             BatchConfig, Compression, HttpEndpoint, ServiceBuilderExt, SinkBatchSettings,
             SinkBuilderExt, StreamSink, buffer::compression::CompressionLevel, http::RequestConfig,
@@ -318,7 +318,15 @@ async fn grpc_healthcheck(
         return Ok(());
     };
 
-    let mut health_client = HealthClient::with_origin(GrpcTransport(client), uri);
+    // Tonic maps a bare HTTP 404 to UNIMPLEMENTED, which we accept for an optional health service.
+    let transport = GrpcTransport(client).map_result(|result| -> Result<_, HttpError> {
+        let response = result?;
+        match response.status() {
+            StatusCode::OK => Ok(response),
+            status => Err(crate::Error::from(HealthcheckError::unexpected_status(status)).into()),
+        }
+    });
+    let mut health_client = HealthClient::with_origin(transport, uri);
 
     let mut req = tonic::Request::new(HealthCheckRequest {
         service: String::new(),
@@ -854,6 +862,39 @@ mod tests {
                 format!("{scheme}://localhost:4317/otlp")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn healthcheck_distinguishes_http_404_from_grpc_unimplemented() {
+        let uri = crate::test_util::http::spawn_blackhole_http_server(|request| async move {
+            Ok(if request.uri().path() == "/grpc.health.v1.Health/Check" {
+                tonic::Status::unimplemented("health service unavailable").into_http()
+            } else {
+                http::Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(http_body_util::Full::default())
+                    .unwrap()
+            })
+        })
+        .await;
+        let client = new_grpc_client(
+            &MaybeTlsSettings::Raw(()),
+            &crate::config::ProxyConfig::default(),
+        )
+        .unwrap();
+        let check = |uri| {
+            grpc_healthcheck(
+                client.clone(),
+                Some(uri),
+                Arc::default(),
+                SinkHealthcheckOptions::default(),
+            )
+        };
+
+        let missing = format!("{uri}missing").parse().unwrap();
+        let error = check(missing).await.unwrap_err();
+        assert!(error.to_string().contains("404 Not Found"), "{error}");
+        check(uri).await.unwrap();
     }
 
     #[tokio::test]
