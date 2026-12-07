@@ -107,7 +107,7 @@ fn serve(addr: SocketAddr) -> Runtime {
     rt.spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
+            vector_lib::spawn_in_current_span(async move {
                 // Connection errors do not stop the server.
                 _ = auto::Builder::new(TokioExecutor::new())
                     .serve_connection(

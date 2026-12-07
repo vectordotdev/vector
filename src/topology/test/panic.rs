@@ -82,9 +82,11 @@ async fn panic_payload_is_logged_as_a_field() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn joined_task_panic_retains_payload() {
-    let error = tokio::spawn(async { std::panic::panic_any(String::from("child panic value")) })
-        .await
-        .unwrap_err();
+    let error = crate::spawn_in_current_span(async {
+        std::panic::panic_any(String::from("child panic value"))
+    })
+    .await
+    .unwrap_err();
     let error = TaskError::from(error);
     assert!(matches!(
         error,

@@ -660,7 +660,7 @@ mod test {
         let context = SinkContext::default();
         let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
         let (mut sender, receiver) = mpsc::channel::<Option<EventArray>>(0);
-        let jh1 = tokio::spawn(async move {
+        let jh1 = crate::spawn_in_current_span(async move {
             let stream = receiver
                 .take_while(|event| ready(event.is_some()))
                 .map(|event| event.unwrap())
@@ -679,7 +679,7 @@ mod test {
         let config = Some(TlsEnableableConfig::test_config());
 
         // Only accept two connections.
-        let jh2 = tokio::spawn(async move {
+        let jh2 = crate::spawn_in_current_span(async move {
             let tls = MaybeTlsSettings::from_config(config.as_ref(), true).unwrap();
             let listener = tls.bind(&addr).await.unwrap();
             listener
@@ -783,7 +783,8 @@ mod test {
         let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
 
         let (_, events) = random_lines_with_stream(1000, 10000, None);
-        let sink_handle = tokio::spawn(run_and_assert_sink_compliance(sink, events, &SINK_TAGS));
+        let sink_handle =
+            crate::spawn_in_current_span(run_and_assert_sink_compliance(sink, events, &SINK_TAGS));
 
         // First listener
         let mut count = 20usize;

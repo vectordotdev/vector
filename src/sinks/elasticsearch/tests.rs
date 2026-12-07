@@ -973,7 +973,7 @@ async fn api_version_uses_selected_distribution() {
             server_probes.fetch_add(1, Ordering::Relaxed);
             http::Response::new(Full::new(bytes::Bytes::from(body.clone())))
         });
-        let server = tokio::spawn(server);
+        let server = crate::spawn_in_current_span(server);
         let endpoint = HttpEndpoint::parse(&format!("http://{addr}")).unwrap();
         let config = ElasticsearchConfig {
             endpoints: vec![endpoint.clone()],
@@ -1037,7 +1037,7 @@ async fn bulk_request_shape_and_compressed_error_response() {
             .body(Full::new(response_body.clone()))
             .unwrap()
     });
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let config = ElasticsearchConfig {
         auth: Some(ElasticsearchAuthConfig::Basic {

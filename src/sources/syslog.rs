@@ -1222,7 +1222,7 @@ mod test {
                 .build(context)
                 .await
                 .expect("source should not fail to build");
-            tokio::spawn(source);
+            crate::spawn_in_current_span(source);
 
             // Wait for source to become ready to accept traffic.
             wait_for_tcp(in_addr).await;
@@ -1276,7 +1276,7 @@ mod test {
         drop(rx);
         let (context, _shutdown) = SourceContext::new_shutdown(&key, tx);
         let source = config.build(context).await.unwrap();
-        let source = tokio::spawn(source);
+        let source = crate::spawn_in_current_span(source);
 
         sleep(Duration::from_millis(150)).await;
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1310,7 +1310,7 @@ mod test {
         let (context, shutdown) = SourceContext::new_shutdown(&ComponentKey::from("in"), tx);
         let mut source = config.build(context).await.unwrap();
         assert!(futures::poll!(&mut source).is_pending());
-        let source = tokio::spawn(source);
+        let source = crate::spawn_in_current_span(source);
 
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         for packet in [at_limit.as_slice(), over_limit.as_slice(), after.as_slice()] {
@@ -1359,7 +1359,7 @@ mod test {
                 .build(context)
                 .await
                 .expect("source should not fail to build");
-            tokio::spawn(source);
+            crate::spawn_in_current_span(source);
 
             // Give UDP a brief moment to start listening.
             sleep(Duration::from_millis(150)).await;
@@ -1436,7 +1436,7 @@ mod test {
                 .build(context)
                 .await
                 .expect("source should not fail to build");
-            tokio::spawn(source);
+            crate::spawn_in_current_span(source);
 
             // Wait for source to become ready to accept traffic.
             while StdUnixStream::connect(&in_path).is_err() {
@@ -1510,7 +1510,7 @@ mod test {
                 .build(context)
                 .await
                 .expect("source should not fail to build");
-            tokio::spawn(source);
+            crate::spawn_in_current_span(source);
 
             // Wait for source to become ready to accept traffic.
             wait_for_tcp(in_addr).await;

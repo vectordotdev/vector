@@ -754,7 +754,7 @@ mod tests {
         let max_connection_age = Duration::from_secs(1);
         let (_guard, addr) = next_addr();
         let listener = MaybeTlsSettings::Raw(()).bind(&addr).await.unwrap();
-        tokio::spawn(serve(
+        crate::spawn_in_current_span(serve(
             listener.accept_stream(),
             std::future::pending(),
             move |conn| {

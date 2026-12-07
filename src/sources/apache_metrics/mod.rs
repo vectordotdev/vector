@@ -420,7 +420,7 @@ Scoreboard: ____S_____I______R____I_______KK___D__C__G_L____________W___________
         .build(SourceContext::new_test(tx, None))
         .await
         .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
 
         sleep(Duration::from_secs(1)).await;
 
@@ -454,7 +454,7 @@ Scoreboard: ____S_____I______R____I_______KK___D__C__G_L____________W___________
         .build(SourceContext::new_test(tx, None))
         .await
         .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
 
         sleep(Duration::from_secs(1)).await;
 

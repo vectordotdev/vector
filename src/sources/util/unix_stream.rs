@@ -116,6 +116,7 @@ where
 
             let connection_open = connection_open.clone();
             let mut out = out.clone();
+            #[allow(clippy::disallowed_methods)] // Instrumented with its own span.
             tokio::spawn(
                 async move {
                     let _open_token = connection_open.open(|count| emit(ConnectionOpen { count }));

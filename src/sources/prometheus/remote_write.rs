@@ -259,7 +259,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let sink = RemoteWriteConfig {
@@ -456,7 +456,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let sink = RemoteWriteConfig {
@@ -529,7 +529,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         // Create a request with NaN values
@@ -600,7 +600,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         // Create a request with NaN values
@@ -685,7 +685,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let sink = RemoteWriteConfig {
@@ -738,7 +738,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         // Try to send to the root path, which should be rejected
@@ -778,7 +778,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let request_body = create_default_request_body();
@@ -812,7 +812,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         // Try to send to the root path, which should be rejected
@@ -852,7 +852,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let request_body = create_conflicting_metadata_request_body();
@@ -893,7 +893,7 @@ mod test {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(address).await;
 
         let request_body = create_conflicting_metadata_request_body();

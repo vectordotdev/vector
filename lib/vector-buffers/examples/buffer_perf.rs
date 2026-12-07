@@ -412,7 +412,7 @@ async fn main() {
             .send((total_tx_dur, tx_histo))
             .expect("should not fail");
     };
-    tokio::spawn(writer_task);
+    vector_common::spawn_in_current_span(writer_task);
 
     let (reader_tx, mut reader_rx) = oneshot::channel();
     let reader_task = async move {
@@ -447,7 +447,7 @@ async fn main() {
             .send((total_rx_dur, rx_histo))
             .expect("should not fail");
     };
-    tokio::spawn(reader_task);
+    vector_common::spawn_in_current_span(reader_task);
 
     // Now let the tasks run, occasionally emitting metrics about their progress, while waiting for
     // them to complete.

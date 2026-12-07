@@ -220,7 +220,7 @@ mod test {
         let local_addr = listener.local_addr().unwrap();
 
         // Accept and complete the server side of each handshake until the test drops the listener.
-        let server = tokio::spawn(async move {
+        let server = vector_common::spawn_in_current_span(async move {
             while let Ok(mut stream) = listener.accept().await {
                 // The client may drop as soon as it has the cert, so a handshake error is expected.
                 stream.handshake().await.ok();

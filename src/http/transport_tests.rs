@@ -303,7 +303,7 @@ where
     let observations = Arc::new(Mutex::new(Vec::new()));
     let server_observations = Arc::clone(&observations);
 
-    let task = tokio::spawn(async move {
+    let task = crate::spawn_in_current_span(async move {
         let mut connections = JoinSet::new();
         let mut next_connection = 0;
         loop {
@@ -393,7 +393,7 @@ async fn proxy_request(
         let Some(authority) = request.uri().authority().cloned() else {
             return empty_response(StatusCode::BAD_GATEWAY);
         };
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let Ok(upgraded) = hyper::upgrade::on(&mut request).await else {
                 return;
             };
@@ -434,7 +434,7 @@ async fn forward(mut request: Request<Incoming>) -> ServerResponse {
         else {
             return empty_response(StatusCode::BAD_GATEWAY);
         };
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             if let Err(error) = connection.await {
                 tracing::debug!(message = "Proxy upstream connection closed.", %error);
             }
@@ -444,7 +444,7 @@ async fn forward(mut request: Request<Incoming>) -> ServerResponse {
         let Ok((mut sender, connection)) = conn::http1::handshake(stream).await else {
             return empty_response(StatusCode::BAD_GATEWAY);
         };
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             if let Err(error) = connection.await {
                 tracing::debug!(message = "Proxy upstream connection closed.", %error);
             }
@@ -696,7 +696,7 @@ async fn max_connection_age_fails_truncated_close_delimited_body() {
     // still streaming when the connection reaches its maximum age.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = crate::spawn_in_current_span(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = [0u8; 1024];
         let _ = stream.read(&mut request).await.unwrap();
@@ -937,13 +937,13 @@ async fn new_client_limits_a_stalled_connect_by_default() {
     // Accept the TCP connection and hold it open without ever answering the TLS handshake.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+    let accepted = crate::spawn_in_current_span(async move { listener.accept().await.unwrap().0 });
 
     let client = HttpClient::new(trusted_client_tls(), &ProxyConfig::default()).unwrap();
     let request = Request::get(format!("https://127.0.0.1:{port}/"))
         .body(empty_body())
         .unwrap();
-    let response = tokio::spawn(async move { client.send(request).await });
+    let response = crate::spawn_in_current_span(async move { client.send(request).await });
 
     // The connect timer starts before the TCP connect, so once the connection is accepted,
     // skipping past the default limit must end the stalled handshake.

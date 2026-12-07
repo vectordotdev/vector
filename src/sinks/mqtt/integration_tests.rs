@@ -66,7 +66,7 @@ async fn mqtt_happy() {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut ready_tx = Some(ready_tx);
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         loop {
             if let Ok(try_msg) =
                 tokio::time::timeout(Duration::from_secs(1), eventloop.poll()).await

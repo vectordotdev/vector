@@ -391,7 +391,7 @@ async fn apm_stats_e2e_test_dd_agent_to_vector_correctness() {
     // spawn the servers
     {
         // [vector -> the server]
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             run_server(
                 "vector".to_string(),
                 server_port_for_vector(),
@@ -401,7 +401,7 @@ async fn apm_stats_e2e_test_dd_agent_to_vector_correctness() {
         });
 
         // [agent -> the server]
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             run_server("agent".to_string(), server_port_for_agent(), tx_agent_only).await;
         });
     }

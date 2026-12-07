@@ -200,6 +200,7 @@ impl TapController {
     pub fn new(watch_rx: WatchRx, tap_tx: TapSender, patterns: TapPatterns) -> Self {
         let (shutdown, shutdown_rx) = oneshot::channel();
 
+        #[allow(clippy::disallowed_methods)] // Instrumented with its own span.
         tokio::spawn(
             tap_handler(patterns, tap_tx, watch_rx, shutdown_rx).instrument(error_span!(
                 "tap_handler",

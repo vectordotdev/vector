@@ -264,7 +264,7 @@ async fn send_request(config: &str, events: Vec<Event>) -> Vec<(HeaderMap, proto
     assert_sink_compliance(&HTTP_SINK_TAGS, async {
         let (_guard, addr) = test_util::addr::next_addr();
         let (rx, trigger, server) = build_test_server(addr);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let config = indoc::formatdoc! {r#"
             endpoint: "http://{addr}/write"

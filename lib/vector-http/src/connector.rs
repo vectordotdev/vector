@@ -271,7 +271,7 @@ impl HttpProxyConnector {
     ) -> Result<BoxedIo, BoxError> {
         let proxy_stream = proxy.call(proxy_uri).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(proxy_stream).await?;
-        tokio::spawn(async move {
+        vector_common::spawn_in_current_span(async move {
             if let Err(error) = connection.with_upgrades().await {
                 tracing::debug!(message = "Proxy connection closed.", %error);
             }
@@ -849,7 +849,8 @@ mod tests {
         // Accept the TCP connection and hold it open without ever answering the TLS handshake.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let accepted =
+            vector_common::spawn_in_current_span(async move { listener.accept().await.unwrap().0 });
 
         let client = HttpClient::new_with_options(
             MaybeTlsSettings::enable_client().unwrap(),
@@ -894,7 +895,8 @@ mod tests {
     async fn client_connections_enable_tcp_keepalive() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let accepted =
+            vector_common::spawn_in_current_span(async move { listener.accept().await.unwrap().0 });
 
         let mut connector = https_connector(&MaybeTls::Raw(()), false, false).unwrap();
         let stream = connector
@@ -930,7 +932,7 @@ mod tests {
         // returns: `0` once the client closes it.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
+        let server = vector_common::spawn_in_current_span(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = [0u8; 4096];
             let mut request = Vec::new();

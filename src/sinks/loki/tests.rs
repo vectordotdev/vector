@@ -47,7 +47,7 @@ async fn rejects_failed_requests(#[case] status: u16, #[case] expected_requests:
             .body(Full::default())
             .unwrap()
     });
-    let server = tokio::spawn(server);
+    let server = crate::spawn_in_current_span(server);
     let (sink, _) = SinkConfig::build(&config, cx).await.unwrap();
     let (batch, receiver) = crate::event::BatchNotifier::new_with_receiver();
     let events = test_util::map_event_batch_stream(
@@ -166,7 +166,7 @@ async fn healthcheck_includes_auth() {
     config.endpoint = HttpEndpoint::parse(&endpoint).unwrap();
 
     let (rx, _trigger, server) = build_test_server(addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let tls =
         TlsSettings::from_options(config.tls.as_ref()).expect("could not create TLS settings");
@@ -207,7 +207,7 @@ async fn healthcheck_uses_configured_uri_with_uri_auth_precedence() {
 
     let (_guard, addr) = test_util::addr::next_addr();
     let (rx, _trigger, server) = build_test_server(addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     // Credentials embedded in the configured healthcheck URI take precedence
     // over the sink auth ("user:pass", not "username:some_password"). The path
@@ -266,7 +266,7 @@ async fn sink_uses_validated_endpoint_and_auth() {
     let sink = LokiSink::new(&config, client).unwrap();
 
     let (mut rx, _trigger, server) = build_test_server(addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     Box::new(sink)
         .run(stream::iter([Event::Log(LogEvent::from("hello world"))]).boxed())
@@ -312,7 +312,7 @@ async fn healthcheck_fallback_requests_base_path_with_trailing_slash() {
             .body(Full::default())
             .unwrap()
     });
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let tls =
         TlsSettings::from_options(config.tls.as_ref()).expect("could not create TLS settings");

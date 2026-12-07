@@ -381,7 +381,7 @@ mod tests {
         let (sender, recv) = SourceSender::new_test_finalize(status);
         let (port_guard, address) = next_addr();
         let cx = SourceContext::new_test(sender, None);
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             AwsKinesisFirehoseConfig {
                 address,
                 tls: None,
@@ -476,7 +476,7 @@ mod tests {
         record_compression: Compression,
         common_attributes: Option<&'static str>,
     ) -> tokio::task::JoinHandle<reqwest::Result<reqwest::Response>> {
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             send(
                 address,
                 timestamp,

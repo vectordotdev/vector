@@ -539,7 +539,7 @@ impl ChunkedGelfDecoder {
         if is_new_message {
             let state = Arc::clone(&self.state);
             let timeout = self.timeout;
-            let timeout_handle = tokio::spawn(async move {
+            let timeout_handle = vector_common::spawn_in_current_span(async move {
                 tokio::time::sleep(timeout).await;
                 let timeout_task_id = tokio::task::id();
                 let mut pending = state.lock().expect("poisoned lock");
@@ -1550,7 +1550,10 @@ mod tests {
 
     #[tokio::test]
     async fn finish_assembles_the_final_chunk_in_sequence() {
-        let mut state = Box::new(MessageState::new(3, tokio::spawn(async {})));
+        let mut state = Box::new(MessageState::new(
+            3,
+            vector_common::spawn_in_current_span(async {}),
+        ));
         state.add_chunk(0, Bytes::from_static(b"foo"));
         state.add_chunk(2, Bytes::from_static(b"baz"));
 

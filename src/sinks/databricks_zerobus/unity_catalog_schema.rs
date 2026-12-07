@@ -278,7 +278,7 @@ mod tests {
                 .body(http_body_util::Full::new(Bytes::from(body)))
                 .expect("valid mock response")
         });
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
         MockUnityCatalog {
             endpoint: format!("http://{addr}/"),
             requests,

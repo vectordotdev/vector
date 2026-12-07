@@ -41,7 +41,7 @@ async fn global_options() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = test_server(addr, ApiStatus::OKv1);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, receiver) = BatchNotifier::new_with_receiver();
     let (_expected, events) = random_metrics_with_stream(10, Some(batch), None);
@@ -87,7 +87,7 @@ async fn override_global_options() {
     let (sink, _) = config.build(cx).await.unwrap();
 
     let (rx, _trigger, server) = test_server(addr, ApiStatus::OKv1);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, receiver) = BatchNotifier::new_with_receiver();
     let (_expected, events) = random_metrics_with_stream(10, Some(batch), None);

@@ -1139,7 +1139,7 @@ mod integration_tests {
             let (sender, mut recv) = SourceSender::new_test();
 
             let endpoints = vec![endpoint.clone()];
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 MongoDbMetricsConfig {
                     endpoints,
                     scrape_interval_secs: Duration::from_secs(15),

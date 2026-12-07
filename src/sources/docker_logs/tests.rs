@@ -76,7 +76,7 @@ mod integration_tests {
             .await
             .unwrap();
 
-        tokio::spawn(async move { source.await.unwrap() });
+        crate::spawn_in_current_span(async move { source.await.unwrap() });
 
         recv
     }

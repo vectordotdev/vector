@@ -47,7 +47,7 @@ where
 
     let listener = TcpListener::bind(address).await.unwrap();
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(connection) => connection,
@@ -57,7 +57,7 @@ where
                 }
             };
             let handler = handler.clone();
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 if let Err(error) = auto::Builder::new(TokioExecutor::new())
                     .serve_connection(TokioIo::new(stream), service_fn(handler))
                     .await
@@ -110,11 +110,11 @@ pub async fn spawn_slow_body_http_server(body: SlowBody) -> Uri {
 
     let listener = TcpListener::bind(address).await.unwrap();
 
-    tokio::spawn(async move {
+    crate::spawn_in_current_span(async move {
         // Keep the port reserved for as long as the server runs.
         let _guard = guard;
         while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 // Read the request head; test requests have no body.
                 let mut buf = [0u8; 1024];
                 let mut request = Vec::new();
@@ -209,7 +209,7 @@ pub fn spawn_authenticated_http_proxy() -> AuthenticatedHttpProxy {
     let listener = TcpListener::from_std(listener).unwrap();
     let (observations_tx, observations) = mpsc::unbounded_channel();
 
-    let task = tokio::spawn(async move {
+    let task = crate::spawn_in_current_span(async move {
         let mut connections = JoinSet::new();
         loop {
             let (stream, _) = match listener.accept().await {
@@ -258,7 +258,7 @@ pub fn spawn_authenticated_http_proxy() -> AuthenticatedHttpProxy {
                                 TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
                             let (mut sender, connection) =
                                 conn::http1::handshake(TokioIo::new(stream)).await?;
-                            tokio::spawn(async move {
+                            crate::spawn_in_current_span(async move {
                                 if let Err(error) = connection.await {
                                     debug!(
                                         message = "Test HTTP proxy upstream connection closed.",

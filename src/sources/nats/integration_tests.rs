@@ -86,7 +86,7 @@ async fn run_jetstream_test(conf: NatsSourceConfig) -> Result<(), crate::Error> 
         let cx = SourceContext::new_test(tx, None);
         let source = conf.build(cx).await.unwrap();
 
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
 
         collect_n(rx, 1).await
     })
@@ -115,7 +115,7 @@ async fn publish_and_check(conf: NatsSourceConfig) -> Result<(), BuildError> {
         )
         .build()
         .unwrap();
-        tokio::spawn(run_nats_core(
+        crate::spawn_in_current_span(run_nats_core(
             conf.clone(),
             nc,
             sub,
@@ -549,7 +549,7 @@ async fn nats_shutdown_drain_messages() {
     .build()
     .unwrap();
 
-    let source_handle = tokio::spawn(run_nats_core(
+    let source_handle = crate::spawn_in_current_span(run_nats_core(
         conf.clone(),
         nc,
         sub,
@@ -665,7 +665,7 @@ impl JetStreamTestHarness {
         let (tx, rx) = SourceSender::new_test();
         let cx = SourceContext::new_test(tx, None);
         let source = conf.build(cx).await.unwrap();
-        let source_handle = tokio::spawn(source);
+        let source_handle = crate::spawn_in_current_span(source);
 
         Self {
             js,
@@ -890,7 +890,7 @@ async fn nats_jetstream_shutdown_during_recovery() {
 
     let (tx, mut rx) = SourceSender::new_test();
 
-    let source_handle = tokio::spawn(run_nats_jetstream(
+    let source_handle = crate::spawn_in_current_span(run_nats_jetstream(
         conf.clone(),
         connection,
         initial_messages,
@@ -1019,7 +1019,7 @@ async fn nats_jetstream_shutdown_during_consumption() {
 
     let (tx, mut rx) = SourceSender::new_test();
 
-    let source_handle = tokio::spawn(run_nats_jetstream(
+    let source_handle = crate::spawn_in_current_span(run_nats_jetstream(
         conf.clone(),
         connection,
         initial_messages,

@@ -369,7 +369,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         sleep(Duration::from_millis(1)).await;
         trace::stop_early_buffering();
         rx
@@ -392,7 +392,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
         wait_for_tcp(addr).await;
         drop(guard);
 
@@ -456,7 +456,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
 
         let wait = Duration::from_secs(5);
         let listening = timeout(wait, logs.next()).await.unwrap().unwrap();
@@ -657,7 +657,7 @@ mod tests {
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
-        tokio::spawn(source);
+        crate::spawn_in_current_span(source);
 
         // Yield so the source task subscribes and starts polling the broadcast, then stop early
         // buffering so new events go to the live broadcast.

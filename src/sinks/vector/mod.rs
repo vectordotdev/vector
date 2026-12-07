@@ -238,7 +238,7 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (input_lines, events) = random_lines_with_stream(8, num_lines, Some(batch));
@@ -324,8 +324,8 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server1);
-        tokio::spawn(server2);
+        crate::spawn_in_current_span(server1);
+        crate::spawn_in_current_span(server2);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (mut input_lines, events) = random_lines_with_stream(8, num_lines, Some(batch));
@@ -381,8 +381,8 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server1);
-        tokio::spawn(server2);
+        crate::spawn_in_current_span(server1);
+        crate::spawn_in_current_span(server2);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (input_lines, events) = random_lines_with_stream(8, num_lines, Some(batch));
@@ -427,7 +427,7 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server2);
+        crate::spawn_in_current_span(server2);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (input_lines, events) = random_lines_with_stream(8, num_lines, Some(batch));
@@ -485,8 +485,8 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server1);
-        tokio::spawn(server2);
+        crate::spawn_in_current_span(server1);
+        crate::spawn_in_current_span(server2);
 
         let (sink, _) = config.build(SinkContext::default()).await.unwrap();
 
@@ -580,9 +580,9 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server1);
-        tokio::spawn(server2);
-        tokio::spawn(server3);
+        crate::spawn_in_current_span(server1);
+        crate::spawn_in_current_span(server2);
+        crate::spawn_in_current_span(server3);
 
         let (sink, _) = config.build(SinkContext::default()).await.unwrap();
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
@@ -667,9 +667,9 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server1);
-        tokio::spawn(server2);
-        tokio::spawn(server3);
+        crate::spawn_in_current_span(server1);
+        crate::spawn_in_current_span(server2);
+        crate::spawn_in_current_span(server3);
 
         let (sink, _) = config.build(SinkContext::default()).await.unwrap();
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
@@ -719,8 +719,8 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server1);
-        tokio::spawn(server2);
+        crate::spawn_in_current_span(server1);
+        crate::spawn_in_current_span(server2);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (_, events) = random_lines_with_stream(8, num_lines, Some(batch));
@@ -757,7 +757,7 @@ mod tests {
         let config: VectorConfig = toml::from_str(&config).unwrap();
 
         let listener = tokio::net::TcpListener::bind(addr1).await.unwrap();
-        let hanging_server = tokio::spawn(async move {
+        let hanging_server = crate::spawn_in_current_span(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -792,7 +792,7 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server2);
+        crate::spawn_in_current_span(server2);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (input_lines, events) = random_lines_with_stream(8, num_lines, Some(batch));
@@ -833,7 +833,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let service_attempts = Arc::clone(&attempts);
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_in_current_span(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -932,7 +932,7 @@ mod tests {
                 .unwrap()
         });
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (_, events) = random_lines_with_stream(8, num_lines, Some(batch));

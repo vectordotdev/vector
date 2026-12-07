@@ -666,6 +666,7 @@ pub fn file_source(
             }
             event
         });
+        #[allow(clippy::disallowed_methods)] // Instrumented with its own span.
         tokio::spawn(async move {
             if let Ok(()) = out
                 .send_event_stream(&mut messages)
@@ -2550,7 +2551,7 @@ mod tests {
             let data_dir = config.data_dir.clone().unwrap();
             let acks = !matches!(acking_mode, NoAcks);
 
-            let source = tokio::spawn(file::file_source(
+            let source = crate::spawn_in_current_span(file::file_source(
                 config,
                 data_dir,
                 shutdown,
@@ -2563,7 +2564,7 @@ mod tests {
                 // Relay mode: a background task forwards events and increments
                 // the counter so `inner` can observe them without arbitrary sleeps.
                 let (relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-                tokio::spawn(async move {
+                crate::spawn_in_current_span(async move {
                     let mut rx = rx;
                     while let Some(event) = rx.next().await {
                         counter.fetch_add(1, Ordering::SeqCst);

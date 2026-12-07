@@ -687,7 +687,7 @@ mod integration_tests {
 
         let events = Box::pin(assert_source_compliance(&SOURCE_TAGS, async move {
             let (tx, rx) = SourceSender::new_test();
-            tokio::spawn(pulsar_source(
+            crate::spawn_in_current_span(pulsar_source(
                 consumer,
                 decoder,
                 ShutdownSignal::noop(),

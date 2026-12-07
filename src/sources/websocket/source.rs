@@ -471,7 +471,7 @@ mod tests {
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut websocket = accept_async(stream).await.expect("Failed to accept");
 
@@ -491,7 +491,7 @@ mod tests {
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             // Accept one connection
             let (stream, _) = listener.accept().await.unwrap();
             let mut websocket = accept_async(stream).await.expect("Failed to accept");
@@ -513,7 +513,7 @@ mod tests {
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut websocket = accept_async(stream).await.expect("Failed to accept");
 
@@ -537,7 +537,7 @@ mod tests {
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             // First connection
             let (stream, _) = listener.accept().await.unwrap();
             let mut websocket = accept_async(stream).await.expect("Failed to accept");
@@ -637,7 +637,7 @@ mod tests {
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut websocket = accept_async(stream).await.expect("Failed to accept");
 
@@ -669,7 +669,7 @@ mod tests {
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             if let Ok((stream, _)) = listener.accept().await {
                 // Accept the connection to establish the WebSocket.
                 let mut websocket = accept_async(stream).await.expect("Failed to accept");
@@ -702,7 +702,7 @@ mod tests {
         let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
         let server_addr = format!("ws://{}", listener.local_addr().unwrap());
 
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             let (mut _socket, _) = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(10)).await;
         });

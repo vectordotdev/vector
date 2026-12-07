@@ -362,7 +362,7 @@ impl<'a> SendGroup<'a> {
             // that has just been detached from the topology, so it is unrelated to the upstream
             // component that owns this fanout. Attaching the current span would mis-tag this
             // task's logs with the upstream component's identity rather than the detached sink's.
-            tokio::spawn(async move {
+            vector_common::spawn_in_current_span(async move {
                 if let Err(e) = send.await {
                     warn!(
                         cause = %e,

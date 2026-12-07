@@ -491,7 +491,7 @@ async fn retries_on_no_connection() {
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
         let (input_lines, events) = random_lines_with_stream(100, num_lines, Some(batch));
-        let pump = tokio::spawn(sink.run(events));
+        let pump = crate::spawn_in_current_span(sink.run(events));
 
         // This ordering starts the sender before the server has built
         // its accepting socket. The delay below ensures that the sink
@@ -499,7 +499,7 @@ async fn retries_on_no_connection() {
         // listening socket.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let (rx, trigger, server) = build_test_server(in_addr);
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         pump.await.unwrap().unwrap();
         drop(trigger);
@@ -545,7 +545,7 @@ async fn retries_on_temporary_error() {
         let (input_lines, events) = random_lines_with_stream(100, NUM_LINES, Some(batch));
         let pump = sink.run(events);
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         pump.await.unwrap();
         drop(trigger);
@@ -601,7 +601,7 @@ async fn custom_retry_retries_only_configured_status_code() {
         let (input_lines, events) = random_lines_with_stream(100, NUM_LINES, Some(batch));
         let pump = sink.run(events);
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         pump.await.unwrap();
         drop(trigger);
@@ -652,7 +652,7 @@ async fn custom_retry_does_not_retry_unconfigured_status_code() {
         let (_input_lines, events) = random_lines_with_stream(100, NUM_LINES, Some(batch));
         let pump = sink.run(events);
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         pump.await.unwrap();
         drop(trigger);
@@ -682,7 +682,7 @@ async fn fails_on_permanent_error() {
         let (_input_lines, events) = random_lines_with_stream(100, num_lines, Some(batch));
         let pump = sink.run(events);
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         pump.await.unwrap();
         drop(trigger);
@@ -757,7 +757,7 @@ async fn json_compression(compression: &str) {
         let (input_lines, events) = random_lines_with_stream(100, num_lines, Some(batch));
         let pump = sink.run(events);
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         pump.await.unwrap();
         drop(trigger);
@@ -818,7 +818,7 @@ async fn json_compression_with_payload_wrapper(compression: &str) {
         let (input_lines, events) = random_lines_with_stream(100, num_lines, Some(batch));
         let pump = sink.run(events);
 
-        tokio::spawn(server);
+        crate::spawn_in_current_span(server);
 
         pump.await.unwrap();
         drop(trigger);
@@ -886,7 +886,7 @@ async fn templateable_uri_path() {
         .chain(some_events_with_another_id);
     let event_stream = stream::iter(all_events);
 
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     run_and_assert_sink_compliance(sink, event_stream, &HTTP_SINK_TAGS).await;
 
@@ -966,7 +966,7 @@ async fn templateable_uri_auth() {
         .chain(some_events_with_another_auth);
     let event_stream = stream::iter(all_events);
 
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     run_and_assert_sink_compliance(sink, event_stream, &HTTP_SINK_TAGS).await;
 
@@ -1025,7 +1025,7 @@ async fn missing_field_in_uri_template() {
     let mut event = Event::Log(LogEvent::default());
     event.add_batch_notifier(batch);
 
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
     let expected_emitted_error_events = ["TemplateRenderingError"];
     run_and_assert_sink_error_with_events(
         sink,
@@ -1062,7 +1062,7 @@ async fn encode_error_rejects_the_unsent_request_and_keeps_draining() {
     .unwrap();
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
     let (rx, trigger, server) = build_test_server(in_addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let event = |has_required_field| {
         let mut log = LogEvent::from("test message");
@@ -1136,7 +1136,7 @@ async fn run_sink(extra_config: &str, assert_parts: impl Fn(http::request::Parts
     let (in_addr, sink) = build_sink(extra_config).await;
 
     let (rx, trigger, server) = build_test_server(in_addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (batch, mut receiver) = BatchNotifier::new_with_receiver();
     let (input_lines, events) = random_lines_with_stream(100, num_lines, Some(batch));
@@ -1159,7 +1159,7 @@ async fn run_sink_with_events(
 ) {
     let (in_addr, sink) = build_sink(extra_config).await;
     let (rx, trigger, server) = build_test_server(in_addr);
-    tokio::spawn(server);
+    crate::spawn_in_current_span(server);
 
     let (events, mut receiver) = create_events_batch_with_fn(event_generator, num_events);
     let events = stream::iter(events);
@@ -1199,7 +1199,7 @@ async fn sends_through_authenticated_proxy() {
 
     let (_guard, in_addr) = next_addr();
     let (origin_rx, trigger, origin) = build_test_server(in_addr);
-    tokio::spawn(origin);
+    crate::spawn_in_current_span(origin);
 
     let mut proxy = spawn_authenticated_http_proxy();
     let proxy_config = ProxyConfig {

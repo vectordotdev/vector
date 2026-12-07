@@ -227,5 +227,6 @@ where
         .expect("tokio task should spawn");
 
     #[cfg(not(tokio_unstable))]
+    #[allow(clippy::disallowed_methods)] // Named tasks are not tied to a component span.
     tokio::spawn(task)
 }
