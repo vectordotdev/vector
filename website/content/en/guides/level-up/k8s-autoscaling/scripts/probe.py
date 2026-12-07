@@ -366,14 +366,15 @@ class Probe:
                 return replicas, cpu, elapsed
             time.sleep(15)
 
-    def hpa(self, baseline=None):
+    def hpa(self, baseline=None, started_at=None):
         # The HPA is already enabled; observe it to equilibrium. The
         # baseline (rescale events before the HPA was enabled) and the
-        # elapsed clock may come from the caller: the HPA can reconcile
+        # start timestamp may come from the caller: the HPA can reconcile
         # during the Helm task that enables it, so capturing them only
         # here would misattribute that first rescale and start late.
         log("HPA: observing already-enabled HPA (timeout 900s)...")
-        start = time.monotonic()
+        offset = max(0.0, time.time() - started_at) if started_at is not None else 0.0
+        start = time.monotonic() - offset
         if baseline is None:
             baseline = self.rescale_events()
         while True:
@@ -409,6 +410,11 @@ def main():
         type=int,
         help="rescale-event count captured before the HPA was enabled",
     )
+    parser.add_argument(
+        "--started-at",
+        type=float,
+        help="Unix timestamp captured before the HPA was enabled",
+    )
     args = parser.parse_args()
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
@@ -416,13 +422,16 @@ def main():
         probe = Probe()
         if args.action == "stable":
             probe.wait_stable()
-            # Emits the pre-HPA baseline so the enabling Helm task's own
-            # reconciliations are not misattributed by the later hpa run.
-            result = {"scale_events_baseline": probe.rescale_events()}
+            # Emits the pre-HPA baseline and timestamp so the enabling Helm
+            # task's own reconciliations and duration are counted by hpa.
+            result = {
+                "scale_events_baseline": probe.rescale_events(),
+                "started_at": time.time(),
+            }
         elif args.action == "measure":
             result = probe.measure()
         else:
-            result = probe.hpa(baseline=args.baseline)
+            result = probe.hpa(baseline=args.baseline, started_at=args.started_at)
         print(json.dumps(result))
         return 0
     except subprocess.CalledProcessError as error:
