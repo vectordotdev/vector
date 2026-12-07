@@ -16,7 +16,7 @@ generated: components: sources: prometheus_remote_write: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::SourceAcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
 	}
 	address: {
 		description: """
@@ -57,7 +57,7 @@ generated: components: sources: prometheus_remote_write: configuration: {
 		description: "The URL path on which metric POST requests are accepted."
 		required:    false
 		type: string: {
-			default: "/"
+			default:  "/"
 			examples: ["/api/v1/write", "/remote-write"]
 		}
 	}

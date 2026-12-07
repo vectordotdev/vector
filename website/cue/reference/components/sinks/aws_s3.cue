@@ -4,11 +4,11 @@ components: sinks: aws_s3: components._aws & {
 	title: "AWS S3"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AWS"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,17 +22,17 @@ components: sinks: aws_s3: components._aws & {
 				timeout_secs: 300.0
 			}
 			compression: {
-				enabled: true
-				default: "gzip"
+				enabled:    true
+				default:    "gzip"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -58,7 +58,7 @@ components: sinks: aws_s3: components._aws & {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -67,7 +67,7 @@ components: sinks: aws_s3: components._aws & {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.aws_s3.configuration & {
@@ -90,7 +90,7 @@ components: sinks: aws_s3: components._aws & {
 	how_it_works: {
 		cross_account: {
 			title: "Cross account object writing"
-			body:  """
+			body: """
 				If you're using Vector to write objects across AWS accounts then you should
 				consider setting the `grant_full_control` option to the bucket owner's
 				canonical user ID. AWS provides a
@@ -113,7 +113,7 @@ components: sinks: aws_s3: components._aws & {
 
 		object_acl: {
 			title: "Object Access Control List (ACL)"
-			body:  """
+			body: """
 				AWS S3 supports [access control lists (ACL)](\(urls.aws_s3_acl)) for buckets and
 				objects. In the context of Vector, only object ACLs are relevant (Vector does
 				not create or modify buckets). You can set the object level ACL by using one
@@ -123,7 +123,7 @@ components: sinks: aws_s3: components._aws & {
 			sub_sections: [
 				{
 					title: "`acl.*` vs `grant_*` options"
-					body:  """
+					body: """
 						The `grant_*` options name a specific entity to grant access to. The `acl`
 						options is one of a set of [specific canned ACLs](\(urls.aws_s3_canned_acl)) that
 						can only name the owner or world.
@@ -134,7 +134,7 @@ components: sinks: aws_s3: components._aws & {
 
 		object_naming: {
 			title: "Object naming"
-			body:  """
+			body: """
 				Vector uses two different naming schemes for S3 objects. If you set the
 				[`compression`](#compression) parameter to `true` (this is the default), Vector uses
 				this scheme:
@@ -178,7 +178,7 @@ components: sinks: aws_s3: components._aws & {
 
 		object_tags_and_metadata: {
 			title: "Object Tags & metadata"
-			body:  """
+			body: """
 				Vector currently only supports [AWS S3 object tags](\(urls.aws_s3_tags)) and does
 				_not_ support [object metadata](\(urls.aws_s3_metadata)). If you require metadata
 				support see [issue #1694](\(urls.issue_1694)).
@@ -191,7 +191,7 @@ components: sinks: aws_s3: components._aws & {
 
 		server_side_encryption: {
 			title: "Server-Side Encryption (SSE)"
-			body:  """
+			body: """
 				AWS S3 offers [server-side encryption](\(urls.aws_s3_sse)). You can apply defaults
 				at the bucket level or set the encryption at the object level. In the context,
 				of Vector only the object level is relevant (Vector does not create or modify
@@ -203,7 +203,7 @@ components: sinks: aws_s3: components._aws & {
 
 		storage_class: {
 			title: "Storage class"
-			body:  """
+			body: """
 				AWS S3 offers [storage classes](\(urls.aws_s3_storage_classes)). You can apply
 				defaults, and rules, at the bucket level or set the storage class at the object
 				level. In the context of Vector only the object level is relevant (Vector does
@@ -351,7 +351,7 @@ components: sinks: aws_s3: components._aws & {
 
 			policies: [
 				{
-					_action: "ListBucket"
+					_action:      "ListBucket"
 					required_for: ["healthcheck"]
 				},
 				{

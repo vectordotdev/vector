@@ -9,6 +9,8 @@ pub mod util;
 pub mod amqp;
 #[cfg(feature = "sinks-appsignal")]
 pub mod appsignal;
+#[cfg(feature = "sinks-aws_sqs")]
+pub mod aws;
 #[cfg(feature = "sinks-aws_cloudwatch_logs")]
 pub mod aws_cloudwatch_logs;
 #[cfg(feature = "sinks-aws_cloudwatch_metrics")]
@@ -20,8 +22,6 @@ pub mod aws_cloudwatch_metrics;
 pub mod aws_kinesis;
 #[cfg(feature = "sinks-aws_s3")]
 pub mod aws_s3;
-#[cfg(feature = "sinks-aws_sqs")]
-pub mod aws_s_s;
 #[cfg(feature = "sinks-axiom")]
 pub mod axiom;
 #[cfg(feature = "sinks-azure_blob")]
@@ -56,7 +56,7 @@ pub mod file;
 #[cfg(feature = "sinks-gcp")]
 pub mod gcp;
 #[cfg(feature = "sinks-gcp-chronicle")]
-pub mod gcp_chronicle;
+pub mod gcp_chronicle_unstructured;
 #[cfg(any(feature = "sinks-gcp-chronicle", feature = "sinks-gcp"))]
 pub mod gcs_common;
 #[cfg(any(
@@ -88,6 +88,8 @@ pub mod nats;
 pub mod new_relic;
 #[cfg(feature = "sinks-webhdfs")]
 pub mod opendal_common;
+#[cfg(feature = "sinks-opensearch")]
+pub mod opensearch;
 #[cfg(feature = "sinks-opentelemetry")]
 pub mod opentelemetry;
 #[cfg(feature = "sinks-papertrail")]
@@ -136,8 +138,6 @@ pub enum BuildError {
     UriParseError { source: ::http::uri::InvalidUri },
     #[snafu(display("HTTP request build error: {}", source))]
     HTTPRequestBuilderError { source: ::http::Error },
-    #[snafu(display("HTTP request build error: {}", source))]
-    HTTPV1RequestBuilderError { source: ::http_1::Error },
 }
 
 /// Common healthcheck errors
@@ -145,4 +145,12 @@ pub enum BuildError {
 pub enum HealthcheckError {
     #[snafu(display("Unexpected status: {}", status))]
     UnexpectedStatus { status: ::http::StatusCode },
+}
+
+impl HealthcheckError {
+    /// Builds an [`HealthcheckError::UnexpectedStatus`] from a status code.
+    #[must_use]
+    pub const fn unexpected_status(status: ::http::StatusCode) -> Self {
+        Self::UnexpectedStatus { status }
+    }
 }

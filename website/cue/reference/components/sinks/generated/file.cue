@@ -10,7 +10,7 @@ generated: components: sinks: file: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	base_dir: {
 		description: """
@@ -104,10 +104,16 @@ generated: components: sinks: file: configuration: {
 			"""
 		required: true
 		type: string: {
-			examples: ["/var/log/vector/vector-%Y-%m-%d.log", "/tmp/application-{{ application_id }}-%Y-%m-%d.log", "/tmp/vector-%Y-%m-%d.log.zst"]
+			examples: [
+				"/var/log/vector/vector-%Y-%m-%d.log",
+				"/tmp/application-{{ application_id }}-%Y-%m-%d.log",
+				"/tmp/vector-%Y-%m-%d.log.zst",
+			]
 			syntax: "template"
 		}
-		warnings: ["Rendered paths are confined to `base_dir` (derived from the literal prefix of `path` when unset). See the `base_dir` option."]
+		warnings: [
+			"Rendered paths are confined to `base_dir` (derived from the literal prefix of `path` when unset). See the `base_dir` option."
+		]
 	}
 	timezone: {
 		description: """

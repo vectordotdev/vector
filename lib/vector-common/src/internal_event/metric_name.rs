@@ -1,4 +1,4 @@
-use strum::{AsRefStr, Display, EnumIter};
+use strum::{AsRefStr, Display, EnumIter, IntoEnumIterator as _};
 
 /// Canonical list of all per-component internal metric names emitted by Vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, AsRefStr, EnumIter)]
@@ -14,6 +14,7 @@ pub enum CounterName {
     ComponentErrorsTotal,
     ComponentTimedOutEventsTotal,
     ComponentTimedOutRequestsTotal,
+    ComponentLoadShedRequestsTotal,
     BufferReceivedEventsTotal,
     BufferReceivedBytesTotal,
     BufferSentEventsTotal,
@@ -23,7 +24,6 @@ pub enum CounterName {
     BufferErrorsTotal,
     // Internal events from src/internal_events/
     AggregateEventsRecordedTotal,
-    AggregateFailedUpdates,
     AggregateFailedUpdatesTotal,
     AggregateFlushesTotal,
     ApiStartedTotal,
@@ -81,6 +81,7 @@ pub enum CounterName {
     StoppedTotal,
     TagCardinalityUntrackedEventsTotal,
     TagValueLimitExceededTotal,
+    TopologyDiskBufferLifecycleEventsTotal,
     ValueLimitReachedTotal,
     WebsocketBytesSentTotal,
     WebsocketMessagesSentTotal,
@@ -97,17 +98,15 @@ pub enum CounterName {
     SqsS3EventRecordIgnoredTotal,
     ComponentAllocatedBytesTotal,
     ComponentDeallocatedBytesTotal,
-    MemoryEnrichmentTableFailedInsertions,
     MemoryEnrichmentTableFailedInsertionsTotal,
-    MemoryEnrichmentTableFailedReads,
     MemoryEnrichmentTableFailedReadsTotal,
     MemoryEnrichmentTableFlushesTotal,
     MemoryEnrichmentTableInsertionsTotal,
     MemoryEnrichmentTableReadsTotal,
     MemoryEnrichmentTableRemovedTotal,
-    MemoryEnrichmentTableTtlExpirations,
     MemoryEnrichmentTableTtlExpirationsTotal,
     ComponentCpuUsageNsTotal,
+    DatadogLogsEventsTruncatedTotal,
     DatadogLogsReservedAttributeConflictsTotal,
     // Data-plane counter names emitted by the `host_metrics` source.
     CpuSecondsTotal,
@@ -128,7 +127,6 @@ pub enum CounterName {
     NetworkTransmitPacketsDropTotal,
     NetworkTransmitPacketsTotal,
     NetworkTransmitErrsTotal,
-    ProcessRuntime,
     ProcessRuntimeTotal,
 }
 
@@ -203,22 +201,18 @@ impl HistogramName {
 #[strum(serialize_all = "snake_case")]
 pub enum GaugeName {
     ComponentLatencyMeanSeconds,
+    ComponentRequestActive,
+    ComponentRequestConcurrencyLimit,
     SourceBufferMaxSizeEvents,
     SourceBufferMaxSizeBytes,
-    SourceBufferMaxEventSize,
-    SourceBufferMaxByteSize,
     SourceBufferUtilizationLevel,
     SourceBufferUtilizationMean,
     TransformBufferMaxSizeEvents,
     TransformBufferMaxSizeBytes,
-    TransformBufferMaxEventSize,
-    TransformBufferMaxByteSize,
     TransformBufferUtilizationLevel,
     TransformBufferUtilizationMean,
     BufferMaxSizeEvents,
-    BufferMaxEventSize,
     BufferMaxSizeBytes,
-    BufferMaxByteSize,
     BufferSizeEvents,
     BufferSizeBytes,
     Utilization,
@@ -238,6 +232,7 @@ pub enum GaugeName {
     MemoryEnrichmentTableByteSize,
     TagCardinalityTrackedKeys,
     SecurityConfinementDisabled,
+    PrometheusKubernetesServiceDiscoveryTargetsDiscovered,
     // Data-plane gauge names emitted by the `host_metrics` source.
     Load1,
     Load5,
@@ -290,22 +285,18 @@ impl GaugeName {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ComponentLatencyMeanSeconds => "component_latency_mean_seconds",
+            Self::ComponentRequestActive => "component_request_active",
+            Self::ComponentRequestConcurrencyLimit => "component_request_concurrency_limit",
             Self::SourceBufferMaxSizeEvents => "source_buffer_max_size_events",
             Self::SourceBufferMaxSizeBytes => "source_buffer_max_size_bytes",
-            Self::SourceBufferMaxEventSize => "source_buffer_max_event_size",
-            Self::SourceBufferMaxByteSize => "source_buffer_max_byte_size",
             Self::SourceBufferUtilizationLevel => "source_buffer_utilization_level",
             Self::SourceBufferUtilizationMean => "source_buffer_utilization_mean",
             Self::TransformBufferMaxSizeEvents => "transform_buffer_max_size_events",
             Self::TransformBufferMaxSizeBytes => "transform_buffer_max_size_bytes",
-            Self::TransformBufferMaxEventSize => "transform_buffer_max_event_size",
-            Self::TransformBufferMaxByteSize => "transform_buffer_max_byte_size",
             Self::TransformBufferUtilizationLevel => "transform_buffer_utilization_level",
             Self::TransformBufferUtilizationMean => "transform_buffer_utilization_mean",
             Self::BufferMaxSizeEvents => "buffer_max_size_events",
-            Self::BufferMaxEventSize => "buffer_max_event_size",
             Self::BufferMaxSizeBytes => "buffer_max_size_bytes",
-            Self::BufferMaxByteSize => "buffer_max_byte_size",
             Self::BufferSizeEvents => "buffer_size_events",
             Self::BufferSizeBytes => "buffer_size_bytes",
             Self::Utilization => "utilization",
@@ -325,6 +316,9 @@ impl GaugeName {
             Self::MemoryEnrichmentTableByteSize => "memory_enrichment_table_byte_size",
             Self::TagCardinalityTrackedKeys => "tag_cardinality_tracked_keys",
             Self::SecurityConfinementDisabled => "security_confinement_disabled",
+            Self::PrometheusKubernetesServiceDiscoveryTargetsDiscovered => {
+                "prometheus_kubernetes_service_discovery_targets_discovered"
+            }
             Self::Load1 => "load1",
             Self::Load5 => "load5",
             Self::Load15 => "load15",
@@ -388,6 +382,7 @@ impl CounterName {
             Self::ComponentErrorsTotal => "component_errors_total",
             Self::ComponentTimedOutEventsTotal => "component_timed_out_events_total",
             Self::ComponentTimedOutRequestsTotal => "component_timed_out_requests_total",
+            Self::ComponentLoadShedRequestsTotal => "component_load_shed_requests_total",
             Self::BufferReceivedEventsTotal => "buffer_received_events_total",
             Self::BufferReceivedBytesTotal => "buffer_received_bytes_total",
             Self::BufferSentEventsTotal => "buffer_sent_events_total",
@@ -396,7 +391,6 @@ impl CounterName {
             Self::BufferDiscardedBytesTotal => "buffer_discarded_bytes_total",
             Self::BufferErrorsTotal => "buffer_errors_total",
             Self::AggregateEventsRecordedTotal => "aggregate_events_recorded_total",
-            Self::AggregateFailedUpdates => "aggregate_failed_updates",
             Self::AggregateFailedUpdatesTotal => "aggregate_failed_updates_total",
             Self::AggregateFlushesTotal => "aggregate_flushes_total",
             Self::ApiStartedTotal => "api_started_total",
@@ -458,6 +452,9 @@ impl CounterName {
             Self::StoppedTotal => "stopped_total",
             Self::TagCardinalityUntrackedEventsTotal => "tag_cardinality_untracked_events_total",
             Self::TagValueLimitExceededTotal => "tag_value_limit_exceeded_total",
+            Self::TopologyDiskBufferLifecycleEventsTotal => {
+                "topology_disk_buffer_lifecycle_events_total"
+            }
             Self::ValueLimitReachedTotal => "value_limit_reached_total",
             Self::WebsocketBytesSentTotal => "websocket_bytes_sent_total",
             Self::WebsocketMessagesSentTotal => "websocket_messages_sent_total",
@@ -476,13 +473,9 @@ impl CounterName {
             Self::SqsS3EventRecordIgnoredTotal => "sqs_s3_event_record_ignored_total",
             Self::ComponentAllocatedBytesTotal => "component_allocated_bytes_total",
             Self::ComponentDeallocatedBytesTotal => "component_deallocated_bytes_total",
-            Self::MemoryEnrichmentTableFailedInsertions => {
-                "memory_enrichment_table_failed_insertions"
-            }
             Self::MemoryEnrichmentTableFailedInsertionsTotal => {
                 "memory_enrichment_table_failed_insertions_total"
             }
-            Self::MemoryEnrichmentTableFailedReads => "memory_enrichment_table_failed_reads",
             Self::MemoryEnrichmentTableFailedReadsTotal => {
                 "memory_enrichment_table_failed_reads_total"
             }
@@ -492,11 +485,11 @@ impl CounterName {
             }
             Self::MemoryEnrichmentTableReadsTotal => "memory_enrichment_table_reads_total",
             Self::MemoryEnrichmentTableRemovedTotal => "memory_enrichment_table_removed_total",
-            Self::MemoryEnrichmentTableTtlExpirations => "memory_enrichment_table_ttl_expirations",
             Self::MemoryEnrichmentTableTtlExpirationsTotal => {
                 "memory_enrichment_table_ttl_expirations_total"
             }
             Self::ComponentCpuUsageNsTotal => "component_cpu_usage_ns_total",
+            Self::DatadogLogsEventsTruncatedTotal => "datadog_logs_events_truncated_total",
             Self::DatadogLogsReservedAttributeConflictsTotal => {
                 "datadog_logs_reserved_attribute_conflicts_total"
             }
@@ -518,43 +511,40 @@ impl CounterName {
             Self::NetworkTransmitPacketsDropTotal => "network_transmit_packets_drop_total",
             Self::NetworkTransmitPacketsTotal => "network_transmit_packets_total",
             Self::NetworkTransmitErrsTotal => "network_transmit_errs_total",
-            Self::ProcessRuntime => "process_runtime",
             Self::ProcessRuntimeTotal => "process_runtime_total",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalMetricKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// Returns an iterator over every known Vector metric name paired with its kind.
+pub fn all_metrics() -> impl Iterator<Item = (&'static str, InternalMetricKind)> {
+    CounterName::iter()
+        .map(|n| (n.as_str(), InternalMetricKind::Counter))
+        .chain(GaugeName::iter().map(|n| (n.as_str(), InternalMetricKind::Gauge)))
+        .chain(HistogramName::iter().map(|n| (n.as_str(), InternalMetricKind::Histogram)))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use strum::IntoEnumIterator;
 
     use super::CounterName;
 
     #[test]
-    fn counters_end_in_total_except_deprecated() {
-        // Deprecated legacy aliases of `_total` successors, still emitted for
-        // backward compatibility.
-        let mut exempt = HashSet::from([
-            "memory_enrichment_table_failed_insertions",
-            "memory_enrichment_table_failed_reads",
-            "memory_enrichment_table_ttl_expirations",
-            "process_runtime",
-            "aggregate_failed_updates",
-        ]);
-
+    fn counters_end_in_total() {
         for variant in CounterName::iter() {
             let name = CounterName::as_str(variant);
-            if name.ends_with("_total") {
-                continue;
-            }
             assert!(
-                exempt.remove(name),
-                "counter `{name}` must end in `_total` or be listed as exempt"
+                name.ends_with("_total"),
+                "counter `{name}` must end in `_total`"
             );
         }
-
-        assert!(exempt.is_empty(), "exempt counters not emitted: {exempt:?}");
     }
 }

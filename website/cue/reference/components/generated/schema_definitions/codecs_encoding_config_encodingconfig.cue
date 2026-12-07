@@ -3,13 +3,13 @@ package metadata
 _schemaDefinitions: "codecs::encoding::config::EncodingConfig": object: options: {
 	avro: {
 		description:   "Apache Avro-specific encoder options."
-		relevant_when: "codec = \"avro\""
+		relevant_when: #"codec = "avro""#
 		required:      true
 		type:          _schemaDefinitions["codecs::encoding::format::avro::AvroSerializerOptions"]
 	}
 	cef: {
 		description:   "The CEF Serializer Options."
-		relevant_when: "codec = \"cef\""
+		relevant_when: #"codec = "cef""#
 		required:      true
 		type:          _schemaDefinitions["codecs::encoding::format::cef::CefSerializerOptions"]
 	}
@@ -65,11 +65,13 @@ _schemaDefinitions: "codecs::encoding::config::EncodingConfig": object: options:
 				[experimental]: https://vector.dev/highlights/2022-03-31-native-event-codecs
 				"""
 			native_json: """
-				Encodes an event in the [native JSON format][vector_native_json].
+				Encodes an event using the [ProtoJSON mapping][protojson] of Vector's
+				[native event schema][vector_native_protobuf]. Deprecated schema fields are omitted.
 
 				This codec is **[experimental][experimental]**.
 
-				[vector_native_json]: https://github.com/vectordotdev/vector/blob/master/lib/codecs/tests/data/native_encoding/schema.cue
+				[vector_native_protobuf]: https://github.com/vectordotdev/vector/blob/master/lib/vector-core/proto/event.proto
+				[protojson]: https://protobuf.dev/programming-guides/json/
 				[experimental]: https://vector.dev/highlights/2022-03-31-native-event-codecs
 				"""
 			otlp: """
@@ -113,7 +115,7 @@ _schemaDefinitions: "codecs::encoding::config::EncodingConfig": object: options:
 	}
 	csv: {
 		description:   "The CSV Serializer Options."
-		relevant_when: "codec = \"csv\""
+		relevant_when: #"codec = "csv""#
 		required:      true
 		type:          _schemaDefinitions["codecs::encoding::format::csv::CsvSerializerOptions"]
 	}
@@ -124,13 +126,13 @@ _schemaDefinitions: "codecs::encoding::config::EncodingConfig": object: options:
 	}
 	gelf: {
 		description:   "The GELF Serializer Options."
-		relevant_when: "codec = \"gelf\""
+		relevant_when: #"codec = "gelf""#
 		required:      false
 		type:          _schemaDefinitions["codecs::encoding::format::gelf::GelfSerializerOptions"]
 	}
 	json: {
 		description:   "Options for the JsonSerializer."
-		relevant_when: "codec = \"json\""
+		relevant_when: #"codec = "json""#
 		required:      false
 		type:          _schemaDefinitions["codecs::encoding::format::json::JsonSerializerOptions"]
 	}
@@ -142,7 +144,7 @@ _schemaDefinitions: "codecs::encoding::config::EncodingConfig": object: options:
 			metric. When set to `full`, all metric tags are exposed as separate assignments.
 			When set to `auto`, tag values are encoded using their underlying shape.
 			"""
-		relevant_when: "codec = \"json\" or codec = \"text\""
+		relevant_when: #"codec = "json" or codec = "text""#
 		required:      false
 		type: string: {
 			default: "single"
@@ -168,13 +170,13 @@ _schemaDefinitions: "codecs::encoding::config::EncodingConfig": object: options:
 	}
 	protobuf: {
 		description:   "Options for the Protobuf serializer."
-		relevant_when: "codec = \"protobuf\""
+		relevant_when: #"codec = "protobuf""#
 		required:      true
 		type:          _schemaDefinitions["codecs::encoding::format::protobuf::ProtobufSerializerOptions"]
 	}
 	syslog: {
 		description:   "Options for the Syslog serializer."
-		relevant_when: "codec = \"syslog\""
+		relevant_when: #"codec = "syslog""#
 		required:      false
 		type:          _schemaDefinitions["codecs::encoding::format::syslog::SyslogSerializerOptions"]
 	}

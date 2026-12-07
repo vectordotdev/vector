@@ -10,7 +10,7 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Authentication strategies."
@@ -18,7 +18,7 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 		type: object: options: {
 			access_key_id: {
 				description:   "The AWS access key ID."
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      true
 				type: string: examples: ["AKIAIOSFODNN7EXAMPLE"]
 			}
@@ -28,13 +28,13 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 
 					[iam_role]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles.html
 					"""
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      true
 				type: string: examples: ["arn:aws:iam::123456789098:role/my_role"]
 			}
 			credentials_file: {
 				description:   "Path to the credentials file."
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      true
 				type: string: examples: ["/my/aws/credentials"]
 			}
@@ -44,13 +44,13 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 
 					[external_id]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-user_externalid.html
 					"""
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      false
 				type: string: examples: ["randomEXAMPLEidString"]
 			}
 			imds: {
 				description:   "Configuration for authenticating with AWS through IMDS."
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      false
 				type:          _schemaDefinitions["vector::aws::auth::ImdsAuthentication"]
 			}
@@ -60,16 +60,16 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 
 					Relevant when the default credentials chain or `assume_role` is used.
 					"""
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      false
 				type: uint: {
 					examples: [30]
-					unit: "seconds"
+					unit:     "seconds"
 				}
 			}
 			password: {
 				description:   "Basic authentication password."
-				relevant_when: "strategy = \"basic\""
+				relevant_when: #"strategy = "basic""#
 				required:      true
 				type: string: {}
 			}
@@ -79,10 +79,10 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 
 					Used to select AWS credentials from a provided credentials file.
 					"""
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      false
 				type: string: {
-					default: "default"
+					default:  "default"
 					examples: ["develop"]
 				}
 			}
@@ -95,13 +95,13 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 
 					[aws_region]: https://docs.aws.amazon.com/general/latest/gr/rande.html#regional-endpoints
 					"""
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      false
 				type: string: examples: ["us-west-2"]
 			}
 			secret_access_key: {
 				description:   "The AWS secret access key."
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      true
 				type: string: examples: ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]
 			}
@@ -114,7 +114,7 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 
 					[role_session_name]: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
 					"""
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      false
 				type: string: examples: ["vector-indexer-role"]
 			}
@@ -123,7 +123,7 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 					The AWS session token.
 					See [AWS temporary credentials](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_use-resources.html)
 					"""
-				relevant_when: "strategy = \"aws\""
+				relevant_when: #"strategy = "aws""#
 				required:      false
 				type: string: examples: ["AQoDYXdz...AQoDYXdz..."]
 			}
@@ -136,19 +136,19 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 					bearer: """
 						Bearer authentication.
 
-						A bearer token (OAuth2, JWT, etc) is passed as-is.
+						A bearer token (`OAuth2`, JWT, etc) is passed as-is.
 						"""
 				}
 			}
 			token: {
 				description:   "The bearer token to send."
-				relevant_when: "strategy = \"bearer\""
+				relevant_when: #"strategy = "bearer""#
 				required:      true
 				type: string: {}
 			}
 			user: {
 				description:   "Basic authentication username."
-				relevant_when: "strategy = \"basic\""
+				relevant_when: #"strategy = "basic""#
 				required:      true
 				type: string: {}
 			}
@@ -330,15 +330,15 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 						default: "adaptive"
 						enum: {
 							adaptive: """
-															Concurrency is managed by Vector's [Adaptive Request Concurrency][arc] feature.
+								Concurrency is managed by Vector's [Adaptive Request Concurrency][arc] feature.
 
-															[arc]: https://vector.dev/docs/architecture/arc/
-															"""
+								[arc]: https://vector.dev/docs/architecture/arc/
+								"""
 							none: """
-															A fixed concurrency of 1.
+								A fixed concurrency of 1.
 
-															Only one request can be outstanding at any given time.
-															"""
+								Only one request can be outstanding at any given time.
+								"""
 						}
 					}
 					uint: {}
@@ -406,15 +406,15 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 					default: "Full"
 					enum: {
 						Full: """
-															Full jitter.
+							Full jitter.
 
-															The random delay is anywhere from 0 up to the maximum current delay calculated by the backoff
-															strategy.
+							The random delay is anywhere from 0 up to the maximum current delay calculated by the backoff
+							strategy.
 
-															Incorporating full jitter into your backoff strategy can greatly reduce the likelihood
-															of creating accidental denial of service (DoS) conditions against your own systems when
-															many clients are recovering from a failure state.
-															"""
+							Incorporating full jitter into your backoff strategy can greatly reduce the likelihood
+							of creating accidental denial of service (`DoS`) conditions against your own systems when
+							many clients are recovering from a failure state.
+							"""
 						None: "No jitter."
 					}
 				}
@@ -464,7 +464,7 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 		required: false
 		type: string: {
 			examples: ["my-domain"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {
