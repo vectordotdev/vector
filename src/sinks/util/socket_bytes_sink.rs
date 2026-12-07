@@ -310,7 +310,7 @@ pub(crate) async fn run_stream_sink<S, T, C, F, E>(
             tokio::select! {
                 sink = connect() => connection = Some((sink, open_connection_gauge())),
                 () = &mut detached => {
-                    discard_detached(&mut input, &mut pending_batch).await;
+                    discard_detached(&mut input, &pending_batch).await;
                     break;
                 }
             }
@@ -331,7 +331,7 @@ pub(crate) async fn run_stream_sink<S, T, C, F, E>(
                     tokio::select! {
                         () = sleep(add_full_jitter(delay)) => {}
                         () = &mut detached => {
-                            discard_detached(&mut input, &mut pending_batch).await;
+                            discard_detached(&mut input, &pending_batch).await;
                             break;
                         }
                     }
@@ -357,27 +357,34 @@ async fn wait_detached(input_detach: Option<Tripwire>) {
     std::future::pending::<()>().await;
 }
 
-/// Takes back the events the input still yields after it was detached, then logs the discard.
+/// Discards the events the input still yields after it was detached, then logs the discard.
 ///
 /// The detach adapter sits upstream of the conversion from event arrays to events, so the rest
 /// of an array already taken from the buffer is still yielded after detachment. Those events
-/// were neither sent nor returned to the buffer. Queue them so they are marked errored with the
-/// rest of the batch, since dropping them without a status would report them as delivered. Once
-/// that rest is used up, the detached input ends, so this does not wait.
-async fn discard_detached<S>(input: &mut S, pending_batch: &mut PendingBatch)
+/// were neither sent nor returned to the buffer, and dropping them without a status would report
+/// them as delivered. Mark each one errored and release it immediately rather than queueing it,
+/// so a large array does not keep its encoded payloads in memory. The queued batch is marked
+/// errored when it is dropped. Once the rest of the array is used up, the detached input ends,
+/// so this does not wait.
+async fn discard_detached<S>(input: &mut S, pending_batch: &PendingBatch)
 where
     S: FusedStream<Item = EncodedEvent<Bytes>> + Unpin,
 {
-    poll_fn(|cx| {
+    let drained = poll_fn(|cx| {
+        let mut drained = 0;
         while let Poll::Ready(Some(item)) = Pin::new(&mut *input).poll_next(cx) {
-            pending_batch.push(item);
+            item.finalizers.update_status(EventStatus::Errored);
+            drained += 1;
         }
-        Poll::Ready(())
+        Poll::Ready(drained)
     })
     .await;
+    if drained > 0 {
+        emit(SocketStreamEventsDiscarded { count: drained });
+    }
     debug!(
         message = "Input detached while retrying, discarding queued events.",
-        count = pending_batch.len(),
+        count = pending_batch.len() + drained,
     );
 }
 

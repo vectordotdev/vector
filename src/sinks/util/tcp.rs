@@ -539,6 +539,7 @@ mod test {
     #[tokio::test]
     async fn detaching_errors_the_unsent_rest_of_an_event_array() {
         trace_init();
+        Controller::get().unwrap().reset();
 
         let (_guard, addr) = next_addr();
         let listener = TcpListener::bind(addr).await.unwrap();
@@ -579,6 +580,8 @@ mod test {
         assert_eq!(sent_status.await, BatchStatus::Errored);
         // Dropping the event without a status would report it as delivered.
         assert_eq!(unsent_status.await, BatchStatus::Errored);
+        // One event was queued in the batch and one was drained from the input.
+        assert_eq!(counter_value("component_discarded_events_total"), 2.0);
     }
 
     #[tokio::test]
