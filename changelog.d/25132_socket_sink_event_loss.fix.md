@@ -13,4 +13,11 @@ unreachable. Reconnect attempts use exponential backoff with full jitter (capped
 socket is opened lazily only when there is data to send, and events still buffered when a sink task
 is cancelled or reloaded are marked as errored so acknowledgements reflect undelivered events.
 
+A send failure that is retried is reported as a component error but no longer counted in
+`component_discarded_events_total`; events are counted as discarded only if the sink stops before
+delivering them. If the sink's input is detached (for example during a configuration reload) while it
+is waiting to retry, it stops retrying instead of blocking the reload. TCP peers that shut down only
+their write half right after accepting the connection keep receiving events instead of triggering a
+reconnect loop.
+
 authors: simdugas

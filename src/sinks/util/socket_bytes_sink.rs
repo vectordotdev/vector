@@ -1,15 +1,17 @@
 use std::{
     fmt,
+    future::Future,
     io::Error as IoError,
     marker::Unpin,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use bytes::Bytes;
-use futures::Sink;
+use futures::{Sink, SinkExt, Stream, StreamExt, future::poll_fn, stream::Peekable};
 use pin_project::{pin_project, pinned_drop};
-use tokio::io::AsyncWrite;
+use tokio::{io::AsyncWrite, time::sleep};
 use tokio_util::codec::{BytesCodec, FramedWrite};
 use vector_lib::{
     finalization::{EventFinalizers, EventStatus},
@@ -18,7 +20,13 @@ use vector_lib::{
 };
 
 use super::EncodedEvent;
-use crate::internal_events::{SocketBytesSent, SocketEventsSent, SocketMode};
+use crate::{
+    common::backoff::ExponentialBackoff,
+    internal_events::{
+        ConnectionOpen, OpenGauge, OpenToken, SocketBytesSent, SocketEventsSent, SocketMode,
+        SocketStreamEventsDiscarded,
+    },
+};
 
 pub(crate) const MAX_PENDING_ITEMS: usize = 1_000;
 
@@ -67,7 +75,7 @@ pub(crate) fn is_peer_shutdown_error(error: &IoError) -> bool {
 /// calls to `FramedWrite`, but in addition:
 /// - Call `shutdown_check` at the start of each buffered batch (on `poll_ready` when the
 ///   pending count is zero) and on each `poll_flush`, so we can stop sending if the other side
-///   disconnected.
+///   disconnected. See [`BytesSink::check_peer`] for how end-of-stream is interpreted.
 /// - Flush all data on each `poll_ready` if total number of events in queue more than some limit.
 /// - Count event size on each `start_send`.
 /// - Ack all sent events on successful `poll_flush` and `poll_close` or on `Drop`.
@@ -80,6 +88,10 @@ where
     inner: FramedWrite<T, BytesCodec>,
     shutdown_check: Box<dyn Fn(&mut T) -> ShutdownCheck + Send>,
     state: State,
+    /// Whether any event has been flushed on this connection.
+    flushed: bool,
+    /// Whether the peer is known to have shut down only its write half.
+    peer_write_closed: bool,
 }
 
 impl<T> BytesSink<T>
@@ -101,6 +113,32 @@ where
                 socket_mode,
                 finalizers: Vec::new(),
             },
+            flushed: false,
+            peer_write_closed: false,
+        }
+    }
+
+    /// Runs `shutdown_check`, returning the reason if the peer has closed the connection.
+    ///
+    /// End-of-stream on the read side is ambiguous: the peer either closed the connection or
+    /// only shut down its write half and is still reading. EOF observed before anything was
+    /// flushed on this connection is treated as a half-close, since a collector that never
+    /// writes may shut down its write half right after accepting, and the sink keeps writing.
+    /// EOF observed after data was flushed is treated as the peer closing an established (for
+    /// example idle) connection, so the caller reconnects instead of writing into a socket that
+    /// would only answer with a reset.
+    fn check_peer(self: Pin<&mut Self>) -> Result<Option<&'static str>, IoError> {
+        let this = self.project();
+        match (this.shutdown_check)(this.inner.get_mut().get_mut()) {
+            ShutdownCheck::Error(error) => Err(error),
+            ShutdownCheck::Close(_) if *this.peer_write_closed => Ok(None),
+            ShutdownCheck::Close(_) if !*this.flushed => {
+                debug!(message = "Peer shut down its write half, continuing to send.");
+                *this.peer_write_closed = true;
+                Ok(None)
+            }
+            ShutdownCheck::Close(reason) => Ok(Some(reason)),
+            ShutdownCheck::Alive => Ok(None),
         }
     }
 }
@@ -176,10 +214,206 @@ impl PendingBatch {
 
 impl Drop for PendingBatch {
     fn drop(&mut self) {
+        if self.events.is_empty() {
+            return;
+        }
+        emit(SocketStreamEventsDiscarded {
+            count: self.events.len(),
+        });
         for encoded in self.events.drain(..) {
             encoded.finalizers.update_status(EventStatus::Errored);
         }
     }
+}
+
+const SEND_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+fn fresh_send_failure_backoff() -> ExponentialBackoff {
+    ExponentialBackoff::default().max_delay(SEND_FAILURE_MAX_BACKOFF)
+}
+
+fn add_full_jitter(d: Duration) -> Duration {
+    let max_millis = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    if max_millis == 0 {
+        return Duration::ZERO;
+    }
+
+    let jitter_millis = (rand::random::<u64>() % max_millis) + 1;
+    Duration::from_millis(jitter_millis)
+}
+
+fn emit_connection_open(count: usize) {
+    emit(ConnectionOpen { count });
+}
+
+type Connection<T> = (BytesSink<T>, OpenToken<fn(usize)>);
+
+/// Drives a connection-oriented socket sink until its input ends.
+///
+/// Encoded events are collected into a bounded [`PendingBatch`] and written over a connection
+/// that is opened lazily, only once there is something to send. Events are marked delivered
+/// only after the chunk containing them has been flushed. On a send failure the connection is
+/// dropped and the unflushed events are resent on a new connection after a jittered backoff,
+/// giving at-least-once delivery.
+///
+/// `connect` must establish a connection, retrying internally until it succeeds. `on_error` is
+/// called for every send or close failure; events are not counted as discarded at that point
+/// because they remain queued for retry.
+///
+/// If the input ends while the sink is waiting to retry, the sink stops and the queued events
+/// are marked errored rather than retried against a destination that may no longer be
+/// configured (for example when the topology detaches the sink's input during a reload). The
+/// end of the input is only observable while no further event is waiting on it, so a sink whose
+/// input still has events queued keeps retrying.
+pub(crate) async fn run_stream_sink<S, T, C, F, E>(input: S, mut connect: C, mut on_error: E)
+where
+    S: Stream<Item = EncodedEvent<Bytes>> + Unpin,
+    T: AsyncWrite + Unpin,
+    C: FnMut() -> F,
+    F: Future<Output = BytesSink<T>>,
+    E: FnMut(&IoError),
+{
+    let mut input = input.peekable();
+    let mut input_ended = false;
+    let mut pending_batch = PendingBatch::new();
+    let mut connection: Option<Connection<T>> = None;
+    let mut send_failure_backoff = fresh_send_failure_backoff();
+    let mut flush_chunk = MAX_PENDING_ITEMS;
+
+    loop {
+        if pending_batch.is_empty() {
+            input_ended = fill_batch(&mut input, &mut pending_batch).await;
+
+            if pending_batch.is_empty() {
+                if let Some((mut sink, _open_token)) = connection.take()
+                    && let Err(error) = sink.close().await
+                {
+                    on_error(&error);
+                }
+                break;
+            }
+        }
+
+        if connection.is_none() {
+            let sink = connect().await;
+            connection = Some((sink, open_connection_gauge()));
+        }
+        let (sink, _open_token) = connection
+            .as_mut()
+            .expect("connection should be initialized before send");
+
+        match send_pending(sink, &mut pending_batch, &mut flush_chunk).await {
+            Ok(()) => send_failure_backoff.reset(),
+            Err(error) => {
+                on_error(&error);
+                if let Some((mut sink, _open_token)) = connection.take() {
+                    _ = sink.close().await;
+                }
+
+                let reconnect = async {
+                    if let Some(delay) = send_failure_backoff.next() {
+                        sleep(add_full_jitter(delay)).await;
+                    }
+                    let sink = connect().await;
+                    (sink, open_connection_gauge())
+                };
+                if input_ended {
+                    connection = Some(reconnect.await);
+                } else {
+                    tokio::select! {
+                        reconnected = reconnect => connection = Some(reconnected),
+                        () = input_end(&mut input) => {
+                            debug!(
+                                message = "Input ended while retrying, discarding queued events.",
+                                count = pending_batch.len(),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn open_connection_gauge() -> OpenToken<fn(usize)> {
+    OpenGauge::new().open(emit_connection_open as fn(usize))
+}
+
+/// Collects ready events into `batch` until it is full or the input has nothing ready.
+///
+/// Waits for at least one event unless the input has ended. Returns whether the input is known
+/// to have ended, so that a batch collected from an input that already finished is still
+/// retried rather than mistaken for a detachment.
+async fn fill_batch<S>(input: &mut Peekable<S>, batch: &mut PendingBatch) -> bool
+where
+    S: Stream<Item = EncodedEvent<Bytes>> + Unpin,
+{
+    poll_fn(|cx| {
+        let mut input = Pin::new(&mut *input);
+        loop {
+            if batch.is_full() {
+                // Check, without waiting, whether the input has already finished.
+                return Poll::Ready(matches!(input.as_mut().poll_peek(cx), Poll::Ready(None)));
+            }
+            match input.as_mut().poll_next(cx) {
+                Poll::Ready(Some(item)) => batch.push(item),
+                Poll::Ready(None) => return Poll::Ready(true),
+                Poll::Pending if batch.is_empty() => return Poll::Pending,
+                Poll::Pending => return Poll::Ready(false),
+            }
+        }
+    })
+    .await
+}
+
+/// Resolves once the input has ended; never resolves while an event is waiting on it.
+async fn input_end<S: Stream + Unpin>(input: &mut Peekable<S>) {
+    if Pin::new(input).peek().await.is_some() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Writes the pending batch in chunks, retiring each chunk as soon as it has been flushed.
+///
+/// A peer that closes the connection at a fixed record or byte boundary would otherwise make
+/// every reconnect restart from the first event, resending the same prefix forever without the
+/// suffix ever being attempted. The chunk size halves after a failure so a peer limit smaller
+/// than the current chunk converges on a size that fits, and doubles back after each success so
+/// a transient failure does not permanently cap throughput.
+async fn send_pending<T>(
+    sink: &mut BytesSink<T>,
+    batch: &mut PendingBatch,
+    flush_chunk: &mut usize,
+) -> Result<(), IoError>
+where
+    T: AsyncWrite + Unpin,
+{
+    while !batch.is_empty() {
+        let chunk_len = (*flush_chunk).min(batch.len());
+        let result = async {
+            for encoded in batch.head(chunk_len) {
+                // The wire copy carries no finalizers: `PendingBatch` owns them until flushed.
+                sink.feed(EncodedEvent {
+                    item: encoded.item.clone(),
+                    finalizers: EventFinalizers::default(),
+                    byte_size: encoded.byte_size,
+                    json_byte_size: encoded.json_byte_size,
+                })
+                .await?;
+            }
+            sink.flush().await
+        }
+        .await;
+
+        if let Err(error) = result {
+            *flush_chunk = (chunk_len / 2).max(1);
+            return Err(error);
+        }
+        batch.ack_delivered(chunk_len);
+        *flush_chunk = flush_chunk.saturating_mul(2).min(MAX_PENDING_ITEMS);
+    }
+    Ok(())
 }
 
 impl State {
@@ -228,15 +462,7 @@ where
         if self.as_mut().project().state.events_total == 0 {
             // Detect peer shutdown before accepting the first item in a new batch so we avoid
             // queuing fresh data while the peer is already gone.
-            let close_reason = {
-                let pinned = self.as_mut().project();
-                match (pinned.shutdown_check)(pinned.inner.get_mut().get_mut()) {
-                    ShutdownCheck::Error(error) => return Poll::Ready(Err(error)),
-                    ShutdownCheck::Close(reason) => Some(reason),
-                    ShutdownCheck::Alive => None,
-                }
-            };
-            if let Some(reason) = close_reason {
+            if let Some(reason) = self.as_mut().check_peer()? {
                 // Close the transport only; do not use `BytesSink::poll_close`, which acks
                 // `Dropped` and would finalize in-flight events while the TCP sink may reconnect
                 // and retry.
@@ -276,27 +502,26 @@ where
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let pinned = self.as_mut().project();
-        match (pinned.shutdown_check)(pinned.inner.get_mut().get_mut()) {
-            ShutdownCheck::Error(error) => return Poll::Ready(Err(error)),
-            ShutdownCheck::Close(reason) => {
-                let inner = self.as_mut().project().inner;
-                if let Err(error) = ready!(<FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_close(
-                    inner, cx
-                )) {
-                    return Poll::Ready(Err(error));
-                }
-                self.as_mut().get_mut().state.ack(EventStatus::Errored);
-                return Poll::Ready(Err(peer_shutdown_io_error(reason)));
+        if let Some(reason) = self.as_mut().check_peer()? {
+            let inner = self.as_mut().project().inner;
+            if let Err(error) = ready!(<FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_close(
+                inner, cx
+            )) {
+                return Poll::Ready(Err(error));
             }
-            ShutdownCheck::Alive => {}
+            self.as_mut().get_mut().state.ack(EventStatus::Errored);
+            return Poll::Ready(Err(peer_shutdown_io_error(reason)));
         }
 
         let inner = self.as_mut().project().inner;
         let result = ready!(<FramedWrite<T, BytesCodec> as Sink<Bytes>>::poll_flush(
             inner, cx
         ));
-        self.as_mut().get_mut().state.ack(match result {
+        let this = self.as_mut().get_mut();
+        if result.is_ok() && this.state.events_total > 0 {
+            this.flushed = true;
+        }
+        this.state.ack(match result {
             Ok(()) => EventStatus::Delivered,
             Err(_) => EventStatus::Errored,
         });
@@ -322,15 +547,16 @@ mod tests {
     use vector_lib::json_size::JsonSize;
 
     use super::{
-        MAX_PENDING_BYTES, MAX_PENDING_ITEMS, PendingBatch, is_peer_shutdown_error,
-        peer_shutdown_io_error,
+        MAX_PENDING_BYTES, MAX_PENDING_ITEMS, PendingBatch, add_full_jitter,
+        is_peer_shutdown_error, peer_shutdown_io_error,
     };
-    use crate::sinks::util::EncodedEvent;
+    use crate::{common::backoff::ExponentialBackoff, sinks::util::EncodedEvent};
+    use std::time::Duration;
 
     fn encoded(len: usize) -> EncodedEvent<Bytes> {
         EncodedEvent {
             item: Bytes::from(vec![b'x'; len]),
-            finalizers: Default::default(),
+            finalizers: super::EventFinalizers::default(),
             byte_size: len,
             json_byte_size: JsonSize::zero(),
         }
@@ -412,6 +638,20 @@ mod tests {
         assert!(!pending.is_full());
         // The unflushed event stays queued and unfinalized, ready for the next chunk.
         assert!(retained.try_recv().is_err());
+    }
+
+    #[test]
+    fn send_failure_jitter_stays_bounded() {
+        let max = Duration::from_millis(500);
+        let mut backoff = ExponentialBackoff::from_millis(2)
+            .factor(250)
+            .max_delay(max);
+
+        for _ in 0..32 {
+            let delay = add_full_jitter(backoff.next().unwrap());
+            assert!(delay > Duration::ZERO);
+            assert!(delay <= max);
+        }
     }
 
     #[test]

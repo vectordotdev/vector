@@ -3,14 +3,12 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
     path::PathBuf,
     pin::Pin,
-    task::Poll,
-    time::Duration,
 };
 use vector_lib::internal_event::{emit, register};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures::{SinkExt, Stream, StreamExt, future::poll_fn, stream::BoxStream};
+use futures::{StreamExt, stream::BoxStream};
 use snafu::{ResultExt, Snafu};
 use tokio::{
     io::AsyncWriteExt,
@@ -31,22 +29,18 @@ use crate::{
     common::backoff::ExponentialBackoff,
     event::{Event, Finalizable},
     internal_events::{
-        ConnectionOpen, OpenGauge, OpenToken, SocketMode, UnixSocketConnectionEstablished,
-        UnixSocketOutgoingConnectionError, UnixSocketSendError,
+        SocketMode, SocketStreamSendError, UnixSocketConnectionEstablished,
+        UnixSocketOutgoingConnectionError,
     },
     sinks::{
         Healthcheck, VectorSink,
         util::{
             EncodedEvent, StreamSink,
             service::net::UnixMode,
-            socket_bytes_sink::{BytesSink, MAX_PENDING_ITEMS, PendingBatch, ShutdownCheck},
+            socket_bytes_sink::{BytesSink, ShutdownCheck, run_stream_sink},
         },
     },
 };
-
-fn emit_unix_stream_connection_open(count: usize) {
-    emit(ConnectionOpen { count });
-}
 
 #[derive(Debug, Snafu)]
 pub enum UnixError {
@@ -197,8 +191,6 @@ impl<E> UnixSink<E>
 where
     E: Encoder<Event, Error = vector_lib::codecs::encoding::Error> + Clone + Send + Sync,
 {
-    const SEND_FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(5);
-
     pub(crate) const fn new(
         connector: UnixConnector,
         transformer: Transformer,
@@ -211,21 +203,7 @@ where
         }
     }
 
-    fn fresh_send_failure_backoff() -> ExponentialBackoff {
-        ExponentialBackoff::default().max_delay(Self::SEND_FAILURE_MAX_BACKOFF)
-    }
-
-    fn add_full_jitter(d: Duration) -> Duration {
-        let max_millis = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        if max_millis == 0 {
-            return Duration::ZERO;
-        }
-
-        let jitter_millis = (rand::random::<u64>() % max_millis) + 1;
-        Duration::from_millis(jitter_millis)
-    }
-
-    async fn connect(&mut self) -> BytesSink<UnixStream> {
+    async fn connect(&self) -> BytesSink<UnixStream> {
         let stream = match self.connector.connect_backoff().await {
             UnixEither::Stream(stream) => stream,
             UnixEither::Datagram(_) => unreachable!("connect is only called with Stream mode"),
@@ -241,151 +219,43 @@ where
     }
 
     // Same as TcpSink, more details there.
-    async fn run_stream(mut self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
+    async fn run_stream(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let mut encoder = self.encoder.clone();
         let transformer = self.transformer.clone();
-        let mut input = input
-            .map(|mut event| {
-                let byte_size = event.size_of();
-                let json_byte_size = event.estimated_json_encoded_size_of();
+        let input = input.map(|mut event| {
+            let byte_size = event.size_of();
+            let json_byte_size = event.estimated_json_encoded_size_of();
 
-                transformer.transform(&mut event);
+            transformer.transform(&mut event);
 
-                let finalizers = event.take_finalizers();
-                let mut bytes = BytesMut::new();
+            let finalizers = event.take_finalizers();
+            let mut bytes = BytesMut::new();
 
-                // Errors are handled by `Encoder`.
-                if encoder.encode(event, &mut bytes).is_ok() {
-                    let item = bytes.freeze();
-                    EncodedEvent {
-                        item,
-                        finalizers,
-                        byte_size,
-                        json_byte_size,
-                    }
-                } else {
-                    EncodedEvent::new(Bytes::new(), 0, JsonSize::zero())
+            // Errors are handled by `Encoder`.
+            if encoder.encode(event, &mut bytes).is_ok() {
+                let item = bytes.freeze();
+                EncodedEvent {
+                    item,
+                    finalizers,
+                    byte_size,
+                    json_byte_size,
                 }
-            })
-            .peekable();
-
-        // Keep queued events in memory until a flush succeeds. If the connection fails after
-        // partially writing bytes, we resend the unflushed events on reconnect (at-least-once).
-        let mut pending_batch = PendingBatch::new();
-        let mut connection: Option<(BytesSink<UnixStream>, OpenToken<fn(usize)>)> = None;
-        let mut send_failure_backoff = Self::fresh_send_failure_backoff();
-        let mut flush_chunk = MAX_PENDING_ITEMS;
-
-        loop {
-            if pending_batch.is_empty() {
-                poll_fn(|cx| {
-                    let mut input = Pin::new(&mut input);
-                    loop {
-                        if pending_batch.is_full() {
-                            return Poll::Ready(());
-                        }
-                        match input.as_mut().poll_peek(cx) {
-                            Poll::Pending => {
-                                return if pending_batch.is_empty() {
-                                    Poll::Pending
-                                } else {
-                                    Poll::Ready(())
-                                };
-                            }
-                            Poll::Ready(None) => return Poll::Ready(()),
-                            Poll::Ready(Some(_)) => match input.as_mut().poll_next(cx) {
-                                Poll::Ready(Some(item)) => pending_batch.push(item),
-                                Poll::Ready(None) => return Poll::Ready(()),
-                                Poll::Pending => {
-                                    return if pending_batch.is_empty() {
-                                        Poll::Pending
-                                    } else {
-                                        Poll::Ready(())
-                                    };
-                                }
-                            },
-                        }
-                    }
-                })
-                .await;
-
-                if pending_batch.is_empty() {
-                    if let Some((mut sink, _open_token)) = connection.take()
-                        && let Err(error) = sink.close().await
-                    {
-                        emit(UnixSocketSendError {
-                            error: &error,
-                            path: &self.connector.path
-                        });
-                    }
-                    break;
-                }
+            } else {
+                EncodedEvent::new(Bytes::new(), 0, JsonSize::zero())
             }
+        });
 
-            if connection.is_none() {
-                let sink = self.connect().await;
-                let open_token =
-                    OpenGauge::new().open(emit_unix_stream_connection_open as fn(usize));
-                connection = Some((sink, open_token));
-            }
-
-            // Flush in chunks and retire each chunk as soon as it lands. A peer that closes the
-            // connection at a fixed record or byte boundary would otherwise make every reconnect
-            // restart from the first event, resending the same prefix forever without the suffix
-            // ever being attempted.
-            let mut send_error = None;
-            while !pending_batch.is_empty() {
-                let chunk_len = flush_chunk.min(pending_batch.len());
-                let chunk_result: io::Result<()> = async {
-                    let (sink, _open_token) = connection
-                        .as_mut()
-                        .expect("connection should be initialized before send");
-                    for enc in pending_batch.head(chunk_len) {
-                        let wire = EncodedEvent {
-                            item: enc.item.clone(),
-                            finalizers: Default::default(),
-                            byte_size: enc.byte_size,
-                            json_byte_size: enc.json_byte_size,
-                        };
-                        sink.feed(wire).await?;
-                    }
-                    sink.flush().await
-                }
-                .await;
-
-                match chunk_result {
-                    Ok(()) => {
-                        pending_batch.ack_delivered(chunk_len);
-                        // Ramp back up so a transient failure does not permanently cap throughput.
-                        flush_chunk = flush_chunk.saturating_mul(2).min(MAX_PENDING_ITEMS);
-                    }
-                    Err(error) => {
-                        // Halve the unit of work so a peer limit smaller than the current chunk
-                        // converges on a size that fits instead of failing indefinitely.
-                        flush_chunk = (chunk_len / 2).max(1);
-                        send_error = Some(error);
-                        break;
-                    }
-                }
-            }
-
-            match send_error {
-                None => send_failure_backoff.reset(),
-                Some(ref error) => {
-                    emit(UnixSocketSendError {
-                        error,
-                        path: &self.connector.path
-                    });
-                    if let Some((mut sink, _open_token)) = connection.take() {
-                        _ = sink.close().await;
-                    }
-
-                    if let Some(delay) = send_failure_backoff.next() {
-                        sleep(Self::add_full_jitter(delay)).await;
-                    }
-                }
-            }
-        }
+        run_stream_sink(
+            input,
+            || self.connect(),
+            |error| {
+                emit(SocketStreamSendError {
+                    mode: SocketMode::Unix,
+                    error,
+                });
+            },
+        )
+        .await;
 
         Ok(())
     }

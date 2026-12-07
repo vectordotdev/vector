@@ -720,6 +720,10 @@ mod test {
                                     if buf.filled().is_empty() {
                                         Poll::Ready(())
                                     } else {
+                                        #[allow(
+                                            clippy::naive_bytecount,
+                                            reason = "Test reads are small; not worth a dependency."
+                                        )]
                                         let lines =
                                             buf.filled().iter().filter(|&&b| b == b'\n').count();
                                         msg_counter1.fetch_add(lines, Ordering::SeqCst);
@@ -835,7 +839,7 @@ mod test {
                 config: UnixSinkConfig::new(out_path.clone()),
                 encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let context = SinkContext::default();
