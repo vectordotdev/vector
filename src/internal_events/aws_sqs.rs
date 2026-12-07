@@ -306,6 +306,34 @@ impl<E: std::fmt::Display> InternalEvent for SqsMessageReceiveError<'_, E> {
 
 #[cfg(feature = "sources-aws_sqs")]
 #[derive(Debug, NamedInternalEvent)]
+pub(crate) struct SqsVisibilityRenewalError<'a> {
+    pub code: &'a str,
+}
+
+#[cfg(feature = "sources-aws_sqs")]
+impl InternalEvent for SqsVisibilityRenewalError<'_> {
+    fn emit(self) {
+        error!(
+            message =
+                "Failed to renew SQS message visibility; unfinished messages may be redelivered.",
+            error = self.code,
+            error_code = "failed_renewing_sqs_visibility",
+            error_type = error_type::REQUEST_FAILED,
+            stage = error_stage::PROCESSING,
+            internal_log_rate_limit = true,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "failed_renewing_sqs_visibility",
+            "error_type" => error_type::REQUEST_FAILED,
+            "stage" => error_stage::PROCESSING,
+        )
+        .increment(1);
+    }
+}
+
+#[cfg(feature = "sources-aws_sqs")]
+#[derive(Debug, NamedInternalEvent)]
 pub(crate) struct SqsMessageDeleteError<'a, E> {
     pub error: &'a E,
 }

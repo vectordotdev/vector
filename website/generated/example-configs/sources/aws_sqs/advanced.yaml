@@ -1,6 +1,7 @@
 sources:
   my_source_id:
     type: aws_sqs
+    auto_visibility_renewal: false
     delete_message: true
     endpoint: http://127.0.0.0:5000/path/to/service
     poll_secs: 15
