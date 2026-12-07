@@ -6,8 +6,7 @@ _schemaDefinitions: "vector::sources::util::grpc::GrpcKeepaliveConfig": object: 
 			How long in-flight requests may continue after the GOAWAY before the server closes the
 			connection.
 
-			When unset, the server waits for them to finish. This setting only applies when
-			`max_connection_age_secs` is set.
+			Defaults to 30 seconds. This setting only applies when `max_connection_age_secs` is set.
 			"""
 		required: false
 		type: uint: {

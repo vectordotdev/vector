@@ -59,8 +59,7 @@ pub struct GrpcKeepaliveConfig {
     /// How long in-flight requests may continue after the GOAWAY before the server closes the
     /// connection.
     ///
-    /// When unset, the server waits for them to finish. This setting only applies when
-    /// `max_connection_age_secs` is set.
+    /// Defaults to 30 seconds. This setting only applies when `max_connection_age_secs` is set.
     #[serde(default)]
     #[configurable(metadata(docs::examples = 30))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
@@ -80,13 +79,19 @@ impl GrpcKeepaliveConfig {
 
     fn close_after(&self) -> Option<Duration> {
         let age = Duration::from_secs(self.max_connection_age_secs?);
-        let grace = Duration::from_secs(self.max_connection_age_grace_secs?);
+        let grace = Duration::from_secs(
+            self.max_connection_age_grace_secs
+                .unwrap_or(DEFAULT_MAX_CONNECTION_AGE_GRACE_SECS),
+        );
         Some(age.saturating_add(grace))
     }
 }
 
+const DEFAULT_MAX_CONNECTION_AGE_GRACE_SECS: u64 = 30;
+
 /// Closes the connection at age + grace, even if a stream such as a health `Watch` is still open
-/// after the GOAWAY.
+/// after the GOAWAY, or the client never completed the handshake (hyper sends the GOAWAY only
+/// after it).
 // ponytail: tonic's own `max_connection_age_grace` drops the connection without sending the
 // GOAWAY (grpc/grpc-rust#2905). Remove this and pass the grace to tonic once that is fixed.
 struct CloseAfterIo {
@@ -313,4 +318,21 @@ pub fn build_grpc_trace_layer(
         .on_failure(())
         .on_body_chunk(())
         .on_eos(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::GrpcKeepaliveConfig;
+
+    #[test]
+    fn close_after_defaults_grace() {
+        let age_only = GrpcKeepaliveConfig {
+            max_connection_age_secs: Some(60),
+            ..Default::default()
+        };
+        assert_eq!(age_only.close_after(), Some(Duration::from_secs(90)));
+        assert_eq!(GrpcKeepaliveConfig::default().close_after(), None);
+    }
 }

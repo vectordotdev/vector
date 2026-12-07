@@ -298,6 +298,51 @@ mod test {
     }
 
     #[tokio::test]
+    async fn max_connection_age_closes_idle_connection() {
+        use tokio::{
+            io::AsyncReadExt,
+            net::TcpStream,
+            time::{Duration, sleep, timeout},
+        };
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source_config = format!(
+            r#"
+                address = "{addr}"
+
+                [keepalive]
+                max_connection_age_secs = 1
+                max_connection_age_grace_secs = 1
+            "#
+        );
+        let source: VectorConfig = toml::from_str(&source_config).unwrap();
+
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        sleep(Duration::from_millis(1500)).await;
+
+        let mut buf = [0; 32];
+        let read = timeout(Duration::from_secs(2), async {
+            loop {
+                if stream.read(&mut buf).await.unwrap() == 0 {
+                    break 0;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
     async fn max_connection_age_grace_closes_open_stream() {
         use tokio::time::{Duration, timeout};
         use tonic::transport::Channel;
