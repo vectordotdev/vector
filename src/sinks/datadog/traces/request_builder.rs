@@ -6,6 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use datadog_proto::trace::events::encode_tracer_payload;
 use prost::Message;
 use snafu::Snafu;
 use vector_lib::{
@@ -239,14 +240,14 @@ fn encode_traces(
     let mut payload = build_empty_payload(key);
 
     for mut trace in trace_events {
-        let mut proto = encode_trace(&trace);
+        let mut encoded = encode_trace_chunk(key, &trace);
 
         loop {
-            payload.tracer_payloads.push(proto);
+            push_encoded(&mut payload, encoded);
             if payload.encoded_len() >= max_size {
                 // take it back out
-                proto = payload.tracer_payloads.pop().expect("just pushed");
-                if payload.tracer_payloads.is_empty() {
+                encoded = pop_encoded(&mut payload, key.idx);
+                if encoded_batch_is_empty(&payload, key.idx) {
                     // this individual trace is too big
                     results.push(Err((
                         RequestBuilderError::FailedToBuild {
@@ -276,6 +277,54 @@ fn encode_traces(
         std::mem::take(&mut processed),
     )));
     results
+}
+
+enum EncodedTracerPayload {
+    Legacy(dd_proto::TracerPayload),
+    Idx(dd_proto::idx::TracerPayload),
+}
+
+fn encode_trace_chunk(key: &PartitionKey, trace: &TraceEvent) -> EncodedTracerPayload {
+    if key.idx {
+        let empty = ObjectMap::new();
+        let map = trace.value().as_object().unwrap_or(&empty);
+        EncodedTracerPayload::Idx(encode_tracer_payload(map))
+    } else {
+        EncodedTracerPayload::Legacy(encode_trace(trace))
+    }
+}
+
+fn push_encoded(payload: &mut dd_proto::AgentPayload, encoded: EncodedTracerPayload) {
+    match encoded {
+        EncodedTracerPayload::Legacy(chunk) => payload.tracer_payloads.push(chunk),
+        EncodedTracerPayload::Idx(chunk) => payload.idx_tracer_payloads.push(chunk),
+    }
+}
+
+fn pop_encoded(payload: &mut dd_proto::AgentPayload, idx: bool) -> EncodedTracerPayload {
+    if idx {
+        EncodedTracerPayload::Idx(
+            payload
+                .idx_tracer_payloads
+                .pop()
+                .expect("encoded chunk was just pushed"),
+        )
+    } else {
+        EncodedTracerPayload::Legacy(
+            payload
+                .tracer_payloads
+                .pop()
+                .expect("encoded chunk was just pushed"),
+        )
+    }
+}
+
+const fn encoded_batch_is_empty(payload: &dd_proto::AgentPayload, idx: bool) -> bool {
+    if idx {
+        payload.idx_tracer_payloads.is_empty()
+    } else {
+        payload.tracer_payloads.is_empty()
+    }
 }
 
 // https://github.com/vectordotdev/vector/issues/23659
@@ -641,10 +690,99 @@ fn encode_attribute_array_value(value: &Value) -> dd_proto::AttributeArrayValue 
 #[cfg(test)]
 mod test {
     use proptest::prelude::*;
-    use vrl::event_path;
+    use prost::Message;
+    use vector_lib::event::TraceLayout;
+    use vrl::{event_path, value};
 
     use super::{PartitionKey, convert_span_link, encode_traces};
     use crate::event::{LogEvent, ObjectMap, TraceEvent, Value};
+
+    fn idx_partition_key() -> PartitionKey {
+        PartitionKey {
+            api_key: None,
+            env: None,
+            hostname: None,
+            agent_version: None,
+            target_tps: None,
+            error_tps: None,
+            idx: true,
+        }
+    }
+
+    fn native_trace(fields: Value) -> TraceEvent {
+        let mut trace = TraceEvent::default();
+        trace
+            .metadata_mut()
+            .set_trace_layout(TraceLayout::DatadogIdx);
+        *trace.value_mut() = fields;
+        trace
+    }
+
+    fn legacy_partition_key() -> PartitionKey {
+        PartitionKey {
+            api_key: Some("x".repeat(128).into()),
+            env: Some("production".into()),
+            hostname: Some("foo.bar.baz.local".into()),
+            agent_version: Some("1.2.3.4.5".into()),
+            target_tps: None,
+            error_tps: None,
+            idx: false,
+        }
+    }
+
+    fn agent_payload(bytes: &[u8]) -> super::super::dd_proto::AgentPayload {
+        super::super::dd_proto::AgentPayload::decode(bytes).unwrap()
+    }
+
+    // We only care about the size of the incoming trace, so just populate a single tag field
+    // that will be copied into the protobuf representation.
+    fn trace_with_tag_of_len(key: &PartitionKey, len: usize) -> TraceEvent {
+        let mut log = LogEvent::default();
+        log.insert(event_path!("tags", "foo"), "x".repeat(len));
+        let mut trace = TraceEvent::from(log);
+        if key.idx {
+            trace
+                .metadata_mut()
+                .set_trace_layout(TraceLayout::DatadogIdx);
+        }
+        trace
+    }
+
+    /// Encodes three traces whose middle one cannot fit in `max_size`, and checks that only it
+    /// is dropped.
+    fn assert_too_large_event_is_dropped(key: &PartitionKey, lengths: [usize; 3]) {
+        let max_size = 1024;
+        let traces = lengths
+            .into_iter()
+            .map(|len| trace_with_tag_of_len(key, len))
+            .collect();
+
+        let results = encode_traces(key, traces, max_size);
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.as_ref().map(|(_, processed)| processed.len()).ok())
+                .collect::<Vec<_>>(),
+            [Some(1), None, Some(1)]
+        );
+
+        let expected_counts = if key.idx { (0, 1) } else { (1, 0) };
+        for (encoded, _) in results.iter().flatten() {
+            assert!(
+                encoded.len() <= max_size,
+                "encoded len {} longer than max size {max_size}",
+                encoded.len()
+            );
+            let payload = agent_payload(encoded);
+            assert_eq!(
+                (
+                    payload.tracer_payloads.len(),
+                    payload.idx_tracer_payloads.len()
+                ),
+                expected_counts
+            );
+        }
+    }
 
     proptest! {
         #[test]
@@ -654,24 +792,10 @@ mod test {
         ) {
             let max_size = 1024;
 
-            let key = PartitionKey {
-                api_key: Some("x".repeat(128).into()),
-                env: Some("production".into()),
-                hostname: Some("foo.bar.baz.local".into()),
-                agent_version: Some("1.2.3.4.5".into()),
-                target_tps: None,
-                error_tps: None,
-            };
-
-            // We only care about the size of the incoming traces, so just populate a single tag field
-            // that will be copied into the protobuf representation.
+            let key = legacy_partition_key();
             let traces = lengths
                 .into_iter()
-                .map(|n| {
-                    let mut log = LogEvent::default();
-                    log.insert(event_path!("tags", "foo"), "x".repeat(n));
-                    TraceEvent::from(log)
-                })
+                .map(|len| trace_with_tag_of_len(&key, len))
                 .collect();
 
             for result in encode_traces(&key, traces, max_size) {
@@ -690,52 +814,8 @@ mod test {
 
     #[test]
     fn handles_too_large_events() {
-        let max_size = 1024;
         // 476 is experimentally determined to be too big to fit into a <1024 byte proto
-        let lengths = [128, 476, 128];
-
-        let key = PartitionKey {
-            api_key: Some("x".repeat(128).into()),
-            env: Some("production".into()),
-            hostname: Some("foo.bar.baz.local".into()),
-            agent_version: Some("1.2.3.4.5".into()),
-            target_tps: None,
-            error_tps: None,
-        };
-
-        // We only care about the size of the incoming traces, so just populate a single tag field
-        // that will be copied into the protobuf representation.
-        let traces = lengths
-            .into_iter()
-            .map(|n| {
-                let mut log = LogEvent::default();
-                log.insert(event_path!("tags", "foo"), "x".repeat(n));
-                TraceEvent::from(log)
-            })
-            .collect();
-
-        let mut results = encode_traces(&key, traces, max_size);
-        assert_eq!(3, results.len());
-
-        match &mut results[..] {
-            [Ok(one), Err(_two), Ok(three)] => {
-                for (encoded, processed) in [one, three] {
-                    assert_eq!(1, processed.len());
-                    assert!(
-                        encoded.len() <= max_size,
-                        "encoded len {} longer than max size {max_size}",
-                        encoded.len()
-                    );
-                }
-            }
-            _ => panic!(
-                "unexpected output {:?}",
-                results
-                    .iter()
-                    .map(|r| r.as_ref().map(|(_, p)| p.len()))
-                    .collect::<Vec<_>>()
-            ),
-        }
+        assert_too_large_event_is_dropped(&legacy_partition_key(), [128, 476, 128]);
     }
 
     #[test]
@@ -745,9 +825,72 @@ mod test {
             ("trace_id_high".into(), Value::from("8000000000000000")),
             ("span_id".into(), Value::from("deadbeefcafebabe")),
         ]);
-        let encoded = convert_span_link(&link);
-        assert_eq!(encoded.trace_id, u64::MAX);
-        assert_eq!(encoded.trace_id_high, 1u64 << 63);
-        assert_eq!(encoded.span_id, 0xdead_beef_cafe_babe);
+        assert_eq!(
+            convert_span_link(&link),
+            super::dd_proto::SpanLink {
+                trace_id: u64::MAX,
+                trace_id_high: 1u64 << 63,
+                span_id: 0xdead_beef_cafe_babe,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn native_events_are_encoded_only_as_idx_payloads() {
+        use datadog_proto::trace::events::decode_tracer_payload;
+
+        let native = native_trace(value!({
+            container_id: "container",
+            origin: "lambda",
+            payload_attributes: { agent: "payload" },
+            tags: { agent: "tag", extra: "yes" },
+            trace_id: "00000000000011110000000000002222",
+            spans: [{
+                service: "svc",
+                name: "op",
+                resource: "res",
+                "type": "web",
+                span_id: "0000000000000007",
+                parent_id: "0000000000000000",
+                error: true,
+                kind: "server",
+                attributes: { flag: true },
+            }],
+        }));
+        let (bytes, processed) = encode_traces(&idx_partition_key(), vec![native], 1024 * 1024)
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(processed.len(), 1);
+        let payload = agent_payload(bytes.as_slice());
+        assert_eq!(payload.tracer_payloads.len(), 0);
+        let idx_payload = &payload.idx_tracer_payloads[0];
+        assert_eq!(idx_payload.chunks.len(), 1);
+        assert!(idx_payload.chunks[0].spans[0].error);
+        assert_eq!(
+            idx_payload.chunks[0].trace_id,
+            super::super::dd_proto::idx::join_trace_id(0x1111, 0x2222)
+        );
+        let decoded =
+            decode_tracer_payload(payload.idx_tracer_payloads.into_iter().next().unwrap()).unwrap();
+        let span = decoded[0].get("spans").unwrap().as_array().unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(span.get("error").unwrap(), &Value::from(true));
+        assert_eq!(span.get("attributes").unwrap(), &value!({ flag: true }));
+        assert_eq!(
+            decoded[0].get("trace_id").unwrap(),
+            &Value::from("00000000000011110000000000002222")
+        );
+        assert_eq!(
+            decoded[0].get("payload_attributes").unwrap(),
+            &value!({ agent: "payload", extra: "yes" })
+        );
+    }
+
+    #[test]
+    fn idx_traces_split_and_drop_when_they_exceed_the_payload_limit() {
+        assert_too_large_event_is_dropped(&idx_partition_key(), [32, 8_000, 32]);
     }
 }

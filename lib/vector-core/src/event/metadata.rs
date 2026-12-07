@@ -27,7 +27,7 @@ use crate::{
 const DATADOG_API_KEY: &str = "datadog_api_key";
 const SPLUNK_HEC_TOKEN: &str = "splunk_hec_token";
 
-/// Which legacy trace key layout an event was produced with.
+/// Which trace key layout an event was produced with.
 ///
 /// This is an internal, unstable discriminator so Vector's own transforms and
 /// sinks can dispatch on layout after `source_type` is rewritten (for example
@@ -51,6 +51,10 @@ pub enum TraceLayout {
     OtelFlattened,
     /// Raw OTLP `resourceSpans` batches from the `opentelemetry` source.
     OtlpResourceSpans,
+    /// Indexed Datadog traces kept in the idx-native layout.
+    ///
+    /// Produced by the `datadog_agent` source when `idx_traces_layout` is `native`.
+    DatadogIdx,
     /// A protobuf value that is present but not a known layout.
     ///
     /// Conversion must treat this as an error rather than falling back to shape
@@ -724,6 +728,8 @@ mod test {
             metadata.trace_layout(),
             Some(TraceLayout::OtlpResourceSpans)
         );
+        metadata.set_trace_layout(TraceLayout::DatadogIdx);
+        assert_eq!(metadata.trace_layout(), Some(TraceLayout::DatadogIdx));
     }
 
     #[test]
