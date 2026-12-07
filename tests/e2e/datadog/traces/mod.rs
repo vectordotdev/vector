@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
+    fmt::{Debug, Write as _},
     fs,
     path::Path,
 };
@@ -19,7 +19,7 @@ use super::*;
 
 mod rules;
 
-use rules::{DATADOG_MAPPING_RFC, RULES, Rule, RuleKind, expected_mapping};
+use rules::{BackedBy, RFC_BASE, RULES, Rule, Status, rfc_target};
 
 const OUTPUT: &str = "/output/datadog-traces";
 const TRACES_ENDPOINT: &str = "/api/v0.2/traces";
@@ -64,9 +64,6 @@ fn decode_payloads(response: &FakeIntakeResponseRaw) -> Result<Vec<AgentPayload>
 
 const TRACE_ID_HIGH_TAG: &str = "_dd.p.tid";
 
-/// Full 128-bit trace ID and `Span.spanID`.
-type SpanKey = (u128, u64);
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TidTag {
     Absent,
@@ -108,20 +105,174 @@ fn record(
     record
 }
 
-struct ExpectedOccurrence {
-    normalized: Vec<u8>,
-    /// Legacy pre-RFC sinks leave untagged child spans without `_dd.p.tid`.
-    /// Matched at the expected key with its high 64 bits cleared.
-    legacy_untagged: Option<Vec<u8>>,
+const TID_PATH: &str = "span.meta._dd.p.tid";
+
+/// Flattens a singleton record into `path -> value`, leaving out default scalars, so a path
+/// is present only where a record carries a value. Destructuring keeps it exhaustive: a new
+/// proto field doesn't compile until it's listed here.
+#[expect(clippy::too_many_lines, reason = "one line per proto field")]
+fn flatten(record: &AgentPayload) -> BTreeMap<String, String> {
+    fn scalar<T: Debug + Default + PartialEq>(
+        out: &mut BTreeMap<String, String>,
+        path: &str,
+        value: &T,
+    ) {
+        if *value != T::default() {
+            out.insert(path.into(), format!("{value:?}"));
+        }
+    }
+    fn entries<V: Debug>(
+        out: &mut BTreeMap<String, String>,
+        path: &str,
+        map: &BTreeMap<String, V>,
+    ) {
+        for (key, value) in map {
+            out.insert(format!("{path}.{key}"), format!("{value:?}"));
+        }
+    }
+
+    let AgentPayload {
+        host_name,
+        env,
+        tracer_payloads,
+        tags,
+        agent_version,
+        target_tps,
+        error_tps,
+        rare_sampler_enabled,
+        idx_tracer_payloads,
+    } = record;
+    let [
+        TracerPayload {
+            container_id,
+            language_name,
+            language_version,
+            tracer_version,
+            runtime_id,
+            chunks,
+            tags: tracer_tags,
+            env: tracer_env,
+            hostname,
+            app_version,
+            container_debug,
+        },
+    ] = tracer_payloads.as_slice()
+    else {
+        panic!("not a singleton record")
+    };
+    let [
+        TraceChunk {
+            priority,
+            origin,
+            spans,
+            tags: chunk_tags,
+            dropped_trace,
+        },
+    ] = chunks.as_slice()
+    else {
+        panic!("not a singleton record")
+    };
+    let [
+        Span {
+            service,
+            name,
+            resource,
+            trace_id,
+            span_id,
+            parent_id,
+            start,
+            duration,
+            error,
+            meta,
+            metrics,
+            r#type,
+            meta_struct,
+            span_links,
+            span_events,
+        },
+    ] = spans.as_slice()
+    else {
+        panic!("not a singleton record")
+    };
+
+    let mut out = BTreeMap::new();
+    scalar(&mut out, "payload.host_name", host_name);
+    scalar(&mut out, "payload.env", env);
+    entries(&mut out, "payload.tags", tags);
+    scalar(&mut out, "payload.agent_version", agent_version);
+    scalar(&mut out, "payload.target_tps", target_tps);
+    scalar(&mut out, "payload.error_tps", error_tps);
+    scalar(
+        &mut out,
+        "payload.rare_sampler_enabled",
+        rare_sampler_enabled,
+    );
+    scalar(&mut out, "payload.idx_tracer_payloads", idx_tracer_payloads);
+    scalar(&mut out, "tracer.container_id", container_id);
+    scalar(&mut out, "tracer.language_name", language_name);
+    scalar(&mut out, "tracer.language_version", language_version);
+    scalar(&mut out, "tracer.tracer_version", tracer_version);
+    scalar(&mut out, "tracer.runtime_id", runtime_id);
+    entries(&mut out, "tracer.tags", tracer_tags);
+    scalar(&mut out, "tracer.env", tracer_env);
+    scalar(&mut out, "tracer.hostname", hostname);
+    scalar(&mut out, "tracer.app_version", app_version);
+    scalar(&mut out, "tracer.container_debug", container_debug);
+    scalar(&mut out, "chunk.priority", priority);
+    scalar(&mut out, "chunk.origin", origin);
+    entries(&mut out, "chunk.tags", chunk_tags);
+    scalar(&mut out, "chunk.dropped_trace", dropped_trace);
+    scalar(&mut out, "span.service", service);
+    scalar(&mut out, "span.name", name);
+    scalar(&mut out, "span.resource", resource);
+    scalar(&mut out, "span.trace_id", trace_id);
+    scalar(&mut out, "span.span_id", span_id);
+    scalar(&mut out, "span.parent_id", parent_id);
+    scalar(&mut out, "span.start", start);
+    scalar(&mut out, "span.duration", duration);
+    scalar(&mut out, "span.error", error);
+    entries(&mut out, "span.meta", meta);
+    entries(&mut out, "span.metrics", metrics);
+    scalar(&mut out, "span.type", r#type);
+    entries(&mut out, "span.meta_struct", meta_struct);
+    scalar(&mut out, "span.span_links", span_links);
+    scalar(&mut out, "span.span_events", span_events);
+    out
 }
 
-/// Expected records, resolving chunk-scoped 128-bit trace IDs and canonicalizing
-/// `_dd.p.tid` per RFC 25329 before `expected_mapping`.
-fn input_records(
-    payloads: &[AgentPayload],
-    skip: Option<&str>,
-) -> BTreeMap<SpanKey, Vec<ExpectedOccurrence>> {
-    let mut records: BTreeMap<SpanKey, Vec<ExpectedOccurrence>> = BTreeMap::new();
+/// An RFC model record, plus what the model knows about it to narrow difference paths.
+struct Expected {
+    record: AgentPayload,
+    /// `_dd.p.tid` copied from a tagged sibling in the chunk.
+    inherited_tid: bool,
+    /// Input `meta` values of keys also in `metrics`.
+    collisions: BTreeMap<String, String>,
+    /// Paths the input or expected record carries a value on.
+    touched: BTreeSet<String>,
+}
+
+/// Narrows a differing path to the `[...]` form a rule in `rules.toml` owns.
+fn qualify(path: &str, expected: &Expected, actual: &BTreeMap<String, String>) -> String {
+    if path == TID_PATH && expected.inherited_tid && !actual.contains_key(path) {
+        return format!("{path}[not inherited]");
+    }
+    if let Some(key) = path.strip_prefix("span.meta.")
+        && let Some(input) = expected.collisions.get(key)
+        && actual.get(path) == Some(&format!("{input:?}"))
+    {
+        return format!("span.meta[kept with span.metrics].{key}");
+    }
+    path.to_string()
+}
+
+/// Full 64-bit `Span.traceID` and `Span.spanID`. The high bits are `_dd.p.tid`, which is
+/// compared as a field so a missing tag is attributed rather than unmatched.
+type SpanKey = (u64, u64);
+
+/// RFC model records, resolving chunk-scoped 128-bit trace IDs and canonicalizing
+/// `_dd.p.tid` per RFC 25329 before `rfc_target`.
+fn expected_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<Expected>> {
+    let mut records: BTreeMap<SpanKey, Vec<Expected>> = BTreeMap::new();
     for agent in payloads {
         for tracer in &agent.tracer_payloads {
             for chunk in &tracer.chunks {
@@ -157,238 +308,268 @@ fn input_records(
                     } else {
                         normalized.meta.remove(TRACE_ID_HIGH_TAG);
                     }
-                    let legacy_untagged = (tag == TidTag::Absent && high != 0).then(|| {
-                        expected_mapping(record(agent, tracer, chunk, span.clone()), skip)
-                            .encode_to_vec()
-                    });
+                    let input = record(agent, tracer, chunk, span.clone());
+                    let expected = rfc_target(record(agent, tracer, chunk, normalized));
+                    let inherited_tid = tag == TidTag::Absent && high != 0;
+                    let collisions: BTreeMap<_, _> = span
+                        .meta
+                        .iter()
+                        .filter(|(key, _)| span.metrics.contains_key(*key))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
+                    let mut touched: BTreeSet<_> = flatten(&input)
+                        .into_keys()
+                        .chain(flatten(&expected).into_keys())
+                        .collect();
+                    if inherited_tid {
+                        touched.insert(format!("{TID_PATH}[not inherited]"));
+                    }
+                    for key in collisions.keys() {
+                        touched.insert(format!("span.meta[kept with span.metrics].{key}"));
+                    }
                     records
-                        .entry((combined, span.span_id))
+                        .entry((span.trace_id, span.span_id))
                         .or_default()
-                        .push(ExpectedOccurrence {
-                            normalized: expected_mapping(
-                                record(agent, tracer, chunk, normalized),
-                                skip,
-                            )
-                            .encode_to_vec(),
-                            legacy_untagged,
+                        .push(Expected {
+                            record: expected,
+                            inherited_tid,
+                            collisions,
+                            touched,
                         });
                 }
             }
         }
     }
-    // Exact occurrences match before legacy-flexible ones.
-    for occurrences in records.values_mut() {
-        occurrences.sort_by(|left, right| {
-            left.legacy_untagged
-                .is_some()
-                .cmp(&right.legacy_untagged.is_some())
-                .then_with(|| left.normalized.cmp(&right.normalized))
-        });
-    }
     records
 }
 
-/// Actual records, keyed by each span's own 128-bit trace ID without sibling inheritance or
-/// tag normalization.
-fn output_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<Vec<u8>>> {
-    let mut records: BTreeMap<SpanKey, Vec<Vec<u8>>> = BTreeMap::new();
+/// Actual records, as sent, keyed like `expected_records`.
+fn output_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<AgentPayload>> {
+    let mut records: BTreeMap<SpanKey, Vec<AgentPayload>> = BTreeMap::new();
     for agent in payloads {
         for tracer in &agent.tracer_payloads {
             for chunk in &tracer.chunks {
                 for span in &chunk.spans {
-                    let combined = match parse_tid_tag(span) {
-                        TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
-                        TidTag::Absent | TidTag::Invalid => u128::from(span.trace_id),
-                    };
                     records
-                        .entry((combined, span.span_id))
+                        .entry((span.trace_id, span.span_id))
                         .or_default()
-                        .push(record(agent, tracer, chunk, span.clone()).encode_to_vec());
+                        .push(record(agent, tracer, chunk, span.clone()));
                 }
             }
         }
     }
-    for occurrences in records.values_mut() {
-        occurrences.sort();
-    }
     records
 }
 
-fn take_matching_occurrence(occurrences: &mut Vec<Vec<u8>>, target: &[u8]) -> bool {
-    if let Some(index) = occurrences
-        .iter()
-        .position(|item| item.as_slice() == target)
-    {
-        occurrences.remove(index);
-        true
-    } else {
-        false
+/// An expected record and the actual record paired with it, or either one alone.
+struct Difference {
+    key: SpanKey,
+    expected: Option<AgentPayload>,
+    actual: Option<AgentPayload>,
+    /// Differing paths, qualified for rule ownership; `span` when there's no counterpart.
+    paths: Vec<String>,
+}
+
+impl Difference {
+    fn fails(&self) -> bool {
+        self.paths.iter().any(|path| path_fails(path))
+    }
+
+    fn describe(&self) -> String {
+        let mut text = format!("trace_id={:016x} span_id={:016x}\n", self.key.0, self.key.1);
+        for path in &self.paths {
+            let owners: Vec<_> = RULES
+                .iter()
+                .filter(|rule| rule.owns(path))
+                .map(|rule| rule.id.as_str())
+                .collect();
+            let verdict = if path_fails(path) {
+                "FAIL"
+            } else {
+                "not implemented"
+            };
+            let owners = if owners.is_empty() {
+                "no rule".to_string()
+            } else {
+                owners.join(", ")
+            };
+            writeln!(text, "  {verdict}: {path} ({owners})").expect("writing to a String");
+        }
+        // Contextual diff keeps changed fields visible in CI logs; strip terminal styling.
+        text + &strip_ansi_escapes::strip_str(
+            SimpleDiff::from_str(
+                &format!("{:#?}", self.expected),
+                &format!("{:#?}", self.actual),
+                "expected",
+                "actual",
+            )
+            .to_string(),
+        )
     }
 }
 
-/// Unmatched expected and actual records per span identity.
-type Mismatches = BTreeMap<SpanKey, (Vec<AgentPayload>, Vec<AgentPayload>)>;
+/// A difference fails unless every rule owning it is not implemented yet.
+fn path_fails(path: &str) -> bool {
+    let mut owners = RULES.iter().filter(|rule| rule.owns(path)).peekable();
+    owners.peek().is_none() || owners.any(|rule| rule.status == Status::Implemented)
+}
 
-fn mismatches(input: &[AgentPayload], output: &[AgentPayload], skip: Option<&str>) -> Mismatches {
-    let input = input_records(input, skip);
+fn differing<'a>(
+    expected: &'a BTreeMap<String, String>,
+    actual: &'a BTreeMap<String, String>,
+) -> impl Iterator<Item = &'a str> {
+    expected
+        .keys()
+        .chain(actual.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|path| expected.get(*path) != actual.get(*path))
+        .map(String::as_str)
+}
+
+struct Comparison {
+    differences: Vec<Difference>,
+    touched: BTreeSet<String>,
+}
+
+/// Compares expected and actual records as a multiset per span identity, ignoring grouping
+/// and order. Exact matches pair first, then each remaining expected record pairs with the
+/// closest actual record.
+fn compare_records(input: &[AgentPayload], output: &[AgentPayload]) -> Comparison {
     let mut actual_by_key = output_records(output);
-    let mut unmatched_expected: BTreeMap<SpanKey, Vec<Vec<u8>>> = BTreeMap::new();
-
-    for (key, expected_occurrences) in input {
-        for occurrence in expected_occurrences {
-            let matched_normalized = actual_by_key
-                .get_mut(&key)
-                .is_some_and(|actual| take_matching_occurrence(actual, &occurrence.normalized));
-            if matched_normalized {
-                continue;
-            }
-            let legacy_key = (key.0 & u128::from(u64::MAX), key.1);
-            let matched_legacy = occurrence.legacy_untagged.as_ref().is_some_and(|legacy| {
-                actual_by_key
-                    .get_mut(&legacy_key)
-                    .is_some_and(|actual| take_matching_occurrence(actual, legacy))
-            });
-            if !matched_legacy {
-                unmatched_expected
-                    .entry(key)
-                    .or_default()
-                    .push(occurrence.normalized);
+    let mut comparison = Comparison {
+        differences: Vec::new(),
+        touched: BTreeSet::new(),
+    };
+    let unpaired = |key, expected: Option<AgentPayload>, actual: Option<AgentPayload>| Difference {
+        key,
+        expected,
+        actual,
+        paths: vec!["span".into()],
+    };
+    for (key, mut expected) in expected_records(input) {
+        // Spans tagged in the input match first, so an inherited tag can't take their match.
+        expected.sort_by_key(|expected| expected.inherited_tid);
+        let mut actual: Vec<_> = actual_by_key
+            .remove(&key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|record| {
+                let flat = flatten(&record);
+                (record, flat)
+            })
+            .collect();
+        let mut unmatched = Vec::new();
+        for expected in expected {
+            comparison.touched.extend(expected.touched.iter().cloned());
+            let flat = flatten(&expected.record);
+            match actual.iter().position(|(_, actual)| *actual == flat) {
+                Some(index) => drop(actual.remove(index)),
+                None => unmatched.push((expected, flat)),
             }
         }
+        // ponytail: greedy closest pairing; use an optimal assignment if repeated span
+        // identities ever pair wrongly.
+        for (expected, flat) in unmatched {
+            let closest =
+                (0..actual.len()).min_by_key(|index| differing(&flat, &actual[*index].1).count());
+            let Some(index) = closest else {
+                comparison
+                    .differences
+                    .push(unpaired(key, Some(expected.record), None));
+                continue;
+            };
+            let (record, actual_flat) = actual.remove(index);
+            let paths = differing(&flat, &actual_flat)
+                .map(|path| qualify(path, &expected, &actual_flat))
+                .collect();
+            comparison.differences.push(Difference {
+                key,
+                expected: Some(expected.record),
+                actual: Some(record),
+                paths,
+            });
+        }
+        for (record, _) in actual {
+            comparison
+                .differences
+                .push(unpaired(key, None, Some(record)));
+        }
     }
-    actual_by_key.retain(|_, occurrences| !occurrences.is_empty());
-
-    let keys: BTreeSet<_> = unmatched_expected
-        .keys()
-        .chain(actual_by_key.keys())
-        .copied()
-        .collect();
-    let decode = |records: Vec<Vec<u8>>| {
-        records
-            .iter()
-            .map(|record| AgentPayload::decode(record.as_slice()).unwrap())
-            .collect::<Vec<_>>()
-    };
-    keys.into_iter()
-        .map(|key| {
-            let expected = unmatched_expected.remove(&key).unwrap_or_default();
-            let actual = actual_by_key.remove(&key).unwrap_or_default();
-            (key, (decode(expected), decode(actual)))
-        })
-        .collect()
+    for (key, records) in actual_by_key {
+        for record in records {
+            comparison
+                .differences
+                .push(unpaired(key, None, Some(record)));
+        }
+    }
+    comparison
 }
 
+/// Failing differences, described.
 fn compare(input: &[AgentPayload], output: &[AgentPayload]) -> Vec<String> {
-    mismatches(input, output, None)
-        .into_iter()
-        .map(|(key, (expected, actual))| {
-            // Contextual diff keeps changed fields visible in CI logs; strip terminal styling.
-            strip_ansi_escapes::strip_str(format!(
-                "trace={:032x} span={:016x}\n{}",
-                key.0,
-                key.1,
-                SimpleDiff::from_str(
-                    &format!("{expected:#?}"),
-                    &format!("{actual:#?}"),
-                    "expected",
-                    "actual",
-                ),
-            ))
-        })
+    compare_records(input, output)
+        .differences
+        .iter()
+        .filter(|difference| difference.fails())
+        .map(Difference::describe)
         .collect()
-}
-
-/// Lines that differ between the debug forms of unmatched expected and actual records.
-fn distance(mismatches: &Mismatches) -> usize {
-    mismatches
-        .values()
-        .map(|(expected, actual)| {
-            let (expected, actual) = (format!("{expected:#?}"), format!("{actual:#?}"));
-            let mut counts = BTreeMap::<&str, isize>::new();
-            for line in expected.lines() {
-                *counts.entry(line).or_default() += 1;
-            }
-            for line in actual.lines() {
-                *counts.entry(line).or_default() -= 1;
-            }
-            counts
-                .values()
-                .map(|count| count.unsigned_abs())
-                .sum::<usize>()
-        })
-        .sum()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RuleStatus {
-    /// A target rule that changed at least one input record.
-    Applied,
-    /// A gap the output still shows: removing it moves the expected records further away.
-    Observed,
-    /// A gap the output no longer shows, so it must be deleted.
-    Stale,
-    /// No input record is changed by the rule, so this workload can't check it.
+enum RuleResult {
+    /// Implemented, and no record differs on its fields.
+    Holds,
+    /// Implemented, but a record differs on its fields.
+    Broken,
+    /// Not implemented, and the output still differs on its fields.
+    NotImplemented,
+    /// Not implemented, but no record differs on its fields anymore.
+    NowHolds,
+    /// No record carries a value on its fields, so this run can't check it.
     NotExercised,
 }
 
-/// Rules that change at least one input record where they apply. A gap can undo a target
-/// rule, so skipping a rule is not enough to tell.
-fn exercised_rules(payloads: &[AgentPayload]) -> BTreeSet<&'static str> {
-    let mut exercised = BTreeSet::new();
-    for agent in payloads {
-        for tracer in &agent.tracer_payloads {
-            for chunk in &tracer.chunks {
-                for span in &chunk.spans {
-                    let original = record(agent, tracer, chunk, span.clone());
-                    let mut current = original.clone();
-                    for rule in RULES {
-                        let before = current.clone();
-                        (rule.apply)(&original, &mut current);
-                        if current != before {
-                            exercised.insert(rule.id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    exercised
-}
-
-fn rule_statuses(
-    input: &[AgentPayload],
-    output: &[AgentPayload],
-) -> Vec<(&'static Rule, RuleStatus)> {
-    let exercised = exercised_rules(input);
-    let baseline = distance(&mismatches(input, output, None));
+fn rule_results(comparison: &Comparison) -> Vec<(&'static Rule, RuleResult)> {
     RULES
         .iter()
         .map(|rule| {
-            let status = if !exercised.contains(rule.id) {
-                RuleStatus::NotExercised
-            } else if let RuleKind::Target = rule.kind {
-                RuleStatus::Applied
-            } else if distance(&mismatches(input, output, Some(rule.id))) > baseline {
-                RuleStatus::Observed
-            } else {
-                RuleStatus::Stale
+            let differs = comparison
+                .differences
+                .iter()
+                .flat_map(|difference| &difference.paths)
+                .any(|path| rule.owns(path));
+            let exercised = differs || comparison.touched.iter().any(|path| rule.owns(path));
+            let result = match (exercised, rule.status, differs) {
+                (false, ..) => RuleResult::NotExercised,
+                (true, Status::Implemented, false) => RuleResult::Holds,
+                (true, Status::Implemented, true) => RuleResult::Broken,
+                (true, Status::NotImplemented, true) => RuleResult::NotImplemented,
+                (true, Status::NotImplemented, false) => RuleResult::NowHolds,
             };
-            (rule, status)
+            (rule, result)
         })
         .collect()
 }
 
-fn rules_table(statuses: &[(&Rule, RuleStatus)]) -> String {
-    let mut table = String::from("| Rule | Kind | Status | RFC |\n| --- | --- | --- | --- |\n");
-    for (rule, status) in statuses {
-        let kind = match rule.kind {
-            RuleKind::Target => "target".to_string(),
-            RuleKind::Gap { owner } => format!("gap ({owner})"),
+fn rules_table(results: &[(&Rule, RuleResult)]) -> String {
+    let mut table = String::from(
+        "| Rule | Status | Result | Backed by | Owner |\n| --- | --- | --- | --- | --- |\n",
+    );
+    for (rule, result) in results {
+        // ponytail: shown, not enforced, until the rfc-only rules get their confirmation.
+        let backed_by = match (rule.backed_by, &rule.confirmed) {
+            (BackedBy::RfcOnly, None) => "RfcOnly (unconfirmed)".to_string(),
+            (backed_by, _) => format!("{backed_by:?}"),
         };
         writeln!(
             table,
-            "| `{}` | {kind} | {status:?} | [{}]({DATADOG_MAPPING_RFC}{}) |",
-            rule.id, rule.rfc, rule.rfc
+            "| [`{}`]({RFC_BASE}{}) {} | {:?} | {result:?} | {backed_by} | {} |",
+            rule.id,
+            rule.rfc,
+            rule.description,
+            rule.status,
+            rule.owner.as_deref().unwrap_or("-"),
         )
         .expect("writing to a String cannot fail");
     }
@@ -555,8 +736,18 @@ fn validate_captures(
     let coverage = Coverage::new(input);
     let coverage_json = serde_json::to_string_pretty(&coverage).unwrap();
     write(directory, "coverage.json", &coverage_json)?;
-    let differences = compare(input, output);
-    write(directory, "differences.txt", &differences.join("\n\n"))?;
+    let comparison = compare_records(input, output);
+    let (failing, reported): (Vec<_>, Vec<_>) = comparison
+        .differences
+        .iter()
+        .partition(|difference| difference.fails());
+    let failing: Vec<_> = failing.into_iter().map(Difference::describe).collect();
+    let all: Vec<_> = failing
+        .iter()
+        .cloned()
+        .chain(reported.iter().map(|difference| difference.describe()))
+        .collect();
+    write(directory, "differences.txt", &all.join("\n\n"))?;
 
     let mut failures = Vec::new();
     // The source discards indexed payloads, which then also show up as missing coverage.
@@ -567,24 +758,27 @@ fn validate_captures(
         ));
     }
     failures.extend(coverage.missing());
-    if !differences.is_empty() {
+    if !failing.is_empty() {
         failures.push(format!(
-            "{} differing span identities (full records); see differences.txt",
-            differences.len()
+            "{} span records differ on fields owned by an implemented rule or by no rule; see differences.txt",
+            failing.len()
         ));
     }
-    let statuses = rule_statuses(input, output);
-    for (rule, status) in &statuses {
-        if let (RuleKind::Gap { owner }, RuleStatus::Stale) = (rule.kind, status) {
+    let results = rule_results(&comparison);
+    for (rule, result) in &results {
+        if *result == RuleResult::NowHolds {
             failures.push(format!(
-                "Known gap `{}` ({owner}) is no longer observed: delete it from RULES",
+                "`{}` now holds on every record: set its status to \"implemented\" in tests/data/trace-model/rules.toml",
                 rule.id
             ));
         }
     }
-    let rules = rules_table(&statuses);
+    let rules = rules_table(&results);
     let result = if failures.is_empty() {
-        "PASS: every span record matches the RFC target apart from the observed known gaps, with unchanged multiplicity.".to_string()
+        format!(
+            "PASS: every span record matches the RFC model, with unchanged multiplicity, apart from {} records that differ only on not-implemented rules.",
+            reported.len()
+        )
     } else {
         failures.join("\n")
     };
@@ -596,7 +790,7 @@ fn validate_captures(
         return Ok(summary);
     }
     failures.push(rules);
-    for difference in differences.iter().take(LOGGED_DIFFERENCES) {
+    for difference in failing.iter().take(LOGGED_DIFFERENCES) {
         failures.push(truncate(difference, LOGGED_DIFFERENCE_BYTES));
     }
     Err(failures.join("\n\n"))
@@ -736,142 +930,214 @@ mod tests {
     }
 
     #[test]
-    fn expected_mapping_covers_target_gaps_and_tag_precedence() {
-        assert_eq!(expected_mapping(full_record(), None), relayed_record());
-        assert_eq!(
-            compare(&[full_record()], &[relayed_record()]),
-            Vec::<String>::new()
-        );
+    fn rules_file_is_well_formed() {
+        let ids: BTreeSet<_> = RULES.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(ids.len(), RULES.len(), "duplicate rule ids");
+        for rule in RULES.iter() {
+            assert!(!rule.fields.is_empty(), "{} owns no fields", rule.id);
+            assert!(
+                !rule.description.is_empty(),
+                "{} has no description",
+                rule.id
+            );
+        }
     }
 
     #[test]
-    fn every_rule_is_exercised_by_full_record() {
-        let ids: BTreeSet<_> = RULES.iter().map(|rule| rule.id).collect();
-        assert_eq!(ids.len(), RULES.len(), "duplicate rule ids");
-        assert_eq!(exercised_rules(&[full_record()]), ids);
+    fn rfc_model_matches_hand_written_target() {
+        assert_eq!(rfc_target(full_record()), target_record());
     }
 
-    fn statuses(output: AgentPayload) -> BTreeMap<&'static str, RuleStatus> {
-        rule_statuses(&[full_record()], &[output])
+    /// Records whose `_dd.p.tid` rules apply: a tagged root and an untagged child.
+    fn tid_siblings() -> AgentPayload {
+        let mut root = span("frontend", 1, 10, 0);
+        root.meta
+            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
+        single_chunk_payload(vec![root, span("frontend", 1, 11, 10)]).remove(0)
+    }
+
+    fn results(
+        input: &[AgentPayload],
+        output: &[AgentPayload],
+    ) -> BTreeMap<&'static str, RuleResult> {
+        rule_results(&compare_records(input, output))
             .into_iter()
-            .map(|(rule, status)| (rule.id, status))
+            .map(|(rule, result)| (rule.id.as_str(), result))
             .collect()
     }
 
+    /// What every rule reports against today's relay output.
+    fn unfixed(rule: &Rule) -> RuleResult {
+        match rule.status {
+            Status::Implemented => RuleResult::Holds,
+            Status::NotImplemented => RuleResult::NotImplemented,
+        }
+    }
+
     #[test]
-    fn rule_statuses_flag_fixed_gaps_as_stale() {
-        use RuleStatus::{Applied, Observed, Stale};
-        let unfixed = |rule: &Rule| match rule.kind {
-            RuleKind::Target => Applied,
-            RuleKind::Gap { .. } => Observed,
-        };
-        let relayed = statuses(relayed_record());
-        for rule in RULES {
-            assert_eq!(relayed[rule.id], unfixed(rule), "{}", rule.id);
+    fn todays_relay_passes_with_not_implemented_rules_reported() {
+        let input = [full_record(), tid_siblings()];
+        let output = [relayed_record(), tid_siblings()];
+        assert_eq!(compare(&input, &output), Vec::<String>::new());
+        let results = results(&input, &output);
+        for rule in RULES.iter() {
+            assert_eq!(results[rule.id.as_str()], unfixed(rule), "{}", rule.id);
         }
+    }
 
-        // Every gap fixed, as the fully migrated relay should behave.
-        let target = statuses(target_record());
-        for rule in RULES {
-            let expected = match rule.kind {
-                RuleKind::Target => Applied,
-                RuleKind::Gap { .. } => Stale,
-            };
-            assert_eq!(target[rule.id], expected, "{}", rule.id);
-        }
-
-        // Fixing one gap flags only that gap.
-        for fixed in RULES {
-            if let RuleKind::Target = fixed.kind {
+    #[test]
+    fn fixing_a_rule_asks_to_mark_only_that_rule_implemented() {
+        let input = [full_record()];
+        for fixed_rule in RULES.iter() {
+            if fixed_rule.status == Status::Implemented || fixed_rule.id.starts_with("DD-TID") {
                 continue;
             }
-            let statuses = statuses(expected_mapping(full_record(), Some(fixed.id)));
-            for rule in RULES {
-                let expected = if rule.id == fixed.id {
-                    Stale
+            let output = [fixed(&fixed_rule.id)];
+            assert_eq!(compare(&input, &output), Vec::<String>::new());
+            let results = results(&input, &output);
+            for rule in RULES.iter().filter(|rule| !rule.id.starts_with("DD-TID")) {
+                let expected = if rule.id == fixed_rule.id {
+                    RuleResult::NowHolds
                 } else {
                     unfixed(rule)
                 };
-                assert_eq!(statuses[rule.id], expected, "{} fixed", fixed.id);
+                assert_eq!(
+                    results[rule.id.as_str()],
+                    expected,
+                    "{} fixed",
+                    fixed_rule.id
+                );
             }
+
+            let directory = tempfile::tempdir().unwrap();
+            let error = validate_captures(directory.path(), &input, &output).unwrap_err();
+            let id = &fixed_rule.id;
+            assert!(
+                error.contains(&format!("`{id}` now holds on every record: set its status")),
+                "{error}"
+            );
+            assert_eq!(
+                error.matches("now holds on every record").count(),
+                1,
+                "{error}"
+            );
+        }
+
+        // The relay inheriting `_dd.p.tid` for the untagged child fixes DD-TID-02.
+        let mut inherited = tid_siblings();
+        inherited.tracer_payloads[0].chunks[0].spans[1]
+            .meta
+            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
+        let results = results(&[tid_siblings()], &[inherited]);
+        assert_eq!(results["DD-TID-02"], RuleResult::NowHolds);
+        assert_eq!(results["DD-TID-01"], RuleResult::Holds);
+    }
+
+    #[test]
+    fn every_rule_is_exercised_by_the_fixtures() {
+        let input = [full_record(), tid_siblings()];
+        let results = results(&input, &[target_record(), tid_siblings()]);
+        for rule in RULES.iter() {
+            assert_ne!(
+                results[rule.id.as_str()],
+                RuleResult::NotExercised,
+                "{}",
+                rule.id
+            );
         }
     }
 
     #[test]
-    fn rule_statuses_report_unexercised_rules() {
-        // Default envelopes exercise no envelope rule.
+    fn rule_results_report_unexercised_rules() {
+        // Default envelopes carry no value on any envelope rule's fields.
         let input = covered();
-        let statuses = rule_statuses(&input, &expected_covered_output(&input));
+        let results = results(&input, &input);
+        for rule in RULES.iter() {
+            let expected = match rule.id.as_str() {
+                "DD-TID-01" => RuleResult::Holds,
+                "DD-TID-02" => RuleResult::NotImplemented,
+                _ => RuleResult::NotExercised,
+            };
+            assert_eq!(results[rule.id.as_str()], expected, "{}", rule.id);
+        }
+    }
+
+    #[test]
+    fn implemented_rule_regression_fails() {
+        let mut output = relayed_record();
+        output.tracer_payloads[0].container_debug =
+            full_record().tracer_payloads[0].container_debug.clone();
+        let differences = compare(&[full_record()], &[output.clone()]);
+        assert_eq!(differences.len(), 1);
         assert!(
-            statuses
-                .iter()
-                .all(|(_, status)| *status == RuleStatus::NotExercised),
-            "{:?}",
-            statuses
-                .iter()
-                .map(|(rule, status)| (rule.id, status))
-                .collect::<Vec<_>>()
+            differences[0].contains("FAIL: tracer.container_debug (DD-CONTAINER-DEBUG-01)"),
+            "{}",
+            differences[0]
+        );
+        assert_eq!(
+            results(&[full_record()], &[output])["DD-CONTAINER-DEBUG-01"],
+            RuleResult::Broken
         );
     }
 
     #[test]
-    fn stale_gaps_fail_validation() {
-        // Nothing to check once every gap is fixed.
-        let Some((gap, owner)) = RULES.iter().find_map(|rule| match rule.kind {
-            RuleKind::Gap { owner } => Some((rule, owner)),
-            RuleKind::Target => None,
-        }) else {
-            return;
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let output = expected_mapping(full_record(), Some(gap.id));
-        let error = validate_captures(directory.path(), &[full_record()], &[output]).unwrap_err();
-        let id = gap.id;
-        assert!(
-            error.contains(&format!("Known gap `{id}` ({owner}) is no longer observed")),
-            "{error}"
-        );
-        assert!(
-            error.contains(&format!("| `{id}` | gap ({owner}) | Stale |")),
-            "{error}"
-        );
-        assert_eq!(error.matches("Known gap").count(), 1, "{error}");
-    }
-
-    #[test]
-    fn comparison_detects_changes_at_every_scope_including_legacy_fixes() {
-        // Mutate OUTPUT, including fields with known gaps, to values neither the target nor a
-        // gap produces. Normalizing both sides would let these changes pass unnoticed.
-        macro_rules! changed {
+    fn comparison_detects_changes_on_fields_no_not_implemented_rule_owns() {
+        // Mutate OUTPUT to values neither the RFC model nor today's relay produces.
+        macro_rules! fails {
             ($($field:ident $([$index:literal])?).+ => $value:expr) => {{
                 let mut output = relayed_record();
                 output.$($field $([$index])?).+ = $value;
                 let differences = compare(&[full_record()], &[output]);
                 assert_eq!(differences.len(), 1, "{}", stringify!($($field).+));
+                assert!(differences[0].contains("(no rule)"), "{}", differences[0]);
             }};
         }
-        changed!(host_name => "wrong".into());
-        changed!(env => "wrong".into());
-        changed!(agent_version => "wrong".into());
-        changed!(tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
-        changed!(target_tps => 7.0);
-        changed!(error_tps => 7.0);
-        changed!(rare_sampler_enabled => !relayed_record().rare_sampler_enabled);
-        changed!(tracer_payloads[0].container_id => "wrong".into());
-        changed!(tracer_payloads[0].language_name => "wrong".into());
-        changed!(tracer_payloads[0].language_version => "wrong".into());
-        changed!(tracer_payloads[0].tracer_version => "wrong".into());
-        changed!(tracer_payloads[0].runtime_id => "wrong".into());
-        changed!(tracer_payloads[0].app_version => "wrong".into());
-        changed!(tracer_payloads[0].env => "wrong".into());
-        changed!(tracer_payloads[0].hostname => "wrong".into());
-        changed!(tracer_payloads[0].tags => BTreeMap::new());
-        changed!(tracer_payloads[0].container_debug => full_record().tracer_payloads[0].container_debug.clone());
-        changed!(tracer_payloads[0].chunks[0].priority => 0);
-        changed!(tracer_payloads[0].chunks[0].origin => "wrong".into());
-        changed!(tracer_payloads[0].chunks[0].dropped_trace => false);
-        changed!(tracer_payloads[0].chunks[0].tags => BTreeMap::new());
-        changed!(tracer_payloads[0].chunks[0].spans[0].service => "wrong".into());
+        fails!(host_name => "wrong".into());
+        fails!(env => "wrong".into());
+        fails!(agent_version => "wrong".into());
+        fails!(tracer_payloads[0].container_id => "wrong".into());
+        fails!(tracer_payloads[0].language_name => "wrong".into());
+        fails!(tracer_payloads[0].language_version => "wrong".into());
+        fails!(tracer_payloads[0].tracer_version => "wrong".into());
+        fails!(tracer_payloads[0].runtime_id => "wrong".into());
+        fails!(tracer_payloads[0].app_version => "wrong".into());
+        fails!(tracer_payloads[0].chunks[0].priority => 0);
+        fails!(tracer_payloads[0].chunks[0].origin => "wrong".into());
+        fails!(tracer_payloads[0].chunks[0].dropped_trace => false);
+        fails!(tracer_payloads[0].chunks[0].spans[0].service => "wrong".into());
+
+        // A wrong colliding `meta` value isn't "kept", so it's not the collision rule's.
+        let mut output = relayed_record();
+        output.tracer_payloads[0].chunks[0].spans[0]
+            .meta
+            .insert("http.status_code".into(), "500".into());
+        assert_eq!(compare(&[full_record()], &[output]).len(), 1);
+    }
+
+    #[test]
+    fn not_implemented_rules_own_their_fields_whatever_the_value() {
+        // ponytail: the cost of not modelling today's behavior. A wrong value on a field
+        // whose rule isn't implemented yet is reported, not failed, until the rule is.
+        macro_rules! reported {
+            ($($field:ident $([$index:literal])?).+ => $value:expr) => {{
+                let mut output = relayed_record();
+                output.$($field $([$index])?).+ = $value;
+                assert_eq!(
+                    compare(&[full_record()], &[output]),
+                    Vec::<String>::new(),
+                    "{}",
+                    stringify!($($field).+)
+                );
+            }};
+        }
+        reported!(tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
+        reported!(target_tps => 7.0);
+        reported!(error_tps => 7.0);
+        reported!(rare_sampler_enabled => true);
+        reported!(tracer_payloads[0].env => "wrong".into());
+        reported!(tracer_payloads[0].hostname => "wrong".into());
+        reported!(tracer_payloads[0].tags => BTreeMap::new());
+        reported!(tracer_payloads[0].chunks[0].tags => BTreeMap::new());
     }
 
     fn expected_covered_output(input: &[AgentPayload]) -> Vec<AgentPayload> {
@@ -961,7 +1227,8 @@ mod tests {
     fn captures_can_be_validated_repeatedly() {
         let directory = tempfile::tempdir().unwrap();
         let input = covered();
-        let output = expected_covered_output(&input);
+        // Today's relay: untagged children stay untagged, which DD-TID-02 reports.
+        let output = input.clone();
         assert!(validate_captures(directory.path(), &input, &output).is_ok());
         assert!(validate_captures(directory.path(), &input, &output).is_ok());
 
@@ -969,7 +1236,8 @@ mod tests {
         changed[0].tracer_payloads[0].chunks[0].spans[0].name = "changed".into();
         let error = validate_captures(directory.path(), &input, &changed).unwrap_err();
         assert!(!error.contains('\u{1b}'), "{error:?}");
-        assert!(error.contains("1 differing span identities"), "{error}");
+        assert!(error.contains("1 span records differ"), "{error}");
+        assert!(error.contains("FAIL: span.name (no rule)"), "{error}");
         assert!(error.contains("name: \"changed\""), "{error}");
         let differences = fs::read_to_string(directory.path().join("differences.txt")).unwrap();
         assert!(!differences.contains('\u{1b}'), "{differences:?}");
@@ -1002,16 +1270,17 @@ mod tests {
 
         // Dropping _dd.p.tid from the explicitly tagged root span must still fail.
         let dropped_root_tid = single_chunk_payload(vec![span("frontend", 1, 10, 0), child]);
-        assert_eq!(compare(&input, &dropped_root_tid).len(), 2);
+        assert_eq!(compare(&input, &dropped_root_tid).len(), 1);
 
-        // Wrong _dd.p.tid on the inherited child span must fail.
+        // Wrong _dd.p.tid on the inherited child span must fail: only a missing one is
+        // DD-TID-02's.
         let mut wrong_child = span("frontend", 1, 11, 10);
         wrong_child
             .meta
             .insert(TRACE_ID_HIGH_TAG.into(), "1111111111111111".into());
         assert_eq!(
             compare(&input, &single_chunk_payload(vec![root, wrong_child])).len(),
-            2
+            1
         );
     }
 
@@ -1040,7 +1309,7 @@ mod tests {
             tracer_payloads: vec![tracer("python", vec![vec![chunk1_span], vec![leaked_tid]])],
             ..Default::default()
         }];
-        assert_eq!(compare(&input, &wrong_output).len(), 2);
+        assert_eq!(compare(&input, &wrong_output).len(), 1);
     }
 
     #[test]
@@ -1170,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_tid_match_still_applies_expected_mapping() {
+    fn untagged_child_still_gets_the_rfc_model() {
         let mut input = full_record();
         let spans = &mut input.tracer_payloads[0].chunks[0].spans;
         spans[0]
@@ -1185,9 +1454,14 @@ mod tests {
         output_spans.push(span("service", 1, 3, 2));
         assert_eq!(compare(&[input.clone()], &[output]), Vec::<String>::new());
 
-        // An unmapped envelope must fail for the legacy untagged child too.
+        // Keeping containerDebug must fail for the untagged child too.
         let mut differences = compare(&[input.clone()], &[input]);
-        differences.retain(|difference| difference.contains("span=0000000000000003"));
-        assert_eq!(differences.len(), 2, "{differences:#?}");
+        differences.retain(|difference| difference.contains("span_id=0000000000000003"));
+        assert_eq!(differences.len(), 1, "{differences:#?}");
+        assert!(
+            differences[0].contains("FAIL: tracer.container_debug"),
+            "{}",
+            differences[0]
+        );
     }
 }

@@ -1,0 +1,103 @@
+# Testable rules from the RFC 25329 trace data model, one entry per rule.
+#
+# The RFC model always computes the full RFC output. Each difference between expected and
+# actual output is attributed to the rules whose `fields` cover it:
+#
+# - a difference on a field owned by an `implemented` rule, or by no rule, fails;
+# - a difference only on fields owned by `not-implemented` rules is reported;
+# - a `not-implemented` rule whose fields show no difference fails until it's marked
+#   `implemented`, so a fix can't regress later.
+#
+# A migration PR should only change `status`. See tests/e2e/datadog-traces/README.md.
+#
+# Fields:
+#   id        stable rule ID
+#   rfc       section anchor in the RFC document
+#   rule      the rule in one line
+#   backed_by identity (output equals input), reference (matches the Agent or Collector),
+#             or rfc-only (only the RFC says so)
+#   confirmed for rfc-only rules: who confirmed the rule makes sense, with a link
+#   fields    the record paths the rule governs. `a.b` covers `a.b` and `a.b.*`. A
+#             `[...]` suffix narrows a path to records where the condition holds
+#   status    implemented or not-implemented, judged on the typed-trace build
+#   owner     source, sink, or source and sink: who has to make the rule hold
+
+[[rule]]
+id = "DD-CONTAINER-DEBUG-01"
+rfc = "datadog-mapping.md#out-of-scope"
+rule = "TracerPayload.containerDebug is dropped"
+backed_by = "rfc-only"
+fields = ["tracer.container_debug"]
+status = "implemented"
+
+[[rule]]
+id = "DD-TID-01"
+rfc = "datadog-mapping.md#_ddptid-128-bit-trace-id-high-half"
+rule = "Egress writes _dd.p.tid as 16 lowercase hex digits when the high half is nonzero, and omits it otherwise"
+backed_by = "rfc-only"
+fields = ["span.meta._dd.p.tid"]
+status = "implemented"
+owner = "sink"
+
+[[rule]]
+id = "DD-TID-02"
+rfc = "datadog-mapping.md#_ddptid-128-bit-trace-id-high-half"
+rule = "An untagged span gets _dd.p.tid from a tagged sibling in its chunk with the same low trace ID"
+backed_by = "rfc-only"
+fields = ["span.meta._dd.p.tid[not inherited]"]
+status = "not-implemented"
+owner = "source and sink"
+
+[[rule]]
+id = "DD-COLLISION-01"
+rfc = "datadog-mapping.md#datadog-attribute-partitions-convention-versus-invariant"
+rule = "A key in both meta and metrics keeps only the metrics value"
+backed_by = "rfc-only"
+fields = ["span.meta[kept with span.metrics]"]
+status = "not-implemented"
+owner = "source and sink"
+
+[[rule]]
+id = "DD-ENV-01"
+rfc = "datadog-mapping.md#ingress-and-egress-mapping"
+rule = "TracerPayload.env is kept, not replaced by the Agent env"
+backed_by = "identity"
+fields = ["tracer.env"]
+status = "not-implemented"
+owner = "source"
+
+[[rule]]
+id = "DD-HOSTNAME-01"
+rfc = "datadog-mapping.md#ingress-and-egress-mapping"
+rule = "TracerPayload.hostname is kept"
+backed_by = "identity"
+fields = ["tracer.hostname"]
+status = "not-implemented"
+owner = "source and sink"
+
+[[rule]]
+id = "DD-TAGS-01"
+rfc = "datadog-mapping.md#datadog-event-scoped-state"
+rule = "Agent, tracer and chunk tags each stay at their own level"
+backed_by = "identity"
+fields = ["payload.tags", "tracer.tags", "chunk.tags"]
+status = "not-implemented"
+owner = "source"
+
+[[rule]]
+id = "DD-TPS-01"
+rfc = "datadog-mapping.md#envelope-reconstruction-and-chunk-re-coalescence"
+rule = "AgentPayload.targetTPS and errorTPS are kept"
+backed_by = "identity"
+fields = ["payload.target_tps", "payload.error_tps"]
+status = "not-implemented"
+owner = "sink"
+
+[[rule]]
+id = "DD-RARE-SAMPLER-01"
+rfc = "datadog-mapping.md#envelope-reconstruction-and-chunk-re-coalescence"
+rule = "AgentPayload.rareSamplerEnabled is kept"
+backed_by = "identity"
+fields = ["payload.rare_sampler_enabled"]
+status = "not-implemented"
+owner = "sink"
