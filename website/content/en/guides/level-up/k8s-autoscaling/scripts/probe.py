@@ -113,6 +113,8 @@ def snapshot(port):
         command(
             "grpcurl",
             "-plaintext",
+            "-max-time",
+            "10",
             "-d",
             "{}",
             f"localhost:{port}",
