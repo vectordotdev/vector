@@ -182,7 +182,7 @@ generated: components: sources: socket: configuration: {
 			datagrams can arrive out of order. Every reader wakes up for each datagram, so a
 			few readers are usually enough.
 			"""
-		relevant_when: "mode = \"udp\""
+		relevant_when: #"mode = "udp""#
 		required:      false
 		type: uint: default: 1
 	}
