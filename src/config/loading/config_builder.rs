@@ -90,30 +90,20 @@ impl ConfigLoader for ConfigBuilderLoader {
             ConfigScope::Root => None,
             ConfigScope::Component(hint) => Some(hint),
         };
-        // Reject the retired field even on sources that accept unknown fields.
-        // Silently ignoring it could change when a source acknowledges delivery.
         let sources = match scope {
             ConfigScope::Root => map.get("sources").and_then(serde_json::Value::as_object),
             ConfigScope::Component(ComponentHint::Source) => Some(&map),
             ConfigScope::Component(_) => None,
         };
         if let Some(sources) = sources {
-            let errors: Vec<_> = sources
-                .iter()
-                .filter(|(_, source)| {
-                    source.get("acknowledgements").is_some()
-                        && source.get("type").and_then(serde_json::Value::as_str)
-                            != Some("splunk_hec")
-                })
-                .map(|(name, _)| {
-                    format!(
-                        "Source `{name}` uses the removed `acknowledgements` setting. Set `acknowledgements.enabled` on its sinks or in the global configuration."
+            validate_source_acknowledgements(sources.iter().filter_map(|(name, source)| {
+                source.get("acknowledgements").map(|_| {
+                    (
+                        name.as_str(),
+                        source.get("type").and_then(serde_json::Value::as_str),
                     )
                 })
-                .collect();
-            if !errors.is_empty() {
-                return Err(errors);
-            }
+            }))?;
         }
 
         let ignored = ignored_fields::find(&map, hint);
@@ -153,6 +143,26 @@ impl ConfigLoader for ConfigBuilderLoader {
             .loading_warnings
             .extend(ignored_fields::warnings(&ignored));
         Ok(())
+    }
+}
+
+/// Rejects the retired setting even on sources that accept unknown fields.
+pub(crate) fn validate_source_acknowledgements<'a>(
+    sources_with_acknowledgements: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<(), Vec<String>> {
+    let errors: Vec<_> = sources_with_acknowledgements
+        .filter(|(_, source_type)| *source_type != Some("splunk_hec"))
+        .map(|(name, _)| {
+            format!(
+                "Source `{name}` uses the removed `acknowledgements` setting. Set `acknowledgements.enabled` on its sinks or in the global configuration."
+            )
+        })
+        .collect();
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
     }
 }
 
