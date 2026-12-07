@@ -17,6 +17,8 @@ use vector_lib::{
     internal_event::{CounterName, GaugeName},
 };
 
+use crate::sources::util::grpc::is_health_check;
+
 /// Request served by the Warp HTTP listener.
 pub(crate) type HttpRequest<B = Incoming> = http::Request<B>;
 
@@ -44,20 +46,24 @@ impl RequestControl {
         &self,
         error_response: R,
     ) -> RequestControlLayer<R, HttpRequest<B>> {
-        self.layer(error_response, "http")
+        self.layer(error_response, "http", |_| false)
     }
 
     pub(crate) fn grpc_layer<R>(&self, error_response: R) -> RequestControlLayer<R, GrpcRequest> {
-        self.layer(error_response, "grpc")
+        self.layer(error_response, "grpc", |request| {
+            is_health_check(request.uri().path())
+        })
     }
 
     fn layer<R, Req>(
         &self,
         error_response: R,
         protocol: &'static str,
+        exempt: fn(&Req) -> bool,
     ) -> RequestControlLayer<R, Req> {
         RequestControlLayer {
             control: self.clone(),
+            exempt,
             timed_out: self.timeout.map_or_else(
                 Counter::noop,
                 |_| counter!(CounterName::ComponentTimedOutRequestsTotal, "protocol" => protocol),
@@ -212,6 +218,7 @@ where
 
 pub(crate) struct RequestControlLayer<R, Req> {
     control: RequestControl,
+    exempt: fn(&Req) -> bool,
     timed_out: Counter,
     load_shed: Counter,
     error_response: R,
@@ -222,6 +229,7 @@ impl<R: Clone, Req> Clone for RequestControlLayer<R, Req> {
     fn clone(&self) -> Self {
         Self {
             control: self.control.clone(),
+            exempt: self.exempt,
             timed_out: self.timed_out.clone(),
             load_shed: self.load_shed.clone(),
             error_response: self.error_response.clone(),
@@ -249,25 +257,33 @@ where
         let timed_out = self.timed_out.clone();
         let load_shed = self.load_shed.clone();
         let error_response = self.error_response.clone();
+        let exempt = self.exempt;
         let service = service_fn(move |request: Req| {
-            let admitted = control
-                .semaphore
-                .as_ref()
-                .map(|semaphore| Arc::clone(semaphore).try_acquire_owned())
-                .transpose()
-                .map(|permit| (permit, control.metrics.active_token(), service.clone()))
-                .map_err(|_| {
-                    load_shed.increment(1);
-                    MiddlewareError::LoadShed
-                });
+            // A health check reports on the listener and carries no OTLP data, so it skips the
+            // admission limit and the timeout.
+            let admitted = if exempt(&request) {
+                Ok(None)
+            } else {
+                control
+                    .semaphore
+                    .as_ref()
+                    .map(|semaphore| Arc::clone(semaphore).try_acquire_owned())
+                    .transpose()
+                    .map(|permit| Some((permit, control.metrics.active_token())))
+                    .map_err(|_| {
+                        load_shed.increment(1);
+                        MiddlewareError::LoadShed
+                    })
+            };
+            let service = service.clone();
             let timed_out = timed_out.clone();
             let error_response = error_response.clone();
 
             async move {
                 let response = match admitted {
-                    Ok((_permit, _active, service)) => {
+                    Ok(admission) => {
                         let processing = service.oneshot(request);
-                        let result = match timeout {
+                        let result = match timeout.filter(|_| admission.is_some()) {
                             Some(timeout) => tokio::time::timeout(timeout, processing).await,
                             None => Ok(processing.await),
                         };
@@ -591,6 +607,46 @@ mod tests {
         assert_eq!(control.semaphore.as_ref().unwrap().available_permits(), 1);
         let response = grpc.oneshot(grpc_request()).await.unwrap();
         assert_eq!(response.headers()["grpc-status"], "0");
+    }
+
+    /// A liveness probe must get an answer while OTLP exports hold every permit, or it restarts a
+    /// source that is only busy.
+    #[tokio::test(start_paused = true)]
+    async fn health_checks_skip_admission() {
+        init_metrics();
+        let control = RequestControl::new(Some(1), None);
+        let gate = Arc::new(Semaphore::new(0));
+        let http = control
+            .http_layer(http_error_response)
+            .layer(gate_service::<HttpRequest, _>(Arc::clone(&gate), http_ok));
+        let grpc = control
+            .grpc_layer(grpc_error_response)
+            .layer(service_fn(|_: GrpcRequest| {
+                ready(Ok::<_, Infallible>(grpc_ok()))
+            }));
+
+        // An HTTP export holds the only permit, since HTTP and gRPC share the limit.
+        let mut processing = Box::pin(http.oneshot(http_request()));
+        assert!(futures::poll!(&mut processing).is_pending());
+        assert_eq!(control.semaphore.as_ref().unwrap().available_permits(), 0);
+
+        let health = http::Request::builder()
+            .uri("/grpc.health.v1.Health/Check")
+            .body(TonicBody::empty())
+            .unwrap();
+        let response = grpc.clone().oneshot(health).await.unwrap();
+        assert_eq!(response.headers()["grpc-status"], "0");
+        assert_eq!(
+            counter_value(CounterName::ComponentLoadShedRequestsTotal, "grpc"),
+            0.0
+        );
+
+        // The limit still applies to OTLP exports.
+        let rejected = grpc.oneshot(grpc_request()).await.unwrap();
+        assert_eq!(rejected.headers()["grpc-status"], "14");
+
+        gate.add_permits(1);
+        assert_eq!(processing.await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test(start_paused = true)]
