@@ -2543,7 +2543,6 @@ where
                             cwd_for_notify_comparison.as_deref(),
                         );
                     }
-                    self.emit_open_and_idle_counts(fp_map);
                 }
             } else if let Some(stale_key) = existing_key {
                 let Some(watcher) = fp_map.get_mut(&stale_key) else {
@@ -2605,6 +2604,7 @@ where
                 restart_watcher_checkpoint(watcher, checkpoints, file_id);
             }
         }
+        self.emit_open_and_idle_counts(fp_map);
         DiscoveryOutcome {
             keep_notify_discovery,
             retry_rename_paths: rename_identity_cache.retry_event_paths,
@@ -4949,6 +4949,14 @@ mod tests {
         paths_provider: crate::paths_provider::Glob<NoopEmitter>,
         data_dir: PathBuf,
     ) -> FileServer<crate::paths_provider::Glob<NoopEmitter>, NoopEmitter> {
+        test_file_server_with_emitter(paths_provider, data_dir, NoopEmitter)
+    }
+
+    fn test_file_server_with_emitter<E: file_source_common::FileSourceInternalEvents>(
+        paths_provider: crate::paths_provider::Glob<NoopEmitter>,
+        data_dir: PathBuf,
+        emitter: E,
+    ) -> FileServer<crate::paths_provider::Glob<NoopEmitter>, E> {
         FileServer {
             paths_provider,
             max_read_bytes: 1024 * 1024,
@@ -4969,12 +4977,65 @@ mod tests {
             ),
             oldest_first: false,
             remove_after: None,
-            emitter: NoopEmitter,
+            emitter,
             rotate_wait: Duration::from_secs(3600),
             discovery_mode: FileDiscoveryMode::PollingOnly,
             reconcile_interval: Duration::from_secs(1),
             idle_timeout: Some(Duration::from_secs(60)),
         }
+    }
+
+    #[tokio::test]
+    async fn full_discovery_emits_reader_count_gauges_once_per_batch() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, contents) in [
+            ("a.log", b"alpha\n".as_slice()),
+            ("b.log", b"beta\n".as_slice()),
+            ("c.log", b"gamma\n".as_slice()),
+        ] {
+            std::fs::write(directory.path().join(name), contents).unwrap();
+        }
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let emitter = OpenIdleCountingEmitter {
+            open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            idle: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            open_emissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let mut server = test_file_server_with_emitter(
+            paths_provider,
+            directory.path().to_path_buf(),
+            emitter.clone(),
+        );
+        let mut readers = ReaderRegistry::new();
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &CheckpointsView::default(),
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        assert_eq!(readers.len(), 3);
+        assert_eq!(emitter.open.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(emitter.idle.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            emitter
+                .open_emissions
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "reader-count gauges should be emitted once after the discovery batch"
+        );
     }
 
     fn notify_wakeup_with_scan_counter() -> (NotifyWakeup, Arc<std::sync::atomic::AtomicUsize>) {
@@ -9498,6 +9559,7 @@ mod tests {
     struct OpenIdleCountingEmitter {
         open: Arc<std::sync::atomic::AtomicUsize>,
         idle: Arc<std::sync::atomic::AtomicUsize>,
+        open_emissions: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl file_source_common::FileSourceInternalEvents for OpenIdleCountingEmitter {
@@ -9519,6 +9581,8 @@ mod tests {
         fn emit_file_checkpoint_write_error(&self, _error: std::io::Error) {}
         fn emit_files_open(&self, count: usize) {
             self.open.store(count, std::sync::atomic::Ordering::SeqCst);
+            self.open_emissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         fn emit_files_idle(&self, count: usize) {
             self.idle.store(count, std::sync::atomic::Ordering::SeqCst);
@@ -10885,6 +10949,7 @@ mod tests {
         let emitter = OpenIdleCountingEmitter {
             open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             idle: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            open_emissions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let file_server = FileServer {
             paths_provider,
