@@ -2557,11 +2557,15 @@ mod tests {
         let key_modified = fs::metadata(&key_path).unwrap().modified().unwrap();
         fs::write(&certificate_path, new_certificate).unwrap();
         fs::write(&key_path, new_key).unwrap();
-        fs::File::open(&certificate_path)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&certificate_path)
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(certificate_modified))
             .unwrap();
-        fs::File::open(&key_path)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&key_path)
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(key_modified))
             .unwrap();
