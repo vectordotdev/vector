@@ -2180,15 +2180,25 @@ where
                     if new_key != old_key && fp_map.contains_key(&new_key) {
                         continue;
                     }
-                    let replacement = FileWatcher::new(
-                        path.clone(),
-                        read_from,
-                        None,
-                        self.max_line_bytes,
-                        self.line_delimiter.clone(),
-                        false,
-                    )
-                    .await;
+                    let replacement = if copy_handoff {
+                        FileWatcher::new_for_copy_handoff(
+                            path.clone(),
+                            read_from,
+                            self.max_line_bytes,
+                            self.line_delimiter.clone(),
+                        )
+                        .await
+                    } else {
+                        FileWatcher::new(
+                            path.clone(),
+                            read_from,
+                            None,
+                            self.max_line_bytes,
+                            self.line_delimiter.clone(),
+                            false,
+                        )
+                        .await
+                    };
                     match replacement {
                         Ok(mut replacement) => {
                             let Some(identity) = replacement.identity() else {
@@ -7416,6 +7426,127 @@ mod tests {
             restored.view().get(file_id),
             Some(copied_end),
             "the persisted state must advance after the displaced generation expires"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The test keeps gzip copy handoff setup and its unread-range assertion together."
+    )]
+    async fn gzip_copy_handoff_resumes_after_the_acknowledged_prefix() {
+        use async_compression::tokio::bufread::GzipEncoder;
+        use tokio::io::AsyncReadExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1.gz");
+        let original = b"delivered\nunread-one\nunread-two\n";
+        std::fs::write(&current, original).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("app.log*")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 1,
+            },
+            1024,
+            true,
+        );
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the current file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), generation, 0);
+        let mut first_line = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_line, 1, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_line.len(), 1);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            first_line.last().map(|line| line.end_offset),
+        );
+        checkpoints.acknowledge_reader(generation, first_line[0].end_offset);
+        let checkpoint = first_line[0].end_offset;
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        let mut encoder = GzipEncoder::new(&original[..]);
+        let mut compressed = Vec::new();
+        encoder.read_to_end(&mut compressed).await.unwrap();
+        std::fs::write(&archive, compressed).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_eq!(
+            server
+                .fingerprinter
+                .fingerprint_or_emit(&archive, &mut known_small_files, &NoopEmitter)
+                .await,
+            Some(file_id),
+            "checksum discovery must identify the gzip copy as the same content"
+        );
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let copied = readers
+            .get(&file_id)
+            .expect("the copy handoff stays tracked");
+        assert_eq!(copied.path, archive);
+        assert_eq!(copied.get_file_position(), checkpoint);
+
+        let mut lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            lines.extend(batch);
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<Vec<_>>(),
+            vec![&b"unread-one"[..], &b"unread-two"[..]],
+            "the gzip copy must decode the shared unread range exactly once"
         );
     }
 

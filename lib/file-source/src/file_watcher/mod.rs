@@ -458,10 +458,6 @@ impl FileWatcher {
     ///
     /// # Panics
     /// Panics if seeking to the initial position in an uncompressed file fails.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Startup keeps the idle fast path next to the regular reader setup."
-    )]
     pub async fn new(
         path: PathBuf,
         read_from: ReadFrom,
@@ -469,6 +465,49 @@ impl FileWatcher {
         max_line_bytes: usize,
         line_delimiter: Bytes,
         idle_on_startup: bool,
+    ) -> Result<FileWatcher, std::io::Error> {
+        Self::new_with_checkpointed_gzip(
+            path,
+            read_from,
+            ignore_before,
+            max_line_bytes,
+            line_delimiter,
+            idle_on_startup,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_for_copy_handoff(
+        path: PathBuf,
+        read_from: ReadFrom,
+        max_line_bytes: usize,
+        line_delimiter: Bytes,
+    ) -> Result<FileWatcher, std::io::Error> {
+        Self::new_with_checkpointed_gzip(
+            path,
+            read_from,
+            None,
+            max_line_bytes,
+            line_delimiter,
+            false,
+            true,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Startup keeps the idle fast path next to the regular reader setup."
+    )]
+    async fn new_with_checkpointed_gzip(
+        path: PathBuf,
+        read_from: ReadFrom,
+        ignore_before: Option<DateTime<Utc>>,
+        max_line_bytes: usize,
+        line_delimiter: Bytes,
+        idle_on_startup: bool,
+        resume_checkpointed_gzip: bool,
     ) -> Result<FileWatcher, std::io::Error> {
         // Cheap stat-first pass. The old, fully-read path still needs one short-lived open to
         // probe gzip and capture identity, but never keeps a handle in the returned watcher.
@@ -575,6 +614,14 @@ impl FileWatcher {
                     );
                     (null_reader(), 0, true)
                 }
+                (true, false, ReadFrom::Checkpoint(file_position)) if resume_checkpointed_gzip => (
+                    FileReader::Gzipped(Box::new(BufReader::new(SkipPrefixReader::new(
+                        gzip_multiple_decoder(reader),
+                        file_position,
+                    )))),
+                    file_position,
+                    false,
+                ),
                 (true, _, ReadFrom::Checkpoint(file_position)) => {
                     debug!(
                         message = "Not re-reading gzipped file with existing stored offset.",
