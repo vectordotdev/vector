@@ -4,31 +4,31 @@
   <style>
     .vector-autoscaling-architecture {
       --box: #ffffff;
-      --accent: #e9f3ff;
+      --accent: rgba(var(--primary-rgb, 40, 217, 242), 0.14);
       --detail: #edf2f9;
       --border: #a5b6cb;
       --edge: #556b88;
-      --text: #15253d;
+      --text: var(--dark, #15253d);
       --muted: #465a75;
-      font-family: system-ui, -apple-system, sans-serif;
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
     }
     .dark .vector-autoscaling-architecture {
       --box: #1d293b;
-      --accent: #203b57;
+      --accent: rgba(var(--primary-rgb, 40, 217, 242), 0.16);
       --detail: #182438;
       --border: #667d9c;
       --edge: #a5b9d1;
       --text: #f0f5fc;
       --muted: #c2d1e3;
     }
-    .vector-autoscaling-architecture .node { fill: var(--box, #fff); stroke: var(--border, #a5b6cb); stroke-width: 1.5; }
-    .vector-autoscaling-architecture .accent { fill: var(--accent, #e9f3ff); }
-    .vector-autoscaling-architecture .detail { fill: var(--detail, #edf2f9); }
-    .vector-autoscaling-architecture .edge { fill: none; stroke: var(--edge, #556b88); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-    .vector-autoscaling-architecture .arrow { fill: var(--edge, #556b88); }
-    .vector-autoscaling-architecture .label { fill: var(--text, #15253d); font-size: 19px; font-weight: 650; }
-    .vector-autoscaling-architecture .sub { fill: var(--muted, #465a75); font-size: 15px; }
-    .vector-autoscaling-architecture .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; }
+    .vector-autoscaling-architecture .node { fill: var(--box); stroke: var(--border); stroke-width: 1.5; }
+    .vector-autoscaling-architecture .accent { fill: var(--accent); }
+    .vector-autoscaling-architecture .detail { fill: var(--detail); }
+    .vector-autoscaling-architecture .edge { fill: none; stroke: var(--edge); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .vector-autoscaling-architecture .arrow { fill: var(--edge); }
+    .vector-autoscaling-architecture .label { fill: var(--text); font-size: 19px; font-weight: 650; }
+    .vector-autoscaling-architecture .sub { fill: var(--muted); font-size: 15px; }
+    .vector-autoscaling-architecture .mono { font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 15px; }
   </style>
   <defs>
     <marker id="vector-autoscaling-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
