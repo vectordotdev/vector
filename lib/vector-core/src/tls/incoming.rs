@@ -25,7 +25,8 @@ use tonic::transport::{Certificate, server::Connected};
 
 use super::{
     CreateAcceptorSnafu, IncomingListenerSnafu, MaybeTlsSettings, MaybeTlsStream, SslBuildSnafu,
-    TcpBindSnafu, TlsAcceptorReloader, TlsError, TlsSettings, reload::TlsAcceptor,
+    TcpBindSnafu, TlsAcceptorReloader, TlsError, TlsSettings, apply_cipher_policy,
+    reload::TlsAcceptor,
 };
 use crate::tcp::{self, TcpKeepaliveConfig};
 
@@ -38,6 +39,7 @@ impl TlsSettings {
                 SslAcceptor::mozilla_intermediate(SslMethod::tls()).context(CreateAcceptorSnafu)?;
             // The v4 preset disables TLS 1.3. Enable it without changing the legacy TLS policy.
             acceptor.clear_options(SslOptions::NO_TLSV1_3);
+            apply_cipher_policy(&mut acceptor).context(CreateAcceptorSnafu)?;
             self.apply_context_base(&mut acceptor, true)?;
             Ok(acceptor.build())
         }

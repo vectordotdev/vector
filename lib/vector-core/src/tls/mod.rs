@@ -25,6 +25,7 @@ use tokio_openssl::SslStream;
 
 use crate::tcp::{self, TcpKeepaliveConfig};
 
+mod cipher_policy;
 mod client_cert_verifier;
 mod incoming;
 mod maybe_tls;
@@ -34,6 +35,7 @@ mod settings;
 #[cfg(test)]
 mod test_util;
 
+pub use cipher_policy::{CipherPolicy, apply_cipher_policy, cipher_policy, set_cipher_policy};
 pub use client_cert_verifier::ClientCertVerifier;
 pub use incoming::{CertificateMetadata, MaybeTlsIncomingStream, MaybeTlsListener};
 pub use maybe_tls::MaybeTls;
@@ -191,6 +193,10 @@ pub enum TlsError {
     NewCaStack { source: ErrorStack },
     #[snafu(display("Could not push intermediate certificate onto stack"))]
     CaStackPush { source: ErrorStack },
+    #[snafu(display("Invalid TLS cipher policy: {}", source))]
+    InvalidCipherPolicy { source: ErrorStack },
+    #[snafu(display("A TLS cipher policy is already set"))]
+    CipherPolicyAlreadySet,
 }
 
 impl MaybeTlsStream<TcpStream> {
@@ -263,6 +269,7 @@ fn shared_system_root_store() -> Option<X509Store> {
 
 pub fn tls_connector_builder(settings: &MaybeTlsSettings) -> Result<SslConnectorBuilder> {
     let mut builder = SslConnector::builder(SslMethod::tls()).context(TlsBuildConnectorSnafu)?;
+    apply_cipher_policy(&mut builder).context(TlsBuildConnectorSnafu)?;
     if let Some(store) = shared_system_root_store() {
         builder.set_cert_store(store);
     }
@@ -290,28 +297,7 @@ fn tls_connector(settings: &MaybeTlsSettings) -> Result<ConnectConfiguration> {
 mod tests {
     use rustls::crypto::CryptoProvider;
 
-    use super::install_default_crypto_provider;
-
-    /// Runs `test_name` in a child process and returns `true` in the parent.
-    ///
-    /// Rustls's process-wide provider cannot be reset between test cases.
-    fn run_in_subprocess(test_name: &str) -> bool {
-        if std::env::var("__VECTOR_CORE_CRYPTO_PROVIDER_TEST").is_ok() {
-            return false;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env("__VECTOR_CORE_CRYPTO_PROVIDER_TEST", "1")
-            .args(["--exact", test_name, "--nocapture"])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "subprocess test failed:\nstdout: {stdout}\nstderr: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-        true
-    }
+    use super::{install_default_crypto_provider, test_util::run_in_subprocess};
 
     fn key_provider_name(provider: &CryptoProvider) -> String {
         format!("{:?}", provider.key_provider)
