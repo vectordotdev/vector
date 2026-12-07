@@ -11,9 +11,12 @@ name: "Pull Request Labeler"
 on:
   pull_request_target:
 
+# Shared with the docs-review workflows that add and remove labels, so their label changes never
+# overlap with this one. `queue: max` keeps all pending runs instead of cancelling the waiting one.
 concurrency:
   group: pr-labels-${{ github.event.pull_request.number }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
