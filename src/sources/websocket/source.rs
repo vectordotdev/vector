@@ -935,11 +935,15 @@ mod tests {
             .await
             .expect("source should not fail to build");
 
-        let source_timeout = sleep(Duration::from_secs(4));
+        let source_timeout = sleep(Duration::from_secs(5));
         pin!(source_timeout);
 
-        let mut read_interval =
-            IntervalStream::new(tokio::time::interval(Duration::from_secs_f64(1.5)));
+        // We reconnect at ~0.6 secs, giving us another 1 sec for the pong to arrive
+        // This gives some additional buffer, where source would definitely cause pong timeout, but
+        // since the server is not the issue (it sends pong right after 2nd message), the pong
+        // timeout deadline should be extended by these 2 seconds and the connection should stay
+        // open
+        let mut read_interval = IntervalStream::new(tokio::time::interval(Duration::from_secs(2)));
         read_interval.next().await;
 
         let mut events = Vec::new();
