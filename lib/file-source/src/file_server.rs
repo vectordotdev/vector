@@ -2167,7 +2167,7 @@ where
                     && outcome.fingerprint() == Some(old_key)
                     && !self.ignore_checkpoints;
                 let saved_position = if copied_fingerprint {
-                    checkpoints.get(old_key)
+                    checkpoints.get_reader_position(watcher.generation())
                 } else {
                     None
                 };
@@ -7426,6 +7426,144 @@ mod tests {
             restored.view().get(file_id),
             Some(copied_end),
             "the persisted state must advance after the displaced generation expires"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The regression keeps both copy handoffs and their emitted-boundary assertions together."
+    )]
+    async fn successive_copy_handoffs_resume_from_selected_reader_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let first_copy = directory.path().join("app.log.1");
+        let second_copy = directory.path().join("app.log.2");
+        let contents = b"header\nfirst\nsecond\n";
+        std::fs::write(&current, contents).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log*")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the current file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), generation, 0);
+        let mut first_line = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_line, 1, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_line[0].text, b"header"[..]);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            Some(first_line[0].end_offset),
+        );
+        checkpoints.acknowledge_reader(generation, first_line[0].end_offset);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::copy(&current, &first_copy).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&first_copy)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        assert_eq!(readers.get(&file_id).unwrap().path, first_copy);
+
+        let mut copied_lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            checkpoints.record_read(
+                watcher.generation(),
+                watcher.get_file_position(),
+                batch.last().map(|line| line.end_offset),
+            );
+            for line in &batch {
+                checkpoints.acknowledge_reader(line.generation, line.end_offset);
+            }
+            copied_lines.extend(batch);
+        }
+        assert_eq!(
+            copied_lines
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<Vec<_>>(),
+            vec![&b"first"[..], &b"second"[..]]
+        );
+
+        std::fs::copy(&first_copy, &second_copy).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&second_copy)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(120)),
+            )
+            .unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        let selected = readers
+            .get(&file_id)
+            .expect("the fingerprint stays tracked");
+        assert_eq!(selected.path, second_copy);
+        assert_eq!(selected.get_file_position(), contents.len() as u64);
+
+        let mut replayed = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            replayed.extend(batch);
+        }
+        assert!(
+            replayed.is_empty(),
+            "a later copy must resume at the selected reader's emitted boundary"
         );
     }
 

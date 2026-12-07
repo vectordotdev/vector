@@ -139,6 +139,20 @@ impl CheckpointsView {
             .min()
     }
 
+    /// Return the current progress for one reader, without including other generations that share
+    /// its fingerprint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn get_reader_position(&self, generation: OwnerGeneration) -> Option<FilePosition> {
+        self.readers
+            .read()
+            .expect("reader checkpoints poisoned")
+            .get(&generation)
+            .map(|reader| reader.read_position.max(reader.acknowledged))
+    }
+
     /// Return the last position that is safe to persist, excluding a rotation drain that is still
     /// waiting for acknowledgements. This is used before repointing the old watcher.
     ///
