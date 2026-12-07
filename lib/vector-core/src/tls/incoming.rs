@@ -37,6 +37,10 @@ impl TlsSettings {
             let mut acceptor =
                 SslAcceptor::mozilla_intermediate(SslMethod::tls()).context(CreateAcceptorSnafu)?;
             self.apply_context_base(&mut acceptor, true)?;
+            // `set_certificate` and `set_private_key` can both succeed independently even when
+            // they belong to different identities. Validate the pair before building the
+            // acceptor so reloads leave the currently served acceptor untouched on partial writes.
+            acceptor.check_private_key().context(CreateAcceptorSnafu)?;
             Ok(acceptor.build())
         }
     }
