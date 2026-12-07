@@ -2187,9 +2187,8 @@ where
                     && watcher
                         .candidate_has_tracked_identity(watcher.path.clone())
                         .await;
-                let copied_fingerprint = original_inode_still_at_reader_path
-                    && outcome.fingerprint() == Some(old_key)
-                    && !self.ignore_checkpoints;
+                let copied_fingerprint =
+                    original_inode_still_at_reader_path && outcome.fingerprint() == Some(old_key);
                 let saved_position = if copied_fingerprint {
                     checkpoints.get_reader_position(watcher.generation())
                 } else {
@@ -7582,6 +7581,94 @@ mod tests {
             restored.view().get(file_id),
             Some(copied_end),
             "the persisted state must advance after the displaced generation expires"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignoring_checkpoints_keeps_live_progress_for_copy_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&current, b"delivered\nshared-tail\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[current.clone(), archive.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        assert!(server.ignore_checkpoints);
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut small, &NoopEmitter)
+            .await
+            .unwrap();
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::new();
+        server
+            .watch_new_file(current.clone(), file_id, &mut readers, &checkpoints, true)
+            .await;
+        let watcher = readers.get_mut(&file_id).unwrap();
+        let generation = watcher.generation();
+        let mut first_batch = Vec::new();
+        read_watcher_batch(watcher, file_id, &mut first_batch, 1, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_batch[0].text, b"delivered"[..]);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            Some(first_batch[0].end_offset),
+        );
+        checkpoints.acknowledge_reader(generation, first_batch[0].end_offset);
+        assert_eq!(
+            checkpoints.get_reader_position(generation),
+            Some(b"delivered\n".len() as u64),
+            "ignore_checkpoints must not prevent tracking live reader progress"
+        );
+
+        std::fs::copy(&current, &archive).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let copied = readers
+            .get(&file_id)
+            .expect("the copied reader remains tracked");
+        assert_eq!(copied.path, archive);
+        assert_eq!(copied.get_file_position(), b"delivered\n".len() as u64);
+        let mut emitted: Vec<_> = first_batch.into_iter().map(|line| line.text).collect();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            emitted.extend(batch.into_iter().map(|line| line.text));
+        }
+        assert_eq!(
+            emitted,
+            vec![
+                Bytes::from_static(b"delivered"),
+                Bytes::from_static(b"shared-tail")
+            ]
         );
     }
 
