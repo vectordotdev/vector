@@ -1724,9 +1724,10 @@ where
         &mut self,
         record: T,
     ) -> Result<TryWriteOutcome<T>, WriterError<T>> {
-        let mut pending = vec![record];
+        let mut next = Some(record);
+        let mut pending = Vec::new();
         let mut outcome = TryWriteOutcome::Dropped;
-        while let Some(record) = pending.pop() {
+        while let Some(record) = next.take().or_else(|| pending.pop()) {
             match self.try_write_record_inner(record).await {
                 Ok(WriteAttempt::Written(_)) => outcome = TryWriteOutcome::Written,
                 Ok(WriteAttempt::Dropped) => {}
@@ -1954,15 +1955,16 @@ where
     /// A record that is too large is split and written as several records.
     #[instrument(skip_all, level = "debug")]
     pub async fn write_record(&mut self, record: T) -> Result<usize, WriterError<T>> {
-        let mut pending = vec![record];
+        let mut next = Some(record);
+        let mut pending = Vec::new();
         let mut bytes_written = 0;
-        while let Some(record) = pending.pop() {
+        while let Some(record) = next.take().or_else(|| pending.pop()) {
             match self.try_write_record_inner(record).await {
                 Ok(WriteAttempt::Written(written)) => bytes_written += written,
                 Ok(WriteAttempt::Dropped) => {}
                 Ok(WriteAttempt::Split(pieces)) => pending.extend(pieces),
                 Ok(WriteAttempt::Full(record)) => {
-                    pending.push(record);
+                    next = Some(record);
                     self.ledger.wait_for_reader().await;
                 }
                 Err(error) => {
