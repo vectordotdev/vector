@@ -7433,6 +7433,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copytruncate_archive_resumes_at_emitted_boundary_after_current_path_is_rekeyed_first()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&current, b"delivered\nhalf").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[current.clone(), archive.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let old_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the current file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let old_generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(old_key), old_generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, old_key, &mut first_batch, usize::MAX, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_batch.len(), 1);
+        assert_eq!(watcher.get_file_position(), b"delivered\nhalf".len() as u64);
+        assert_eq!(watcher.emitted_position, b"delivered\n".len() as u64);
+        checkpoints.record_read(
+            old_generation,
+            watcher.get_file_position(),
+            first_batch.last().map(|line| line.end_offset),
+        );
+        checkpoints.acknowledge_reader(old_generation, first_batch[0].end_offset);
+        let mut readers = ReaderRegistry::from([(old_key, watcher)]);
+
+        std::fs::write(&archive, b"delivered\nhalf\n").unwrap();
+        std::fs::write(&current, b"replacement\n").unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let archive_reader = readers
+            .get(&old_key)
+            .expect("the copied archive must retain the old fingerprint");
+        assert_eq!(archive_reader.path, archive);
+        assert_eq!(
+            archive_reader.get_file_position(),
+            b"delivered\n".len() as u64,
+            "the preserved reader must resume at its last emitted record boundary"
+        );
+
+        let mut lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            lines.extend(batch);
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_ref())
+                .collect::<Vec<_>>(),
+            vec![&b"replacement"[..], &b"half"[..]],
+            "the rewritten current file and copied archive must both emit their unread records"
+        );
+    }
+
+    #[tokio::test]
     async fn targeted_pass_defers_a_vanished_active_path_to_the_full_pass() {
         // Regression test for a bug found in review (and explicitly noted as untested): a queued
         // modification event can be processed after its file is gone. `fingerprint_or_emit` then

@@ -400,6 +400,7 @@ impl CheckpointsView {
         let Some(previous) = readers.get_mut(&old) else {
             return false;
         };
+        previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
         previous.completed_at = Some(Utc::now());
         self.loaded.remove(&new_fingerprint);
@@ -438,6 +439,7 @@ impl CheckpointsView {
         let Some(previous) = readers.get_mut(&old) else {
             return false;
         };
+        previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
         previous.completed_at = Some(Utc::now());
         let replaced = readers.insert(
