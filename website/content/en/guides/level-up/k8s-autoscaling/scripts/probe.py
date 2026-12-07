@@ -286,7 +286,11 @@ class Probe:
                 "events",
                 "--field-selector=involvedObject.kind=HorizontalPodAutoscaler",
             )["items"]
-            return sum(event["reason"] == "SuccessfulRescale" for event in events)
+            return sum(
+                event.get("count") or (event.get("series") or {}).get("count") or 1
+                for event in events
+                if event.get("reason") == "SuccessfulRescale"
+            )
         except subprocess.CalledProcessError:
             return 0
 
