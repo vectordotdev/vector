@@ -206,7 +206,7 @@ mod test {
                     batch: {max_events: 7}
                     request: {headers: {X-Test: test}}
                     retry_strategy: {type: custom, status_codes: [502]}
-                    acknowledgements: true
+                    acknowledgements: {enabled: true}
                     dangerously_allow_unconfined_template_resolution: true
             "});
             let legacy = load(indoc! {"
@@ -222,7 +222,7 @@ mod test {
                       batch: {max_events: 7}
                       request: {headers: {X-Test: test}}
                       retry_strategy: {type: custom, status_codes: [502]}
-                      acknowledgements: true
+                      acknowledgements: {enabled: true}
                       dangerously_allow_unconfined_template_resolution: true
             "});
             (flat, legacy)
