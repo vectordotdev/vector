@@ -1,12 +1,8 @@
-# Helm values for Vector, used across all experiments of the k8s-autoscaling
-# guide. Every experiment applies this file through `helm upgrade` and overrides
-# only the replica count and autoscaling settings needed for that experiment.
-# This keeps Helm as the sole owner of the Deployment and HPA desired state.
-#
-# Chart 0.58.0 pulls image tag 0.58.0-distroless-libc by default. The benchmark
-# results in this guide were measured against that image; a different Vector
-# version can shift the saturation point.
+# Base Helm values shared across all k8s-autoscaling experiments.
+# Each run overrides only replica count and autoscaling settings via `helm upgrade`.
+# Measured against chart 0.58.0 (default image tag 0.58.0-distroless-libc).
 
+# Deployment mode and per-pod resources (requests == limits for Guaranteed QoS).
 role: Stateless-Aggregator
 
 resources:
@@ -17,13 +13,15 @@ resources:
     cpu: "1000m"
     memory: "2Gi"
 
+# Vector pipeline configuration.
 customConfig:
   data_dir: /vector-data-dir
 
-  api:
+  api: # Vector's observality API used for readinessProbe and metric snapshots.
     enabled: true
     address: "0.0.0.0:8686"
 
+  # HTTP source receiving newline-delimited log lines from NGINX Ingress.
   sources:
     in:
       type: http_server
@@ -33,6 +31,7 @@ customConfig:
       decoding:
         codec: bytes
 
+  # CPU-bound regex transform parsing Apache Common Log Format lines.
   transforms:
     apache_parser:
       inputs: ["in"]
@@ -40,6 +39,7 @@ customConfig:
       source: |
         . = parse_regex!(.message, r'^(?P<host>[\w\.]+) - (?P<user>[\w\-]+) \[(?P<timestamp>[^\]]*)\] "(?P<method>[\w]+) (?P<path>[^"]*)" (?P<status>[\d]+) (?P<bytes_out>[\d]+)$')
 
+  # TCP sink forwarding parsed JSON events to the consumer drain.
   sinks:
     out:
       inputs: ["apache_parser"]
