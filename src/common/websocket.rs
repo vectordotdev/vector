@@ -91,6 +91,18 @@ impl WebSocketConnector {
                 );
             }
         }
+        let protocols = result
+            .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect::<Vec<_>>();
+        if protocols.len() > 1 {
+            let protocols = protocols.join(&b", "[..]);
+            result.insert(
+                http::header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_bytes(&protocols).context(InvalidHeaderValueSnafu)?,
+            );
+        }
         Ok(result)
     }
 
