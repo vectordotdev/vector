@@ -91,6 +91,8 @@ impl WebSocketConnector {
                 );
             }
         }
+        // Waiting for https://github.com/snapview/tungstenite-rs/pull/583 to get merged
+        // To remove this workaround, since multiple protocol headers should be supported
         let protocols = result
             .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
             .iter()
