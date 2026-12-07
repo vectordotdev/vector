@@ -937,8 +937,11 @@ mod tests {
         loop {
             tokio::select! {
                 () = &mut source_timeout => break,
-                _ = read_interval.next() => {
-                    if let Some(event) = rx.next().await {
+                event = async {
+                    read_interval.next().await;
+                    rx.next().await
+                } => {
+                    if let Some(event) = event {
                         for ev in event.into_events() {
                             events.push(ev);
                         }
