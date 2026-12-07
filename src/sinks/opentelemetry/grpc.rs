@@ -2,8 +2,10 @@ use std::{
     convert::Infallible,
     error::Error as _,
     fmt,
-    num::NonZeroUsize,
+    mem::discriminant,
+    sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -14,7 +16,7 @@ use hyper_util::client::legacy::Builder;
 use prost::Message;
 use snafu::Snafu;
 use tokio_util::codec::Encoder;
-use tonic::{Code, body::Body as TonicBody};
+use tonic::{Code, body::Body as TonicBody, codec::CompressionEncoding};
 use tonic_health::pb::{
     HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
 };
@@ -25,6 +27,7 @@ use vector_lib::{
     ByteSizeOf, EstimatedJsonEncodedSizeOf,
     codecs::encoding::format::OtlpSerializer,
     config::telemetry,
+    configurable::configurable_component,
     internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit},
     opentelemetry::{
         logs::log_event_to_export_request,
@@ -47,39 +50,83 @@ use vector_lib::{
 use vrl::event_path;
 
 use crate::{
-    config::{SinkContext, SinkHealthcheckOptions},
+    config::{AcknowledgementsConfig, SinkContext, SinkHealthcheckOptions},
     event::{Event, EventFinalizers, EventStatus, Finalizable},
-    internal_events::{EndpointBytesSent, SinkRequestBuildError},
+    internal_events::{EndpointBytesSent, LargeEventDroppedError, SinkRequestBuildError},
     sinks::{
         Healthcheck, VectorSink,
         util::{
-            BatchConfig, RealtimeEventBasedDefaultBatchSettings, ServiceBuilderExt, SinkBuilderExt,
-            StreamSink, http::RequestConfig, metadata::RequestMetadataBuilder, retries::RetryLogic,
-            uri::has_scheme,
+            BatchConfig, Compression, HttpEndpoint, ServiceBuilderExt, SinkBatchSettings,
+            SinkBuilderExt, StreamSink, buffer::compression::CompressionLevel, http::RequestConfig,
+            retries::RetryLogic, uri::has_scheme,
         },
     },
-    template::{ConfinedTemplate, ConfinedUriTemplate, ConfinementConfig, Template, UriTemplate},
+    template::{ConfinedTemplate, ConfinedUriTemplate, ConfinementConfig, UriTemplate},
     tls::{MaybeTlsSettings, TlsConfig},
 };
 
-/// Settings for the validated gRPC transport, derived from the sink config.
-pub(super) struct GrpcSinkConfig {
-    pub uri: UriTemplate,
-    pub compression: Option<tonic::codec::CompressionEncoding>,
-    pub batch: BatchConfig<RealtimeEventBasedDefaultBatchSettings>,
-    pub request: RequestConfig,
-    pub tls: Option<TlsConfig>,
-    pub confinement: ConfinementConfig,
+type MetadataHeader = (
+    tonic::metadata::AsciiMetadataKey,
+    tonic::metadata::AsciiMetadataValue,
+);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GrpcBatchSettings;
+
+impl SinkBatchSettings for GrpcBatchSettings {
+    const MAX_EVENTS: Option<usize> = Some(1000);
+    // The stock OpenTelemetry Collector accepts up to 4 MiB per gRPC message.
+    const MAX_BYTES: Option<usize> = Some(4 * 1024 * 1024);
+    const TIMEOUT_SECS: f64 = 1.0;
 }
 
-pub(super) struct ValidatedGrpc {
-    uri_template: UriTemplate,
+/// Settings for OTLP/gRPC log and metric exports.
+#[configurable_component]
+#[derive(Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GrpcSinkConfig {
+    /// The collector URI. A missing scheme defaults to HTTP, or HTTPS when TLS is configured.
+    ///
+    /// Events with different rendered destinations or metadata are sent in separate requests.
+    #[configurable(metadata(docs::examples = "http://localhost:4317"))]
+    uri: UriTemplate,
+
+    /// gRPC supports `none`, `gzip`, and `zstd` at their default compression levels.
+    #[serde(default)]
+    compression: Compression,
+
+    /// Batching limits per signal and destination. The byte limit applies to the uncompressed
+    /// Protobuf request. An individual event larger than the limit is rejected.
+    #[serde(default)]
+    batch: BatchConfig<GrpcBatchSettings>,
+
+    /// Request settings. Headers are sent as gRPC metadata, including `authorization`.
+    /// A collector's retry delay sets the minimum wait before retrying.
+    #[serde(default)]
+    request: RequestConfig,
+
+    tls: Option<TlsConfig>,
+
+    #[serde(
+        default,
+        deserialize_with = "crate::serde::bool_or_struct",
+        skip_serializing_if = "crate::serde::is_default"
+    )]
+    pub(super) acknowledgements: AcknowledgementsConfig,
+
+    #[serde(flatten)]
+    pub(super) confinement: ConfinementConfig,
+}
+
+/// Retained validation state for the gRPC transport.
+#[derive(Clone)]
+pub struct ValidatedGrpc {
+    tls_configured: bool,
+    compression: Option<CompressionEncoding>,
+    uri_template: ConfinedUriTemplate,
     static_uri: Option<Uri>,
-    static_headers: Vec<(
-        tonic::metadata::AsciiMetadataKey,
-        tonic::metadata::AsciiMetadataValue,
-    )>,
-    dynamic_headers: Vec<(tonic::metadata::AsciiMetadataKey, Template)>,
+    static_headers: Arc<[MetadataHeader]>,
+    dynamic_headers: Vec<(tonic::metadata::AsciiMetadataKey, ConfinedTemplate)>,
     batch_settings: BatcherSettings,
 }
 
@@ -101,20 +148,21 @@ impl GrpcSinkConfig {
     }
 
     pub(super) fn validate(&self) -> crate::Result<ValidatedGrpc> {
+        let compression = match self.compression {
+            Compression::None => None,
+            Compression::Gzip(CompressionLevel::Default) => Some(CompressionEncoding::Gzip),
+            Compression::Zstd(CompressionLevel::Default) => Some(CompressionEncoding::Zstd),
+            _ => {
+                return Err(
+                    "gRPC compression supports only none, gzip, or zstd at the default level"
+                        .into(),
+                );
+            }
+        };
         if self.uri.is_empty() {
             return Err("gRPC URI must not be empty".into());
         }
         let uri_template = self.uri_with_default_scheme()?;
-        if !self
-            .confinement
-            .dangerously_allow_unconfined_template_resolution
-        {
-            uri_template
-                .clone()
-                .confine(&self.confinement, "opentelemetry", "uri")?;
-        }
-        // For static URIs, parse at build time for the healthcheck.
-        // Dynamic URIs are rendered per-event during sink execution.
         let static_uri = if uri_template.is_dynamic() {
             None
         } else {
@@ -127,19 +175,9 @@ impl GrpcSinkConfig {
             )?)
         };
 
-        // Split headers into static (literal values) and dynamic (template values).
-        // Static headers are pre-parsed once and used for the healthcheck and every export.
-        // Dynamic headers are rendered per-event so that templated fields (e.g. tenant IDs)
-        // resolve correctly at export time.
         let (static_header_strings, dynamic_header_templates_raw) = self.request.split_headers();
 
-        // Static headers are validated at build time and any invalid key or value is a hard
-        // error. Silently dropping them would cause every request to be sent without the
-        // intended metadata (e.g. auth headers), which is worse than failing fast.
-        let mut static_grpc_headers: Vec<(
-            tonic::metadata::AsciiMetadataKey,
-            tonic::metadata::AsciiMetadataValue,
-        )> = Vec::with_capacity(static_header_strings.len());
+        let mut static_grpc_headers = Vec::with_capacity(static_header_strings.len());
         for (k, v) in &static_header_strings {
             let k_lower = k.to_lowercase();
             let key = tonic::metadata::AsciiMetadataKey::from_bytes(k_lower.as_bytes())
@@ -149,28 +187,22 @@ impl GrpcSinkConfig {
             static_grpc_headers.push((key, value));
         }
 
-        // Dynamic header key names are known at build time and validated eagerly.
-        // Values are templated and validated per-event at runtime.
-        let mut dynamic_grpc_header_templates: Vec<(tonic::metadata::AsciiMetadataKey, Template)> =
+        let mut dynamic_grpc_header_templates =
             Vec::with_capacity(dynamic_header_templates_raw.len());
         for (k, t) in dynamic_header_templates_raw {
             let k_lower = k.to_lowercase();
             let key = tonic::metadata::AsciiMetadataKey::from_bytes(k_lower.as_bytes())
                 .map_err(|e| format!("invalid gRPC metadata key {k:?}: {e}"))?;
-            if !self
-                .confinement
-                .dangerously_allow_unconfined_template_resolution
-            {
-                t.clone()
-                    .confine(&self.confinement, "opentelemetry", "request.headers")?;
-            }
-            dynamic_grpc_header_templates.push((key, t));
+            let template = t.confine(&self.confinement, "opentelemetry", "request.headers")?;
+            dynamic_grpc_header_templates.push((key, template));
         }
 
         Ok(ValidatedGrpc {
-            uri_template,
+            tls_configured: self.tls.is_some(),
+            compression,
+            uri_template: uri_template.confine(&self.confinement, "opentelemetry", "uri")?,
             static_uri,
-            static_headers: static_grpc_headers,
+            static_headers: static_grpc_headers.into(),
             dynamic_headers: dynamic_grpc_header_templates,
             batch_settings: self.batch.validate()?.into_batcher_settings()?,
         })
@@ -182,31 +214,7 @@ impl GrpcSinkConfig {
         cx: SinkContext,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
         let static_uri = &validated.static_uri;
-        let static_grpc_headers = validated.static_headers.clone();
-        let dynamic_grpc_header_templates = validated
-            .dynamic_headers
-            .iter()
-            .map(|(key, template)| {
-                Ok((
-                    key.clone(),
-                    template.clone().confine(
-                        &self.confinement,
-                        "opentelemetry",
-                        "request.headers",
-                    )?,
-                ))
-            })
-            .collect::<crate::Result<Vec<_>>>()?;
-        let uri_template =
-            validated
-                .uri_template
-                .clone()
-                .confine(&self.confinement, "opentelemetry", "uri")?;
-        // The connector is always TLS-capable so it can handle both http:// and https://
-        // URIs per-request, matching the behaviour of the HTTP sink. Whether the scheme
-        // defaults to http or https when the URI has no explicit scheme is controlled by
-        // whether a `tls:` block is configured.
-        let tls_configured = self.tls.is_some();
+        // The connector supports both HTTP and HTTPS for templated destinations.
         let mut tls = self.tls.clone().unwrap_or_default();
         tls.alpn_protocols
             .get_or_insert_with(|| vec!["h2".to_owned()]);
@@ -218,15 +226,15 @@ impl GrpcSinkConfig {
         let healthcheck_uri = if !cx.healthcheck.enabled {
             None
         } else if let Some(override_uri) = &cx.healthcheck.uri {
-            Some(grpc_origin(&override_uri.uri, tls_configured)?)
-        } else if !dynamic_grpc_header_templates.is_empty() {
+            Some(grpc_origin(&override_uri.uri, validated.tls_configured)?)
+        } else if !validated.dynamic_headers.is_empty() {
             warn!(
                 "Skipping gRPC healthcheck: dynamic (templated) headers are configured and \
                  cannot be rendered at startup. Set a static `healthcheck.uri` override to \
                  re-enable the healthcheck."
             );
             None
-        } else if validated.uri_template.is_dynamic() {
+        } else if static_uri.is_none() {
             warn!(
                 "Skipping gRPC healthcheck: `uri` is a dynamic template and no static \
                  `healthcheck.uri` override is set. To enable healthchecking, use a static URI."
@@ -238,24 +246,24 @@ impl GrpcSinkConfig {
         let healthcheck = Box::pin(grpc_healthcheck(
             client.clone(),
             healthcheck_uri,
-            static_grpc_headers.clone(),
+            Arc::clone(&validated.static_headers),
             cx.healthcheck,
         ));
-        let service = OtlpGrpcService::new(client, self.compression, static_grpc_headers);
+        let service = OtlpGrpcService {
+            client,
+            compression: validated.compression,
+            headers: Arc::clone(&validated.static_headers),
+        };
 
         let request_settings = self.request.tower.into_settings();
-        let batch_settings = validated.batch_settings;
 
         let service = ServiceBuilder::new()
             .settings(request_settings, OtlpGrpcRetryLogic)
             .service(service);
 
         let sink = OtlpGrpcSink {
-            batch_settings,
+            config: validated.clone(),
             service,
-            dynamic_header_templates: dynamic_grpc_header_templates,
-            uri_template,
-            tls_configured,
         };
 
         Ok((VectorSink::from_event_streamsink(sink), healthcheck))
@@ -288,28 +296,18 @@ fn parse_rendered_grpc_uri(rendered: &str, tls: bool) -> Result<Uri, http::uri::
 
 /// Builds the origin tonic prepends to each RPC path, preserving a reverse proxy path prefix.
 fn grpc_origin(uri: &Uri, tls: bool) -> crate::Result<Uri> {
-    let authority = uri.authority().ok_or("gRPC URI must have a host")?.clone();
-    let scheme = match uri.scheme() {
-        Some(scheme) if scheme == &Scheme::HTTP || scheme == &Scheme::HTTPS => scheme.clone(),
-        Some(_) => return Err("gRPC URI scheme must be http or https".into()),
-        None => grpc_default_scheme(tls),
-    };
+    let mut parts = uri.clone().into_parts();
+    parts.scheme.get_or_insert_with(|| grpc_default_scheme(tls));
     let prefix = uri.path().trim_end_matches('/');
     let path = if prefix.is_empty() { "/" } else { prefix };
-    Ok(Uri::builder()
-        .scheme(scheme)
-        .authority(authority)
-        .path_and_query(path)
-        .build()?)
+    parts.path_and_query = Some(path.parse()?);
+    Ok(HttpEndpoint::new(Uri::from_parts(parts)?)?.into_uri())
 }
 
 async fn grpc_healthcheck(
     client: Http2Client<TonicBody>,
     uri: Option<Uri>,
-    headers: Vec<(
-        tonic::metadata::AsciiMetadataKey,
-        tonic::metadata::AsciiMetadataValue,
-    )>,
+    headers: Arc<[MetadataHeader]>,
     options: SinkHealthcheckOptions,
 ) -> crate::Result<()> {
     if !options.enabled {
@@ -326,8 +324,8 @@ async fn grpc_healthcheck(
         service: String::new(),
     });
     req.set_timeout(options.timeout);
-    for (key, value) in headers {
-        req.metadata_mut().insert(key, value);
+    for (key, value) in headers.iter() {
+        req.metadata_mut().insert(key.clone(), value.clone());
     }
 
     match health_client.check(req).await {
@@ -344,8 +342,6 @@ async fn grpc_healthcheck(
         Err(status) => Err(Box::new(OtlpGrpcError::Request { source: status })),
     }
 }
-
-// ── Retry logic ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 struct OtlpGrpcRetryLogic;
@@ -377,9 +373,12 @@ impl RetryLogic for OtlpGrpcRetryLogic {
             _ => false,
         }
     }
-}
 
-// ── Error type ───────────────────────────────────────────────────────────────
+    fn retry_delay(&self, error: &Self::Error) -> Option<Duration> {
+        let OtlpGrpcError::Request { source } = error;
+        source.get_details_retry_info()?.retry_delay
+    }
+}
 
 #[derive(Snafu)]
 enum OtlpGrpcError {
@@ -426,8 +425,6 @@ fn fmt_grpc_request_error(
     }
 }
 
-// ── Request/Response ─────────────────────────────────────────────────────────
-
 /// A single-signal OTLP export request. One request per signal type ensures
 /// that retries are atomic: a failed metrics export cannot duplicate a
 /// previously-accepted logs export.
@@ -436,10 +433,7 @@ struct OtlpGrpcRequest {
     signal: OtlpSignal,
     uri: Uri,
     /// Per-event rendered values for dynamic (templated) metadata headers.
-    dynamic_headers: Vec<(
-        tonic::metadata::AsciiMetadataKey,
-        tonic::metadata::AsciiMetadataValue,
-    )>,
+    dynamic_headers: Vec<MetadataHeader>,
     finalizers: EventFinalizers,
     metadata: RequestMetadata,
 }
@@ -483,77 +477,11 @@ impl DriverResponse for OtlpGrpcResponse {
     }
 }
 
-// ── Service ──────────────────────────────────────────────────────────────────
-
-#[derive(Clone)]
-struct CachedClients {
-    uri: Uri,
-    logs: LogsServiceClient<GrpcTransport<TonicBody>>,
-    metrics: MetricsServiceClient<GrpcTransport<TonicBody>>,
-}
-
-/// Holds whichever tonic client is needed for a single `OtlpGrpcRequest`. Only the
-/// relevant client is cloned out of `CachedClients`.
-enum SignalClient {
-    Logs(LogsServiceClient<GrpcTransport<TonicBody>>),
-    Metrics(MetricsServiceClient<GrpcTransport<TonicBody>>),
-}
-
 #[derive(Clone)]
 struct OtlpGrpcService {
-    /// Tonic clients for the most-recently-seen URI; rebuilt when the rendered URI changes.
-    /// Each Tower concurrency-slot clone owns its cache independently — no shared mutex needed.
-    clients: Option<CachedClients>,
-    hyper_client: Http2Client<TonicBody>,
-    compression: Option<tonic::codec::CompressionEncoding>,
-    headers: std::sync::Arc<
-        [(
-            tonic::metadata::AsciiMetadataKey,
-            tonic::metadata::AsciiMetadataValue,
-        )],
-    >,
-}
-
-impl OtlpGrpcService {
-    fn new(
-        hyper_client: Http2Client<TonicBody>,
-        compression: Option<tonic::codec::CompressionEncoding>,
-        headers: Vec<(
-            tonic::metadata::AsciiMetadataKey,
-            tonic::metadata::AsciiMetadataValue,
-        )>,
-    ) -> Self {
-        Self {
-            clients: None,
-            hyper_client,
-            compression,
-            headers: headers.into(),
-        }
-    }
-
-    /// Rebuilds cached tonic clients if the URI changed, then returns the single client
-    /// matching `signal`. Only that one client is cloned.
-    fn client_for_signal(&mut self, uri: &Uri, signal: &OtlpSignal) -> SignalClient {
-        if self.clients.as_ref().is_none_or(|c| &c.uri != uri) {
-            let transport = GrpcTransport(self.hyper_client.clone());
-            let mut logs = LogsServiceClient::with_origin(transport.clone(), uri.clone());
-            let mut metrics = MetricsServiceClient::with_origin(transport, uri.clone());
-            if let Some(enc) = self.compression {
-                logs = logs.send_compressed(enc).accept_compressed(enc);
-                metrics = metrics.send_compressed(enc).accept_compressed(enc);
-            }
-            self.clients = Some(CachedClients {
-                uri: uri.clone(),
-                logs,
-                metrics,
-            });
-        }
-        let c = self.clients.as_ref().expect("just populated");
-        match signal {
-            OtlpSignal::Logs(_) => SignalClient::Logs(c.logs.clone()),
-            OtlpSignal::Metrics(_) => SignalClient::Metrics(c.metrics.clone()),
-        }
-    }
+    client: Http2Client<TonicBody>,
+    compression: Option<CompressionEncoding>,
+    headers: Arc<[MetadataHeader]>,
 }
 
 impl Service<OtlpGrpcRequest> for OtlpGrpcService {
@@ -565,56 +493,51 @@ impl Service<OtlpGrpcRequest> for OtlpGrpcService {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, mut req: OtlpGrpcRequest) -> Self::Future {
+    fn call(&mut self, req: OtlpGrpcRequest) -> Self::Future {
         let (protocol, endpoint) = crate::sinks::util::uri::protocol_endpoint(req.uri.clone());
-        // Rebuild clients if the URI changed; clone only the client for this signal type.
-        let client = self.client_for_signal(&req.uri, &req.signal);
-        let static_headers = std::sync::Arc::clone(&self.headers);
-        let metadata = std::mem::take(req.metadata_mut());
-        let events_byte_size = metadata.into_events_estimated_json_encoded_byte_size();
+        let transport = GrpcTransport(self.client.clone());
+        let compression = self.compression;
+        let byte_size = req.metadata.request_encoded_size();
+        let events_byte_size = req.metadata.into_events_estimated_json_encoded_byte_size();
+        let mut rpc = tonic::Request::new(());
+        for (key, value) in self.headers.iter().chain(&req.dynamic_headers) {
+            rpc.metadata_mut().insert(key.clone(), value.clone());
+        }
 
         let future = async move {
-            macro_rules! export {
-                ($client:expr, $payload:expr) => {{
-                    let len = $payload.encoded_len();
-                    let mut grpc_req = tonic::Request::new($payload);
-                    for (key, value) in static_headers.iter() {
-                        grpc_req.metadata_mut().insert(key.clone(), value.clone());
+            let had_partial_success = match req.signal {
+                OtlpSignal::Logs(payload) => {
+                    let mut client = LogsServiceClient::with_origin(transport, req.uri);
+                    if let Some(encoding) = compression {
+                        client = client.send_compressed(encoding).accept_compressed(encoding);
                     }
-                    for (key, value) in &req.dynamic_headers {
-                        grpc_req.metadata_mut().insert(key.clone(), value.clone());
+                    client.export(rpc.map(|()| payload)).await.map(|response| {
+                        response.into_inner().partial_success.is_some_and(|ps| {
+                            report_partial_success(
+                                ps.rejected_log_records,
+                                &ps.error_message,
+                                "logs",
+                            )
+                        })
+                    })
+                }
+                OtlpSignal::Metrics(payload) => {
+                    let mut client = MetricsServiceClient::with_origin(transport, req.uri);
+                    if let Some(encoding) = compression {
+                        client = client.send_compressed(encoding).accept_compressed(encoding);
                     }
-                    let response = $client
-                        .export(grpc_req)
-                        .map_err(|source| OtlpGrpcError::Request { source })
-                        .await?;
-                    (len, response.into_inner())
-                }};
+                    client.export(rpc.map(|()| payload)).await.map(|response| {
+                        response.into_inner().partial_success.is_some_and(|ps| {
+                            report_partial_success(
+                                ps.rejected_data_points,
+                                &ps.error_message,
+                                "metrics",
+                            )
+                        })
+                    })
+                }
             }
-
-            // The signal variant and the client type are always aligned — both are derived
-            // from `req.signal` in `client_for_signal` — so the mixed arms are unreachable.
-            let (byte_size, had_partial_success) = match (req.signal, client) {
-                (OtlpSignal::Logs(r), SignalClient::Logs(mut c)) => {
-                    let (len, resp) = export!(c, r);
-                    let partial = resp.partial_success.is_some_and(|ps| {
-                        report_partial_success(ps.rejected_log_records, &ps.error_message, "logs")
-                    });
-                    (len, partial)
-                }
-                (OtlpSignal::Metrics(r), SignalClient::Metrics(mut c)) => {
-                    let (len, resp) = export!(c, r);
-                    let partial = resp.partial_success.is_some_and(|ps| {
-                        report_partial_success(
-                            ps.rejected_data_points,
-                            &ps.error_message,
-                            "metrics",
-                        )
-                    });
-                    (len, partial)
-                }
-                _ => unreachable!("signal variant and cached client are always aligned"),
-            };
+            .map_err(|source| OtlpGrpcError::Request { source })?;
 
             emit(EndpointBytesSent {
                 byte_size,
@@ -647,282 +570,97 @@ fn report_partial_success(rejected: i64, error_message: &str, signal: &str) -> b
     rejected > 0
 }
 
-// ── Sink ─────────────────────────────────────────────────────────────────────
-
-/// Partition key for gRPC batches. Events that render to different URIs or
-/// dynamic headers must be sent in separate requests, so they are batched
-/// independently.
+/// Requests can share a batch only if they use the same RPC, URI and metadata.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct BatchPartitionKey {
+    signal: std::mem::Discriminant<OtlpSignal>,
     uri: Uri,
-    headers: Vec<(
-        tonic::metadata::AsciiMetadataKey,
-        tonic::metadata::AsciiMetadataValue,
-    )>,
+    headers: Vec<MetadataHeader>,
 }
 
 struct GrpcPartitioner;
 
 impl Partitioner for GrpcPartitioner {
-    type Item = OtlpEventData;
+    type Item = OtlpGrpcRequest;
     type Key = BatchPartitionKey;
     type Error = Infallible;
 
     fn partition(
         &self,
-        item: &OtlpEventData,
+        request: &OtlpGrpcRequest,
     ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
         Ok(PartitionDecision::Route(BatchPartitionKey {
-            uri: item.uri.clone(),
-            headers: item.dynamic_headers.clone(),
+            signal: discriminant(&request.signal),
+            uri: request.uri.clone(),
+            headers: request.dynamic_headers.clone(),
         }))
     }
 }
 
-/// Intermediate event data extracted before batching.
-struct OtlpEventData {
-    byte_size: usize,
-    json_byte_size: GroupedCountByteSize,
-    finalizers: EventFinalizers,
-    signal: OtlpSignal,
-    uri: Uri,
-    dynamic_headers: Vec<(
-        tonic::metadata::AsciiMetadataKey,
-        tonic::metadata::AsciiMetadataValue,
-    )>,
-}
-
-impl ByteSizeOf for OtlpEventData {
-    fn size_of(&self) -> usize {
-        std::mem::size_of::<Self>() + self.allocated_bytes()
-    }
-
-    fn allocated_bytes(&self) -> usize {
-        self.byte_size
-    }
-}
-
-impl Finalizable for OtlpEventData {
-    fn take_finalizers(&mut self) -> EventFinalizers {
-        self.finalizers.take_finalizers()
-    }
-}
-
-/// OTLP signal payload. Used as per-event intermediate data before batching and as the
-/// request payload sent via gRPC after batching. Each variant corresponds to one signal
-/// type so that requests can be retried independently.
 #[derive(Clone)]
 enum OtlpSignal {
     Logs(ExportLogsServiceRequest),
     Metrics(ExportMetricsServiceRequest),
 }
 
-/// Per-signal accumulator tracking the merged proto request and its associated
-/// event metadata. Kept separate so each signal can be retried independently.
-struct SignalData<R> {
-    request: R,
-    finalizers: EventFinalizers,
-    event_count: usize,
-    byte_size: usize,
-    json_byte_size: GroupedCountByteSize,
-}
-
-impl<R> SignalData<R> {
-    const fn new(
-        request: R,
-        finalizers: EventFinalizers,
-        byte_size: usize,
-        json_byte_size: GroupedCountByteSize,
-    ) -> Self {
-        SignalData {
-            request,
-            finalizers,
-            event_count: 1,
-            byte_size,
-            json_byte_size,
+impl OtlpSignal {
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::Logs(request) => request.encoded_len(),
+            Self::Metrics(request) => request.encoded_len(),
         }
     }
+}
 
-    fn merge(
-        &mut self,
-        req: R,
-        finalizers: EventFinalizers,
-        byte_size: usize,
-        json_byte_size: GroupedCountByteSize,
-        merge_req: impl FnOnce(&mut R, R),
-    ) {
-        merge_req(&mut self.request, req);
-        self.finalizers.merge(finalizers);
-        self.event_count += 1;
-        self.byte_size += byte_size;
-        self.json_byte_size += json_byte_size;
+impl OtlpGrpcRequest {
+    const fn encoded_len(&self) -> usize {
+        self.metadata.request_encoded_size()
+    }
+
+    fn merge(mut self, next: Self) -> Self {
+        match (&mut self.signal, next.signal) {
+            (OtlpSignal::Logs(batch), OtlpSignal::Logs(request)) => {
+                batch.resource_logs.extend(request.resource_logs);
+            }
+            (OtlpSignal::Metrics(batch), OtlpSignal::Metrics(request)) => {
+                batch.resource_metrics.extend(request.resource_metrics);
+            }
+            _ => unreachable!("the partition key includes the signal"),
+        }
+        self.metadata = self.metadata + &next.metadata;
+        self.finalizers.merge(next.finalizers);
+        self
     }
 }
 
-/// Accumulator for a batch of OTLP events, separated by signal type so that
-/// the resulting requests can be retried independently.
-#[derive(Default)]
-struct OtlpBatch {
-    logs: Option<SignalData<ExportLogsServiceRequest>>,
-    metrics: Option<SignalData<ExportMetricsServiceRequest>>,
-}
-
-impl OtlpBatch {
-    fn push(&mut self, item: OtlpEventData) {
-        let OtlpEventData {
-            byte_size,
-            json_byte_size,
-            finalizers,
-            signal,
-            uri: _,
-            dynamic_headers: _,
-        } = item;
-        match signal {
-            OtlpSignal::Logs(req) => match &mut self.logs {
-                Some(existing) => {
-                    existing.merge(req, finalizers, byte_size, json_byte_size, |e, r| {
-                        e.resource_logs.extend(r.resource_logs);
-                    });
-                }
-                slot => *slot = Some(SignalData::new(req, finalizers, byte_size, json_byte_size)),
-            },
-            OtlpSignal::Metrics(req) => match &mut self.metrics {
-                Some(existing) => {
-                    existing.merge(req, finalizers, byte_size, json_byte_size, |e, r| {
-                        e.resource_metrics.extend(r.resource_metrics);
-                    });
-                }
-                slot => *slot = Some(SignalData::new(req, finalizers, byte_size, json_byte_size)),
-            },
+impl ValidatedGrpc {
+    fn render_target(&self, event: &Event) -> crate::Result<(Uri, Vec<MetadataHeader>)> {
+        let uri = if let Some(uri) = &self.static_uri {
+            uri.clone()
+        } else {
+            let rendered = self
+                .uri_template
+                .render_string(event)
+                .map_err(|error| format!("failed to render gRPC URI: {error}"))?;
+            let uri = parse_rendered_grpc_uri(&rendered, self.tls_configured)?;
+            grpc_origin(&uri, self.tls_configured)?
+        };
+        let mut headers = Vec::with_capacity(self.dynamic_headers.len());
+        for (key, template) in &self.dynamic_headers {
+            let rendered = template
+                .render_string(event)
+                .map_err(|error| format!("failed to render gRPC metadata for {key}: {error}"))?;
+            let value = tonic::metadata::AsciiMetadataValue::try_from(rendered.as_str())
+                .map_err(|error| format!("invalid gRPC metadata for {key}: {error}"))?;
+            headers.push((key.clone(), value));
         }
+        Ok((uri, headers))
     }
 }
 
 struct OtlpGrpcSink<S> {
-    batch_settings: BatcherSettings,
     service: S,
-    uri_template: ConfinedUriTemplate,
-    /// Used only to pick the default scheme (`http` vs `https`) when the rendered URI
-    /// has no explicit scheme. The connector itself handles both schemes.
-    tls_configured: bool,
-    dynamic_header_templates: Vec<(tonic::metadata::AsciiMetadataKey, ConfinedTemplate)>,
-}
-
-impl<S> OtlpGrpcSink<S>
-where
-    S: Service<OtlpGrpcRequest> + Send + 'static,
-    S::Future: Send + 'static,
-    S::Response: DriverResponse + Send + 'static,
-    S::Error: fmt::Debug + Into<crate::Error> + Send,
-{
-    async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
-        let mut serializer = OtlpSerializer::new().map_err(|e| {
-            error!("Failed to create OTLP serializer: {}", e);
-        })?;
-
-        let uri_template = self.uri_template.clone();
-        let tls_configured = self.tls_configured;
-        let dynamic_header_templates = self.dynamic_header_templates.clone();
-
-        input
-            .filter_map(move |mut event| {
-                let rendered = match uri_template.render_string(&event) {
-                    Ok(s) => s,
-                    Err(e) => return reject_event(event.take_finalizers(), format!("failed to render gRPC URI template: {e}")),
-                };
-                let parsed = match parse_rendered_grpc_uri(&rendered, tls_configured) {
-                    Ok(u) => u,
-                    Err(e) => return reject_event(event.take_finalizers(), format!("failed to parse rendered gRPC URI: {e}")),
-                };
-                let uri = match grpc_origin(&parsed, tls_configured) {
-                    Ok(u) => u,
-                    Err(e) => return reject_event(event.take_finalizers(), format!("invalid gRPC URI after rendering template: {e}")),
-                };
-
-                // Render dynamic headers. If any required header fails to render or produces a
-                // non-ASCII value, drop the entire event rather than forwarding without it.
-                // Silently omitting a header (e.g. X-Tenant-ID) could bypass authorization on
-                // the receiving collector.
-                let mut dynamic_headers = Vec::with_capacity(dynamic_header_templates.len());
-                for (key, template) in &dynamic_header_templates {
-                    match template.render_string(&event) {
-                        Ok(rendered) => {
-                            match tonic::metadata::AsciiMetadataValue::try_from(rendered.as_str()) {
-                                Ok(value) => dynamic_headers.push((key.clone(), value)),
-                                Err(e) => {
-                                    return reject_event(event.take_finalizers(), format!(
-                                        "gRPC metadata value for key {:?} is not valid ASCII: {e}",
-                                        key.as_str()
-                                    ));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            return reject_event(event.take_finalizers(), format!(
-                                "failed to render gRPC metadata template for key {:?}: {e}",
-                                key.as_str()
-                            ));
-                        }
-                    }
-                }
-
-                let mut json_byte_size = telemetry().create_request_count_byte_size();
-                json_byte_size.add_event(&event, event.estimated_json_encoded_size_of());
-                let byte_size = event.size_of();
-                let finalizers = event.take_finalizers();
-                match encode_event(&mut serializer, event) {
-                    Ok(signal) => {
-                        let data = OtlpEventData {
-                            byte_size,
-                            json_byte_size,
-                            finalizers,
-                            signal,
-                            uri,
-                            dynamic_headers,
-                        };
-                        futures::future::ready(Some(data))
-                    }
-                    Err(error) => reject_event(finalizers, error),
-                }
-            })
-            // Partition by (rendered URI, dynamic headers) so that events destined for
-            // different collectors or with different tenant metadata are never merged into
-            // the same batch. Each partition is independently flushed by size or timeout.
-            //
-            // `as_byte_size_config` is intentional here: the primary flush triggers are the
-            // event-count limit (default 1000, from `RealtimeEventBasedDefaultBatchSettings`)
-            // and the 1s timeout. The byte limit defaults to `usize::MAX` (effectively
-            // disabled) because `MAX_BYTES = None` for that settings type. `as_byte_size_config`
-            // selects `ByteSizeOf` as the size metric so that an operator-configured
-            // `batch.max_bytes` is measured consistently with the rest of Vector.
-            .batched_partitioned(
-                GrpcPartitioner,
-                self.batch_settings.timeout,
-                |_| self.batch_settings.as_byte_size_config(),
-            )
-            .unwrap_infallible()
-            .flat_map(|(BatchPartitionKey { uri, headers }, items)| {
-                // Reduce the partitioned items into per-signal accumulators.
-                let mut batch = OtlpBatch::default();
-                for item in items {
-                    batch.push(item);
-                }
-
-                let mut requests = Vec::new();
-
-                if let Some(data) = batch.logs {
-                    requests.push(signal_into_request(data, OtlpSignal::Logs, &uri, headers.clone()));
-                }
-                if let Some(data) = batch.metrics {
-                    requests.push(signal_into_request(data, OtlpSignal::Metrics, &uri, headers));
-                }
-
-                futures::stream::iter(requests)
-            })
-            .into_driver(self.service)
-            .run()
-            .await
-    }
+    config: ValidatedGrpc,
 }
 
 #[async_trait]
@@ -934,11 +672,64 @@ where
     S::Error: fmt::Debug + Into<crate::Error> + Send,
 {
     async fn run(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
-        self.run_inner(input).await
+        let mut serializer = OtlpSerializer::new().map_err(|e| {
+            error!("Failed to create OTLP serializer: {}", e);
+        })?;
+
+        let config = self.config;
+        let batch_settings = config.batch_settings;
+        input
+            .filter_map(move |mut event| {
+                let (uri, dynamic_headers) = match config.render_target(&event) {
+                    Ok(target) => target,
+                    Err(error) => return reject_event(event.take_finalizers(), error),
+                };
+                let mut json_byte_size = telemetry().create_request_count_byte_size();
+                json_byte_size.add_event(&event, event.estimated_json_encoded_size_of());
+                let byte_size = event.size_of();
+                let finalizers = event.take_finalizers();
+                match encode_event(&mut serializer, event) {
+                    Ok(signal) => {
+                        let encoded_len = signal.encoded_len();
+                        if encoded_len > batch_settings.size_limit {
+                            finalizers.update_status(EventStatus::Rejected);
+                            emit(LargeEventDroppedError {
+                                length: encoded_len,
+                                max_length: batch_settings.size_limit,
+                            });
+                            return futures::future::ready(None);
+                        }
+                        futures::future::ready(Some(OtlpGrpcRequest {
+                            signal,
+                            uri,
+                            dynamic_headers,
+                            finalizers,
+                            metadata: RequestMetadata::new(
+                                1,
+                                byte_size,
+                                encoded_len,
+                                encoded_len,
+                                json_byte_size,
+                            ),
+                        }))
+                    }
+                    Err(error) => reject_event(finalizers, error),
+                }
+            })
+            // Each export has one repeated resource field, so concatenating its entries
+            // adds their individual encoded lengths exactly.
+            .batched_partitioned(GrpcPartitioner, batch_settings.timeout, move |_| {
+                batch_settings.as_item_size_config(OtlpGrpcRequest::encoded_len)
+            })
+            .unwrap_infallible()
+            .filter_map(|(_, batch)| {
+                futures::future::ready(batch.into_iter().reduce(OtlpGrpcRequest::merge))
+            })
+            .into_driver(self.service)
+            .run()
+            .await
     }
 }
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Build a typed export request. OTLP-shaped events use the same field precedence as the codec.
 fn encode_event(
@@ -977,7 +768,7 @@ fn encode_event(
 fn reject_event(
     finalizers: EventFinalizers,
     reason: impl fmt::Display,
-) -> futures::future::Ready<Option<OtlpEventData>> {
+) -> futures::future::Ready<Option<OtlpGrpcRequest>> {
     let reason = reason.to_string();
     finalizers.update_status(EventStatus::Rejected);
     emit(SinkRequestBuildError { error: &reason });
@@ -989,33 +780,9 @@ fn reject_event(
     futures::future::ready(None)
 }
 
-/// Build an [`OtlpGrpcRequest`] from a per-signal accumulator.
-fn signal_into_request<R: prost::Message>(
-    data: SignalData<R>,
-    make_signal: fn(R) -> OtlpSignal,
-    uri: &Uri,
-    dynamic_headers: Vec<(
-        tonic::metadata::AsciiMetadataKey,
-        tonic::metadata::AsciiMetadataValue,
-    )>,
-) -> OtlpGrpcRequest {
-    let byte_size = data.request.encoded_len();
-    let bytes_len = NonZeroUsize::new(byte_size.max(1)).expect("should be non-zero");
-    let builder =
-        RequestMetadataBuilder::new(data.event_count, data.byte_size, data.json_byte_size);
-    OtlpGrpcRequest {
-        signal: make_signal(data.request),
-        uri: uri.clone(),
-        dynamic_headers,
-        finalizers: data.finalizers,
-        metadata: builder.with_request_size(bytes_len),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     use tokio::{net::TcpListener, sync::mpsc};
     use tokio_stream::wrappers::TcpListenerStream;
@@ -1074,7 +841,8 @@ mod tests {
         for (tls, scheme) in [(None, "http"), (Some(TlsConfig::default()), "https")] {
             let config = GrpcSinkConfig {
                 uri: UriTemplate::try_from("localhost:4317/otlp").unwrap(),
-                compression: None,
+                compression: Compression::None,
+                acknowledgements: AcknowledgementsConfig::default(),
                 batch: BatchConfig::default(),
                 request: RequestConfig::default(),
                 tls,
@@ -1112,7 +880,7 @@ mod tests {
         let healthcheck = grpc_healthcheck(
             client,
             Some(uri),
-            Vec::new(),
+            Arc::default(),
             SinkHealthcheckOptions::default(),
         );
         let accept = async {
@@ -1285,6 +1053,95 @@ mod tests {
                 source: without_retry_info,
             })
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_after_the_collector_delay_and_local_backoff() {
+        use crate::sinks::util::retries::{FibonacciRetryPolicy, JitterMode};
+        use tower::retry::Policy;
+
+        for (hint, expected) in [(8, 8), (1, 2)] {
+            let local = Duration::from_secs(2);
+            let mut policy =
+                FibonacciRetryPolicy::new(1, local, local, OtlpGrpcRetryLogic, JitterMode::None);
+            let mut request = OtlpGrpcRequest {
+                signal: OtlpSignal::Logs(ExportLogsServiceRequest::default()),
+                uri: "http://localhost:4317".parse().unwrap(),
+                dynamic_headers: Vec::new(),
+                metadata: RequestMetadata::default(),
+                finalizers: EventFinalizers::default(),
+            };
+            let error = OtlpGrpcError::Request {
+                source: tonic::Status::with_error_details(
+                    Code::ResourceExhausted,
+                    "throttled",
+                    ErrorDetails::with_retry_info(Some(Duration::from_secs(hint))),
+                ),
+            };
+            let now = tokio::time::Instant::now();
+            policy
+                .retry(&mut request, &mut Err(Box::new(error)))
+                .unwrap()
+                .await;
+            assert_eq!(now.elapsed(), Duration::from_secs(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn batches_by_encoded_size_and_rejects_only_oversized_events() {
+        let config: GrpcSinkConfig =
+            serde_yaml::from_str("uri: http://localhost:4317\nbatch: {timeout_secs: 60}").unwrap();
+        let validated = config.validate().unwrap();
+        let max_bytes = 4 * 1024 * 1024;
+        assert_eq!(validated.batch_settings.size_limit, max_bytes);
+
+        let (sent, mut batches) = mpsc::unbounded_channel();
+        let service = tower::service_fn(move |req: OtlpGrpcRequest| {
+            let size = req.signal.encoded_len();
+            assert!(size <= max_bytes);
+            assert_eq!(req.metadata.request_encoded_size(), size);
+            let count = req.metadata.event_count();
+            sent.send((matches!(req.signal, OtlpSignal::Logs(_)), count))
+                .unwrap();
+            futures::future::ready(Ok::<_, crate::Error>(OtlpGrpcResponse {
+                events_byte_size: req.metadata.into_events_estimated_json_encoded_byte_size(),
+                had_partial_success: false,
+            }))
+        });
+        let sink = OtlpGrpcSink {
+            config: validated,
+            service,
+        };
+        let (notifier, rejected) = BatchNotifier::new_with_receiver();
+        let oversized =
+            Event::Log(LogEvent::from("x".repeat(max_bytes)).with_batch_notifier(&notifier));
+        drop(notifier);
+        let metric = Event::Metric(Metric::new(
+            "requests",
+            MetricKind::Absolute,
+            MetricValue::Counter { value: 1.0 },
+        ));
+        let log = Event::Log(LogEvent::from("x".repeat(5 * 1024)));
+        let input = std::iter::repeat_n(log.clone(), 500)
+            .chain([oversized, metric])
+            .chain(std::iter::repeat_n(log, 500));
+        Box::new(sink)
+            .run(Box::pin(futures::stream::iter(input)))
+            .await
+            .unwrap();
+        assert_eq!(rejected.await, BatchStatus::Rejected);
+        let mut log_batches = Vec::new();
+        let mut metric_batches = Vec::new();
+        while let Some((is_log, count)) = batches.recv().await {
+            if is_log {
+                log_batches.push(count);
+            } else {
+                metric_batches.push(count);
+            }
+        }
+        assert_eq!(log_batches.len(), 2);
+        assert_eq!(log_batches.iter().sum::<usize>(), 1000);
+        assert_eq!(metric_batches, [1]);
     }
 
     #[test]

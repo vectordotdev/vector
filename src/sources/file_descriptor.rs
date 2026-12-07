@@ -11,7 +11,7 @@ use vector_lib::{
     lookup::lookup_v2::OptionalValuePath,
 };
 
-use super::{FileDescriptorConfig, outputs};
+use super::file_descriptors::{FileDescriptorConfig, outputs};
 use crate::{
     config::{GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
     serde::default_decoding,

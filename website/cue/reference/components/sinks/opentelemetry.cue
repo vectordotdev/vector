@@ -39,8 +39,10 @@ components: sinks: opentelemetry: {
 			"""]
 		warnings: [
 			"""
-				The gRPC transport accepts logs and metrics and defaults to batching up to 1,000
-				Vector events with no byte limit. Use the HTTP transport for traces.
+				The gRPC transport accepts logs and metrics. Each request defaults to a maximum
+				of 1,000 events or 4 MiB of uncompressed Protobuf. Set `compression` to `none`,
+				`gzip`, or `zstd` and use `request.headers.authorization` for credentials.
+				gRPC uses the default compression level. Use the HTTP transport for traces.
 				""",
 			"""
 				The nested `protocol` block for OTLP/HTTP is deprecated. Use `protocol: http` and move
@@ -59,6 +61,7 @@ components: sinks: opentelemetry: {
 	}
 
 	configuration: generated.components.sinks.opentelemetry.configuration
+	configuration: encoding: type: object: examples: [{codec: "otlp"}]
 	how_it_works: {
 		otlp_root_fields: {
 			title: "Events with the OTLP structure"

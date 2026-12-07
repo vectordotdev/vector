@@ -61,9 +61,6 @@ generated: components: sinks: opentelemetry: configuration: {
 					"""
 			}
 		}
-		warnings: [
-			"The `grpc` protocol only supports `none`, `gzip`, and `zstd`. Specifying any other algorithm causes Vector to fail at startup."
-		]
 	}
 	dangerously_allow_unconfined_template_resolution: {
 		description: """
@@ -98,7 +95,7 @@ generated: components: sinks: opentelemetry: configuration: {
 		type:          _schemaDefinitions["codecs::encoding::framing::framer::FramingConfig"]
 	}
 	method: {
-		description:   "The HTTP method to use. Defaults to `post`."
+		description:   "The HTTP method to use when making the request."
 		relevant_when: #"protocol = "http""#
 		required:      false
 		type: string: {
@@ -116,34 +113,49 @@ generated: components: sinks: opentelemetry: configuration: {
 		}
 	}
 	payload_prefix: {
-		description:   "A string to prefix the payload with."
+		description: """
+			A string to prefix the payload with.
+
+			This option is ignored if the encoding is not character delimited JSON.
+
+			If specified, the `payload_suffix` must also be specified and together they must produce a valid JSON object.
+			"""
 		relevant_when: #"protocol = "http""#
 		required:      false
-		type: string: default: ""
+		type: string: {
+			default:  ""
+			examples: [#"{"data":"#]
+		}
 	}
 	payload_suffix: {
-		description:   "A string to suffix the payload with."
+		description: """
+			A string to suffix the payload with.
+
+			This option is ignored if the encoding is not character delimited JSON.
+
+			If specified, the `payload_prefix` must also be specified and together they must produce a valid JSON object.
+			"""
 		relevant_when: #"protocol = "http""#
 		required:      false
-		type: string: default: ""
+		type: string: {
+			default: ""
+			examples: [
+				"}"
+			]
+		}
 	}
 	protocol: {
 		description: "The transport protocol to use."
 		required:    true
 		type: string: enum: {
-			grpc: "Send OTLP data over gRPC."
+			grpc: "Send OTLP logs and metrics over gRPC."
 			http: "Send OTLP data over HTTP."
 		}
 	}
 	request: {
-		description: """
-			Outbound request settings for retries, concurrency, timeouts, and headers.
-
-			For gRPC, Vector forwards `request.headers` as gRPC metadata. To authenticate gRPC
-			requests, set a header such as `authorization: "Bearer <token>"`.
-			"""
-		required: false
-		type:     _schemaDefinitions["vector::sinks::util::http::RequestConfig"]
+		description: "Outbound HTTP request settings."
+		required:    false
+		type:        _schemaDefinitions["vector::sinks::util::http::RequestConfig"]
 	}
 	retry_strategy: {
 		description: """
@@ -164,27 +176,14 @@ generated: components: sinks: opentelemetry: configuration: {
 	}
 	uri: {
 		description: """
-			The URI to send requests to.
+			The full URI to make HTTP requests to.
 
-			Supports template syntax (e.g. `http://localhost:4317/{{ tenant }}`). Use `http://` or
-			`https://` and specify the collector's port. For gRPC, an omitted scheme defaults
-			to `https` when `tls` is configured and to `http` otherwise.
-
-			For the gRPC transport, Vector renders the URI for each event and batches events
-			that share the same destination and metadata.
-
-			# Examples
-
-			- `http://localhost:4317` (gRPC)
-			- `http://localhost:5318/v1/logs` (HTTP)
+			This should include the protocol and host, but can also include the port, path, and any other valid part of a URI.
 			"""
 		required: true
 		type: string: {
-			examples: ["http://localhost:4317", "http://localhost:5318/v1/logs"]
+			examples: ["https://10.22.212.22:9000/endpoint"]
 			syntax:   "template"
 		}
-		warnings: [
-			"URI templates are confined to their configured authority and path prefix. Dynamic authorities require `dangerously_allow_unconfined_template_resolution = true`."
-		]
 	}
 }

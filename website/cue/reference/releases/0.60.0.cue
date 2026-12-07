@@ -13,7 +13,7 @@ releases: "0.60.0": {
 		- [2 performance improvements](/releases/0.60.0/#performance-improvements)
 		- [10 bug fixes](/releases/0.60.0/#bug-fixes)
 
-		Upgrading to 0.60? Read the [upgrade guide](/highlights/2026-10-19-0-60-0-upgrade-guide/).
+		Upgrading to 0.60? Read the [upgrade guide](/releases/0.60.0/#upgrade-guide).
 		"""#
 
 	date: "2026-10-19"
@@ -213,7 +213,9 @@ releases: "0.60.0": {
 	vrl_changelog: #"""
 		### [0.37.0 (2026-10-19)](https://github.com/vectordotdev/vrl/releases/tag/v0.37.0)
 		
-		#### Enhancements
+		<a id="enhancements" aria-hidden="true"></a>
+
+		#### Performance Improvements
 		
 		- Avoid allocating lookup paths for each event and metadata field read.
 		

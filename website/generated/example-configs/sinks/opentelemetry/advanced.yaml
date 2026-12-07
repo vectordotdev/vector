@@ -6,4 +6,4 @@ sinks:
     compression: none
     dangerously_allow_unconfined_template_resolution: false
     protocol: grpc
-    uri: http://localhost:4317
+    uri: https://10.22.212.22:9000/endpoint
