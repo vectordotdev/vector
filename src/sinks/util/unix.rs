@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, stream::BoxStream};
 use snafu::{ResultExt, Snafu};
+use stream_cancel::Tripwire;
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixDatagram, UnixStream},
@@ -76,6 +77,9 @@ impl UnixSinkConfig {
     /// # Errors
     ///
     /// Currently infallible; connection errors are deferred to the healthcheck and sink.
+    ///
+    /// `input_detach` is the topology's `SinkContext::input_detach` signal: once it fires a
+    /// stream-mode sink stops retrying failed sends and marks the queued events as errored.
     pub fn build(
         &self,
         transformer: Transformer,
@@ -85,9 +89,10 @@ impl UnixSinkConfig {
         + Sync
         + 'static,
         unix_mode: UnixMode,
+        input_detach: Option<Tripwire>,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
         let connector = UnixConnector::new(self.path.clone(), unix_mode);
-        let sink = UnixSink::new(connector.clone(), transformer, encoder);
+        let sink = UnixSink::new(connector.clone(), transformer, encoder, input_detach);
         Ok((
             VectorSink::from_event_streamsink(sink),
             Box::pin(async move { connector.healthcheck().await }),
@@ -185,6 +190,7 @@ where
     connector: UnixConnector,
     transformer: Transformer,
     encoder: E,
+    input_detach: Option<Tripwire>,
 }
 
 impl<E> UnixSink<E>
@@ -195,11 +201,13 @@ where
         connector: UnixConnector,
         transformer: Transformer,
         encoder: E,
+        input_detach: Option<Tripwire>,
     ) -> Self {
         Self {
             connector,
             transformer,
             encoder,
+            input_detach,
         }
     }
 
@@ -247,6 +255,7 @@ where
 
         run_stream_sink(
             input,
+            self.input_detach.clone(),
             || self.connect(),
             |error| {
                 emit(SocketStreamSendError {
@@ -328,7 +337,8 @@ mod tests {
                 .build(
                     Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Stream
+                    UnixMode::Stream,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -340,7 +350,8 @@ mod tests {
                 .build(
                     Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Datagram
+                    UnixMode::Datagram,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -355,7 +366,8 @@ mod tests {
                 .build(
                     Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Stream
+                    UnixMode::Stream,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -367,7 +379,8 @@ mod tests {
                 .build(
                     Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Datagram
+                    UnixMode::Datagram,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -394,6 +407,7 @@ mod tests {
                     TextSerializerConfig::default().build().into(),
                 ),
                 UnixMode::Stream,
+                None,
             )
             .unwrap();
 
@@ -452,6 +466,7 @@ mod tests {
                     TextSerializerConfig::default().build().into(),
                 ),
                 UnixMode::Datagram,
+                None,
             )
             .unwrap();
 

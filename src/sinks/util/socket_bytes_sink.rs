@@ -9,8 +9,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{Sink, SinkExt, Stream, StreamExt, future::poll_fn, stream::Peekable};
+use futures::{Sink, SinkExt, Stream, future::poll_fn};
 use pin_project::{pin_project, pinned_drop};
+use stream_cancel::Tripwire;
 use tokio::{io::AsyncWrite, time::sleep};
 use tokio_util::codec::{BytesCodec, FramedWrite};
 use vector_lib::{
@@ -252,29 +253,34 @@ type Connection<T> = (BytesSink<T>, OpenToken<fn(usize)>);
 ///
 /// Encoded events are collected into a bounded [`PendingBatch`] and written over a connection
 /// that is opened lazily, only once there is something to send. Events are marked delivered
-/// only after the chunk containing them has been flushed. On a send failure the connection is
-/// dropped and the unflushed events are resent on a new connection after a jittered backoff,
-/// giving at-least-once delivery.
+/// once the chunk containing them has been flushed to the socket. On a send failure the
+/// connection is dropped and the unflushed events are resent on a new connection after a
+/// jittered backoff, so failures the sink observes locally do not lose events. A successful
+/// flush only means the kernel accepted the bytes: if the peer resets the connection before
+/// reading them, they are lost, so delivery to the destination remains best effort.
 ///
 /// `connect` must establish a connection, retrying internally until it succeeds. `on_error` is
 /// called for every send or close failure; events are not counted as discarded at that point
 /// because they remain queued for retry.
 ///
-/// If the input ends while the sink is waiting to retry, the sink stops and the queued events
-/// are marked errored rather than retried against a destination that may no longer be
-/// configured (for example when the topology detaches the sink's input during a reload). The
-/// end of the input is only observable while no further event is waiting on it, so a sink whose
-/// input still has events queued keeps retrying.
-pub(crate) async fn run_stream_sink<S, T, C, F, E>(input: S, mut connect: C, mut on_error: E)
-where
+/// The end of the input does not stop retries: queued events are still delivered once the
+/// destination recovers. Only `input_detach` (see `SinkContext::input_detach`) does. When it
+/// fires while the sink is connecting or waiting to retry, the sink stops and marks the queued
+/// events errored instead of retrying against a destination that is being reconfigured, so a
+/// configuration reload is not blocked by a failing destination.
+pub(crate) async fn run_stream_sink<S, T, C, F, E>(
+    mut input: S,
+    input_detach: Option<Tripwire>,
+    mut connect: C,
+    mut on_error: E,
+) where
     S: Stream<Item = EncodedEvent<Bytes>> + Unpin,
     T: AsyncWrite + Unpin,
     C: FnMut() -> F,
     F: Future<Output = BytesSink<T>>,
     E: FnMut(&IoError),
 {
-    let mut input = input.peekable();
-    let mut input_ended = false;
+    let mut detached = Box::pin(wait_detached(input_detach));
     let mut pending_batch = PendingBatch::new();
     let mut connection: Option<Connection<T>> = None;
     let mut send_failure_backoff = fresh_send_failure_backoff();
@@ -282,7 +288,7 @@ where
 
     loop {
         if pending_batch.is_empty() {
-            input_ended = fill_batch(&mut input, &mut pending_batch).await;
+            fill_batch(&mut input, &mut pending_batch).await;
 
             if pending_batch.is_empty() {
                 if let Some((mut sink, _open_token)) = connection.take()
@@ -295,8 +301,15 @@ where
         }
 
         if connection.is_none() {
-            let sink = connect().await;
-            connection = Some((sink, open_connection_gauge()));
+            // `connect` retries until it succeeds, which never happens while the destination
+            // refuses connections.
+            tokio::select! {
+                sink = connect() => connection = Some((sink, open_connection_gauge())),
+                () = &mut detached => {
+                    debug_detached(&pending_batch);
+                    break;
+                }
+            }
         }
         let (sink, _open_token) = connection
             .as_mut()
@@ -310,23 +323,11 @@ where
                     _ = sink.close().await;
                 }
 
-                let reconnect = async {
-                    if let Some(delay) = send_failure_backoff.next() {
-                        sleep(add_full_jitter(delay)).await;
-                    }
-                    let sink = connect().await;
-                    (sink, open_connection_gauge())
-                };
-                if input_ended {
-                    connection = Some(reconnect.await);
-                } else {
+                if let Some(delay) = send_failure_backoff.next() {
                     tokio::select! {
-                        reconnected = reconnect => connection = Some(reconnected),
-                        () = input_end(&mut input) => {
-                            debug!(
-                                message = "Input ended while retrying, discarding queued events.",
-                                count = pending_batch.len(),
-                            );
+                        () = sleep(add_full_jitter(delay)) => {}
+                        () = &mut detached => {
+                            debug_detached(&pending_batch);
                             break;
                         }
                     }
@@ -340,38 +341,45 @@ fn open_connection_gauge() -> OpenToken<fn(usize)> {
     OpenGauge::new().open(emit_connection_open as fn(usize))
 }
 
+/// Resolves once the topology detaches the sink's input; never resolves otherwise.
+async fn wait_detached(input_detach: Option<Tripwire>) {
+    // The tripwire resolves to `false` when its trigger is disabled rather than fired, for
+    // example when the sink is shut down normally.
+    if let Some(tripwire) = input_detach
+        && tripwire.await
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+fn debug_detached(pending_batch: &PendingBatch) {
+    debug!(
+        message = "Input detached while retrying, discarding queued events.",
+        count = pending_batch.len(),
+    );
+}
+
 /// Collects ready events into `batch` until it is full or the input has nothing ready.
 ///
-/// Waits for at least one event unless the input has ended. Returns whether the input is known
-/// to have ended, so that a batch collected from an input that already finished is still
-/// retried rather than mistaken for a detachment.
-async fn fill_batch<S>(input: &mut Peekable<S>, batch: &mut PendingBatch) -> bool
+/// Waits for at least one event unless the input has ended.
+async fn fill_batch<S>(input: &mut S, batch: &mut PendingBatch)
 where
     S: Stream<Item = EncodedEvent<Bytes>> + Unpin,
 {
     poll_fn(|cx| {
-        let mut input = Pin::new(&mut *input);
         loop {
             if batch.is_full() {
-                // Check, without waiting, whether the input has already finished.
-                return Poll::Ready(matches!(input.as_mut().poll_peek(cx), Poll::Ready(None)));
+                return Poll::Ready(());
             }
-            match input.as_mut().poll_next(cx) {
+            match Pin::new(&mut *input).poll_next(cx) {
                 Poll::Ready(Some(item)) => batch.push(item),
-                Poll::Ready(None) => return Poll::Ready(true),
                 Poll::Pending if batch.is_empty() => return Poll::Pending,
-                Poll::Pending => return Poll::Ready(false),
+                Poll::Ready(None) | Poll::Pending => return Poll::Ready(()),
             }
         }
     })
-    .await
-}
-
-/// Resolves once the input has ended; never resolves while an event is waiting on it.
-async fn input_end<S: Stream + Unpin>(input: &mut Peekable<S>) {
-    if Pin::new(input).peek().await.is_some() {
-        std::future::pending::<()>().await;
-    }
+    .await;
 }
 
 /// Writes the pending batch in chunks, retiring each chunk as soon as it has been flushed.

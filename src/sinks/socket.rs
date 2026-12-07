@@ -226,7 +226,7 @@ impl ValidatedSink for SocketSinkConfig {
     async fn build(
         &self,
         validated: &ValidatedSocket,
-        _cx: SinkContext,
+        cx: SinkContext,
     ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
         match (validated, &self.mode) {
             (
@@ -239,7 +239,13 @@ impl ValidatedSink for SocketSinkConfig {
             ) => {
                 let (framer, serializer) = encoding.build(SinkType::StreamBased)?;
                 let encoder = Encoder::<Framer>::new(framer, serializer);
-                config.build_with_address(host.clone(), *port, transformer.clone(), encoder)
+                config.build_with_address(
+                    host.clone(),
+                    *port,
+                    transformer.clone(),
+                    encoder,
+                    cx.input_detach,
+                )
             }
             (ValidatedSocket::Udp { transformer }, Mode::Udp(UdpMode { config, encoding })) => {
                 let serializer = encoding.build()?;
@@ -258,6 +264,7 @@ impl ValidatedSink for SocketSinkConfig {
                     transformer.clone(),
                     encoder,
                     super::util::service::net::UnixMode::Stream,
+                    cx.input_detach,
                 )
             }
             #[allow(unused)]
@@ -274,6 +281,7 @@ impl ValidatedSink for SocketSinkConfig {
                             transformer.clone(),
                             encoder,
                             super::util::service::net::UnixMode::Datagram,
+                            cx.input_detach,
                         )
                     }
                     else {

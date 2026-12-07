@@ -4,8 +4,9 @@ the write was flushed, so a connection teardown mid-send silently dropped the in
 
 Events are now collected into a batch that is flushed before being finalized as delivered, and only
 the events that actually flushed are marked delivered. If a flush fails, the connection is
-re-established and the unflushed events are retried, giving at-least-once delivery semantics
-(duplicates are possible on reconnect). The retried unit shrinks after each consecutive failure so a
+re-established and the unflushed events are retried (duplicates are possible on reconnect).
+Delivery remains best effort: a successful flush only means the operating system accepted the bytes,
+so data the peer had not yet read when it reset the connection can still be lost. The retried unit shrinks after each consecutive failure so a
 peer that closes the connection at a fixed record or byte boundary still makes forward progress
 instead of resending the same prefix indefinitely. The batch is bounded by both event count and
 total encoded size so large records cannot pin an unbounded amount of memory while the remote is
@@ -15,8 +16,9 @@ is cancelled or reloaded are marked as errored so acknowledgements reflect undel
 
 A send failure that is retried is reported as a component error but no longer counted in
 `component_discarded_events_total`; events are counted as discarded only if the sink stops before
-delivering them. If the sink's input is detached (for example during a configuration reload) while it
-is waiting to retry, it stops retrying instead of blocking the reload. TCP peers that shut down only
+delivering them. The end of the sink's input does not abandon queued events, but if the topology
+detaches the input (for example during a configuration reload that reuses the sink's buffer) while
+the sink is connecting or waiting to retry, it stops retrying instead of blocking the reload. TCP peers that shut down only
 their write half right after accepting the connection keep receiving events instead of triggering a
 reconnect loop.
 
