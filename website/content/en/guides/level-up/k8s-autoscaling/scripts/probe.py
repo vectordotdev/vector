@@ -146,9 +146,9 @@ def measure_pods(pods):
             stack.enter_context(port_forward(pod["metadata"]["name"], 18700 + i))
             for i, pod in enumerate(pods)
         ]
-        before = [snapshot(port) for port in ports]
+        before = [(snapshot(port), time.monotonic()) for port in ports]
         time.sleep(30)
-        after = [snapshot(port) for port in ports]
+        after = [(snapshot(port), time.monotonic()) for port in ports]
     # A container restart mid-window resets the process-local counters while
     # the pod (and its port-forward) stay alive: subtracting the pre-restart
     # values would then report negative or understated throughput.
@@ -158,12 +158,19 @@ def measure_pods(pods):
             "A Vector container restarted during the measurement window "
             "(counters reset): " + f"{before_restarts} -> {after_restarts}"
         )
-    # Keep the guide's two-snapshot, 30-second measurement method.
-    byte_delta = sum(end[0] - start[0] for start, end in zip(before, after))
-    event_delta = sum(end[1] - start[1] for start, end in zip(before, after))
+    # Normalize each pod's counters by its own elapsed sample interval so
+    # serial snapshot overhead does not inflate the rate at higher replica counts.
+    byte_rate = sum(
+        (end[0] - start[0]) / (end_time - start_time)
+        for (start, start_time), (end, end_time) in zip(before, after)
+    )
+    event_rate = sum(
+        (end[1] - start[1]) / (end_time - start_time)
+        for (start, start_time), (end, end_time) in zip(before, after)
+    )
     return {
-        "Throughput": f"{byte_delta / 30 / 1048576:.2f} MiB/s",
-        "Events/s": f"{event_delta / 30:.0f}",
+        "Throughput": f"{byte_rate / 1048576:.2f} MiB/s",
+        "Events/s": f"{event_rate:.0f}",
     }
 
 
