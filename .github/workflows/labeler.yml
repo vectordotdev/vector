@@ -2,12 +2,10 @@ name: "Pull Request Labeler"
 
 # Path-based labels for pull requests, configured in .github/labeler.yml.
 #
-# Replaces actions/labeler with `sync-labels: true`. Like it, this workflow writes the PR's label set
-# in one call, adding matching labels and removing listed labels that no longer match. That call
-# replaces the whole set, so a label added by someone else between the read and the write is lost
-# (actions/labeler#763). Deleting labels one at a time avoids the race but costs one request per
-# label, so instead the run reads the PR's label events after its write and restores every label that
-# was added during the run and then removed by its write, unless it owns that label.
+# Replaces actions/labeler with `sync-labels: true`. Instead of replacing the PR's full label set
+# with setLabels (which drops labels added concurrently by others, actions/labeler#763), this
+# workflow only touches labels declared in .github/labeler.yml: adding missing matches with one
+# REST addLabels call and removing stale matches with one GraphQL removeLabelsFromLabelable call.
 on:
   pull_request_target:
 
@@ -46,45 +44,30 @@ jobs:
             const fs = require('fs');
             const config = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/labeler.json`, 'utf8'));
 
-            // Supports the subset of the actions/labeler format that .github/labeler.yml uses:
-            //   "<label>": [{ changed-files: [{ any-glob-to-any-file: [<glob>, ...] }] }]
-            // Globs support `**`, `*` and `?` and match dotfiles. Anything else fails the run.
+            // Globs support `**`, `*`, and `?` and match dotfiles. Anything else fails the run.
             const globToRegExp = (glob) => {
               if (/[[\]{}!()+@]/.test(glob)) throw new Error(`unsupported glob syntax: ${glob}`);
-              let re = '';
-              for (let i = 0; i < glob.length; i++) {
-                const c = glob[i];
-                if (c === '*' && glob[i + 1] === '*') {
-                  const slashAfter = glob[i + 2] === '/';
-                  re += slashAfter ? '(?:.*/)?' : '.*';
-                  i += slashAfter ? 2 : 1;
-                } else if (c === '*') {
-                  re += '[^/]*';
-                } else if (c === '?') {
-                  re += '[^/]';
-                } else {
-                  re += c.replace(/[.^$|\\]/g, '\\$&');
-                }
-              }
+              const re = glob.replace(/\*\*\/|\*\*|\*|\?|[.^$|\\]/g, (m) => (
+                m === '**/' ? '(?:.*/)?' : m === '**' ? '.*' : m === '*' ? '[^/]*' : m === '?' ? '[^/]' : `\\${m}`
+              ));
               return new RegExp(`^${re}$`);
             };
-
-            const rules = new Map();
-            for (const [label, entries] of Object.entries(config)) {
-              const globs = [];
-              for (const entry of entries) {
-                for (const [key, matchers] of Object.entries(entry)) {
-                  if (key !== 'changed-files') throw new Error(`${label}: unsupported key ${key}`);
-                  for (const matcher of matchers) {
-                    for (const [kind, value] of Object.entries(matcher)) {
-                      if (kind !== 'any-glob-to-any-file') throw new Error(`${label}: unsupported matcher ${kind}`);
-                      globs.push(...[].concat(value).map(globToRegExp));
-                    }
-                  }
-                }
+            // Supports the subset of the actions/labeler format that .github/labeler.yml uses:
+            //   "<label>": [{ changed-files: [{ any-glob-to-any-file: [<glob>, ...] }] }]
+            const parseGlobs = (label, entries) => entries.flatMap((entry) => {
+              const keys = Object.keys(entry);
+              if (keys.length !== 1 || keys[0] !== 'changed-files') {
+                throw new Error(`${label}: unsupported rule ${keys.join(', ') || '(empty)'}`);
               }
-              rules.set(label, globs);
-            }
+              return entry['changed-files'].flatMap((matcher) => {
+                const kinds = Object.keys(matcher);
+                if (kinds.length !== 1 || kinds[0] !== 'any-glob-to-any-file') {
+                  throw new Error(`${label}: unsupported matcher ${kinds.join(', ') || '(empty)'}`);
+                }
+                return [].concat(matcher['any-glob-to-any-file']).map(globToRegExp);
+              });
+            });
+            const rules = new Map(Object.entries(config).map(([label, entries]) => [label, parseGlobs(label, entries)]));
 
             const pull = { owner: context.repo.owner, repo: context.repo.repo };
             const number = context.payload.pull_request.number;
@@ -94,37 +77,33 @@ jobs:
             // unmatched, so labels are only added, never removed.
             const filesCapped = files.length >= 3000;
 
-            // Lost labels are found by event order, not by time: `seen` is the newest event before the
-            // label read, and only later events count. Event IDs increase, so no clock is involved.
-            const listEvents = () => github.paginate(github.rest.issues.listEvents, { ...pull, issue_number: number, per_page: 100 });
-            const seen = (await listEvents()).reduce((max, e) => Math.max(max, e.id), 0);
-            // Read the labels as late as possible, right before the write.
-            const current = new Set((await github.paginate(github.rest.issues.listLabelsOnIssue, { ...pull, issue_number: number, per_page: 100 }))
-              .map((l) => l.name));
-            const matching = new Set([...rules].filter(([, globs]) => files.some((f) => globs.some((g) => g.test(f)))).map(([label]) => label));
+            const current = new Map(
+              (await github.paginate(github.rest.issues.listLabelsOnIssue, { ...pull, issue_number: number, per_page: 100 }))
+                .map((l) => [l.name, l.node_id]),
+            );
+            const matching = new Set(
+              [...rules]
+                .filter(([, globs]) => files.some((f) => globs.some((g) => g.test(f))))
+                .map(([label]) => label),
+            );
             const toAdd = [...matching].filter((l) => !current.has(l));
-            const toRemove = filesCapped ? [] : [...current].filter((l) => rules.has(l) && !matching.has(l));
+            const toRemove = filesCapped ? [] : [...current.keys()].filter((l) => rules.has(l) && !matching.has(l));
 
             core.info(`${files.length} changed files${filesCapped ? ' (API limit reached; not removing labels)' : ''}; matching: ${[...matching].join(', ') || 'none'}`);
-            if (!toAdd.length && !toRemove.length) return;
-            const labels = [...current].filter((l) => !toRemove.includes(l)).concat(toAdd);
-            await github.rest.issues.setLabels({ ...pull, issue_number: number, labels });
+            if (toRemove.length) {
+              await github.graphql(
+                `mutation($labelableId: ID!, $labelIds: [ID!]!) {
+                  removeLabelsFromLabelable(input: { labelableId: $labelableId, labelIds: $labelIds }) {
+                    clientMutationId
+                  }
+                }`,
+                {
+                  labelableId: context.payload.pull_request.node_id,
+                  labelIds: toRemove.map((l) => current.get(l)),
+                },
+              );
+            }
+            if (toAdd.length) {
+              await github.rest.issues.addLabels({ ...pull, issue_number: number, labels: toAdd });
+            }
             core.info(`added: ${toAdd.join(', ') || 'none'}; removed: ${toRemove.join(', ') || 'none'}`);
-
-            // GitHub records every label the write removed as an `unlabeled` event. A label added after
-            // `seen` and then removed by a GITHUB_TOKEN actor was added during the run and lost to this
-            // write; restore it unless .github/labeler.yml owns it. A label that another workflow removed
-            // has no `labeled` event after `seen`, so it stays removed. Wait first so the events of the
-            // write are visible.
-            await new Promise((resolve) => setTimeout(resolve, 5000));
-            const addedDuringRun = new Set();
-            const lostToWrite = new Set();
-            for (const e of (await listEvents()).filter((e) => e.id > seen && e.label).sort((a, b) => a.id - b.id)) {
-              if (e.event === 'labeled') addedDuringRun.add(e.label.name);
-              else if (e.event === 'unlabeled' && e.actor?.login === 'github-actions[bot]' && addedDuringRun.has(e.label.name)) lostToWrite.add(e.label.name);
-            }
-            const lost = [...lostToWrite].filter((l) => !current.has(l) && !rules.has(l));
-            if (lost.length) {
-              await github.rest.issues.addLabels({ ...pull, issue_number: number, labels: lost });
-              core.warning(`restored labels removed by a concurrent label change: ${lost.join(', ')}`);
-            }
