@@ -278,7 +278,7 @@ impl WebSocketSource {
     ) -> Result<(), WebSocketSourceError> {
         info!("Reconnecting to WebSocket...");
 
-        _ = ws_sink.close().await;
+        _ = time::timeout(self.config.connect_timeout_secs, ws_sink.close()).await;
         let (new_sink, new_source) = self.connect(out).await?;
 
         *ws_sink = new_sink;
