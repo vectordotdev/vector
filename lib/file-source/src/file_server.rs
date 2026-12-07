@@ -671,7 +671,7 @@ fn restart_watcher_checkpoint_with_fingerprint(
         None => checkpoints.restart_reader_without_fingerprint(previous, generation),
     };
     if !restarted {
-        checkpoints.register_reader(fingerprint, generation, 0);
+        checkpoints.register_reader_for_reset(fingerprint, generation, 0);
     }
 }
 
@@ -738,7 +738,7 @@ fn rekey_watcher(
     {
         return true;
     }
-    checkpoints.register_reader(Some(new_key), generation, 0);
+    checkpoints.register_reader_for_reset(Some(new_key), generation, 0);
     true
 }
 
@@ -3502,12 +3502,12 @@ where
         // `kubernetes_logs` source returns the files well after start-up, once it has populated
         // them from the k8s metadata, so we now just always use the checkpoints unless opted out.
         // https://github.com/vectordotdev/vector/issues/7139
-        let read_from = if self.ignore_checkpoints {
-            fallback
+        let (read_from, checkpoint_is_durable) = if self.ignore_checkpoints {
+            (fallback, false)
+        } else if let Some((position, durable)) = checkpoints.get_with_durability(file_id) {
+            (ReadFrom::Checkpoint(position), durable)
         } else {
-            checkpoints
-                .get(file_id)
-                .map_or(fallback, ReadFrom::Checkpoint)
+            (fallback, false)
         };
 
         match FileWatcher::new(
@@ -3561,11 +3561,19 @@ where
                 if let Some(previous) = fp_map.get(&file_id) {
                     checkpoints.finish_reader(previous.generation(), previous.get_file_position());
                 }
-                checkpoints.register_reader(
-                    Some(file_id),
-                    watcher.generation(),
-                    watcher.get_file_position(),
-                );
+                if checkpoint_is_durable {
+                    checkpoints.register_reader_from_checkpoint(
+                        Some(file_id),
+                        watcher.generation(),
+                        watcher.get_file_position(),
+                    );
+                } else {
+                    checkpoints.register_reader(
+                        Some(file_id),
+                        watcher.generation(),
+                        watcher.get_file_position(),
+                    );
+                }
                 fp_map.insert(file_id, watcher);
             }
             Err(error) => self.emitter.emit_file_watch_error(&path, error),
@@ -9175,9 +9183,11 @@ mod tests {
             .await
             .unwrap();
         let previous = Checkpointer::new(directory.path());
-        previous
-            .view()
-            .register_reader(Some(key), file_source_common::next_owner_generation(), 6);
+        previous.view().register_reader_from_checkpoint(
+            Some(key),
+            file_source_common::next_owner_generation(),
+            6,
+        );
         assert_eq!(previous.write_checkpoints().await.unwrap(), 1);
 
         let mut resumed = Checkpointer::new(directory.path());
@@ -9202,6 +9212,80 @@ mod tests {
         let mut restarted = Checkpointer::new(directory.path());
         restarted.read_checkpoints(None).await;
         assert_eq!(restarted.view().get(key), Some(13));
+    }
+
+    #[tokio::test]
+    async fn an_unread_gzip_file_is_read_after_a_checkpoint_restart() {
+        use async_compression::tokio::bufread::GzipEncoder;
+        use tokio::io::AsyncReadExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log.gz");
+        let original = b"first\nsecond\n";
+        let mut encoder = GzipEncoder::new(&original[..]);
+        let mut compressed = Vec::new();
+        encoder.read_to_end(&mut compressed).await.unwrap();
+        std::fs::write(&path, compressed).unwrap();
+
+        let paths = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&path),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut first_server = test_file_server(paths, directory.path().to_path_buf());
+        first_server.ignore_checkpoints = false;
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let key = first_server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut small, &NoopEmitter)
+            .await
+            .unwrap();
+        let first_checkpointer = Checkpointer::new(checkpoint_directory.path());
+        let mut first_readers = ReaderRegistry::new();
+        first_server
+            .watch_new_file(
+                path.clone(),
+                key,
+                &mut first_readers,
+                &first_checkpointer.view(),
+                true,
+            )
+            .await;
+        assert_eq!(first_readers.len(), 1);
+        first_checkpointer.write_checkpoints().await.unwrap();
+
+        let paths = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&path),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut restarted_server = test_file_server(paths, directory.path().to_path_buf());
+        restarted_server.ignore_checkpoints = false;
+        let mut restored = Checkpointer::new(checkpoint_directory.path());
+        restored.read_checkpoints(None).await;
+        let checkpoints = restored.view();
+        let mut readers = ReaderRegistry::new();
+        restarted_server
+            .watch_new_file(path, key, &mut readers, &checkpoints, true)
+            .await;
+
+        let mut lines = Vec::new();
+        for (fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, *fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            lines.extend(batch.into_iter().map(|line| line.text));
+        }
+        assert_eq!(
+            lines,
+            vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+        );
     }
 
     #[tokio::test]

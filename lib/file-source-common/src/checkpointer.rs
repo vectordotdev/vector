@@ -77,6 +77,8 @@ struct GenerationCheckpoint {
     fingerprint: Option<FileFingerprint>,
     provisional_fingerprint: Option<FileFingerprint>,
     acknowledged: FilePosition,
+    /// Whether this generation represents progress that should survive a restart.
+    durable: bool,
     read_position: FilePosition,
     acknowledgement_target: FilePosition,
     completed_at: Option<DateTime<Utc>>,
@@ -114,6 +116,7 @@ impl CheckpointsView {
         let mut readers = self.readers.write().expect("reader checkpoints poisoned");
         if let Some(reader) = readers.get_mut(&generation) {
             reader.acknowledged = reader.acknowledged.max(position);
+            reader.durable = true;
             reader.modified = Utc::now();
         }
     }
@@ -137,6 +140,42 @@ impl CheckpointsView {
             .map(|reader| reader.read_position.max(reader.acknowledged))
             .chain(loaded)
             .min()
+    }
+
+    /// Return the selected starting position and whether it is safe to persist before a new ack.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    #[must_use]
+    pub fn get_with_durability(&self, fng: FileFingerprint) -> Option<(FilePosition, bool)> {
+        let readers = self.readers.read().expect("reader checkpoints poisoned");
+        let index = self
+            .reader_fingerprints
+            .read()
+            .expect("reader index poisoned");
+        let live = index
+            .get(&fng)
+            .into_iter()
+            .flatten()
+            .filter_map(|generation| readers.get(generation))
+            .map(|reader| {
+                (
+                    reader.read_position.max(reader.acknowledged),
+                    reader.durable,
+                )
+            });
+        let loaded = self.loaded.get(&fng).map(|entry| (entry.position, true));
+        live.chain(loaded).fold(None, |selected, candidate| {
+            Some(match selected {
+                None => candidate,
+                Some((position, _)) if candidate.0 < position => candidate,
+                Some((position, durable)) if candidate.0 == position => {
+                    (position, durable || candidate.1)
+                }
+                Some(selected) => selected,
+            })
+        })
     }
 
     /// Return the current progress for one reader, without including other generations that share
@@ -211,19 +250,49 @@ impl CheckpointsView {
         generation: OwnerGeneration,
         position: FilePosition,
     ) {
+        self.register_reader_with_durability(fingerprint, generation, position, false, false);
+    }
+
+    /// Register a reader that resumes from a selected checkpoint, including a zero checkpoint.
+    pub fn register_reader_from_checkpoint(
+        &self,
+        fingerprint: Option<FileFingerprint>,
+        generation: OwnerGeneration,
+        position: FilePosition,
+    ) {
+        self.register_reader_with_durability(fingerprint, generation, position, true, false);
+    }
+
+    /// Register a reset generation, preserving a stored checkpoint if its previous owner is gone.
+    pub fn register_reader_for_reset(
+        &self,
+        fingerprint: Option<FileFingerprint>,
+        generation: OwnerGeneration,
+        position: FilePosition,
+    ) {
+        self.register_reader_with_durability(fingerprint, generation, position, false, true);
+    }
+
+    fn register_reader_with_durability(
+        &self,
+        fingerprint: Option<FileFingerprint>,
+        generation: OwnerGeneration,
+        position: FilePosition,
+        durable: bool,
+        durable_if_loaded: bool,
+    ) {
         let mut readers = self.readers.write().expect("reader checkpoints poisoned");
-        // Loaded checkpoints supply the starting position, but are not another live reader.
-        // Consume that bootstrap entry in the same transaction as publishing the generation;
+        // Consume any bootstrap entry in the same transaction as publishing the generation;
         // otherwise snapshots keep taking the minimum with the stale on-disk position forever.
-        if let Some(fingerprint) = fingerprint {
-            self.loaded.remove(&fingerprint);
-        }
+        let loaded_checkpoint =
+            fingerprint.is_some_and(|fingerprint| self.loaded.remove(&fingerprint).is_some());
         let previous = readers.insert(
             generation,
             GenerationCheckpoint {
                 fingerprint,
                 provisional_fingerprint: None,
                 acknowledged: position,
+                durable: durable || (durable_if_loaded && loaded_checkpoint),
                 read_position: position,
                 acknowledgement_target: position,
                 completed_at: None,
@@ -270,19 +339,25 @@ impl CheckpointsView {
         emitted_position: FilePosition,
     ) {
         let mut readers = self.readers.write().expect("reader checkpoints poisoned");
+        let previous_durable = readers
+            .get(&previous.generation)
+            .is_some_and(|reader| reader.durable);
         if let Some(reader) = readers.get_mut(&previous.generation) {
             reader.read_position = previous.position;
             reader.acknowledgement_target = emitted_position;
         }
-        if let Some(fingerprint) = fingerprint {
-            self.loaded.remove(&fingerprint);
-        }
+        let loaded_checkpoint =
+            fingerprint.is_some_and(|fingerprint| self.loaded.remove(&fingerprint).is_some());
         let replaced = readers.insert(
             generation,
             GenerationCheckpoint {
                 fingerprint,
                 provisional_fingerprint: fingerprint.is_none().then_some(previous.fingerprint),
                 acknowledged: position,
+                durable: loaded_checkpoint
+                    || (previous_durable
+                        && fingerprint
+                            .is_none_or(|fingerprint| fingerprint == previous.fingerprint)),
                 read_position: position,
                 acknowledgement_target: position,
                 completed_at: None,
@@ -414,16 +489,20 @@ impl CheckpointsView {
         let Some(previous) = readers.get_mut(&old) else {
             return false;
         };
+        let loaded_checkpoint = self.loaded.remove(&new_fingerprint).is_some();
+        // Only a reset of the same content overrides stored progress; new content starts fresh.
+        let durable = loaded_checkpoint
+            || (previous.durable && previous.fingerprint == Some(new_fingerprint));
         previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
         previous.completed_at = Some(Utc::now());
-        self.loaded.remove(&new_fingerprint);
         let replaced = readers.insert(
             new,
             GenerationCheckpoint {
                 fingerprint: Some(new_fingerprint),
                 provisional_fingerprint: None,
                 acknowledged: 0,
+                durable,
                 read_position: 0,
                 acknowledgement_target: 0,
                 completed_at: None,
@@ -453,6 +532,7 @@ impl CheckpointsView {
         let Some(previous) = readers.get_mut(&old) else {
             return false;
         };
+        let durable = previous.durable;
         let provisional_fingerprint = previous.fingerprint.or(previous.provisional_fingerprint);
         previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
@@ -463,6 +543,7 @@ impl CheckpointsView {
                 fingerprint: None,
                 provisional_fingerprint,
                 acknowledged: 0,
+                durable,
                 read_position: 0,
                 acknowledgement_target: 0,
                 completed_at: None,
@@ -495,19 +576,23 @@ impl CheckpointsView {
         let Some(previous) = readers.get_mut(&old) else {
             return false;
         };
+        let loaded_checkpoint =
+            fingerprint.is_some_and(|fingerprint| self.loaded.remove(&fingerprint).is_some());
+        // Only a reset of the same content overrides stored progress; new content starts fresh.
+        let durable = loaded_checkpoint
+            || (previous.durable
+                && fingerprint.is_none_or(|fingerprint| previous.fingerprint == Some(fingerprint)));
         self.index_reader(old, previous.fingerprint, None);
         previous.fingerprint = None;
         previous.provisional_fingerprint = None;
         previous.completed_at = Some(Utc::now());
-        if let Some(fingerprint) = fingerprint {
-            self.loaded.remove(&fingerprint);
-        }
         let replaced = readers.insert(
             new,
             GenerationCheckpoint {
                 fingerprint,
                 provisional_fingerprint: None,
                 acknowledged: 0,
+                durable,
                 read_position: 0,
                 acknowledgement_target: 0,
                 completed_at: None,
@@ -569,6 +654,9 @@ impl CheckpointsView {
         let readers = self.readers.read().expect("reader checkpoints poisoned");
         let mut merged = BTreeMap::<FileFingerprint, Checkpoint>::new();
         for reader in readers.values() {
+            if !reader.durable {
+                continue;
+            }
             if let Some(fingerprint) = reader.fingerprint.or(reader.provisional_fingerprint) {
                 let acknowledged = if reader.fingerprint.is_some() {
                     reader.acknowledged
@@ -859,7 +947,7 @@ mod test {
         let key = FileFingerprint::FirstLinesChecksum(1);
         let old = next_owner_generation();
         let new = next_owner_generation();
-        view.register_reader(Some(key), old, 100);
+        view.register_reader_from_checkpoint(Some(key), old, 100);
 
         assert!(view.restart_reader_preserving_previous_checkpoint_without_fingerprint(old, new));
 
@@ -870,6 +958,38 @@ mod test {
             .find(|checkpoint| checkpoint.fingerprint == key)
             .expect("the provisional generation must reserve the old fingerprint");
         assert_eq!(checkpoint.position, 0);
+    }
+
+    #[test]
+    fn restart_persists_a_reset_only_for_the_same_content() {
+        let persisted = |view: &CheckpointsView, key| {
+            let State::V1 { checkpoints } = view.get_state();
+            checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.fingerprint == key)
+                .map(|checkpoint| checkpoint.position)
+        };
+        let old_key = FileFingerprint::FirstLinesChecksum(1);
+        let new_key = FileFingerprint::FirstLinesChecksum(2);
+
+        let view = CheckpointsView::default();
+        let (old, new) = (next_owner_generation(), next_owner_generation());
+        view.register_reader_from_checkpoint(Some(old_key), old, 100);
+        assert!(view.restart_reader(old_key, old, new));
+        assert_eq!(persisted(&view, old_key), Some(0));
+
+        let view = CheckpointsView::default();
+        let (old, new) = (next_owner_generation(), next_owner_generation());
+        view.register_reader_from_checkpoint(Some(old_key), old, 100);
+        assert!(view.restart_reader(new_key, old, new));
+        assert_eq!(persisted(&view, new_key), None);
+
+        let view = CheckpointsView::default();
+        let (old, new) = (next_owner_generation(), next_owner_generation());
+        view.register_reader_from_checkpoint(Some(old_key), old, 100);
+        assert!(view.restart_reader_preserving_previous_checkpoint(new_key, old, new));
+        assert_eq!(persisted(&view, old_key), Some(100));
+        assert_eq!(persisted(&view, new_key), None);
     }
 
     #[test]
@@ -943,7 +1063,7 @@ mod test {
             next_owner_generation(),
             next_owner_generation(),
         ];
-        view.register_reader(Some(key), generations[0], 0);
+        view.register_reader_from_checkpoint(Some(key), generations[0], 0);
         for (index, generation) in generations.into_iter().enumerate() {
             if index > 0 {
                 view.replace_reader(
@@ -1022,7 +1142,7 @@ mod test {
         let view = CheckpointsView::default();
         let fingerprint = FileFingerprint::FirstLinesChecksum(1);
         let generation = next_owner_generation();
-        view.register_reader(Some(fingerprint), generation, 0);
+        view.register_reader_from_checkpoint(Some(fingerprint), generation, 0);
         let modified = Utc::now() - Duration::days(1);
         view.readers
             .write()
@@ -1038,13 +1158,49 @@ mod test {
     }
 
     #[test]
+    fn fresh_reader_is_persisted_after_its_first_acknowledgement() {
+        let view = CheckpointsView::default();
+        let fingerprint = FileFingerprint::FirstLinesChecksum(1);
+        let generation = next_owner_generation();
+        view.register_reader(Some(fingerprint), generation, 0);
+        assert_eq!(view.get_with_durability(fingerprint), Some((0, false)));
+
+        let State::V1 { checkpoints } = view.get_state();
+        assert!(checkpoints.is_empty());
+
+        view.acknowledge_reader(generation, 10);
+        assert_eq!(view.get_with_durability(fingerprint), Some((10, true)));
+
+        let State::V1 { checkpoints } = view.get_state();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints.first().unwrap().position, 10);
+    }
+
+    #[test]
+    fn resumed_reader_at_zero_is_persisted() {
+        let view = CheckpointsView::default();
+        let fingerprint = FileFingerprint::FirstLinesChecksum(1);
+        view.load(&Checkpoint {
+            fingerprint,
+            position: 0,
+            modified: Utc::now(),
+        });
+        assert_eq!(view.get_with_durability(fingerprint), Some((0, true)));
+        view.register_reader_from_checkpoint(Some(fingerprint), next_owner_generation(), 0);
+
+        let State::V1 { checkpoints } = view.get_state();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints.first().unwrap().position, 0);
+    }
+
+    #[test]
     fn colliding_reader_snapshots_use_the_safe_position() {
         let view = CheckpointsView::default();
         let key = FileFingerprint::FirstLinesChecksum(1);
         let first = next_owner_generation();
         let second = next_owner_generation();
-        view.register_reader(Some(key), first, 100);
-        view.register_reader(Some(key), second, 0);
+        view.register_reader_from_checkpoint(Some(key), first, 100);
+        view.register_reader_from_checkpoint(Some(key), second, 0);
         view.acknowledge_reader(first, 200);
         let State::V1 { checkpoints } = view.get_state();
         assert_eq!(checkpoints.len(), 1);
@@ -1064,7 +1220,7 @@ mod test {
         });
         let generation = next_owner_generation();
         let resumed = view.get(key).unwrap();
-        view.register_reader(Some(key), generation, resumed);
+        view.register_reader_from_checkpoint(Some(key), generation, resumed);
         view.record_read(generation, 80, Some(80));
         view.acknowledge_reader(generation, 80);
         assert_eq!(view.get_acknowledged(key), Some(80));
