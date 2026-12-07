@@ -521,6 +521,9 @@ The Helm values, charts, and scripts used throughout this guide live in
   run `kubectl top nodes` to verify that it is available
 - At least 9 allocatable CPUs: 8 for Vector at maximum scale, 0.5 for the
   consumer, and 0.2 for the producer
+- At least 18 GiB of allocatable memory: 16 GiB for Vector at maximum scale
+  (8 × 2 GiB), 512 MiB for the producer, 64 MiB for the consumer, plus headroom
+  for ingress-nginx and cluster system workloads
 
 You can use any Kubernetes 1.28+ cluster with enough capacity, including a local
 cluster. The [`terraform/`](https://github.com/vectordotdev/vector/tree/master/website/content/en/guides/level-up/k8s-autoscaling/terraform)
