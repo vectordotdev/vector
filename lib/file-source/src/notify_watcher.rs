@@ -458,7 +458,13 @@ impl NotifyDiscovery {
             .iter()
             .map(|p| crate::absolutize(p, cwd.as_deref()))
             .collect();
-        let wanted = compute_watch_directories(&include_patterns);
+        let (file_symlink_targets, unresolved_file_symlinks) =
+            find_literal_file_symlink_targets(&include_patterns).await;
+        let wanted = compute_watch_directories_with_file_symlink_targets(
+            &include_patterns,
+            &file_symlink_targets,
+        );
+        self.uncovered_roots |= unresolved_file_symlinks;
         self.fallback_watches
             .retain(|path, _ancestor| wanted.contains_key(path));
 
@@ -1000,6 +1006,43 @@ async fn find_symlink_parents(path: &Path) -> Vec<PathBuf> {
     parents
 }
 
+async fn find_literal_file_symlink_targets(
+    include_patterns: &[PathBuf],
+) -> (HashMap<PathBuf, PathBuf>, bool) {
+    let mut targets = HashMap::new();
+    let mut unresolved = false;
+    for path in include_patterns {
+        if path
+            .components()
+            .any(|component| contains_glob_metachar(&component.as_os_str().to_string_lossy()))
+        {
+            continue;
+        }
+        let metadata = match fs::symlink_metadata(path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                unresolved = true;
+                continue;
+            }
+        };
+        if !metadata.file_type().is_symlink() {
+            continue;
+        }
+        match fs::canonicalize(path).await {
+            Ok(target) => match fs::metadata(&target).await {
+                Ok(metadata) if metadata.is_file() => {
+                    targets.insert(path.clone(), target);
+                }
+                Ok(_) => {}
+                Err(_) => unresolved = true,
+            },
+            Err(_) => unresolved = true,
+        }
+    }
+    (targets, unresolved)
+}
+
 /// Canonicalize a watched directory when it exists, while preserving the unresolved suffix for a
 /// path whose final components have not been created yet. This mirrors the path representation
 /// used by `FSEvents` without preventing fallback watches for not-yet-created directories.
@@ -1151,6 +1194,32 @@ fn compute_watch_directories(include_patterns: &[PathBuf]) -> WantedDirs {
     }
 
     result
+}
+
+fn compute_watch_directories_with_file_symlink_targets(
+    include_patterns: &[PathBuf],
+    file_symlink_targets: &HashMap<PathBuf, PathBuf>,
+) -> WantedDirs {
+    let mut result = compute_watch_directories(include_patterns);
+    for (include, target) in file_symlink_targets {
+        if let Some(parent) = literal_file_symlink_target_parent(include, target) {
+            insert_merging_mode(&mut result, parent, WatchMode::NonRecursive);
+        }
+    }
+    result
+}
+
+fn literal_file_symlink_target_parent(include: &Path, target: &Path) -> Option<PathBuf> {
+    if include
+        .components()
+        .any(|component| contains_glob_metachar(&component.as_os_str().to_string_lossy()))
+    {
+        return None;
+    }
+    target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
 }
 
 /// Insert `(dir, mode)` into `result`, merging with any existing entry for the same directory
@@ -1381,6 +1450,30 @@ mod tests {
         let (path, mode) = dirs.into_iter().next().unwrap();
         assert_eq!(path, PathBuf::from("/var/log"));
         assert!(matches!(mode, WatchMode::NonRecursive));
+    }
+
+    #[test]
+    fn literal_file_symlink_also_watches_its_target_parent() {
+        let include = PathBuf::from("/logs/app.log");
+        let targets = HashMap::from([(include.clone(), PathBuf::from("/data/app.log"))]);
+        let dirs = compute_watch_directories_with_file_symlink_targets(&[include], &targets);
+
+        assert!(
+            matches!(dirs.get(Path::new("/logs")), Some(WatchMode::NonRecursive)),
+            "the configured parent must remain watched"
+        );
+        assert!(
+            matches!(dirs.get(Path::new("/data")), Some(WatchMode::NonRecursive)),
+            "writes through a literal file symlink must be covered at the target parent"
+        );
+
+        let glob = PathBuf::from("/logs/*.log");
+        let glob_targets = HashMap::from([(glob.clone(), PathBuf::from("/data/app.log"))]);
+        let glob_dirs = compute_watch_directories_with_file_symlink_targets(&[glob], &glob_targets);
+        assert!(
+            !glob_dirs.contains_key(Path::new("/data")),
+            "this target-parent expansion is limited to literal includes"
+        );
     }
 
     #[test]
@@ -2290,6 +2383,86 @@ mod tests {
         discovery.forget_watch(&canonical_dir);
         assert!(!discovery.is_watched_dir(&canonical_dir));
         assert!(!discovery.is_watched_dir(&logical_dir));
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_notify_path(discovery: &mut NotifyDiscovery, expected: &Path) -> bool {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Ok(Some(message)) = tokio::time::timeout_at(deadline, discovery.recv()).await {
+            if let NotifyMessage::PathsChanged(paths)
+            | NotifyMessage::PathsCreated(paths)
+            | NotifyMessage::PathsRemoved(paths) = message
+                && paths.iter().any(|path| path == expected)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    // inotify-specific: a watch on the symlink's own directory does not report writes to a file
+    // target elsewhere.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn literal_file_symlink_watches_target_for_writes_and_retargeting() {
+        use std::io::Write as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let logical_dir = root.path().join("logs");
+        let first_target_dir = root.path().join("first-data");
+        let second_target_dir = root.path().join("second-data");
+        std::fs::create_dir(&logical_dir).unwrap();
+        std::fs::create_dir(&first_target_dir).unwrap();
+        std::fs::create_dir(&second_target_dir).unwrap();
+        let first_target = first_target_dir.join("app.log");
+        let second_target = second_target_dir.join("app.log");
+        std::fs::write(&first_target, b"first\n").unwrap();
+        std::fs::write(&second_target, b"second\n").unwrap();
+        let include = logical_dir.join("app.log");
+        std::os::unix::fs::symlink(&first_target, &include).unwrap();
+
+        let mut discovery = NotifyDiscovery::new(std::slice::from_ref(&include), &NoopEmitter)
+            .await
+            .unwrap();
+        assert!(discovery.is_watched_dir(&logical_dir));
+        assert!(
+            discovery.is_watched_dir(&first_target_dir),
+            "the resolved file's parent must be watched"
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first_target)
+            .unwrap()
+            .write_all(b"first-write\n")
+            .unwrap();
+        assert!(
+            wait_for_notify_path(&mut discovery, &first_target).await,
+            "a write to the file-symlink target must wake notify discovery"
+        );
+
+        std::fs::remove_file(&include).unwrap();
+        std::os::unix::fs::symlink(&second_target, &include).unwrap();
+        assert!(
+            discovery
+                .resync_watches(std::slice::from_ref(&include), &NoopEmitter)
+                .await
+        );
+        assert!(discovery.is_watched_dir(&second_target_dir));
+        assert!(!discovery.is_watched_dir(&first_target_dir));
+        assert!(discovery.take_full_scan_required());
+
+        while discovery.receiver.try_recv().is_ok() {}
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&second_target)
+            .unwrap()
+            .write_all(b"second-write\n")
+            .unwrap();
+        assert!(
+            wait_for_notify_path(&mut discovery, &second_target).await,
+            "a write after retargeting must wake through the new target parent"
+        );
     }
 
     #[cfg(unix)]
