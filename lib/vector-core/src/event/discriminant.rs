@@ -3,6 +3,8 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+use vrl::path::OwnedTargetPath;
+
 use super::{LogEvent, ObjectMap, Value};
 
 // TODO: if we had `Value` implement `Eq` and `Hash`, the implementation here
@@ -24,16 +26,10 @@ pub struct Discriminant {
 impl Discriminant {
     /// Create a new Discriminant from the `LogEvent` and an ordered slice of
     /// fields to include into a discriminant value.
-    pub fn from_log_event(event: &LogEvent, discriminant_fields: &[impl AsRef<str>]) -> Self {
-        let values: Vec<Option<Value>> = discriminant_fields
+    pub fn from_log_event(event: &LogEvent, discriminant_fields: &[OwnedTargetPath]) -> Self {
+        let values = discriminant_fields
             .iter()
-            .map(|discriminant_field| {
-                event
-                    .parse_path_and_get_value(discriminant_field.as_ref())
-                    .ok()
-                    .flatten()
-                    .cloned()
-            })
+            .map(|field| event.get(field).cloned())
             .collect();
         Self { values }
     }
@@ -186,7 +182,7 @@ mod tests {
 
     use super::*;
     use crate::event::LogEvent;
-    use vrl::event_path;
+    use vrl::{event_path, owned_event_path};
 
     fn hash<H: Hash>(hash: H) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -205,7 +201,10 @@ mod tests {
             "does not matter if it's different",
         );
 
-        let discriminant_fields = vec!["hostname".to_string(), "container_id".to_string()];
+        let discriminant_fields = vec![
+            owned_event_path!("hostname"),
+            owned_event_path!("container_id"),
+        ];
 
         let discriminant_1 = Discriminant::from_log_event(&event_1, &discriminant_fields);
         let discriminant_2 = Discriminant::from_log_event(&event_2, &discriminant_fields);
@@ -250,7 +249,10 @@ mod tests {
         let mut event_2 = event_1.clone();
         event_2.insert(event_path!("container_id"), "def");
 
-        let discriminant_fields = vec!["hostname".to_string(), "container_id".to_string()];
+        let discriminant_fields = vec![
+            owned_event_path!("hostname"),
+            owned_event_path!("container_id"),
+        ];
 
         let discriminant_1 = Discriminant::from_log_event(&event_1, &discriminant_fields);
         let discriminant_2 = Discriminant::from_log_event(&event_2, &discriminant_fields);
@@ -268,7 +270,7 @@ mod tests {
         event_2.insert(event_path!("b"), "b");
         event_2.insert(event_path!("a"), "a");
 
-        let discriminant_fields = vec!["a".to_string(), "b".to_string()];
+        let discriminant_fields = vec![owned_event_path!("a"), owned_event_path!("b")];
 
         let discriminant_1 = Discriminant::from_log_event(&event_1, &discriminant_fields);
         let discriminant_2 = Discriminant::from_log_event(&event_2, &discriminant_fields);
@@ -286,7 +288,7 @@ mod tests {
         event_2.insert(event_path!("nested", "b"), "b");
         event_2.insert(event_path!("nested", "a"), "a");
 
-        let discriminant_fields = vec!["nested".to_string()];
+        let discriminant_fields = vec![owned_event_path!("nested")];
 
         let discriminant_1 = Discriminant::from_log_event(&event_1, &discriminant_fields);
         let discriminant_2 = Discriminant::from_log_event(&event_2, &discriminant_fields);
@@ -304,7 +306,7 @@ mod tests {
         event_2.insert(event_path!("array", 1isize), "b");
         event_2.insert(event_path!("array", 0isize), "a");
 
-        let discriminant_fields = vec!["array".to_string()];
+        let discriminant_fields = vec![owned_event_path!("array")];
 
         let discriminant_1 = Discriminant::from_log_event(&event_1, &discriminant_fields);
         let discriminant_2 = Discriminant::from_log_event(&event_2, &discriminant_fields);
@@ -319,7 +321,7 @@ mod tests {
         event_1.insert(event_path!("nested", "a"), "a"); // `nested` is a `Value::Map`
         let event_2 = LogEvent::default(); // empty event
 
-        let discriminant_fields = vec!["nested".to_string()];
+        let discriminant_fields = vec![owned_event_path!("nested")];
 
         let discriminant_1 = Discriminant::from_log_event(&event_1, &discriminant_fields);
         let discriminant_2 = Discriminant::from_log_event(&event_2, &discriminant_fields);
@@ -335,7 +337,7 @@ mod tests {
         let mut event_2 = LogEvent::default();
         event_2.insert(event_path!("nested"), "x"); // `nested` is a `Value::String`
 
-        let discriminant_fields = vec!["nested".to_string()];
+        let discriminant_fields = vec![owned_event_path!("nested")];
 
         let discriminant_1 = Discriminant::from_log_event(&event_1, &discriminant_fields);
         let discriminant_2 = Discriminant::from_log_event(&event_2, &discriminant_fields);
@@ -368,7 +370,10 @@ mod tests {
             LogEvent::default()
         };
 
-        let discriminant_fields = vec!["hostname".to_string(), "container_id".to_string()];
+        let discriminant_fields = vec![
+            owned_event_path!("hostname"),
+            owned_event_path!("container_id"),
+        ];
 
         let mut process_event = |event| {
             let discriminant = Discriminant::from_log_event(&event, &discriminant_fields);
@@ -428,12 +433,17 @@ mod tests {
 
         let discriminant = Discriminant::from_log_event(
             &event,
-            &["hostname".to_string(), "container_id".to_string()],
+            &[
+                owned_event_path!("hostname"),
+                owned_event_path!("container_id"),
+            ],
         );
         assert_eq!(format!("{discriminant}"), "\"localhost\"-1");
 
-        let discriminant =
-            Discriminant::from_log_event(&event, &["hostname".to_string(), "service".to_string()]);
+        let discriminant = Discriminant::from_log_event(
+            &event,
+            &[owned_event_path!("hostname"), owned_event_path!("service")],
+        );
         assert_eq!(format!("{discriminant}"), "\"localhost\"-none");
     }
 }

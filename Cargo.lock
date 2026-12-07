@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "antithesis-harness"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "antithesis-instrumentation",
  "antithesis_sdk",
@@ -676,7 +676,7 @@ dependencies = [
  "arrow-select 60.2.0",
  "flatbuffers 25.9.23",
  "lz4_flex 0.14.0",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -2855,7 +2855,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "codecs"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "apache-avro",
  "arrow 60.2.0",
@@ -2909,7 +2909,7 @@ dependencies = [
  "vector-lookup",
  "vector-vrl-functions",
  "vrl",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -3000,8 +3000,8 @@ dependencies = [
  "compression-core",
  "flate2",
  "memchr",
- "zstd 0.14.3",
- "zstd-safe 8.2.0",
+ "zstd 0.14.5",
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "datadog-proto"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "proptest",
  "prost 0.14.3",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "dnsmsg-parser"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "criterion",
  "data-encoding",
@@ -4036,7 +4036,7 @@ dependencies = [
 
 [[package]]
 name = "dnstap-parser"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4064,7 +4064,7 @@ checksum = "fea41bba32d969b513997752735605054bc0dfa92b4c56bf1189f2e174be7a10"
 
 [[package]]
 name = "docs-renderer"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "anyhow",
  "serde",
@@ -4283,7 +4283,7 @@ checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
 
 [[package]]
 name = "enrichment"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "arc-swap",
  "chrono",
@@ -4483,7 +4483,7 @@ checksum = "de853764b47027c2e862a995c34978ffa63c1501f2e15f987ba11bd4f9bba193"
 
 [[package]]
 name = "fakedata"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "chrono",
  "rand 0.10.3",
@@ -4563,7 +4563,7 @@ checksum = "a481586acf778f1b1455424c343f71124b048ffa5f4fc3f8f6ae9dc432dcb3c7"
 
 [[package]]
 name = "file-source"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "async-compression",
  "bytes",
@@ -4583,7 +4583,7 @@ dependencies = [
 
 [[package]]
 name = "file-source-common"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "async-compression",
  "bstr",
@@ -6540,7 +6540,7 @@ dependencies = [
 
 [[package]]
 name = "k8s-e2e-tests"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "env_logger",
  "futures",
@@ -6569,7 +6569,7 @@ dependencies = [
 
 [[package]]
 name = "k8s-test-framework"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "k8s-openapi",
  "log",
@@ -6639,9 +6639,9 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "208d7fe1380066abb194812a8a8e303cb896a33bb3d7b3177b71bd03ff39bf18"
+checksum = "e0a034a7cb6141527e9225e660e48565305b8557f9fb71946d5436aee929d82f"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -6651,9 +6651,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31e940a73033a7c5c7918b5ece7851d84571b58be25e937198da37fa13f116d3"
+checksum = "0dd59e09518478bda46674fb056103318e443a000089b342d32e440a52afe552"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6686,9 +6686,9 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9d2353c118cf3462c352ee0b5bd5b0cf17990af456dfd8662d136ff9812eeb4"
+checksum = "10b14df286fa701cd30920fa5251f26d8fcbd0fc54b50e02281cafe0a4505743"
 dependencies = [
  "derive_more",
  "form_urlencoded",
@@ -6704,9 +6704,9 @@ dependencies = [
 
 [[package]]
 name = "kube-runtime"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eb064ef71c7bea55e934a443960da9e9ec31fbb2ba63e47e4aeca32603d5cc7"
+checksum = "5733225dce4bcc855a689f57b741423d27e593631987724067bc0c3ac5e10342"
 dependencies = [
  "ahash 0.8.11",
  "async-broadcast",
@@ -7028,7 +7028,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loki-logproto"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "chrono",
  "prost 0.14.3",
@@ -8318,7 +8318,7 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry-proto"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "bytes",
  "chrono",
@@ -8556,7 +8556,7 @@ dependencies = [
  "seq-macro",
  "snap",
  "twox-hash",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -8734,9 +8734,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.14"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bda66fc9667c18cb2758a2ac84d1167245054bcf85d5d1aaa6923f45801bdd02"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -9098,7 +9098,7 @@ dependencies = [
 
 [[package]]
 name = "prometheus-parser"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "indexmap 2.14.2",
  "nom 8.0.0",
@@ -9167,7 +9167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "log",
  "multimap",
  "once_cell",
@@ -9187,7 +9187,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "343d3bd7056eda839b03204e68deff7d1b13aba7af2b2fd16890697274262ee7"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -9208,7 +9208,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "syn 2.0.119",
@@ -9221,7 +9221,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "syn 2.0.119",
@@ -12455,7 +12455,7 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing 0.1.44",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -12679,7 +12679,7 @@ dependencies = [
 
 [[package]]
 name = "tracing-limit"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "criterion",
  "dashmap",
@@ -13156,7 +13156,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vdev"
-version = "0.3.46"
+version = "0.3.49"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -13197,6 +13197,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.11.1",
+ "signal-hook",
  "strum 0.28.0",
  "syn 3.0.10",
  "syntect",
@@ -13210,7 +13211,7 @@ dependencies = [
 
 [[package]]
 name = "vector"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "antithesis-instrumentation",
  "approx",
@@ -13422,12 +13423,12 @@ dependencies = [
  "windows-service",
  "winresource",
  "wiremock",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "vector-api-client"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "http",
  "hyper-util",
@@ -13448,7 +13449,7 @@ dependencies = [
 
 [[package]]
 name = "vector-buffers"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "antithesis_sdk",
  "async-recursion",
@@ -13491,7 +13492,7 @@ dependencies = [
 
 [[package]]
 name = "vector-common"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -13518,12 +13519,12 @@ dependencies = [
  "vector-config",
  "vrl",
  "windows-sys 0.61.2",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "vector-common-macros"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "proc-macro2 1.0.107",
  "quote 1.0.47",
@@ -13532,7 +13533,7 @@ dependencies = [
 
 [[package]]
 name = "vector-config"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "assert-json-diff",
  "chrono",
@@ -13559,7 +13560,7 @@ dependencies = [
 
 [[package]]
 name = "vector-config-common"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "convert_case 0.12.0",
  "darling 0.24.1",
@@ -13573,7 +13574,7 @@ dependencies = [
 
 [[package]]
 name = "vector-config-macros"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2 1.0.107",
@@ -13587,7 +13588,7 @@ dependencies = [
 
 [[package]]
 name = "vector-core"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -13675,7 +13676,7 @@ dependencies = [
 
 [[package]]
 name = "vector-http"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -13699,7 +13700,7 @@ dependencies = [
 
 [[package]]
 name = "vector-lib"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "codecs",
  "enrichment",
@@ -13721,7 +13722,7 @@ dependencies = [
 
 [[package]]
 name = "vector-lookup"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "proptest",
  "proptest-derive",
@@ -13733,7 +13734,7 @@ dependencies = [
 
 [[package]]
 name = "vector-stream"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "async-stream",
  "futures",
@@ -13753,7 +13754,7 @@ dependencies = [
 
 [[package]]
 name = "vector-tap"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "bytes",
  "clap",
@@ -13778,7 +13779,7 @@ dependencies = [
 
 [[package]]
 name = "vector-top"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "chrono",
  "crossterm",
@@ -13797,14 +13798,14 @@ dependencies = [
 
 [[package]]
 name = "vector-vrl-category"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "strum 0.28.0",
 ]
 
 [[package]]
 name = "vector-vrl-cli"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "clap",
  "vector-vrl-functions",
@@ -13813,7 +13814,7 @@ dependencies = [
 
 [[package]]
 name = "vector-vrl-doc-builder"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "anyhow",
  "clap",
@@ -13824,7 +13825,7 @@ dependencies = [
 
 [[package]]
 name = "vector-vrl-functions"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "dnstap-parser",
  "enrichment",
@@ -13836,7 +13837,7 @@ dependencies = [
 
 [[package]]
 name = "vector-vrl-metrics"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "arc-swap",
  "const-str",
@@ -13850,7 +13851,7 @@ dependencies = [
 
 [[package]]
 name = "vector-vrl-tests"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "chrono-tz",
  "clap",
@@ -13868,7 +13869,7 @@ dependencies = [
 
 [[package]]
 name = "vector-vrl-web-playground"
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 dependencies = [
  "cargo-lock",
  "getrandom 0.2.15",
@@ -13890,8 +13891,8 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 
 [[package]]
 name = "vrl"
-version = "0.39.0"
-source = "git+https://github.com/vectordotdev/vrl.git?branch=main#7738f74e039df4d92ee5370d1f0d7d522f73e97a"
+version = "0.40.0"
+source = "git+https://github.com/vectordotdev/vrl.git?branch=main#677c2c195f976bf21751439f337b6b204e7b70c2"
 dependencies = [
  "aes",
  "aes-siv",
@@ -14002,7 +14003,7 @@ dependencies = [
  "webbrowser",
  "woothee",
  "xxhash-rust",
- "zstd 0.14.3",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -15123,11 +15124,11 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.14.3"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
- "zstd-safe 8.2.0",
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -15141,18 +15142,18 @@ dependencies = [
 
 [[package]]
 name = "zstd-safe"
-version = "8.2.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.2+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

@@ -8,13 +8,13 @@ generated: components: sources: socket: configuration: {
 
 			If a socket address is used, it _must_ include a port.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      true
 		type: string: examples: ["0.0.0.0:9000", "systemd", "systemd#3"]
 	}
 	connection_limit: {
 		description:   "The maximum number of TCP connections that are allowed at any given time."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: unit: "connections"
 	}
@@ -54,7 +54,7 @@ generated: components: sources: socket: configuration: {
 	}
 	keepalive: {
 		description:   "TCP keepalive settings for socket-based components."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tcp::TcpKeepaliveConfig>"]
 	}
@@ -64,7 +64,7 @@ generated: components: sources: socket: configuration: {
 
 			This is helpful for load balancing long-lived connections.
 			"""
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: unit: "seconds"
 	}
@@ -74,7 +74,7 @@ generated: components: sources: socket: configuration: {
 
 			Messages larger than this are truncated.
 			"""
-		relevant_when: "mode = \"udp\""
+		relevant_when: #"mode = "udp""#
 		required:      false
 		type: uint: {
 			default: 102400
@@ -105,7 +105,7 @@ generated: components: sources: socket: configuration: {
 			is an IPv4 address (IPv6 and systemd file descriptor as source's address are not supported
 			with multicast groups).
 			"""
-		relevant_when: "mode = \"udp\""
+		relevant_when: #"mode = "udp""#
 		required:      false
 		type: array: {
 			default: []
@@ -128,7 +128,7 @@ generated: components: sources: socket: configuration: {
 			If multicast traffic is expected on a specific interface (including loopback), set this
 			field explicitly.
 			"""
-		relevant_when: "mode = \"udp\""
+		relevant_when: #"mode = "udp""#
 		required:      false
 		type: string: {}
 	}
@@ -138,15 +138,20 @@ generated: components: sources: socket: configuration: {
 
 			This should be an absolute path.
 			"""
-		relevant_when: "mode = \"unix_datagram\" or mode = \"unix_stream\""
+		relevant_when: #"mode = "unix_datagram" or mode = "unix_stream""#
 		required:      true
 		type: string: examples: ["/path/to/socket"]
 	}
 	permit_origin: {
 		description:   "List of allowed origin IP networks. IP addresses must be in CIDR notation."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
-		type: array: items: type: string: examples: ["192.168.0.0/16", "127.0.0.1/32", "::1/128", "9876:9ca3:99ab::23/128"]
+		type: array: items: type: string: examples: [
+			"192.168.0.0/16",
+			"127.0.0.1/32",
+			"::1/128",
+			"9876:9ca3:99ab::23/128",
+		]
 	}
 	port_key: {
 		description: """
@@ -158,19 +163,19 @@ generated: components: sources: socket: configuration: {
 
 			Set to `""` to suppress this key.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      false
 		type: string: default: "port"
 	}
 	receive_buffer_bytes: {
 		description:   "The size of the receive buffer used for each connection."
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      false
 		type: uint: unit: "bytes"
 	}
 	shutdown_timeout_secs: {
 		description:   "The timeout before a connection is forcefully closed during shutdown."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: {
 			default: 30
@@ -184,13 +189,13 @@ generated: components: sources: socket: configuration: {
 			Note: The file mode value can be specified in any numeric format supported by your configuration
 			language, but it is most intuitive to use an octal number.
 			"""
-		relevant_when: "mode = \"unix_datagram\" or mode = \"unix_stream\""
+		relevant_when: #"mode = "unix_datagram" or mode = "unix_stream""#
 		required:      false
 		type: uint: examples: [511, 384, 508]
 	}
 	tls: {
 		description:   "`TlsEnableableConfig` for `sources`, adding metadata from the client certificate."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsSourceConfig>"]
 	}
@@ -202,7 +207,7 @@ generated: components: sources: socket: configuration: {
 			before the TLS handshake finishes, protecting against clients that open a
 			connection but never complete (or never start) a handshake.
 			"""
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: unit: "seconds"
 	}

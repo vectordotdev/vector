@@ -19,7 +19,7 @@ use super::{config::S3Options, partitioner::S3PartitionKey};
 
 #[derive(Debug, Clone)]
 pub struct S3Request {
-    pub(crate) finalizers: EventFinalizers,
+    pub finalizers: EventFinalizers,
     pub body: Bytes,
     pub bucket: String,
     pub metadata: S3Metadata,

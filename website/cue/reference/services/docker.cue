@@ -15,7 +15,7 @@ services: docker: {
 			detour: url: urls.docker_setup
 		},
 		{
-			title:       "Verify Docker logs"
+			title: "Verify Docker logs"
 			description: """
 				Ensure that the Docker Engine is properly exposing logs:
 
