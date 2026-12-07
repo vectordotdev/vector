@@ -90,7 +90,7 @@ fields remain visible without printing an entire record first.
 
 ## Target rules and known gaps
 
-`RULES` in the [Rust test](../datadog/traces/mod.rs) defines the expected output. Each
+`RULES` in [`rules.rs`](../datadog/traces/rules.rs) defines the expected output. Each
 rule is applied to input records only, never to output, and links to its section of the
 [Datadog mapping RFC](../../../rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md).
 There are two kinds of rule:
@@ -103,10 +103,11 @@ There are two kinds of rule:
   and both values of a `meta`/`metrics` collision are kept.
 
 The run fails when a known gap is no longer observed: a PR that fixes a gap must delete
-it and update `relayed_record`, the unit tests' hand-written copy of today's output. A
-gap counts as observed when removing it makes the expected records differ more from the
-output. Rules that change no input record are reported as not exercised. For
-example, native tracers here never set `rareSamplerEnabled` or tracer `hostname`.
+it and update `relayed_record` in the same file, the unit tests' hand-written copy of
+today's output. A gap counts as observed when removing it makes the expected records
+differ more from the output. Rules that change no input record are reported as not
+exercised. For example, native tracers here never set `rareSamplerEnabled` or tracer
+`hostname`.
 
 | Change to `RULES` | Meaning | Review bar |
 | --- | --- | --- |
