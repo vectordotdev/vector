@@ -90,24 +90,47 @@ fields remain visible without printing an entire record first.
 
 ## Target rules and known gaps
 
-`RULES` in [`rules.rs`](../datadog/traces/rules.rs) defines the expected output. Each
-rule is applied to input records only, never to output, and links to its section of the
+`RULES` in [`rules.rs`](../datadog/traces/rules.rs) builds the expected output: each input
+span goes through every rule, and the result is compared with what Vector sent. Each rule
+links to its section of the
 [Datadog mapping RFC](../../../rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md).
-There are two kinds of rule:
 
-- Target rules are what the RFC requires: `containerDebug` is dropped, and a key in
-  both `meta` and `metrics` keeps only the `metrics` value.
-- Known gaps are where today's relay differs from the target, each owned by the source,
-  the sink or both. Tracer `env` and `hostname` are replaced, tags collapse onto tracer
-  and chunk, `targetTPS`/`errorTPS` become zero, `rareSamplerEnabled` becomes false,
-  and both values of a `meta`/`metrics` collision are kept.
+- Target rules are what the RFC says Vector should do.
+- Known gaps are where today's Vector doesn't do it yet, each owned by the source, the
+  sink or both. They're deleted as the typed trace model work fixes them, so the list
+  should only shrink.
 
-The run fails when a known gap is no longer observed: a PR that fixes a gap must delete
-it and update `relayed_record` in the same file, the unit tests' hand-written copy of
-today's output. A gap counts as observed when removing it makes the expected records
-differ more from the output. Rules that change no input record are reported as not
-exercised. For example, native tracers here never set `rareSamplerEnabled` or tracer
-`hostname`.
+```text
+expected = apply(gaps, apply(target_rules, input))
+```
+
+For example, a span with `targetTPS: 10` and `http.status_code` in both `meta` and
+`metrics`:
+
+| Step | `targetTPS` | `meta["http.status_code"]` |
+| --- | --- | --- |
+| Input | 10 | `"200"` |
+| After target rule `meta-metrics-collision` | 10 | removed |
+| After gaps `tps-zeroed` and `collision-meta-kept` (expected today) | 0 | `"200"` |
+
+Each run prints a status for every rule in the test log and `summary.md`. Target rules
+are Applied, since the comparison itself checks them. Gaps are Observed while the output
+still shows them and Stale once it doesn't. Rules no input record triggers are Not
+exercised, for example `rareSamplerEnabled` and tracer `hostname`, which native tracers
+here never set.
+
+### When the run fails
+
+- ``Known gap `<id>` ... is no longer observed``: your PR fixed that gap. Differing
+  records are also reported until you:
+  1. delete the gap from `RULES`;
+  2. update `relayed_record` in the same file, the unit tests' hand-written copy of
+     today's output.
+- `<n> differing span identities` with no stale gap: check the printed diffs against the
+  RFC.
+  - A new loss is a regression: fix it, or add a gap with a justification.
+  - Output that follows the RFC but has no target rule: add the rule in a separate PR
+    that cites the RFC.
 
 | Change to `RULES` | Meaning | Review bar |
 | --- | --- | --- |
