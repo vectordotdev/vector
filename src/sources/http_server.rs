@@ -25,10 +25,7 @@ use warp::http::HeaderMap;
 use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
-    config::{
-        Resource, SourceConfig, SourceContext, SourceOutput,
-        watcher::WatcherConfig,
-    },
+    config::{Resource, SourceConfig, SourceContext, SourceOutput, watcher::WatcherConfig},
     event::Event,
     http::KeepaliveConfig,
     serde::default_decoding,
@@ -2462,7 +2459,8 @@ mod tests {
             let created_directory_event =
                 FsEvent::new(notify::EventKind::Create(notify::event::CreateKind::Folder))
                     .add_path(target_dir.clone());
-            assert!(paths.pending_paths.contains(&target_dir));
+            let expected_target_dir = fs::canonicalize(&releases_dir).unwrap().join("new-release");
+            assert!(paths.pending_paths.contains(&expected_target_dir));
             assert!(paths.contains_change(&created_directory_event));
             drop(paths);
 
