@@ -19,8 +19,9 @@ generated: components: sinks: opentelemetry: configuration: {
 			HTTP authentication should be used with HTTPS only, as the authentication credentials are passed as an
 			HTTP header without any additional encryption beyond what is provided by the transport itself.
 			"""
-		required: false
-		type:     _schemaDefinitions["core::option::Option<vector::http::Auth>"]
+		relevant_when: #"protocol = "http""#
+		required:      false
+		type:          _schemaDefinitions["core::option::Option<vector::http::Auth>"]
 	}
 	batch: {
 		description: "Event batching behavior."
@@ -83,17 +84,20 @@ generated: components: sinks: opentelemetry: configuration: {
 			Configures how events are encoded into raw bytes.
 			The selected encoding also determines which input types (logs, metrics, traces) are supported.
 			"""
-		required: true
-		type:     _schemaDefinitions["codecs::encoding::config::EncodingConfig"]
+		relevant_when: #"protocol = "http""#
+		required:      true
+		type:          _schemaDefinitions["codecs::encoding::config::EncodingConfig"]
 	}
 	framing: {
-		description: "Framing configuration."
-		required:    false
-		type:        _schemaDefinitions["codecs::encoding::framing::framer::FramingConfig"]
+		description:   "Framing configuration."
+		relevant_when: #"protocol = "http""#
+		required:      false
+		type:          _schemaDefinitions["codecs::encoding::framing::framer::FramingConfig"]
 	}
 	method: {
-		description: "The HTTP method to use when making the request."
-		required:    false
+		description:   "The HTTP method to use when making the request."
+		relevant_when: #"protocol = "http""#
+		required:      false
 		type: string: {
 			default: "post"
 			enum: {
@@ -116,7 +120,8 @@ generated: components: sinks: opentelemetry: configuration: {
 
 			If specified, the `payload_suffix` must also be specified and together they must produce a valid JSON object.
 			"""
-		required: false
+		relevant_when: #"protocol = "http""#
+		required:      false
 		type: string: {
 			default:  ""
 			examples: [#"{"data":"#]
@@ -130,7 +135,8 @@ generated: components: sinks: opentelemetry: configuration: {
 
 			If specified, the `payload_prefix` must also be specified and together they must produce a valid JSON object.
 			"""
-		required: false
+		relevant_when: #"protocol = "http""#
+		required:      false
 		type: string: {
 			default: ""
 			examples: [
@@ -141,7 +147,10 @@ generated: components: sinks: opentelemetry: configuration: {
 	protocol: {
 		description: "The transport protocol to use."
 		required:    true
-		type: string: enum: http: "Send OTLP data over HTTP."
+		type: string: enum: {
+			grpc: "Send OTLP logs and metrics over gRPC."
+			http: "Send OTLP data over HTTP."
+		}
 	}
 	request: {
 		description: "Outbound HTTP request settings."
@@ -156,8 +165,9 @@ generated: components: sinks: opentelemetry: configuration: {
 
 			[error_responses]: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status#client_error_responses
 			"""
-		required: false
-		type:     _schemaDefinitions["derived::vector::sinks::util::http::RetryStrategy::64fe77681a1c274eed24cca6"]
+		relevant_when: #"protocol = "http""#
+		required:      false
+		type:          _schemaDefinitions["derived::vector::sinks::util::http::RetryStrategy::64fe77681a1c274eed24cca6"]
 	}
 	tls: {
 		description: "TLS configuration."
