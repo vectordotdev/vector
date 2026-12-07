@@ -25,9 +25,9 @@ and need to scale a CPU-bound deployment beyond one pod. By the end of the
 walkthrough, you should be able to:
 
 1. **Measure a single pod's CPU-bound capacity** and use that baseline to
-   estimate replica requirements ([Manual scaling](#manual-scaling)).
+   estimate replica requirements ([Manual scaling](#metric-gathering-and-manual-scaling)).
 2. **Load balance HTTP requests to new replicas**, then verify that manual
-   scaling improves throughput ([Manual scaling](#manual-scaling)).
+   scaling improves throughput ([Manual scaling](#metric-gathering-and-manual-scaling)).
 3. **Replace a fixed replica count with CPU-based autoscaling** using the
    Kubernetes [Horizontal Pod Autoscaler (HPA)](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/),
    which settles at a stable count with CPU headroom and no over-provisioning
@@ -526,7 +526,7 @@ cluster. The [`terraform/`](https://github.com/vectordotdev/vector/tree/master/w
 directory provisions the K3s single-node EC2 environment used for the published
 measurements if you want to reduce infrastructure variance.
 
-After deploying the components in [Manual scaling](#manual-scaling), the
+After deploying the components in [Manual scaling](#metric-gathering-and-manual-scaling), the
 `run-experiment.yaml` Ansible playbook can run all four experiments or one
 selected experiment. It updates the Vector release, waits for the deployment
 to become ready, measures throughput, and manages the chart-provided HPA for
