@@ -1,4 +1,13 @@
 name: "Pull Request Labeler"
+
+# Path-based labels for pull requests, configured in .github/labeler.yml.
+#
+# Replaces actions/labeler with `sync-labels: true`. Like it, this workflow writes the PR's label set
+# in one call, adding matching labels and removing listed labels that no longer match. That call
+# replaces the whole set, so a label added by someone else between the read and the write is lost
+# (actions/labeler#763). Deleting labels one at a time avoids the race but costs one request per
+# label, so instead the run reads the PR's label events after its write and restores every label it
+# removed without meaning to: one that was not there when it read the labels and that it does not own.
 on:
   pull_request_target:
 
@@ -17,7 +26,93 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+      # pull_request_target checks out the base branch, never the PR head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repo-token: "${{ secrets.GITHUB_TOKEN }}"
-          sync-labels: true
+          sparse-checkout: .github/labeler.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Read label config
+        run: yq -o=json '.' .github/labeler.yml > "$RUNNER_TEMP/labeler.json"
+
+      - name: Sync path labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const config = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/labeler.json`, 'utf8'));
+
+            // Supports the subset of the actions/labeler format that .github/labeler.yml uses:
+            //   "<label>": [{ changed-files: [{ any-glob-to-any-file: [<glob>, ...] }] }]
+            // Globs support `**`, `*` and `?` and match dotfiles. Anything else fails the run.
+            const globToRegExp = (glob) => {
+              if (/[[\]{}!()+@]/.test(glob)) throw new Error(`unsupported glob syntax: ${glob}`);
+              let re = '';
+              for (let i = 0; i < glob.length; i++) {
+                const c = glob[i];
+                if (c === '*' && glob[i + 1] === '*') {
+                  const slashAfter = glob[i + 2] === '/';
+                  re += slashAfter ? '(?:.*/)?' : '.*';
+                  i += slashAfter ? 2 : 1;
+                } else if (c === '*') {
+                  re += '[^/]*';
+                } else if (c === '?') {
+                  re += '[^/]';
+                } else {
+                  re += c.replace(/[.^$|\\]/g, '\\$&');
+                }
+              }
+              return new RegExp(`^${re}$`);
+            };
+
+            const rules = new Map();
+            for (const [label, entries] of Object.entries(config)) {
+              const globs = [];
+              for (const entry of entries) {
+                for (const [key, matchers] of Object.entries(entry)) {
+                  if (key !== 'changed-files') throw new Error(`${label}: unsupported key ${key}`);
+                  for (const matcher of matchers) {
+                    for (const [kind, value] of Object.entries(matcher)) {
+                      if (kind !== 'any-glob-to-any-file') throw new Error(`${label}: unsupported matcher ${kind}`);
+                      globs.push(...[].concat(value).map(globToRegExp));
+                    }
+                  }
+                }
+              }
+              rules.set(label, globs);
+            }
+
+            const pull = { owner: context.repo.owner, repo: context.repo.repo };
+            const number = context.payload.pull_request.number;
+            const files = (await github.paginate(github.rest.pulls.listFiles, { ...pull, pull_number: number, per_page: 100 }))
+              .map((f) => f.filename);
+
+            // Read the labels as late as possible, right before the write. `since` has a margin for clock
+            // skew between the runner and GitHub.
+            const since = Date.now() - 10000;
+            const current = new Set((await github.paginate(github.rest.issues.listLabelsOnIssue, { ...pull, issue_number: number, per_page: 100 }))
+              .map((l) => l.name));
+            const matching = new Set([...rules].filter(([, globs]) => files.some((f) => globs.some((g) => g.test(f)))).map(([label]) => label));
+            const toAdd = [...matching].filter((l) => !current.has(l));
+            const toRemove = [...current].filter((l) => rules.has(l) && !matching.has(l));
+
+            core.info(`${files.length} changed files; matching: ${[...matching].join(', ') || 'none'}`);
+            if (!toAdd.length && !toRemove.length) return;
+            const labels = [...current].filter((l) => !toRemove.includes(l)).concat(toAdd);
+            await github.rest.issues.setLabels({ ...pull, issue_number: number, labels });
+            core.info(`added: ${toAdd.join(', ') || 'none'}; removed: ${toRemove.join(', ') || 'none'}`);
+
+            // GitHub records every label the write removed as an `unlabeled` event. A label this run
+            // removed that was not in `current` was added during the run; restore it unless it is owned
+            // by .github/labeler.yml. Wait first so the events of the write are visible.
+            await new Promise((resolve) => setTimeout(resolve, 5000));
+            const events = await github.paginate(github.rest.issues.listEvents, { ...pull, issue_number: number, per_page: 100 });
+            const lost = [...new Set(events
+              .filter((e) => e.event === 'unlabeled' && e.label && e.actor?.login === 'github-actions[bot]' && Date.parse(e.created_at) >= since)
+              .map((e) => e.label.name))]
+              .filter((l) => !current.has(l) && !rules.has(l));
+            if (lost.length) {
+              await github.rest.issues.addLabels({ ...pull, issue_number: number, labels: lost });
+              core.warning(`restored labels removed by a concurrent label change: ${lost.join(', ')}`);
+            }
