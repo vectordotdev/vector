@@ -9,6 +9,17 @@ weight: 7
 tags: ["level up", "guides", "guide", "kubernetes", "load balancing", "nginx"]
 ---
 
+{{< requirement >}}
+This guide assumes you understand Vector sources, transforms, and sinks, and
+are comfortable with Kubernetes Deployments, Services, CPU requests and
+limits, and Helm releases. You do not need prior experience configuring an HPA.
+
+If you are new to Vector or Kubernetes, start with the
+[Vector quickstart](/docs/setup/quickstart/) and the
+[Kubernetes installation guide](/docs/setup/installation/platforms/kubernetes/).
+This guide builds on a working deployment rather than teaching those basics.
+{{< /requirement >}}
+
 This guide is for engineers who already run a Vector pipeline on Kubernetes
 and need to scale a CPU-bound deployment beyond one pod. By the end of the
 walkthrough, you should be able to:
@@ -23,17 +34,6 @@ walkthrough, you should be able to:
    ([Automatic scaling with HPA](#automatic-scaling-with-hpa)).
 4. **Recognize when autoscaling cannot protect against event loss** and choose
    how to handle load while pods start ([Handling sudden bursts](#handling-sudden-bursts)).
-
-{{< requirement >}}
-This guide assumes you understand Vector sources, transforms, and sinks, and
-are comfortable with Kubernetes Deployments, Services, CPU requests and
-limits, and Helm releases. You do not need prior experience configuring an HPA.
-
-If you are new to Vector or Kubernetes, start with the
-[Vector quickstart](/docs/setup/quickstart/) and the
-[Kubernetes installation guide](/docs/setup/installation/platforms/kubernetes/).
-This guide builds on a working deployment rather than teaching those basics.
-{{< /requirement >}}
 
 If you already operate autoscaled Vector deployments, you can skip the basic
 setup and scaling sections. The sections on
