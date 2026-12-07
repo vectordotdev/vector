@@ -703,12 +703,17 @@ impl TlsFileWatcher {
             watcher.watch(directory)?;
         }
 
-        Ok(Some(Self {
+        let mut file_watcher = Self {
             watcher,
             events,
             watched_directories: directories,
             watch_paths,
-        }))
+        };
+        // Re-resolve symlinks after all initial watches are installed. A target can change
+        // between the first path snapshot and registering its parent directories.
+        file_watcher.refresh_paths(tls)?;
+
+        Ok(Some(file_watcher))
     }
 
     fn refresh_paths(&mut self, tls_config: &TlsEnableableConfig) -> crate::Result<()> {
