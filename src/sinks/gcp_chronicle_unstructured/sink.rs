@@ -2,7 +2,7 @@ use std::fmt;
 use vector_lib::internal_event::emit;
 
 use crate::sinks::{
-    gcp_chronicle::partitioner::{ChroniclePartitionKey, ChroniclePartitioner},
+    gcp_chronicle_unstructured::partitioner::{ChroniclePartitionKey, ChroniclePartitioner},
     prelude::*,
 };
 

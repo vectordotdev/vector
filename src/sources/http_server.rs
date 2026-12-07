@@ -26,7 +26,7 @@ use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
     config::{
-        Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
+        Resource, SourceConfig, SourceContext, SourceOutput,
         watcher::WatcherConfig,
     },
     event::Event,
@@ -135,9 +135,6 @@ pub struct SimpleHttpConfig {
 
     decoding: Option<DeserializerConfig>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
     #[serde(default)]
@@ -233,7 +230,6 @@ impl Default for SimpleHttpConfig {
             strict_path: true,
             framing: None,
             decoding: Some(default_decoding()),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             keepalive: KeepaliveConfig::default(),
         }
@@ -355,7 +351,6 @@ impl SimpleHttpConfig {
             tls_reloader,
             self.auth.as_ref(),
             cx,
-            self.acknowledgements,
             self.keepalive.clone(),
         )
     }
@@ -1038,7 +1033,8 @@ mod tests {
         let path = path.to_owned();
         let host_key = OptionalValuePath::from(owned_value_path!(host_key));
         let path_key = OptionalValuePath::from(owned_value_path!(path_key));
-        let context = SourceContext::new_test(sender, None);
+        let mut context = SourceContext::new_test(sender, None);
+        context.acknowledgements = acknowledgements;
         let method = match Method::from_str(method).unwrap() {
             Method::GET => HttpMethod::Get,
             _ => HttpMethod::Post,
@@ -1059,7 +1055,6 @@ mod tests {
                 method,
                 framing,
                 decoding,
-                acknowledgements: acknowledgements.into(),
                 log_namespace: None,
                 keepalive: KeepaliveConfig::default(),
             }

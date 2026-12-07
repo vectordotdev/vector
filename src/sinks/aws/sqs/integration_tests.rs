@@ -9,7 +9,7 @@ use crate::{
     aws::{AwsAuthentication, RegionOrEndpoint, create_client},
     common::sqs::SqsClientBuilder,
     config::{AcknowledgementsConfig, ProxyConfig, SinkConfig, SinkContext},
-    sinks::aws_s_s::sqs::{
+    sinks::aws::sqs::{
         BaseSSSinkConfig,
         config::{SqsSinkConfig, healthcheck},
         is_fifo,

@@ -1,10 +1,7 @@
 use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
 use crate::{
-    config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput,
-    },
+    config::{DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
     http::KeepaliveConfig,
     sources::{
         Source,
@@ -188,9 +185,6 @@ pub struct OpentelemetryConfig {
 
     pub http: HttpConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub acknowledgements: SourceAcknowledgementsConfig,
-
     /// Maximum number of requests processed concurrently across the HTTP and gRPC servers.
     ///
     /// Requests beyond this limit are rejected. When omitted, no request concurrency limit is enforced.
@@ -324,7 +318,6 @@ impl GenerateConfig for OpentelemetryConfig {
         serde_json::to_value(Self {
             grpc: example_grpc_config(),
             http: example_http_config(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: None,
@@ -396,7 +389,7 @@ impl OpentelemetryConfig {
                 "DEPRECATED: `use_otlp_decoding` is deprecated. Use `decoding.codec: otlp` and `decoding.signal_types`, or omit both options for native conversion. See https://vector.dev/deprecations/#opentelemetry-use_otlp_decoding for migration instructions."
             );
         }
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let events_received = register(EventsReceived);
         let request_control = RequestControl::new(
             self.max_concurrent_requests.map(NonZeroUsize::get),
