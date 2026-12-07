@@ -122,7 +122,7 @@ pub struct SplunkConfig {
 
     tls: Option<TlsEnableableConfig>,
 
-    #[serde(deserialize_with = "crate::serde::bool_or_struct")]
+    #[serde(deserialize_with = "crate::serde::object_only")]
     acknowledgements: HecAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global settings.
@@ -480,7 +480,10 @@ impl SplunkSource {
         cx: SourceContext,
     ) -> Self {
         let log_namespace = cx.log_namespace(config.log_namespace);
-        let acknowledgements = cx.do_acknowledgements(config.acknowledgements.enabled.into());
+        let acknowledgements = config
+            .acknowledgements
+            .enabled
+            .unwrap_or(cx.acknowledgements);
         let shutdown = cx.shutdown;
         let valid_tokens = config
             .valid_tokens

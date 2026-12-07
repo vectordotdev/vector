@@ -175,7 +175,6 @@ jobs:
             case "$file" in
               Cargo.toml|Cargo.lock|LICENSE-3rdparty.csv|\
               distribution/install.sh|\
-              website/cue/reference/administration/interfaces/kubectl.cue|\
               website/cue/reference/versions.cue|changelog.d/*.md|\
               docs/generated/*|website/content/en/highlights/*.md|\
               website/content/en/releases/*.md|website/cue/reference/releases/*.cue) ;;

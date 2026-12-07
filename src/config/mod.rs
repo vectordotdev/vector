@@ -14,8 +14,8 @@ use serde::Serialize;
 use vector_config::configurable_component;
 pub use vector_lib::{
     config::{
-        AcknowledgementsConfig, DataType, GlobalOptions, Input, LogNamespace,
-        SourceAcknowledgementsConfig, SourceOutput, TransformOutput, WildcardMatching,
+        AcknowledgementsConfig, DataType, GlobalOptions, Input, LogNamespace, SourceOutput,
+        TransformOutput, WildcardMatching,
     },
     configurable::component::{GenerateConfig, SinkDescription, TransformDescription},
 };
@@ -1246,7 +1246,7 @@ mod acknowledgements_tests {
                     inputs = ["in2"]
                     encoding.codec = "text"
                     path = "/path/to/out2"
-                    acknowledgements = true
+                    acknowledgements.enabled = true
                 [sinks.out3]
                     type = "file"
                     inputs = ["parse3"]
@@ -1519,14 +1519,14 @@ mod config_tests {
                     encoding:
                       codec: text
                     path: /path/to/out1
-                    acknowledgements: true
+                    acknowledgements: {enabled: true}
                   outgoing_1:
                     type: file
                     inputs: [incoming_2]
                     encoding:
                       codec: text
                     path: /path/to/out2
-                    acknowledgements: false
+                    acknowledgements: {enabled: false}
             "},
             Format::Yaml,
         )
