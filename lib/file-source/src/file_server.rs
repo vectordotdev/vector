@@ -2294,7 +2294,7 @@ where
 
                             let old_reader_is_idle =
                                 fp_map.get(&old_key).is_some_and(FileWatcher::is_idle);
-                            let rename_lookup = if old_reader_is_idle {
+                            let rename_lookup = if old_reader_is_idle && !copy_handoff {
                                 let root = fp_map
                                     .get(&old_key)
                                     .and_then(FileWatcher::rename_search_root);
@@ -4819,6 +4819,99 @@ mod tests {
             wakeup.names(&absolutized, None),
             "after absolutizing the glob-discovered relative path the same way notify resolves \
              its own watch paths, it must match the notify-reported absolute path"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_copy_handoff_does_not_recover_an_outside_glob_hardlink_alias() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let copy = directory.path().join("copy.log");
+        let alias = directory.path().join("outside.txt");
+        std::fs::write(&current, b"header\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[current.clone(), copy.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_batch, usize::MAX, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_batch.len(), 1);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            first_batch.last().map(|line| line.end_offset),
+        );
+        checkpoints.acknowledge_reader(generation, first_batch[0].end_offset);
+        watcher.deactivate().await;
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::hard_link(&current, &alias).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&current)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"shared-tail\n"))
+            .unwrap();
+        std::fs::copy(&current, &copy).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let mut lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            read_watcher_batch(watcher, fingerprint, &mut lines, usize::MAX, |_| {})
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.text == b"shared-tail"[..])
+                .count(),
+            1,
+            "the original inode and its copy must not both emit their shared tail"
         );
     }
 
