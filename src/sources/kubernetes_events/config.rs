@@ -292,16 +292,14 @@ pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
     let mut namespaces = BTreeSet::new();
     namespaces.insert(log_namespace);
 
-    // The log always carries the Kubernetes note as the message (when present) and the event
-    // time as the timestamp, at the global log schema paths, regardless of the log namespace.
+    // The log always carries the Kubernetes note as the message (empty string when absent) and
+    // the event time as the timestamp, at the global log schema paths, regardless of the log
+    // namespace.
     let mut definition =
         Definition::new_with_default_metadata(Kind::object(Collection::any()), namespaces);
     if let Some(message_path) = log_schema().message_key() {
-        definition = definition.with_event_field(
-            message_path,
-            Kind::bytes().or_undefined(),
-            Some(meaning::MESSAGE),
-        );
+        definition =
+            definition.with_event_field(message_path, Kind::bytes(), Some(meaning::MESSAGE));
     }
     if let Some(timestamp_path) = log_schema().timestamp_key() {
         definition = definition.with_event_field(
@@ -352,6 +350,8 @@ pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
 
 #[cfg(test)]
 mod tests {
+    use vector_lib::schema::Requirement;
+
     use super::*;
 
     #[test]
@@ -370,5 +370,18 @@ mod tests {
                 "{log_namespace:?}"
             );
         }
+    }
+
+    #[test]
+    fn schema_validates_against_typed_message_sinks() {
+        let definition = schema_definition(LogNamespace::Vector);
+        let requirement = Requirement::empty()
+            .optional_meaning(meaning::MESSAGE, Kind::bytes())
+            .optional_meaning(meaning::TIMESTAMP, Kind::timestamp());
+
+        assert_eq!(requirement.validate(&definition, true), Ok(()));
+
+        let required_bytes = Requirement::empty().required_meaning(meaning::MESSAGE, Kind::bytes());
+        assert_eq!(required_bytes.validate(&definition, true), Ok(()));
     }
 }

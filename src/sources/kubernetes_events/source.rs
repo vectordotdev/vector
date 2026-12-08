@@ -660,10 +660,8 @@ fn build_log(
     log_namespace: LogNamespace,
 ) -> Option<LogEvent> {
     let mut log = LogEvent::default();
-    if let Some(message_path) = log_schema().message_key_target_path()
-        && let Some(note) = &event.note
-    {
-        log.try_insert(message_path, note.clone());
+    if let Some(message_path) = log_schema().message_key_target_path() {
+        log.try_insert(message_path, event.note.as_deref().unwrap_or_default());
     }
     if let Some(timestamp_path) = log_schema().timestamp_key_target_path() {
         log.try_insert(timestamp_path, timestamp);
@@ -1271,5 +1269,33 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn build_log_sets_empty_message_when_note_is_absent() {
+        let ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let mut event = make_event("uid", "1", ts);
+        event.note = None;
+        let metadata = KubernetesEventMetadata {
+            verb: "ADDED",
+            uid: "uid",
+            namespace: Some("default"),
+            reason: Some("Started"),
+            type_: Some("Normal"),
+            received_at: ts,
+        };
+
+        for log_namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            let log = build_log(&event, &metadata, ts, None, log_namespace)
+                .expect("event should serialize");
+            let message_path = log_schema()
+                .message_key_target_path()
+                .expect("default log schema has message key");
+            assert_eq!(
+                log.get(message_path),
+                Some(&value!("")),
+                "{log_namespace:?}"
+            );
+        }
     }
 }

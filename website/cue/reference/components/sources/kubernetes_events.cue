@@ -107,8 +107,8 @@ components: sources: kubernetes_events: {
 				type: object: options: {}
 			}
 			message: {
-				description: "Human-readable description of what happened."
-				required:    false
+				description: "Human-readable description of what happened (empty string if the Kubernetes event has no note)."
+				required:    true
 				type: string: {
 					examples: ["Created pod: web-7c5ddbdf54-x2v9k"]
 				}
