@@ -685,6 +685,8 @@ fn restart_watcher_checkpoint_with_fingerprint(
     if !restarted {
         checkpoints.register_reader_for_reset(fingerprint, generation, 0);
     }
+    // A rewrite can change the format, so publish the reader's current skip state.
+    checkpoints.set_reader_gzip_read_skipped(generation, watcher.gzip_read_skipped());
 }
 
 fn restart_watcher_checkpoint_preserving_previous_without_fingerprint(
@@ -698,6 +700,7 @@ fn restart_watcher_checkpoint_preserving_previous_without_fingerprint(
     {
         checkpoints.register_reader(None, generation, 0);
     }
+    checkpoints.set_reader_gzip_read_skipped(generation, watcher.gzip_read_skipped());
 }
 
 fn restart_reactivated_watchers(fp_map: &mut ReaderRegistry, checkpoints: &CheckpointsView) {
@@ -741,16 +744,14 @@ fn rekey_watcher(
     // was handled above without invalidating its in-flight acknowledgements.
     let previous_generation = watcher.generation();
     let generation = watcher.take_new_generation();
-    if restarted
-        && checkpoints.restart_reader_preserving_previous_checkpoint(
-            new_key,
-            previous_generation,
-            generation,
-        )
-    {
-        return true;
+    if !checkpoints.restart_reader_preserving_previous_checkpoint(
+        new_key,
+        previous_generation,
+        generation,
+    ) {
+        checkpoints.register_reader_for_reset(Some(new_key), generation, 0);
     }
-    checkpoints.register_reader_for_reset(Some(new_key), generation, 0);
+    checkpoints.set_reader_gzip_read_skipped(generation, watcher.gzip_read_skipped());
     true
 }
 
@@ -8376,6 +8377,59 @@ mod tests {
         );
         assert!(archive_reader.gzip_read_skipped());
     }
+
+    #[tokio::test]
+    async fn a_restarted_reader_publishes_its_current_gzip_skip_state() {
+        use async_compression::tokio::bufread::GzipEncoder;
+        use tokio::io::AsyncReadExt as _;
+
+        async fn encode(data: &[u8]) -> Vec<u8> {
+            let mut compressed = Vec::new();
+            GzipEncoder::new(data)
+                .read_to_end(&mut compressed)
+                .await
+                .unwrap();
+            compressed
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let old_key = FileFingerprint::FirstLinesChecksum(1);
+        let new_key = FileFingerprint::FirstLinesChecksum(2);
+        let resumes_gzip = |checkpoints: &CheckpointsView| {
+            checkpoints
+                .get_start(new_key)
+                .map(|start| start.resume_gzip)
+        };
+
+        for (rewrite, still_skipped) in [
+            (encode(b"new gzip\n").await, true),
+            (b"new plain\n".to_vec(), false),
+        ] {
+            std::fs::write(&path, encode(b"skipped backlog\n").await).unwrap();
+            let mut watcher = FileWatcher::new(
+                path.clone(),
+                ReadFrom::End,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+            .await
+            .unwrap();
+            let checkpoints = CheckpointsView::default();
+            checkpoints.register_reader(Some(old_key), watcher.generation(), 0);
+            checkpoints.set_reader_gzip_read_skipped(watcher.generation(), true);
+
+            std::fs::write(&path, rewrite).unwrap();
+            watcher.restart_after_rewrite().await.unwrap();
+            assert_eq!(watcher.gzip_read_skipped(), still_skipped);
+            restart_watcher_checkpoint(&mut watcher, &checkpoints, new_key);
+
+            assert_eq!(resumes_gzip(&checkpoints), Some(!still_skipped));
+        }
+    }
+
     #[tokio::test]
     async fn archive_first_rotation_restarts_a_same_fingerprint_replacement_at_zero() {
         let directory = tempfile::tempdir().unwrap();

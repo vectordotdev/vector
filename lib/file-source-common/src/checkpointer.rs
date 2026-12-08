@@ -98,7 +98,7 @@ struct GenerationCheckpoint {
     finalized: FilePosition,
     /// Whether this generation represents progress that should survive a restart.
     durable: bool,
-    /// Whether this reader deliberately skipped its gzip backlog; restarts of it keep the policy.
+    /// Whether this reader deliberately skipped its gzip backlog.
     gzip_skipped: bool,
     /// A copy handoff replaced this generation for runtime resume lookups.
     superseded_by_copy: bool,
@@ -612,7 +612,6 @@ impl CheckpointsView {
         // Only a reset of the same content overrides stored progress; new content starts fresh.
         let durable = loaded_checkpoint
             || (previous.durable && previous.fingerprint == Some(new_fingerprint));
-        let gzip_skipped = previous.gzip_skipped;
         previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
         previous.completed_at = Some(Utc::now());
@@ -625,7 +624,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
-                gzip_skipped,
+                gzip_skipped: false,
                 superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -657,7 +656,6 @@ impl CheckpointsView {
             return false;
         };
         let durable = previous.durable;
-        let gzip_skipped = previous.gzip_skipped;
         let provisional_fingerprint = previous.fingerprint.or(previous.provisional_fingerprint);
         previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
@@ -671,7 +669,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
-                gzip_skipped,
+                gzip_skipped: false,
                 superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -711,7 +709,6 @@ impl CheckpointsView {
         let durable = loaded_checkpoint
             || (previous.durable
                 && fingerprint.is_none_or(|fingerprint| previous.fingerprint == Some(fingerprint)));
-        let gzip_skipped = previous.gzip_skipped;
         self.index_reader(old, previous.fingerprint, None);
         previous.fingerprint = None;
         previous.provisional_fingerprint = None;
@@ -725,7 +722,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
-                gzip_skipped,
+                gzip_skipped: false,
                 superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -1571,34 +1568,6 @@ mod test {
         view.remove_expired_before(after_expiry);
         assert_eq!(view.get(old), None);
         assert_eq!(view.get_acknowledged(new), Some(0));
-    }
-
-    #[test]
-    fn restarted_readers_keep_their_gzip_skip_policy() {
-        let old_key = FileFingerprint::FirstLinesChecksum(1);
-        let new_key = FileFingerprint::FirstLinesChecksum(2);
-        let skipped_view = || {
-            let view = CheckpointsView::default();
-            let old = next_owner_generation();
-            view.register_reader(Some(old_key), old, 0);
-            view.set_reader_gzip_read_skipped(old, true);
-            (view, old, next_owner_generation())
-        };
-        let resumes_gzip =
-            |view: &CheckpointsView| view.get_start(new_key).map(|start| start.resume_gzip);
-
-        let (view, old, new) = skipped_view();
-        assert!(view.restart_reader_preserving_previous_checkpoint(new_key, old, new));
-        assert_eq!(resumes_gzip(&view), Some(false));
-
-        let (view, old, new) = skipped_view();
-        assert!(view.restart_reader_preserving_previous_checkpoint_without_fingerprint(old, new));
-        assert!(view.bind_reader(new, new_key));
-        assert_eq!(resumes_gzip(&view), Some(false));
-
-        let (view, old, new) = skipped_view();
-        assert!(view.restart_reader(new_key, old, new));
-        assert_eq!(resumes_gzip(&view), Some(false));
     }
 
     #[test]
