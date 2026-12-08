@@ -527,6 +527,13 @@ impl RenameIdentityCache {
             self.refresh_event_identities().await;
             self.event_identities_initialized = true;
         }
+        if let Some(path) =
+            find_renamed_path_in_cached_identities(watcher, self.event_identities.as_ref(), None)
+                .await
+        {
+            return RenamePathLookup::Found(path);
+        }
+
         if !self.tree_identities_by_root.contains_key(root) {
             self.refresh_tree_identities(root).await;
         }
@@ -3965,6 +3972,46 @@ mod tests {
                 .await,
             RenamePathLookup::Found(archive),
             "a stale cache miss must retry against the current tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_rename_lookup_skips_tree_scan_after_event_identity_hit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&path, b"old\n").unwrap();
+        let watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+
+        std::fs::rename(&path, &archive).unwrap();
+        std::fs::write(&path, b"replacement\n").unwrap();
+
+        let (wakeup, tree_scans) = notify_wakeup_with_tree_scan_counter();
+        let mut rename_cache = RenameIdentityCache {
+            event_paths: Some(HashSet::from([archive.clone()])),
+            tree_identity_scans: wakeup.rename_tree_identity_scans.clone(),
+            ..RenameIdentityCache::default()
+        };
+        assert_eq!(
+            rename_cache
+                .find_renamed_path(&watcher, directory.path())
+                .await,
+            RenamePathLookup::Found(archive),
+            "the exact notify destination must recover the renamed inode"
+        );
+        assert_eq!(
+            tree_scans.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "an event identity hit must avoid indexing the parent tree"
         );
     }
 
