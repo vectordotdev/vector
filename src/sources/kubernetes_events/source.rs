@@ -46,8 +46,8 @@ use tower::util::MapResponseLayer;
 use vector_lib::{
     config::{LegacyKey, LogNamespace, log_schema},
     internal_event::{
-        ByteSize, BytesReceived, BytesReceivedHandle, ComponentEventsDropped, INTENTIONAL,
-        InternalEventHandle as _, Protocol, emit, register,
+        ByteSize, BytesReceived, BytesReceivedHandle, InternalEventHandle as _, Protocol, emit,
+        register,
     },
     lookup::{event_path, path},
 };
@@ -545,23 +545,24 @@ impl KubernetesEventsSource {
 
         if !self.type_allowed(&event) || !self.reason_allowed(&event) || !self.kind_allowed(&event)
         {
-            self.drop_event(deduper, uid, resource_version, event, "filtered");
+            self.skip_event(deduper, uid, resource_version, event, "filtered");
             return None;
         }
 
         let timestamp = observed_event_timestamp(&event).unwrap_or_else(Utc::now);
         if self.is_older_than(timestamp) {
-            self.drop_event(deduper, uid, resource_version, event, "expired");
+            self.skip_event(deduper, uid, resource_version, event, "expired");
             return None;
         }
 
         let (verb, previous) =
             match deduper.evaluate(&uid, &resource_version, self.include_previous_event) {
                 DedupResult::Duplicate => {
-                    emit(ComponentEventsDropped::<INTENTIONAL> {
-                        count: 1,
-                        reason: "duplicate",
-                    });
+                    debug!(
+                        message = "Skipping Kubernetes event.",
+                        reason = "duplicate",
+                        internal_log_rate_limit = true,
+                    );
                     return None;
                 }
                 DedupResult::Added if apply_kind == Some(ApplyKind::Modified) => ("UPDATED", None),
@@ -597,9 +598,10 @@ impl KubernetesEventsSource {
         })
     }
 
-    /// Drops an event that is not forwarded. When previous-event output is enabled, the version
-    /// is still cached so that a later update reports the most recently observed version.
-    fn drop_event(
+    /// Skips a Kubernetes event before constructing a Vector log. When previous-event output is
+    /// enabled, the version is still cached so that a later update reports the most recently
+    /// observed version.
+    fn skip_event(
         &self,
         deduper: &mut Deduper,
         uid: String,
@@ -614,7 +616,11 @@ impl KubernetesEventsSource {
                 event: Some(event),
             });
         }
-        emit(ComponentEventsDropped::<INTENTIONAL> { count: 1, reason });
+        debug!(
+            message = "Skipping Kubernetes event.",
+            reason,
+            internal_log_rate_limit = true,
+        );
     }
 
     fn type_allowed(&self, event: &KubeEvent) -> bool {
@@ -2015,5 +2021,111 @@ mod tests {
             .is_err()
         );
         assert_eq!(discarded_count(controller), 1.0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn excluded_events_do_not_increment_discarded_events_total() {
+        use crate::event::Metric;
+        use vector_lib::{event::MetricValue, metrics::Controller};
+
+        fn counter_sum(controller: &Controller, name: &str) -> f64 {
+            controller
+                .capture_metrics()
+                .into_iter()
+                .filter(|metric: &Metric| metric.name() == name)
+                .filter_map(|metric| match metric.value() {
+                    MetricValue::Counter { value } => Some(*value),
+                    _ => None,
+                })
+                .sum()
+        }
+
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().unwrap();
+        controller.reset();
+
+        let mut source = make_source_with_config(&KubernetesEventsConfig {
+            include: KubernetesEventsIncludeConfig {
+                types: vec!["Warning".to_string()],
+                ..Default::default()
+            },
+            max_event_age_seconds: 60,
+            ..KubernetesEventsConfig::default()
+        });
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        // Filtered out by type.
+        let mut filtered = make_event("uid-filtered", "1", Utc::now());
+        filtered.type_ = Some("Normal".to_string());
+        assert!(
+            source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(filtered),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .is_none()
+        );
+
+        // Expired by max_event_age_seconds.
+        let mut expired = make_event(
+            "uid-expired",
+            "2",
+            Utc::now() - ChronoDuration::seconds(120),
+        );
+        expired.type_ = Some("Warning".to_string());
+        assert!(
+            source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(expired),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .is_none()
+        );
+
+        assert_eq!(
+            counter_sum(controller, "component_received_events_total"),
+            0.0
+        );
+        assert_eq!(
+            counter_sum(controller, "component_discarded_events_total"),
+            0.0
+        );
+
+        // Accepted once, then replayed as duplicate.
+        let mut accepted = make_event("uid-ok", "3", Utc::now());
+        accepted.type_ = Some("Warning".to_string());
+        let processed = source
+            .handle_event(
+                None,
+                checkpoint_watcher::Event::InitApply(accepted.clone()),
+                LogNamespace::Legacy,
+                &mut deduper,
+            )
+            .expect("matching event should be emitted");
+        deduper.commit(processed.dedupe_record);
+        assert!(
+            source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(accepted),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .is_none()
+        );
+
+        assert_eq!(
+            counter_sum(controller, "component_received_events_total"),
+            1.0
+        );
+        assert_eq!(
+            counter_sum(controller, "component_discarded_events_total"),
+            0.0
+        );
     }
 }

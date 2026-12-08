@@ -1,9 +1,6 @@
 use vector_lib::{
     NamedInternalEvent, counter,
-    internal_event::{
-        ComponentEventsDropped, CounterName, InternalEvent, UNINTENTIONAL, emit, error_stage,
-        error_type,
-    },
+    internal_event::{CounterName, InternalEvent, error_stage, error_type},
     json_size::JsonSize,
 };
 
@@ -67,10 +64,6 @@ impl<E: std::fmt::Display> InternalEvent for KubernetesEventsSerializationError<
             "stage" => error_stage::PROCESSING,
         )
         .increment(1);
-        emit(ComponentEventsDropped::<UNINTENTIONAL> {
-            count: 1,
-            reason: "serialization_failed",
-        });
     }
 }
 
