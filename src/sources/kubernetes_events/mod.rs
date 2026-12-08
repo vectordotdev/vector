@@ -8,8 +8,10 @@
 //! for each watch stream as an annotation on that Lease, piggybacked on the periodic renewal
 //! write. When leadership changes hands, the new leader resumes each watch from its API-server
 //! checkpoint. Checkpoints advance only after events are handed to the topology, so failover
-//! preserves at-least-once delivery into Vector; duplicates remain possible in the failover window
-//! and downstream consumers can deduplicate on `event_uid` plus the event's `resourceVersion`.
+//! preserves at-least-once delivery into Vector while the stored `resourceVersion` remains in
+//! watch history (a `410 Gone` relist can miss deleted events or intermediate updates); duplicates
+//! remain possible in the failover window or on relists, and downstream consumers can deduplicate
+//! on `event_uid` plus the event's `resourceVersion`.
 
 mod config;
 mod deduper;

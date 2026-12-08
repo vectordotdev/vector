@@ -96,12 +96,13 @@ components: sources: kubernetes_events: {
 				changes hands, the new leader resumes each watch from that API-server checkpoint instead
 				of replaying all retained Event objects.
 
-				Delivery into Vector is at-least-once: checkpoints only advance over events that were
-				handed to the topology. Duplicates remain possible in the failover window (for example,
-				when a partitioned leader keeps sending until its renew deadline expires) or when the
-				API server has expired a stored resource version and Vector must perform a fresh list.
-				Downstream consumers that need exactly-once semantics can deduplicate on the emitted
-				`event_uid` together with the event's `resourceVersion`.
+				Delivery into Vector is at-least-once while the stored `resourceVersion` remains in watch
+				history: checkpoints only advance over events that were handed to the topology. Duplicates
+				remain possible in the failover window (for example, when a partitioned leader keeps sending
+				until its renew deadline expires) or when the API server expires a stored resource version
+				(`410 Gone`) and Vector performs a fresh list, which can also miss deleted events or
+				intermediate updates. Downstream consumers that need exactly-once semantics can deduplicate
+				on the emitted `event_uid` together with the event's `resourceVersion`.
 				"""
 		}
 	}
