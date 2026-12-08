@@ -24,7 +24,7 @@ use rdkafka::{
         stream_consumer::StreamPartitionQueue,
     },
     error::KafkaError,
-    message::{BorrowedHeaders, BorrowedMessage, Headers as _, Message, OwnedHeaders},
+    message::{BorrowedMessage, Headers as _, Message},
     types::RDKafkaErrorCode,
 };
 use serde_with::serde_as;
@@ -1164,23 +1164,11 @@ impl ReceivedMessage {
             .key
             .map_or(Value::Null, |key| Value::from(Bytes::from(key)));
 
-        let mut headers_map = ObjectMap::new();
-        if let Some(headers) = &msg.headers {
-            for header in headers.iter() {
-                if let Some(value) = header.value {
-                    headers_map.insert(
-                        header.key.into(),
-                        Value::from(Bytes::from(value.to_owned())),
-                    );
-                }
-            }
-        }
-
         (
             Self {
                 timestamp,
                 key,
-                headers: headers_map,
+                headers: msg.headers,
                 topic: msg.topic.clone(),
                 partition: msg.partition,
                 offset: msg.offset,
@@ -1676,7 +1664,7 @@ struct OwnedMessage {
     timestamp: Timestamp,
     partition: i32,
     offset: i64,
-    headers: Option<OwnedHeaders>,
+    headers: ObjectMap,
 }
 
 impl TryFrom<BorrowedMessage<'_>> for OwnedMessage {
@@ -1684,6 +1672,17 @@ impl TryFrom<BorrowedMessage<'_>> for OwnedMessage {
 
     fn try_from(value: BorrowedMessage<'_>) -> Result<Self, Self::Error> {
         let payload = value.payload();
+        let mut headers_map = ObjectMap::new();
+        if let Some(headers) = value.headers() {
+            for header in headers.iter() {
+                if let Some(value) = header.value {
+                    headers_map.insert(
+                        header.key.into(),
+                        Value::from(Bytes::from(value.to_owned())),
+                    );
+                }
+            }
+        }
         match payload {
             None => Err(()),
             Some(payload) => Ok(OwnedMessage {
@@ -1693,7 +1692,7 @@ impl TryFrom<BorrowedMessage<'_>> for OwnedMessage {
                 timestamp: value.timestamp(),
                 partition: value.partition(),
                 offset: value.offset(),
-                headers: value.headers().map(BorrowedHeaders::detach),
+                headers: headers_map,
             }),
         }
     }
