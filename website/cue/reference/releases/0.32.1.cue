@@ -13,7 +13,7 @@ releases: "0.32.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				A number of sinks were emitting incorrect telemetry for the `component_sent_*` metrics:
@@ -32,7 +32,7 @@ releases: "0.32.1": {
 			pr_numbers: [18289]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["security"]
 			description: """
 				The newly added `--openssl-legacy-provider` flag in 0.32.0 can now be disabled by
@@ -42,7 +42,7 @@ releases: "0.32.1": {
 			pr_numbers: [18276]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["opentelemetry source"]
 			description: """
 				The `opentelemetry` source no longer fails to decode large payloads. This was a regression

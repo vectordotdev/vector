@@ -58,11 +58,8 @@ use vrl::value::{Kind, ObjectMap, kind::Collection};
 use crate::{
     SourceSender,
     codecs::{Decoder, DecodingConfig},
-    config::{
-        LogSchema, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-        log_schema,
-    },
-    event::{BatchNotifier, Event, Value},
+    config::{LogSchema, SourceConfig, SourceContext, SourceOutput, log_schema},
+    event::{BatchNotifier, BatchStatus, Event, Value},
     internal_events::{
         KafkaBytesReceived, KafkaEventsReceived, KafkaOffsetUpdateError,
         KafkaPayloadDecompressionError, KafkaReadError, StreamClosedError,
@@ -255,9 +252,6 @@ pub struct KafkaSourceConfig {
     #[derivative(Default(value = "default_decoding()"))]
     decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
     #[serde(default)]
@@ -355,7 +349,7 @@ impl SourceConfig for KafkaSourceConfig {
             .as_ref()
             .map(DecompressionConfig::build)
             .transpose()?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         if let Some(d) = self.drain_timeout_ms {
             snafu::ensure!(

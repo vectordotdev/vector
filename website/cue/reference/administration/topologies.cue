@@ -17,7 +17,7 @@ administration: {
 		cons: [#Attribute, ...#Attribute]
 	}
 
-	#Topologies: [Name=string]: #Topology & {
+	#Topologies: [string]~(Name,_): #Topology & {
 		name: Name
 	}
 

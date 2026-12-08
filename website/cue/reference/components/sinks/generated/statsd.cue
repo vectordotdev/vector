@@ -10,7 +10,7 @@ generated: components: sinks: statsd: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	address: {
 		description: """
@@ -20,7 +20,7 @@ generated: components: sinks: statsd: configuration: {
 
 			The address _must_ include a port.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      true
 		type: string: examples: ["92.12.333.224:5000", "somehost:5000"]
 	}
@@ -71,7 +71,7 @@ generated: components: sinks: statsd: configuration: {
 	}
 	keepalive: {
 		description:   "TCP keepalive settings for socket-based components."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tcp::TcpKeepaliveConfig>"]
 	}
@@ -90,7 +90,7 @@ generated: components: sinks: statsd: configuration: {
 
 			This should be an absolute path.
 			"""
-		relevant_when: "mode = \"unix\""
+		relevant_when: #"mode = "unix""#
 		required:      true
 		type: string: examples: ["/path/to/socket"]
 	}
@@ -110,13 +110,13 @@ generated: components: sinks: statsd: configuration: {
 	}
 	tls: {
 		description:   "Configures the TLS options for incoming/outgoing connections."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsEnableableConfig>"]
 	}
 	unix_mode: {
 		description:   "The Unix socket mode to use."
-		relevant_when: "mode = \"unix\""
+		relevant_when: #"mode = "unix""#
 		required:      false
 		type: string: {
 			default: "Stream"

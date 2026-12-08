@@ -10,11 +10,11 @@ components: sources: datadog_agent: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -33,7 +33,7 @@ components: sources: datadog_agent: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 
@@ -47,7 +47,7 @@ components: sources: datadog_agent: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -150,8 +150,8 @@ components: sources: datadog_agent: {
 			_extra_tags: {
 				"source_type": {
 					description: "The name of the source type."
-					examples: ["datadog_agent"]
-					required: true
+					examples:    ["datadog_agent"]
+					required:    true
 				}
 			}
 			counter: output._passthrough_counter & {
@@ -186,7 +186,7 @@ components: sources: datadog_agent: {
 	how_it_works: {
 		decompression: {
 			title: "Configuring the Datadog Agent"
-			body:  """
+			body: """
 				Sending logs or metrics to Vector requires the [Datadog Agent](\(urls.datadog_agent)) v7.35/6.35 or greater.
 				Note that if you are using a Datadog Agent where `zstd` is the default compression mode, then you will also
 				need a Vector version `0.40.2` or later.

@@ -1,5 +1,5 @@
 remap: features: ergonomic_safety: {
-	title:       "Ergonomic safety"
+	title: "Ergonomic safety"
 	description: """
 		VRL is ergonomically safe in that it makes it difficult to create slow or buggy VRL programs.
 		While VRL's [compile-time checks](#\(features.compilation.anchor)) prevent runtime errors, they can't prevent
@@ -30,7 +30,7 @@ remap: features: ergonomic_safety: {
 				"""
 		}
 		recursion_limitation: {
-			title:       "Lack of recursion"
+			title: "Lack of recursion"
 			description: """
 				VRL does not support user-defined recursive functions or unbounded loops. It supports iteration over
 				arrays and objects through functions such as [`for_each`](\(urls.vrl_functions)#for_each),
@@ -54,14 +54,14 @@ remap: features: ergonomic_safety: {
 				"""
 		}
 		rate_limited_logging: {
-			title:       "Rate-limited logging"
+			title: "Rate-limited logging"
 			description: """
 				The VRL [`log`](\(urls.vrl_functions)#log) function implements rate limiting by default. This ensures
 				that VRL programs invoking the `log` method don't accidentally saturate I/O.
 				"""
 		}
 		purpose_built: {
-			title:       "Purpose built for observability"
+			title: "Purpose built for observability"
 			description: """
 				VRL is laser focused on observability use cases and *only* those use cases. This makes many
 				frustration- and complexity-producing constructs you find in other languages completely superfluous.

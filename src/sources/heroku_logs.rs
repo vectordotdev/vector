@@ -26,10 +26,7 @@ use warp::http::{HeaderMap, StatusCode};
 use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
-    config::{
-        GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext,
-        SourceOutput, log_schema,
-    },
+    config::{GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput, log_schema},
     event::{Event, LogEvent},
     http::KeepaliveConfig,
     internal_events::{HerokuLogplexRequestReadError, HerokuLogplexRequestReceived},
@@ -85,9 +82,6 @@ pub struct LogplexConfig {
 
     #[serde(default = "default_decoding")]
     decoding: DeserializerConfig,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -170,7 +164,6 @@ impl Default for LogplexConfig {
             auth: None,
             framing: default_framing_message_based(),
             decoding: default_decoding(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             keepalive: KeepaliveConfig::default(),
         }
@@ -212,7 +205,6 @@ impl SourceConfig for LogplexConfig {
             None,
             self.auth.as_ref(),
             cx,
-            self.acknowledgements,
             self.keepalive.clone(),
         )
     }
@@ -481,7 +473,8 @@ mod tests {
     ) -> (impl Stream<Item = Event> + Unpin, SocketAddr, PortGuard) {
         let (sender, recv) = SourceSender::new_test_finalize(status);
         let (port_guard, address) = next_addr();
-        let context = SourceContext::new_test(sender, None);
+        let mut context = SourceContext::new_test(sender, None);
+        context.acknowledgements = acknowledgements;
         tokio::spawn(async move {
             LogplexConfig {
                 address,
@@ -490,7 +483,6 @@ mod tests {
                 auth,
                 framing: default_framing_message_based(),
                 decoding: default_decoding(),
-                acknowledgements: acknowledgements.into(),
                 log_namespace: None,
                 keepalive: KeepaliveConfig::default(),
             }

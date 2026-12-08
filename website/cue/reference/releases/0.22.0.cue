@@ -71,7 +71,7 @@ releases: "0.22.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["splunk_hec source", "delivery"]
 			description: """
 				The `splunk_hec` source now correctly handles negative acknowledgements from sinks. Previously it would
@@ -82,7 +82,7 @@ releases: "0.22.0": {
 			pr_numbers: [12125]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["buffers"]
 			description: """
 				Vector now automatically migrates disk buffers from `disk_v1` to `disk_v2` as described in [Switching
@@ -93,8 +93,8 @@ releases: "0.22.0": {
 			pr_numbers: [12069]
 		},
 		{
-			type: "fix"
-			scopes: ["gcp_stackdriver_metrics sink"]
+			type:     "fix"
+			scopes:   ["gcp_stackdriver_metrics sink"]
 			breaking: true
 			description: """
 				The `gcp_stackdriver_metrics` sink now requires configuration of labels at the top-level to match the
@@ -106,7 +106,7 @@ releases: "0.22.0": {
 			pr_numbers: [12124]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl"]
 			description: """
 				VRL now includes two new functions for encrypting and decrypting field values:
@@ -120,7 +120,7 @@ releases: "0.22.0": {
 			pr_numbers: [12090]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["new_relic sink"]
 			description: """
 				The `new_relic` sink health check now considers any 200-level response a success. It used to require
@@ -129,17 +129,17 @@ releases: "0.22.0": {
 			pr_numbers: [12168]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["socket source", "syslog source"]
 			description: """
 				The `socket` and `syslog` sources now allow configuration of the permissions to use when creating a unix
 				socket via `socket_file_mode` when `mode = "unix"` is used.
 				"""
-			pr_numbers: [12115]
+			pr_numbers:   [12115]
 			contributors: ["@Sh4d1"]
 		},
 		{
-			type: "perf"
+			type:   "perf"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source now processes data more efficiently by continuing to read new data while waiting
@@ -148,7 +148,7 @@ releases: "0.22.0": {
 			pr_numbers: [12209]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["config"]
 			description: """
 				Vector's configuration interpolation of environment variables has been enhanced to both allow setting of
@@ -160,11 +160,11 @@ releases: "0.22.0": {
 				- `${VARIABLE:?err}` exits with an error message containing err if VARIABLE is unset or empty in the environment.
 				- `${VARIABLE?err}` exits with an error message containing err if VARIABLE is unset in the environment.
 				"""
-			pr_numbers: [12150]
+			pr_numbers:   [12150]
 			contributors: ["@hhromic"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				When using Vector's ability to load configuration from a directory (`--config-dir`), Vector now ignores
@@ -173,7 +173,7 @@ releases: "0.22.0": {
 			pr_numbers: [12239]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_s3 sink"]
 			description: """
 				The `aws_s3` sink now only sets the `x-amz-tagging` header if tags are being applied. Specifying an
@@ -182,7 +182,7 @@ releases: "0.22.0": {
 			pr_numbers: [12027]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog provider"]
 			description: """
 				The Datadog sinks now retry requests that failed due to an invalid API key. This avoids data loss in the
@@ -191,7 +191,7 @@ releases: "0.22.0": {
 			pr_numbers: [12291]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				The VRL type definition for `.` and `parse_xml` was corrected to be a map of any field/value rather than
@@ -200,7 +200,7 @@ releases: "0.22.0": {
 			pr_numbers: [12333]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl"]
 			description: """
 				VRL now allows for a simple form of string templating via `{{ some_variable }}` syntax. We will be
@@ -211,7 +211,7 @@ releases: "0.22.0": {
 			pr_numbers: [12180]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL now correctly updates the type definition of variables defined in one scope, that are mutated in another.
@@ -230,7 +230,7 @@ releases: "0.22.0": {
 			pr_numbers: [12383]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source", "observability"]
 			description: """
 				The `kubernetes_logs` source now tags emitted internal metrics with `pod_namespace`.
@@ -238,7 +238,7 @@ releases: "0.22.0": {
 			pr_numbers: [12403]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["internal_metrics source"]
 			description: """
 				The `internal_metrics` source now correctly tags emitted metrics with `host` and `pid` when `host_key`
@@ -247,7 +247,7 @@ releases: "0.22.0": {
 			pr_numbers: [12320]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source"]
 			description: """
 				The `socket` source now discards UDP frames greater than the configured `max_length` (when `mode
@@ -258,7 +258,7 @@ releases: "0.22.0": {
 			pr_numbers: [12023]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["codecs"]
 			description: """
 				Vector has two new codecs that can be used on sources and sinks to encode as Vector's native
@@ -272,7 +272,7 @@ releases: "0.22.0": {
 			pr_numbers: [12048]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now supports sending aggregated summary metrics (typically scraped from
@@ -281,7 +281,7 @@ releases: "0.22.0": {
 			pr_numbers: [12436]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now supports sending aggregated summary metrics (typically scraped from
@@ -290,7 +290,7 @@ releases: "0.22.0": {
 			pr_numbers: [12436]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["internal_logs source"]
 			description: """
 				The `internal_logs` source occasionally missed some events generated early in Vector's start-up, before
@@ -300,7 +300,7 @@ releases: "0.22.0": {
 			pr_numbers: [12411]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["gcp_pubsub source", "sources"]
 			description: """
 				A new `gcp_pubsub` source was added for consuming events from [GCP PubSub](https://cloud.google.com/pubsub).
@@ -308,16 +308,16 @@ releases: "0.22.0": {
 			pr_numbers: [12057]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["websocket sink", "sinks"]
 			description: """
 				A new `websocket` sink was added for sending events to a remote websocket listener.
 				"""
-			pr_numbers: [9632]
+			pr_numbers:   [9632]
 			contributors: ["@zshell31"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				The `parse_ruby_hash` VRL function can now parse hashes that contain a symbol as the value, such as `{ "key" => :foo }`.
@@ -325,7 +325,7 @@ releases: "0.22.0": {
 			pr_numbers: [12514]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["releasing"]
 			description: """
 				The RPM package now adds the created `vector` user to the `systemd-journal-remote` group to be able to
@@ -334,7 +334,7 @@ releases: "0.22.0": {
 			pr_numbers: [12563]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now allows configuration of `extra_namespace_label_selector` which Vector
@@ -342,21 +342,21 @@ releases: "0.22.0": {
 				namespace. This is similar to the `extra_label_selector` option which applies to pod labels.
 				"""
 			contributors: ["@anapsix"]
-			pr_numbers: [12438]
+			pr_numbers:   [12438]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now reads events in order whenever a pod log file rotates. Previously
 				Vector could start reading the new file before it finished processing the previous one, resulting in the
 				logs being out-of-order.
 				"""
-			pr_numbers: [12330]
+			pr_numbers:   [12330]
 			contributors: ["@sillent"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				The `parse_json` function now takes an optional `max_depth` parameter to control how far it will recurse
@@ -377,11 +377,11 @@ releases: "0.22.0": {
 
 				The default remains no max depth limit.
 				"""
-			pr_numbers: [12545]
+			pr_numbers:   [12545]
 			contributors: ["@nabokihms"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				A new `component_received_events_count` histogram metric was added to record the sizes of event batches
@@ -391,17 +391,17 @@ releases: "0.22.0": {
 			pr_numbers: [11290]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				The `log` function in VRL no longer wraps logged string values in quotes. This was causing double
 				quoting for sink encodings like `json`.
 				"""
-			pr_numbers: [12609]
+			pr_numbers:   [12609]
 			contributors: ["@nabokihms"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_s3 source"]
 			description: """
 				The `aws_s3` source now handles S3 object keys that contain spaces. Previously Vector would encounter
@@ -410,7 +410,7 @@ releases: "0.22.0": {
 			pr_numbers: [12664]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp provider"]
 			description: """
 				GCP sinks now correctly handle authentication token refreshing from the metadata service when the health
@@ -419,46 +419,46 @@ releases: "0.22.0": {
 			pr_numbers: [12645]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				The `http` config provider now correctly repolls when an error is encountered.
 				"""
-			pr_numbers: [12580]
+			pr_numbers:   [12580]
 			contributors: ["@jorgebay"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http source"]
 			description: """
 				The `http` source now allows configuration of the HTTP method to expect requests with via the new
 				`method` option. Previously it only allowed POST requests.
 				"""
-			pr_numbers: [12424]
+			pr_numbers:   [12424]
 			contributors: ["@r3b-fish"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs", "vrl"]
 			description: """
 				The `logfmt` sink codec and as the `encode_logfmt` function now correctly wrap values that contain
 				quotes (`"`) in quotes and escape the inner quote.
 				"""
-			pr_numbers: [12700]
+			pr_numbers:   [12700]
 			contributors: ["@jalaziz"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl"]
 			description: """
 				A new `is_json` function was added to VRL. This allows more efficient checking of whether the incoming
 				value is JSON vs. trying to parse it using `parse_json` and checking if there was an error.
 				"""
-			pr_numbers: [12747]
+			pr_numbers:   [12747]
 			contributors: ["@nabokihms"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				All components now emit consistent metrics in accordance with Vector's [component

@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: http_server: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	address: {
 		description: """
 			The socket address to listen for connections on.
@@ -80,7 +63,7 @@ generated: components: sources: http_server: configuration: {
 		description: "If set, the name of the log field used to add the remote IP to each event"
 		required:    false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["hostname"]
 		}
 	}
@@ -109,7 +92,7 @@ generated: components: sources: http_server: configuration: {
 		description: "The URL path on which log event POST requests are sent."
 		required:    false
 		type: string: {
-			default: "/"
+			default:  "/"
 			examples: ["/event/path", "/logs"]
 		}
 	}
@@ -117,7 +100,7 @@ generated: components: sources: http_server: configuration: {
 		description: "The event key in which the requested URL path used to send the request is stored."
 		required:    false
 		type: string: {
-			default: "path"
+			default:  "path"
 			examples: ["vector_http_path"]
 		}
 	}
