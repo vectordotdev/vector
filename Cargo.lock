@@ -13894,7 +13894,7 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vrl"
 version = "0.40.0"
-source = "git+https://github.com/vectordotdev/vrl.git?branch=main#9e6a3e7360107657a8ec87af14164c2eccaf3cb7"
+source = "git+https://github.com/vectordotdev/vrl.git?branch=main#4c91f1833ee8fae25fd7671ce258b5798d45e557"
 dependencies = [
  "aes",
  "aes-siv",
@@ -14006,6 +14006,7 @@ dependencies = [
  "webbrowser",
  "woothee",
  "xxhash-rust",
+ "zmij",
  "zstd 0.14.5",
 ]
 
