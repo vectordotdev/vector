@@ -12,6 +12,23 @@ generated: components: sinks: datadog_metrics: configuration: {
 		required: false
 		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
+	aggregate_counts: {
+		description: """
+			Aggregate interval-less counters into processing-time seconds before request batching.
+
+			Disabled by default. When enabled, API COUNT timestamps represent receipt at the sink,
+			not source event time: late or buffered increments join the current open second. Values
+			with an interval (API RATE), gauges, and sketches keep their existing behavior.
+
+			Pending counts use the series batch byte and event limits. Reaching a limit applies
+			backpressure until the second closes instead of flushing partial counts. Graceful shutdown
+			also waits for the open second to close, adding at most one second before the normal drain.
+			This in-memory aggregation does not survive a forced shutdown, and its monotonic timestamp
+			watermark is not persisted across restarts.
+			"""
+		required: false
+		type: bool: default: false
+	}
 	batch: {
 		description: "Event batching behavior."
 		required:    false
