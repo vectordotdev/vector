@@ -51,9 +51,9 @@ pub enum TraceLayout {
     OtelFlattened,
     /// Raw OTLP `resourceSpans` batches from the `opentelemetry` source.
     OtlpResourceSpans,
-    /// Indexed Datadog traces kept in the idx-native layout.
+    /// Datadog traces in the idx-native layout.
     ///
-    /// Produced by the `datadog_agent` source when `idx_traces_layout` is `native`.
+    /// Produced by the `datadog_agent` source when `traces_layout` is `native`.
     DatadogIdx,
     /// A protobuf value that is present but not a known layout.
     ///

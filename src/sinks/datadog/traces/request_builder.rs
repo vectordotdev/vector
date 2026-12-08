@@ -889,6 +889,122 @@ mod test {
         );
     }
 
+    fn sample_legacy_tracer_payload() -> super::dd_proto::TracerPayload {
+        use std::collections::BTreeMap;
+
+        super::dd_proto::TracerPayload {
+            container_id: "container".into(),
+            language_name: "rust".into(),
+            env: "tracer-env".into(),
+            hostname: "tracer-host".into(),
+            tags: BTreeMap::from([
+                ("payload-only".into(), "from-payload".into()),
+                ("shared".into(), "payload-val".into()),
+            ]),
+            chunks: vec![super::dd_proto::TraceChunk {
+                priority: 2,
+                origin: "lambda".into(),
+                tags: BTreeMap::from([
+                    ("chunk-only".into(), "from-chunk".into()),
+                    ("_dd.p.dm".into(), "-4".into()),
+                ]),
+                spans: vec![super::dd_proto::Span {
+                    service: "svc".into(),
+                    name: "op".into(),
+                    resource: "res".into(),
+                    r#type: "web".into(),
+                    trace_id: 0x2222,
+                    span_id: 7,
+                    parent_id: 0,
+                    start: 1_000,
+                    duration: 50,
+                    error: 1,
+                    meta: BTreeMap::from([
+                        ("env".into(), "prod".into()),
+                        ("version".into(), "1.0".into()),
+                        ("component".into(), "http".into()),
+                        ("span.kind".into(), "server".into()),
+                        ("_dd.p.tid".into(), "0000000000001111".into()),
+                        ("foo".into(), "bar".into()),
+                    ]),
+                    metrics: BTreeMap::from([("score".into(), 1.5)]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn legacy_tracer_payload_decoded_to_native_round_trips_as_idx_payload() {
+        use datadog_proto::trace::events::{decode_legacy_tracer_payload, decode_tracer_payload};
+
+        let mut map = decode_legacy_tracer_payload(sample_legacy_tracer_payload())
+            .into_iter()
+            .next()
+            .unwrap();
+        // Attach AgentPayload.tags the way `enrich_trace_event` does.
+        map.insert(
+            "tags".into(),
+            value!({ shared: "agent-val", "agent-only": "from-agent" }),
+        );
+        let native = native_trace(Value::Object(map));
+
+        let (bytes, processed) = encode_traces(&idx_partition_key(), vec![native], 1024 * 1024)
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(processed.len(), 1);
+
+        let payload = agent_payload(bytes.as_slice());
+        assert_eq!(payload.tracer_payloads.len(), 0);
+        assert_eq!(payload.idx_tracer_payloads.len(), 1);
+
+        let decoded =
+            decode_tracer_payload(payload.idx_tracer_payloads.into_iter().next().unwrap()).unwrap();
+        assert_eq!(decoded.len(), 1);
+        let event = &decoded[0];
+        assert_eq!(
+            event.get("payload_env").unwrap(),
+            &Value::from("tracer-env")
+        );
+        assert_eq!(
+            event.get("payload_hostname").unwrap(),
+            &Value::from("tracer-host")
+        );
+        assert_eq!(
+            event.get("attributes").unwrap(),
+            &value!({ "chunk-only": "from-chunk" })
+        );
+        // `payload_attributes` keep their value on collision; `tags` fill missing keys.
+        assert_eq!(
+            event.get("payload_attributes").unwrap(),
+            &value!({
+                "payload-only": "from-payload",
+                shared: "payload-val",
+                "agent-only": "from-agent",
+            })
+        );
+        assert_eq!(event.get("sampling_mechanism").unwrap(), &Value::from(4));
+        assert_eq!(
+            event.get("trace_id").unwrap(),
+            &Value::from("00000000000011110000000000002222")
+        );
+        let span = event.get("spans").unwrap().as_array().unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(span.get("error").unwrap(), &Value::from(true));
+        assert_eq!(span.get("env").unwrap(), &Value::from("prod"));
+        assert_eq!(span.get("version").unwrap(), &Value::from("1.0"));
+        assert_eq!(span.get("component").unwrap(), &Value::from("http"));
+        assert_eq!(span.get("kind").unwrap(), &Value::from("server"));
+        assert_eq!(
+            span.get("attributes").unwrap(),
+            &value!({ foo: "bar", score: 1.5 })
+        );
+    }
+
     #[test]
     fn idx_traces_split_and_drop_when_they_exceed_the_payload_limit() {
         assert_too_large_event_is_dropped(&idx_partition_key(), [32, 8_000, 32]);

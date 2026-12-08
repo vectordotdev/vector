@@ -6,7 +6,7 @@ use vector_lib::event::TraceLayout;
 use vrl::value;
 
 use super::{
-    super::{super::IdxTracesLayout, super::ddtrace_proto, handler::convert_dd_tracer_payload},
+    super::{super::TracesLayout, super::ddtrace_proto, handler::convert_dd_tracer_payload},
     ExpansionBudget, IdxConversionError, convert_idx_tracer_payload_with_layout,
 };
 use crate::event::{ObjectMap, TraceEvent, Value};
@@ -19,7 +19,7 @@ fn convert_idx_tracer_payload(
     payload: ddtrace_proto::idx::TracerPayload,
     budget: &ExpansionBudget,
 ) -> Result<Vec<TraceEvent>, IdxConversionError> {
-    convert_idx_tracer_payload_with_layout(payload, budget, IdxTracesLayout::Legacy)
+    convert_idx_tracer_payload_with_layout(payload, budget, TracesLayout::Legacy)
 }
 
 struct Strings(RefCell<Vec<String>>);
@@ -184,7 +184,7 @@ fn one_chunk(
 }
 
 fn assert_referenced_exceeds(payload: &ddtrace_proto::idx::TracerPayload, minimum: usize) {
-    for layout in [IdxTracesLayout::Legacy, IdxTracesLayout::Native] {
+    for layout in [TracesLayout::Legacy, TracesLayout::Native] {
         let needed = super::referenced_bytes(payload, layout).unwrap();
         assert!(needed > minimum, "layout {layout:?} counted {needed} bytes");
     }
@@ -989,7 +989,7 @@ fn span_env_and_payload_attribute_strings_are_counted_before_decode() {
             .collect();
         chunk(0, 1, spans)
     });
-    let needed = super::referenced_bytes(&payload, IdxTracesLayout::Legacy).unwrap();
+    let needed = super::referenced_bytes(&payload, TracesLayout::Legacy).unwrap();
     assert!(needed > 64 * 1024, "env refs counted {needed} bytes");
 
     let strings = Strings::new();
@@ -1006,8 +1006,8 @@ fn span_env_and_payload_attribute_strings_are_counted_before_decode() {
 #[test]
 fn native_chunk_doubles_are_not_counted_as_tag_text() {
     let payload = subnormal_chunk_attributes(30);
-    let native = super::referenced_bytes(&payload, IdxTracesLayout::Native).unwrap();
-    let legacy = super::referenced_bytes(&payload, IdxTracesLayout::Legacy).unwrap();
+    let native = super::referenced_bytes(&payload, TracesLayout::Native).unwrap();
+    let legacy = super::referenced_bytes(&payload, TracesLayout::Legacy).unwrap();
     assert!(native < 30 * 326, "native counted {native} bytes");
     assert!(legacy > 30 * 326, "legacy counted {legacy} bytes");
 }
@@ -1337,7 +1337,7 @@ fn native_layout_keeps_idx_types_and_marks_the_event() {
             chunk(0, 1, vec![span])
         }),
         &ExpansionBudget::new(usize::MAX),
-        IdxTracesLayout::Native,
+        TracesLayout::Native,
     )
     .unwrap();
 
@@ -1364,7 +1364,7 @@ fn scalar_array_elements_are_charged_before_decode() {
         span.attributes = strings.map(vec![("k", bools())]);
         chunk(0, 1, vec![span])
     });
-    let needed = super::referenced_bytes(&payload, IdxTracesLayout::Native).unwrap();
+    let needed = super::referenced_bytes(&payload, TracesLayout::Native).unwrap();
     assert!(
         needed > 1024 * 40,
         "native bool array counted {needed} bytes"
@@ -1372,7 +1372,7 @@ fn scalar_array_elements_are_charged_before_decode() {
     let error = convert_idx_tracer_payload_with_layout(
         payload,
         &ExpansionBudget::new(4096),
-        IdxTracesLayout::Native,
+        TracesLayout::Native,
     )
     .unwrap_err();
     assert_expansion_exceeded(&error);
@@ -1398,7 +1398,7 @@ fn payload_attributes_without_chunks_count_before_decode() {
     let attributes = strings.map(vec![("payload-tag", strings.string(&"t".repeat(8 * 1024)))]);
     let mut payload = strings.into_payload(Vec::new());
     payload.attributes = attributes;
-    let needed = super::referenced_bytes(&payload, IdxTracesLayout::Legacy).unwrap();
+    let needed = super::referenced_bytes(&payload, TracesLayout::Legacy).unwrap();
     assert!(needed > 8 * 1024, "empty payload counted {needed} bytes");
 }
 

@@ -4,11 +4,17 @@ use similar_asserts::assert_eq;
 use vector_core::event::{ObjectMap, Value};
 use vrl::value;
 
-use super::{decode_tracer_payload, encode_tracer_payload, native_to_legacy};
+use super::{
+    decode_legacy_tracer_payload, decode_tracer_payload, encode_tracer_payload, native_to_legacy,
+};
 use crate::{
     idx::join_trace_id,
-    trace::idx::{
-        self, AnyValue, ArrayValue, KeyValue, KeyValueList, SpanKind, any_value::Value as IdxValue,
+    trace::{
+        self,
+        idx::{
+            self, AnyValue, ArrayValue, KeyValue, KeyValueList, SpanKind,
+            any_value::Value as IdxValue,
+        },
     },
 };
 
@@ -354,4 +360,371 @@ fn payload_attributes_win_over_agent_tags() {
         decoded[0].get("payload_attributes").unwrap(),
         &value!({ agent: "payload", extra: "yes" })
     );
+}
+
+fn sample_legacy_span_event() -> trace::SpanEvent {
+    use trace::{
+        attribute_any_value::AttributeAnyValueType, attribute_array_value::AttributeArrayValueType,
+    };
+
+    trace::SpanEvent {
+        time_unix_nano: 1_050,
+        name: "exception".into(),
+        attributes: BTreeMap::from([
+            (
+                "str".into(),
+                trace::AttributeAnyValue {
+                    r#type: AttributeAnyValueType::StringValue.into(),
+                    string_value: "boom".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "flag".into(),
+                trace::AttributeAnyValue {
+                    r#type: AttributeAnyValueType::BoolValue.into(),
+                    bool_value: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "count".into(),
+                trace::AttributeAnyValue {
+                    r#type: AttributeAnyValueType::IntValue.into(),
+                    int_value: 7,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ratio".into(),
+                trace::AttributeAnyValue {
+                    r#type: AttributeAnyValueType::DoubleValue.into(),
+                    double_value: 0.5,
+                    ..Default::default()
+                },
+            ),
+            (
+                "arr".into(),
+                trace::AttributeAnyValue {
+                    r#type: AttributeAnyValueType::ArrayValue.into(),
+                    array_value: Some(trace::AttributeArray {
+                        values: vec![
+                            trace::AttributeArrayValue {
+                                r#type: AttributeArrayValueType::StringValue.into(),
+                                string_value: "a".into(),
+                                ..Default::default()
+                            },
+                            trace::AttributeArrayValue {
+                                r#type: AttributeArrayValueType::IntValue.into(),
+                                int_value: 42,
+                                ..Default::default()
+                            },
+                        ],
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ]),
+    }
+}
+
+fn sample_legacy_payload(high_id: u64) -> trace::TracerPayload {
+    trace::TracerPayload {
+        container_id: "cid".into(),
+        language_name: "rust".into(),
+        language_version: "1.80".into(),
+        tracer_version: "2.0".into(),
+        runtime_id: "rt-1".into(),
+        env: "tracer-env".into(),
+        hostname: "tracer-host".into(),
+        app_version: "3.1".into(),
+        tags: BTreeMap::from([
+            ("payload-only".into(), "from-payload".into()),
+            ("shared".into(), "payload-val".into()),
+        ]),
+        container_debug: Some(trace::ContainerDebug {
+            error: "ignored".into(),
+            ..Default::default()
+        }),
+        chunks: vec![trace::TraceChunk {
+            priority: 2,
+            origin: "rum".into(),
+            dropped_trace: false,
+            tags: BTreeMap::from([
+                ("chunk-only".into(), "from-chunk".into()),
+                ("shared".into(), "chunk-val".into()),
+                ("_dd.p.dm".into(), "-4".into()),
+            ]),
+            spans: vec![
+                trace::Span {
+                    service: "svc".into(),
+                    name: "root".into(),
+                    resource: "/items".into(),
+                    r#type: "web".into(),
+                    trace_id: 0x2222,
+                    span_id: high_id,
+                    parent_id: 0,
+                    start: 1_000,
+                    duration: 250,
+                    error: 1,
+                    meta: BTreeMap::from([
+                        ("env".into(), "prod".into()),
+                        ("version".into(), "1.2.3".into()),
+                        ("component".into(), "http".into()),
+                        ("span.kind".into(), "server".into()),
+                        ("_dd.p.tid".into(), "0000000000001111".into()),
+                        ("http.method".into(), "GET".into()),
+                    ]),
+                    metrics: BTreeMap::from([
+                        ("http.status_code".into(), 200.0),
+                        ("nan_metric".into(), f64::NAN),
+                    ]),
+                    meta_struct: BTreeMap::from([("appsec".into(), b"blob".to_vec())]),
+                    span_links: vec![trace::SpanLink {
+                        trace_id: 0x0a0b,
+                        trace_id_high: 0x0c0d,
+                        span_id: 0xdead,
+                        attributes: BTreeMap::from([("link-k".into(), "link-v".into())]),
+                        tracestate: "vendor=1".into(),
+                        flags: 3,
+                    }],
+                    span_events: vec![sample_legacy_span_event()],
+                },
+                trace::Span {
+                    service: "svc".into(),
+                    name: "child".into(),
+                    resource: "db".into(),
+                    r#type: "sql".into(),
+                    trace_id: 0x2222,
+                    span_id: 99,
+                    parent_id: high_id,
+                    start: 1_010,
+                    duration: 40,
+                    error: 0,
+                    ..Default::default()
+                },
+            ],
+        }],
+    }
+}
+
+#[test]
+fn legacy_tracer_payload_decodes_to_native_and_round_trips() {
+    let high_id = u64::MAX - 5;
+    let decoded = decode_legacy_tracer_payload(sample_legacy_payload(high_id));
+    assert_eq!(decoded.len(), 1);
+    let event = &decoded[0];
+
+    assert_eq!(event.get("container_id").unwrap(), &Value::from("cid"));
+    assert_eq!(event.get("language_name").unwrap(), &Value::from("rust"));
+    assert_eq!(event.get("language_version").unwrap(), &Value::from("1.80"));
+    assert_eq!(event.get("tracer_version").unwrap(), &Value::from("2.0"));
+    assert_eq!(event.get("runtime_id").unwrap(), &Value::from("rt-1"));
+    assert_eq!(event.get("app_version").unwrap(), &Value::from("3.1"));
+    assert_eq!(
+        event.get("payload_env").unwrap(),
+        &Value::from("tracer-env")
+    );
+    assert_eq!(
+        event.get("payload_hostname").unwrap(),
+        &Value::from("tracer-host")
+    );
+    assert_eq!(
+        event.get("payload_attributes").unwrap(),
+        &value!({ "payload-only": "from-payload", shared: "payload-val" })
+    );
+    assert_eq!(
+        event.get("attributes").unwrap(),
+        &value!({ "chunk-only": "from-chunk", shared: "chunk-val" })
+    );
+    assert_eq!(event.get("priority").unwrap(), &Value::from(2));
+    assert_eq!(event.get("origin").unwrap(), &Value::from("rum"));
+    assert_eq!(event.get("dropped").unwrap(), &Value::from(false));
+    assert_eq!(event.get("sampling_mechanism").unwrap(), &Value::from(4));
+    assert_eq!(
+        event.get("trace_id").unwrap(),
+        &Value::from("00000000000011110000000000002222")
+    );
+
+    let spans = event.get("spans").unwrap().as_array().unwrap();
+    assert_eq!(spans.len(), 2);
+    let root = spans[0].as_object().unwrap();
+    assert_eq!(
+        root.get("span_id").unwrap(),
+        &Value::from(format!("{high_id:016x}"))
+    );
+    assert_eq!(
+        root.get("parent_id").unwrap(),
+        &Value::from("0000000000000000")
+    );
+    assert_eq!(root.get("error").unwrap(), &Value::from(true));
+    assert_eq!(root.get("env").unwrap(), &Value::from("prod"));
+    assert_eq!(root.get("version").unwrap(), &Value::from("1.2.3"));
+    assert_eq!(root.get("component").unwrap(), &Value::from("http"));
+    assert_eq!(root.get("kind").unwrap(), &Value::from("server"));
+    assert_eq!(
+        root.get("attributes").unwrap(),
+        &Value::Object(ObjectMap::from([
+            ("http.method".into(), Value::from("GET")),
+            ("http.status_code".into(), Value::from(200.0)),
+            ("nan_metric".into(), Value::Null),
+            ("appsec".into(), bytes_value(b"blob")),
+        ]))
+    );
+    assert_eq!(
+        &root.get("links").unwrap().as_array().unwrap()[0],
+        &value!({
+            trace_id: "0000000000000c0d0000000000000a0b",
+            span_id: "000000000000dead",
+            attributes: { "link-k": "link-v" },
+            tracestate: "vendor=1",
+            flags: 3,
+        })
+    );
+    let span_event = root.get("events").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(span_event.get("name").unwrap(), &Value::from("exception"));
+    assert_eq!(
+        span_event.get("attributes").unwrap(),
+        &value!({
+            str: "boom",
+            flag: true,
+            count: 7,
+            ratio: 0.5,
+            arr: ["a", 42],
+        })
+    );
+
+    let child = spans[1].as_object().unwrap();
+    assert_eq!(child.get("error").unwrap(), &Value::from(false));
+    assert_eq!(child.get("kind").unwrap(), &Value::from("unknown"));
+    assert_eq!(
+        child.get("parent_id").unwrap(),
+        &Value::from(format!("{high_id:016x}"))
+    );
+}
+
+#[test]
+fn legacy_tracer_payload_native_round_trips_and_projects_back() {
+    let decoded = decode_legacy_tracer_payload(sample_legacy_payload(u64::MAX - 5));
+    let event = &decoded[0];
+
+    // Round-trip through idx protobuf preserves the native event verbatim.
+    let encoded = encode_tracer_payload(event);
+    let round_tripped = decode_tracer_payload(encoded).unwrap();
+    assert_eq!(round_tripped, decoded);
+
+    // Projecting back to legacy restores promoted tags, _dd.p.dm, and _dd.p.tid.
+    let legacy = native_to_legacy(event);
+    assert_eq!(
+        legacy.get("tags").unwrap(),
+        &value!({
+            "chunk-only": "from-chunk",
+            "payload-only": "from-payload",
+            shared: "payload-val",
+            "_dd.p.dm": "-4",
+        })
+    );
+    let legacy_root = legacy.get("spans").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        legacy_root.get("meta").unwrap(),
+        &value!({
+            "http.method": "GET",
+            env: "prod",
+            version: "1.2.3",
+            component: "http",
+            "span.kind": "server",
+            "_dd.p.tid": "0000000000001111",
+        })
+    );
+}
+
+#[test]
+fn legacy_tracer_payload_edge_cases() {
+    let payload = trace::TracerPayload {
+        chunks: vec![trace::TraceChunk {
+            tags: BTreeMap::from([("_dd.p.dm".into(), "not-a-number".into())]),
+            spans: vec![
+                trace::Span {
+                    trace_id: 0x42,
+                    span_id: 1,
+                    parent_id: 0,
+                    meta: BTreeMap::from([
+                        ("span.kind".into(), "custom".into()),
+                        ("env".into(), "from-meta".into()),
+                        ("_dd.p.tid".into(), "not-hex".into()),
+                    ]),
+                    metrics: BTreeMap::from([("env".into(), 1.0)]),
+                    ..Default::default()
+                },
+                trace::Span {
+                    trace_id: 0x42,
+                    span_id: 2,
+                    parent_id: 1,
+                    meta: BTreeMap::from([("_dd.p.tid".into(), "000000000000abcd".into())]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let decoded = decode_legacy_tracer_payload(payload);
+    let event = &decoded[0];
+    // Invalid chunk _dd.p.dm is preserved in attributes and sampling_mechanism stays 0.
+    assert_eq!(event.get("sampling_mechanism").unwrap(), &Value::from(0));
+    assert_eq!(
+        event.get("attributes").unwrap(),
+        &value!({ "_dd.p.dm": "not-a-number" })
+    );
+    // Valid _dd.p.tid on child span is promoted to chunk trace_id.
+    assert_eq!(
+        event.get("trace_id").unwrap(),
+        &Value::from("000000000000abcd0000000000000042")
+    );
+
+    let spans = event.get("spans").unwrap().as_array().unwrap();
+    let root = spans[0].as_object().unwrap();
+    // Unrecognized span.kind stays in attributes with kind="unknown".
+    assert_eq!(root.get("kind").unwrap(), &Value::from("unknown"));
+    // env shadowed by metrics is not promoted.
+    assert_eq!(root.get("env").unwrap(), &Value::from(""));
+    assert_eq!(
+        root.get("attributes").unwrap(),
+        &value!({
+            "span.kind": "custom",
+            env: 1.0,
+            "_dd.p.tid": "not-hex",
+        })
+    );
+    let child = spans[1].as_object().unwrap();
+    assert_eq!(child.get("attributes").unwrap(), &value!({}));
+
+    // Root span _dd.p.dm fallback when chunk.tags does not set _dd.p.dm.
+    let fallback_payload = trace::TracerPayload {
+        chunks: vec![trace::TraceChunk {
+            spans: vec![trace::Span {
+                trace_id: 1,
+                span_id: 1,
+                parent_id: 0,
+                meta: BTreeMap::from([("_dd.p.dm".into(), "-9".into())]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let decoded = decode_legacy_tracer_payload(fallback_payload);
+    assert_eq!(
+        decoded[0].get("sampling_mechanism").unwrap(),
+        &Value::from(9)
+    );
+    let root = decoded[0].get("spans").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(root.get("attributes").unwrap(), &value!({}));
 }
