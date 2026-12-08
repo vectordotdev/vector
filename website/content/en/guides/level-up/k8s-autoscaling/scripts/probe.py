@@ -10,6 +10,7 @@ exactly one JSON object.
 
 import argparse
 import json
+import os
 import re
 import signal
 import subprocess
@@ -66,37 +67,55 @@ def millicores(quantity):
 
 
 @contextmanager
-def port_forward(pod, port):
+def port_forward(pod):
     # Each scope owns exactly one process, including on failure or interruption.
-    with tempfile.TemporaryFile(mode="w+") as output:
+    with tempfile.TemporaryFile() as output:
         process = subprocess.Popen(
-            ["kubectl", "port-forward", "-n", NAMESPACE, f"pod/{pod}", f"{port}:8686"],
+            [
+                "kubectl",
+                "port-forward",
+                "-n",
+                NAMESPACE,
+                "--address",
+                "127.0.0.1",
+                f"pod/{pod}",
+                ":8686",
+            ],
             stdout=output,
             stderr=subprocess.STDOUT,
         )
         try:
             deadline = time.monotonic() + 10
-            while process.poll() is None and time.monotonic() < deadline:
+            port = None
+            while port is None and process.poll() is None and time.monotonic() < deadline:
+                text = os.pread(output.fileno(), 65536, 0).decode(errors="replace")
+                if match := re.search(
+                    r"Forwarding from 127\.0\.0\.1:(\d+) -> 8686\r?\n", text
+                ):
+                    port = int(match.group(1))
+                else:
+                    time.sleep(0.1)
+            while port is not None and process.poll() is None and time.monotonic() < deadline:
                 health = subprocess.run(
                     [
                         "grpcurl",
                         "-plaintext",
                         "-max-time",
                         "1",
-                        f"localhost:{port}",
+                        f"127.0.0.1:{port}",
                         "grpc.health.v1.Health/Check",
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
                 )
-                if health.returncode == 0:
+                if health.returncode == 0 and process.poll() is None:
                     yield port
                     return
                 time.sleep(0.5)
-            output.seek(0)
+            err = os.pread(output.fileno(), 65536, 0).decode(errors="replace")
             raise RuntimeError(
-                f"Port-forward to pod/{pod} did not become healthy: {output.read()}"
+                f"Port-forward to pod/{pod} did not become healthy: {err}"
             )
         finally:
             if process.poll() is None:
@@ -117,7 +136,7 @@ def snapshot(port):
             "10",
             "-d",
             "{}",
-            f"localhost:{port}",
+            f"127.0.0.1:{port}",
             "vector.observability.v1.ObservabilityService/GetComponents",
         )
     )
@@ -145,8 +164,7 @@ def measure_pods(pods):
     before_restarts = restart_counts(pods)
     with ExitStack() as stack:
         ports = [
-            stack.enter_context(port_forward(pod["metadata"]["name"], 18700 + i))
-            for i, pod in enumerate(pods)
+            stack.enter_context(port_forward(pod["metadata"]["name"])) for pod in pods
         ]
         before = [(snapshot(port), time.monotonic()) for port in ports]
         time.sleep(30)
