@@ -13894,7 +13894,7 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vrl"
 version = "0.40.0"
-source = "git+https://github.com/vectordotdev/vrl.git?branch=yoenn.burban%2Fobjectmap-json-size-cache#ecf6965c3b05d3cd95ad25fec141fa1a33d99dd4"
+source = "git+https://github.com/vectordotdev/vrl.git?branch=main#4c91f1833ee8fae25fd7671ce258b5798d45e557"
 dependencies = [
  "aes",
  "aes-siv",
