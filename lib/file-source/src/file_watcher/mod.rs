@@ -260,6 +260,8 @@ pub struct FileWatcher {
     path_outside_glob: bool,
     /// Recent former paths for this inode, used to distinguish replacements from copies.
     relocated_from: VecDeque<(PathBuf, Option<PathBuf>)>,
+    /// Whether `relocated_from` has evicted a former path, so it can no longer rule one out.
+    relocated_from_overflowed: bool,
     rename_recovery_deferred: bool,
     state: WatcherState,
     file_position: FilePosition,
@@ -348,6 +350,7 @@ struct ActivePathSnapshot {
     path: PathBuf,
     canonical_path: Option<PathBuf>,
     relocated_from: VecDeque<(PathBuf, Option<PathBuf>)>,
+    relocated_from_overflowed: bool,
     file_position: FilePosition,
     reader_restarted: bool,
     gzip_read_skipped: bool,
@@ -377,6 +380,7 @@ impl<'a> ActivePathReconciliation<'a> {
                 path: watcher.path.clone(),
                 canonical_path: watcher.canonical_path.clone(),
                 relocated_from: watcher.relocated_from.clone(),
+                relocated_from_overflowed: watcher.relocated_from_overflowed,
                 file_position: watcher.file_position,
                 reader_restarted: watcher.reader_restarted,
                 gzip_read_skipped: watcher.gzip_read_skipped,
@@ -422,6 +426,7 @@ impl Drop for ActivePathReconciliation<'_> {
         watcher.path = snapshot.path;
         watcher.canonical_path = snapshot.canonical_path;
         watcher.relocated_from = snapshot.relocated_from;
+        watcher.relocated_from_overflowed = snapshot.relocated_from_overflowed;
         watcher.file_position = snapshot.file_position;
         watcher.reader_restarted = snapshot.reader_restarted;
         watcher.gzip_read_skipped = snapshot.gzip_read_skipped;
@@ -551,6 +556,7 @@ impl FileWatcher {
                         findable: true,
                         path_outside_glob: false,
                         relocated_from: VecDeque::new(),
+                        relocated_from_overflowed: false,
                         state: WatcherState::Idle {
                             last_known_size: Some(probe_size),
                             last_known_mtime: probe_mtime,
@@ -677,6 +683,7 @@ impl FileWatcher {
             findable: true,
             path_outside_glob: false,
             relocated_from: VecDeque::new(),
+            relocated_from_overflowed: false,
             state: WatcherState::Active {
                 reader,
                 reached_eof: false,
@@ -949,6 +956,7 @@ impl FileWatcher {
         }
         if Some(new_identity) != self.identity {
             self.relocated_from.clear();
+            self.relocated_from_overflowed = false;
             // Capture the old file's metrics before its reader is replaced.
             unwatched = Some(self.get_unwatch_info().await);
             // Keep identity and reader tied to the same descriptor. Opening the path a second
@@ -1442,6 +1450,7 @@ impl FileWatcher {
         }
         if self.relocated_from.len() == MAX_RELOCATED_PATHS {
             self.relocated_from.pop_front();
+            self.relocated_from_overflowed = true;
         }
         self.relocated_from.push_back((path, canonical_path));
     }
@@ -1452,6 +1461,9 @@ impl FileWatcher {
         canonical_path: Option<&Path>,
         cwd: Option<&Path>,
     ) -> bool {
+        if self.relocated_from_overflowed {
+            return true;
+        }
         let candidate = crate::absolutize(path, cwd);
         self.relocated_from
             .iter()

@@ -15,9 +15,32 @@ use quickcheck::{Arbitrary, Gen};
 use tokio::{io::AsyncReadExt as _, time::Instant};
 
 use super::{
-    EOF_READ_BACKOFF_MAX, EOF_READ_BACKOFF_MIN, FileWatcher, SKIP_CHUNK_BYTES, SkipPrefixReader,
-    WatcherState, identify_event_paths, is_gzipped, null_reader,
+    EOF_READ_BACKOFF_MAX, EOF_READ_BACKOFF_MIN, FileWatcher, MAX_RELOCATED_PATHS, SKIP_CHUNK_BYTES,
+    SkipPrefixReader, WatcherState, identify_event_paths, is_gzipped, null_reader,
 };
+
+#[tokio::test]
+async fn overflowed_relocation_history_rejects_copy_handoffs() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    std::fs::write(&path, b"header\n").unwrap();
+    let mut watcher = FileWatcher::new(
+        path,
+        file_source_common::ReadFrom::Beginning,
+        None,
+        1024,
+        Bytes::from_static(b"\n"),
+        false,
+    )
+    .await
+    .unwrap();
+
+    for index in 0..=MAX_RELOCATED_PATHS {
+        watcher.remember_relocated_path(PathBuf::from(format!("former-{index}")), None);
+    }
+
+    assert!(watcher.path_was_relocated_from(std::path::Path::new("former-0"), None, None));
+}
 
 #[tokio::test]
 async fn canonical_form_matches_a_different_relocated_path_spelling() {
@@ -384,6 +407,7 @@ fn watcher_for_timing() -> FileWatcher {
         findable: true,
         path_outside_glob: false,
         relocated_from: VecDeque::new(),
+        relocated_from_overflowed: false,
         rename_recovery_deferred: false,
         state: WatcherState::Active {
             reader: null_reader(),
