@@ -296,7 +296,22 @@ const fn default_retry_period_seconds() -> u64 {
 }
 
 pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
-    Definition::new_with_default_metadata(Kind::object(Collection::any()), [log_namespace])
+    let definition = match log_namespace {
+        LogNamespace::Vector => {
+            Definition::new_with_default_metadata(Kind::object(Collection::any()), [log_namespace])
+        }
+        LogNamespace::Legacy => Definition::new_with_default_metadata(
+            Kind::object(Collection::empty()),
+            [log_namespace],
+        )
+        .with_event_field(
+            &owned_value_path!("event"),
+            Kind::object(Collection::any()),
+            None,
+        ),
+    };
+
+    definition
         .with_standard_vector_source_metadata()
         .with_source_metadata(
             KubernetesEventsConfig::NAME,
@@ -426,5 +441,31 @@ mod tests {
 
         let required_bytes = Requirement::empty().required_meaning(meaning::MESSAGE, Kind::bytes());
         assert_eq!(required_bytes.validate(&definition, true), Ok(()));
+    }
+
+    #[test]
+    fn legacy_schema_declares_event_object_and_narrows_metadata_fields() {
+        let legacy = schema_definition(LogNamespace::Legacy);
+
+        assert_eq!(
+            legacy.kind_at(&OwnedTargetPath::event(owned_value_path!("event"))),
+            Kind::object(Collection::any())
+        );
+        assert_eq!(
+            legacy.kind_at(&OwnedTargetPath::event(owned_value_path!("verb"))),
+            Kind::bytes()
+        );
+        assert_eq!(
+            legacy.kind_at(&OwnedTargetPath::event(owned_value_path!("event_uid"))),
+            Kind::bytes()
+        );
+        assert_eq!(
+            legacy.meaning_path("verb"),
+            Some(&OwnedTargetPath::event(owned_value_path!("verb")))
+        );
+        assert_eq!(
+            legacy.meaning_path("event_uid"),
+            Some(&OwnedTargetPath::event(owned_value_path!("event_uid")))
+        );
     }
 }
