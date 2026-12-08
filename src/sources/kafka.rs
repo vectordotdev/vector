@@ -685,15 +685,7 @@ impl ConsumerStateInner<Consuming> {
                                 }
                             }
 
-                            // Detach messages from rdkafka early - this duplicates some memory,
-                            // but is needed for multithreading. Parsing has to copy data
-                            // anyways, so it just takes data from the detached message.
-                            let msgs = oks.into_iter().filter_map(|b|
-                                // The only case TryInto will fail if the message is empty
-                                // And we want to ignore empty messages
-                                b.try_into().ok()
-                            ).collect();
-                            parse_message(msgs, &decoder, decompressor.as_ref(), &keys, &mut out, finalizer.as_ref(), acknowledgements, log_namespace).await;
+                            parse_message(oks, &decoder, decompressor.as_ref(), &keys, &mut out, finalizer.as_ref(), acknowledgements, log_namespace).await;
 
                             for error in errors  {
                                 match error {
@@ -1009,7 +1001,7 @@ fn drive_kafka_consumer(
 )]
 #[allow(clippy::too_many_arguments)]
 async fn parse_message(
-    messages: Vec<OwnedMessage>,
+    messages: Vec<BorrowedMessage<'_>>,
     decoder: &Decoder,
     decompressor: Option<&Decompressor>,
     keys: &Keys,
@@ -1020,6 +1012,7 @@ async fn parse_message(
 ) {
     let streams = messages
         .into_iter()
+        .filter_map(|msg| OwnedMessage::try_from(msg).ok())
         .map(|msg| {
             let entry = FinalizerEntry::from(&msg);
             let (count, stream) =
