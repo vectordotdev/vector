@@ -2233,8 +2233,11 @@ where
                     .is_some_and(FileWatcher::gzip_read_skipped);
                 let watcher = fp_map.get_mut(&old_key).expect("indexed path exists");
                 let original_inode_still_at_reader_path = watcher.path != path
-                    && !watcher
-                        .path_was_relocated_from(&path, cwd_for_notify_comparison.as_deref())
+                    && !watcher.path_was_relocated_from(
+                        &path,
+                        canonical_candidate.as_deref(),
+                        cwd_for_notify_comparison.as_deref(),
+                    )
                     && watcher
                         .candidate_has_tracked_identity(watcher.path.clone())
                         .await;
@@ -4847,6 +4850,97 @@ mod tests {
             wakeup.names(&absolutized, None),
             "after absolutizing the glob-discovered relative path the same way notify resolves \
              its own watch paths, it must match the notify-reported absolute path"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relocated_canonical_path_prevents_copy_handoff_through_symlink_alias() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        let alias = directory.path().join("alias.log");
+        std::fs::write(&current, b"header\narchive-tail").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[archive.clone(), alias.clone(), current.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_batch, usize::MAX, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_batch.len(), 1);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            first_batch.last().map(|line| line.end_offset),
+        );
+        checkpoints.acknowledge_reader(generation, first_batch[0].end_offset);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::os::unix::fs::symlink(&current, &alias).unwrap();
+        std::fs::rename(&current, &archive).unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        assert_eq!(readers.get(&file_id).unwrap().path, archive);
+
+        std::fs::write(&current, b"header\nreplacement\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&current)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        assert_eq!(
+            readers.get(&file_id).unwrap().get_file_position(),
+            0,
+            "a symlink alias to a relocated spelling must not resume at the archive offset"
         );
     }
 

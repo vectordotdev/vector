@@ -259,7 +259,7 @@ pub struct FileWatcher {
     /// though the normal glob pass will keep marking it unfindable.
     path_outside_glob: bool,
     /// Recent former paths for this inode, used to distinguish replacements from copies.
-    relocated_from: VecDeque<PathBuf>,
+    relocated_from: VecDeque<(PathBuf, Option<PathBuf>)>,
     rename_recovery_deferred: bool,
     state: WatcherState,
     file_position: FilePosition,
@@ -347,7 +347,7 @@ struct ActivePathReconciliation<'a> {
 struct ActivePathSnapshot {
     path: PathBuf,
     canonical_path: Option<PathBuf>,
-    relocated_from: VecDeque<PathBuf>,
+    relocated_from: VecDeque<(PathBuf, Option<PathBuf>)>,
     file_position: FilePosition,
     reader_restarted: bool,
     gzip_read_skipped: bool,
@@ -943,7 +943,9 @@ impl FileWatcher {
         let canonical_path = tokio::fs::canonicalize(&path).await.ok();
         let mut unwatched = None;
         if same_tracked_inode && path_changed {
-            self.remember_relocated_path(self.path.clone());
+            let previous_path = self.path.clone();
+            let previous_canonical_path = self.canonical_path.clone();
+            self.remember_relocated_path(previous_path, previous_canonical_path);
         }
         if Some(new_identity) != self.identity {
             self.relocated_from.clear();
@@ -1430,25 +1432,33 @@ impl FileWatcher {
         self.identity
     }
 
-    fn remember_relocated_path(&mut self, path: PathBuf) {
+    fn remember_relocated_path(&mut self, path: PathBuf, canonical_path: Option<PathBuf>) {
         if let Some(index) = self
             .relocated_from
             .iter()
-            .position(|former| former == &path)
+            .position(|(former, canonical)| former == &path && canonical == &canonical_path)
         {
             self.relocated_from.remove(index);
         }
         if self.relocated_from.len() == MAX_RELOCATED_PATHS {
             self.relocated_from.pop_front();
         }
-        self.relocated_from.push_back(path);
+        self.relocated_from.push_back((path, canonical_path));
     }
 
-    pub(crate) fn path_was_relocated_from(&self, path: &Path, cwd: Option<&Path>) -> bool {
+    pub(crate) fn path_was_relocated_from(
+        &self,
+        path: &Path,
+        canonical_path: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> bool {
         let candidate = crate::absolutize(path, cwd);
         self.relocated_from
             .iter()
-            .any(|former| crate::absolutize(former, cwd) == candidate)
+            .any(|(former, former_canonical)| {
+                crate::absolutize(former, cwd) == candidate
+                    || canonical_path.is_some() && former_canonical.as_deref() == canonical_path
+            })
     }
 
     /// Take a fresh generation, retiring the one lines already in flight were stamped with.
@@ -1680,11 +1690,12 @@ impl FileWatcher {
         }
 
         let path_changed = self.path != path;
+        let previous_canonical_path = self.canonical_path.clone();
         let previous_path = std::mem::replace(&mut self.path, path);
         match self.reactivate_with_identity(Some(identity)).await {
             Ok(()) => {
                 if path_changed {
-                    self.remember_relocated_path(previous_path);
+                    self.remember_relocated_path(previous_path, previous_canonical_path);
                 }
                 Ok(())
             }

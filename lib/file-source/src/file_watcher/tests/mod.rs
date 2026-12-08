@@ -19,6 +19,29 @@ use super::{
     WatcherState, identify_event_paths, is_gzipped, null_reader,
 };
 
+#[tokio::test]
+async fn canonical_form_matches_a_different_relocated_path_spelling() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("app.log");
+    std::fs::write(&path, b"header\n").unwrap();
+    let mut watcher = FileWatcher::new(
+        path,
+        file_source_common::ReadFrom::Beginning,
+        None,
+        1024,
+        Bytes::from_static(b"\n"),
+        false,
+    )
+    .await
+    .unwrap();
+    let former = PathBuf::from("app.log");
+    let canonical = PathBuf::from("physical/app.log");
+    let alias = PathBuf::from("alias.log");
+    watcher.remember_relocated_path(former, Some(canonical.clone()));
+
+    assert!(watcher.path_was_relocated_from(&alias, Some(&canonical), None));
+}
+
 async fn gzip_encode(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     GzipEncoder::new(data).read_to_end(&mut out).await.unwrap();
