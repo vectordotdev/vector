@@ -1,5 +1,5 @@
 use super::{client::Client, request_builder::SSRequestBuilder, service::SSService};
-use crate::sinks::{aws_s_s::retry::SSRetryLogic, prelude::*};
+use crate::sinks::{aws::retry::SSRetryLogic, prelude::*};
 use vector_lib::internal_event::emit;
 
 #[derive(Clone)]

@@ -102,7 +102,7 @@ pub struct HttpSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -538,7 +538,8 @@ impl HttpSinkConfig {
                 transformer.clone(),
                 payload_prefix.clone(),
                 payload_suffix.clone(),
-            ),
+            )
+            .with_native_otlp_log_grouping(component_name == "opentelemetry"),
             compression: self.compression,
         };
 

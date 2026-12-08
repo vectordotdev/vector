@@ -10,7 +10,7 @@ use lookup::{OwnedTargetPath, OwnedValuePath, PathPrefix, lookup_v2::OwnedSegmen
 use smallvec::SmallVec;
 use snafu::Snafu;
 use vrl::{
-    compiler::{ProgramInfo, SecretTarget, Target, value::VrlValueConvert},
+    compiler::{ProgramInfo, SecretTarget, Target},
     prelude::Collection,
     value::{Kind, ObjectMap, Value},
 };
