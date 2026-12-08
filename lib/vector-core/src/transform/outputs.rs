@@ -174,6 +174,10 @@ impl TransformOutputs {
 
     /// Sends `buf` to `output`, applying the control messages of the outputs in `before` and
     /// `after` until the send completes.
+    ///
+    /// The other outputs' control channels are polled only while the send is pending, so a send
+    /// that is ready does not scan them. Messages left queued are applied by those outputs' own
+    /// sends or by [`Self::recv_control_message`].
     async fn send_applying_other_control_messages<'a>(
         buf: &mut OutputBuffer,
         output: &mut TransformOutput,
@@ -185,6 +189,7 @@ impl TransformOutputs {
             tokio::select! {
                 biased;
 
+                result = &mut send => return result,
                 // Disabled for the rest of this `select!` once every other control channel is
                 // closed.
                 true = poll_fn(|cx| {
@@ -193,7 +198,6 @@ impl TransformOutputs {
                         cx,
                     )
                 }) => {}
-                result = &mut send => return result,
             }
         }
     }
@@ -571,37 +575,87 @@ mod tests {
     async fn assert_send_drops_named_output_sender_while_primary_is_blocked(
         message: fn(ComponentKey) -> ControlMessage,
     ) {
-        let (mut outputs, controls) = primary_and_named_outputs();
-        let (blocked_sender, _blocked_receiver) = single_event_buffer();
-        let (named_sender, mut named_receiver) = single_event_buffer();
-        let named_sink = ComponentKey::from("named_sink");
-        controls[&None]
-            .send(ControlMessage::Add(
-                ComponentKey::from("blocked_sink"),
-                blocked_sender,
-            ))
-            .unwrap();
-        controls[&Some(String::from(NAMED))]
-            .send(ControlMessage::Add(named_sink.clone(), named_sender))
-            .unwrap();
-        assert!(outputs.recv_control_message().await);
-        assert!(outputs.recv_control_message().await);
+        let mut connected = ConnectedOutputs::new().await;
 
         // The first event fills the primary output's buffer, so the second send blocks.
-        let mut buf = outputs.new_buf_with_capacity(1);
+        let mut buf = connected.outputs.new_buf_with_capacity(1);
         buf.push(None, LogEvent::default().into());
-        outputs.send(&mut buf).await.unwrap();
+        connected.outputs.send(&mut buf).await.unwrap();
         buf.push(None, LogEvent::default().into());
-        let mut send = spawn(outputs.send(&mut buf));
+        let mut send = spawn(connected.outputs.send(&mut buf));
         assert_pending!(send.poll());
 
-        controls[&Some(String::from(NAMED))]
-            .send(message(named_sink))
-            .unwrap();
+        send_control_to_named(&connected.controls, message(ConnectedOutputs::named_sink()));
         assert_pending!(send.poll());
         assert!(matches!(
-            poll!(pin!(named_receiver.next())),
+            poll!(pin!(connected.named_receiver.next())),
             Poll::Ready(None)
         ));
+    }
+
+    /// A send that is ready does not poll the other outputs' control channels, so their messages
+    /// stay queued until those outputs are polled.
+    #[tokio::test]
+    async fn ready_send_leaves_other_outputs_control_messages_queued() {
+        let mut connected = ConnectedOutputs::new().await;
+        send_control_to_named(
+            &connected.controls,
+            ControlMessage::Remove(ConnectedOutputs::named_sink()),
+        );
+
+        let mut buf = connected.outputs.new_buf_with_capacity(1);
+        buf.push(None, LogEvent::default().into());
+        connected.outputs.send(&mut buf).await.unwrap();
+        assert_pending!(spawn(connected.named_receiver.next()).poll());
+
+        assert!(connected.outputs.recv_control_message().await);
+        assert!(matches!(
+            poll!(pin!(connected.named_receiver.next())),
+            Poll::Ready(None)
+        ));
+    }
+
+    /// Primary and named outputs, each connected to a sink with a single-event buffer.
+    struct ConnectedOutputs {
+        outputs: TransformOutputs,
+        controls: HashMap<Option<String>, ControlChannel>,
+        _primary_receiver: BufferReceiver<EventArray>,
+        named_receiver: BufferReceiver<EventArray>,
+    }
+
+    impl ConnectedOutputs {
+        async fn new() -> Self {
+            let (mut outputs, controls) = primary_and_named_outputs();
+            let (primary_sender, primary_receiver) = single_event_buffer();
+            let (named_sender, named_receiver) = single_event_buffer();
+            controls[&None]
+                .send(ControlMessage::Add(
+                    ComponentKey::from("primary_sink"),
+                    primary_sender,
+                ))
+                .unwrap();
+            controls[&Some(String::from(NAMED))]
+                .send(ControlMessage::Add(Self::named_sink(), named_sender))
+                .unwrap();
+            assert!(outputs.recv_control_message().await);
+            assert!(outputs.recv_control_message().await);
+            Self {
+                outputs,
+                controls,
+                _primary_receiver: primary_receiver,
+                named_receiver,
+            }
+        }
+
+        fn named_sink() -> ComponentKey {
+            ComponentKey::from("named_sink")
+        }
+    }
+
+    fn send_control_to_named(
+        controls: &HashMap<Option<String>, ControlChannel>,
+        message: ControlMessage,
+    ) {
+        controls[&Some(String::from(NAMED))].send(message).unwrap();
     }
 }
