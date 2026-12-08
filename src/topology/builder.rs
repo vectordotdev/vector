@@ -1402,9 +1402,13 @@ impl Runner {
                         }
 
                         let transform_template = Arc::clone(&self.transform);
+                        let preparer = self.outputs.preparer();
                         let mut outputs_buf = self.outputs.new_buf_with_capacity(len);
                         let task = spawn_timed(async move {
                             transform_template.transform_batch(input_arrays, &mut outputs_buf);
+                            // Done here rather than when sending so that it runs concurrently
+                            // with the other batches.
+                            preparer.prepare(&mut outputs_buf);
                             outputs_buf
                         });
                         in_flight.push_back(task);

@@ -21,14 +21,67 @@ use crate::{
 struct TransformOutput {
     fanout: Fanout,
     events_sent: Registered<EventsSent>,
+}
+
+struct OutputSchema {
     log_schema_definitions: HashMap<OutputId, Arc<schema::Definition>>,
     output_id: Arc<OutputId>,
+}
+
+impl OutputSchema {
+    /// Sets the schema definition of the events in `buf` and returns their size.
+    fn prepare(&self, buf: &mut OutputBuffer) -> JsonSize {
+        for event in buf.events_mut() {
+            super::update_runtime_schema_definition(
+                event,
+                &self.output_id,
+                &self.log_schema_definitions,
+            );
+        }
+        buf.estimated_json_encoded_size_of()
+    }
+}
+
+/// Prepares transform outputs for sending: sets the events' schema definition and measures
+/// them.
+///
+/// [`TransformOutputs::send`] does this itself for buffers that were not prepared. Preparing
+/// them beforehand, from the task that ran the transform, takes this per-event work off the
+/// task that sends to downstream components, which is shared by all concurrent transform
+/// invocations.
+#[derive(Clone)]
+pub struct OutputsPreparer(Arc<OutputSchemas>);
+
+struct OutputSchemas {
+    primary: Option<OutputSchema>,
+    named: HashMap<String, OutputSchema>,
+}
+
+impl OutputsPreparer {
+    /// # Panics
+    ///
+    /// Panics if `buf` was not created for the same outputs.
+    pub fn prepare(&self, buf: &mut TransformOutputsBuf) {
+        if let Some(schema) = &self.0.primary {
+            let Some(buf) = buf.primary_buffer.as_mut() else {
+                unreachable!("mismatched outputs");
+            };
+            buf.prepared_size = Some(schema.prepare(buf));
+        }
+        for (key, buf) in &mut buf.named_buffers {
+            let Some(schema) = self.0.named.get(key) else {
+                unreachable!("unknown output");
+            };
+            buf.prepared_size = Some(schema.prepare(buf));
+        }
+    }
 }
 
 pub struct TransformOutputs {
     outputs_spec: Vec<config::TransformOutput>,
     primary_output: Option<TransformOutput>,
     named_outputs: HashMap<String, TransformOutput>,
+    preparer: OutputsPreparer,
 }
 
 impl TransformOutputs {
@@ -38,17 +91,25 @@ impl TransformOutputs {
     ) -> (Self, HashMap<Option<String>, fanout::ControlChannel>) {
         let outputs_spec = outputs_in.clone();
         let mut primary_output = None;
+        let mut primary_schema = None;
         let mut named_outputs = HashMap::new();
+        let mut named_schemas = HashMap::new();
         let mut controls = HashMap::new();
 
         for output in outputs_in {
             let (fanout, control) = Fanout::new(component_key.clone());
 
-            let log_schema_definitions = output
-                .log_schema_definitions
-                .into_iter()
-                .map(|(id, definition)| (id, Arc::new(definition)))
-                .collect();
+            let schema = OutputSchema {
+                log_schema_definitions: output
+                    .log_schema_definitions
+                    .into_iter()
+                    .map(|(id, definition)| (id, Arc::new(definition)))
+                    .collect(),
+                output_id: Arc::new(OutputId {
+                    component: component_key.clone(),
+                    port: output.port.clone(),
+                }),
+            };
 
             match output.port {
                 None => {
@@ -57,12 +118,8 @@ impl TransformOutputs {
                         events_sent: register(EventsSent::from(internal_event::Output(Some(
                             DEFAULT_OUTPUT.into(),
                         )))),
-                        log_schema_definitions,
-                        output_id: Arc::new(OutputId {
-                            component: component_key.clone(),
-                            port: None,
-                        }),
                     });
+                    primary_schema = Some(schema);
                     controls.insert(None, control);
                 }
                 Some(name) => {
@@ -73,13 +130,9 @@ impl TransformOutputs {
                             events_sent: register(EventsSent::from(internal_event::Output(Some(
                                 name.clone().into(),
                             )))),
-                            log_schema_definitions,
-                            output_id: Arc::new(OutputId {
-                                component: component_key.clone(),
-                                port: Some(name.clone()),
-                            }),
                         },
                     );
+                    named_schemas.insert(name.clone(), schema);
                     controls.insert(Some(name), control);
                 }
             }
@@ -89,6 +142,10 @@ impl TransformOutputs {
             outputs_spec,
             primary_output,
             named_outputs,
+            preparer: OutputsPreparer(Arc::new(OutputSchemas {
+                primary: primary_schema,
+                named: named_schemas,
+            })),
         };
 
         (me, controls)
@@ -98,7 +155,12 @@ impl TransformOutputs {
         TransformOutputsBuf::new_with_capacity(self.outputs_spec.clone(), capacity)
     }
 
-    /// Sends the events in the buffer to their respective outputs.
+    pub fn preparer(&self) -> OutputsPreparer {
+        self.preparer.clone()
+    }
+
+    /// Sends the events in the buffer to their respective outputs, preparing them first unless
+    /// that was done with [`OutputsPreparer::prepare`].
     ///
     /// # Errors
     ///
@@ -108,17 +170,20 @@ impl TransformOutputs {
         &mut self,
         buf: &mut TransformOutputsBuf,
     ) -> Result<(), Box<dyn error::Error + Send + Sync>> {
+        let schemas = &self.preparer.0;
         if let Some(primary) = self.primary_output.as_mut() {
-            let Some(buf) = buf.primary_buffer.as_mut() else {
+            let (Some(buf), Some(schema)) = (buf.primary_buffer.as_mut(), &schemas.primary) else {
                 unreachable!("mismatched outputs");
             };
-            Self::send_single_buffer(buf, primary).await?;
+            Self::send_single_buffer(buf, primary, schema).await?;
         }
         for (key, buf) in &mut buf.named_buffers {
-            let Some(output) = self.named_outputs.get_mut(key) else {
+            let (Some(output), Some(schema)) =
+                (self.named_outputs.get_mut(key), schemas.named.get(key))
+            else {
                 unreachable!("unknown output");
             };
-            Self::send_single_buffer(buf, output).await?;
+            Self::send_single_buffer(buf, output, schema).await?;
         }
         Ok(())
     }
@@ -126,16 +191,13 @@ impl TransformOutputs {
     async fn send_single_buffer(
         buf: &mut OutputBuffer,
         output: &mut TransformOutput,
+        schema: &OutputSchema,
     ) -> Result<(), Box<dyn error::Error + Send + Sync>> {
-        for event in buf.events_mut() {
-            super::update_runtime_schema_definition(
-                event,
-                &output.output_id,
-                &output.log_schema_definitions,
-            );
-        }
         let count = buf.len();
-        let byte_size = buf.estimated_json_encoded_size_of();
+        let byte_size = match buf.prepared_size.take() {
+            Some(size) => size,
+            None => schema.prepare(buf),
+        };
         buf.send(&mut output.fanout).await?;
         output.events_sent.emit(CountByteSize(count, byte_size));
         Ok(())
@@ -247,16 +309,25 @@ impl ByteSizeOf for TransformOutputsBuf {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct OutputBuffer(pub(super) Vec<EventArray>);
+pub struct OutputBuffer {
+    pub(super) arrays: Vec<EventArray>,
+    /// Size of `arrays`, set by [`OutputsPreparer::prepare`] and cleared when events are added or
+    /// removed.
+    prepared_size: Option<JsonSize>,
+}
 
 impl OutputBuffer {
     pub fn with_capacity(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity))
+        Self {
+            arrays: Vec::with_capacity(capacity),
+            prepared_size: None,
+        }
     }
 
     pub fn push(&mut self, event: Event) {
+        self.prepared_size = None;
         // Coalesce multiple pushes of the same type into one array.
-        match (event, self.0.last_mut()) {
+        match (event, self.arrays.last_mut()) {
             (Event::Log(log), Some(EventArray::Logs(logs))) => {
                 logs.push(log);
             }
@@ -267,7 +338,7 @@ impl OutputBuffer {
                 traces.push(trace);
             }
             (event, _) => {
-                self.0.push(event.into());
+                self.arrays.push(event.into());
             }
         }
     }
@@ -285,19 +356,19 @@ impl OutputBuffer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.arrays.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.0.iter().map(EventArray::len).sum()
+        self.arrays.iter().map(EventArray::len).sum()
     }
 
     pub fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.arrays.capacity()
     }
 
     pub fn first(&self) -> Option<EventRef<'_>> {
-        self.0.first().and_then(|first| match first {
+        self.arrays.first().and_then(|first| match first {
             EventArray::Logs(l) => l.first().map(Into::into),
             EventArray::Metrics(m) => m.first().map(Into::into),
             EventArray::Traces(t) => t.first().map(Into::into),
@@ -305,12 +376,16 @@ impl OutputBuffer {
     }
 
     pub fn drain(&mut self) -> impl Iterator<Item = Event> + '_ {
-        self.0.drain(..).flat_map(EventArray::into_events)
+        self.prepared_size = None;
+        self.arrays.drain(..).flat_map(EventArray::into_events)
     }
 
     /// Applies `f` to each [`EventArray`] currently held by this buffer.
+    ///
+    /// `f` must not change the events' data: a size measured by [`OutputsPreparer::prepare`] is
+    /// kept.
     pub fn for_each_array_mut(&mut self, mut f: impl FnMut(&mut EventArray)) {
-        for array in &mut self.0 {
+        for array in &mut self.arrays {
             f(array);
         }
     }
@@ -320,7 +395,8 @@ impl OutputBuffer {
         output: &mut Fanout,
     ) -> Result<(), Box<dyn error::Error + Send + Sync>> {
         let send_start = Some(Instant::now());
-        for array in std::mem::take(&mut self.0) {
+        self.prepared_size = None;
+        for array in std::mem::take(&mut self.arrays) {
             output.send(array, send_start).await?;
         }
 
@@ -328,21 +404,21 @@ impl OutputBuffer {
     }
 
     fn iter_events(&self) -> impl Iterator<Item = EventRef<'_>> {
-        self.0.iter().flat_map(EventArray::iter_events)
+        self.arrays.iter().flat_map(EventArray::iter_events)
     }
 
     fn events_mut(&mut self) -> impl Iterator<Item = EventMutRef<'_>> {
-        self.0.iter_mut().flat_map(EventArray::iter_events_mut)
+        self.arrays.iter_mut().flat_map(EventArray::iter_events_mut)
     }
 
     pub fn into_events(self) -> impl Iterator<Item = Event> {
-        self.0.into_iter().flat_map(EventArray::into_events)
+        self.arrays.into_iter().flat_map(EventArray::into_events)
     }
 }
 
 impl ByteSizeOf for OutputBuffer {
     fn allocated_bytes(&self) -> usize {
-        self.0.iter().map(ByteSizeOf::size_of).sum()
+        self.arrays.iter().map(ByteSizeOf::size_of).sum()
     }
 }
 
@@ -362,7 +438,7 @@ impl EventDataEq<Vec<Event>> for OutputBuffer {
 
 impl EstimatedJsonEncodedSizeOf for OutputBuffer {
     fn estimated_json_encoded_size_of(&self) -> JsonSize {
-        self.0
+        self.arrays
             .iter()
             .map(EstimatedJsonEncodedSizeOf::estimated_json_encoded_size_of)
             .sum()
@@ -374,5 +450,39 @@ impl From<Vec<Event>> for OutputBuffer {
         let mut result = Self::default();
         result.extend(events.into_iter());
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::LogEvent;
+
+    #[test]
+    fn prepared_size_is_kept_until_events_are_added() {
+        let key = ComponentKey::from("transform");
+        let (outputs, _controls) = TransformOutputs::new(
+            vec![config::TransformOutput::new(
+                config::DataType::Log,
+                HashMap::new(),
+            )],
+            &key,
+        );
+        let mut buf = outputs.new_buf_with_capacity(1);
+        buf.push(None, LogEvent::from("hello").into());
+
+        outputs.preparer().prepare(&mut buf);
+        let primary = buf.primary_buffer.as_ref().unwrap();
+        assert_eq!(
+            primary.prepared_size,
+            Some(primary.estimated_json_encoded_size_of())
+        );
+        let Some(EventRef::Log(log)) = primary.first() else {
+            panic!("expected a log event");
+        };
+        assert_eq!(log.metadata().upstream_id(), Some(&OutputId::from(key)));
+
+        buf.push(None, LogEvent::from("world").into());
+        assert_eq!(buf.primary_buffer.as_ref().unwrap().prepared_size, None);
     }
 }

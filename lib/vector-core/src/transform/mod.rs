@@ -12,7 +12,7 @@ mod outputs;
 #[cfg(feature = "lua")]
 pub mod runtime_transform;
 
-pub use outputs::{OutputBuffer, TransformOutputs, TransformOutputsBuf};
+pub use outputs::{OutputBuffer, OutputsPreparer, TransformOutputs, TransformOutputsBuf};
 
 /// Transforms execute synchronously over events or asynchronously over a stream.
 ///
@@ -429,17 +429,17 @@ mod test {
     fn buffers_output() {
         let mut buf = OutputBuffer::default();
         assert_eq!(buf.len(), 0);
-        assert_eq!(buf.0.len(), 0);
+        assert_eq!(buf.arrays.len(), 0);
 
         // Push adds a new element
         buf.push(LogEvent::default().into());
         assert_eq!(buf.len(), 1);
-        assert_eq!(buf.0.len(), 1);
+        assert_eq!(buf.arrays.len(), 1);
 
         // Push of the same type adds to the existing element
         buf.push(LogEvent::default().into());
         assert_eq!(buf.len(), 2);
-        assert_eq!(buf.0.len(), 1);
+        assert_eq!(buf.arrays.len(), 1);
 
         // Push of a different type adds a new element
         buf.push(
@@ -451,11 +451,11 @@ mod test {
             .into(),
         );
         assert_eq!(buf.len(), 3);
-        assert_eq!(buf.0.len(), 2);
+        assert_eq!(buf.arrays.len(), 2);
 
         // And pushing again adds a new element
         buf.push(LogEvent::default().into());
         assert_eq!(buf.len(), 4);
-        assert_eq!(buf.0.len(), 3);
+        assert_eq!(buf.arrays.len(), 3);
     }
 }
