@@ -652,12 +652,18 @@ impl CheckpointsView {
 
     fn get_state(&self) -> State {
         let readers = self.readers.read().expect("reader checkpoints poisoned");
+        let durable_fingerprints: HashSet<_> = readers
+            .values()
+            .filter(|reader| reader.durable)
+            .filter_map(|reader| reader.fingerprint.or(reader.provisional_fingerprint))
+            .chain(self.loaded.iter().map(|entry| entry.value().fingerprint))
+            .collect();
         let mut merged = BTreeMap::<FileFingerprint, Checkpoint>::new();
         for reader in readers.values() {
-            if !reader.durable {
-                continue;
-            }
             if let Some(fingerprint) = reader.fingerprint.or(reader.provisional_fingerprint) {
+                if !durable_fingerprints.contains(&fingerprint) {
+                    continue;
+                }
                 let acknowledged = if reader.fingerprint.is_some() {
                     reader.acknowledged
                 } else {
@@ -1207,6 +1213,23 @@ mod test {
         assert_eq!(checkpoints.first().unwrap().position, 0);
         view.acknowledge_reader(second, 30);
         assert_eq!(view.get_acknowledged(key), Some(30));
+    }
+
+    #[test]
+    fn late_acknowledgement_keeps_same_fingerprint_reset_reservation() {
+        let view = CheckpointsView::default();
+        let key = FileFingerprint::FirstLinesChecksum(1);
+        let old = next_owner_generation();
+        let reset = next_owner_generation();
+        view.register_reader(Some(key), old, 0);
+        view.record_read(old, 100, Some(100));
+        assert!(view.restart_reader_preserving_previous_checkpoint(key, old, reset));
+
+        view.acknowledge_reader(old, 100);
+
+        let State::V1 { checkpoints } = view.get_state();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints.first().unwrap().position, 0);
     }
 
     #[test]
