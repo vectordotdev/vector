@@ -2,7 +2,12 @@ mod bytes_unread;
 mod experiment;
 mod experiment_no_truncations;
 
-use std::{collections::HashSet, io::Write, path::PathBuf, str, thread};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Write,
+    path::PathBuf,
+    str, thread,
+};
 
 use async_compression::tokio::bufread::GzipEncoder;
 use bytes::{Bytes, BytesMut};
@@ -355,7 +360,7 @@ fn watcher_for_timing() -> FileWatcher {
         canonical_path: None,
         findable: true,
         path_outside_glob: false,
-        path_was_relocated: false,
+        relocated_from: VecDeque::new(),
         rename_recovery_deferred: false,
         state: WatcherState::Active {
             reader: null_reader(),

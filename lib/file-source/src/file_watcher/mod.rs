@@ -1,7 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, SeekFrom},
     path::{Path, PathBuf},
     pin::Pin,
@@ -24,6 +24,8 @@ use vector_common::compression::gzip_multiple_decoder;
 
 const EOF_READ_BACKOFF_MIN: Duration = Duration::from_millis(1);
 const EOF_READ_BACKOFF_MAX: Duration = Duration::from_millis(250);
+// Keep only recent former paths so this history stays bounded across rotations.
+const MAX_RELOCATED_PATHS: usize = 8;
 
 /// How long a file must have been quiet before `should_read`'s throttle paces it down, and how
 /// recently it must have been read to bypass that throttle. See `should_read`.
@@ -256,8 +258,8 @@ pub struct FileWatcher {
     /// include patterns. Such a watcher must continue to be polled there after rotation, even
     /// though the normal glob pass will keep marking it unfindable.
     path_outside_glob: bool,
-    /// Whether rename tracking has moved this reader's inode to another path.
-    path_was_relocated: bool,
+    /// Recent former paths for this inode, used to distinguish replacements from copies.
+    relocated_from: VecDeque<PathBuf>,
     rename_recovery_deferred: bool,
     state: WatcherState,
     file_position: FilePosition,
@@ -345,7 +347,7 @@ struct ActivePathReconciliation<'a> {
 struct ActivePathSnapshot {
     path: PathBuf,
     canonical_path: Option<PathBuf>,
-    path_was_relocated: bool,
+    relocated_from: VecDeque<PathBuf>,
     file_position: FilePosition,
     reader_restarted: bool,
     gzip_read_skipped: bool,
@@ -374,7 +376,7 @@ impl<'a> ActivePathReconciliation<'a> {
             snapshot: Some(ActivePathSnapshot {
                 path: watcher.path.clone(),
                 canonical_path: watcher.canonical_path.clone(),
-                path_was_relocated: watcher.path_was_relocated,
+                relocated_from: watcher.relocated_from.clone(),
                 file_position: watcher.file_position,
                 reader_restarted: watcher.reader_restarted,
                 gzip_read_skipped: watcher.gzip_read_skipped,
@@ -419,7 +421,7 @@ impl Drop for ActivePathReconciliation<'_> {
         let watcher = &mut *self.watcher;
         watcher.path = snapshot.path;
         watcher.canonical_path = snapshot.canonical_path;
-        watcher.path_was_relocated = snapshot.path_was_relocated;
+        watcher.relocated_from = snapshot.relocated_from;
         watcher.file_position = snapshot.file_position;
         watcher.reader_restarted = snapshot.reader_restarted;
         watcher.gzip_read_skipped = snapshot.gzip_read_skipped;
@@ -548,7 +550,7 @@ impl FileWatcher {
                         canonical_path,
                         findable: true,
                         path_outside_glob: false,
-                        path_was_relocated: false,
+                        relocated_from: VecDeque::new(),
                         state: WatcherState::Idle {
                             last_known_size: Some(probe_size),
                             last_known_mtime: probe_mtime,
@@ -674,7 +676,7 @@ impl FileWatcher {
             canonical_path,
             findable: true,
             path_outside_glob: false,
-            path_was_relocated: false,
+            relocated_from: VecDeque::new(),
             state: WatcherState::Active {
                 reader,
                 reached_eof: false,
@@ -940,7 +942,11 @@ impl FileWatcher {
         let raw_metadata = file_handle.metadata().await.ok();
         let canonical_path = tokio::fs::canonicalize(&path).await.ok();
         let mut unwatched = None;
+        if same_tracked_inode && path_changed {
+            self.remember_relocated_path(self.path.clone());
+        }
         if Some(new_identity) != self.identity {
+            self.relocated_from.clear();
             // Capture the old file's metrics before its reader is replaced.
             unwatched = Some(self.get_unwatch_info().await);
             // Keep identity and reader tied to the same descriptor. Opening the path a second
@@ -992,7 +998,6 @@ impl FileWatcher {
             // and go straight back to `Idle` under the new path. `deactivate`
             // stats `self.path`, so update it first.
             drop(file_handle);
-            self.path_was_relocated |= path_changed;
             self.path = path;
             self.canonical_path = canonical_path;
             if self.is_gzip {
@@ -1014,7 +1019,6 @@ impl FileWatcher {
             self.gzip_raw_metadata =
                 raw_metadata.map(|metadata| (metadata.len(), metadata.modified().ok()));
         }
-        self.path_was_relocated = same_tracked_inode && (self.path_was_relocated || path_changed);
         self.path = path;
         self.canonical_path = canonical_path;
         Ok(unwatched)
@@ -1426,8 +1430,25 @@ impl FileWatcher {
         self.identity
     }
 
-    pub(crate) fn path_was_relocated(&self) -> bool {
-        self.path_was_relocated
+    fn remember_relocated_path(&mut self, path: PathBuf) {
+        if let Some(index) = self
+            .relocated_from
+            .iter()
+            .position(|former| former == &path)
+        {
+            self.relocated_from.remove(index);
+        }
+        if self.relocated_from.len() == MAX_RELOCATED_PATHS {
+            self.relocated_from.pop_front();
+        }
+        self.relocated_from.push_back(path);
+    }
+
+    pub(crate) fn path_was_relocated_from(&self, path: &Path, cwd: Option<&Path>) -> bool {
+        let candidate = crate::absolutize(path, cwd);
+        self.relocated_from
+            .iter()
+            .any(|former| crate::absolutize(former, cwd) == candidate)
     }
 
     /// Take a fresh generation, retiring the one lines already in flight were stamped with.
@@ -1662,7 +1683,9 @@ impl FileWatcher {
         let previous_path = std::mem::replace(&mut self.path, path);
         match self.reactivate_with_identity(Some(identity)).await {
             Ok(()) => {
-                self.path_was_relocated |= path_changed;
+                if path_changed {
+                    self.remember_relocated_path(previous_path);
+                }
                 Ok(())
             }
             Err(error) => {
