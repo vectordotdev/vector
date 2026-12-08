@@ -647,14 +647,14 @@ async fn find_renamed_path_in_cached_identities(
 fn finish_watcher_fingerprint(
     watcher: &mut FileWatcher,
     checkpoints: &CheckpointsView,
-    file_id: FileFingerprint,
+    fingerprint: FileFingerprint,
 ) {
     // Publish a reset before completing the fingerprint. Otherwise a checkpoint snapshot can
     // observe the new content with the old generation's acknowledged offset until the pass ends.
     if watcher.take_reader_restarted() {
-        restart_watcher_checkpoint(watcher, checkpoints, file_id);
+        restart_watcher_checkpoint_with_fingerprint(watcher, checkpoints, Some(fingerprint));
     }
-    checkpoints.bind_reader(watcher.generation(), file_id);
+    checkpoints.bind_reader(watcher.generation(), fingerprint);
     watcher.fingerprint_completed();
 }
 
@@ -663,7 +663,12 @@ fn restart_watcher_checkpoint(
     checkpoints: &CheckpointsView,
     file_id: FileFingerprint,
 ) {
-    restart_watcher_checkpoint_with_fingerprint(watcher, checkpoints, Some(file_id));
+    // A provisional reader's slot key may be a synthesized identity, never a content fingerprint.
+    if checkpoints.reader_needs_fingerprint(watcher.generation()) {
+        restart_watcher_checkpoint_preserving_previous_without_fingerprint(watcher, checkpoints);
+    } else {
+        restart_watcher_checkpoint_with_fingerprint(watcher, checkpoints, Some(file_id));
+    }
 }
 
 fn restart_watcher_checkpoint_with_fingerprint(
@@ -9853,6 +9858,64 @@ mod tests {
             !watcher.take_reader_restarted(),
             "the reset must not wait for the discovery epilogue"
         );
+    }
+
+    #[tokio::test]
+    async fn provisional_reader_sweep_stays_unkeyed_until_checksum_completes() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"content\n").unwrap();
+        let mut watcher = FileWatcher::new(
+            path,
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let (device, inode) = watcher.identity().unwrap();
+        let identity_key = FileFingerprint::DevInode(device, inode);
+        let old_fingerprint = FileFingerprint::FirstLinesChecksum(1);
+        let completed_fingerprint = FileFingerprint::FirstLinesChecksum(2);
+        let original_generation = watcher.generation();
+        let checkpointer = Checkpointer::new(data_dir.path());
+        let checkpoints = checkpointer.view();
+        checkpoints.register_reader_from_checkpoint(Some(old_fingerprint), original_generation, 0);
+
+        let provisional_generation = watcher.take_new_generation();
+        checkpoints.replace_reader(
+            ReaderCheckpoint {
+                fingerprint: old_fingerprint,
+                generation: original_generation,
+                position: 0,
+            },
+            None,
+            provisional_generation,
+            0,
+        );
+        assert!(checkpoints.reader_needs_fingerprint(provisional_generation));
+
+        watcher.restart_after_rewrite().await.unwrap();
+        assert!(watcher.take_reader_restarted());
+        restart_watcher_checkpoint(&mut watcher, &checkpoints, identity_key);
+        let restarted_generation = watcher.generation();
+        assert!(checkpoints.reader_needs_fingerprint(restarted_generation));
+        assert_eq!(checkpoints.get(identity_key), None);
+
+        checkpointer.write_checkpoints().await.unwrap();
+        let persisted = std::fs::read_to_string(data_dir.path().join("checkpoints.json")).unwrap();
+        assert!(
+            !persisted.contains("dev_inode"),
+            "the synthesized identity key must not be persisted"
+        );
+
+        finish_watcher_fingerprint(&mut watcher, &checkpoints, completed_fingerprint);
+        assert!(!checkpoints.reader_needs_fingerprint(watcher.generation()));
+        assert_eq!(checkpoints.get(identity_key), None);
+        assert_eq!(checkpoints.get(completed_fingerprint), Some(0));
     }
 
     #[tokio::test]
