@@ -2158,19 +2158,36 @@ where
             );
             if existing_key.is_none()
                 && let Some(key) = outcome.fingerprint()
-                && let Some(watcher) = fp_map.get_mut(&key)
+                && let Some(watcher) = fp_map.get(&key)
                 && !watcher.candidate_has_tracked_identity(path.clone()).await
             {
                 // Preserve the newest-file policy for genuinely colliding fingerprints, but
                 // never discard the previously selected file's opened reader when switching.
-                let previous = fs::metadata(&watcher.path)
+                let needs_fingerprint = checkpoints.reader_needs_fingerprint(watcher.generation());
+                let previous_path = watcher.path.clone();
+                let previous = fs::metadata(previous_path)
                     .await
                     .and_then(|metadata| metadata.modified());
                 let candidate = fs::metadata(&path)
                     .await
                     .and_then(|metadata| metadata.modified());
                 if previous.is_err() || previous.ok() < candidate.ok() {
-                    existing_key = Some(key);
+                    if needs_fingerprint {
+                        // Keep the current reader active under its inode key so the archive can
+                        // resume from the generation that still owns this fingerprint.
+                        let Some((device, inode)) =
+                            fp_map.get(&key).and_then(FileWatcher::identity)
+                        else {
+                            continue;
+                        };
+                        let identity_key = FileFingerprint::DevInode(device, inode);
+                        if !fp_map.rekey(key, identity_key) {
+                            continue;
+                        }
+                        tracked_path_index.rekeyed(key, identity_key);
+                    } else {
+                        existing_key = Some(key);
+                    }
                 } else {
                     continue;
                 }
@@ -7207,6 +7224,172 @@ mod tests {
             archive_reader.read_line().await.unwrap().raw_line.is_none(),
             "the acknowledged archive prefix must not be replayed"
         );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The regression checks archive and rewritten-file output across discovery passes."
+    )]
+    async fn provisional_copytruncate_reader_does_not_hijack_archive_handoff() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("a-current.log");
+        let archive = directory.path().join("z-archive.log");
+        let original = b"header\ndelivered\narchive-tail\n";
+        std::fs::write(&current, original).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[current.clone(), archive.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 2,
+            },
+            1024,
+            true,
+        );
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let old_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original two-line prefix must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(old_key), generation, 0);
+        let mut delivered_prefix = Vec::new();
+        read_watcher_batch(
+            &mut watcher,
+            old_key,
+            &mut delivered_prefix,
+            b"header\ndelivered\n".len() - 1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivered_prefix.len(), 2);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            delivered_prefix.last().map(|line| line.end_offset),
+        );
+        for line in &delivered_prefix {
+            checkpoints.acknowledge_reader(line.generation, line.end_offset);
+        }
+        let mut readers = ReaderRegistry::from([(old_key, watcher)]);
+
+        std::fs::copy(&current, &archive).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        std::fs::write(&current, b"new-header\n").unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let mut drained = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            checkpoints.record_read(
+                watcher.generation(),
+                watcher.get_file_position(),
+                batch.last().map(|line| line.end_offset),
+            );
+            for line in &batch {
+                checkpoints.acknowledge_reader(line.generation, line.end_offset);
+            }
+            drained.extend(batch.into_iter().map(|line| line.text));
+        }
+        drained.sort();
+        assert_eq!(
+            drained,
+            vec![
+                Bytes::from_static(b"archive-tail"),
+                Bytes::from_static(b"new-header")
+            ],
+            "the archive must resume after delivered records while the rewritten reader stays live"
+        );
+        assert_eq!(
+            readers.get(&old_key).map(|watcher| watcher.path.as_path()),
+            Some(archive.as_path()),
+            "the archive must remain tracked under the preserved fingerprint"
+        );
+        let current_reader = readers
+            .all_values()
+            .find(|watcher| watcher.path == current)
+            .expect("the rewritten reader must remain tracked");
+        assert!(!current_reader.retired);
+        assert!(checkpoints.reader_needs_fingerprint(current_reader.generation()));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&current)
+            .and_then(|mut file| file.write_all(b"new-tail\n"))
+            .unwrap();
+        let new_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the completed rewritten prefix must fingerprint");
+        assert_ne!(new_key, old_key);
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let current_reader = readers
+            .get(&new_key)
+            .expect("the rewritten reader must bind its completed fingerprint");
+        assert_eq!(current_reader.path, current);
+        assert!(!checkpoints.reader_needs_fingerprint(current_reader.generation()));
+
+        let mut new_content = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            new_content.extend(batch.into_iter().map(|line| line.text));
+        }
+        assert_eq!(new_content, vec![Bytes::from_static(b"new-tail")]);
     }
 
     #[tokio::test]
