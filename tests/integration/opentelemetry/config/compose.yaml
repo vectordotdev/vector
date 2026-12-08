@@ -7,27 +7,27 @@ services:
     command:
       - /bin/sh
       - -c
-      - rm -rf /output/opentelemetry-sink && mkdir -p /output/opentelemetry-sink
+      - rm -rf /output/opentelemetry-sink && mkdir -p /output/opentelemetry-sink && chmod 0777 /output/opentelemetry-sink
     volumes:
-      - vector_target:/output
+      - capture:/output
 
   opentelemetry-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:${CONFIG_VERSION}
-    # Run as root so the Collector can read the test TLS key and write to the
-    # output volume on Linux, where bind mounts keep their host ownership.
-    user: "0:0"
     depends_on:
       prepare-output:
         condition: service_completed_successfully
     volumes:
-      - ../data/config.yaml:/etc/otelcol-contrib/config.yaml
+      - ../data/config.yaml:/etc/otelcol-contrib/config.yaml:ro
       - ../../../data/ca/intermediate_server/certs:/certs:ro
-      - ../../../data/ca/intermediate_server/private:/certs-private:ro
-      - vector_target:/output
+      - ../../../data/ca/intermediate_server/private/localhost.key.pem:/certs-private/localhost.key.pem:ro
+      - capture:/output
 
 volumes:
-  vector_target:
+  # Created by vdev from `runner.volumes` in test.yaml, which also mounts it at
+  # /capture in the test runner. `COLLECTOR_OUTPUT_DIR` in the sink tests must match.
+  capture:
     external: true
+    name: opentelemetry_capture
 
 networks:
   default:

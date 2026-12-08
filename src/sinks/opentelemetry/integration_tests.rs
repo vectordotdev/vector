@@ -36,16 +36,17 @@ use crate::{
     },
 };
 
-/// Test CA that signed the Collector's `localhost` certificate. The runner mounts the
-/// repository at its working directory.
+/// Root CA that anchors the Collector's `localhost` certificate chain. The runner mounts
+/// the repository at its working directory.
 const TEST_CA_FILE: &str = "tests/data/ca/certs/ca.cert.pem";
 const UNTRUSTED_CA_FILE: &str = "tests/integration/http-client/data/certs/invalid-ca-cert.pem";
 
-/// Shared volume where the Collector writes what it decoded. `prepare-output` clears it
-/// when the environment starts.
-const COLLECTOR_OUTPUT_DIR: &str = "/output/opentelemetry-sink";
+/// Capture volume the Collector writes what it decoded into. `prepare-output` clears it
+/// when the environment starts. The runner mounts the same volume at `/capture`, so this
+/// path must match the `file` exporter paths in `tests/integration/opentelemetry/data/config.yaml`.
+const COLLECTOR_OUTPUT_DIR: &str = "/capture/opentelemetry-sink";
 
-/// Controller outage duration from the manual probe that this test replaces.
+/// How long the proxy refuses connections, standing in for a Collector restart.
 const OUTAGE: Duration = Duration::from_secs(25);
 
 fn sink_grpc_address() -> String {
@@ -58,8 +59,14 @@ fn sink_grpc_tls_address() -> String {
         .unwrap_or_else(|_| "opentelemetry-collector:4319".to_owned())
 }
 
+/// Reads what the Collector decoded. A missing file only means that nothing arrived yet.
 fn collector_output(signal: &str) -> String {
-    fs::read_to_string(format!("{COLLECTOR_OUTPUT_DIR}/collector-{signal}.log")).unwrap_or_default()
+    let path = format!("{COLLECTOR_OUTPUT_DIR}/collector-{signal}.log");
+    match fs::read_to_string(&path) {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("failed to read {path}: {error}"),
+    }
 }
 
 /// Waits for the Collector to decode records that satisfy `received`.
@@ -169,6 +176,7 @@ impl CollectorProxy {
 
         tokio::spawn(async move {
             let mut listener = Some(listener);
+            let mut forwards: Vec<tokio::task::JoinHandle<()>> = Vec::new();
             loop {
                 let Some(active) = listener.as_ref() else {
                     match command_stream.recv().await {
@@ -188,15 +196,24 @@ impl CollectorProxy {
                 tokio::select! {
                     accepted = active.accept() => {
                         if let Ok((inbound, _)) = accepted {
+                            forwards.retain(|forward| !forward.is_finished());
                             let target = target.clone();
                             let counter = Arc::clone(&counter);
-                            tokio::spawn(forward(inbound, target, counter));
+                            forwards.push(tokio::spawn(forward(inbound, target, counter)));
                         }
                     }
                     command = command_stream.recv() => {
                         match command {
                             Some(true) => {}
-                            Some(false) => listener = None,
+                            Some(false) => {
+                                listener = None;
+                                // Dropping the listener only refuses new connections. Close the
+                                // established ones too, so the sink sees a stopped Collector
+                                // instead of reusing a live connection through the outage.
+                                for forward in forwards.drain(..) {
+                                    forward.abort();
+                                }
+                            }
                             None => return,
                         }
                     }
@@ -438,7 +455,7 @@ async fn rejects_an_untrusted_ca() {
         .expect_err("the healthcheck must reject the untrusted CA");
     let message = error.to_string();
     assert!(
-        message.contains("certificate") || message.contains("TLS"),
+        message.contains("certificate"),
         "unexpected healthcheck error: {message}"
     );
 }
@@ -454,7 +471,7 @@ async fn delivers_zstd_logs() {
 }
 
 #[tokio::test]
-async fn delivers_all_metric_data_points() {
+async fn delivers_100_metric_data_points() {
     let address = sink_grpc_address();
     wait_for_tcp(address.clone()).await;
 
@@ -480,14 +497,13 @@ async fn delivers_all_metric_data_points() {
     healthcheck.await.expect("gRPC healthcheck failed");
     run_and_assert_sink_compliance(sink, stream::iter(events), &HTTP_SINK_TAGS).await;
 
-    // Each metric event carries one gauge data point.
     let expected = format!("\"name\":\"{marker}_");
     let output =
         wait_for_output("metrics", |output| output.matches(&expected).count() >= 100).await;
     assert_eq!(
         output.matches(&expected).count(),
         100,
-        "the Collector must receive every metric data point"
+        "each of the 100 metric events must arrive exactly once"
     );
 }
 

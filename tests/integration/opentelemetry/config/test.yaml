@@ -8,6 +8,10 @@ runner:
     OTEL_OTLPHTTP_URL: http://opentelemetry-collector:9876
     OTEL_GRPC_SINK_ADDRESS: opentelemetry-collector:4317
     OTEL_GRPC_SINK_TLS_ADDRESS: opentelemetry-collector:4319
+  volumes:
+    # Capture volume shared with the Collector. Kept separate from `vector_target`
+    # so a third-party image cannot write into the shared build cache.
+    opentelemetry_capture: /capture
 
 matrix:
   # The sink tests need a Collector that decodes zstd and writes the `file` exporter
@@ -20,4 +24,6 @@ paths:
   - "src/sources/opentelemetry/**"
   - "src/sinks/opentelemetry/**"
   - "src/sources/util/**"
+  - "tests/data/ca/**"
+  - "tests/integration/http-client/data/certs/**"
   - "tests/integration/opentelemetry/**"
