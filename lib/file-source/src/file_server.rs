@@ -1515,6 +1515,29 @@ where
 
             // Cleanup the known_small_files
             if let Some(grace_period) = self.remove_after {
+                // A file can complete without another discovery pass when notify loses its last
+                // modification event, so each expired entry is fingerprinted again first: one that
+                // now fingerprints leaves the map and is discovered now rather than at the
+                // reconciliation backstop.
+                let mut completed_small_file = false;
+                for (_, removal_path) in known_small_files.expired(grace_period) {
+                    completed_small_file |= self
+                        .fingerprinter
+                        .fingerprint_or_emit_detailed(
+                            &removal_path,
+                            &mut known_small_files,
+                            &self.emitter,
+                            PrefixWanted::No,
+                        )
+                        .await
+                        .fingerprint()
+                        .is_some();
+                }
+                if completed_small_file {
+                    pending_notify_wakeup.mark_all();
+                    next_glob_time = time::Instant::now();
+                }
+
                 let mut set = JoinMap::new();
 
                 // Entries are keyed by canonical identity but unlinked by the path the
@@ -10962,6 +10985,86 @@ mod tests {
         assert!(
             fp_map.contains_key(&stale_key),
             "the refused watcher must be left where it was, not dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_small_file_is_revalidated_and_discovered_after_it_completes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"partial").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&path),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let checksum_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let emitter = ChecksumFailedCounter(Arc::clone(&checksum_failures));
+        let mut server =
+            test_file_server_with_emitter(paths_provider, directory.path().to_path_buf(), emitter);
+        server.remove_after = Some(Duration::from_millis(250));
+        server.glob_minimum_cooldown = Duration::from_secs(3600);
+        server.idle_timeout = None;
+
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (checkpoint_tx, checkpoint_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = Arc::new(std::sync::Mutex::new(Some((shutdown_tx, checkpoint_tx))));
+        let shutdown_on_line = Arc::clone(&shutdown);
+        let complete_path = path.clone();
+        let complete_and_fallback_shutdown = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while checksum_failures.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("initial short-file fingerprint should be observed");
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::write(&complete_path, b"now-valid\n").unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            if let Some((shutdown_tx, checkpoint_tx)) = shutdown.lock().unwrap().take() {
+                let _shutdown_result = shutdown_tx.send(());
+                let _checkpoint_result = checkpoint_tx.send(());
+            }
+        });
+
+        let checkpoint_dir = tempfile::tempdir().unwrap();
+        let sink = CollectSink(Arc::clone(&output)).with(move |batch: Vec<Line>| {
+            if batch.iter().any(|line| line.text == b"now-valid"[..])
+                && let Some((shutdown_tx, checkpoint_tx)) = shutdown_on_line.lock().unwrap().take()
+            {
+                let _shutdown_result = shutdown_tx.send(());
+                let _checkpoint_result = checkpoint_tx.send(());
+            }
+            futures::future::ready(Ok::<_, std::convert::Infallible>(batch))
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            server.run(
+                sink,
+                futures::FutureExt::map(shutdown_rx, |_| ()),
+                futures::FutureExt::map(checkpoint_rx, |_| ()),
+                Checkpointer::new(checkpoint_dir.path()),
+            ),
+        )
+        .await
+        .expect("file server should stop after the test shutdown")
+        .unwrap();
+        complete_and_fallback_shutdown.await.unwrap();
+
+        assert!(path.exists(), "a completed file must not be unlinked");
+        assert!(
+            output
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.text == b"now-valid"[..]),
+            "the completed file must be discovered and read without waiting for the backstop"
         );
     }
 
