@@ -77,6 +77,8 @@ struct GenerationCheckpoint {
     fingerprint: Option<FileFingerprint>,
     provisional_fingerprint: Option<FileFingerprint>,
     acknowledged: FilePosition,
+    /// Whether this generation acknowledged a record itself, unlike durability inherited on reset.
+    has_acknowledgement: bool,
     /// Whether this generation represents progress that should survive a restart.
     durable: bool,
     read_position: FilePosition,
@@ -116,6 +118,7 @@ impl CheckpointsView {
         let mut readers = self.readers.write().expect("reader checkpoints poisoned");
         if let Some(reader) = readers.get_mut(&generation) {
             reader.acknowledged = reader.acknowledged.max(position);
+            reader.has_acknowledgement = true;
             reader.durable = true;
             reader.modified = Utc::now();
         }
@@ -292,6 +295,7 @@ impl CheckpointsView {
                 fingerprint,
                 provisional_fingerprint: None,
                 acknowledged: position,
+                has_acknowledgement: false,
                 durable: durable || (durable_if_loaded && loaded_checkpoint),
                 read_position: position,
                 acknowledgement_target: position,
@@ -354,6 +358,7 @@ impl CheckpointsView {
                 fingerprint,
                 provisional_fingerprint: fingerprint.is_none().then_some(previous.fingerprint),
                 acknowledged: position,
+                has_acknowledgement: false,
                 durable: loaded_checkpoint
                     || (previous_durable
                         && fingerprint
@@ -383,13 +388,20 @@ impl CheckpointsView {
             return false;
         };
         let old = reader.fingerprint;
+        let provisional = reader.provisional_fingerprint;
         let binding_changed = old != Some(fingerprint) || reader.provisional_fingerprint.is_some();
-        self.loaded.remove(&fingerprint);
+        let loaded_checkpoint = self.loaded.remove(&fingerprint).is_some();
         if binding_changed {
             reader.fingerprint = Some(fingerprint);
             reader.provisional_fingerprint = None;
+            reader.durable = loaded_checkpoint
+                || reader.has_acknowledgement
+                || (reader.durable
+                    && (old == Some(fingerprint) || provisional == Some(fingerprint)));
             reader.modified = Utc::now();
             self.index_reader(generation, old, Some(fingerprint));
+        } else if loaded_checkpoint {
+            reader.durable = true;
         }
         true
     }
@@ -502,6 +514,7 @@ impl CheckpointsView {
                 fingerprint: Some(new_fingerprint),
                 provisional_fingerprint: None,
                 acknowledged: 0,
+                has_acknowledgement: false,
                 durable,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -543,6 +556,7 @@ impl CheckpointsView {
                 fingerprint: None,
                 provisional_fingerprint,
                 acknowledged: 0,
+                has_acknowledgement: false,
                 durable,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -592,6 +606,7 @@ impl CheckpointsView {
                 fingerprint,
                 provisional_fingerprint: None,
                 acknowledged: 0,
+                has_acknowledgement: false,
                 durable,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -964,6 +979,77 @@ mod test {
             .find(|checkpoint| checkpoint.fingerprint == key)
             .expect("the provisional generation must reserve the old fingerprint");
         assert_eq!(checkpoint.position, 0);
+    }
+
+    #[test]
+    fn inherited_reset_durability_stays_with_its_fingerprint() {
+        let old_key = FileFingerprint::FirstLinesChecksum(1);
+        let new_key = FileFingerprint::FirstLinesChecksum(2);
+        let persisted_position = |view: &CheckpointsView, key| {
+            let State::V1 { checkpoints } = view.get_state();
+            checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.fingerprint == key)
+                .map(|checkpoint| checkpoint.position)
+        };
+
+        let view = CheckpointsView::default();
+        let old = next_owner_generation();
+        let provisional = next_owner_generation();
+        view.register_reader_from_checkpoint(Some(old_key), old, 100);
+        assert!(
+            view.restart_reader_preserving_previous_checkpoint_without_fingerprint(
+                old,
+                provisional
+            )
+        );
+        assert!(view.bind_reader(provisional, new_key));
+        assert_eq!(persisted_position(&view, new_key), None);
+
+        let view = CheckpointsView::default();
+        let old = next_owner_generation();
+        let provisional = next_owner_generation();
+        view.register_reader_from_checkpoint(Some(old_key), old, 100);
+        assert!(
+            view.restart_reader_preserving_previous_checkpoint_without_fingerprint(
+                old,
+                provisional
+            )
+        );
+        view.acknowledge_reader(provisional, 10);
+        assert!(view.bind_reader(provisional, new_key));
+        assert_eq!(persisted_position(&view, new_key), Some(10));
+
+        let view = CheckpointsView::default();
+        let old = next_owner_generation();
+        let provisional = next_owner_generation();
+        view.register_reader_from_checkpoint(Some(old_key), old, 100);
+        assert!(
+            view.restart_reader_preserving_previous_checkpoint_without_fingerprint(
+                old,
+                provisional
+            )
+        );
+        assert!(view.bind_reader(provisional, old_key));
+        assert_eq!(persisted_position(&view, old_key), Some(0));
+
+        let view = CheckpointsView::default();
+        let old = next_owner_generation();
+        let provisional = next_owner_generation();
+        view.register_reader(Some(old_key), old, 0);
+        assert!(
+            view.restart_reader_preserving_previous_checkpoint_without_fingerprint(
+                old,
+                provisional
+            )
+        );
+        view.load(&Checkpoint {
+            fingerprint: new_key,
+            position: 30,
+            modified: Utc::now(),
+        });
+        assert!(view.bind_reader(provisional, new_key));
+        assert_eq!(persisted_position(&view, new_key), Some(0));
     }
 
     #[test]

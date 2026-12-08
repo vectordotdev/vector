@@ -9376,6 +9376,161 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "The test follows an incomplete gzip rewrite through a persisted restart."
+    )]
+    async fn an_unacknowledged_gzip_rewrite_is_read_after_checkpoint_restart() {
+        use async_compression::tokio::bufread::GzipEncoder;
+        use tokio::io::AsyncReadExt as _;
+
+        async fn encode(data: &[u8]) -> Vec<u8> {
+            let mut encoder = GzipEncoder::new(data);
+            let mut compressed = Vec::new();
+            encoder.read_to_end(&mut compressed).await.unwrap();
+            compressed
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log.gz");
+        std::fs::write(&path, b"old-header\nold-tail\n").unwrap();
+        let paths_provider = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&path),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 2,
+            },
+            1024,
+            true,
+        );
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let old_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original two-line file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            path.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let generation = watcher.generation();
+        let checkpointer = Checkpointer::new(checkpoint_directory.path());
+        let checkpoints = checkpointer.view();
+        checkpoints.register_reader(Some(old_key), generation, 0);
+        let mut delivered = Vec::new();
+        read_watcher_batch(&mut watcher, old_key, &mut delivered, usize::MAX, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(delivered.len(), 2);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            delivered.last().map(|line| line.end_offset),
+        );
+        for line in &delivered {
+            checkpoints.acknowledge_reader(line.generation, line.end_offset);
+        }
+        let mut readers = ReaderRegistry::from([(old_key, watcher)]);
+        checkpointer.write_checkpoints().await.unwrap();
+
+        std::fs::write(&path, encode(b"new-header\n").await).unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        let provisional = readers.get(&old_key).unwrap().generation();
+        assert!(checkpoints.reader_needs_fingerprint(provisional));
+
+        std::fs::write(&path, encode(b"new-header\nnew-tail\n").await).unwrap();
+        let new_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the completed gzip rewrite must fingerprint");
+        assert_ne!(new_key, old_key);
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        let rewritten = readers.get(&new_key).unwrap();
+        assert!(!checkpoints.reader_needs_fingerprint(rewritten.generation()));
+        checkpointer.write_checkpoints().await.unwrap();
+
+        let mut restored = Checkpointer::new(checkpoint_directory.path());
+        restored.read_checkpoints(None).await;
+        let restored_checkpoints = restored.view();
+        assert_eq!(restored_checkpoints.get_with_durability(new_key), None);
+        let paths_provider = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&path),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut restarted_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        restarted_server.ignore_checkpoints = false;
+        restarted_server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 2,
+            },
+            1024,
+            true,
+        );
+        let mut restarted_readers = ReaderRegistry::new();
+        restarted_server
+            .watch_new_file(
+                path,
+                new_key,
+                &mut restarted_readers,
+                &restored_checkpoints,
+                true,
+            )
+            .await;
+        let mut lines = Vec::new();
+        for (fingerprint, watcher) in restarted_readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, *fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            lines.extend(batch.into_iter().map(|line| line.text));
+        }
+        assert_eq!(
+            lines,
+            vec![
+                Bytes::from_static(b"new-header"),
+                Bytes::from_static(b"new-tail")
+            ],
+            "a reset gzip file must start at the beginning when no record was acknowledged"
+        );
+    }
+
+    #[tokio::test]
     async fn targeted_pass_does_not_restart_a_gzip_reader_on_a_size_comparison() {
         // Regression test for a bug found in review: the rewrite check compares the reader's
         // position with the file's on-disk size, but for a gzip watcher the position counts
