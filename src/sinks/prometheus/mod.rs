@@ -13,6 +13,13 @@ use vector_lib::configurable::configurable_component;
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "strategy")]
 #[configurable(metadata(docs::enum_tag_description = "The authentication strategy to use."))]
+#[cfg_attr(
+    not(feature = "aws-core"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "Only the OAuth 2.0 variant is large. Boxing it would complicate the config schema."
+    )
+)]
 pub enum PrometheusRemoteWriteAuth {
     /// HTTP Basic Authentication.
     Basic {
