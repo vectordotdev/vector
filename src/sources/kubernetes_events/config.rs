@@ -7,7 +7,7 @@ use vector_lib::{
     schema::{Definition, meaning},
 };
 use vrl::{
-    path::OwnedSegment,
+    path::{OwnedSegment, PathPrefix},
     value::{Kind, kind::Collection},
 };
 
@@ -306,8 +306,30 @@ pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
     )
 }
 
-fn is_object_field_target_path(path: &OwnedTargetPath) -> bool {
-    matches!(path.path.segments.first(), Some(OwnedSegment::Field(_)))
+const RESERVED_EVENT_FIELDS: [&str; 4] = [
+    "event",
+    "old_event",
+    "reporting_controller",
+    "reporting_instance",
+];
+const RESERVED_METADATA_FIELDS: [&str; 2] = ["vector", KubernetesEventsConfig::NAME];
+
+fn validate_log_schema_path(name: &str, path: &OwnedTargetPath) -> Result<(), String> {
+    let Some(OwnedSegment::Field(first)) = path.path.segments.first() else {
+        return Err(format!(
+            "invalid `{name}` target path `{path}`: must start with an object field"
+        ));
+    };
+
+    match path.prefix {
+        PathPrefix::Event if RESERVED_EVENT_FIELDS.contains(&first.as_str()) => Err(format!(
+            "invalid `{name}` target path `{path}`: conflicts with reserved `kubernetes_events` field `.{first}`"
+        )),
+        PathPrefix::Metadata if RESERVED_METADATA_FIELDS.contains(&first.as_str()) => Err(format!(
+            "invalid `{name}` target path `{path}`: conflicts with reserved metadata field `%{first}`"
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn validate_log_schema_paths(
@@ -320,11 +342,9 @@ pub(super) fn validate_log_schema_paths(
         ("log_schema.timestamp_key", timestamp_path),
     ] {
         if let Some(path) = path
-            && !is_object_field_target_path(path)
+            && let Err(error) = validate_log_schema_path(name, path)
         {
-            errors.push(format!(
-                "invalid `{name}` target path `{path}`: must start with an object field"
-            ));
+            errors.push(error);
         }
     }
 
@@ -349,12 +369,12 @@ fn schema_definition_for_paths(
     let mut definition =
         Definition::new_with_default_metadata(Kind::object(Collection::any()), namespaces);
     if let Some(message_path) = message_path
-        && is_object_field_target_path(message_path)
+        && validate_log_schema_path("log_schema.message_key", message_path).is_ok()
     {
         definition = definition.with_field(message_path, Kind::bytes(), Some(meaning::MESSAGE));
     }
     if let Some(timestamp_path) = timestamp_path
-        && is_object_field_target_path(timestamp_path)
+        && validate_log_schema_path("log_schema.timestamp_key", timestamp_path).is_ok()
     {
         definition =
             definition.with_field(timestamp_path, Kind::timestamp(), Some(meaning::TIMESTAMP));
@@ -489,5 +509,36 @@ mod tests {
         for valid in &valid_paths {
             assert_eq!(validate_log_schema_paths(Some(valid), Some(valid)), Ok(()));
         }
+    }
+
+    #[test]
+    fn rejects_log_schema_paths_overlapping_reserved_fields() {
+        let conflicting = [
+            OwnedTargetPath::event(owned_value_path!("event")),
+            OwnedTargetPath::event(owned_value_path!("event", "original")),
+            OwnedTargetPath::event(owned_value_path!("old_event", "note")),
+            OwnedTargetPath::event(owned_value_path!("reporting_controller")),
+            OwnedTargetPath::event(owned_value_path!("reporting_instance")),
+            OwnedTargetPath::metadata(owned_value_path!("vector", "source_type")),
+            OwnedTargetPath::metadata(owned_value_path!("kubernetes_events", "verb")),
+        ];
+
+        for path in &conflicting {
+            assert!(
+                validate_log_schema_paths(Some(path), None).is_err(),
+                "{path} should be rejected for message_key"
+            );
+            assert!(
+                validate_log_schema_paths(None, Some(path)).is_err(),
+                "{path} should be rejected for timestamp_key"
+            );
+        }
+
+        // Metadata paths named `event` do not collide with the `.event` payload field.
+        let metadata_event = OwnedTargetPath::metadata(owned_value_path!("event", "original"));
+        assert_eq!(
+            validate_log_schema_paths(Some(&metadata_event), None),
+            Ok(())
+        );
     }
 }
