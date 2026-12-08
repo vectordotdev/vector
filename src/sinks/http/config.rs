@@ -488,7 +488,8 @@ impl HttpSinkConfig {
                 transformer.clone(),
                 payload_prefix.clone(),
                 payload_suffix.clone(),
-            ),
+            )
+            .with_native_otlp_log_grouping(component_name == "opentelemetry"),
             compression: self.compression,
         };
 

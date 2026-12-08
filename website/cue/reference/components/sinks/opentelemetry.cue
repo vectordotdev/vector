@@ -107,9 +107,10 @@ components: sinks: opentelemetry: {
 				- A `bytesValue` body or attribute that is valid UTF-8 is sent as a `stringValue`.
 				- A record without `timeUnixNano` is sent with `timeUnixNano` set to the observed
 				  time, because the source uses the observed time as the event timestamp.
-				- Each log record is sent in its own `resourceLogs` and `scopeLogs` entry. Records
-				  that had the same resource and scope in the original request are not grouped again,
-				  so the resource and scope are repeated for each record and the request is larger.
+				- For OTLP/HTTP with the default bytes framing, adjacent native logs in the same
+				  request share a `resourceLogs` entry when their resources match. Within that
+				  resource, adjacent records with matching instrumentation scopes share a
+				  `scopeLogs` entry. This preserves record order and reduces repeated metadata.
 
 				To send OTLP logs from the source exactly as received, with the original grouping, use
 				`use_otlp_decoding` on the source. With this option, the events have the OTLP structure
