@@ -2920,14 +2920,19 @@ where
             // like FSEvents reports a symlinked include's canonical target, and `KnownSmallFiles`
             // takes its first spelling as the one `remove_after` may unlink -- so passing the event
             // path here would let it delete the target, outside the include and possibly shared.
-            // Only for a tracked file: an untracked path has no configured spelling to prefer, and
-            // the glob pass records it under one when it runs.
+            // For an untracked path, use whichever event spelling the include rules accepted.
             let configured_watcher = tracked_key.and_then(|key| fp_map.get(&key));
             let configured_spelling = configured_watcher.map(|watcher| watcher.path.clone());
             let removal_authorized =
                 configured_watcher.is_none_or(FileWatcher::removal_is_authorized);
             // Outside-glob identity recovery permits reading, but never remove_after ownership.
-            let fingerprint_path = configured_spelling.as_deref().unwrap_or(path);
+            let fingerprint_path = configured_spelling.as_deref().unwrap_or_else(|| {
+                if self.paths_provider.is_included(path) == Some(true) {
+                    path
+                } else {
+                    canonical_event_path.unwrap_or(path)
+                }
+            });
             let mut ignored_small_files = file_source_common::KnownSmallFiles::default();
             let fingerprint_small_files = if removal_authorized {
                 &mut *known_small_files
@@ -10985,6 +10990,43 @@ mod tests {
         assert!(
             fp_map.contains_key(&stale_key),
             "the refused watcher must be left where it was, not dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn targeted_untracked_alias_uses_the_included_spelling_for_remove_after() {
+        let directory = tempfile::tempdir().unwrap();
+        let included = directory.path().join("app.log");
+        let alias = directory.path().join("alias.log");
+        std::fs::write(&included, b"partial").unwrap();
+        std::os::unix::fs::symlink(&included, &alias).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&included),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut file_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let mut fp_map = ReaderRegistry::new();
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+
+        file_server
+            .discover_changed_paths(
+                &HashSet::from([alias.clone()]),
+                &mut fp_map,
+                &mut known_small_files,
+                &CheckpointsView::default(),
+            )
+            .await;
+
+        let identity = included.canonicalize().unwrap();
+        assert_eq!(
+            known_small_files.removal_path(&identity),
+            Some(included.as_path()),
+            "remove_after must use the included target spelling, not its unconfigured alias"
         );
     }
 
