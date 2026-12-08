@@ -135,11 +135,12 @@ impl Deduper {
         result
     }
 
-    /// Returns when the oldest retained entry expires, or `None` if the cache is empty.
+    /// Returns when the oldest retained entry expires, or `None` if the cache is empty or the
+    /// retention deadline cannot be represented as an [`Instant`].
     pub(super) fn next_expiration(&self) -> Option<Instant> {
         self.entries
             .peek_lru()
-            .map(|(_, entry)| entry.last_seen + self.retention)
+            .and_then(|(_, entry)| entry.last_seen.checked_add(self.retention))
     }
 
     pub(super) fn prune(&mut self) {
@@ -550,6 +551,17 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         deduper.prune();
         assert_eq!(deduper.len(), 0);
+        assert_eq!(deduper.next_expiration(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_expiration_returns_none_for_unrepresentable_retention() {
+        let mut deduper = Deduper::new(Duration::from_secs(u64::MAX), NonZeroUsize::MAX);
+        deduper.commit(PendingDedupeRecord {
+            uid: "uid".to_string(),
+            resource_version: "1".to_string(),
+            event: None,
+        });
         assert_eq!(deduper.next_expiration(), None);
     }
 }
