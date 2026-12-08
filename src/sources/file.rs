@@ -702,6 +702,8 @@ pub fn file_source(
             while let Some((status, entry)) = ack_stream.next().await {
                 if status == BatchStatus::Delivered {
                     checkpoints.acknowledge_reader(entry.generation, entry.offset);
+                } else {
+                    checkpoints.finalize_reader(entry.generation, entry.offset);
                 }
             }
             send_shutdown.send(())

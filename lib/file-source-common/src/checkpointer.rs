@@ -79,6 +79,8 @@ struct GenerationCheckpoint {
     acknowledged: FilePosition,
     /// Whether this generation acknowledged a record itself, unlike durability inherited on reset.
     has_acknowledgement: bool,
+    /// End of the last record with a terminal status, delivered or not; only gates expiry.
+    finalized: FilePosition,
     /// Whether this generation represents progress that should survive a restart.
     durable: bool,
     read_position: FilePosition,
@@ -119,8 +121,25 @@ impl CheckpointsView {
         if let Some(reader) = readers.get_mut(&generation) {
             reader.acknowledged = reader.acknowledged.max(position);
             reader.has_acknowledgement = true;
+            reader.finalized = reader.finalized.max(position);
             reader.durable = true;
             reader.modified = Utc::now();
+        }
+    }
+
+    /// Mark a terminal non-delivered record without advancing the persisted offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn finalize_reader(&self, generation: OwnerGeneration, position: FilePosition) {
+        if let Some(reader) = self
+            .readers
+            .write()
+            .expect("reader checkpoints poisoned")
+            .get_mut(&generation)
+        {
+            reader.finalized = reader.finalized.max(position);
         }
     }
 
@@ -296,6 +315,7 @@ impl CheckpointsView {
                 provisional_fingerprint: None,
                 acknowledged: position,
                 has_acknowledgement: false,
+                finalized: position,
                 durable: durable || (durable_if_loaded && loaded_checkpoint),
                 read_position: position,
                 acknowledgement_target: position,
@@ -359,6 +379,7 @@ impl CheckpointsView {
                 provisional_fingerprint: fingerprint.is_none().then_some(previous.fingerprint),
                 acknowledged: position,
                 has_acknowledgement: false,
+                finalized: position,
                 durable: loaded_checkpoint
                     || (previous_durable
                         && fingerprint
@@ -515,6 +536,7 @@ impl CheckpointsView {
                 provisional_fingerprint: None,
                 acknowledged: 0,
                 has_acknowledgement: false,
+                finalized: 0,
                 durable,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -557,6 +579,7 @@ impl CheckpointsView {
                 provisional_fingerprint,
                 acknowledged: 0,
                 has_acknowledgement: false,
+                finalized: 0,
                 durable,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -607,6 +630,7 @@ impl CheckpointsView {
                 provisional_fingerprint: None,
                 acknowledged: 0,
                 has_acknowledgement: false,
+                finalized: 0,
                 durable,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -633,7 +657,7 @@ impl CheckpointsView {
             .write()
             .expect("reader checkpoints poisoned")
             .retain(|generation, reader| {
-                let keep = reader.acknowledged < reader.acknowledgement_target
+                let keep = reader.finalized < reader.acknowledgement_target
                     || reader
                         .completed_at
                         .is_none_or(|completed| now - completed < EXPIRATION_GRACE_DURATION);
@@ -1386,6 +1410,24 @@ mod test {
         view.acknowledge_reader(generation, 10);
         view.remove_expired_before(after_expiry);
         assert_eq!(view.get(key), None);
+    }
+
+    #[test]
+    fn rejected_tail_expires_without_advancing_the_checkpoint() {
+        let view = CheckpointsView::default();
+        let key = FileFingerprint::FirstLinesChecksum(1);
+        let generation = next_owner_generation();
+        view.register_reader(Some(key), generation, 0);
+        view.record_read(generation, 10, Some(10));
+        view.acknowledge_reader(generation, 10);
+        view.record_read(generation, 20, Some(20));
+        view.finish_reader(generation, 20);
+        view.finalize_reader(generation, 20);
+
+        let State::V1 { checkpoints } = view.get_state();
+        assert_eq!(checkpoints.first().unwrap().position, 10);
+        view.remove_expired_before(Utc::now() + Duration::hours(1));
+        assert!(!view.readers.read().unwrap().contains_key(&generation));
     }
 
     #[test]
