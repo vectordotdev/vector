@@ -256,6 +256,8 @@ pub struct FileWatcher {
     /// include patterns. Such a watcher must continue to be polled there after rotation, even
     /// though the normal glob pass will keep marking it unfindable.
     path_outside_glob: bool,
+    /// Whether rename tracking has moved this reader's inode to another path.
+    path_was_relocated: bool,
     rename_recovery_deferred: bool,
     state: WatcherState,
     file_position: FilePosition,
@@ -343,6 +345,7 @@ struct ActivePathReconciliation<'a> {
 struct ActivePathSnapshot {
     path: PathBuf,
     canonical_path: Option<PathBuf>,
+    path_was_relocated: bool,
     file_position: FilePosition,
     reader_restarted: bool,
     gzip_read_skipped: bool,
@@ -371,6 +374,7 @@ impl<'a> ActivePathReconciliation<'a> {
             snapshot: Some(ActivePathSnapshot {
                 path: watcher.path.clone(),
                 canonical_path: watcher.canonical_path.clone(),
+                path_was_relocated: watcher.path_was_relocated,
                 file_position: watcher.file_position,
                 reader_restarted: watcher.reader_restarted,
                 gzip_read_skipped: watcher.gzip_read_skipped,
@@ -415,6 +419,7 @@ impl Drop for ActivePathReconciliation<'_> {
         let watcher = &mut *self.watcher;
         watcher.path = snapshot.path;
         watcher.canonical_path = snapshot.canonical_path;
+        watcher.path_was_relocated = snapshot.path_was_relocated;
         watcher.file_position = snapshot.file_position;
         watcher.reader_restarted = snapshot.reader_restarted;
         watcher.gzip_read_skipped = snapshot.gzip_read_skipped;
@@ -543,6 +548,7 @@ impl FileWatcher {
                         canonical_path,
                         findable: true,
                         path_outside_glob: false,
+                        path_was_relocated: false,
                         state: WatcherState::Idle {
                             last_known_size: Some(probe_size),
                             last_known_mtime: probe_mtime,
@@ -668,6 +674,7 @@ impl FileWatcher {
             canonical_path,
             findable: true,
             path_outside_glob: false,
+            path_was_relocated: false,
             state: WatcherState::Active {
                 reader,
                 reached_eof: false,
@@ -918,11 +925,13 @@ impl FileWatcher {
         same_identity: bool,
     ) -> io::Result<Option<FileUnwatchInfo>> {
         let was_idle = self.is_idle();
+        let path_changed = self.path != path;
 
         let file_handle = open_regular_file(&path).await?;
 
         let file_info = file_handle.file_info().await?;
         let new_identity = (file_info.portable_dev(), file_info.portable_ino());
+        let same_tracked_inode = Some(new_identity) == self.identity;
         if same_identity && Some(new_identity) != self.identity {
             return Err(io::Error::other(
                 "file identity changed during rename discovery",
@@ -983,6 +992,7 @@ impl FileWatcher {
             // and go straight back to `Idle` under the new path. `deactivate`
             // stats `self.path`, so update it first.
             drop(file_handle);
+            self.path_was_relocated |= path_changed;
             self.path = path;
             self.canonical_path = canonical_path;
             if self.is_gzip {
@@ -1004,6 +1014,7 @@ impl FileWatcher {
             self.gzip_raw_metadata =
                 raw_metadata.map(|metadata| (metadata.len(), metadata.modified().ok()));
         }
+        self.path_was_relocated = same_tracked_inode && (self.path_was_relocated || path_changed);
         self.path = path;
         self.canonical_path = canonical_path;
         Ok(unwatched)
@@ -1410,6 +1421,10 @@ impl FileWatcher {
         self.identity
     }
 
+    pub(crate) fn path_was_relocated(&self) -> bool {
+        self.path_was_relocated
+    }
+
     /// Take a fresh generation, retiring the one lines already in flight were stamped with.
     ///
     /// Called wherever the reader is repositioned onto different content -- a rekey onto a new
@@ -1638,9 +1653,13 @@ impl FileWatcher {
             return Ok(());
         }
 
+        let path_changed = self.path != path;
         let previous_path = std::mem::replace(&mut self.path, path);
         match self.reactivate_with_identity(Some(identity)).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.path_was_relocated |= path_changed;
+                Ok(())
+            }
             Err(error) => {
                 self.path = previous_path;
                 Err(error)

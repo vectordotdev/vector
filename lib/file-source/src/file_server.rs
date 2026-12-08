@@ -2034,10 +2034,6 @@ where
         } else {
             PrefixWanted::No
         };
-        let discovery_start_paths = fp_map
-            .all_values()
-            .map(|watcher| (watcher.generation(), watcher.path.clone()))
-            .collect::<HashMap<_, _>>();
         let mut matched_file_symlink_targets = HashSet::new();
         let mut unresolved_matched_file_symlinks = false;
         let mut retired_identity_index = RetiredIdentityIndex::default();
@@ -2197,10 +2193,8 @@ where
                 && let Some(old_key) = existing_key
             {
                 let watcher = fp_map.get_mut(&old_key).expect("indexed path exists");
-                let reader_path_is_unrelocated =
-                    discovery_start_paths.get(&watcher.generation()) == Some(&watcher.path);
                 let original_inode_still_at_reader_path = watcher.path != path
-                    && reader_path_is_unrelocated
+                    && !watcher.path_was_relocated()
                     && watcher
                         .candidate_has_tracked_identity(watcher.path.clone())
                         .await;
@@ -8219,6 +8213,112 @@ mod tests {
             "the same-fingerprint replacement must emit from its first record"
         );
         assert!(lines.iter().any(|line| line.text == b"archive-tail"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_relocated_reader_does_not_copy_handoff_on_a_later_discovery_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&current, b"header\narchive-tail").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[archive.clone(), current.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut known_small_files = file_source_common::KnownSmallFiles::default();
+        let file_id = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut known_small_files, &NoopEmitter)
+            .await
+            .expect("the original file must fingerprint");
+        let mut watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let generation = watcher.generation();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(file_id), generation, 0);
+        let mut first_batch = Vec::new();
+        read_watcher_batch(&mut watcher, file_id, &mut first_batch, usize::MAX, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first_batch.len(), 1);
+        checkpoints.record_read(
+            generation,
+            watcher.get_file_position(),
+            first_batch.last().map(|line| line.end_offset),
+        );
+        checkpoints.acknowledge_reader(generation, first_batch[0].end_offset);
+        let mut readers = ReaderRegistry::from([(file_id, watcher)]);
+
+        std::fs::rename(&current, &archive).unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        assert_eq!(readers.get(&file_id).unwrap().path, archive);
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&archive)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"\n"))
+            .unwrap();
+        std::fs::write(&current, b"header\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&current)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let mut current_lines = Vec::new();
+        let mut archive_lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            for line in batch {
+                if Path::new(&line.filename) == current {
+                    current_lines.push(line.text);
+                } else if Path::new(&line.filename) == archive {
+                    archive_lines.push(line.text);
+                }
+            }
+        }
+
+        assert_eq!(current_lines, vec![Bytes::from_static(b"header")]);
+        assert_eq!(archive_lines, vec![Bytes::from_static(b"archive-tail")]);
     }
 
     #[allow(
