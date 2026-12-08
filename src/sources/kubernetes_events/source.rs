@@ -197,13 +197,6 @@ impl SourceConfig for KubernetesEventsConfig {
         )))
     }
 
-    fn validate_structure(&self) -> Result<(), Vec<String>> {
-        config::validate_log_schema_paths(
-            log_schema().message_key_target_path(),
-            log_schema().timestamp_key_target_path(),
-        )
-    }
-
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         let log_namespace = global_log_namespace.merge(self.log_namespace);
         vec![SourceOutput::new_maybe_logs(
@@ -219,12 +212,6 @@ impl SourceConfig for KubernetesEventsConfig {
 
 impl KubernetesEventsSource {
     fn new(client: Client, config: &KubernetesEventsConfig) -> crate::Result<Self> {
-        if let Err(errors) = config::validate_log_schema_paths(
-            log_schema().message_key_target_path(),
-            log_schema().timestamp_key_target_path(),
-        ) {
-            return Err(errors.join("; ").into());
-        }
         if config.deduplication.retention_seconds == 0 {
             return Err("deduplication.retention_seconds must be greater than 0".into());
         }
@@ -732,36 +719,69 @@ fn build_log(
     previous: Option<&KubeEvent>,
     log_namespace: LogNamespace,
 ) -> Option<LogEvent> {
-    let mut log = LogEvent::default();
-    if let Some(message_path) = log_schema().message_key_target_path() {
-        log.try_insert(message_path, event.note.as_deref().unwrap_or_default());
-    }
-    if let Some(timestamp_path) = log_schema().timestamp_key_target_path() {
-        log.try_insert(timestamp_path, timestamp);
-    }
-
-    insert_kubernetes_events_metadata(log_namespace, &mut log, metadata);
-    if let Some(controller) = &event.reporting_controller {
-        log.insert(event_path!("reporting_controller"), controller.clone());
-    }
-    if let Some(instance) = &event.reporting_instance {
-        log.insert(event_path!("reporting_instance"), instance.clone());
-    }
-
-    match serde_json::to_value(event) {
-        Ok(value) => {
-            log.insert(event_path!("event"), value);
-        }
+    let event_value = match serde_json::to_value(event) {
+        Ok(value) => value,
         Err(error) => {
             emit(KubernetesEventsSerializationError { error });
             return None;
         }
+    };
+
+    let mut log = match log_namespace {
+        LogNamespace::Vector => LogEvent::from(vrl::value::Value::from(event_value)),
+        LogNamespace::Legacy => {
+            let mut log = LogEvent::default();
+            log.insert(event_path!("event"), event_value);
+            log
+        }
+    };
+
+    log_namespace.insert_source_metadata(
+        KubernetesEventsConfig::NAME,
+        &mut log,
+        log_schema().message_key().map(LegacyKey::Overwrite),
+        path!("message"),
+        event.note.as_deref().unwrap_or_default(),
+    );
+    log_namespace.insert_source_metadata(
+        KubernetesEventsConfig::NAME,
+        &mut log,
+        log_schema().timestamp_key().map(LegacyKey::Overwrite),
+        path!("timestamp"),
+        timestamp,
+    );
+
+    insert_kubernetes_events_metadata(log_namespace, &mut log, metadata);
+
+    if let Some(controller) = &event.reporting_controller {
+        log_namespace.insert_source_metadata(
+            KubernetesEventsConfig::NAME,
+            &mut log,
+            Some(LegacyKey::Overwrite(path!("reporting_controller"))),
+            path!("reporting_controller"),
+            controller.clone(),
+        );
+    }
+    if let Some(instance) = &event.reporting_instance {
+        log_namespace.insert_source_metadata(
+            KubernetesEventsConfig::NAME,
+            &mut log,
+            Some(LegacyKey::Overwrite(path!("reporting_instance"))),
+            path!("reporting_instance"),
+            instance.clone(),
+        );
     }
 
     if let Some(previous) = previous {
         match serde_json::to_value(previous) {
             Ok(value) => {
-                log.insert(event_path!("old_event"), value);
+                log_namespace.insert_source_metadata(
+                    KubernetesEventsConfig::NAME,
+                    &mut log,
+                    Some(LegacyKey::Overwrite(path!("old_event"))),
+                    path!("old_event"),
+                    value,
+                );
             }
             Err(error) => emit(KubernetesEventsSerializationError { error }),
         }
@@ -1361,6 +1381,7 @@ mod tests {
         let ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
         let mut event = make_event("uid", "1", ts);
         event.note = None;
+        event.reporting_controller = Some("kubelet".to_string());
         let metadata = KubernetesEventMetadata {
             verb: "ADDED",
             uid: "uid",
@@ -1370,18 +1391,49 @@ mod tests {
             received_at: ts,
         };
 
-        for log_namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
-            let log = build_log(&event, &metadata, ts, None, log_namespace)
-                .expect("event should serialize");
-            let message_path = log_schema()
-                .message_key_target_path()
-                .expect("default log schema has message key");
-            assert_eq!(
-                log.get(message_path),
-                Some(&value!("")),
-                "{log_namespace:?}"
-            );
-        }
+        let legacy = build_log(&event, &metadata, ts, None, LogNamespace::Legacy)
+            .expect("event should serialize");
+        let message_path = log_schema()
+            .message_key_target_path()
+            .expect("default log schema has message key");
+        assert_eq!(legacy.get(message_path), Some(&value!("")));
+        assert_eq!(
+            legacy.value().get(path!("event", "metadata", "uid")),
+            Some(&value!("uid"))
+        );
+        assert_eq!(
+            legacy.value().get(path!("reporting_controller")),
+            Some(&value!("kubelet"))
+        );
+
+        let vector = build_log(&event, &metadata, ts, None, LogNamespace::Vector)
+            .expect("event should serialize");
+        assert_eq!(
+            vector
+                .metadata()
+                .value()
+                .get(path!(KubernetesEventsConfig::NAME, "message")),
+            Some(&value!(""))
+        );
+        assert_eq!(
+            vector
+                .metadata()
+                .value()
+                .get(path!(KubernetesEventsConfig::NAME, "timestamp")),
+            Some(&value!(ts))
+        );
+        assert_eq!(
+            vector
+                .metadata()
+                .value()
+                .get(path!(KubernetesEventsConfig::NAME, "reporting_controller")),
+            Some(&value!("kubelet"))
+        );
+        assert_eq!(
+            vector.value().get(path!("metadata", "uid")),
+            Some(&value!("uid"))
+        );
+        assert!(vector.value().get(path!("event")).is_none());
     }
 
     fn failing_lease_coordinator(

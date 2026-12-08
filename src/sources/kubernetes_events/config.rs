@@ -1,15 +1,12 @@
-use std::{collections::BTreeSet, num::NonZeroUsize, path::PathBuf};
+use std::{num::NonZeroUsize, path::PathBuf};
 
 use vector_lib::{
     config::{LegacyKey, LogNamespace, log_schema},
     configurable::configurable_component,
-    lookup::{OwnedTargetPath, owned_value_path},
+    lookup::owned_value_path,
     schema::{Definition, meaning},
 };
-use vrl::{
-    path::{OwnedSegment, PathPrefix},
-    value::{Kind, kind::Collection},
-};
+use vrl::value::{Kind, kind::Collection};
 
 pub(super) const DEFAULT_MAX_EVENT_AGE_SECS: u64 = 3600;
 pub(super) const DEFAULT_DEDUPE_RETENTION_SECS: u64 = 3600;
@@ -299,88 +296,28 @@ const fn default_retry_period_seconds() -> u64 {
 }
 
 pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
-    schema_definition_for_paths(
-        log_namespace,
-        log_schema().message_key_target_path(),
-        log_schema().timestamp_key_target_path(),
-    )
-}
-
-const RESERVED_EVENT_FIELDS: [&str; 4] = [
-    "event",
-    "old_event",
-    "reporting_controller",
-    "reporting_instance",
-];
-const RESERVED_METADATA_FIELDS: [&str; 2] = ["vector", KubernetesEventsConfig::NAME];
-
-fn validate_log_schema_path(name: &str, path: &OwnedTargetPath) -> Result<(), String> {
-    let Some(OwnedSegment::Field(first)) = path.path.segments.first() else {
-        return Err(format!(
-            "invalid `{name}` target path `{path}`: must start with an object field"
-        ));
-    };
-
-    match path.prefix {
-        PathPrefix::Event if RESERVED_EVENT_FIELDS.contains(&first.as_str()) => Err(format!(
-            "invalid `{name}` target path `{path}`: conflicts with reserved `kubernetes_events` field `.{first}`"
-        )),
-        PathPrefix::Metadata if RESERVED_METADATA_FIELDS.contains(&first.as_str()) => Err(format!(
-            "invalid `{name}` target path `{path}`: conflicts with reserved metadata field `%{first}`"
-        )),
-        _ => Ok(()),
-    }
-}
-
-pub(super) fn validate_log_schema_paths(
-    message_path: Option<&OwnedTargetPath>,
-    timestamp_path: Option<&OwnedTargetPath>,
-) -> Result<(), Vec<String>> {
-    let mut errors = Vec::new();
-    for (name, path) in [
-        ("log_schema.message_key", message_path),
-        ("log_schema.timestamp_key", timestamp_path),
-    ] {
-        if let Some(path) = path
-            && let Err(error) = validate_log_schema_path(name, path)
-        {
-            errors.push(error);
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
-}
-
-fn schema_definition_for_paths(
-    log_namespace: LogNamespace,
-    message_path: Option<&OwnedTargetPath>,
-    timestamp_path: Option<&OwnedTargetPath>,
-) -> Definition {
-    let mut namespaces = BTreeSet::new();
-    namespaces.insert(log_namespace);
-
-    // The log always carries the Kubernetes note as the message (empty string when absent) and
-    // the event time as the timestamp, at the global log schema paths, regardless of the log
-    // namespace.
-    let mut definition =
-        Definition::new_with_default_metadata(Kind::object(Collection::any()), namespaces);
-    if let Some(message_path) = message_path
-        && validate_log_schema_path("log_schema.message_key", message_path).is_ok()
-    {
-        definition = definition.with_field(message_path, Kind::bytes(), Some(meaning::MESSAGE));
-    }
-    if let Some(timestamp_path) = timestamp_path
-        && validate_log_schema_path("log_schema.timestamp_key", timestamp_path).is_ok()
-    {
-        definition =
-            definition.with_field(timestamp_path, Kind::timestamp(), Some(meaning::TIMESTAMP));
-    }
-    definition
+    Definition::new_with_default_metadata(Kind::object(Collection::any()), [log_namespace])
         .with_standard_vector_source_metadata()
+        .with_source_metadata(
+            KubernetesEventsConfig::NAME,
+            log_schema()
+                .message_key()
+                .cloned()
+                .map(LegacyKey::Overwrite),
+            &owned_value_path!("message"),
+            Kind::bytes(),
+            Some(meaning::MESSAGE),
+        )
+        .with_source_metadata(
+            KubernetesEventsConfig::NAME,
+            log_schema()
+                .timestamp_key()
+                .cloned()
+                .map(LegacyKey::Overwrite),
+            &owned_value_path!("timestamp"),
+            Kind::timestamp(),
+            Some(meaning::TIMESTAMP),
+        )
         .with_source_metadata(
             KubernetesEventsConfig::NAME,
             Some(LegacyKey::InsertIfEmpty(owned_value_path!("namespace"))),
@@ -416,30 +353,66 @@ fn schema_definition_for_paths(
             Kind::bytes().or_undefined(),
             Some("event_type"),
         )
+        .with_source_metadata(
+            KubernetesEventsConfig::NAME,
+            Some(LegacyKey::Overwrite(owned_value_path!(
+                "reporting_controller"
+            ))),
+            &owned_value_path!("reporting_controller"),
+            Kind::bytes().or_undefined(),
+            None,
+        )
+        .with_source_metadata(
+            KubernetesEventsConfig::NAME,
+            Some(LegacyKey::Overwrite(owned_value_path!(
+                "reporting_instance"
+            ))),
+            &owned_value_path!("reporting_instance"),
+            Kind::bytes().or_undefined(),
+            None,
+        )
+        .with_source_metadata(
+            KubernetesEventsConfig::NAME,
+            Some(LegacyKey::Overwrite(owned_value_path!("old_event"))),
+            &owned_value_path!("old_event"),
+            Kind::object(Collection::any()).or_undefined(),
+            None,
+        )
 }
 
 #[cfg(test)]
 mod tests {
-    use vector_lib::schema::Requirement;
+    use vector_lib::{lookup::OwnedTargetPath, schema::Requirement};
 
     use super::*;
 
     #[test]
     fn schema_registers_message_and_timestamp_meanings() {
-        for log_namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
-            let definition = schema_definition(log_namespace);
+        let legacy = schema_definition(LogNamespace::Legacy);
+        assert_eq!(
+            legacy.meaning_path(meaning::MESSAGE),
+            log_schema().message_key_target_path()
+        );
+        assert_eq!(
+            legacy.meaning_path(meaning::TIMESTAMP),
+            log_schema().timestamp_key_target_path()
+        );
 
-            assert_eq!(
-                definition.meaning_path(meaning::MESSAGE),
-                log_schema().message_key_target_path(),
-                "{log_namespace:?}"
-            );
-            assert_eq!(
-                definition.meaning_path(meaning::TIMESTAMP),
-                log_schema().timestamp_key_target_path(),
-                "{log_namespace:?}"
-            );
-        }
+        let vector = schema_definition(LogNamespace::Vector);
+        assert_eq!(
+            vector.meaning_path(meaning::MESSAGE),
+            Some(&OwnedTargetPath::metadata(owned_value_path!(
+                KubernetesEventsConfig::NAME,
+                "message"
+            )))
+        );
+        assert_eq!(
+            vector.meaning_path(meaning::TIMESTAMP),
+            Some(&OwnedTargetPath::metadata(owned_value_path!(
+                KubernetesEventsConfig::NAME,
+                "timestamp"
+            )))
+        );
     }
 
     #[test]
@@ -453,92 +426,5 @@ mod tests {
 
         let required_bytes = Requirement::empty().required_meaning(meaning::MESSAGE, Kind::bytes());
         assert_eq!(required_bytes.validate(&definition, true), Ok(()));
-    }
-
-    #[test]
-    fn schema_registers_metadata_target_paths_with_prefix() {
-        let message_path = OwnedTargetPath::metadata(owned_value_path!("note"));
-        let timestamp_path = OwnedTargetPath::metadata(owned_value_path!("occurred_at"));
-        let definition = schema_definition_for_paths(
-            LogNamespace::Vector,
-            Some(&message_path),
-            Some(&timestamp_path),
-        );
-
-        assert_eq!(
-            definition.meaning_path(meaning::MESSAGE),
-            Some(&message_path)
-        );
-        assert_eq!(
-            definition.meaning_path(meaning::TIMESTAMP),
-            Some(&timestamp_path)
-        );
-
-        let requirement = Requirement::empty()
-            .required_meaning(meaning::MESSAGE, Kind::bytes())
-            .required_meaning(meaning::TIMESTAMP, Kind::timestamp());
-        assert_eq!(requirement.validate(&definition, true), Ok(()));
-    }
-
-    #[test]
-    fn rejects_root_and_index_first_log_schema_paths_without_panicking() {
-        let invalid_paths = [
-            OwnedTargetPath::event_root(),
-            OwnedTargetPath::metadata_root(),
-            OwnedTargetPath::event(owned_value_path!(0)),
-            OwnedTargetPath::metadata(owned_value_path!(0)),
-        ];
-
-        for invalid in &invalid_paths {
-            assert!(validate_log_schema_paths(Some(invalid), None).is_err());
-            assert!(validate_log_schema_paths(None, Some(invalid)).is_err());
-
-            // outputs() runs during config validation even after validate_structure() reports
-            // errors, so schema construction must not panic on invalid paths.
-            for log_namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
-                let _ = schema_definition_for_paths(log_namespace, Some(invalid), None);
-                let _ = schema_definition_for_paths(log_namespace, None, Some(invalid));
-            }
-        }
-
-        let valid_paths = [
-            OwnedTargetPath::event(owned_value_path!("message")),
-            OwnedTargetPath::metadata(owned_value_path!("note")),
-            OwnedTargetPath::metadata(owned_value_path!("nested", 0)),
-        ];
-        for valid in &valid_paths {
-            assert_eq!(validate_log_schema_paths(Some(valid), Some(valid)), Ok(()));
-        }
-    }
-
-    #[test]
-    fn rejects_log_schema_paths_overlapping_reserved_fields() {
-        let conflicting = [
-            OwnedTargetPath::event(owned_value_path!("event")),
-            OwnedTargetPath::event(owned_value_path!("event", "original")),
-            OwnedTargetPath::event(owned_value_path!("old_event", "note")),
-            OwnedTargetPath::event(owned_value_path!("reporting_controller")),
-            OwnedTargetPath::event(owned_value_path!("reporting_instance")),
-            OwnedTargetPath::metadata(owned_value_path!("vector", "source_type")),
-            OwnedTargetPath::metadata(owned_value_path!("kubernetes_events", "verb")),
-        ];
-
-        for path in &conflicting {
-            assert!(
-                validate_log_schema_paths(Some(path), None).is_err(),
-                "{path} should be rejected for message_key"
-            );
-            assert!(
-                validate_log_schema_paths(None, Some(path)).is_err(),
-                "{path} should be rejected for timestamp_key"
-            );
-        }
-
-        // Metadata paths named `event` do not collide with the `.event` payload field.
-        let metadata_event = OwnedTargetPath::metadata(owned_value_path!("event", "original"));
-        assert_eq!(
-            validate_log_schema_paths(Some(&metadata_event), None),
-            Ok(())
-        );
     }
 }
