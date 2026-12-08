@@ -108,6 +108,40 @@ struct GenerationCheckpoint {
     modified: DateTime<Utc>,
 }
 
+/// Generations whose progress a newly watched file may resume from. A reader superseded by its
+/// copy only counts once no other live generation holds the fingerprint.
+fn runtime_readers_for<'a>(
+    fng: FileFingerprint,
+    readers: &'a HashMap<OwnerGeneration, GenerationCheckpoint>,
+    index: &'a HashMap<FileFingerprint, HashSet<OwnerGeneration>>,
+) -> impl Iterator<Item = &'a GenerationCheckpoint> {
+    let has_live_reader = index
+        .get(&fng)
+        .into_iter()
+        .flatten()
+        .filter_map(|generation| readers.get(generation))
+        .any(|reader| !reader.superseded_by_copy);
+
+    index
+        .get(&fng)
+        .into_iter()
+        .flatten()
+        .filter_map(|generation| readers.get(generation))
+        .filter(move |reader| !has_live_reader || !reader.superseded_by_copy)
+}
+
+/// A superseded reader's read position can end inside a record; resume at its emitted boundary.
+fn runtime_position(reader: &GenerationCheckpoint) -> FilePosition {
+    if reader.superseded_by_copy {
+        reader
+            .read_position
+            .min(reader.acknowledgement_target)
+            .max(reader.acknowledged)
+    } else {
+        reader.read_position.max(reader.acknowledged)
+    }
+}
+
 /// Hands out the generation numbers. Process-wide, so two watchers never share one.
 static NEXT_OWNER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -173,13 +207,8 @@ impl CheckpointsView {
             .read()
             .expect("reader index poisoned");
         let loaded = self.loaded.get(&fng).map(|entry| entry.position);
-        index
-            .get(&fng)
-            .into_iter()
-            .flatten()
-            .filter_map(|generation| readers.get(generation))
-            .filter(|reader| !reader.superseded_by_copy)
-            .map(|reader| reader.read_position.max(reader.acknowledged))
+        runtime_readers_for(fng, &readers, &index)
+            .map(runtime_position)
             .chain(loaded)
             .min()
     }
@@ -196,17 +225,11 @@ impl CheckpointsView {
             .reader_fingerprints
             .read()
             .expect("reader index poisoned");
-        let live = index
-            .get(&fng)
-            .into_iter()
-            .flatten()
-            .filter_map(|generation| readers.get(generation))
-            .filter(|reader| !reader.superseded_by_copy)
-            .map(|reader| StartPosition {
-                position: reader.read_position.max(reader.acknowledged),
-                durable: reader.durable,
-                resume_gzip: !reader.gzip_skipped,
-            });
+        let live = runtime_readers_for(fng, &readers, &index).map(|reader| StartPosition {
+            position: runtime_position(reader),
+            durable: reader.durable,
+            resume_gzip: !reader.gzip_skipped,
+        });
         let loaded = self.loaded.get(&fng).map(|entry| StartPosition {
             position: entry.position,
             durable: true,
@@ -1618,6 +1641,48 @@ mod test {
         let State::V1 { checkpoints } = view.get_state();
         assert_eq!(checkpoints.len(), 1);
         assert_eq!(checkpoints.first().unwrap().position, 0);
+    }
+
+    #[test]
+    fn superseded_reader_falls_back_to_emitted_boundary_after_copy_expires() {
+        let view = CheckpointsView::default();
+        let fingerprint = FileFingerprint::FirstLinesChecksum(1);
+        let original = next_owner_generation();
+        let copy = next_owner_generation();
+        view.register_reader_from_checkpoint(Some(fingerprint), original, 0);
+        view.record_read(original, 14, Some(10));
+        view.replace_reader_at_position(
+            ReaderCheckpoint {
+                fingerprint,
+                generation: original,
+                position: 14,
+            },
+            Some(fingerprint),
+            copy,
+            10,
+            10,
+        );
+        view.finish_reader(original, 14);
+        view.supersede_reader(original);
+        view.record_read(copy, 15, Some(15));
+        view.acknowledge_reader(copy, 15);
+
+        assert_eq!(view.get(fingerprint), Some(15));
+        assert_eq!(
+            view.get_start(fingerprint).map(|start| start.position),
+            Some(15)
+        );
+
+        view.finish_reader(copy, 15);
+        view.remove_expired_before(Utc::now() + Duration::hours(1));
+        assert_eq!(view.get_reader_position(copy), None);
+        assert_eq!(view.get_reader_position(original), Some(14));
+        assert_eq!(view.get(fingerprint), Some(10));
+        assert_eq!(
+            view.get_start(fingerprint).map(|start| start.position),
+            Some(10),
+            "resume at the last emitted boundary, not the mid-record read position"
+        );
     }
 
     #[test]
