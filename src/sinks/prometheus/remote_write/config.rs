@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use http::{HeaderName, HeaderValue, Method, StatusCode, Uri, header::AUTHORIZATION};
 use vector_http::full_body;
@@ -213,6 +213,26 @@ impl SinkConfig for RemoteWriteConfig {
 
     fn input(&self) -> Input {
         Input::metric()
+    }
+
+    fn files_to_watch(&self) -> Vec<&PathBuf> {
+        let token_tls = match &self.auth {
+            Some(PrometheusRemoteWriteAuth::OAuth2(config)) => config.tls.as_ref(),
+            _ => None,
+        };
+
+        let mut files = Vec::new();
+        // Vector watches the sink TLS files and the token endpoint TLS files. A change to either
+        // file can invalidate a connection.
+        for tls in [self.tls.as_ref(), token_tls].into_iter().flatten() {
+            if let Some(crt_file) = &tls.crt_file {
+                files.push(crt_file);
+            }
+            if let Some(key_file) = &tls.key_file {
+                files.push(key_file);
+            }
+        }
+        files
     }
 }
 
@@ -564,5 +584,41 @@ mod tests {
             "OAuth 2.0 auth without a client secret and without a client certificate must be \
              rejected by validate()"
         );
+    }
+
+    #[test]
+    fn files_to_watch_includes_sink_and_oauth2_tls_files() {
+        let mut auth = oauth2_auth(Some("secret"));
+        if let PrometheusRemoteWriteAuth::OAuth2(config) = &mut auth {
+            config.tls = Some(TlsConfig {
+                crt_file: Some("/certs/token.crt".into()),
+                key_file: Some("/certs/token.key".into()),
+                ..Default::default()
+            });
+        }
+
+        let config = RemoteWriteConfig {
+            endpoint: HttpEndpoint::parse("http://localhost:8087/api/v1/write").unwrap(),
+            tls: Some(TlsConfig {
+                crt_file: Some("/certs/sink.crt".into()),
+                key_file: Some("/certs/sink.key".into()),
+                ..Default::default()
+            }),
+            auth: Some(auth),
+            ..Default::default()
+        };
+
+        let files = config.files_to_watch();
+        for expected in [
+            "/certs/sink.crt",
+            "/certs/sink.key",
+            "/certs/token.crt",
+            "/certs/token.key",
+        ] {
+            assert!(
+                files.contains(&&PathBuf::from(expected)),
+                "files_to_watch must contain {expected}: {files:?}"
+            );
+        }
     }
 }
