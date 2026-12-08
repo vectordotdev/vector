@@ -2,23 +2,23 @@ package metadata
 
 components: sinks: _datadog: {
 	classes: {
-		delivery:      "at_least_once"
-		development:   string | *"stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       string | *"stable"
+		egress_method:     "batch"
 		service_providers: ["Datadog"]
-		stateful: bool | *false
+		stateful:          bool | *false
 	}
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: {
 		default_api_key: {
 			description: "Default Datadog [API key](https://docs.datadoghq.com/api/?lang=bash#authentication), if an event has a key set in its metadata it will prevail over the one set here."
 			required:    true
-			warnings: []
+			warnings:    []
 			type: string: {
 				examples: ["${DATADOG_API_KEY_ENV_VAR}", "ef8d5de700e7989468166c40fc8a0ccd"]
 			}
@@ -28,21 +28,8 @@ components: sinks: _datadog: {
 			relevant_when: "site is not set"
 			required:      false
 			type: string: {
-				default: null
+				default:  null
 				examples: ["http://127.0.0.1:8080", "http://example.com:12345"]
-			}
-		}
-		region: {
-			description:   "The region to send data to."
-			required:      false
-			relevant_when: "endpoint is not set"
-			warnings: ["This option has been deprecated, the `site` option should be used."]
-			type: string: {
-				default: null
-				enum: {
-					us: "United States"
-					eu: "Europe"
-				}
 			}
 		}
 		site: {
@@ -50,7 +37,7 @@ components: sinks: _datadog: {
 			required:      false
 			relevant_when: "endpoint is not set"
 			type: string: {
-				default: "datadoghq.com"
+				default:  "datadoghq.com"
 				examples: ["us3.datadoghq.com", "datadoghq.com", "datadoghq.eu"]
 			}
 		}

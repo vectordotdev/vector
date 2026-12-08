@@ -10,7 +10,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Configuration of the authentication strategy for interacting with AWS services."
@@ -146,7 +146,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 		required: true
 		type: string: {
 			examples: ["group-name", "group-{{ file }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	kms_key: {
@@ -202,7 +202,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 		required: true
 		type: string: {
 			examples: ["stream-{{ host }}", "%Y-%m-%d", "stream-name"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tags: {

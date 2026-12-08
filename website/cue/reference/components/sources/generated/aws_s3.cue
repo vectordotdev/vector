@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: aws_s3: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	auth: {
 		description: "Configuration of the authentication strategy for interacting with AWS services."
 		required:    false
@@ -49,7 +32,7 @@ generated: components: sources: aws_s3: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::2c0db0ef1f05c78303bd4391"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
 	}
 	endpoint: {
 		description: "Custom endpoint for use with AWS-compatible services."
@@ -77,25 +60,25 @@ generated: components: sources: aws_s3: configuration: {
 		type: object: options: {
 			character_delimited: {
 				description:   "Options for the character delimited decoder."
-				relevant_when: "method = \"character_delimited\""
+				relevant_when: #"method = "character_delimited""#
 				required:      true
 				type:          _schemaDefinitions["codecs::decoding::framing::character_delimited::CharacterDelimitedDecoderOptions"]
 			}
 			chunked_gelf: {
 				description:   "Options for the chunked GELF decoder."
-				relevant_when: "method = \"chunked_gelf\""
+				relevant_when: #"method = "chunked_gelf""#
 				required:      false
 				type:          _schemaDefinitions["codecs::decoding::framing::chunked_gelf::ChunkedGelfDecoderOptions"]
 			}
 			length_delimited: {
 				description:   "Options for the length delimited decoder."
-				relevant_when: "method = \"length_delimited\""
+				relevant_when: #"method = "length_delimited""#
 				required:      true
 				type:          _schemaDefinitions["codecs::common::length_delimited::LengthDelimitedCoderOptions"]
 			}
 			max_frame_length: {
 				description:   "Maximum frame length"
-				relevant_when: "method = \"varint_length_delimited\""
+				relevant_when: #"method = "varint_length_delimited""#
 				required:      false
 				type: uint: default: 8388608
 			}
@@ -108,33 +91,33 @@ generated: components: sources: aws_s3: configuration: {
 						bytes:               "Byte frames are passed through as-is according to the underlying I/O boundaries (for example, split between messages or stream segments)."
 						character_delimited: "Byte frames which are delimited by a chosen character."
 						chunked_gelf: """
-															Byte frames which are chunked GELF messages.
+							Byte frames which are chunked GELF messages.
 
-															[chunked_gelf]: https://go2docs.graylog.org/current/getting_in_log_data/gelf.html
-															"""
+							[chunked_gelf]: https://go2docs.graylog.org/current/getting_in_log_data/gelf.html
+							"""
 						length_delimited:  "Byte frames which are prefixed by an unsigned big-endian 32-bit integer indicating the length."
 						newline_delimited: "Byte frames which are delimited by a newline character."
 						octet_counting: """
-															Byte frames according to the [octet counting][octet_counting] format.
+							Byte frames according to the [octet counting][octet_counting] format.
 
-															[octet_counting]: https://tools.ietf.org/html/rfc6587#section-3.4.1
-															"""
+							[octet_counting]: https://tools.ietf.org/html/rfc6587#section-3.4.1
+							"""
 						varint_length_delimited: """
-															Byte frames which are prefixed by a varint indicating the length.
-															This is compatible with protobuf's length-delimited encoding.
-															"""
+							Byte frames which are prefixed by a varint indicating the length.
+							This is compatible with protobuf's length-delimited encoding.
+							"""
 					}
 				}
 			}
 			newline_delimited: {
 				description:   "Options for the newline delimited decoder."
-				relevant_when: "method = \"newline_delimited\""
+				relevant_when: #"method = "newline_delimited""#
 				required:      false
 				type:          _schemaDefinitions["codecs::decoding::framing::newline_delimited::NewlineDelimitedDecoderOptions"]
 			}
 			octet_counting: {
 				description:   "Options for the octet counting decoder."
-				relevant_when: "method = \"octet_counting\""
+				relevant_when: #"method = "octet_counting""#
 				required:      false
 				type:          _schemaDefinitions["codecs::decoding::framing::octet_counting::OctetCountingDecoderOptions"]
 			}
@@ -170,11 +153,7 @@ generated: components: sources: aws_s3: configuration: {
 			[requester_pays]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html
 			"""
 		required: false
-		type: string: enum: requester: """
-			Enables retrieving objects from [S3 Requester Pays buckets][requester_pays].
-
-			The requester accepts the S3 request and data transfer charges.
-			"""
+		type: string: enum: requester: "The requester accepts the S3 request and data transfer charges."
 	}
 	sqs: {
 		description: "Configuration options for SQS."
@@ -195,7 +174,7 @@ generated: components: sources: aws_s3: configuration: {
 				required: false
 				type: uint: {
 					examples: [5]
-					unit: "tasks"
+					unit:     "tasks"
 				}
 			}
 			connect_timeout_seconds: {
@@ -207,7 +186,7 @@ generated: components: sources: aws_s3: configuration: {
 				required: false
 				type: uint: {
 					examples: [20]
-					unit: "seconds"
+					unit:     "seconds"
 				}
 			}
 			deferred: {
@@ -216,14 +195,14 @@ generated: components: sources: aws_s3: configuration: {
 				type: object: options: {
 					max_age_secs: {
 						description: """
-																Event must have been emitted within the last `max_age_secs` seconds to be processed.
+							Event must have been emitted within the last `max_age_secs` seconds to be processed.
 
-																If the event is older, it is forwarded to the `queue_url` for later processing.
-																"""
+							If the event is older, it is forwarded to the `queue_url` for later processing.
+							"""
 						required: true
 						type: uint: {
 							examples: [3600]
-							unit: "seconds"
+							unit:     "seconds"
 						}
 					}
 					queue_url: {
@@ -262,7 +241,7 @@ generated: components: sources: aws_s3: configuration: {
 					"""
 				required: false
 				type: uint: {
-					default: 10
+					default:  10
 					examples: [1]
 				}
 			}
@@ -278,7 +257,7 @@ generated: components: sources: aws_s3: configuration: {
 				required: false
 				type: uint: {
 					examples: [20]
-					unit: "seconds"
+					unit:     "seconds"
 				}
 			}
 			poll_secs: {
@@ -310,7 +289,7 @@ generated: components: sources: aws_s3: configuration: {
 				required: false
 				type: uint: {
 					examples: [20]
-					unit: "seconds"
+					unit:     "seconds"
 				}
 			}
 			tls_options: {

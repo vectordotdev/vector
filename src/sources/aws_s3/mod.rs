@@ -1,4 +1,4 @@
-use std::convert::TryInto;
+use std::{convert::TryInto, sync::Arc};
 
 use async_compression::tokio::bufread;
 use aws_sdk_s3::types::RequestPayer;
@@ -25,15 +25,18 @@ use crate::{
     aws::{RegionOrEndpoint, auth::AwsAuthentication, create_client, create_client_and_region},
     codecs::DecodingConfig,
     common::{s3::S3ClientBuilder, sqs::SqsClientBuilder},
-    config::{
-        ProxyConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-    },
+    config::{ProxyConfig, SourceConfig, SourceContext, SourceOutput},
     line_agg,
     serde::default_decoding,
     tls::TlsConfig,
 };
 
+mod notification;
 pub mod sqs;
+
+pub use notification::{
+    NotificationBatch, NotificationBatches, NotificationParser, S3ObjectReference,
+};
 
 pub(super) const BUCKET: &str = "bucket";
 pub(super) const OBJECT: &str = "object";
@@ -133,9 +136,6 @@ pub struct AwsS3Config {
     /// If not specified, multiline aggregation is disabled.
     multiline: Option<MultilineConfig>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     tls_options: Option<TlsConfig>,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -190,18 +190,7 @@ impl_generate_config_from_default!(AwsS3Config);
 #[typetag::serde(name = "aws_s3")]
 impl SourceConfig for AwsS3Config {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
-        let log_namespace = cx.log_namespace(self.log_namespace);
-
-        let multiline_config: Option<line_agg::Config> =
-            self.multiline.as_ref().map(TryInto::try_into).transpose()?;
-
-        match self.strategy {
-            Strategy::Sqs => Ok(crate::sources::opaque_source(
-                self.create_sqs_ingestor(multiline_config, &cx.proxy, log_namespace)
-                    .await?
-                    .run(cx, self.acknowledgements, log_namespace),
-            )),
-        }
+        Box::pin(self.build_source(cx, None)).await
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -264,6 +253,47 @@ impl SourceConfig for AwsS3Config {
 }
 
 impl AwsS3Config {
+    /// Build the S3 source with a custom notification parser.
+    ///
+    /// Only notification parsing and the `source_type` stamped on events change.
+    /// Downloads, SQS handling, output schemas, and other `aws_s3` metadata stay the same.
+    ///
+    /// # Errors
+    /// Returns an error if configuration is invalid or AWS client setup fails.
+    pub async fn build_with_notification_parser(
+        &self,
+        cx: SourceContext,
+        parser: Arc<dyn NotificationParser>,
+        source_type: &'static str,
+    ) -> crate::Result<super::Source> {
+        Box::pin(self.build_source(cx, Some((parser, source_type)))).await
+    }
+
+    async fn build_source(
+        &self,
+        cx: SourceContext,
+        parser: Option<(Arc<dyn NotificationParser>, &'static str)>,
+    ) -> crate::Result<super::Source> {
+        let log_namespace = cx.log_namespace(self.log_namespace);
+        let multiline_config = self.multiline.as_ref().map(TryInto::try_into).transpose()?;
+        match self.strategy {
+            Strategy::Sqs => {
+                let ingestor = self
+                    .create_sqs_ingestor(multiline_config, &cx.proxy, log_namespace)
+                    .await?;
+                let ingestor = match parser {
+                    Some((parser, source_type)) => {
+                        ingestor.with_notification_parser(parser, source_type)
+                    }
+                    None => ingestor,
+                };
+                Ok(crate::sources::opaque_source(
+                    ingestor.run(cx, log_namespace),
+                ))
+            }
+        }
+    }
+
     async fn create_sqs_ingestor(
         &self,
         multiline: Option<line_agg::Config>,
@@ -484,7 +514,7 @@ mod test {
         .await
         .unwrap();
 
-        assert!(data.is_empty());
+        assert_eq!(data, [] as [u8; 0]);
     }
 }
 
@@ -861,7 +891,6 @@ mod integration_tests {
                 client_concurrency: None,
                 ..Default::default()
             }),
-            acknowledgements: true.into(),
             log_namespace: Some(log_namespace),
             decoding,
             ..Default::default()
@@ -968,7 +997,7 @@ mod integration_tests {
             s3_event.records[0].s3.object.key.clone_from(&key);
 
             // send SQS message (this is usually sent by S3 itself when an object is uploaded)
-            // This does not automatically work with localstack and the AWS SDK, so this is done manually
+            // The test doesn't configure bucket notifications, so this is done manually
             let _send_message_output = sqs_client
                 .send_message()
                 .queue_url(queue.clone())
@@ -978,7 +1007,8 @@ mod integration_tests {
                 .unwrap();
 
             let (tx, rx) = SourceSender::new_test_finalize(status);
-            let cx = SourceContext::new_test(tx, None);
+            let mut cx = SourceContext::new_test(tx, None);
+            cx.acknowledgements = true;
             let namespace = cx.log_namespace(Some(log_namespace));
             let source = config.build(cx).await.unwrap();
             tokio::spawn(async move { source.await.unwrap() });
