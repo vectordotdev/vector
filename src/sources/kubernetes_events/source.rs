@@ -197,6 +197,13 @@ impl SourceConfig for KubernetesEventsConfig {
         )))
     }
 
+    fn validate_structure(&self) -> Result<(), Vec<String>> {
+        config::validate_log_schema_paths(
+            log_schema().message_key_target_path(),
+            log_schema().timestamp_key_target_path(),
+        )
+    }
+
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         let log_namespace = global_log_namespace.merge(self.log_namespace);
         vec![SourceOutput::new_maybe_logs(
@@ -212,6 +219,12 @@ impl SourceConfig for KubernetesEventsConfig {
 
 impl KubernetesEventsSource {
     fn new(client: Client, config: &KubernetesEventsConfig) -> crate::Result<Self> {
+        if let Err(errors) = config::validate_log_schema_paths(
+            log_schema().message_key_target_path(),
+            log_schema().timestamp_key_target_path(),
+        ) {
+            return Err(errors.join("; ").into());
+        }
         if config.deduplication.retention_seconds == 0 {
             return Err("deduplication.retention_seconds must be greater than 0".into());
         }

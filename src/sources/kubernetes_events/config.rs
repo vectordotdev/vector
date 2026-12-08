@@ -6,7 +6,10 @@ use vector_lib::{
     lookup::{OwnedTargetPath, owned_value_path},
     schema::{Definition, meaning},
 };
-use vrl::value::{Kind, kind::Collection};
+use vrl::{
+    path::OwnedSegment,
+    value::{Kind, kind::Collection},
+};
 
 pub(super) const DEFAULT_MAX_EVENT_AGE_SECS: u64 = 3600;
 pub(super) const DEFAULT_DEDUPE_RETENTION_SECS: u64 = 3600;
@@ -303,6 +306,35 @@ pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
     )
 }
 
+fn is_object_field_target_path(path: &OwnedTargetPath) -> bool {
+    matches!(path.path.segments.first(), Some(OwnedSegment::Field(_)))
+}
+
+pub(super) fn validate_log_schema_paths(
+    message_path: Option<&OwnedTargetPath>,
+    timestamp_path: Option<&OwnedTargetPath>,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for (name, path) in [
+        ("log_schema.message_key", message_path),
+        ("log_schema.timestamp_key", timestamp_path),
+    ] {
+        if let Some(path) = path
+            && !is_object_field_target_path(path)
+        {
+            errors.push(format!(
+                "invalid `{name}` target path `{path}`: must start with an object field"
+            ));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 fn schema_definition_for_paths(
     log_namespace: LogNamespace,
     message_path: Option<&OwnedTargetPath>,
@@ -316,10 +348,14 @@ fn schema_definition_for_paths(
     // namespace.
     let mut definition =
         Definition::new_with_default_metadata(Kind::object(Collection::any()), namespaces);
-    if let Some(message_path) = message_path {
+    if let Some(message_path) = message_path
+        && is_object_field_target_path(message_path)
+    {
         definition = definition.with_field(message_path, Kind::bytes(), Some(meaning::MESSAGE));
     }
-    if let Some(timestamp_path) = timestamp_path {
+    if let Some(timestamp_path) = timestamp_path
+        && is_object_field_target_path(timestamp_path)
+    {
         definition =
             definition.with_field(timestamp_path, Kind::timestamp(), Some(meaning::TIMESTAMP));
     }
@@ -422,5 +458,36 @@ mod tests {
             .required_meaning(meaning::MESSAGE, Kind::bytes())
             .required_meaning(meaning::TIMESTAMP, Kind::timestamp());
         assert_eq!(requirement.validate(&definition, true), Ok(()));
+    }
+
+    #[test]
+    fn rejects_root_and_index_first_log_schema_paths_without_panicking() {
+        let invalid_paths = [
+            OwnedTargetPath::event_root(),
+            OwnedTargetPath::metadata_root(),
+            OwnedTargetPath::event(owned_value_path!(0)),
+            OwnedTargetPath::metadata(owned_value_path!(0)),
+        ];
+
+        for invalid in &invalid_paths {
+            assert!(validate_log_schema_paths(Some(invalid), None).is_err());
+            assert!(validate_log_schema_paths(None, Some(invalid)).is_err());
+
+            // outputs() runs during config validation even after validate_structure() reports
+            // errors, so schema construction must not panic on invalid paths.
+            for log_namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+                let _ = schema_definition_for_paths(log_namespace, Some(invalid), None);
+                let _ = schema_definition_for_paths(log_namespace, None, Some(invalid));
+            }
+        }
+
+        let valid_paths = [
+            OwnedTargetPath::event(owned_value_path!("message")),
+            OwnedTargetPath::metadata(owned_value_path!("note")),
+            OwnedTargetPath::metadata(owned_value_path!("nested", 0)),
+        ];
+        for valid in &valid_paths {
+            assert_eq!(validate_log_schema_paths(Some(valid), Some(valid)), Ok(()));
+        }
     }
 }
