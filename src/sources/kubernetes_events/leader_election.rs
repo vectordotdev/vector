@@ -5,12 +5,7 @@
 //! annotation on the Lease. A replica taking over can therefore resume each watch from API-server
 //! progress rather than guessing from event timestamps.
 
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, env, fs, sync::Mutex, time::Duration};
 
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
@@ -19,7 +14,7 @@ use k8s_openapi::jiff::Timestamp as KubeTimestamp;
 use kube::{Api, Client, Error as KubeError, api::PostParams};
 use serde::{Deserialize, Serialize};
 use tokio::select;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use vector_lib::internal_event::emit;
 
 use super::config::{self, FALLBACK_IDENTITY_ENV_VAR, KubernetesEventsLeaderElectionConfig};

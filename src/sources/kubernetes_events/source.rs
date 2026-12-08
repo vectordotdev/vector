@@ -3,8 +3,8 @@
 use std::{
     collections::HashSet,
     num::NonZeroUsize,
-    pin::Pin,
-    time::{Duration, Instant},
+    pin::{Pin, pin},
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
@@ -19,7 +19,7 @@ use kube::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::select;
-use tokio::time::{Interval, MissedTickBehavior, interval};
+use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep, interval_at, sleep_until};
 use vector_lib::{
     config::{LegacyKey, LogNamespace, log_schema},
     internal_event::{ComponentEventsDropped, INTENTIONAL, emit},
@@ -380,18 +380,33 @@ impl KubernetesEventsSource {
     ) -> Result<LeadershipEnd, ()> {
         let mut checkpoints = acquired.checkpoints;
         let mut streams = self.build_streams(Some(&checkpoints));
-        let mut renew_interval = interval(coordinator.settings.retry_period);
-        renew_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_renewal = acquired.acquired_at;
+        let mut renew_interval = interval_at(
+            last_renewal + coordinator.settings.retry_period,
+            coordinator.settings.retry_period,
+        );
+        renew_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut deadline = pin!(sleep_until(
+            last_renewal + coordinator.settings.renew_deadline
+        ));
 
         loop {
             select! {
+                biased;
+
                 _ = &mut *shutdown => return Ok(LeadershipEnd::Shutdown),
+                () = &mut deadline => return Ok(LeadershipEnd::Lost("renew_deadline_exceeded")),
                 _ = renew_interval.tick() => {
+                    let previous = last_renewal;
                     if let Some(end) =
                         renew_leadership(coordinator, &mut last_renewal, &checkpoints).await
                     {
                         return Ok(end);
+                    }
+                    if last_renewal != previous {
+                        deadline
+                            .as_mut()
+                            .reset(last_renewal + coordinator.settings.renew_deadline);
                     }
                 }
                 maybe_event = streams.next() => {
@@ -413,6 +428,7 @@ impl KubernetesEventsSource {
                                     shutdown,
                                     &mut renew_interval,
                                     &mut last_renewal,
+                                    deadline.as_mut(),
                                     coordinator,
                                     &checkpoints,
                                 )
@@ -711,32 +727,44 @@ async fn send_event(out: &mut SourceSender, event: Event) -> Result<(), ()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_event_with_leadership(
     out: &mut SourceSender,
     event: Event,
     shutdown: &mut ShutdownSignal,
     renew_interval: &mut Interval,
     last_renewal: &mut Instant,
+    mut deadline: Pin<&mut Sleep>,
     coordinator: &LeaseCoordinator,
     checkpoints: &ResourceVersionCheckpoints,
 ) -> Result<Option<LeadershipEnd>, ()> {
-    let send = out.send_event(event);
-    tokio::pin!(send);
+    let mut send = pin!(out.send_event(event));
 
     loop {
         select! {
+            biased;
+
             _ = &mut *shutdown => return Ok(Some(LeadershipEnd::Shutdown)),
+            () = &mut deadline => {
+                return Ok(Some(LeadershipEnd::Lost("renew_deadline_exceeded")));
+            }
+            _ = renew_interval.tick() => {
+                let previous = *last_renewal;
+                if let Some(end) = renew_leadership(coordinator, last_renewal, checkpoints).await {
+                    return Ok(Some(end));
+                }
+                if *last_renewal != previous {
+                    deadline
+                        .as_mut()
+                        .reset(*last_renewal + coordinator.settings.renew_deadline);
+                }
+            }
             result = &mut send => {
                 if result.is_err() {
                     emit(StreamClosedError { count: 1 });
                     return Err(());
                 }
                 return Ok(None);
-            }
-            _ = renew_interval.tick() => {
-                if let Some(end) = renew_leadership(coordinator, last_renewal, checkpoints).await {
-                    return Ok(Some(end));
-                }
             }
         }
     }
@@ -1297,5 +1325,239 @@ mod tests {
                 "{log_namespace:?}"
             );
         }
+    }
+
+    fn failing_lease_coordinator(
+        retry_period: Duration,
+        renew_deadline: Duration,
+        lease_duration: Duration,
+    ) -> LeaseCoordinator {
+        use http::{Request, Response, StatusCode, header::CONTENT_TYPE};
+        use kube::client::Body;
+        use tower::service_fn;
+
+        let service = service_fn(|_request: Request<Body>| async move {
+            Ok::<_, std::io::Error>(
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Failure",
+                            "message": "apiserver unavailable",
+                            "reason": "InternalError",
+                            "code": 500,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    ))
+                    .unwrap(),
+            )
+        });
+        let settings = LeaderElectionSettings {
+            lease_name: "events".to_string(),
+            lease_namespace: "default".to_string(),
+            identity: "vector-0".to_string(),
+            lease_duration,
+            renew_deadline,
+            retry_period,
+        };
+        LeaseCoordinator::new(Client::new(service, "default"), settings)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_event_with_leadership_fences_pending_send_at_renew_deadline() {
+        let coordinator = failing_lease_coordinator(
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+            Duration::from_secs(6),
+        );
+        let checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        let (mut out, _rx) = SourceSender::new_test_sender_with_options(1, None);
+        // Fill the single buffer slot so the next send pends under backpressure.
+        out.send_event(Event::from(LogEvent::default()))
+            .await
+            .unwrap();
+
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let started_at = Instant::now();
+        let mut last_renewal = started_at;
+        let mut renew_interval = interval_at(
+            last_renewal + coordinator.settings.retry_period,
+            coordinator.settings.retry_period,
+        );
+        renew_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut deadline = pin!(sleep_until(
+            last_renewal + coordinator.settings.renew_deadline
+        ));
+
+        let end = send_event_with_leadership(
+            &mut out,
+            Event::from(LogEvent::default()),
+            &mut shutdown,
+            &mut renew_interval,
+            &mut last_renewal,
+            deadline.as_mut(),
+            &coordinator,
+            &checkpoints,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            end,
+            Some(LeadershipEnd::Lost("renew_deadline_exceeded"))
+        ));
+        assert_eq!(started_at.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_event_with_leadership_fences_ready_send_past_renew_deadline() {
+        let coordinator = failing_lease_coordinator(
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+            Duration::from_secs(6),
+        );
+        let checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        let (mut out, mut rx) = SourceSender::new_test();
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+
+        let mut last_renewal = Instant::now();
+        let mut renew_interval = interval_at(
+            last_renewal + coordinator.settings.retry_period,
+            coordinator.settings.retry_period,
+        );
+        renew_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut deadline = pin!(sleep_until(
+            last_renewal + coordinator.settings.renew_deadline
+        ));
+
+        // Simulate a stalled task resuming after the renew deadline has already passed.
+        tokio::time::advance(Duration::from_secs(6)).await;
+
+        let end = send_event_with_leadership(
+            &mut out,
+            Event::from(LogEvent::default()),
+            &mut shutdown,
+            &mut renew_interval,
+            &mut last_renewal,
+            deadline.as_mut(),
+            &coordinator,
+            &checkpoints,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            end,
+            Some(LeadershipEnd::Lost("renew_deadline_exceeded"))
+        ));
+        assert!(
+            futures::FutureExt::now_or_never(rx.next()).is_none(),
+            "ready send must not enqueue an event once the renew deadline has elapsed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_leadership_epoch_fences_watch_at_renew_deadline_before_next_tick() {
+        use bytes::Bytes;
+        use http::{Request, Response, StatusCode, header::CONTENT_TYPE};
+        use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
+        use kube::client::Body;
+        use tower::service_fn;
+
+        let service = service_fn(|request: Request<Body>| async move {
+            if request.uri().path().contains("/leases/") {
+                let body: BoxBody<Bytes, std::io::Error> = Full::new(Bytes::from(
+                    serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": "apiserver unavailable",
+                        "reason": "InternalError",
+                        "code": 500,
+                    })
+                    .to_string(),
+                ))
+                .map_err(|never| match never {})
+                .boxed();
+                return Ok::<_, std::io::Error>(
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                );
+            }
+
+            // Deliver a watch event after renew_deadline (5s) but before the second retry tick (8s).
+            let event = make_event("uid-late", "41", Utc::now());
+            let line = format!(
+                "{}\n",
+                serde_json::json!({ "type": "MODIFIED", "object": event })
+            );
+            let stream = futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_millis(5_500)).await;
+                Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(line)))
+            });
+            let body = BodyExt::boxed(StreamBody::new(stream));
+            Ok::<_, std::io::Error>(
+                Response::builder()
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+        });
+
+        let client = Client::new(service, "default");
+        let mut source =
+            KubernetesEventsSource::new(client.clone(), &KubernetesEventsConfig::default())
+                .unwrap();
+        let settings = LeaderElectionSettings {
+            lease_name: "events".to_string(),
+            lease_namespace: "default".to_string(),
+            identity: "vector-0".to_string(),
+            lease_duration: Duration::from_secs(6),
+            renew_deadline: Duration::from_secs(5),
+            retry_period: Duration::from_secs(4),
+        };
+        let coordinator = LeaseCoordinator::new(client, settings);
+
+        let mut checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        checkpoints.set("all".to_string(), "40".to_string());
+        let started_at = Instant::now();
+        let acquired = AcquiredLeadership {
+            checkpoints,
+            checkpoint_resume: super::super::leader_election::CheckpointResume::Resumed,
+            acquired_at: started_at,
+        };
+
+        let (mut out, mut rx) = SourceSender::new_test();
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        let end = source
+            .run_leadership_epoch(
+                &mut out,
+                &mut shutdown,
+                LogNamespace::Legacy,
+                &mut deduper,
+                &coordinator,
+                acquired,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            end,
+            LeadershipEnd::Lost("renew_deadline_exceeded")
+        ));
+        assert_eq!(started_at.elapsed(), Duration::from_secs(5));
+        assert!(
+            futures::FutureExt::now_or_never(rx.next()).is_none(),
+            "watch loop must not emit events past the renew deadline"
+        );
     }
 }
