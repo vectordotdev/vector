@@ -9,7 +9,7 @@
   vars:
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
     experiment: all
-    chart_version: "0.58.0"
+    chart_version: "0.63.0"
     guide_dir: "{{ playbook_dir }}/.."
     results: {}
   module_defaults:

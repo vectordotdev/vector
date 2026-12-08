@@ -14,7 +14,7 @@ data:
           # NGINX Ingress round-robins each HTTP request to a Ready Vector pod (L7).
           target_uri: "http://ingress-nginx-controller.ingress-nginx:80/"
           # Above 1–3 pod capacity so those runs saturate; below 8-pod capacity so HPA settles.
-          bytes_per_second: "55 MiB"
+          bytes_per_second: "60 MiB"
           # Keeps concurrent requests in flight across all Vector pods.
           parallel_connections: 100
           method:
@@ -52,7 +52,7 @@ spec:
             - "--capture-path"
             - "/tmp/captures"
             - "--experiment-duration-infinite"
-          # Sized so Lading is not throttled while generating 55 MiB/s.
+          # Sized so Lading is not throttled while generating 60 MiB/s.
           resources:
             requests:
               cpu: "200m"

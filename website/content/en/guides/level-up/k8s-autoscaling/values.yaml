@@ -1,6 +1,6 @@
 # Base Helm values shared across all k8s-autoscaling experiments.
 # Each run overrides only replica count and autoscaling settings via `helm upgrade`.
-# Measured against chart 0.58.0 (default image tag 0.58.0-distroless-libc).
+# Measured against chart 0.63.0 (default image tag 0.63.0-distroless-libc).
 
 # Deployment mode and per-pod resources (requests == limits for Guaranteed QoS).
 role: Stateless-Aggregator

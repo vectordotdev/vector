@@ -74,14 +74,14 @@ although the results may be less consistent.
 
 Every run uses the same load and pod settings. [lading](https://github.com/DataDog/lading)
 sends [Apache Common Log Format](https://httpd.apache.org/docs/current/logs.html#common)
-lines (`apache_common`) at 55 MiB/s over 100 persistent connections.
+lines (`apache_common`) at 60 MiB/s over 100 persistent connections.
 Each Vector pod has 1 vCPU and 2 GiB of memory, with `requests == limits` for
 Guaranteed QoS.
 
 The test pipeline has three parts, described here in the order that events flow:
 
 1. Lading: the producer. Lading is used to send `apache_common` log lines at a target rate of
-   55 MiB/s over 100 persistent HTTP connections to the NGINX Ingress Controller, which
+   60 MiB/s over 100 persistent HTTP connections to the NGINX Ingress Controller, which
    then routes requests to `Ready` Vector pods.
 2. Vector. We're using the `http_server` source to receive the log lines, a `remap` transform using
    `parse_regex!` to process them and the `socket` sink to forward them to a drain.
@@ -141,7 +141,7 @@ Vector configuration within.
 {{< collapsible title="Setup commands" open="false" >}}
 
 ```bash
-helm upgrade --install vector vectordotdev/vector --namespace vector-perf --version 0.58.0 \
+helm upgrade --install vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
   -f values.yaml --set replicas=1 --set autoscaling.enabled=false --wait --timeout=3m
 ```
 
@@ -158,7 +158,7 @@ The Ingress uses the default 60-second `proxy-read-timeout` and `proxy-send-time
 See [Handling sudden bursts](#handling-sudden-bursts) for how these timeouts affect delivery.
 
 The producer is [lading](https://github.com/DataDog/lading), configured to
-generate `apache_common` log lines at 55 MiB/s across 100 parallel connections:
+generate `apache_common` log lines at 60 MiB/s across 100 parallel connections:
 
 {{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/producer-chart/templates/producer.yaml" dir=true collapsed=true >}}
 
@@ -196,11 +196,11 @@ across all Vector pods.
 The scripts in [Replicating the experiments](#replicating-the-experiments) automate
 these measurements.
 
-At 55 MiB/s, the workload is expected to overwhelm a single pod's regex-parsing capacity.
+At 60 MiB/s, the workload is expected to overwhelm a single pod's regex-parsing capacity.
 When the pod reaches CPU saturation, Vector applies backpressure, reducing the rate at which lading can send data.
 
-The pod is pinned at its 1000m CPU limit, and throughput tops out at
-16.93 MiB/s, confirming the expected CPU ceiling. This per-pod throughput is the
+The pod is pinned near its 1000m CPU limit at 99%, and throughput tops out at
+18.72 MiB/s, confirming the expected CPU ceiling. This per-pod throughput is the
 baseline for the three- and eight-pod measurements.
 
 After collecting the single-pod metrics, scale to three replicas, then eight.
@@ -209,13 +209,13 @@ Collect metrics after each upgrade before continuing to the next replica count:
 
 ```bash
 # Three pods.
-helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.58.0 \
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
   -f values.yaml --set replicas=3 --set autoscaling.enabled=false --wait --timeout=3m
 
 # Collect metrics...
 
 # Eight pods.
-helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.58.0 \
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
   -f values.yaml --set replicas=8 --set autoscaling.enabled=false --wait --timeout=3m
 ```
 
@@ -223,26 +223,26 @@ helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.58.0
 
 <!-- RESULTS-COMPARE-START -->
 
-All three runs use a **55 MiB/s lading workload** (100 parallel connections through the L7 NGINX Ingress Controller),
+All three runs use a **60 MiB/s lading workload** (100 parallel connections through the L7 NGINX Ingress Controller),
 with Vector pods limited to **1 vCPU and 2 GiB of memory**.
 
 | | 1 pod | 3 pods | 8 pods |
 | - | ----------------- | ------------------ | ------------------ |
-| Throughput | 16.93 MiB/s | 49.07 MiB/s | **62.52 MiB/s** |
-| Events/s | 133,098 | 385,840 | 491,589 |
-| CPU per pod | 1000m (100%) | ~970m (97%) | ~470m (47%) |
+| Throughput | 18.72 MiB/s | 54.13 MiB/s | **59.63 MiB/s** |
+| Events/s | 147,231 | 425,653 | 468,880 |
+| CPU per pod | ~990m (99%) | ~960m (96%) | ~440m (44%) |
 | Bottleneck | Vector CPU | Vector CPU | **None** |
-| Scaling vs. single pod | 1× | 2.90× | **3.69×** |
+| Scaling vs. single pod | 1× | 2.89× | **3.19×** |
 
 <!-- RESULTS-COMPARE-END -->
 
 Three pods remain CPU-bound: based on the single pod results, their combined
-throughput ceiling should be approximately 3 × 16.93 MiB/s = 50.79 MiB/s, below
-the 55 MiB/s workload. The measured 49.07 MiB/s is 2.90× the single-pod
+throughput ceiling should be approximately 3 × 18.72 MiB/s = 56.16 MiB/s, below
+the 60 MiB/s workload. The measured 54.13 MiB/s is 2.89× the single-pod
 baseline, confirming that L7 routing makes the added replicas useful.
 
 Eight pods remove the CPU bottleneck, but leave over half of each pod's capacity
-unused at 47% average CPU utilization. Each pod handles approximately 7.8 MiB/s,
+unused at 44% average CPU utilization. Each pod handles approximately 7.5 MiB/s,
 with load distributed evenly across all eight pods. Three pods are too few;
 eight provide more capacity than this workload needs.
 
@@ -265,11 +265,11 @@ We'll do this by first scaling down back to one pod and then setting up HPA.
 
 ```bash
 # Reset to 1 pod and keep autoscaling disabled until the scale-down completes.
-helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.58.0 \
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
   -f values.yaml --set replicas=1 --set autoscaling.enabled=false --wait --timeout=3m
 
 # Create HPA (70% CPU target, 1–8 replicas) through the Vector release.
-helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.58.0 \
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
   -f values.yaml --set replicas=1 \
   --set autoscaling.enabled=true \
   --set autoscaling.minReplicas=1 \
@@ -283,8 +283,8 @@ helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.58.0
 
 Based on the single-pod results, we can estimate how many pods we would need
 to spin up to stay under CPU saturation while keeping some headroom. The
-saturation crossover is 55 / 16.93 ≈ **3.25 pods** at 100% CPU. At a 70%
-utilization target, the expected equilibrium is ⌈3.25 / 0.70⌉ = ⌈4.64⌉ = **5 pods**.
+saturation crossover is 60 / 18.72 ≈ **3.21 pods** at 100% CPU. At a 70%
+utilization target, the expected equilibrium is ⌈3.21 / 0.70⌉ = ⌈4.58⌉ = **5 pods**.
 
 The following timeline shows how the HPA scales the deployment from one replica to five replicas:
 <!-- RESULTS-HPA-START -->
@@ -292,18 +292,16 @@ The following timeline shows how the HPA scales the deployment from one replica 
 | Time | Replicas | Avg CPU | Event |
 | ---- | -------- | ------- | ----- |
 | t=0 s | **1** | — | HPA starts |
-| t=30 s | **2** | 100% | HPA scales 1→2 |
-| t=61 s | **3** | 99% | HPA scales 2→3 |
-| t=107 s | **5** | 99% | HPA scales 3→5 |
-| t=138 s | **5** | 71% | — |
-| t=169 s | **5** | **70%** | **Stable, equilibrium** |
+| t=15 s | **2** | — | HPA scales 1→2 |
+| t=45 s | **3** | — | HPA scales 2→3 |
+| t=90 s | **5** | — | HPA scales 3→5 |
+| t=173 s | **5** | **67%** | **Stable, equilibrium** |
 
-Time to equilibrium: **169 seconds (approximately 3 minutes)**, 3 scale events, no manual scaling.
+Time to equilibrium: **173 seconds (approximately 3 minutes)**, 3 scale events, no manual scaling.
 
-**Throughput at equilibrium: 60.69 MiB/s, 477,203 ev/s, 5 pods, 70% average CPU.**
+**Throughput at equilibrium: 59.60 MiB/s, 468,613 ev/s, 5 pods, 67% average CPU.**
 
-The HPA settles at five pods: CPU converges from 99% during the 3→5
-scale-up event to 70%, within the ±10% tolerance band (63–77%) set by the
+The HPA settles at five pods: CPU settles at 67%, within the ±10% tolerance band (63–77%) set by the
 [`--horizontal-pod-autoscaler-tolerance`](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
 flag's `0.1` default, and holds stable for four consecutive 15-second intervals (60 seconds).
 
@@ -361,13 +359,13 @@ desired = ⌈ 6 × (60% / 70%) ⌉ = ⌈ 5.1428571429 ⌉ = 6
 Once the deployment passes the saturation point, the workload is no longer
 CPU-bound. The *total* CPU demand becomes fixed, and the HPA spreads that
 demand across the available pods. Slower pods change this number: A pod that
-parses 10% slower needs approximately 10% more CPU for the same 55 MiB/s
+parses 10% slower needs approximately 10% more CPU for the same 60 MiB/s
 workload, increasing the total CPU demand. Faster pods reduce the total CPU demand.
 
 Based on the single-pod results, the total workload demand is:
 
 ```text
-total CPU demand = (55 / 16.93) × 100% = 324.9 pod-percent
+total CPU demand = (60 / 18.72) × 100% = 320.5 pod-percent
 ```
 
 Using the total CPU demand, we can calculate theoretical stabilization pod
@@ -377,53 +375,53 @@ indicates a stable resting point.
 
 | Per-pod speed vs. benchmark | +10% faster | Benchmark   | 10% slower  | 15% slower  |
 | --------------------------- | ----------- | ----------- | ----------- | ----------- |
-| Per-pod throughput          | 18.62 MiB/s | 16.93 MiB/s | 15.24 MiB/s | 14.39 MiB/s |
-| Total CPU demand            | 295%        | 325%        | 361%        | 382%        |
-| **4 pods**                  | 74% ✅      | 81%         | 90%         | 96%         |
-| **5 pods**                  | 59% ✅      | 65% ✅      | 72% ✅      | 76% ✅      |
-| **6 pods**                  | 49%         | 54%         | 60% ✅      | 64% ✅      |
-| **7 pods**                  | 42%         | 46%         | 52%         | 55%         |
+| Per-pod throughput          | 20.59 MiB/s | 18.72 MiB/s | 16.85 MiB/s | 15.91 MiB/s |
+| Total CPU demand            | 291%        | 321%        | 356%        | 377%        |
+| **4 pods**                  | 73% ✅      | 80%         | 89%         | 94%         |
+| **5 pods**                  | 58% ✅      | 64% ✅      | 71% ✅      | 75% ✅      |
+| **6 pods**                  | 49%         | 53%         | 59% ✅      | 63% ✅      |
+| **7 pods**                  | 42%         | 46%         | 51%         | 54%         |
 
 These values are theoretical because they're based on the single-pod results. Even
 when the HPA stabilized at the expected five pods, the observed CPU utilization
-was around 70% instead of the projected 65%. Real-world scenarios will likely
+was around 67% instead of the projected 64%. Real-world scenarios will likely
 fall somewhere in between the benchmark and the 10% slower band, which can lead
 to the results we observed.
 
-Comparing the observed CPU utilization (70%) with the theoretical prediction
-(64.97%) shows a difference of 7.74%:
+Comparing the observed CPU utilization (67%) with the theoretical prediction
+(64.10%) shows a difference of 4.52%:
 
 ```text
-((70% - 64.97%) / 64.97%) × 100 = 7.74%
+((67% - 64.10%) / 64.10%) × 100 = 4.52%
 ```
 
 This suggests that the pods in the original HPA run parsed data about
-7.74% more slowly than the benchmark predicted.
+4.52% more slowly than the benchmark predicted.
 {{< /collapsible >}}
 
 ## Results comparison
 
 | | 1 pod | 3 pods | 8 pods | HPA |
 | - | ----------------- | ------------------ | ------------------ | ------------------ |
-| Throughput | 16.93 MiB/s | 49.07 MiB/s | 62.52 MiB/s | **60.69 MiB/s** |
-| Events/s | 133,098 | 385,840 | 491,589 | **477,203** |
-| CPU per pod | 1000m (100%) | ~970m (97%) | ~470m (47%) | **~700m (70%)** |
+| Throughput | 18.72 MiB/s | 54.13 MiB/s | 59.63 MiB/s | **59.60 MiB/s** |
+| Events/s | 147,231 | 425,653 | 468,880 | **468,613** |
+| CPU per pod | ~990m (99%) | ~960m (96%) | ~440m (44%) | **~670m (67%)** |
 | Bottleneck | Vector CPU | Vector CPU | None | None |
-| Scaling vs. single pod | 1× | 2.90× | 3.69× | **3.58×** |
+| Scaling vs. single pod | 1× | 2.89× | 3.19× | **3.18×** |
 | Pod count | manual (1) | manual (3) | manual (8) | **auto (5)** |
 
 The HPA delivers throughput comparable to eight manually scaled pods with three fewer pods and no manual scaling.
 The HPA scales to five pods, matching the prediction
-and keeping CPU at its 70% target instead of
-leaving each pod with roughly 53% of unused CPU capacity.
+and keeping CPU at 67% instead of
+leaving each pod with roughly 56% of unused CPU capacity.
 
 ## Handling sudden bursts
 
 A sudden burst puts logs at risk before the HPA can add capacity. If requests
 time out before Vector accepts their events, those events are lost: the producer
-in this setup does not retry. Even with a constant log stream of 55 MiB/s,
+in this setup does not retry. Even with a constant log stream of 60 MiB/s,
 the CPU was saturated on the single pod before scaling. The HPA scaled from
-1 to 2 to 3 to 5 pods, reaching five at 107 seconds.
+1 to 2 to 3 to 5 pods, reaching five at 90 seconds.
 
 Consider a sudden burst that requires nine pods when only two are `Ready`.
 The HPA scales on CPU usage, not on how much traffic is waiting, and checks
