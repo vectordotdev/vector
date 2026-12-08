@@ -3608,7 +3608,7 @@ where
                 // the selected watcher drops the previous one, so retire its checkpoint too.
                 // Keep pending acknowledgements valid until normal checkpoint expiry.
                 if let Some(previous) = fp_map.get(&file_id) {
-                    checkpoints.finish_reader(previous.generation(), previous.get_file_position());
+                    checkpoints.discard_reader(previous.generation(), previous.get_file_position());
                 }
                 if checkpoint_is_durable {
                     checkpoints.register_reader_from_checkpoint(
@@ -8464,6 +8464,55 @@ mod tests {
             readers[&key].get_file_position(),
             10,
             "ignore_checkpoints concerns persisted positions, not live reader progress"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_displaced_startup_reader_does_not_pin_the_persisted_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkpoint_directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("a.log");
+        let second = directory.path().join("b.log");
+        std::fs::write(&first, b"same\nlines\n").unwrap();
+        std::fs::write(&second, b"same\nlines\n").unwrap();
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[first.clone(), second.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let key = server
+            .fingerprinter
+            .fingerprint_or_emit(&first, &mut small, &NoopEmitter)
+            .await
+            .expect("the copies must fingerprint");
+        let checkpointer = Checkpointer::new(checkpoint_directory.path());
+        let checkpoints = checkpointer.view();
+        let mut readers = ReaderRegistry::new();
+        for path in [first, second.clone()] {
+            server
+                .watch_new_file(path, key, &mut readers, &checkpoints, true)
+                .await;
+        }
+        let survivor = &readers[&key];
+        assert_eq!(survivor.path, second);
+        checkpoints.record_read(survivor.generation(), 5, Some(5));
+        checkpoints.acknowledge_reader(survivor.generation(), 5);
+        checkpointer.write_checkpoints().await.unwrap();
+
+        let mut restored = Checkpointer::new(checkpoint_directory.path());
+        restored.read_checkpoints(None).await;
+        assert_eq!(
+            restored
+                .view()
+                .get_start(key, true)
+                .map(|start| start.position),
+            Some(5),
+            "the displaced reader emitted nothing and must not hold the checkpoint at zero"
         );
     }
 

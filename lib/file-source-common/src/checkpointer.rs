@@ -529,6 +529,26 @@ impl CheckpointsView {
         }
     }
 
+    /// Drop a displaced reader at once when no acknowledgement is pending: kept until expiry, its
+    /// position would still constrain the persisted minimum of the fingerprint it shared.
+    /// Otherwise finish it like [`Self::finish_reader`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn discard_reader(&self, generation: OwnerGeneration, read_position: FilePosition) {
+        let mut readers = self.readers.write().expect("reader checkpoints poisoned");
+        let Some(reader) = readers.get_mut(&generation) else {
+            return;
+        };
+        if reader.finalized < reader.acknowledgement_target {
+            reader.read_position = read_position;
+            reader.completed_at = Some(Utc::now());
+        } else if let Some(reader) = readers.remove(&generation) {
+            self.index_reader(generation, reader.fingerprint, None);
+        }
+    }
+
     /// Exclude a reader replaced by its copy from resume lookups: its read position can end inside
     /// a record the copy has since completed. Its acknowledgements still constrain `get_state`.
     ///
@@ -1573,6 +1593,23 @@ mod test {
         view.remove_expired_before(after_expiry);
         assert_eq!(view.get(old), None);
         assert_eq!(view.get_acknowledged(new), Some(0));
+    }
+
+    #[test]
+    fn discarding_a_reader_keeps_it_only_for_pending_acknowledgements() {
+        let view = CheckpointsView::default();
+        let key = FileFingerprint::FirstLinesChecksum(1);
+        let idle = next_owner_generation();
+        let pending = next_owner_generation();
+        view.register_reader(Some(key), idle, 0);
+        view.register_reader(Some(key), pending, 0);
+        view.record_read(pending, 20, Some(20));
+
+        view.discard_reader(idle, 0);
+        view.discard_reader(pending, 20);
+
+        assert_eq!(view.get_reader_position(idle), None);
+        assert_eq!(view.get_reader_position(pending), Some(20));
     }
 
     #[test]
