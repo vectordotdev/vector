@@ -7,25 +7,6 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
-use futures::{Stream, StreamExt, stream::SelectAll};
-use http::{HeaderName, HeaderValue};
-use k8s_openapi::api::events::v1::Event as KubeEvent;
-use kube::{
-    Api, Client, Config as ClientConfig,
-    config::{KubeConfigOptions, Kubeconfig},
-    runtime::{WatchStreamExt, watcher},
-};
-use serde::Serialize;
-use sha2::{Digest, Sha256};
-use tokio::select;
-use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep, interval_at, sleep_until};
-use vector_lib::{
-    config::{LegacyKey, LogNamespace, log_schema},
-    internal_event::{ComponentEventsDropped, INTENTIONAL, emit},
-    lookup::{event_path, path},
-};
-
 use super::config::{self, KubernetesEventsConfig};
 use super::deduper::{DedupResult, Deduper, PendingDedupeRecord};
 use super::kube_timestamp_to_chrono;
@@ -43,6 +24,32 @@ use crate::{
         KubernetesEventsSerializationError, KubernetesEventsWatchError, StreamClosedError,
     },
     shutdown::ShutdownSignal,
+};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures::{Stream, StreamExt, stream::SelectAll};
+use http::{HeaderName, HeaderValue, Response};
+use http_body::Body as HttpBody;
+use http_body_util::BodyExt as _;
+use k8s_openapi::api::events::v1::Event as KubeEvent;
+use kube::{
+    Api, Client, Config as ClientConfig,
+    client::ClientBuilder,
+    config::{KubeConfigOptions, Kubeconfig},
+    runtime::{WatchStreamExt, watcher},
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::select;
+use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep, interval_at, sleep_until};
+use tower::util::MapResponseLayer;
+use vector_lib::{
+    config::{LegacyKey, LogNamespace, log_schema},
+    internal_event::{
+        ByteSize, BytesReceived, BytesReceivedHandle, ComponentEventsDropped, INTENTIONAL,
+        InternalEventHandle as _, Protocol, emit, register,
+    },
+    lookup::{event_path, path},
 };
 
 type WatchItem = (
@@ -105,8 +112,26 @@ fn checkpoint_stream(namespace: Option<&str>) -> String {
     )
 }
 
+fn measure_response_bytes<B>(
+    response: Response<B>,
+    bytes_received: BytesReceivedHandle,
+) -> Response<impl HttpBody<Data = Bytes, Error = B::Error> + Send + 'static>
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+{
+    response.map(move |body| {
+        body.map_frame(move |frame| {
+            if let Some(data) = frame.data_ref() {
+                bytes_received.emit(ByteSize(data.len()));
+            }
+            frame
+        })
+    })
+}
+
 pub(super) struct KubernetesEventsSource {
     client: Client,
+    lease_client: Option<Client>,
     namespaces: Vec<String>,
     type_filter: Option<HashSet<String>>,
     reason_filter: Option<HashSet<String>>,
@@ -147,10 +172,24 @@ impl SourceConfig for KubernetesEventsConfig {
                 .push((HeaderName::from_static("user-agent"), user_agent));
         }
 
-        let client = Client::try_from(client_config)?;
+        let protocol = match client_config.cluster_url.scheme_str() {
+            Some("https") => Protocol::HTTPS,
+            _ => Protocol::HTTP,
+        };
+        let lease_client = self
+            .leader_election
+            .enabled
+            .then(|| Client::try_from(client_config.clone()))
+            .transpose()?;
+        let bytes_received = register(BytesReceived::from(protocol));
+        let client = ClientBuilder::try_from(client_config)?
+            .with_layer(&MapResponseLayer::new(move |response| {
+                measure_response_bytes(response, bytes_received.clone())
+            }))
+            .build();
 
-        let source = KubernetesEventsSource::new(client, self)?;
-
+        let mut source = KubernetesEventsSource::new(client, self)?;
+        source.lease_client = lease_client;
         Ok(crate::sources::opaque_source(source.run(
             cx.out,
             cx.shutdown,
@@ -200,6 +239,7 @@ impl KubernetesEventsSource {
 
         Ok(Self {
             client,
+            lease_client: None,
             namespaces,
             type_filter,
             reason_filter,
@@ -325,7 +365,11 @@ impl KubernetesEventsSource {
         deduper: &mut Deduper,
         settings: LeaderElectionSettings,
     ) -> Result<(), ()> {
-        let coordinator = LeaseCoordinator::new(self.client.clone(), settings);
+        let lease_client = self
+            .lease_client
+            .clone()
+            .unwrap_or_else(|| self.client.clone());
+        let coordinator = LeaseCoordinator::new(lease_client, settings);
 
         loop {
             let Some(acquired) = coordinator
@@ -1558,6 +1602,123 @@ mod tests {
         assert!(
             futures::FutureExt::now_or_never(rx.next()).is_none(),
             "watch loop must not emit events past the renew deadline"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn events_client_counts_list_and_watch_bytes_separately_from_emitted_event_bytes() {
+        use crate::event::Metric;
+        use http::{Request, header::CONTENT_TYPE};
+        use kube::client::Body;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tower::service_fn;
+        use vector_lib::{event::MetricValue, metrics::Controller};
+
+        fn counter_value(controller: &Controller, name: &str) -> Option<f64> {
+            controller
+                .capture_metrics()
+                .into_iter()
+                .find(|metric: &Metric| metric.name() == name)
+                .and_then(|metric| match metric.value() {
+                    MetricValue::Counter { value } => Some(*value),
+                    _ => None,
+                })
+        }
+
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().unwrap();
+        controller.reset();
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let served_bytes = Arc::new(Mutex::new(0usize));
+        let service = {
+            let request_count = Arc::clone(&request_count);
+            let served_bytes = Arc::clone(&served_bytes);
+            service_fn(move |_request: Request<Body>| {
+                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
+                let body = if request_number == 0 {
+                    serde_json::json!({
+                        "apiVersion": "events.k8s.io/v1",
+                        "kind": "EventList",
+                        "metadata": { "resourceVersion": "50" },
+                        "items": [make_event("listed", "45", Utc::now())],
+                    })
+                    .to_string()
+                    .into_bytes()
+                } else {
+                    format!(
+                        "{}\n",
+                        serde_json::json!({
+                            "type": "ADDED",
+                            "object": make_event("watched", "51", Utc::now()),
+                        })
+                    )
+                    .into_bytes()
+                };
+                *served_bytes.lock().unwrap() += body.len();
+                async move {
+                    Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                }
+            })
+        };
+
+        let bytes_received = register(BytesReceived::from(Protocol::HTTP));
+        let client = ClientBuilder::new(service, "default")
+            .with_layer(&MapResponseLayer::new(move |response| {
+                measure_response_bytes(response, bytes_received.clone())
+            }))
+            .build();
+        let api: Api<KubeEvent> = Api::all(client);
+        let mut events = Box::pin(checkpoint_watcher::resumable_watcher(
+            api,
+            watcher::Config::default(),
+            None,
+        ));
+
+        loop {
+            if matches!(
+                events.next().await.unwrap().unwrap(),
+                checkpoint_watcher::Event::Apply {
+                    kind: ApplyKind::Added,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+
+        let expected = f64::from(
+            u32::try_from(*served_bytes.lock().unwrap()).expect("test payload fits in u32"),
+        );
+        assert!(expected > 0.0);
+        assert_eq!(
+            counter_value(controller, "component_received_bytes_total"),
+            Some(expected)
+        );
+        assert_eq!(
+            counter_value(controller, "component_received_event_bytes_total"),
+            None
+        );
+
+        emit(KubernetesEventsReceived {
+            byte_size: vector_lib::json_size::JsonSize::new(7),
+        });
+        assert_eq!(
+            counter_value(controller, "component_received_bytes_total"),
+            Some(expected)
+        );
+        assert_eq!(
+            counter_value(controller, "component_received_event_bytes_total"),
+            Some(7.0)
         );
     }
 }
