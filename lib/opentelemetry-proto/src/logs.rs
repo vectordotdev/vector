@@ -327,11 +327,13 @@ impl ExportLogsServiceRequest {
             log_record,
         }: ResourceLog,
     ) {
-        if !self
-            .resource_logs
-            .last()
-            .is_some_and(|group| group.resource == resource && group.schema_url.is_empty())
-        {
+        if !self.resource_logs.last().is_some_and(|group| {
+            group.schema_url.is_empty()
+                && option_eq_by(group.resource.as_ref(), resource.as_ref(), |left, right| {
+                    left.dropped_attributes_count == right.dropped_attributes_count
+                        && attributes_match(&left.attributes, &right.attributes)
+                })
+        }) {
             self.resource_logs.push(ResourceLogs {
                 resource,
                 ..Default::default()
@@ -342,11 +344,15 @@ impl ExportLogsServiceRequest {
             .last_mut()
             .expect("resource group exists");
 
-        if let Some(scope_group) = resource_group
-            .scope_logs
-            .last_mut()
-            .filter(|group| group.scope == scope && group.schema_url.is_empty())
-        {
+        if let Some(scope_group) = resource_group.scope_logs.last_mut().filter(|group| {
+            group.schema_url.is_empty()
+                && option_eq_by(group.scope.as_ref(), scope.as_ref(), |left, right| {
+                    left.name == right.name
+                        && left.version == right.version
+                        && left.dropped_attributes_count == right.dropped_attributes_count
+                        && attributes_match(&left.attributes, &right.attributes)
+                })
+        }) {
             scope_group.log_records.push(log_record);
         } else {
             resource_group.scope_logs.push(ScopeLogs {
@@ -355,6 +361,47 @@ impl ExportLogsServiceRequest {
                 ..Default::default()
             });
         }
+    }
+}
+
+fn option_eq_by<T>(left: Option<&T>, right: Option<&T>, eq: impl FnOnce(&T, &T) -> bool) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => eq(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn attributes_match(left: &[KeyValue], right: &[KeyValue]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.key == right.key
+                && option_eq_by(
+                    left.value.as_ref(),
+                    right.value.as_ref(),
+                    attribute_values_match,
+                )
+        })
+}
+
+fn attribute_values_match(left: &AnyValue, right: &AnyValue) -> bool {
+    match (&left.value, &right.value) {
+        (Some(PBValue::DoubleValue(left)), Some(PBValue::DoubleValue(right))) => {
+            // Grouping must preserve the double bits carried on the wire, including signed zero.
+            left.to_bits() == right.to_bits()
+        }
+        (Some(PBValue::ArrayValue(left)), Some(PBValue::ArrayValue(right))) => {
+            left.values.len() == right.values.len()
+                && left
+                    .values
+                    .iter()
+                    .zip(&right.values)
+                    .all(|(left, right)| attribute_values_match(left, right))
+        }
+        (Some(PBValue::KvlistValue(left)), Some(PBValue::KvlistValue(right))) => {
+            attributes_match(&left.values, &right.values)
+        }
+        _ => left == right,
     }
 }
 
@@ -1016,6 +1063,61 @@ mod tests {
             }
 
             assert_eq!(grouped, expected);
+        }
+    }
+
+    #[test]
+    fn grouping_preserves_signed_zero_in_resource_and_scope_attributes() {
+        let make_request = |resource_zero, scope_zero| {
+            let mut export = full_request();
+            let resource_logs = &mut export.resource_logs[0];
+            resource_logs
+                .resource
+                .as_mut()
+                .unwrap()
+                .attributes
+                .push(kv("zero", PBValue::DoubleValue(resource_zero)));
+            let array = PBValue::ArrayValue(ArrayValue {
+                values: vec![AnyValue {
+                    value: Some(PBValue::DoubleValue(scope_zero)),
+                }],
+            });
+            let nested = PBValue::KvlistValue(KeyValueList {
+                values: vec![kv("array", array)],
+            });
+            resource_logs.scope_logs[0]
+                .scope
+                .as_mut()
+                .unwrap()
+                .attributes
+                .push(kv("zero", nested));
+            export
+        };
+        let positive = make_request(0.0, 0.0);
+        let different_resource = make_request(-0.0, 0.0);
+        let different_scope = make_request(-0.0, -0.0);
+        let mut expected = positive.clone();
+        let mut second_resource = different_resource.resource_logs[0].clone();
+        second_resource
+            .scope_logs
+            .extend_from_slice(&different_scope.resource_logs[0].scope_logs);
+        expected.resource_logs.push(second_resource);
+
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            let events = [
+                positive.clone(),
+                different_resource.clone(),
+                different_scope.clone(),
+            ]
+            .into_iter()
+            .flat_map(|request| request.resource_logs)
+            .flat_map(|resource| resource.into_event_iter(namespace));
+            let mut grouped = ExportLogsServiceRequest::default();
+            for event in events {
+                grouped.push_native_log(event.into_log());
+            }
+
+            assert_eq!(grouped.encode_to_vec(), expected.encode_to_vec());
         }
     }
 
