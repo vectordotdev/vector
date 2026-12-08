@@ -107,7 +107,14 @@ generated: components: sources: kubernetes_events: configuration: {
 				description: """
 					Environment variable containing this replica's leader election identity.
 
-					If this variable is not set, Vector falls back to `HOSTNAME`.
+					Vector reads this environment variable and falls back to `HOSTNAME` if it is unset or
+					empty.
+
+					The resolved value must be unique per replica; if two replicas share an identity, both
+					treat the Lease as self-held and stream events simultaneously. In Kubernetes, expose
+					`metadata.name` via the Downward API as `VECTOR_SELF_POD_NAME`, or point
+					`identity_env_var` at another environment variable with a unique per-replica value (for
+					example, when running multiple Vector processes on the same host).
 					"""
 				required: false
 				type: string: {
