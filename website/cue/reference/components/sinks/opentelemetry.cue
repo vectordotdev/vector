@@ -39,8 +39,19 @@ components: sinks: opentelemetry: {
 			"""]
 		warnings: [
 			"""
-				Batching only works with `encoding.codec: otlp`, which encodes events as protobuf
-				and supports native batching (recommended). The legacy `encoding.codec: json` path
+				The gRPC transport accepts logs and metrics. Each request defaults to a maximum
+				of 1,000 events or 4 MiB of uncompressed Protobuf. Set `compression` to `none`,
+				`gzip`, or `zstd` and use `request.headers.authorization` for credentials.
+				gRPC uses the default compression level. Use the HTTP transport for traces.
+				""",
+			"""
+				The nested `protocol` block for OTLP/HTTP is deprecated. Use `protocol: http` and move
+				its settings to the sink's top level. See the
+				[migration guide](/deprecations/#opentelemetry-nested-protocol).
+				""",
+			"""
+				For OTLP/HTTP, batching requires `encoding.codec: otlp`, which encodes events as
+				protobuf. The legacy `encoding.codec: json` path
 				produces newline-delimited JSON, which is not a valid OTLP request body, so on
 				that path you must either set `batch.max_events: 1` or merge events into a single
 				envelope upstream with the [`reduce`](\(urls.vector_reduce_transform)) transform.
@@ -50,6 +61,7 @@ components: sinks: opentelemetry: {
 	}
 
 	configuration: generated.components.sinks.opentelemetry.configuration
+	configuration: encoding: type: object: examples: [{codec: "otlp"}]
 	how_it_works: {
 		otlp_root_fields: {
 			title: "Events with the OTLP structure"
@@ -219,14 +231,14 @@ components: sinks: opentelemetry: {
 					emit_syslog:
 						inputs: ["remap_syslog"]
 						type: opentelemetry
-						protocol:
-							type: http
-							uri: http://localhost:5318/v1/logs
-							method: post
-							encoding:
-								codec: json
-							framing:
-								method: newline_delimited
+						protocol: http
+						uri: http://localhost:5318/v1/logs
+						method: post
+						encoding:
+							codec: json
+						framing:
+							method: newline_delimited
+						request:
 							headers:
 								content-type: application/json
 				```

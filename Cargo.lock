@@ -8734,9 +8734,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.14"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bda66fc9667c18cb2758a2ac84d1167245054bcf85d5d1aaa6923f45801bdd02"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -13156,7 +13156,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vdev"
-version = "0.3.48"
+version = "0.3.50"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -13398,6 +13398,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-reflection",
+ "tonic-types",
  "tower",
  "tower-http",
  "tower-test",
@@ -13605,6 +13606,7 @@ dependencies = [
  "enumflags2",
  "env-test-util",
  "float_eq",
+ "foreign-types",
  "futures",
  "futures-util",
  "indexmap 2.14.2",
@@ -13892,11 +13894,12 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vrl"
 version = "0.40.0"
-source = "git+https://github.com/vectordotdev/vrl.git?branch=main#677c2c195f976bf21751439f337b6b204e7b70c2"
+source = "git+https://github.com/vectordotdev/vrl.git?branch=main#9e6a3e7360107657a8ec87af14164c2eccaf3cb7"
 dependencies = [
  "aes",
  "aes-siv",
  "arbitrary",
+ "arrayvec",
  "base16",
  "base62",
  "base64-simd",
