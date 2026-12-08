@@ -200,7 +200,7 @@ pub async fn send_encodable<I, E: From<std::io::Error> + std::fmt::Debug>(
 ///
 /// # Panics
 ///
-/// Panics if connecting, configuring TLS, reading certificates, writing lines, or shutting down TLS fails.
+/// Panics if connecting, configuring TLS, reading certificates, writing lines, or closing the connection fails.
 pub async fn send_lines_tls(
     addr: SocketAddr,
     host: String,
@@ -246,6 +246,11 @@ pub async fn send_lines_tls(
 
     // Send close_notify through TLS before shutting down the underlying TCP stream.
     sink.get_mut().shutdown().await.unwrap();
+    // Keep reading until the server closes so that dropping the socket does not
+    // abort its TLS 1.3 handshake while it is still writing session tickets.
+    tokio::io::copy(sink.get_mut(), &mut tokio::io::sink())
+        .await
+        .unwrap();
 
     Ok(local_addr)
 }
@@ -882,7 +887,10 @@ mod tests {
     };
 
     use openssl::ssl::{ErrorCode, Ssl, SslVersion};
-    use tokio::{io::AsyncReadExt as _, net::TcpListener};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
     use tokio_openssl::SslStream;
 
     use super::{retry_until, send_lines_tls};
@@ -917,6 +925,7 @@ mod tests {
                 ErrorCode::ZERO_RETURN,
                 "expected close_notify"
             );
+            stream
         };
         let client = send_lines_tls(
             address,
@@ -926,9 +935,19 @@ mod tests {
             Path::new(tls::TEST_PEM_CLIENT_CRT_PATH),
             Path::new(tls::TEST_PEM_CLIENT_KEY_PATH),
         );
+        tokio::pin!(client);
         tokio::time::timeout(Duration::from_secs(10), async {
-            let ((), result) = tokio::join!(server, client);
-            result.unwrap();
+            let mut stream = tokio::select! {
+                result = &mut client => panic!("sender closed before the server: {result:?}"),
+                stream = server => stream,
+            };
+            assert!(
+                futures::poll!(client.as_mut()).is_pending(),
+                "sender must keep reading until the server closes"
+            );
+            stream.shutdown().await.unwrap();
+            drop(stream);
+            client.await.unwrap();
         })
         .await
         .expect("TLS transfer and shutdown should complete");
