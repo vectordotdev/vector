@@ -18,7 +18,7 @@ use vector_lib::{
         paths_provider::{Glob, MatchOptions},
     },
     file_source_common::{
-        Checkpointer, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
+        Checkpointer, CheckpointsView, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
     },
     finalizer::OrderedFinalizer,
     internal_event::emit,
@@ -464,6 +464,14 @@ pub(crate) struct FinalizerEntry {
     pub(crate) offset: u64,
 }
 
+fn record_ack(status: BatchStatus, entry: &FinalizerEntry, checkpoints: &CheckpointsView) {
+    if status == BatchStatus::Delivered {
+        checkpoints.acknowledge_reader(entry.generation, entry.offset);
+    } else {
+        checkpoints.finalize_reader(entry.generation, entry.offset);
+    }
+}
+
 impl Default for FileConfig {
     fn default() -> Self {
         Self {
@@ -700,11 +708,7 @@ pub fn file_source(
         let checkpoints = checkpointer.view();
         crate::spawn_in_current_span(async move {
             while let Some((status, entry)) = ack_stream.next().await {
-                if status == BatchStatus::Delivered {
-                    checkpoints.acknowledge_reader(entry.generation, entry.offset);
-                } else {
-                    checkpoints.finalize_reader(entry.generation, entry.offset);
-                }
+                record_ack(status, &entry, &checkpoints);
             }
             send_shutdown.send(())
         });
@@ -980,6 +984,34 @@ mod tests {
             wait_for_atomic_usize_timeout_ms,
         },
     };
+
+    #[test]
+    fn non_delivered_ack_finalizes_without_advancing_the_checkpoint() {
+        for status in [BatchStatus::Rejected, BatchStatus::Errored] {
+            let checkpoints = CheckpointsView::default();
+            let fingerprint =
+                vector_lib::file_source_common::FileFingerprint::FirstLinesChecksum(1);
+            let generation = vector_lib::file_source_common::next_owner_generation();
+            checkpoints.register_reader_from_checkpoint(Some(fingerprint), generation, 0);
+            checkpoints.record_read(generation, 20, Some(20));
+            checkpoints.acknowledge_reader(generation, 10);
+            checkpoints.record_read(generation, 30, Some(30));
+
+            record_ack(
+                status,
+                &FinalizerEntry {
+                    generation,
+                    offset: 30,
+                },
+                &checkpoints,
+            );
+
+            assert_eq!(checkpoints.get_acknowledged(fingerprint), Some(10));
+            checkpoints.finish_reader(generation, 30);
+            checkpoints.remove_expired_before(Utc::now() + chrono::Duration::hours(1));
+            assert_eq!(checkpoints.get_reader_position(generation), None);
+        }
+    }
 
     #[test]
     fn generate_config() {
