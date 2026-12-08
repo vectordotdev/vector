@@ -372,6 +372,7 @@ async fn wait_for_lease_holder(
             "-n",
             namespace,
             lease_name,
+            "--ignore-not-found",
             "-o",
             "jsonpath={.spec.holderIdentity}",
         ])
