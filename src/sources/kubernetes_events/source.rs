@@ -1543,50 +1543,60 @@ mod tests {
         use http::{Request, Response, StatusCode, header::CONTENT_TYPE};
         use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
         use kube::client::Body;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
         use tower::service_fn;
 
-        let service = service_fn(|request: Request<Body>| async move {
-            if request.uri().path().contains("/leases/") {
-                let body: BoxBody<Bytes, std::io::Error> = Full::new(Bytes::from(
-                    serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "Status",
-                        "status": "Failure",
-                        "message": "apiserver unavailable",
-                        "reason": "InternalError",
-                        "code": 500,
-                    })
-                    .to_string(),
-                ))
-                .map_err(|never| match never {})
-                .boxed();
-                return Ok::<_, std::io::Error>(
-                    Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(body)
-                        .unwrap(),
-                );
-            }
+        let watch_requests = Arc::new(AtomicUsize::new(0));
+        let service = {
+            let watch_requests = Arc::clone(&watch_requests);
+            service_fn(move |request: Request<Body>| {
+                let watch_requests = Arc::clone(&watch_requests);
+                async move {
+                    if request.uri().path().contains("/leases/") {
+                        let body: BoxBody<Bytes, std::io::Error> = Full::new(Bytes::from_static(
+                            br#"{"apiVersion":"v1","kind":"Status","status":"Failure","message":"apiserver unavailable","reason":"InternalError","code":500}"#,
+                        ))
+                        .map_err(|never| match never {})
+                        .boxed();
+                        return Ok::<_, std::io::Error>(
+                            Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(body)
+                                .unwrap(),
+                        );
+                    }
 
-            // Deliver a watch event after renew_deadline (5s) but before the second retry tick (8s).
-            let event = make_event("uid-late", "41", Utc::now());
-            let line = format!(
-                "{}\n",
-                serde_json::json!({ "type": "MODIFIED", "object": event })
-            );
-            let stream = futures::stream::once(async move {
-                tokio::time::sleep(Duration::from_millis(5_500)).await;
-                Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(line)))
-            });
-            let body = BodyExt::boxed(StreamBody::new(stream));
-            Ok::<_, std::io::Error>(
-                Response::builder()
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(body)
-                    .unwrap(),
-            )
-        });
+                    let uri = request.uri().to_string();
+                    assert!(
+                        uri.contains("watch=true") && uri.contains("resourceVersion=40"),
+                        "expected resumed watch request from resourceVersion 40, got {uri}"
+                    );
+                    watch_requests.fetch_add(1, Ordering::SeqCst);
+
+                    // Deliver a watch event after renew_deadline (5s) but before the second retry tick (8s).
+                    let event = make_event("uid-late", "41", Utc::now());
+                    let line = format!(
+                        "{}\n",
+                        serde_json::json!({ "type": "MODIFIED", "object": event })
+                    );
+                    let stream = futures::stream::once(async move {
+                        tokio::time::sleep(Duration::from_millis(5_500)).await;
+                        Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(line)))
+                    });
+                    let body = BodyExt::boxed(StreamBody::new(stream));
+                    Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(body)
+                            .unwrap(),
+                    )
+                }
+            })
+        };
 
         let client = Client::new(service, "default");
         let mut source =
@@ -1603,7 +1613,7 @@ mod tests {
         let coordinator = LeaseCoordinator::new(client, settings);
 
         let mut checkpoints = ResourceVersionCheckpoints::new("config".to_string());
-        checkpoints.set("all".to_string(), "40".to_string());
+        checkpoints.set(checkpoint_stream(None), "40".to_string());
         let started_at = Instant::now();
         let acquired = AcquiredLeadership {
             checkpoints,
@@ -1632,6 +1642,7 @@ mod tests {
             LeadershipEnd::Lost("renew_deadline_exceeded")
         ));
         assert_eq!(started_at.elapsed(), Duration::from_secs(5));
+        assert_eq!(watch_requests.load(Ordering::SeqCst), 1);
         assert!(
             futures::FutureExt::now_or_never(rx.next()).is_none(),
             "watch loop must not emit events past the renew deadline"
