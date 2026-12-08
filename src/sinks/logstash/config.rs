@@ -203,7 +203,11 @@ impl LogstashConfig {
                 let uri = endpoint.parse::<http::Uri>()?;
                 let host = uri
                     .host()
-                    .ok_or_else(|| format!("Missing host in endpoint `{endpoint}`."))?
+                    .ok_or_else(|| format!("Missing host in endpoint `{endpoint}`."))?;
+                let host = host
+                    .strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .unwrap_or(host)
                     .to_string();
                 let port = uri
                     .port_u16()
@@ -306,6 +310,15 @@ mod tests {
     fn requires_endpoint_port() {
         let config = parse("routing:\n  endpoints: [\"logstash.example.com\"]");
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn strips_brackets_from_ipv6_endpoint() {
+        let config = parse("routing:\n  endpoints: [\"[::1]:5044\"]");
+        assert_eq!(
+            config.validate_endpoint().unwrap(),
+            ("::1".to_string(), 5044)
+        );
     }
 
     async fn healthcheck(addr: SocketAddr, tls: Option<TlsEnableableConfig>) -> crate::Result<()> {
