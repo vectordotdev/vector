@@ -505,7 +505,7 @@ impl FileWatcher {
         clippy::too_many_lines,
         reason = "Startup keeps the idle fast path next to the regular reader setup."
     )]
-    async fn new_with_checkpointed_gzip(
+    pub(crate) async fn new_with_checkpointed_gzip(
         path: PathBuf,
         read_from: ReadFrom,
         ignore_before: Option<DateTime<Utc>>,
@@ -1031,6 +1031,11 @@ impl FileWatcher {
     #[inline]
     pub fn holds_file_handle(&self) -> bool {
         self.is_active() && !self.gzip_read_skipped
+    }
+
+    /// Whether this watcher intentionally skipped a gzip backlog.
+    pub(crate) fn gzip_read_skipped(&self) -> bool {
+        self.gzip_read_skipped
     }
 
     /// Whether `path` denotes this watcher's logical path. Notify reports absolute paths while a

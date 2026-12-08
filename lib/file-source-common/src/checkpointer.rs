@@ -70,8 +70,23 @@ pub struct ReaderCheckpoint {
     pub position: FilePosition,
 }
 
+/// Where a newly watched file starts reading, as selected by [`CheckpointsView::get_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartPosition {
+    pub position: FilePosition,
+    /// Whether the position may be persisted before a new acknowledgement.
+    pub durable: bool,
+    /// Whether it is a live reader's progress, so a gzip copy is decoded up to it rather than
+    /// treated as already processed.
+    pub resume_gzip: bool,
+}
+
 /// Progress of an independently owned reader. An incomplete fingerprint is not a key borrowed
 /// from another file: it stays absent until discovery can identify this reader's content.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Checkpoint lifecycle flags are independent of gzip skip state."
+)]
 #[derive(Debug)]
 struct GenerationCheckpoint {
     fingerprint: Option<FileFingerprint>,
@@ -83,6 +98,8 @@ struct GenerationCheckpoint {
     finalized: FilePosition,
     /// Whether this generation represents progress that should survive a restart.
     durable: bool,
+    /// Whether this reader deliberately skipped its gzip backlog; restarts of it keep the policy.
+    gzip_skipped: bool,
     /// A copy handoff replaced this generation for runtime resume lookups.
     superseded_by_copy: bool,
     read_position: FilePosition,
@@ -167,13 +184,13 @@ impl CheckpointsView {
             .min()
     }
 
-    /// Return the selected starting position and whether it is safe to persist before a new ack.
+    /// Select where a newly watched file with this fingerprint starts reading.
     ///
     /// # Panics
     ///
     /// Panics if an internal lock is poisoned.
     #[must_use]
-    pub fn get_with_durability(&self, fng: FileFingerprint) -> Option<(FilePosition, bool)> {
+    pub fn get_start(&self, fng: FileFingerprint) -> Option<StartPosition> {
         let readers = self.readers.read().expect("reader checkpoints poisoned");
         let index = self
             .reader_fingerprints
@@ -185,23 +202,44 @@ impl CheckpointsView {
             .flatten()
             .filter_map(|generation| readers.get(generation))
             .filter(|reader| !reader.superseded_by_copy)
-            .map(|reader| {
-                (
-                    reader.read_position.max(reader.acknowledged),
-                    reader.durable,
-                )
+            .map(|reader| StartPosition {
+                position: reader.read_position.max(reader.acknowledged),
+                durable: reader.durable,
+                resume_gzip: !reader.gzip_skipped,
             });
-        let loaded = self.loaded.get(&fng).map(|entry| (entry.position, true));
-        live.chain(loaded).fold(None, |selected, candidate| {
-            Some(match selected {
-                None => candidate,
-                Some((position, _)) if candidate.0 < position => candidate,
-                Some((position, durable)) if candidate.0 == position => {
-                    (position, durable || candidate.1)
-                }
-                Some(selected) => selected,
-            })
+        let loaded = self.loaded.get(&fng).map(|entry| StartPosition {
+            position: entry.position,
+            durable: true,
+            resume_gzip: false,
+        });
+        // The lowest position wins; equal positions combine their flags.
+        live.chain(loaded).reduce(|selected, candidate| {
+            match candidate.position.cmp(&selected.position) {
+                std::cmp::Ordering::Less => candidate,
+                std::cmp::Ordering::Equal => StartPosition {
+                    durable: selected.durable || candidate.durable,
+                    resume_gzip: selected.resume_gzip || candidate.resume_gzip,
+                    ..selected
+                },
+                std::cmp::Ordering::Greater => selected,
+            }
         })
+    }
+
+    /// Record whether this live reader intentionally skipped a gzip backlog.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn set_reader_gzip_read_skipped(&self, generation: OwnerGeneration, skipped: bool) {
+        if let Some(reader) = self
+            .readers
+            .write()
+            .expect("reader checkpoints poisoned")
+            .get_mut(&generation)
+        {
+            reader.gzip_skipped = skipped;
+        }
     }
 
     /// Return the current progress for one reader, without including other generations that share
@@ -321,6 +359,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: position,
                 durable: durable || (durable_if_loaded && loaded_checkpoint),
+                gzip_skipped: false,
                 superseded_by_copy: false,
                 read_position: position,
                 acknowledgement_target: position,
@@ -389,6 +428,7 @@ impl CheckpointsView {
                     || (previous_durable
                         && fingerprint
                             .is_none_or(|fingerprint| fingerprint == previous.fingerprint)),
+                gzip_skipped: false,
                 superseded_by_copy: false,
                 read_position: position,
                 acknowledgement_target: position,
@@ -549,6 +589,7 @@ impl CheckpointsView {
         // Only a reset of the same content overrides stored progress; new content starts fresh.
         let durable = loaded_checkpoint
             || (previous.durable && previous.fingerprint == Some(new_fingerprint));
+        let gzip_skipped = previous.gzip_skipped;
         previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
         previous.completed_at = Some(Utc::now());
@@ -561,6 +602,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
+                gzip_skipped,
                 superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -592,6 +634,7 @@ impl CheckpointsView {
             return false;
         };
         let durable = previous.durable;
+        let gzip_skipped = previous.gzip_skipped;
         let provisional_fingerprint = previous.fingerprint.or(previous.provisional_fingerprint);
         previous.read_position = previous.read_position.min(previous.acknowledgement_target);
         previous.provisional_fingerprint = None;
@@ -605,6 +648,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
+                gzip_skipped,
                 superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -644,6 +688,7 @@ impl CheckpointsView {
         let durable = loaded_checkpoint
             || (previous.durable
                 && fingerprint.is_none_or(|fingerprint| previous.fingerprint == Some(fingerprint)));
+        let gzip_skipped = previous.gzip_skipped;
         self.index_reader(old, previous.fingerprint, None);
         previous.fingerprint = None;
         previous.provisional_fingerprint = None;
@@ -657,6 +702,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
+                gzip_skipped,
                 superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
@@ -906,7 +952,7 @@ mod test {
 
     use super::{
         CHECKPOINT_FILE_NAME, Checkpoint, Checkpointer, CheckpointsView, FileFingerprint,
-        FilePosition, ReaderCheckpoint, State, TMP_FILE_NAME, next_owner_generation,
+        FilePosition, ReaderCheckpoint, StartPosition, State, TMP_FILE_NAME, next_owner_generation,
     };
 
     #[test]
@@ -1305,13 +1351,27 @@ mod test {
         let fingerprint = FileFingerprint::FirstLinesChecksum(1);
         let generation = next_owner_generation();
         view.register_reader(Some(fingerprint), generation, 0);
-        assert_eq!(view.get_with_durability(fingerprint), Some((0, false)));
+        assert_eq!(
+            view.get_start(fingerprint),
+            Some(StartPosition {
+                position: 0,
+                durable: false,
+                resume_gzip: true,
+            })
+        );
 
         let State::V1 { checkpoints } = view.get_state();
         assert!(checkpoints.is_empty());
 
         view.acknowledge_reader(generation, 10);
-        assert_eq!(view.get_with_durability(fingerprint), Some((10, true)));
+        assert_eq!(
+            view.get_start(fingerprint),
+            Some(StartPosition {
+                position: 10,
+                durable: true,
+                resume_gzip: true,
+            })
+        );
 
         let State::V1 { checkpoints } = view.get_state();
         assert_eq!(checkpoints.len(), 1);
@@ -1327,7 +1387,14 @@ mod test {
             position: 0,
             modified: Utc::now(),
         });
-        assert_eq!(view.get_with_durability(fingerprint), Some((0, true)));
+        assert_eq!(
+            view.get_start(fingerprint),
+            Some(StartPosition {
+                position: 0,
+                durable: true,
+                resume_gzip: false,
+            })
+        );
         view.register_reader_from_checkpoint(Some(fingerprint), next_owner_generation(), 0);
 
         let State::V1 { checkpoints } = view.get_state();
@@ -1484,6 +1551,34 @@ mod test {
     }
 
     #[test]
+    fn restarted_readers_keep_their_gzip_skip_policy() {
+        let old_key = FileFingerprint::FirstLinesChecksum(1);
+        let new_key = FileFingerprint::FirstLinesChecksum(2);
+        let skipped_view = || {
+            let view = CheckpointsView::default();
+            let old = next_owner_generation();
+            view.register_reader(Some(old_key), old, 0);
+            view.set_reader_gzip_read_skipped(old, true);
+            (view, old, next_owner_generation())
+        };
+        let resumes_gzip =
+            |view: &CheckpointsView| view.get_start(new_key).map(|start| start.resume_gzip);
+
+        let (view, old, new) = skipped_view();
+        assert!(view.restart_reader_preserving_previous_checkpoint(new_key, old, new));
+        assert_eq!(resumes_gzip(&view), Some(false));
+
+        let (view, old, new) = skipped_view();
+        assert!(view.restart_reader_preserving_previous_checkpoint_without_fingerprint(old, new));
+        assert!(view.bind_reader(new, new_key));
+        assert_eq!(resumes_gzip(&view), Some(false));
+
+        let (view, old, new) = skipped_view();
+        assert!(view.restart_reader(new_key, old, new));
+        assert_eq!(resumes_gzip(&view), Some(false));
+    }
+
+    #[test]
     fn copy_handoff_uses_successor_progress_for_runtime_lookups() {
         let view = CheckpointsView::default();
         let fingerprint = FileFingerprint::FirstLinesChecksum(1);
@@ -1511,7 +1606,14 @@ mod test {
         assert_eq!(view.get_reader_position(original), Some(14));
         assert_eq!(view.get_reader_position(copy), Some(15));
         assert_eq!(view.get(fingerprint), Some(15));
-        assert_eq!(view.get_with_durability(fingerprint), Some((15, true)));
+        assert_eq!(
+            view.get_start(fingerprint),
+            Some(StartPosition {
+                position: 15,
+                durable: true,
+                resume_gzip: true,
+            })
+        );
         assert_eq!(view.get_acknowledged(fingerprint), Some(0));
         let State::V1 { checkpoints } = view.get_state();
         assert_eq!(checkpoints.len(), 1);

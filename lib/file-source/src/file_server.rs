@@ -2192,6 +2192,9 @@ where
                 && (outcome.fingerprint().is_some() || rewrite_suspected)
                 && let Some(old_key) = existing_key
             {
+                let checkpointed_gzip_was_skipped = fp_map
+                    .get(&old_key)
+                    .is_some_and(FileWatcher::gzip_read_skipped);
                 let watcher = fp_map.get_mut(&old_key).expect("indexed path exists");
                 let original_inode_still_at_reader_path = watcher.path != path
                     && !watcher.path_was_relocated()
@@ -2215,13 +2218,25 @@ where
                         continue;
                     }
                     let replacement = if copy_handoff {
-                        FileWatcher::new_for_copy_handoff(
-                            path.clone(),
-                            read_from,
-                            self.max_line_bytes,
-                            self.line_delimiter.clone(),
-                        )
-                        .await
+                        if checkpointed_gzip_was_skipped {
+                            FileWatcher::new(
+                                path.clone(),
+                                read_from,
+                                None,
+                                self.max_line_bytes,
+                                self.line_delimiter.clone(),
+                                false,
+                            )
+                            .await
+                        } else {
+                            FileWatcher::new_for_copy_handoff(
+                                path.clone(),
+                                read_from,
+                                self.max_line_bytes,
+                                self.line_delimiter.clone(),
+                            )
+                            .await
+                        }
                     } else {
                         FileWatcher::new(
                             path.clone(),
@@ -2394,6 +2409,10 @@ where
                                 replacement.generation(),
                                 replacement.get_file_position(),
                                 old.emitted_position,
+                            );
+                            checkpoints.set_reader_gzip_read_skipped(
+                                replacement.generation(),
+                                replacement.gzip_read_skipped(),
                             );
                             replacement.mark_found();
                             if copy_handoff {
@@ -3513,21 +3532,27 @@ where
         // `kubernetes_logs` source returns the files well after start-up, once it has populated
         // them from the k8s metadata, so we now just always use the checkpoints unless opted out.
         // https://github.com/vectordotdev/vector/issues/7139
-        let (read_from, checkpoint_is_durable) = if self.ignore_checkpoints {
-            (fallback, false)
-        } else if let Some((position, durable)) = checkpoints.get_with_durability(file_id) {
-            (ReadFrom::Checkpoint(position), durable)
-        } else {
-            (fallback, false)
-        };
+        let (read_from, checkpoint_is_durable, resume_checkpointed_gzip) =
+            if self.ignore_checkpoints {
+                (fallback, false, false)
+            } else if let Some(start) = checkpoints.get_start(file_id) {
+                (
+                    ReadFrom::Checkpoint(start.position),
+                    start.durable,
+                    start.resume_gzip,
+                )
+            } else {
+                (fallback, false, false)
+            };
 
-        match FileWatcher::new(
+        match FileWatcher::new_with_checkpointed_gzip(
             path.clone(),
             read_from,
             self.ignore_before,
             self.max_line_bytes,
             self.line_delimiter.clone(),
             self.idle_timeout.is_some(),
+            resume_checkpointed_gzip,
         )
         .await
         {
@@ -3585,6 +3610,10 @@ where
                         watcher.get_file_position(),
                     );
                 }
+                checkpoints.set_reader_gzip_read_skipped(
+                    watcher.generation(),
+                    watcher.gzip_read_skipped(),
+                );
                 fp_map.insert(file_id, watcher);
             }
             Err(error) => self.emitter.emit_file_watch_error(&path, error),
@@ -8110,6 +8139,191 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copytruncate_rekey_resumes_an_unread_gzip_archive() {
+        use async_compression::tokio::bufread::GzipEncoder;
+        use tokio::io::AsyncReadExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("app.log");
+        let archive = directory.path().join("app.log.1.gz");
+        let original = b"old-header\narchive-one\narchive-two\n";
+        let replacement = b"new-header\ncurrent-one\n";
+        std::fs::write(&current, original).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("app.log*")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 1,
+            },
+            1024,
+            true,
+        );
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let old_key = server
+            .fingerprinter
+            .fingerprint_or_emit(&current, &mut small, &NoopEmitter)
+            .await
+            .expect("the original file must fingerprint");
+        // Leave the original reader undrained until its compressed archive is discovered.
+        let watcher = FileWatcher::new(
+            current.clone(),
+            ReadFrom::Beginning,
+            None,
+            1024,
+            Bytes::from_static(b"\n"),
+            false,
+        )
+        .await
+        .unwrap();
+        let checkpoints = CheckpointsView::default();
+        checkpoints.register_reader(Some(old_key), watcher.generation(), 0);
+        let mut readers = ReaderRegistry::from([(old_key, watcher)]);
+
+        let mut encoder = GzipEncoder::new(&original[..]);
+        let mut compressed = Vec::new();
+        encoder.read_to_end(&mut compressed).await.unwrap();
+        std::fs::write(&current, replacement).unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        assert!(
+            !readers.contains_key(&old_key),
+            "copytruncate must rekey the unread current reader before its archive appears"
+        );
+
+        std::fs::write(&archive, compressed).unwrap();
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        assert_eq!(readers.get(&old_key).unwrap().path, archive);
+
+        let mut lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            lines.extend(batch.into_iter().map(|line| line.text.to_vec()));
+        }
+        lines.sort();
+        let mut expected = [
+            b"old-header".to_vec(),
+            b"archive-one".to_vec(),
+            b"archive-two".to_vec(),
+            b"new-header".to_vec(),
+            b"current-one".to_vec(),
+        ];
+        expected.sort();
+        assert_eq!(
+            lines, expected,
+            "the unread archive and rewritten current file must each emit once"
+        );
+    }
+
+    #[tokio::test]
+    async fn copied_skipped_gzip_reader_stays_skipped() {
+        use async_compression::tokio::bufread::GzipEncoder;
+        use tokio::io::AsyncReadExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("a-current.gz");
+        let archive = directory.path().join("z-archive.gz");
+        let mut encoder = GzipEncoder::new(&b"ignored backlog\n"[..]);
+        let mut compressed = Vec::new();
+        encoder.read_to_end(&mut compressed).await.unwrap();
+        std::fs::write(&source, &compressed).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.gz")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        server.read_from = ReadFrom::End;
+        server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 1,
+            },
+            1024,
+            true,
+        );
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let key = server
+            .fingerprinter
+            .fingerprint_or_emit(&source, &mut small, &NoopEmitter)
+            .await
+            .expect("the skipped gzip file must fingerprint");
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::new();
+        server
+            .watch_new_file(source.clone(), key, &mut readers, &checkpoints, true)
+            .await;
+        assert!(readers[&key].gzip_read_skipped());
+
+        std::fs::copy(&source, &archive).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_eq!(
+            server
+                .fingerprinter
+                .fingerprint_or_emit(&archive, &mut small, &NoopEmitter)
+                .await,
+            Some(key),
+            "checksum discovery must identify the gzip copy as the same content"
+        );
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let archive_reader = readers
+            .get_mut(&key)
+            .expect("the skipped copy must retain its fingerprint");
+        assert_eq!(archive_reader.path, archive);
+        assert!(
+            archive_reader.read_line().await.unwrap().raw_line.is_none(),
+            "copy handoff must not decode a deliberately skipped gzip backlog"
+        );
+        assert!(archive_reader.gzip_read_skipped());
+    }
+    #[tokio::test]
     async fn archive_first_rotation_restarts_a_same_fingerprint_replacement_at_zero() {
         let directory = tempfile::tempdir().unwrap();
         let current = directory.path().join("app.log");
@@ -9829,7 +10043,7 @@ mod tests {
         let mut restored = Checkpointer::new(checkpoint_directory.path());
         restored.read_checkpoints(None).await;
         let restored_checkpoints = restored.view();
-        assert_eq!(restored_checkpoints.get_with_durability(new_key), None);
+        assert_eq!(restored_checkpoints.get_start(new_key), None);
         let paths_provider = crate::paths_provider::Glob::new(
             std::slice::from_ref(&path),
             &[],
