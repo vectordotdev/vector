@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, io::Write as _};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::{Bytes, BytesMut};
-use chrono::{DateTime, Datelike as _, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike as _, SecondsFormat, Timelike as _, Utc};
 use http::Uri;
 use serde::Serialize;
 use snafu::Snafu;
@@ -24,6 +24,7 @@ use crate::sinks::{
 };
 
 const BODY_PREFIX: &[u8] = br#"{"inlineSource":{"logs":["#;
+const NANOS_PER_SEC: u32 = 1_000_000_000;
 
 #[derive(Debug, Snafu)]
 pub(super) enum SecOpsLogsBuildError {
@@ -113,7 +114,7 @@ impl SecOpsLogsRequestBuilder {
             }
         };
         let namespace = key.namespace.as_deref().filter(|ns| !ns.is_empty());
-        let now = Utc::now();
+        let now = normalize_leap_second(Utc::now());
         let mut encoder = self.encoder.clone();
 
         let mut requests = Vec::new();
@@ -160,7 +161,7 @@ impl SecOpsLogsRequestBuilder {
         namespace: Option<&str>,
     ) -> Result<EncodedEntry, SecOpsLogsBuildError> {
         let events_byte_size = event.size_of();
-        let log_entry_time = event_timestamp(&event).unwrap_or(now);
+        let log_entry_time = normalize_leap_second(event_timestamp(&event).unwrap_or(now));
         check_timestamp_range(log_entry_time)?;
         self.transformer.transform(&mut event);
         let mut json_size = telemetry().create_request_count_byte_size();
@@ -326,6 +327,22 @@ fn event_timestamp(event: &Event) -> Option<DateTime<Utc>> {
         .get_timestamp()
         .and_then(Value::as_timestamp)
         .copied()
+}
+
+// Protobuf `Timestamp` uses 60-second minutes, so carry chrono leap seconds
+// (`nanosecond >= 1_000_000_000`) into the following second to match protojson.
+fn normalize_leap_second(timestamp: DateTime<Utc>) -> DateTime<Utc> {
+    let nanos = timestamp.nanosecond();
+    if nanos < NANOS_PER_SEC {
+        return timestamp;
+    }
+    let extra_secs = i64::from(nanos / NANOS_PER_SEC);
+    let remainder_nanos = nanos % NANOS_PER_SEC;
+    timestamp
+        .timestamp()
+        .checked_add(extra_secs)
+        .and_then(|secs| DateTime::from_timestamp(secs, remainder_nanos))
+        .unwrap_or(timestamp)
 }
 
 // The Chronicle API takes protobuf `Timestamp` values, which allow only years 1 to 9999.

@@ -475,3 +475,47 @@ fn timestamps_at_the_range_edges() {
         assert_eq!(!requests.is_empty(), accepted, "{time}");
     }
 }
+
+#[test]
+fn leap_second_timestamps_are_normalized() {
+    for (input, expected) in [
+        (
+            "2016-12-31T23:59:59.999999999Z",
+            "2016-12-31T23:59:59.999999999Z",
+        ),
+        ("2016-12-31T23:59:60Z", "2017-01-01T00:00:00Z"),
+        ("2016-12-31T23:59:60.500Z", "2017-01-01T00:00:00.500Z"),
+        (
+            "2016-12-31T23:59:60.999999999Z",
+            "2017-01-01T00:00:00.999999999Z",
+        ),
+    ] {
+        let log = only_log(&build(
+            text_codec(),
+            vec![log_event_at("a", Some(timestamp(input))).into()],
+        ));
+        assert_eq!(log["logEntryTime"], expected, "{input}");
+    }
+
+    let future = timestamp("2099-12-31T23:59:60Z");
+    let log = only_log(&build(
+        text_codec(),
+        vec![log_event_at("a", Some(future)).into()],
+    ));
+    assert_eq!(log["logEntryTime"], "2100-01-01T00:00:00Z");
+    assert_eq!(log["collectionTime"], "2100-01-01T00:00:00Z");
+}
+
+#[tokio::test]
+async fn leap_second_at_end_of_year_9999_is_rejected() {
+    let (good, good_status) = with_notifier(log_event("good"));
+    let (bad, bad_status) =
+        with_notifier(log_event_at("bad", Some(timestamp("9999-12-31T23:59:60Z"))).into());
+
+    let requests = build(text_codec(), vec![good, bad]);
+
+    assert_eq!(decoded_messages(&requests[0]), ["good"]);
+    assert_eq!(bad_status.await, BatchStatus::Rejected);
+    deliver(requests);
+    assert_eq!(good_status.await, BatchStatus::Delivered);
+}
