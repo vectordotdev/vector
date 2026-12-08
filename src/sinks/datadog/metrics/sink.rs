@@ -19,6 +19,7 @@ use vector_lib::{
 
 use super::{
     config::{DatadogMetricsEndpoint, SeriesApiVersion},
+    count_aggregation::aggregate_counts,
     normalizer::DatadogMetricsNormalizer,
     request_builder::DatadogMetricsRequestBuilder,
     service::DatadogMetricsRequest,
@@ -75,6 +76,7 @@ pub(crate) struct DatadogMetricsSink<S> {
     sketches_batch_settings: BatcherSettings,
     protocol: String,
     series_api_version: SeriesApiVersion,
+    aggregate_counts: bool,
 }
 
 impl<S> DatadogMetricsSink<S>
@@ -92,6 +94,7 @@ where
         sketches_batch_settings: BatcherSettings,
         protocol: String,
         series_api_version: SeriesApiVersion,
+        aggregate_counts: bool,
     ) -> Self {
         DatadogMetricsSink {
             service,
@@ -100,6 +103,7 @@ where
             sketches_batch_settings,
             protocol,
             series_api_version,
+            aggregate_counts,
         }
     }
 
@@ -116,7 +120,7 @@ where
             series_api_version: self.series_api_version,
         };
 
-        input
+        let metrics = input
             // Convert `Event` to `Metric` so we don't have to deal with constant conversions.
             .filter_map(|event| ready(event.try_into_metric()))
             // Split aggregated summaries into individual metrics for count, sum, and the quantiles, which lets us
@@ -126,7 +130,14 @@ where
             // Converts "absolute" metrics to "incremental", and converts distributions and aggregated histograms into
             // sketches so that we can send them in a more DD-native format and thus avoid needing to directly specify
             // what quantiles to generate, etc.
-            .normalized_with_default::<DatadogMetricsNormalizer>()
+            .normalized_with_default::<DatadogMetricsNormalizer>();
+        let metrics = if self.aggregate_counts {
+            aggregate_counts(metrics, series_batch_settings).boxed()
+        } else {
+            metrics.boxed()
+        };
+
+        metrics
             // We batch metrics by their endpoint: series endpoint for counters, gauge, and sets vs sketch endpoint for
             // distributions, aggregated histograms, and sketches. Each endpoint uses its own byte size
             // limit: 5 MiB for Series v2 and 60 MiB for Sketches.
