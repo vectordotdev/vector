@@ -6381,8 +6381,11 @@ mod tests {
 
         let file_id = FileFingerprint::DevInode(0, 0);
         let mut fp_map = ReaderRegistry::from([(file_id, watcher)]);
-        std::fs::remove_file(&archive).unwrap();
-        std::fs::write(&archive, b"excluded replacement\n").unwrap();
+        // Renamed over the archive rather than removed and recreated, which on ext4 often reuses
+        // the freed inode and makes the replacement the same file as far as identity can tell.
+        let staged = directory.path().join("replacement.tmp");
+        std::fs::write(&staged, b"excluded replacement\n").unwrap();
+        std::fs::rename(&staged, &archive).unwrap();
 
         let mut lines = Vec::new();
         file_server
@@ -7172,13 +7175,19 @@ mod tests {
             readers.insert(key, watcher);
         }
 
-        for (index, contents) in [b"new-a\n".as_slice(), b"new-b\n", b"new-c\n", b"new-d\n"]
-            .iter()
-            .enumerate()
-        {
-            let path = directory.path().join(format!("{index}.log"));
-            std::fs::remove_file(&path).unwrap();
-            std::fs::write(path, contents).unwrap();
+        // Every replacement is written while all originals still exist and only then renamed over
+        // them: a remove-then-create (or an interleaved rename) frees an original's inode, which
+        // ext4 often hands straight to the next new file, so a missing reader would find it.
+        let replacements = [b"new-a\n".as_slice(), b"new-b\n", b"new-c\n", b"new-d\n"];
+        for (index, contents) in replacements.iter().enumerate() {
+            std::fs::write(directory.path().join(format!("{index}.new")), contents).unwrap();
+        }
+        for index in 0..replacements.len() {
+            std::fs::rename(
+                directory.path().join(format!("{index}.new")),
+                directory.path().join(format!("{index}.log")),
+            )
+            .unwrap();
         }
 
         let (wakeup, tree_scans) = notify_wakeup_with_tree_scan_counter();
