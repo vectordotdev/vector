@@ -51,7 +51,6 @@ use vector_lib::{
     finalizer::OrderedFinalizer,
     internal_event::emit,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
-    source_sender::DEFAULT_CHUNK_SIZE_EVENTS,
 };
 use vrl::value::{Kind, ObjectMap, kind::Collection};
 
@@ -75,6 +74,9 @@ const PARTITION_KEY: &str = "partition";
 const OFFSET_KEY: &str = "offset";
 const HEADERS_KEY: &str = "headers";
 const TIMESTAMP_KEY: &str = "timestamp";
+
+/// Default number of events batched from kafka
+const DEFAULT_CHUNK_SIZE: usize = 1;
 
 #[derive(Debug, Snafu)]
 enum BuildError {
@@ -629,7 +631,7 @@ impl ConsumerStateInner<Consuming> {
         let chunk_size = self
             .config
             .chunk_size
-            .map_or(DEFAULT_CHUNK_SIZE_EVENTS, Into::into);
+            .map_or(DEFAULT_CHUNK_SIZE, Into::into);
         let mut out = self.out.clone();
 
         let (end_tx, end_signal) = oneshot::channel::<()>();
