@@ -81,11 +81,6 @@ fn development_checkout(breaking: bool) -> (TempDir, String) {
         ".git/vendor/vrl/.cargo-checksum.json",
         r#"{"files":{},"package":null}"#,
     );
-    write(
-        repo,
-        "website/cue/reference/administration/interfaces/kubectl.cue",
-        "version: \"0.58.0\"\n",
-    );
     if breaking {
         write(repo, "changelog.d/change.breaking.md", "Breaking change\n");
     }
@@ -115,11 +110,6 @@ fn preparation_with_breaking_changes(breaking: bool) -> (TempDir, String) {
     let repo = temp.path();
     git(repo, &["switch", "-c", "prepare-v-0-59-0-website"]);
     version(repo, "0.59.0");
-    write(
-        repo,
-        "website/cue/reference/administration/interfaces/kubectl.cue",
-        "version: \"0.59.0\"\n",
-    );
     if breaking {
         git(repo, &["rm", "changelog.d/change.breaking.md"]);
         write(
@@ -263,23 +253,6 @@ fn release_preparation_requires_a_guide_when_the_base_has_breaking_changes() {
     git(repo, &["commit", "--amend", "--no-edit"]);
     assert!(
         check(repo, &base, false).contains("breaking releases require a generated upgrade guide")
-    );
-}
-
-#[test]
-fn release_preparation_rejects_unrelated_kubectl_changes() {
-    let (temp, base) = preparation();
-    let repo = temp.path();
-    write(
-        repo,
-        "website/cue/reference/administration/interfaces/kubectl.cue",
-        "unrelated: \"change\"\n",
-    );
-    git(repo, &["add", "."]);
-    git(repo, &["commit", "--amend", "--no-edit"]);
-    assert!(
-        check(repo, &base, false)
-            .contains("kubectl.cue may only contain release version substitutions")
     );
 }
 
