@@ -20,9 +20,8 @@ If you are new to Vector or Kubernetes, start with the
 This guide builds on a working deployment rather than teaching those basics.
 {{< /requirement >}}
 
-This guide is for engineers who already run a Vector pipeline on Kubernetes
-and need to scale a CPU-bound deployment beyond one pod. By the end of the
-walkthrough, you should be able to:
+This guide shows how to scale a CPU-bound Vector deployment on Kubernetes
+beyond one pod. By the end, you should be able to:
 
 1. **Measure a single pod's CPU-bound capacity** and use that baseline to
    estimate replica requirements ([Manual scaling](#metric-gathering-and-manual-scaling)).
