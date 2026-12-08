@@ -1935,10 +1935,11 @@ where
 
     #[instrument(skip(self), level = "debug")]
     async fn flush_inner(&mut self, force_full_flush: bool) -> io::Result<()> {
-        // We always flush the `BufWriter` when this is called, but we don't always flush to disk or
-        // flush the ledger.  This is enough for readers on Linux since the file ends up in the page
-        // cache, as we don't do any O_DIRECT fanciness, and the new contents can be immediately
-        // read.
+        // We always flush the buffered writer when this is called, but we don't always flush to disk
+        // or flush the ledger. Flushing the buffered writer also flushes the data file, which waits
+        // for the queued write to finish, so the bytes are in the page cache before we publish
+        // progress and wake the reader. This is enough for readers on Linux, as we don't do any
+        // O_DIRECT fanciness, and the new contents can be immediately read.
         //
         // TODO: Windows has a page cache as well, and macOS _should_, but we should verify this
         // behavior works on those platforms as well.

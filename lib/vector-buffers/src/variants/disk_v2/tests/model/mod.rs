@@ -12,7 +12,7 @@ use std::{
 use crossbeam_queue::SegQueue;
 use proptest::{prop_assert, prop_assert_eq, proptest};
 use tempfile::tempdir;
-use tokio::runtime::Builder;
+use tokio::{runtime::Builder, time::timeout};
 use tokio_test::{assert_pending, assert_ready, task::spawn};
 
 use crate::{
@@ -68,16 +68,26 @@ async fn reader_finish_propagates_checkpoint_failure() {
     reader.finish().await.unwrap();
 }
 
+/// What the writer does right after the flush that should wake a parked reader.
+enum AfterFlush {
+    /// Keep the writer open, so the flush is the only wake-up.
+    KeepOpen,
+    /// Close the writer, so the reader also sees the writer as done.
+    Close,
+}
+
 /// Asserts that a reader parked on the current data file reads a record as soon as the writer's
-/// flush wakes it, without any further write or writer close.
+/// flush wakes it, without any further write.
 ///
 /// The filesystem only makes written bytes visible once the file is flushed, like
 /// `tokio::fs::File`, so the writer has to wait for the write to complete before it wakes the
-/// reader. Otherwise the reader finds an incomplete record, parks again, and nothing wakes it
-/// when the bytes land.
-async fn assert_flush_wakes_parked_reader_with_complete_record(
+/// reader. Otherwise the reader finds an incomplete record and, with the writer open, parks again
+/// with nothing to wake it when the bytes land. With the writer closed, it instead reaches end of
+/// input with the record unread, and `finish` waits forever for that record to be acknowledged.
+async fn assert_parked_reader_reads_flushed_record(
     write_buffer_size: usize,
     record_size: u32,
+    after_flush: AfterFlush,
 ) {
     let dir = tempdir().unwrap();
     let config = DiskBufferConfigBuilder::from_path(dir.path())
@@ -106,22 +116,44 @@ async fn assert_flush_wakes_parked_reader_with_complete_record(
         .await
         .unwrap();
     writer.flush().await.unwrap();
+    if matches!(after_flush, AfterFlush::Close) {
+        writer.close();
+    }
 
     assert!(pending_read.is_woken());
     let second = assert_ready!(pending_read.poll());
+    drop(pending_read);
     assert_eq!(second, SizedRecord::new(record_size));
     acknowledge(first).await;
     acknowledge(second).await;
+
+    if matches!(after_flush, AfterFlush::Close) {
+        assert!(reader.next().await.unwrap().is_none());
+        timeout(Duration::from_secs(1), reader.finish())
+            .await
+            .expect("finish should not wait once every record is acknowledged")
+            .unwrap();
+    }
 }
 
 #[tokio::test]
 async fn flush_wakes_parked_reader_with_buffered_record() {
-    assert_flush_wakes_parked_reader_with_complete_record(4096, 128).await;
+    assert_parked_reader_reads_flushed_record(4096, 128, AfterFlush::KeepOpen).await;
 }
 
 #[tokio::test]
 async fn write_wakes_parked_reader_with_unbuffered_record() {
-    assert_flush_wakes_parked_reader_with_complete_record(64, 128).await;
+    assert_parked_reader_reads_flushed_record(64, 128, AfterFlush::KeepOpen).await;
+}
+
+#[tokio::test]
+async fn reader_reads_buffered_record_flushed_before_close() {
+    assert_parked_reader_reads_flushed_record(4096, 128, AfterFlush::Close).await;
+}
+
+#[tokio::test]
+async fn reader_reads_unbuffered_record_written_before_close() {
+    assert_parked_reader_reads_flushed_record(64, 128, AfterFlush::Close).await;
 }
 
 /// Model for the filesystem.
