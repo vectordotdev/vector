@@ -75,40 +75,71 @@ The [Rust test](../datadog/traces/mod.rs) verifies:
   `error.message`, `_dd.p.tid` (128-bit trace IDs), native span links and span events.
 - Preservation: flatten each span and its enclosing Agent, tracer and chunk fields into
   a record, keyed by full 128-bit trace ID and span ID. Compare records as a multiset,
-  retaining duplicate counts while ignoring grouping and order. Enclosing fields must
-  match the input-only `expected_mapping` below. Spans remain byte-for-byte unchanged,
-  apart from RFC 25329 `_dd.p.tid` normalization. A span with nonzero high trace ID bits
+  retaining duplicate counts while ignoring grouping and order. Each record must match
+  the input with the rules below applied. Spans are otherwise unchanged, apart from
+  RFC 25329 `_dd.p.tid` normalization. A span with nonzero high trace ID bits
   may carry the canonical lowercase 16-digit tag, including one inherited from a tagged
   sibling in its chunk. Empty or all-zero tags are removed, and spans with an invalid tag
   or ambiguous siblings are dropped. Missing, extra, duplicate and changed records fail.
 
 Results are written to the `datadog_traces_evidence` volume: `summary.md`,
 `coverage.json`, `differences.txt` and the decoded `input.txt` and `output.txt`. CI does
-not upload that volume, so a failure also prints the first three differences in the test
-log as contextual expected/actual diffs, so changed fields remain visible without
-printing an entire record first.
+not upload that volume, so the test log gets the rules table on success. A failure
+prints the first three differences as contextual expected/actual diffs, so changed
+fields remain visible without printing an entire record first.
 
-## Expected legacy mapping
+## Target rules and known gaps
 
-`expected_mapping` in the [Rust test](../datadog/traces/mod.rs) explicitly describes
-current losses. It applies only to input records, never output. When a typed-model PR
-fixes a loss, it must remove that rule; silently fixing the output also fails comparison.
-Each loss is a gap between today's relay and the target behavior in the
+`RULES` in [`rules.rs`](../datadog/traces/rules.rs) builds the expected output: each input
+span goes through every rule, and the result is compared with what Vector sent. Each rule
+links to its section of the
 [Datadog mapping RFC](../../../rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md).
 
-- Tracer `env` becomes Agent `env`.
-- Tracer `hostname` becomes empty: the source drops it, and the sink reads `hostname`
-  rather than this configuration's default `host` field.
-- Tags merge with precedence Agent > tracer > chunk, then appear on both tracer and
-  chunk; Agent tags become empty.
-- Agent `targetTPS` and `errorTPS` become zero: the source stores floats, but the sink
-  partitioner reads integers.
-- Agent `rareSamplerEnabled` becomes false.
-- Tracer `containerDebug` is dropped. Unlike the legacy losses above, this diagnostic
-  is explicitly out of scope for the RFC and remains an expected exclusion.
+- Target rules are what the RFC says Vector should do.
+- Known gaps are where today's Vector doesn't do it yet, each owned by the source, the
+  sink or both. They're deleted as the typed trace model work fixes them, so the list
+  should only shrink.
 
-Unit fixtures exercise non-default values and tag collisions even when native captures
-contain defaults. All other decoded fields are compared without normalization.
+```text
+expected = apply(gaps, apply(target_rules, input))
+```
+
+For example, a span with `targetTPS: 10` and `http.status_code` in both `meta` and
+`metrics`:
+
+| Step | `targetTPS` | `meta["http.status_code"]` |
+| --- | --- | --- |
+| Input | 10 | `"200"` |
+| After target rule `meta-metrics-collision` | 10 | removed |
+| After gaps `tps-zeroed` and `collision-meta-kept` (expected today) | 0 | `"200"` |
+
+Each run prints a status for every rule in the test log and `summary.md`. Target rules
+are Applied, since the comparison itself checks them. Gaps are Observed while the output
+still shows them and Stale once it doesn't. Rules no input record triggers are Not
+exercised, for example `rareSamplerEnabled` and tracer `hostname`, which native tracers
+here never set.
+
+### When the run fails
+
+- ``Known gap `<id>` ... is no longer observed``: your PR fixed that gap. Differing
+  records are also reported until you:
+  1. delete the gap from `RULES`;
+  2. update `relayed_record` in the same file, the unit tests' hand-written copy of
+     today's output.
+- `<n> differing span identities` with no stale gap: check the printed diffs against the
+  RFC.
+  - A new loss is a regression: fix it, or add a gap with a justification.
+  - Output that follows the RFC but has no target rule: add the rule in a separate PR
+    that cites the RFC.
+
+| Change to `RULES` | Meaning | Review bar |
+| --- | --- | --- |
+| Delete a gap | The PR fixes it | Normal, the run proves it |
+| Add a gap | Regression | Explicit justification |
+| Change a target rule | RFC change | Separate PR, citing the RFC |
+
+Unit fixtures exercise every rule with non-default values. All other decoded fields are
+compared without normalization.
 
 ## Why this workload
 
@@ -118,8 +149,9 @@ by the Agent. The workload stays small and deterministic because:
 
 - Structural RFC behaviors are covered by this app: distributed traces, chunks with
   several services, errors, links and events, 128-bit IDs and priorities.
-- Edge cases are better as fixtures: `meta_struct`, NaN values, keys in both `meta` and
-  `metrics`, invalid IDs. An app can't produce these reliably.
+- Edge cases are better as fixtures: `meta_struct`, NaN values, invalid IDs. An app
+  can't produce these reliably. The Rust tracer does send `http.status_code` in both
+  `meta` and `metrics`, which exercises the collision rule.
 
 ## Running
 
@@ -134,11 +166,11 @@ In CI, a Vector-team member can submit a PR review starting with
 The merge queue runs it automatically when the paths in
 [test.yaml](config/test.yaml) change.
 
-## Known gaps
+## Limitations
 
-- The expected legacy mapping above tracks current losses, not the typed model's full
-  preservation guarantee. Native traffic does not guarantee non-default values for
-  every envelope field; synthetic fixtures cover those rules.
+- Target rules cover only the RFC behaviors this workload exercises. Native traffic
+  does not guarantee non-default values for every envelope field; synthetic fixtures
+  cover those rules.
 - Empty envelopes, tracer payloads and chunks have no span record and are not compared.
   Unknown protobuf fields are not retained by the decoder.
 - Indexed payloads: Agent 7.84+ sends them by default and Vector drops them, so the
