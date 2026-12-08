@@ -298,19 +298,16 @@ class Probe:
     def rescale_events(self):
         # Retain the guide's SuccessfulRescale event-record baseline rather
         # than inferring scaling actions from sampled replica-count changes.
-        try:
-            events = kubectl(
-                "get",
-                "events",
-                "--field-selector=involvedObject.kind=HorizontalPodAutoscaler",
-            )["items"]
-            return sum(
-                event.get("count") or (event.get("series") or {}).get("count") or 1
-                for event in events
-                if event.get("reason") == "SuccessfulRescale"
-            )
-        except subprocess.CalledProcessError:
-            return 0
+        events = kubectl(
+            "get",
+            "events",
+            "--field-selector=involvedObject.kind=HorizontalPodAutoscaler",
+        )["items"]
+        return sum(
+            event.get("count") or (event.get("series") or {}).get("count") or 1
+            for event in events
+            if event.get("reason") == "SuccessfulRescale"
+        )
 
     def hpa_status(self):
         try:
