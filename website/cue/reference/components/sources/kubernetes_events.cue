@@ -9,11 +9,11 @@ components: sources: kubernetes_events: {
 		"""
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["aggregator"]
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -30,7 +30,7 @@ components: sources: kubernetes_events: {
 					}
 					direction: "outgoing"
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 		}
@@ -43,8 +43,10 @@ components: sources: kubernetes_events: {
 				[Kubernetes](\(urls.kubernetes)) version `\(services.kubernetes.versions)` is required.
 				""",
 			"""
-				The service account running Vector must be allowed to `list` and `watch` the `events.k8s.io/v1`
-				API. Granting the built-in `view` ClusterRole is typically sufficient.
+				The service account running Vector must be allowed to `list` and `watch` `events` in the
+				`events.k8s.io` API group (via a `ClusterRole` when `namespaces` is empty, or a `Role` in
+				each configured namespace). Kubernetes's built-in `view` `ClusterRole` only grants access to
+				core-group `events` (`apiGroups: [""]`), not `events.k8s.io`.
 				""",
 			"""
 				When `leader_election.enabled` is `true`, the service account must also be allowed to `get`,
@@ -61,6 +63,28 @@ components: sources: kubernetes_events: {
 	configuration: generated.components.sources.kubernetes_events.configuration
 
 	how_it_works: {
+		kubernetes_permissions: {
+			title: "Kubernetes permissions"
+			body: """
+				Vector reads from the `events.k8s.io/v1` API, which is separate from core-group `events`
+				(`apiGroups: [""]`). When `namespaces` is empty, bind a `ClusterRole` granting `list` and
+				`watch` on `events` in `events.k8s.io`:
+
+				```yaml
+				apiVersion: rbac.authorization.k8s.io/v1
+				kind: ClusterRole
+				metadata:
+				  name: vector-kubernetes-events
+				rules:
+				  - apiGroups: ["events.k8s.io"]
+				    resources: ["events"]
+				    verbs: ["list", "watch"]
+				```
+
+				When `namespaces` is set, grant the same rule with a `Role` and `RoleBinding` in each
+				configured namespace instead.
+				"""
+		}
 		leader_election: {
 			title: "Leader election and failover"
 			body: """
