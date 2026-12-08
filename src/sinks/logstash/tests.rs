@@ -6,7 +6,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use vector_lib::event::{BatchNotifier, BatchStatus, LogEvent};
+use vector_lib::event::{BatchNotifier, BatchStatus, LogEvent, Value};
 use vrl::event_path;
 
 use super::config::LogstashConfig;
@@ -139,9 +139,40 @@ async fn encodes_events_as_json_without_added_fields() {
     );
 }
 
+#[tokio::test]
+async fn rejects_non_object_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink = build_sink(listener.local_addr().unwrap(), "compression: none").await;
+    let receiver = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let frames = read_frames(&mut stream).await;
+        ack(&mut stream, 1).await;
+        frames
+    });
+
+    let (rejected_batch, mut rejected_status) = BatchNotifier::new_with_receiver();
+    let (delivered_batch, mut delivered_status) = BatchNotifier::new_with_receiver();
+    let scalar = LogEvent::from(Value::from("hello")).with_batch_notifier(&rejected_batch);
+    let mut object = LogEvent::default().with_batch_notifier(&delivered_batch);
+    object.insert(event_path!("message"), "hello");
+    drop((rejected_batch, delivered_batch));
+    sink.run_events([scalar.into(), object.into()])
+        .await
+        .unwrap();
+
+    let frames = receiver.await.unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&frames[0].1).unwrap(),
+        serde_json::json!({ "message": "hello" })
+    );
+    assert_eq!(rejected_status.try_recv(), Ok(BatchStatus::Rejected));
+    assert_eq!(delivered_status.try_recv(), Ok(BatchStatus::Delivered));
+}
+
 #[cfg(feature = "sources-logstash")]
 mod round_trip {
-    use vector_lib::event::{Event, EventStatus, Value};
+    use vector_lib::event::{Event, EventStatus};
 
     use super::*;
     use crate::{

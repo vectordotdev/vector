@@ -68,7 +68,12 @@ where
         input
             .filter_map(move |mut event| {
                 transformer.transform(&mut event);
-                std::future::ready(match serde_json::to_vec(event.as_log()) {
+                let payload = if event.as_log().as_map().is_some() {
+                    serde_json::to_vec(event.as_log()).map_err(|error| error.to_string())
+                } else {
+                    Err("Event is not an object.".to_string())
+                };
+                std::future::ready(match payload {
                     Ok(payload) => {
                         let mut byte_size = telemetry().create_request_count_byte_size();
                         byte_size.add_event(&event, event.estimated_json_encoded_size_of());
@@ -84,7 +89,7 @@ where
                         emit(SinkRequestBuildError { error });
                         emit(ComponentEventsDropped::<UNINTENTIONAL> {
                             count: 1,
-                            reason: "Failed to encode event as JSON.",
+                            reason: "Failed to encode event as a JSON object.",
                         });
                         event
                             .as_log()

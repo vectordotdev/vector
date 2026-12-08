@@ -9,11 +9,11 @@ components: sinks: logstash: {
 		"""
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 	features: {
 		acknowledgements: true
@@ -27,10 +27,10 @@ components: sinks: logstash: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "zlib"
+				enabled:    true
+				default:    "zlib"
 				algorithms: ["none", "zlib"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
@@ -54,7 +54,7 @@ components: sinks: logstash: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -63,7 +63,7 @@ components: sinks: logstash: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	input: {
@@ -83,6 +83,9 @@ components: sinks: logstash: {
 				frames are wrapped in a single zlib-compressed frame. The `request.concurrency` option limits
 				how many windows are in flight at once.
 
+				Each event must be an object. An event whose root is any other value, such as a string, is
+				rejected and dropped.
+
 				A batch is delivered only once the receiver acknowledges its last event. If the connection
 				fails, or nothing, not even a keep-alive acknowledgement, arrives within `ack_timeout_secs`,
 				the whole batch is sent again on a new connection. Events that the receiver had already
@@ -100,7 +103,7 @@ components: sinks: logstash: {
 
 		timestamp_and_metadata: {
 			title: "`@timestamp` and `@metadata`"
-			body:  """
+			body: """
 				The sink sends each event's fields as they are, after `encoding` is applied, and adds no
 				fields of its own. Elastic Beats send `@timestamp` and `@metadata` with every event, and
 				Logstash pipelines often rely on them, for example to choose an Elasticsearch index from
@@ -122,7 +125,7 @@ components: sinks: logstash: {
 
 		forwarding_beats: {
 			title: "Forwarding events from the `logstash` source"
-			body:  """
+			body: """
 				With the [`logstash` source](\(urls.vector_logstash_source)) in front, Vector can relay
 				Beats traffic to one or more Logstash instances. A few things differ from an agent connected
 				to Logstash directly:
