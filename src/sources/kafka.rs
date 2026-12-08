@@ -1065,24 +1065,24 @@ fn parse_stream<'a>(
         topic: &msg.topic,
         partition: msg.partition,
     });
-    let rmsg = ReceivedMessage::from(&msg);
+    let (rmsg, payload) = ReceivedMessage::from(msg);
 
     let payload = match decompressor {
-        Some(decompressor) => match decompressor.decompress(&msg.payload) {
+        Some(decompressor) => match decompressor.decompress(&payload) {
             Ok(decompressed) => Bytes::from(decompressed),
             Err(error) => {
                 emit(KafkaPayloadDecompressionError {
                     error: &error,
-                    topic: &msg.topic,
-                    partition: msg.partition,
-                    offset: msg.offset,
+                    topic: &rmsg.topic,
+                    partition: rmsg.partition,
+                    offset: rmsg.offset,
                 });
                 // Skip messages that cannot be decompressed, but still return an (empty) stream to commit the offset.
                 // Decompression failures are generally deterministic, so redelivery doesn't help.
                 return (0, futures::stream::empty().boxed());
             }
         },
-        None => Bytes::from_owner(msg.payload),
+        None => Bytes::from_owner(payload),
     };
 
     let payload_len = payload.len();
@@ -1152,7 +1152,8 @@ struct ReceivedMessage {
 }
 
 impl ReceivedMessage {
-    fn from(msg: &OwnedMessage) -> Self {
+    // Builds [`ReceivedMessage`] from [`OwnedMessage`] and returns the payload alongside
+    fn from(msg: OwnedMessage) -> (Self, Vec<u8>) {
         // Extract timestamp from kafka message
         let timestamp = msg
             .timestamp
@@ -1161,8 +1162,7 @@ impl ReceivedMessage {
 
         let key = msg
             .key
-            .as_ref()
-            .map_or(Value::Null, |key| Value::from(Bytes::from(key.to_owned())));
+            .map_or(Value::Null, |key| Value::from(Bytes::from(key)));
 
         let mut headers_map = ObjectMap::new();
         if let Some(headers) = &msg.headers {
@@ -1176,14 +1176,17 @@ impl ReceivedMessage {
             }
         }
 
-        Self {
-            timestamp,
-            key,
-            headers: headers_map,
-            topic: msg.topic.clone(),
-            partition: msg.partition,
-            offset: msg.offset,
-        }
+        (
+            Self {
+                timestamp,
+                key,
+                headers: headers_map,
+                topic: msg.topic.clone(),
+                partition: msg.partition,
+                offset: msg.offset,
+            },
+            msg.payload,
+        )
     }
 
     fn apply(&self, keys: &Keys, event: &mut Event, log_namespace: LogNamespace) {
