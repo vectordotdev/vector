@@ -46,11 +46,11 @@ for the manifests and Helm values used.
 
 ## Background
 
-Vector's `parse_regex!` transform is CPU-bound: For every incoming log line, the transform
-executes a compiled Rust regex, allocates capture-group values, and writes a
-structured event downstream. Under sustained parallel HTTP load, a single Vector pod limited to 1 vCPU will
-saturate that core due to the regex
-parsing.
+To simulate a CPU-bound workload, this guide uses Vector's `parse_regex!` VRL
+function inside a `remap` transform. For every incoming log line, it executes a
+compiled Rust regex, allocates capture-group values, and writes a structured
+event downstream. Under sustained parallel HTTP load, a single Vector pod
+limited to 1 vCPU saturates that core due to regex parsing.
 
 When CPU saturation occurs, Vector applies **backpressure instead of dropping
 events**. Vector's `http_server` source keeps accepting connections but stalls
