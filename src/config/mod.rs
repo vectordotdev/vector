@@ -14,8 +14,8 @@ use serde::Serialize;
 use vector_config::configurable_component;
 pub use vector_lib::{
     config::{
-        AcknowledgementsConfig, DataType, GlobalOptions, Input, LogNamespace,
-        SourceAcknowledgementsConfig, SourceOutput, TransformOutput, WildcardMatching,
+        AcknowledgementsConfig, DataType, GlobalOptions, Input, LogNamespace, SourceOutput,
+        TransformOutput, WildcardMatching,
     },
     configurable::component::{GenerateConfig, SinkDescription, TransformDescription},
 };
@@ -801,7 +801,7 @@ mod tests {
     #[tokio::test]
     #[cfg(all(unix, feature = "sources-file_descriptor"))]
     async fn no_conflict_fd_resources() {
-        use crate::sources::file_descriptors::file_descriptor::null_fd;
+        use crate::sources::file_descriptor::null_fd;
         let fd1 = null_fd().unwrap();
         let fd2 = null_fd().unwrap();
         let result = load(
@@ -1246,7 +1246,7 @@ mod acknowledgements_tests {
                     inputs = ["in2"]
                     encoding.codec = "text"
                     path = "/path/to/out2"
-                    acknowledgements = true
+                    acknowledgements.enabled = true
                 [sinks.out3]
                     type = "file"
                     inputs = ["parse3"]
@@ -1519,14 +1519,14 @@ mod config_tests {
                     encoding:
                       codec: text
                     path: /path/to/out1
-                    acknowledgements: true
+                    acknowledgements: {enabled: true}
                   outgoing_1:
                     type: file
                     inputs: [incoming_2]
                     encoding:
                       codec: text
                     path: /path/to/out2
-                    acknowledgements: false
+                    acknowledgements: {enabled: false}
             "},
             Format::Yaml,
         )
