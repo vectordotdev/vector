@@ -83,6 +83,8 @@ struct GenerationCheckpoint {
     finalized: FilePosition,
     /// Whether this generation represents progress that should survive a restart.
     durable: bool,
+    /// A copy handoff replaced this generation for runtime resume lookups.
+    superseded_by_copy: bool,
     read_position: FilePosition,
     acknowledgement_target: FilePosition,
     completed_at: Option<DateTime<Utc>>,
@@ -159,6 +161,7 @@ impl CheckpointsView {
             .into_iter()
             .flatten()
             .filter_map(|generation| readers.get(generation))
+            .filter(|reader| !reader.superseded_by_copy)
             .map(|reader| reader.read_position.max(reader.acknowledged))
             .chain(loaded)
             .min()
@@ -181,6 +184,7 @@ impl CheckpointsView {
             .into_iter()
             .flatten()
             .filter_map(|generation| readers.get(generation))
+            .filter(|reader| !reader.superseded_by_copy)
             .map(|reader| {
                 (
                     reader.read_position.max(reader.acknowledged),
@@ -317,6 +321,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: position,
                 durable: durable || (durable_if_loaded && loaded_checkpoint),
+                superseded_by_copy: false,
                 read_position: position,
                 acknowledgement_target: position,
                 completed_at: None,
@@ -384,6 +389,7 @@ impl CheckpointsView {
                     || (previous_durable
                         && fingerprint
                             .is_none_or(|fingerprint| fingerprint == previous.fingerprint)),
+                superseded_by_copy: false,
                 read_position: position,
                 acknowledgement_target: position,
                 completed_at: None,
@@ -452,6 +458,23 @@ impl CheckpointsView {
         {
             reader.read_position = read_position;
             reader.completed_at = Some(Utc::now());
+        }
+    }
+
+    /// Exclude a reader replaced by its copy from resume lookups: its read position can end inside
+    /// a record the copy has since completed. Its acknowledgements still constrain `get_state`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn supersede_reader(&self, generation: OwnerGeneration) {
+        if let Some(reader) = self
+            .readers
+            .write()
+            .expect("reader checkpoints poisoned")
+            .get_mut(&generation)
+        {
+            reader.superseded_by_copy = true;
         }
     }
 
@@ -538,6 +561,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
+                superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
                 completed_at: None,
@@ -581,6 +605,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
+                superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
                 completed_at: None,
@@ -632,6 +657,7 @@ impl CheckpointsView {
                 has_acknowledgement: false,
                 finalized: 0,
                 durable,
+                superseded_by_copy: false,
                 read_position: 0,
                 acknowledgement_target: 0,
                 completed_at: None,
@@ -1455,6 +1481,41 @@ mod test {
         view.remove_expired_before(after_expiry);
         assert_eq!(view.get(old), None);
         assert_eq!(view.get_acknowledged(new), Some(0));
+    }
+
+    #[test]
+    fn copy_handoff_uses_successor_progress_for_runtime_lookups() {
+        let view = CheckpointsView::default();
+        let fingerprint = FileFingerprint::FirstLinesChecksum(1);
+        let original = next_owner_generation();
+        let copy = next_owner_generation();
+        view.register_reader_from_checkpoint(Some(fingerprint), original, 0);
+        view.record_read(original, 14, Some(10));
+
+        view.replace_reader_at_position(
+            ReaderCheckpoint {
+                fingerprint,
+                generation: original,
+                position: 14,
+            },
+            Some(fingerprint),
+            copy,
+            10,
+            10,
+        );
+        view.finish_reader(original, 14);
+        view.supersede_reader(original);
+        view.record_read(copy, 15, Some(15));
+        view.acknowledge_reader(copy, 15);
+
+        assert_eq!(view.get_reader_position(original), Some(14));
+        assert_eq!(view.get_reader_position(copy), Some(15));
+        assert_eq!(view.get(fingerprint), Some(15));
+        assert_eq!(view.get_with_durability(fingerprint), Some((15, true)));
+        assert_eq!(view.get_acknowledged(fingerprint), Some(0));
+        let State::V1 { checkpoints } = view.get_state();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints.first().unwrap().position, 0);
     }
 
     #[test]

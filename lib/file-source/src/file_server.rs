@@ -2399,6 +2399,7 @@ where
                             if copy_handoff {
                                 checkpoints
                                     .finish_reader(old.generation(), old.get_file_position());
+                                checkpoints.supersede_reader(old.generation());
                             } else {
                                 retired_identity_index.retire(fp_map, old_key);
                             }
@@ -8435,6 +8436,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&b"half"[..]],
             "the incomplete record must be completed once without replaying delivered data"
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&current)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, b"\n"))
+            .unwrap();
+        std::fs::write(&archive, b"replacement\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        let _ = server
+            .discover(
+                &mut readers,
+                &mut known_small_files,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+
+        let reopened = readers
+            .get(&file_id)
+            .expect("the original path is reopened after the copy changes fingerprint");
+        assert_eq!(reopened.path, current);
+        assert_eq!(
+            reopened.get_file_position(),
+            b"delivered\nhalf\n".len() as u64,
+            "the original resumes after the successor copy's progress"
+        );
+        let mut reopened_lines = Vec::new();
+        for (&fingerprint, watcher) in readers.reading_mut() {
+            let mut batch = Vec::new();
+            read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                .await
+                .unwrap();
+            reopened_lines.extend(
+                batch
+                    .into_iter()
+                    .filter(|line| Path::new(&line.filename) == current),
+            );
+        }
+        assert!(
+            reopened_lines.is_empty(),
+            "reopening the original must not replay the partial record or emit an empty record"
         );
     }
 
