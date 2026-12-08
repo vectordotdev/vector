@@ -1,6 +1,6 @@
 use crate::http::KeepaliveConfig;
 use crate::sources::util::grpc::GrpcKeepaliveConfig;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use itertools::Itertools;
 use prost::Message;
@@ -26,13 +26,9 @@ use crate::{
     test_util::{
         collect_n,
         components::{SOURCE_TAGS, assert_source_compliance},
-        retry_until, wait_for_tcp,
+        wait_for_tcp,
     },
 };
-
-fn otel_health_url() -> String {
-    std::env::var("OTEL_HEALTH_URL").unwrap_or_else(|_| "http://0.0.0.0:13133".to_owned())
-}
 
 fn otel_otlp_url() -> String {
     std::env::var("OTEL_OTLPHTTP_URL").unwrap_or_else(|_| "http://0.0.0.0:9876".to_owned())
@@ -49,7 +45,7 @@ fn source_http_address() -> String {
 #[tokio::test]
 async fn receive_logs_legacy_namespace() {
     assert_source_compliance(&SOURCE_TAGS, async {
-        wait_ready(otel_health_url()).await;
+        wait_for_tcp(otel_otlp_url().trim_start_matches("http://").to_owned()).await;
 
         let config = OpentelemetryConfig {
             grpc: GrpcConfig {
@@ -152,7 +148,7 @@ async fn receive_trace() {
     let body = req.encode_to_vec();
 
     assert_source_compliance(&SOURCE_TAGS, async {
-        wait_ready(otel_health_url()).await;
+        wait_for_tcp(otel_otlp_url().trim_start_matches("http://").to_owned()).await;
 
         let config = OpentelemetryConfig {
             grpc: GrpcConfig {
@@ -265,7 +261,7 @@ async fn receive_metric() {
     let body = req.encode_to_vec();
 
     assert_source_compliance(&SOURCE_TAGS, async {
-        wait_ready(otel_health_url()).await;
+        wait_for_tcp(otel_otlp_url().trim_start_matches("http://").to_owned()).await;
 
         let config = OpentelemetryConfig {
             grpc: GrpcConfig {
@@ -307,25 +303,5 @@ async fn receive_metric() {
         let events = collect_n(metrics_output, 2).await;
         assert_eq!(events.len(), 2);
     })
-    .await;
-}
-
-async fn wait_ready(address: String) {
-    retry_until(
-        || async {
-            reqwest::get(address.clone())
-                .await
-                .map_err(|err| err.to_string())
-                .and_then(|res| {
-                    if res.status().is_success() {
-                        Ok(())
-                    } else {
-                        Err("Not ready yet...".into())
-                    }
-                })
-        },
-        Duration::from_secs(1),
-        Duration::from_secs(30),
-    )
     .await;
 }

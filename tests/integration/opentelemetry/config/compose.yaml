@@ -1,10 +1,33 @@
 version: "3"
 
 services:
+  # Clear stale sink-test captures before the Collector opens the output files.
+  prepare-output:
+    image: alpine:3.20
+    command:
+      - /bin/sh
+      - -c
+      - rm -rf /output/opentelemetry-sink && mkdir -p /output/opentelemetry-sink
+    volumes:
+      - vector_target:/output
+
   opentelemetry-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:${CONFIG_VERSION}
+    # Run as root so the Collector can read the test TLS key and write to the
+    # output volume on Linux, where bind mounts keep their host ownership.
+    user: "0:0"
+    depends_on:
+      prepare-output:
+        condition: service_completed_successfully
     volumes:
       - ../data/config.yaml:/etc/otelcol-contrib/config.yaml
+      - ../../../data/ca/intermediate_server/certs:/certs:ro
+      - ../../../data/ca/intermediate_server/private:/certs-private:ro
+      - vector_target:/output
+
+volumes:
+  vector_target:
+    external: true
 
 networks:
   default:
