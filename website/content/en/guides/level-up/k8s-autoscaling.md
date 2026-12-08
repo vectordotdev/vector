@@ -56,10 +56,10 @@ parsing.
 When CPU saturation occurs, Vector applies **backpressure instead of dropping
 events**. Vector's `http_server` source keeps accepting connections but stalls
 on responses until it can process the backlog, so the NGINX Ingress
-Controller and the load generator experience stalled connections. This backpressure mechanism
-avoids event loss only as long as those stalled connections stay open. If the
-NGINX Ingress Controller or the load generator times out and closes a connection
-first, the in-flight request's events are lost along with it.
+Controller and the load generator experience stalled connections. If a request
+fails before Vector accepts its events and the producer does not retry, those
+events are lost. A timeout while waiting for the response does not, by itself,
+establish loss.
 
 ## Architecture
 
