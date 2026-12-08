@@ -200,7 +200,7 @@ pub async fn send_encodable<I, E: From<std::io::Error> + std::fmt::Debug>(
 ///
 /// # Panics
 ///
-/// Panics if connecting, configuring TLS, reading certificates, or writing lines fails.
+/// Panics if connecting, configuring TLS, reading certificates, writing lines, or shutting down TLS fails.
 pub async fn send_lines_tls(
     addr: SocketAddr,
     host: String,
@@ -244,8 +244,8 @@ pub async fn send_lines_tls(
     let mut lines = stream::iter(lines).map(Ok);
     sink.send_all(&mut lines).await.unwrap();
 
-    let stream = sink.get_mut().get_mut();
-    stream.shutdown().await.unwrap();
+    // Send close_notify through TLS before shutting down the underlying TCP stream.
+    sink.get_mut().shutdown().await.unwrap();
 
     Ok(local_addr)
 }
@@ -875,11 +875,64 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
+        path::Path,
+        pin::Pin,
         sync::{Arc, RwLock},
         time::Duration,
     };
 
-    use super::retry_until;
+    use openssl::ssl::{ErrorCode, Ssl, SslVersion};
+    use tokio::{io::AsyncReadExt as _, net::TcpListener};
+    use tokio_openssl::SslStream;
+
+    use super::{retry_until, send_lines_tls};
+    use crate::tls::{self, TlsConfig, TlsSettings};
+
+    #[tokio::test]
+    async fn send_lines_tls_shuts_down_cleanly() {
+        let settings = TlsSettings::from_options(Some(&TlsConfig {
+            verify_certificate: Some(true),
+            ..TlsConfig::test_config()
+        }))
+        .unwrap();
+        let acceptor = settings.acceptor().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ssl = Ssl::new(acceptor.context()).unwrap();
+            let mut stream = SslStream::new(ssl, tcp).unwrap();
+            Pin::new(&mut stream).accept().await.unwrap();
+            let expected = b"one line\nanother line\n";
+            let mut data = vec![0; expected.len()];
+            stream.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, expected);
+            assert_eq!(stream.ssl().version2(), Some(SslVersion::TLS1_3));
+            let error = Pin::new(&mut stream)
+                .peek(&mut [0])
+                .await
+                .expect_err("sender must close TLS after delivering its lines");
+            assert_eq!(
+                error.code(),
+                ErrorCode::ZERO_RETURN,
+                "expected close_notify"
+            );
+        };
+        let client = send_lines_tls(
+            address,
+            "localhost".into(),
+            ["one line".to_owned(), "another line".to_owned()].into_iter(),
+            Path::new(tls::TEST_PEM_CA_PATH),
+            Path::new(tls::TEST_PEM_CLIENT_CRT_PATH),
+            Path::new(tls::TEST_PEM_CLIENT_KEY_PATH),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let ((), result) = tokio::join!(server, client);
+            result.unwrap();
+        })
+        .await
+        .expect("TLS transfer and shutdown should complete");
+    }
 
     // helper which errors the first 3x, and succeeds on the 4th
     fn retry_until_helper(count: &RwLock<i32>) -> Result<(), ()> {
