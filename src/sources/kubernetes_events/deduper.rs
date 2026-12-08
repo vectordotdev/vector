@@ -1,13 +1,10 @@
 //! Deduplication state for Kubernetes events, keyed by object UID and `resourceVersion`.
 
-use std::{
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroUsize, time::Duration};
 
 use k8s_openapi::api::events::v1::Event as KubeEvent;
 use lru::LruCache;
-
+use tokio::time::Instant;
 /// Deduplication cache keyed by event UID.
 ///
 /// Entries are kept in least-recently-seen order, so expired entries are always at the LRU end
@@ -138,6 +135,13 @@ impl Deduper {
         result
     }
 
+    /// Returns when the oldest retained entry expires, or `None` if the cache is empty.
+    pub(super) fn next_expiration(&self) -> Option<Instant> {
+        self.entries
+            .peek_lru()
+            .map(|(_, entry)| entry.last_seen + self.retention)
+    }
+
     pub(super) fn prune(&mut self) {
         self.prune_at(Instant::now());
     }
@@ -169,7 +173,7 @@ impl Deduper {
 
 impl CachedEvent {
     fn is_expired(&self, now: Instant, retention: Duration) -> bool {
-        now.saturating_duration_since(self.last_seen) > retention
+        now.saturating_duration_since(self.last_seen) >= retention
     }
 }
 
@@ -513,5 +517,39 @@ mod tests {
             deduper.evaluate("uid", "3", true),
             DedupResult::Updated { previous: Some(_) }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_expiration_tracks_oldest_retained_entry() {
+        let retention = Duration::from_secs(60);
+        let mut deduper = Deduper::new(retention, NonZeroUsize::MAX);
+        assert_eq!(deduper.next_expiration(), None);
+
+        let first_at = Instant::now();
+        deduper.commit(PendingDedupeRecord {
+            uid: "first".to_string(),
+            resource_version: "1".to_string(),
+            event: None,
+        });
+        assert_eq!(deduper.next_expiration(), Some(first_at + retention));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let second_at = Instant::now();
+        deduper.commit(PendingDedupeRecord {
+            uid: "second".to_string(),
+            resource_version: "1".to_string(),
+            event: None,
+        });
+        assert_eq!(deduper.next_expiration(), Some(first_at + retention));
+
+        tokio::time::advance(Duration::from_secs(50)).await;
+        deduper.prune();
+        assert_eq!(deduper.len(), 1);
+        assert_eq!(deduper.next_expiration(), Some(second_at + retention));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        deduper.prune();
+        assert_eq!(deduper.len(), 0);
+        assert_eq!(deduper.next_expiration(), None);
     }
 }

@@ -323,10 +323,23 @@ impl KubernetesEventsSource {
         deduper: &mut Deduper,
     ) -> Result<(), ()> {
         let mut streams = self.build_streams(None);
+        let mut prune_deadline = deduper.next_expiration();
+        let mut prune_sleep = pin!(sleep_until(prune_deadline.unwrap_or_else(Instant::now)));
 
         loop {
+            let next_prune = deduper.next_expiration();
+            if next_prune != prune_deadline {
+                prune_deadline = next_prune;
+                if let Some(deadline) = prune_deadline {
+                    prune_sleep.as_mut().reset(deadline);
+                }
+            }
+
             select! {
                 _ = &mut *shutdown => break,
+                () = &mut prune_sleep, if prune_deadline.is_some() => {
+                    deduper.prune();
+                }
                 maybe_event = streams.next() => {
                     match maybe_event {
                         Some((_, namespace, Ok(event))) => {
@@ -433,8 +446,18 @@ impl KubernetesEventsSource {
         let mut deadline = pin!(sleep_until(
             last_renewal + coordinator.settings.renew_deadline
         ));
+        let mut prune_deadline = deduper.next_expiration();
+        let mut prune_sleep = pin!(sleep_until(prune_deadline.unwrap_or_else(Instant::now)));
 
         loop {
+            let next_prune = deduper.next_expiration();
+            if next_prune != prune_deadline {
+                prune_deadline = next_prune;
+                if let Some(deadline) = prune_deadline {
+                    prune_sleep.as_mut().reset(deadline);
+                }
+            }
+
             select! {
                 biased;
 
@@ -452,6 +475,9 @@ impl KubernetesEventsSource {
                             .as_mut()
                             .reset(last_renewal + coordinator.settings.renew_deadline);
                     }
+                }
+                () = &mut prune_sleep, if prune_deadline.is_some() => {
+                    deduper.prune();
                 }
                 maybe_event = streams.next() => {
                     match maybe_event {
@@ -1784,6 +1810,102 @@ mod tests {
         assert_eq!(
             counter_value(controller, "component_received_event_bytes_total"),
             Some(7.0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_active_prunes_cached_payloads_while_watch_is_idle_with_bookmarks() {
+        use http::{Request, header::CONTENT_TYPE};
+        use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
+        use kube::client::Body;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tower::service_fn;
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let service = {
+            let request_count = Arc::clone(&request_count);
+            service_fn(move |_request: Request<Body>| {
+                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
+                let body: BoxBody<Bytes, std::io::Error> = if request_number == 0 {
+                    let list = serde_json::json!({
+                        "apiVersion": "events.k8s.io/v1",
+                        "kind": "EventList",
+                        "metadata": { "resourceVersion": "10" },
+                        "items": [make_event("uid-1", "10", Utc::now())],
+                    })
+                    .to_string();
+                    Full::new(Bytes::from(list))
+                        .map_err(|never| match never {})
+                        .boxed()
+                } else {
+                    // Keep the watch open delivering only bookmarks past the retention window.
+                    let stream = futures::stream::unfold(11u64, |rv| async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let line = format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "type": "BOOKMARK",
+                                "object": {
+                                    "apiVersion": "events.k8s.io/v1",
+                                    "kind": "Event",
+                                    "metadata": { "resourceVersion": rv.to_string() },
+                                },
+                            })
+                        );
+                        Some((
+                            Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(line))),
+                            rv + 1,
+                        ))
+                    });
+                    BodyExt::boxed(StreamBody::new(stream))
+                };
+                async move {
+                    Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(body)
+                            .unwrap(),
+                    )
+                }
+            })
+        };
+
+        let client = Client::new(service, "default");
+        let config = KubernetesEventsConfig {
+            deduplication: KubernetesEventsDeduplicationConfig {
+                retention_seconds: 10,
+                include_previous_event: true,
+                ..Default::default()
+            },
+            ..KubernetesEventsConfig::default()
+        };
+        let mut source = KubernetesEventsSource::new(client, &config).unwrap();
+        let mut deduper = Deduper::new(Duration::from_secs(10), NonZeroUsize::MAX);
+        let (mut out, mut rx) = SourceSender::new_test();
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+
+        let task = tokio::spawn(async move {
+            source
+                .run_active(&mut out, &mut shutdown, LogNamespace::Legacy, &mut deduper)
+                .await
+                .unwrap();
+            deduper
+        });
+
+        // Wait for the initial listed event to be emitted and committed to the deduper.
+        assert!(rx.next().await.is_some());
+        // Advance past the 10s retention window while only bookmarks arrive on the watch.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        drop(trigger);
+
+        let deduper = task.await.unwrap();
+        assert_eq!(
+            deduper.next_expiration(),
+            None,
+            "cached event payload should be pruned after retention_seconds even when only bookmarks arrive"
         );
     }
 }
