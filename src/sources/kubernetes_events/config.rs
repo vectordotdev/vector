@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, num::NonZeroUsize, path::PathBuf};
 use vector_lib::{
     config::{LegacyKey, LogNamespace, log_schema},
     configurable::configurable_component,
-    lookup::owned_value_path,
+    lookup::{OwnedTargetPath, owned_value_path},
     schema::{Definition, meaning},
 };
 use vrl::value::{Kind, kind::Collection};
@@ -296,6 +296,18 @@ const fn default_retry_period_seconds() -> u64 {
 }
 
 pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
+    schema_definition_for_paths(
+        log_namespace,
+        log_schema().message_key_target_path(),
+        log_schema().timestamp_key_target_path(),
+    )
+}
+
+fn schema_definition_for_paths(
+    log_namespace: LogNamespace,
+    message_path: Option<&OwnedTargetPath>,
+    timestamp_path: Option<&OwnedTargetPath>,
+) -> Definition {
     let mut namespaces = BTreeSet::new();
     namespaces.insert(log_namespace);
 
@@ -304,18 +316,13 @@ pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
     // namespace.
     let mut definition =
         Definition::new_with_default_metadata(Kind::object(Collection::any()), namespaces);
-    if let Some(message_path) = log_schema().message_key() {
+    if let Some(message_path) = message_path {
+        definition = definition.with_field(message_path, Kind::bytes(), Some(meaning::MESSAGE));
+    }
+    if let Some(timestamp_path) = timestamp_path {
         definition =
-            definition.with_event_field(message_path, Kind::bytes(), Some(meaning::MESSAGE));
+            definition.with_field(timestamp_path, Kind::timestamp(), Some(meaning::TIMESTAMP));
     }
-    if let Some(timestamp_path) = log_schema().timestamp_key() {
-        definition = definition.with_event_field(
-            timestamp_path,
-            Kind::timestamp(),
-            Some(meaning::TIMESTAMP),
-        );
-    }
-
     definition
         .with_standard_vector_source_metadata()
         .with_source_metadata(
@@ -390,5 +397,30 @@ mod tests {
 
         let required_bytes = Requirement::empty().required_meaning(meaning::MESSAGE, Kind::bytes());
         assert_eq!(required_bytes.validate(&definition, true), Ok(()));
+    }
+
+    #[test]
+    fn schema_registers_metadata_target_paths_with_prefix() {
+        let message_path = OwnedTargetPath::metadata(owned_value_path!("note"));
+        let timestamp_path = OwnedTargetPath::metadata(owned_value_path!("occurred_at"));
+        let definition = schema_definition_for_paths(
+            LogNamespace::Vector,
+            Some(&message_path),
+            Some(&timestamp_path),
+        );
+
+        assert_eq!(
+            definition.meaning_path(meaning::MESSAGE),
+            Some(&message_path)
+        );
+        assert_eq!(
+            definition.meaning_path(meaning::TIMESTAMP),
+            Some(&timestamp_path)
+        );
+
+        let requirement = Requirement::empty()
+            .required_meaning(meaning::MESSAGE, Kind::bytes())
+            .required_meaning(meaning::TIMESTAMP, Kind::timestamp());
+        assert_eq!(requirement.validate(&definition, true), Ok(()));
     }
 }
