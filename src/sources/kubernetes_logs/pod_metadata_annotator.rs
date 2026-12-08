@@ -1248,7 +1248,8 @@ mod tests {
 
         for name in ["app", "init", "sidecar"] {
             let mut event = Event::Log(LogEvent::default());
-            let file = format!("/var/log/pods/sandbox0-ns_sandbox0-name_sandbox0-uid/{name}/0.log");
+            let file = format!("/var/log/pods/sandbox0-ns_sandbox0-name_sandbox0-uid/{name}/0.log")
+                .replace('/', std::path::MAIN_SEPARATOR_STR);
             annotator.annotate(&mut event, &file).unwrap();
             let log = event.as_log();
             assert_eq!(
@@ -1272,7 +1273,8 @@ mod tests {
         annotator
             .annotate(
                 &mut event,
-                "/var/log/pods/sandbox0-ns_sandbox0-name_sandbox0-uid/unknown/0.log",
+                &"/var/log/pods/sandbox0-ns_sandbox0-name_sandbox0-uid/unknown/0.log"
+                    .replace('/', std::path::MAIN_SEPARATOR_STR),
             )
             .unwrap();
         let log = event.as_log();
