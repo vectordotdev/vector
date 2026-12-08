@@ -22,7 +22,10 @@ use crate::{
     http::HttpClient,
     sinks::{
         Healthcheck,
-        gcp_secops_logs::{config::SecOpsLogsConfig, service::RetryFloors},
+        gcp_secops_logs::{
+            config::SecOpsLogsConfig, request_builder::SecOpsLogsRequestBuilder,
+            service::RetryFloors,
+        },
     },
 };
 
@@ -56,10 +59,18 @@ fn config(server: &MockServer, extra_yaml: &str) -> SecOpsLogsConfig {
 fn sink(server: &MockServer, extra_yaml: &str) -> VectorSink {
     let config = config(server, extra_yaml);
     let validated = config.validate().unwrap();
+    let request_builder =
+        SecOpsLogsRequestBuilder::new(&config, validated.instance_url.clone()).unwrap();
     let client = HttpClient::new(None.into(), &ProxyConfig::default()).unwrap();
     let short = Duration::from_millis(10);
     let floors = RetryFloors::new(short, short, short);
-    config.build_sink(&validated, client, GcpAuthenticator::None, Some(floors))
+    config.build_sink(
+        &validated,
+        request_builder,
+        client,
+        GcpAuthenticator::None,
+        Some(floors),
+    )
 }
 
 async fn build(config: &SecOpsLogsConfig) -> (VectorSink, Healthcheck) {
@@ -257,6 +268,39 @@ async fn bad_request_is_rejected_without_retry() {
         BatchStatus::Rejected
     );
     assert_eq!(received_bodies(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn retry_exhaustion_on_transient_status_reports_errored() {
+    for status in [503, 429] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(import_path()))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+
+        let sink = sink(&server, "  retry_attempts: 1\n");
+        assert_eq!(
+            send(sink, numbered(3)).await,
+            BatchStatus::Errored,
+            "status {status}"
+        );
+        assert_eq!(received_bodies(&server).await.len(), 2, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn retry_exhaustion_on_timeout_reports_errored() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(import_path()))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+        .mount(&server)
+        .await;
+
+    let sink = sink(&server, "  retry_attempts: 0\n  timeout_secs: 1\n");
+    assert_eq!(send(sink, numbered(1)).await, BatchStatus::Errored);
 }
 
 #[tokio::test]

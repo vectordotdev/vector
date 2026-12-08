@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use vector_lib::{
     ByteSizeOf, EstimatedJsonEncodedSizeOf,
-    event::{BatchNotifier, BatchStatus, Event},
+    event::{BatchNotifier, BatchStatus, Event, MetricValue},
     event_test_util,
+    metrics::{self, Controller},
 };
 
 use super::{
@@ -321,9 +322,29 @@ async fn request_at_the_limit_is_kept_whole() {
     assert_eq!(status.await, BatchStatus::Delivered);
 }
 
+fn reset_metrics() -> &'static Controller {
+    metrics::init_test();
+    let controller = Controller::get().unwrap();
+    controller.reset();
+    controller
+}
+
+fn discarded_events_total(controller: &Controller) -> f64 {
+    controller
+        .capture_metrics()
+        .iter()
+        .filter(|metric| metric.name() == "component_discarded_events_total")
+        .map(|metric| match metric.value() {
+            MetricValue::Counter { value } => *value,
+            other => panic!("unexpected metric value: {other:?}"),
+        })
+        .sum()
+}
+
 #[tokio::test]
 async fn empty_codec_output_is_rejected() {
     event_test_util::clear_recorded_events();
+    let controller = reset_metrics();
     let (empty, empty_status) = with_notifier(log_event(""));
     let (other, other_status) = with_notifier(log_event("other"));
 
@@ -335,6 +356,7 @@ async fn empty_codec_output_is_rejected() {
     assert_eq!(other_status.await, BatchStatus::Delivered);
     event_test_util::contains_name_once("ComponentEventsDropped").unwrap();
     event_test_util::contains_name_once("SinkRequestBuildError").unwrap();
+    assert_eq!(discarded_events_total(controller), 1.0);
 }
 
 fn gelf_event(message: &str, host: Option<&str>) -> Event {
@@ -348,6 +370,7 @@ fn gelf_event(message: &str, host: Option<&str>) -> Event {
 #[tokio::test]
 async fn codec_error_is_rejected_and_the_others_are_encoded() {
     event_test_util::clear_recorded_events();
+    let controller = reset_metrics();
     let (with_host, with_host_status) = with_notifier(gelf_event("first", Some("h")));
     let (without_host, without_host_status) = with_notifier(gelf_event("second", None));
     let (last, last_status) = with_notifier(gelf_event("third", Some("h")));
@@ -371,6 +394,7 @@ async fn codec_error_is_rejected_and_the_others_are_encoded() {
     assert_eq!(with_host_status.await, BatchStatus::Delivered);
     assert_eq!(last_status.await, BatchStatus::Delivered);
     event_test_util::contains_name_once("ComponentEventsDropped").unwrap();
+    assert_eq!(discarded_events_total(controller), 1.0);
 }
 
 fn body_len_at_fixed_time(builder: &SecOpsLogsRequestBuilder, message: &str) -> usize {

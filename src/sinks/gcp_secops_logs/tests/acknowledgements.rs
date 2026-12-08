@@ -16,7 +16,9 @@ use crate::{
     config::{ProxyConfig, ValidatedSink},
     gcp::GcpAuthenticator,
     http::HttpClient,
-    sinks::gcp_secops_logs::{config::SecOpsLogsConfig, service::RetryFloors},
+    sinks::gcp_secops_logs::{
+        config::SecOpsLogsConfig, request_builder::SecOpsLogsRequestBuilder, service::RetryFloors,
+    },
 };
 
 // Two padded events fit in one request, three do not.
@@ -27,10 +29,19 @@ const A: &[&str] = &["event-1", "event-2"];
 const B: &[&str] = &["event-3", "event-4"];
 
 fn sink(server: &MockServer, codec: &str) -> VectorSink {
-    sink_with_log_type(server, codec, "AZURE_AD")
+    sink_with_options(server, codec, "AZURE_AD", "")
 }
 
 fn sink_with_log_type(server: &MockServer, codec: &str, log_type: &str) -> VectorSink {
+    sink_with_options(server, codec, log_type, "")
+}
+
+fn sink_with_options(
+    server: &MockServer,
+    codec: &str,
+    log_type: &str,
+    extra_request_yaml: &str,
+) -> VectorSink {
     let config: SecOpsLogsConfig = serde_yaml::from_str(&formatdoc! {"
         customer_id: {CUSTOMER_ID}
         project_id: p
@@ -42,16 +53,24 @@ fn sink_with_log_type(server: &MockServer, codec: &str, log_type: &str) -> Vecto
         request:
           retry_initial_backoff_secs: 1
           retry_jitter_mode: None
-        ",
+        {extra_request_yaml}",
         endpoint = server.uri(),
     })
     .unwrap();
-    let mut validated = config.validate().unwrap();
-    validated.request_builder.max_request_bytes = MAX_REQUEST_BYTES;
+    let validated = config.validate().unwrap();
+    let mut request_builder =
+        SecOpsLogsRequestBuilder::new(&config, validated.instance_url.clone()).unwrap();
+    request_builder.max_request_bytes = MAX_REQUEST_BYTES;
     let client = HttpClient::new(None.into(), &ProxyConfig::default()).unwrap();
     let short = Duration::from_millis(10);
     let floors = RetryFloors::new(short, short, short);
-    config.build_sink(&validated, client, GcpAuthenticator::None, Some(floors))
+    config.build_sink(
+        &validated,
+        request_builder,
+        client,
+        GcpAuthenticator::None,
+        Some(floors),
+    )
 }
 
 struct Statuses {
@@ -212,6 +231,28 @@ async fn permanent_sibling_failure_rejects_only_its_events() {
     let (b_statuses, shared) = final_statuses(statuses).await;
     assert_eq!(b_statuses, [BatchStatus::Rejected; 2]);
     assert_eq!(shared, BatchStatus::Rejected);
+    let received = received(&server).await;
+    assert_identical_attempts(&received[&ids(A)], 1);
+    assert_identical_attempts(&received[&ids(B)], 2);
+}
+
+#[tokio::test]
+async fn transient_sibling_exhaustion_errors_only_its_events() {
+    let server = MockServer::start().await;
+    mount(&server, A, 200).await;
+    mount_delayed_unavailable(&server, B).await;
+    mount(&server, B, 503).await;
+    let (events, mut statuses) = events(|_| true);
+
+    let run = tokio::spawn(
+        sink_with_options(&server, "text", "AZURE_AD", "  retry_attempts: 1\n").run_events(events),
+    );
+    assert_pending_while_b_retries(&mut statuses).await;
+    run.await.unwrap().unwrap();
+
+    let (b_statuses, shared) = final_statuses(statuses).await;
+    assert_eq!(b_statuses, [BatchStatus::Errored; 2]);
+    assert_eq!(shared, BatchStatus::Errored);
     let received = received(&server).await;
     assert_identical_attempts(&received[&ids(A)], 1);
     assert_identical_attempts(&received[&ids(B)], 2);

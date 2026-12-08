@@ -360,8 +360,12 @@ fn encode_event(
 fn reject(finalizers: &EventFinalizers, count: usize, error: &SecOpsLogsBuildError) {
     finalizers.update_status(EventStatus::Rejected);
     emit(SinkRequestBuildError { error });
-    emit(ComponentEventsDropped::<UNINTENTIONAL> {
-        count,
-        reason: &error.to_string(),
-    });
+    // `Encoder::encode` emits `EncoderSerializeError`, which already emits
+    // `ComponentEventsDropped` for the event.
+    if !matches!(error, SecOpsLogsBuildError::Encode { .. }) {
+        emit(ComponentEventsDropped::<UNINTENTIONAL> {
+            count,
+            reason: &error.to_string(),
+        });
+    }
 }

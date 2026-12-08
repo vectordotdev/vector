@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use http::StatusCode;
@@ -7,8 +7,12 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::{Instant, sleep},
 };
-use tower::{ServiceBuilder, ServiceExt as _};
-use vector_lib::{finalization::EventFinalizers, request_metadata::RequestMetadata};
+use tower::{ServiceBuilder, ServiceExt as _, service_fn, timeout::error::Elapsed};
+use vector_http::HttpError;
+use vector_lib::{
+    event::EventStatus, finalization::EventFinalizers, request_metadata::RequestMetadata,
+    stream::DriverResponse as _,
+};
 
 use crate::{
     config::ProxyConfig,
@@ -16,10 +20,9 @@ use crate::{
     http::HttpClient,
     sinks::{
         gcp_secops_logs::service::{
-            SecOpsLogsError, SecOpsLogsRequest, SecOpsLogsRetryLogic, SecOpsLogsService,
-            diagnostic_read_budget, error_message,
+            SecOpsLogsError, SecOpsLogsRequest, SecOpsLogsResponse, SecOpsLogsRetryLogic,
+            SecOpsLogsService, TransientErrorAsErroredLayer, diagnostic_read_budget, error_message,
         },
-        gcs_common::service::GcsResponse,
         util::retries::RetryLogic,
     },
 };
@@ -106,7 +109,7 @@ fn content_length(head: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-async fn call(addr: SocketAddr) -> (Result<GcsResponse, crate::Error>, Duration) {
+async fn call(addr: SocketAddr) -> (Result<SecOpsLogsResponse, crate::Error>, Duration) {
     let client = HttpClient::new(None.into(), &ProxyConfig::default()).unwrap();
     let service = ServiceBuilder::new()
         .timeout(ATTEMPT_TIMEOUT)
@@ -127,7 +130,7 @@ async fn call(addr: SocketAddr) -> (Result<GcsResponse, crate::Error>, Duration)
     (result, start.elapsed())
 }
 
-fn status_of(result: Result<GcsResponse, crate::Error>) -> (StatusCode, Option<String>) {
+fn status_of(result: Result<SecOpsLogsResponse, crate::Error>) -> (StatusCode, Option<String>) {
     let error = result.unwrap_err();
     match error.downcast_ref::<SecOpsLogsError>() {
         Some(SecOpsLogsError::Status { code, message }) => (*code, message.clone()),
@@ -345,4 +348,97 @@ async fn healthcheck_keeps_google_message_for_other_statuses() {
         error,
         "Unexpected status: 429 Too Many Requests: Quota exceeded for quota metric 'Read requests'."
     );
+}
+
+async fn run_transient_layer(error: crate::Error) -> Result<SecOpsLogsResponse, crate::Error> {
+    let mut error = Some(error);
+    let service = ServiceBuilder::new()
+        .layer(TransientErrorAsErroredLayer)
+        .service(service_fn(move |_: SecOpsLogsRequest| {
+            futures::future::ready(Err::<SecOpsLogsResponse, crate::Error>(
+                error.take().unwrap(),
+            ))
+        }));
+    let request = SecOpsLogsRequest {
+        uri: "http://127.0.0.1/v1/logs:import".parse().unwrap(),
+        body: Bytes::from_static(b"{}"),
+        content_encoding: None,
+        finalizers: EventFinalizers::default(),
+        metadata: RequestMetadata::default(),
+    };
+    service.oneshot(request).await
+}
+
+#[tokio::test]
+async fn transient_errors_map_to_errored_response() {
+    let errors: Vec<crate::Error> = vec![
+        SecOpsLogsError::Status {
+            code: StatusCode::SERVICE_UNAVAILABLE,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::Status {
+            code: StatusCode::TOO_MANY_REQUESTS,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::Status {
+            code: StatusCode::REQUEST_TIMEOUT,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::Status {
+            code: StatusCode::UNAUTHORIZED,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::Http {
+            error: HttpError::new(io::Error::from(io::ErrorKind::ConnectionRefused)),
+        }
+        .into(),
+        Elapsed::new().into(),
+    ];
+
+    for error in errors {
+        let response = run_transient_layer(error).await.unwrap();
+        assert_eq!(response.event_status(), EventStatus::Errored);
+    }
+}
+
+#[tokio::test]
+async fn permanent_errors_propagate_for_rejection() {
+    let build_error = http::Request::builder()
+        .header("bad\r\nheader", "v")
+        .body(())
+        .unwrap_err();
+    let errors: Vec<crate::Error> = vec![
+        SecOpsLogsError::Status {
+            code: StatusCode::BAD_REQUEST,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::Status {
+            code: StatusCode::FORBIDDEN,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::Status {
+            code: StatusCode::NOT_FOUND,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::Status {
+            code: StatusCode::NOT_IMPLEMENTED,
+            message: None,
+        }
+        .into(),
+        SecOpsLogsError::BuildRequest {
+            source: build_error,
+        }
+        .into(),
+    ];
+
+    for error in errors {
+        assert!(run_transient_layer(error).await.is_err());
+    }
 }

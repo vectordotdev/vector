@@ -15,7 +15,7 @@ use super::{
     request_builder::SecOpsLogsRequestBuilder,
     service::{
         RetryFloors, SecOpsLogsRetryLogic, SecOpsLogsService, SecOpsLogsServiceStack,
-        SecOpsRetryPolicy,
+        SecOpsRetryPolicy, TransientErrorAsErroredLayer,
     },
     sink::SecOpsLogsSink,
 };
@@ -229,10 +229,10 @@ impl GenerateConfig for SecOpsLogsConfig {
 
 /// Settings checked and derived once at build time.
 pub struct ValidatedSecOpsLogs {
+    pub(super) instance_url: String,
     pub(super) healthcheck_uri: Uri,
     pub(super) protocol: &'static str,
     pub(super) batch_settings: BatcherSettings,
-    pub(super) request_builder: SecOpsLogsRequestBuilder,
 }
 
 #[async_trait::async_trait]
@@ -256,6 +256,7 @@ impl ValidatedSink for SecOpsLogsConfig {
 
     fn validate(&self) -> crate::Result<Self::Validated> {
         self.validate_fields()?;
+        self.encoding.validate()?;
         let origin = match &self.endpoint {
             Some(endpoint) => endpoint_origin(endpoint)?,
             None => default_origin(&self.location),
@@ -269,13 +270,12 @@ impl ValidatedSink for SecOpsLogsConfig {
             .validate()?
             .limit_max_bytes(MAX_REQUEST_BYTES)?
             .into_batcher_settings()?;
-        let request_builder = SecOpsLogsRequestBuilder::new(self, instance_url)?;
 
         Ok(ValidatedSecOpsLogs {
+            instance_url,
             healthcheck_uri,
             protocol,
             batch_settings,
-            request_builder,
         })
     }
 
@@ -284,6 +284,7 @@ impl ValidatedSink for SecOpsLogsConfig {
         validated: &Self::Validated,
         cx: SinkContext,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
+        let request_builder = SecOpsLogsRequestBuilder::new(self, validated.instance_url.clone())?;
         let creds = self.auth.build(Scope::CloudPlatform, None).await?;
         let tls = TlsSettings::from_options(self.tls.as_ref())?;
         let client = HttpClient::new(tls.into(), &sink_proxy(validated.protocol, cx.proxy()))?;
@@ -294,7 +295,7 @@ impl ValidatedSink for SecOpsLogsConfig {
             cx.healthcheck.timeout,
         );
         creds.spawn_regenerate_token();
-        let sink = self.build_sink(validated, client, creds, None);
+        let sink = self.build_sink(validated, request_builder, client, creds, None);
         Ok((sink, healthcheck))
     }
 }
@@ -337,6 +338,7 @@ impl SecOpsLogsConfig {
     pub(super) fn build_sink(
         &self,
         validated: &ValidatedSecOpsLogs,
+        request_builder: SecOpsLogsRequestBuilder,
         client: HttpClient,
         creds: GcpAuthenticator,
         floors: Option<RetryFloors>,
@@ -346,7 +348,7 @@ impl SecOpsLogsConfig {
         let service = build_service(&settings, floors, client, creds);
         let sink = SecOpsLogsSink::new(
             service,
-            validated.request_builder.clone(),
+            request_builder,
             self.partitioner(),
             validated.batch_settings,
             validated.protocol,
@@ -391,6 +393,7 @@ fn build_service(
         settings.retry_jitter_mode,
     );
     ServiceBuilder::new()
+        .layer(TransientErrorAsErroredLayer)
         .rate_limit(settings.rate_limit_num, settings.rate_limit_duration)
         .layer(AdaptiveConcurrencyLimitLayer::new(
             settings.concurrency,

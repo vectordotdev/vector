@@ -15,23 +15,25 @@ use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use snafu::Snafu;
 use tokio::time::{Instant, Sleep, sleep, timeout};
-use tower::{Service, limit::RateLimit, retry::Policy, retry::Retry, timeout::Timeout};
+use tower::{
+    Layer, Service, limit::RateLimit, retry::Policy, retry::Retry, timeout::Timeout,
+    timeout::error::Elapsed,
+};
 use vector_http::{HttpError, RequestBody, full_body};
 use vector_lib::{
+    event::EventStatus,
     finalization::{EventFinalizers, Finalizable},
-    request_metadata::{MetaDescriptive, RequestMetadata},
+    request_metadata::{GroupedCountByteSize, MetaDescriptive, RequestMetadata},
+    stream::DriverResponse,
 };
 
 use crate::{
     gcp::GcpAuthenticator,
     http::HttpClient,
-    sinks::{
-        gcs_common::service::GcsResponse,
-        util::{
-            adaptive_concurrency::AdaptiveConcurrencyLimit,
-            retries::{FibonacciRetryPolicy, JitterMode, RetryLogic},
-            service::TowerRequestSettings,
-        },
+    sinks::util::{
+        adaptive_concurrency::AdaptiveConcurrencyLimit,
+        retries::{FibonacciRetryPolicy, JitterMode, RetryLogic},
+        service::TowerRequestSettings,
     },
 };
 
@@ -40,15 +42,53 @@ const DIAGNOSTIC_READ_MARGIN: Duration = Duration::from_millis(500);
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const MAX_RAW_MESSAGE_CHARS: usize = 256;
 
-pub(super) type SecOpsLogsServiceStack = RateLimit<
-    AdaptiveConcurrencyLimit<
-        Retry<
-            SecOpsRetryPolicy<FibonacciRetryPolicy<SecOpsLogsRetryLogic>>,
-            Timeout<SecOpsLogsService>,
+pub(super) type SecOpsLogsServiceStack = TransientErrorAsErrored<
+    RateLimit<
+        AdaptiveConcurrencyLimit<
+            Retry<
+                SecOpsRetryPolicy<FibonacciRetryPolicy<SecOpsLogsRetryLogic>>,
+                Timeout<SecOpsLogsService>,
+            >,
+            SecOpsLogsRetryLogic,
         >,
-        SecOpsLogsRetryLogic,
     >,
 >;
+
+#[derive(Debug)]
+pub(super) struct SecOpsLogsResponse {
+    status: EventStatus,
+    metadata: RequestMetadata,
+}
+
+impl SecOpsLogsResponse {
+    pub(super) const fn delivered(metadata: RequestMetadata) -> Self {
+        Self {
+            status: EventStatus::Delivered,
+            metadata,
+        }
+    }
+
+    pub(super) fn errored() -> Self {
+        Self {
+            status: EventStatus::Errored,
+            metadata: RequestMetadata::default(),
+        }
+    }
+}
+
+impl DriverResponse for SecOpsLogsResponse {
+    fn event_status(&self) -> EventStatus {
+        self.status
+    }
+
+    fn events_sent(&self) -> &GroupedCountByteSize {
+        self.metadata.events_estimated_json_encoded_byte_size()
+    }
+
+    fn bytes_sent(&self) -> Option<usize> {
+        Some(self.metadata.request_encoded_size())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct SecOpsLogsRequest {
@@ -100,7 +140,7 @@ pub(super) struct SecOpsLogsRetryLogic;
 impl RetryLogic for SecOpsLogsRetryLogic {
     type Error = SecOpsLogsError;
     type Request = SecOpsLogsRequest;
-    type Response = GcsResponse;
+    type Response = SecOpsLogsResponse;
 
     fn is_retriable_error(&self, error: &Self::Error) -> bool {
         match error {
@@ -158,7 +198,7 @@ impl SecOpsLogsService {
 }
 
 impl Service<SecOpsLogsRequest> for SecOpsLogsService {
-    type Response = GcsResponse;
+    type Response = SecOpsLogsResponse;
     type Error = SecOpsLogsError;
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -187,15 +227,66 @@ impl Service<SecOpsLogsRequest> for SecOpsLogsService {
                 .map_err(|error| SecOpsLogsError::Http { error })?;
             let code = response.status();
             if code.is_success() {
-                return Ok(GcsResponse {
-                    inner: response,
-                    metadata,
-                });
+                return Ok(SecOpsLogsResponse::delivered(metadata));
             }
             let budget = diagnostic_read_budget(attempt_timeout, started.elapsed());
             let message = read_error_message(response.into_body(), budget).await;
             Err(SecOpsLogsError::Status { code, message })
         })
+    }
+}
+
+/// Converts retry-exhausted transient errors into a response with [`EventStatus::Errored`].
+///
+/// Sits outside the retry and adaptive-concurrency layers so both still observe transient failures
+/// as errors, while the driver finalizes exhausted transient requests as `Errored` and permanent
+/// failures as `Rejected`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TransientErrorAsErroredLayer;
+
+impl<S> Layer<S> for TransientErrorAsErroredLayer {
+    type Service = TransientErrorAsErrored<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        TransientErrorAsErrored { inner }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TransientErrorAsErrored<S> {
+    inner: S,
+}
+
+impl<S> Service<SecOpsLogsRequest> for TransientErrorAsErrored<S>
+where
+    S: Service<SecOpsLogsRequest, Response = SecOpsLogsResponse, Error = crate::Error>,
+    S::Future: Send + 'static,
+{
+    type Response = SecOpsLogsResponse;
+    type Error = crate::Error;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: SecOpsLogsRequest) -> Self::Future {
+        let future = self.inner.call(request);
+        Box::pin(async move {
+            match future.await {
+                Ok(response) => Ok(response),
+                Err(error) if is_transient_error(&error) => Ok(SecOpsLogsResponse::errored()),
+                Err(error) => Err(error),
+            }
+        })
+    }
+}
+
+fn is_transient_error(error: &crate::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<SecOpsLogsError>() {
+        SecOpsLogsRetryLogic.is_retriable_error(error)
+    } else {
+        error.downcast_ref::<Elapsed>().is_some()
     }
 }
 

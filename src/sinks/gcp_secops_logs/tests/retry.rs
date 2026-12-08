@@ -4,21 +4,17 @@ use bytes::Bytes;
 use http::StatusCode;
 use tokio::time::Instant;
 use tower::{retry::Policy, timeout::error::Elapsed};
-use vector_http::{HttpError, empty_body};
+use vector_http::HttpError;
 use vector_lib::{finalization::EventFinalizers, request_metadata::RequestMetadata};
-use wiremock::MockServer;
-
-use crate::{config::ProxyConfig, http::HttpClient};
 
 use crate::sinks::{
     gcp_secops_logs::{
         config::SecOpsLogsTowerRequestConfigDefaults,
         service::{
-            RetryFloors, SecOpsLogsError, SecOpsLogsRequest, SecOpsLogsRetryLogic,
-            SecOpsRetryPolicy,
+            RetryFloors, SecOpsLogsError, SecOpsLogsRequest, SecOpsLogsResponse,
+            SecOpsLogsRetryLogic, SecOpsRetryPolicy,
         },
     },
-    gcs_common::service::GcsResponse,
     util::{
         TowerRequestConfig,
         retries::{FibonacciRetryPolicy, RetryLogic},
@@ -116,7 +112,7 @@ async fn waits(
     let mut request = request();
     let mut waits = Vec::new();
     for error in errors {
-        let mut result: Result<GcsResponse, crate::Error> = Err(error);
+        let mut result: Result<SecOpsLogsResponse, crate::Error> = Err(error);
         let wait = match policy.retry(&mut request, &mut result) {
             Some(future) => {
                 let start = Instant::now();
@@ -237,15 +233,10 @@ async fn permanent_errors_are_not_retried() {
     }
 }
 
-#[tokio::test]
-async fn success_is_not_retried() {
+#[test]
+fn success_is_not_retried() {
     let mut policy = policy(&settings(""));
-    let server = MockServer::start().await;
-    let client = HttpClient::new(None.into(), &ProxyConfig::default()).unwrap();
-    let request_to_server = http::Request::get(server.uri()).body(empty_body()).unwrap();
-    let mut result: Result<GcsResponse, crate::Error> = Ok(GcsResponse {
-        inner: client.send(request_to_server).await.unwrap(),
-        metadata: RequestMetadata::default(),
-    });
+    let mut result: Result<SecOpsLogsResponse, crate::Error> =
+        Ok(SecOpsLogsResponse::delivered(RequestMetadata::default()));
     assert!(policy.retry(&mut request(), &mut result).is_none());
 }

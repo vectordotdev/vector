@@ -1,8 +1,8 @@
 use itertools::Itertools as _;
 
-use super::{CUSTOMER_ID, base_config, base_yaml, config_with, request_builder};
+use super::{CUSTOMER_ID, base_config, base_yaml, config_with};
 use crate::{
-    config::{Config, ConfigBuilder, ValidatedSink},
+    config::{Config, ConfigBuilder, SinkConfig, SinkContext, ValidatedSink},
     sinks::{
         gcp_secops_logs::config::{SecOpsLogsConfig, SecOpsLogsConfigError},
         util::batch::BatchError,
@@ -27,7 +27,7 @@ fn assert_config_error(config: &SecOpsLogsConfig, expected: &SecOpsLogsConfigErr
 }
 
 fn instance_url(config: &SecOpsLogsConfig) -> String {
-    request_builder(config).instance_url
+    config.validate().unwrap().instance_url
 }
 
 fn instance_url_for(origin: &str, location: &str) -> String {
@@ -305,4 +305,32 @@ fn healthcheck_reads_the_instance() {
         healthcheck_uri.to_string(),
         instance_url_for("https://us-chronicle.googleapis.com", "us")
     );
+}
+
+#[test]
+fn protobuf_descriptor_is_not_read_during_validation() {
+    let config = config_with(
+        "encoding:\n  codec: protobuf\n  protobuf:\n    desc_file: /nonexistent/secops.desc\n    message_type: example.Log\n",
+    );
+    assert!(config.validate().is_ok());
+    assert!(topology_config(config).is_ok());
+}
+
+#[tokio::test]
+async fn protobuf_missing_descriptor_fails_at_build() {
+    let config = config_with(
+        "skip_authentication: true\nencoding:\n  codec: protobuf\n  protobuf:\n    desc_file: /nonexistent/secops.desc\n    message_type: example.Log\n",
+    );
+    assert!(
+        SinkConfig::build(&config, SinkContext::default())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn unbuildable_non_protobuf_encoding_is_rejected_during_validation() {
+    let config = config_with("encoding:\n  codec: avro\n  avro:\n    schema: not-valid-avro\n");
+    assert!(config.validate().is_err());
+    assert!(topology_config(config).is_err());
 }

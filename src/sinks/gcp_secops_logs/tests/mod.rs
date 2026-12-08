@@ -51,7 +51,8 @@ fn base_config() -> SecOpsLogsConfig {
 }
 
 fn request_builder(config: &SecOpsLogsConfig) -> SecOpsLogsRequestBuilder {
-    config.validate().unwrap().request_builder
+    let validated = config.validate().unwrap();
+    SecOpsLogsRequestBuilder::new(config, validated.instance_url).unwrap()
 }
 
 fn partition_key(log_type: &str, namespace: Option<&str>) -> ChroniclePartitionKey {
