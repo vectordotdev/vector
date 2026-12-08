@@ -266,7 +266,7 @@ runs:
     # a user-supplied ref and must not poison the shared cache.
     - name: Cache Cargo + target/
       if: ${{ inputs.cargo-cache == 'true' && env.NEEDS_RUST == 'true' }}
-      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         prefix-key: "v1-vector"
         shared-key: "workspace"
