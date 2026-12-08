@@ -5130,8 +5130,8 @@ mod tests {
     /// Regression test for a bug found in review: the symlinked-root check required the symlink to
     /// sit in the include pattern's leading *literal* prefix. An include like `*/**/*.log` has the
     /// prefix `.`, which canonicalizes to itself, so a wildcard component traversing a symlink was
-    /// never recognised. A backend reporting physical paths (FSEvents) then matched no spelling and
-    /// no root, and the event was dropped as accounted for -- leaving the file unread until the
+    /// never recognised. A backend reporting physical paths (`FSEvents`) then matched no spelling
+    /// and no root, and the event was dropped as accounted for -- leaving the file unread until the
     /// reconciliation backstop.
     #[cfg(unix)]
     #[tokio::test]
