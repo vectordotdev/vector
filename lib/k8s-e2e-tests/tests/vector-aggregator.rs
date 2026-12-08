@@ -1,5 +1,6 @@
 #![allow(clippy::await_holding_lock)]
 
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use k8s_test_framework::{lock, vector::Config as VectorConfig};
 use tokio::io::AsyncWriteExt;
 
 const KUBERNETES_EVENTS_LEADER_ELECTION_REASON: &str = "VectorLeaderElectionTest";
+const DUPLICATE_CHECK_WINDOW: Duration = Duration::from_secs(3);
 
 /// This test validates that vector can deploy with the default
 /// aggregator settings.
@@ -138,11 +140,12 @@ async fn kubernetes_events_leader_election() -> Result<(), Box<dyn std::error::E
         )
         .await?;
 
-    let first_event = format!("{override_name}-first");
-    apply_test_event(&namespace, &first_event).await?;
-    wait_for_event_count(&namespace, &override_name, &first_event, 1).await?;
-
     let first_holder = wait_for_lease_holder(&namespace, &lease_name, None).await?;
+    let first_event = format!("{override_name}-first");
+    let first_applied = apply_test_event(&namespace, &first_event).await?;
+    wait_for_single_holder_emission(&namespace, &override_name, &first_holder, &first_applied)
+        .await?;
+
     kubectl(&["delete", "pod", "-n", &namespace, &first_holder]).await?;
     framework
         .wait_for_rollout(
@@ -151,13 +154,12 @@ async fn kubernetes_events_leader_election() -> Result<(), Box<dyn std::error::E
             vec!["--timeout=90s"],
         )
         .await?;
-    let _second_holder =
-        wait_for_lease_holder(&namespace, &lease_name, Some(&first_holder)).await?;
+    let second_holder = wait_for_lease_holder(&namespace, &lease_name, Some(&first_holder)).await?;
 
     let second_event = format!("{override_name}-second");
-    apply_test_event(&namespace, &second_event).await?;
-    wait_for_event_count(&namespace, &override_name, &second_event, 1).await?;
-
+    let second_applied = apply_test_event(&namespace, &second_event).await?;
+    wait_for_single_holder_emission(&namespace, &override_name, &second_holder, &second_applied)
+        .await?;
     drop(vector);
     Ok(())
 }
@@ -230,10 +232,16 @@ fn kubernetes_events_leader_election_rbac(override_name: &str) -> String {
     "#}
 }
 
+struct AppliedEvent {
+    name: String,
+    uid: String,
+    resource_version: String,
+}
+
 async fn apply_test_event(
     namespace: &str,
     event_name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<AppliedEvent, Box<dyn std::error::Error>> {
     let event_time = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
     let manifest = formatdoc! {r#"
         apiVersion: events.k8s.io/v1
@@ -255,53 +263,99 @@ async fn apply_test_event(
         type: Normal
     "#};
 
-    kubectl_stdin(&["apply", "-f", "-"], manifest.as_bytes()).await
+    let stdout = kubectl_stdin(&["apply", "-f", "-", "-o", "json"], manifest.as_bytes()).await?;
+    let applied: serde_json::Value = serde_json::from_str(&stdout)?;
+    let uid = applied["metadata"]["uid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("applied event {event_name} is missing metadata.uid"))?
+        .to_string();
+    let resource_version = applied["metadata"]["resourceVersion"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("applied event {event_name} is missing metadata.resourceVersion"))?
+        .to_string();
+
+    Ok(AppliedEvent {
+        name: event_name.to_string(),
+        uid,
+        resource_version,
+    })
 }
 
-async fn wait_for_event_count(
+fn count_matching_event_logs(logs: &str, applied: &AppliedEvent) -> usize {
+    logs.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| {
+            entry["event_uid"].as_str() == Some(applied.uid.as_str())
+                && entry["event"]["metadata"]["resourceVersion"].as_str()
+                    == Some(applied.resource_version.as_str())
+        })
+        .count()
+}
+
+fn assert_single_holder_emission(
+    emissions: &BTreeMap<String, usize>,
+    expected_holder: &str,
+    applied: &AppliedEvent,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let total: usize = emissions.values().sum();
+    let holder_count = emissions.get(expected_holder).copied().unwrap_or(0);
+    if total == 1 && holder_count == 1 {
+        return Ok(());
+    }
+    Err(format!(
+        "expected exactly 1 emission of event {} (uid={}, rv={}) from holder {expected_holder}, got {emissions:?}",
+        applied.name, applied.uid, applied.resource_version
+    )
+    .into())
+}
+
+async fn wait_for_single_holder_emission(
     namespace: &str,
     pod_name_prefix: &str,
-    event_name: &str,
-    expected_count: usize,
+    expected_holder: &str,
+    applied: &AppliedEvent,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(60);
 
     loop {
-        let count = count_event_logs(namespace, pod_name_prefix, event_name).await?;
-        if count == expected_count {
-            return Ok(());
-        }
-        if count > expected_count {
-            return Err(format!(
-                "expected {expected_count} log line(s) for event {event_name}, found {count}"
-            )
-            .into());
+        let emissions = event_emissions_by_pod(namespace, pod_name_prefix, applied).await?;
+        let total: usize = emissions.values().sum();
+        if total > 0 {
+            assert_single_holder_emission(&emissions, expected_holder, applied)?;
+            break;
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "timed out waiting for {expected_count} log line(s) for event {event_name}, found {count}"
+                "timed out waiting for holder {expected_holder} to emit event {} (uid={}, rv={}), got {emissions:?}",
+                applied.name, applied.uid, applied.resource_version
             )
             .into());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+
+    // Re-check all replicas after a quiet window while both pods are still running to catch
+    // late duplicates from a standby pod that should not be streaming.
+    tokio::time::sleep(DUPLICATE_CHECK_WINDOW).await;
+    let emissions = event_emissions_by_pod(namespace, pod_name_prefix, applied).await?;
+    assert_single_holder_emission(&emissions, expected_holder, applied)
 }
 
-async fn count_event_logs(
+async fn event_emissions_by_pod(
     namespace: &str,
     pod_name_prefix: &str,
-    event_name: &str,
-) -> Result<usize, Box<dyn std::error::Error>> {
+    applied: &AppliedEvent,
+) -> Result<BTreeMap<String, usize>, Box<dyn std::error::Error>> {
     let pods = pods_with_prefix(namespace, pod_name_prefix).await?;
-    let mut count = 0;
+    let mut emissions = BTreeMap::new();
     for pod in pods {
         let output = kubectl(&["logs", "-n", namespace, &pod]).await?;
-        count += output
-            .lines()
-            .filter(|line| line.contains(event_name))
-            .count();
+        let count = count_matching_event_logs(&output, applied);
+        emissions.insert(pod, count);
     }
-    Ok(count)
+    Ok(emissions)
 }
 
 async fn wait_for_lease_holder(
@@ -371,10 +425,12 @@ async fn kubectl(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-async fn kubectl_stdin(args: &[&str], stdin: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+async fn kubectl_stdin(args: &[&str], stdin: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
     let mut child = tokio::process::Command::new(kubectl_bin())
         .args(args)
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
 
     child
@@ -394,7 +450,7 @@ async fn kubectl_stdin(args: &[&str], stdin: &[u8]) -> Result<(), Box<dyn std::e
         .into());
     }
 
-    Ok(())
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 fn kubectl_bin() -> String {
