@@ -270,6 +270,9 @@ pub(super) fn resumable_watcher(
                         continue 'restart;
                     }
                     Err(error) => {
+                        if is_gone_error(&error) {
+                            resource_version = None;
+                        }
                         yield Err(Error::WatchFailed(error));
                         continue 'restart;
                     }
@@ -664,5 +667,75 @@ mod tests {
             started_at.elapsed()
         );
         assert_eq!(request_count.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn http_410_watch_response_falls_back_to_a_fresh_list() {
+        use http::StatusCode;
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let service = {
+            let request_count = Arc::clone(&request_count);
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
+                requests.lock().unwrap().push(request.uri().to_string());
+                let response = if request_number == 0 {
+                    Response::builder()
+                        .status(StatusCode::GONE)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "message": "too old resource version: 40",
+                                "reason": "Gone",
+                                "code": 410,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ))
+                        .unwrap()
+                } else {
+                    json_response(
+                        serde_json::json!({
+                            "apiVersion": "events.k8s.io/v1",
+                            "kind": "EventList",
+                            "metadata": { "resourceVersion": "50" },
+                            "items": [],
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                };
+                async move { Ok::<_, std::io::Error>(response) }
+            })
+        };
+        let api = Api::all(Client::new(service, "default"));
+        let mut events = Box::pin(resumable_watcher(
+            api,
+            watcher::Config::default(),
+            Some("40".to_string()),
+        ));
+
+        let error = events.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            Error::WatchFailed(KubeError::Api(status)) if status.code == 410
+        ));
+        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("50")
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("watch=true"));
+        assert!(requests[0].contains("resourceVersion=40"));
+        assert!(!requests[1].contains("watch=true"));
+        assert!(!requests[1].contains("resourceVersion="));
     }
 }
