@@ -3546,17 +3546,16 @@ where
         // `kubernetes_logs` source returns the files well after start-up, once it has populated
         // them from the k8s metadata, so we now just always use the checkpoints unless opted out.
         // https://github.com/vectordotdev/vector/issues/7139
+        // Opting out ignores persisted positions only: live readers' progress, such as an archive
+        // preserved by a rekey, still applies.
         let (read_from, checkpoint_is_durable, resume_checkpointed_gzip) =
-            if self.ignore_checkpoints {
-                (fallback, false, false)
-            } else if let Some(start) = checkpoints.get_start(file_id) {
-                (
+            match checkpoints.get_start(file_id, !self.ignore_checkpoints) {
+                Some(start) => (
                     ReadFrom::Checkpoint(start.position),
                     start.durable,
                     start.resume_gzip,
-                )
-            } else {
-                (fallback, false, false)
+                ),
+                None => (fallback, false, false),
             };
 
         match FileWatcher::new_with_checkpointed_gzip(
@@ -8398,7 +8397,7 @@ mod tests {
         let new_key = FileFingerprint::FirstLinesChecksum(2);
         let resumes_gzip = |checkpoints: &CheckpointsView| {
             checkpoints
-                .get_start(new_key)
+                .get_start(new_key, true)
                 .map(|start| start.resume_gzip)
         };
 
@@ -8428,6 +8427,44 @@ mod tests {
 
             assert_eq!(resumes_gzip(&checkpoints), Some(!still_skipped));
         }
+    }
+
+    #[tokio::test]
+    async fn ignoring_checkpoints_keeps_live_progress_for_a_new_watcher() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log.1");
+        std::fs::write(&path, b"delivered\nunread\n").unwrap();
+        let paths_provider = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&path),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        assert!(server.ignore_checkpoints);
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let key = server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut small, &NoopEmitter)
+            .await
+            .expect("the archive must fingerprint");
+        let checkpoints = CheckpointsView::default();
+        let preserved = file_source_common::next_owner_generation();
+        checkpoints.register_reader(Some(key), preserved, 0);
+        checkpoints.record_read(preserved, 10, Some(10));
+        checkpoints.acknowledge_reader(preserved, 10);
+
+        let mut readers = ReaderRegistry::new();
+        server
+            .watch_new_file(path, key, &mut readers, &checkpoints, false)
+            .await;
+
+        assert_eq!(
+            readers[&key].get_file_position(),
+            10,
+            "ignore_checkpoints concerns persisted positions, not live reader progress"
+        );
     }
 
     #[tokio::test]
@@ -10341,7 +10378,7 @@ mod tests {
         let mut restored = Checkpointer::new(checkpoint_directory.path());
         restored.read_checkpoints(None).await;
         let restored_checkpoints = restored.view();
-        assert_eq!(restored_checkpoints.get_start(new_key), None);
+        assert_eq!(restored_checkpoints.get_start(new_key, true), None);
         let paths_provider = crate::paths_provider::Glob::new(
             std::slice::from_ref(&path),
             &[],

@@ -213,13 +213,14 @@ impl CheckpointsView {
             .min()
     }
 
-    /// Select where a newly watched file with this fingerprint starts reading.
+    /// Select where a newly watched file with this fingerprint starts reading. Checkpoints loaded
+    /// from disk count only with `include_loaded`; live readers' progress always does.
     ///
     /// # Panics
     ///
     /// Panics if an internal lock is poisoned.
     #[must_use]
-    pub fn get_start(&self, fng: FileFingerprint) -> Option<StartPosition> {
+    pub fn get_start(&self, fng: FileFingerprint, include_loaded: bool) -> Option<StartPosition> {
         let readers = self.readers.read().expect("reader checkpoints poisoned");
         let index = self
             .reader_fingerprints
@@ -230,11 +231,15 @@ impl CheckpointsView {
             durable: reader.durable,
             resume_gzip: !reader.gzip_skipped,
         });
-        let loaded = self.loaded.get(&fng).map(|entry| StartPosition {
-            position: entry.position,
-            durable: true,
-            resume_gzip: false,
-        });
+        let loaded = self
+            .loaded
+            .get(&fng)
+            .filter(|_| include_loaded)
+            .map(|entry| StartPosition {
+                position: entry.position,
+                durable: true,
+                resume_gzip: false,
+            });
         // The lowest position wins; equal positions combine their flags.
         live.chain(loaded).reduce(|selected, candidate| {
             match candidate.position.cmp(&selected.position) {
@@ -1372,7 +1377,7 @@ mod test {
         let generation = next_owner_generation();
         view.register_reader(Some(fingerprint), generation, 0);
         assert_eq!(
-            view.get_start(fingerprint),
+            view.get_start(fingerprint, true),
             Some(StartPosition {
                 position: 0,
                 durable: false,
@@ -1385,7 +1390,7 @@ mod test {
 
         view.acknowledge_reader(generation, 10);
         assert_eq!(
-            view.get_start(fingerprint),
+            view.get_start(fingerprint, true),
             Some(StartPosition {
                 position: 10,
                 durable: true,
@@ -1408,7 +1413,7 @@ mod test {
             modified: Utc::now(),
         });
         assert_eq!(
-            view.get_start(fingerprint),
+            view.get_start(fingerprint, true),
             Some(StartPosition {
                 position: 0,
                 durable: true,
@@ -1571,6 +1576,26 @@ mod test {
     }
 
     #[test]
+    fn a_start_lookup_can_exclude_loaded_checkpoints() {
+        let view = CheckpointsView::default();
+        let key = FileFingerprint::FirstLinesChecksum(1);
+        view.load(&Checkpoint {
+            fingerprint: key,
+            position: 30,
+            modified: Utc::now(),
+        });
+        assert_eq!(view.get_start(key, false), None);
+
+        let generation = next_owner_generation();
+        view.register_reader(Some(key), generation, 0);
+        view.record_read(generation, 10, Some(10));
+        assert_eq!(
+            view.get_start(key, false).map(|start| start.position),
+            Some(10)
+        );
+    }
+
+    #[test]
     fn copy_handoff_uses_successor_progress_for_runtime_lookups() {
         let view = CheckpointsView::default();
         let fingerprint = FileFingerprint::FirstLinesChecksum(1);
@@ -1599,7 +1624,7 @@ mod test {
         assert_eq!(view.get_reader_position(copy), Some(15));
         assert_eq!(view.get(fingerprint), Some(15));
         assert_eq!(
-            view.get_start(fingerprint),
+            view.get_start(fingerprint, true),
             Some(StartPosition {
                 position: 15,
                 durable: true,
@@ -1638,7 +1663,8 @@ mod test {
 
         assert_eq!(view.get(fingerprint), Some(15));
         assert_eq!(
-            view.get_start(fingerprint).map(|start| start.position),
+            view.get_start(fingerprint, true)
+                .map(|start| start.position),
             Some(15)
         );
 
@@ -1648,7 +1674,8 @@ mod test {
         assert_eq!(view.get_reader_position(original), Some(14));
         assert_eq!(view.get(fingerprint), Some(10));
         assert_eq!(
-            view.get_start(fingerprint).map(|start| start.position),
+            view.get_start(fingerprint, true)
+                .map(|start| start.position),
             Some(10),
             "resume at the last emitted boundary, not the mid-record read position"
         );
