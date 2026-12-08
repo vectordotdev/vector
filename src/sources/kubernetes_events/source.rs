@@ -802,7 +802,7 @@ struct ProcessedEvent {
 }
 
 async fn send_event(out: &mut SourceSender, event: Event) -> Result<(), ()> {
-    if out.send_event(event).await.is_err() {
+    if out.send_batch([event]).await.is_err() {
         emit(StreamClosedError { count: 1 });
         return Err(());
     }
@@ -817,8 +817,7 @@ async fn send_event_with_leadership(
     renewer: &mut LeadershipRenewer<'_>,
     checkpoints: &ResourceVersionCheckpoints,
 ) -> Result<Option<LeadershipEnd>, ()> {
-    let mut send = pin!(out.send_event(event));
-
+    let mut send = pin!(out.send_batch([event]));
     loop {
         select! {
             biased;
@@ -1962,5 +1961,59 @@ mod tests {
         }
         drop(trigger);
         assert!(matches!(epoch.await.unwrap(), LeadershipEnd::Shutdown));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn closed_channel_counts_discarded_event_once() {
+        use crate::event::Metric;
+        use vector_lib::{event::MetricValue, metrics::Controller};
+
+        fn discarded_count(controller: &Controller) -> f64 {
+            controller
+                .capture_metrics()
+                .into_iter()
+                .filter(|metric: &Metric| metric.name() == "component_discarded_events_total")
+                .filter_map(|metric| match metric.value() {
+                    MetricValue::Counter { value } => Some(*value),
+                    _ => None,
+                })
+                .sum()
+        }
+
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().unwrap();
+        controller.reset();
+
+        let (mut out, rx) = SourceSender::new_test();
+        drop(rx);
+        assert!(
+            send_event(&mut out, Event::from(LogEvent::default()))
+                .await
+                .is_err()
+        );
+        assert_eq!(discarded_count(controller), 1.0);
+
+        controller.reset();
+        let coordinator = failing_lease_coordinator(
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+            Duration::from_secs(6),
+        );
+        let checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let mut renewer = LeadershipRenewer::new(&coordinator, Instant::now());
+        assert!(
+            send_event_with_leadership(
+                &mut out,
+                Event::from(LogEvent::default()),
+                &mut shutdown,
+                &mut renewer,
+                &checkpoints,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(discarded_count(controller), 1.0);
     }
 }
