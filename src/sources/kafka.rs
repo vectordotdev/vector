@@ -1761,9 +1761,6 @@ where
                 // the full one.
                 Poll::Ready(Some(item)) => {
                     let should_stop = (this.condition)(&item);
-                    if items.is_empty() {
-                        items.reserve(*this.cap);
-                    }
                     items.push(item);
                     if items.len() >= *this.cap || should_stop {
                         return Poll::Ready(Some(items));
