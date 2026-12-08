@@ -10,7 +10,7 @@ use crate::opentelemetry::{
 // OTLP protocols.
 const EXPECTED_TRACE_COUNT: usize = 100;
 const SOURCE_SPAN_COUNT: usize = 200; // 100 traces * 2 spans (parent + child).
-const FORWARDED_SPAN_COUNT: usize = 400; // 200 spans * 2 Vector exports (gRPC + HTTP).
+const FORWARDED_SPAN_COUNT: usize = 400; // 200 spans * 2 source transports (gRPC and HTTP).
 
 /// Asserts that all spans have expected static fields set:
 /// - `name`: Should be non-empty
@@ -224,7 +224,7 @@ fn vector_sink_otel_sink_traces_match() {
     assert_span_ids_match(&collector_source_request, &collector_sink_request);
 
     // Deduplicate collector-sink data by span_id before comparison
-    // Vector receives the same data via both gRPC and HTTP, so collector-sink has duplicates
+    // Vector receives the same data via both source transports, so collector-sink has duplicates
     let mut deduped_sink_request = ExportTraceServiceRequest {
         resource_spans: Vec::new(),
     };
