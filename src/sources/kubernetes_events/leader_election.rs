@@ -5,7 +5,14 @@
 //! annotation on the Lease. A replica taking over can therefore resume each watch from API-server
 //! progress rather than guessing from event timestamps.
 
-use std::{collections::BTreeMap, env, fs, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    future::{Future, poll_fn},
+    pin::Pin,
+    sync::Mutex,
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
@@ -14,7 +21,7 @@ use k8s_openapi::jiff::Timestamp as KubeTimestamp;
 use kube::{Api, Client, Error as KubeError, api::PostParams};
 use serde::{Deserialize, Serialize};
 use tokio::select;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use vector_lib::internal_event::emit;
 
 use super::config::{self, FALLBACK_IDENTITY_ENV_VAR, KubernetesEventsLeaderElectionConfig};
@@ -375,47 +382,111 @@ pub(super) enum LeadershipEnd {
     RestartWatch,
 }
 
-pub(super) async fn renew_leadership(
-    coordinator: &LeaseCoordinator,
-    last_renewal: &mut Instant,
-    checkpoints: &ResourceVersionCheckpoints,
-) -> Option<LeadershipEnd> {
-    let started = Instant::now();
-    let Some(remaining) = coordinator
-        .settings
-        .renew_deadline
-        .checked_sub(started.saturating_duration_since(*last_renewal))
-        .filter(|remaining| !remaining.is_zero())
-    else {
-        return Some(LeadershipEnd::Lost("renew_deadline_exceeded"));
-    };
+type RenewalFuture<'a> =
+    Pin<Box<dyn Future<Output = (Instant, Result<LeaseUpdate, KubeError>)> + Send + 'a>>;
 
-    // Bound the request by the time left before the renew deadline so a stalled API call cannot
-    // keep this replica acting as leader (and blocking event processing) past the deadline.
-    match timeout(
-        remaining,
-        coordinator.try_acquire_or_renew(Some(checkpoints)),
-    )
-    .await
-    {
-        Ok(Ok(LeaseUpdate::Held { .. })) => {
-            // The renewed term starts when the request was issued, not when it returned.
-            *last_renewal = started;
-            None
+/// Drives periodic Lease renewals concurrently with event processing and sends while enforcing
+/// the absolute `last_renewal + renew_deadline` fence.
+pub(super) struct LeadershipRenewer<'a> {
+    coordinator: &'a LeaseCoordinator,
+    last_renewal: Instant,
+    deadline: Pin<Box<Sleep>>,
+    retry_sleep: Pin<Box<Sleep>>,
+    in_flight: Option<RenewalFuture<'a>>,
+}
+
+impl<'a> LeadershipRenewer<'a> {
+    pub(super) fn new(coordinator: &'a LeaseCoordinator, acquired_at: Instant) -> Self {
+        Self {
+            coordinator,
+            last_renewal: acquired_at,
+            deadline: Box::pin(sleep_until(
+                acquired_at + coordinator.settings.renew_deadline,
+            )),
+            retry_sleep: Box::pin(sleep_until(acquired_at + coordinator.settings.retry_period)),
+            in_flight: None,
         }
-        Ok(Ok(LeaseUpdate::HeldByOther)) => {
-            Some(LeadershipEnd::Lost("lease_taken_by_another_holder"))
-        }
-        Ok(Err(error)) => {
-            emit(KubernetesEventsLeaderElectionError { error });
-            (last_renewal.elapsed() >= coordinator.settings.renew_deadline)
-                .then_some(LeadershipEnd::Lost("renew_deadline_exceeded"))
-        }
-        Err(_) => {
+    }
+
+    fn deadline_at(&self) -> Instant {
+        self.last_renewal + self.coordinator.settings.renew_deadline
+    }
+
+    fn expire(&mut self) -> LeadershipEnd {
+        if self.in_flight.take().is_some() {
             emit(KubernetesEventsLeaderElectionError {
                 error: "Lease renewal request timed out",
             });
-            Some(LeadershipEnd::Lost("renew_deadline_exceeded"))
+        }
+        LeadershipEnd::Lost("renew_deadline_exceeded")
+    }
+
+    /// Cancellation-safe step for `select!` alongside shutdown, watch streams, and sends.
+    pub(super) async fn step(
+        &mut self,
+        checkpoints: &ResourceVersionCheckpoints,
+    ) -> Option<LeadershipEnd> {
+        if Instant::now() >= self.deadline_at() {
+            return Some(self.expire());
+        }
+
+        select! {
+            biased;
+
+            () = self.deadline.as_mut() => Some(self.expire()),
+            outcome = poll_fn(|cx| {
+                self.in_flight.as_mut().expect("guarded").as_mut().poll(cx)
+            }), if self.in_flight.is_some() => {
+                self.in_flight = None;
+                self.handle_outcome(outcome)
+            }
+            () = self.retry_sleep.as_mut(), if self.in_flight.is_none() => {
+                let started = Instant::now();
+                let coordinator = self.coordinator;
+                let snapshot = checkpoints.clone();
+                self.in_flight = Some(Box::pin(async move {
+                    (started, coordinator.try_acquire_or_renew(Some(&snapshot)).await)
+                }));
+                None
+            }
+        }
+    }
+
+    fn handle_outcome(
+        &mut self,
+        (started, result): (Instant, Result<LeaseUpdate, KubeError>),
+    ) -> Option<LeadershipEnd> {
+        let now = Instant::now();
+        let retry_period = self.coordinator.settings.retry_period;
+        match result {
+            Ok(LeaseUpdate::Held { .. }) => {
+                self.last_renewal = started;
+                let new_deadline = self.deadline_at();
+                if now >= new_deadline {
+                    return Some(LeadershipEnd::Lost("renew_deadline_exceeded"));
+                }
+                self.deadline.as_mut().reset(new_deadline);
+                let remaining = new_deadline.saturating_duration_since(now);
+                let delay = retry_period
+                    .min(remaining / 2)
+                    .max(Duration::from_millis(1));
+                self.retry_sleep
+                    .as_mut()
+                    .reset((now + delay).min(new_deadline));
+                None
+            }
+            Ok(LeaseUpdate::HeldByOther) => {
+                Some(LeadershipEnd::Lost("lease_taken_by_another_holder"))
+            }
+            Err(error) => {
+                emit(KubernetesEventsLeaderElectionError { error });
+                if now >= self.deadline_at() {
+                    Some(LeadershipEnd::Lost("renew_deadline_exceeded"))
+                } else {
+                    self.retry_sleep.as_mut().reset(now + retry_period);
+                    None
+                }
+            }
         }
     }
 }
@@ -625,17 +696,23 @@ mod tests {
         let coordinator = stalled_coordinator();
         let checkpoints = checkpoints("config", &[]);
         let last_renewal_before = Instant::now();
-        let mut last_renewal = last_renewal_before;
+        let mut renewer = LeadershipRenewer::new(&coordinator, last_renewal_before);
 
-        let end = renew_leadership(&coordinator, &mut last_renewal, &checkpoints).await;
+        // First step starts the stalled renewal at retry_period; second step hits renew_deadline.
+        assert!(renewer.step(&checkpoints).await.is_none());
+        let end = renewer.step(&checkpoints).await;
 
         assert!(matches!(
             end,
             Some(LeadershipEnd::Lost("renew_deadline_exceeded"))
         ));
         assert_eq!(
-            last_renewal, last_renewal_before,
+            renewer.last_renewal, last_renewal_before,
             "a timed out renewal must not extend leadership"
+        );
+        assert_eq!(
+            last_renewal_before.elapsed(),
+            coordinator.settings.renew_deadline
         );
     }
 
@@ -643,11 +720,12 @@ mod tests {
     async fn renewal_after_renew_deadline_is_not_attempted() {
         let coordinator = stalled_coordinator();
         let checkpoints = checkpoints("config", &[]);
-        let mut last_renewal = Instant::now()
+        let last_renewal = Instant::now()
             .checked_sub(coordinator.settings.renew_deadline)
             .expect("renew deadline fits before the current instant");
+        let mut renewer = LeadershipRenewer::new(&coordinator, last_renewal);
 
-        let end = renew_leadership(&coordinator, &mut last_renewal, &checkpoints).await;
+        let end = renewer.step(&checkpoints).await;
 
         assert!(matches!(
             end,
@@ -936,7 +1014,7 @@ mod tests {
         assert_eq!(spec.lease_transitions, Some(1));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn renewal_conflict_is_retryable_within_deadline() {
         let request_count = Arc::new(AtomicUsize::new(0));
         let service = {
@@ -967,11 +1045,11 @@ mod tests {
         };
         let coordinator =
             LeaseCoordinator::new(Client::new(service, "default"), leader_settings("vector-0"));
-        let mut last_renewal = Instant::now();
         let checkpoints = checkpoints("config", &[("all", "123")]);
+        let mut renewer = LeadershipRenewer::new(&coordinator, Instant::now());
 
-        let end = renew_leadership(&coordinator, &mut last_renewal, &checkpoints).await;
-
+        assert!(renewer.step(&checkpoints).await.is_none());
+        let end = renewer.step(&checkpoints).await;
         assert!(
             end.is_none(),
             "a replace conflict must be retried until the renewal deadline"
