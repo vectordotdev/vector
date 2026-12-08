@@ -1859,6 +1859,33 @@ mod tests {
     /// missed entirely.
     #[tokio::test]
     async fn a_fallback_watch_observes_a_nested_directory_appearing() {
+        /// Run `action` until the backend reports a path accepted by `wanted`, for up to 5 seconds.
+        async fn observe(
+            discovery: &mut NotifyDiscovery,
+            wanted: impl Fn(&Path) -> bool,
+            action: impl Fn(),
+        ) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                action();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                while let Ok(message) = discovery.receiver.try_recv() {
+                    match message {
+                        NotifyMessage::PathsChanged(paths)
+                        | NotifyMessage::PathsCreated(paths)
+                        | NotifyMessage::PathsRemoved(paths) => {
+                            if paths.iter().any(|path| wanted(path)) {
+                                return true;
+                            }
+                        }
+                        // A coarse wakeup also means "go look", which is enough for this test.
+                        NotifyMessage::Overflow | NotifyMessage::BackendError(_) => return true,
+                    }
+                }
+            }
+            false
+        }
+
         let root = tempfile::tempdir().unwrap();
         // Two missing levels: the fallback lands on `root`, two levels above the wanted directory.
         let wanted = root.path().join("first").join("second");
@@ -1871,47 +1898,38 @@ mod tests {
             "test setup requires the fallback to land on the existing root"
         );
 
-        // Create *both* levels at once, the way `mkdir -p` in a deployment would. The fallback sits
-        // on `root` non-recursively, so it reports `first` -- but the file landing in `second` is the
-        // event that matters, and nothing watches `first` yet to report it.
-        std::fs::create_dir_all(&wanted).unwrap();
-        std::fs::write(wanted.join("app.log"), b"line\n").unwrap();
-
-        // The nested creation must be observable: either the watch is recursive, or the event for
-        // `first` arrives so a resync can extend the watch downwards. Drain what the backend has.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut saw_first = false;
-        while std::time::Instant::now() < deadline && !saw_first {
-            while let Ok(message) = discovery.receiver.try_recv() {
-                let paths = match &message {
-                    NotifyMessage::PathsChanged(paths)
-                    | NotifyMessage::PathsCreated(paths)
-                    | NotifyMessage::PathsRemoved(paths) => paths.clone(),
-                    // A coarse wakeup also means "go look", which is enough for this test.
-                    NotifyMessage::Overflow | NotifyMessage::BackendError(_) => {
-                        saw_first = true;
-                        break;
-                    }
-                };
-                // The log file itself, or the directory holding it -- either tells the caller to
-                // look inside `second`. Seeing only `first` does not.
-                if paths
-                    .iter()
-                    .any(|path| path.ends_with("app.log") || path.ends_with("second"))
-                {
-                    saw_first = true;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
+        // A recursive backend watches a new directory only after reporting it (inotify adds the
+        // watch once the creation event is out), so what lands in `first` before then is reported
+        // by nobody; the full pass that the creation of `first` triggers covers that window. What
+        // this pins is the fallback being recursive at all: once `first` is watched, a file written
+        // there is reported, which a non-recursive watch on `root` never does.
+        let first = root.path().join("first");
+        std::fs::create_dir(&first).unwrap();
+        let probe = first.join("probe");
         assert!(
-            saw_first,
-            "creating the intermediate directory must be observed, or the wanted directory is \
+            observe(
+                &mut discovery,
+                |path| path.ends_with("probe"),
+                || std::fs::write(&probe, b"x").unwrap(),
+            )
+            .await,
+            "a file in the new intermediate directory must be observed, or the wanted directory is \
              never watched before the reconciliation backstop"
         );
+        std::fs::create_dir(&wanted).unwrap();
+        std::fs::write(wanted.join("app.log"), b"line\n").unwrap();
+        assert!(
+            observe(
+                &mut discovery,
+                |path| path.ends_with("app.log") || path.ends_with("second"),
+                || {},
+            )
+            .await,
+            "the wanted directory appearing inside the intermediate one must be observed"
+        );
 
-        // The deeper level already exists (the setup created both), so a resync must now watch it
-        // directly rather than leaving the fallback in place.
+        // The deeper level now exists, so a resync must watch it directly rather than leaving the
+        // fallback in place.
         assert!(discovery.resync_watches(&[pattern], &NoopEmitter).await);
         assert!(
             discovery.is_watched_dir(&wanted),
