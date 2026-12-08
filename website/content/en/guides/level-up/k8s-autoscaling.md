@@ -322,19 +322,19 @@ instead of the expected five:
 
 | Time | Replicas | Avg CPU | Event |
 | ---- | -------- | ------- | ----- |
-| t=0 s | **1** | 100% | Load starts |
-| t=30 s | **2** | 100% | HPA scales 1→2 |
-| t=61 s | **3** | 98% | HPA scales 2→3 |
-| t=91 s | **4** | 96% | HPA scales 3→4 |
-| t=122 s | **6** | 91% | HPA scales 4→6 |
-| t=137 s | **6** | 67% | — |
-| t=182 s | **6** | **60%** | **Stable, equilibrium** |
+| t=0 s | **1** | — | HPA starts |
+| t=35 s | **2** | 100% | HPA scales 1→2 |
+| t=65 s | **3** | 98% | HPA scales 2→3 |
+| t=110 s | **5** | 99% | HPA scales 3→5 |
+| t=155 s | **6** | 76% | HPA scales 5→6 |
+| t=185 s | **6** | 67% | — |
+| t=216 s | **6** | **61%** | **Stable, equilibrium** |
 
 But ... why did the HPA settle at six pods? We are using the 70% CPU threshold
 and didn't alter the HPA's default 10% tolerance band. Yet the observed CPU
-utilization of 60% is clearly outside the resulting 63–77% target range. This
-happened because the HPA overshot the pod count, likely because some pods
-parsed data more slowly than the benchmark predicted.
+utilization of 61% is clearly outside the resulting 63–77% target range. This
+happened because the HPA overshot the pod count as the pods parsed data more
+slowly than the benchmark predicted.
 
 However, according to the HPA algorithm, both five pods and six pods are valid
 stable replica counts. When the HPA determines that the current CPU utilization
@@ -349,11 +349,11 @@ desired = ⌈ currentReplicas × (currentAvgCPU / 70%) ⌉
 This calculation can produce unexpected but valid outcomes, such as the
 six-pod stabilization observed in the repeated HPA run, even when the
 average CPU utilization falls outside the configured target range. When the
-HPA recalculates the desired replica count using the observed 60% CPU
+HPA recalculates the desired replica count using the observed 61% CPU
 utilization, it still selects six pods:
 
 ```text
-desired = ⌈ 6 × (60% / 70%) ⌉ = ⌈ 5.1428571429 ⌉ = 6
+desired = ⌈ 6 × (61% / 70%) ⌉ = ⌈ 5.2285714286 ⌉ = 6
 ```
 
 Once the deployment passes the saturation point, the workload is no longer
