@@ -127,10 +127,9 @@ pub(super) fn resumable_watcher(
 
         'restart: loop {
             if resource_version.is_none() {
-                yield Ok(Event::Init);
-
                 let mut continue_token = None;
                 let mut collection_resource_version = None;
+                let mut init_emitted = false;
 
                 loop {
                     let params = list_params(&config, continue_token.as_deref());
@@ -154,6 +153,16 @@ pub(super) fn resumable_watcher(
                     }
                     continue_token = list.metadata.continue_.filter(|v| !v.is_empty());
 
+                    if continue_token.is_none() && collection_resource_version.is_none() {
+                        yield Err(Error::NoResourceVersion);
+                        continue 'restart;
+                    }
+
+                    if !init_emitted {
+                        yield Ok(Event::Init);
+                        init_emitted = true;
+                    }
+
                     for event in list.items {
                         yield Ok(Event::InitApply(event));
                     }
@@ -163,10 +172,8 @@ pub(super) fn resumable_watcher(
                     }
                 }
 
-                let Some(version) = collection_resource_version else {
-                    yield Err(Error::NoResourceVersion);
-                    continue;
-                };
+                let version = collection_resource_version
+                    .expect("collection resource version verified before breaking list loop");
 
                 resource_version = Some(version.clone());
                 yield Ok(Event::InitDone {
@@ -590,5 +597,72 @@ mod tests {
         assert!(requests[0].contains("resourceVersion=40"));
         assert!(!requests[1].contains("watch=true"));
         assert!(!requests[1].contains("resourceVersion="));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_initial_lists_preserve_backoff_without_emitting_init() {
+        use http::StatusCode;
+        use kube::runtime::WatchStreamExt;
+
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let service = {
+            let request_count = Arc::clone(&request_count);
+            service_fn(move |_request: Request<Body>| {
+                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
+                let response = if request_number < 5 {
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "message": "forbidden",
+                                "reason": "Forbidden",
+                                "code": 403,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ))
+                        .unwrap()
+                } else {
+                    json_response(
+                        serde_json::json!({
+                            "apiVersion": "events.k8s.io/v1",
+                            "kind": "EventList",
+                            "metadata": { "resourceVersion": "50" },
+                            "items": [],
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                };
+                async move { Ok::<_, std::io::Error>(response) }
+            })
+        };
+        let api = Api::all(Client::new(service, "default"));
+        let mut events =
+            Box::pin(resumable_watcher(api, watcher::Config::default(), None).default_backoff());
+        let started_at = tokio::time::Instant::now();
+
+        for _ in 0..5 {
+            let error = events.next().await.unwrap().unwrap_err();
+            assert!(matches!(error, Error::InitialListFailed(_)));
+        }
+
+        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("50")
+        );
+        // default_backoff starts at 800ms and doubles; 5 consecutive failures must back off
+        // well beyond 5 * initial delay if no Ok(Event::Init) resets the backoff state.
+        assert!(
+            started_at.elapsed() >= Duration::from_secs(10),
+            "expected exponential backoff across failed lists, got {:?}",
+            started_at.elapsed()
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst), 6);
     }
 }
