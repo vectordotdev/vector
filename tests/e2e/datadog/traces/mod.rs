@@ -115,6 +115,19 @@ struct ExpectedOccurrence {
     legacy_untagged: Option<Vec<u8>>,
 }
 
+fn for_each_chunk(
+    payloads: &[AgentPayload],
+    mut visit: impl FnMut(&AgentPayload, &TracerPayload, &TraceChunk),
+) {
+    for agent in payloads {
+        for tracer in &agent.tracer_payloads {
+            for chunk in &tracer.chunks {
+                visit(agent, tracer, chunk);
+            }
+        }
+    }
+}
+
 /// Expected records, resolving chunk-scoped 128-bit trace IDs and canonicalizing
 /// `_dd.p.tid` per RFC 25329 before `expected_mapping`.
 fn input_records(
@@ -122,60 +135,52 @@ fn input_records(
     skip: Option<&str>,
 ) -> BTreeMap<SpanKey, Vec<ExpectedOccurrence>> {
     let mut records: BTreeMap<SpanKey, Vec<ExpectedOccurrence>> = BTreeMap::new();
-    for agent in payloads {
-        for tracer in &agent.tracer_payloads {
-            for chunk in &tracer.chunks {
-                let mut tagged_by_low: BTreeMap<u64, BTreeSet<u128>> = BTreeMap::new();
-                for span in &chunk.spans {
-                    if let TidTag::Valid(high) = parse_tid_tag(span) {
-                        tagged_by_low
-                            .entry(span.trace_id)
-                            .or_default()
-                            .insert(combine_trace_id(high, span.trace_id));
-                    }
-                }
-                for span in &chunk.spans {
-                    let tag = parse_tid_tag(span);
-                    let combined = match tag {
-                        TidTag::Invalid => continue,
-                        TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
-                        TidTag::Absent => match tagged_by_low.get(&span.trace_id) {
-                            Some(ids) if ids.len() == 1 => *ids.first().expect("len == 1"),
-                            Some(_) => continue,
-                            None => u128::from(span.trace_id),
-                        },
-                    };
-                    if combined == 0 {
-                        continue;
-                    }
-                    let high = (combined >> 64) as u64;
-                    let mut normalized = span.clone();
-                    if high != 0 {
-                        normalized
-                            .meta
-                            .insert(TRACE_ID_HIGH_TAG.into(), format!("{high:016x}"));
-                    } else {
-                        normalized.meta.remove(TRACE_ID_HIGH_TAG);
-                    }
-                    let legacy_untagged = (tag == TidTag::Absent && high != 0).then(|| {
-                        expected_mapping(record(agent, tracer, chunk, span.clone()), skip)
-                            .encode_to_vec()
-                    });
-                    records
-                        .entry((combined, span.span_id))
-                        .or_default()
-                        .push(ExpectedOccurrence {
-                            normalized: expected_mapping(
-                                record(agent, tracer, chunk, normalized),
-                                skip,
-                            )
-                            .encode_to_vec(),
-                            legacy_untagged,
-                        });
-                }
+    for_each_chunk(payloads, |agent, tracer, chunk| {
+        let mut tagged_by_low: BTreeMap<u64, BTreeSet<u128>> = BTreeMap::new();
+        for span in &chunk.spans {
+            if let TidTag::Valid(high) = parse_tid_tag(span) {
+                tagged_by_low
+                    .entry(span.trace_id)
+                    .or_default()
+                    .insert(combine_trace_id(high, span.trace_id));
             }
         }
-    }
+        for span in &chunk.spans {
+            let tag = parse_tid_tag(span);
+            let combined = match tag {
+                TidTag::Invalid => continue,
+                TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
+                TidTag::Absent => match tagged_by_low.get(&span.trace_id) {
+                    Some(ids) if ids.len() == 1 => *ids.first().expect("len == 1"),
+                    Some(_) => continue,
+                    None => u128::from(span.trace_id),
+                },
+            };
+            if combined == 0 {
+                continue;
+            }
+            let high = (combined >> 64) as u64;
+            let mut normalized = span.clone();
+            if high != 0 {
+                normalized
+                    .meta
+                    .insert(TRACE_ID_HIGH_TAG.into(), format!("{high:016x}"));
+            } else {
+                normalized.meta.remove(TRACE_ID_HIGH_TAG);
+            }
+            let legacy_untagged = (tag == TidTag::Absent && high != 0).then(|| {
+                expected_mapping(record(agent, tracer, chunk, span.clone()), skip).encode_to_vec()
+            });
+            records
+                .entry((combined, span.span_id))
+                .or_default()
+                .push(ExpectedOccurrence {
+                    normalized: expected_mapping(record(agent, tracer, chunk, normalized), skip)
+                        .encode_to_vec(),
+                    legacy_untagged,
+                });
+        }
+    });
     // Exact occurrences match before legacy-flexible ones.
     for occurrences in records.values_mut() {
         occurrences.sort_by(|left, right| {
@@ -192,22 +197,18 @@ fn input_records(
 /// tag normalization.
 fn output_records(payloads: &[AgentPayload]) -> BTreeMap<SpanKey, Vec<Vec<u8>>> {
     let mut records: BTreeMap<SpanKey, Vec<Vec<u8>>> = BTreeMap::new();
-    for agent in payloads {
-        for tracer in &agent.tracer_payloads {
-            for chunk in &tracer.chunks {
-                for span in &chunk.spans {
-                    let combined = match parse_tid_tag(span) {
-                        TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
-                        TidTag::Absent | TidTag::Invalid => u128::from(span.trace_id),
-                    };
-                    records
-                        .entry((combined, span.span_id))
-                        .or_default()
-                        .push(record(agent, tracer, chunk, span.clone()).encode_to_vec());
-                }
-            }
+    for_each_chunk(payloads, |agent, tracer, chunk| {
+        for span in &chunk.spans {
+            let combined = match parse_tid_tag(span) {
+                TidTag::Valid(high) => combine_trace_id(high, span.trace_id),
+                TidTag::Absent | TidTag::Invalid => u128::from(span.trace_id),
+            };
+            records
+                .entry((combined, span.span_id))
+                .or_default()
+                .push(record(agent, tracer, chunk, span.clone()).encode_to_vec());
         }
-    }
+    });
     for occurrences in records.values_mut() {
         occurrences.sort();
     }
@@ -323,7 +324,7 @@ fn distance(mismatches: &Mismatches) -> usize {
 enum RuleStatus {
     /// A target rule that changed at least one input record.
     Applied,
-    /// A gap the output still shows: removing it moves the expected records further away.
+    /// A gap the output still shows: removing it does not move the expected records closer.
     Observed,
     /// A gap the output no longer shows, so it must be deleted.
     Stale,
@@ -335,23 +336,19 @@ enum RuleStatus {
 /// rule, so skipping a rule is not enough to tell.
 fn exercised_rules(payloads: &[AgentPayload]) -> BTreeSet<&'static str> {
     let mut exercised = BTreeSet::new();
-    for agent in payloads {
-        for tracer in &agent.tracer_payloads {
-            for chunk in &tracer.chunks {
-                for span in &chunk.spans {
-                    let original = record(agent, tracer, chunk, span.clone());
-                    let mut current = original.clone();
-                    for rule in RULES {
-                        let before = current.clone();
-                        (rule.apply)(&original, &mut current);
-                        if current != before {
-                            exercised.insert(rule.id);
-                        }
-                    }
+    for_each_chunk(payloads, |agent, tracer, chunk| {
+        for span in &chunk.spans {
+            let original = record(agent, tracer, chunk, span.clone());
+            let mut current = original.clone();
+            for rule in RULES {
+                let before = current.clone();
+                (rule.apply)(&original, &mut current);
+                if current != before {
+                    exercised.insert(rule.id);
                 }
             }
         }
-    }
+    });
     exercised
 }
 
@@ -368,7 +365,7 @@ fn rule_statuses(
                 RuleStatus::NotExercised
             } else if let RuleKind::Target = rule.kind {
                 RuleStatus::Applied
-            } else if distance(&mismatches(input, output, Some(rule.id))) > baseline {
+            } else if distance(&mismatches(input, output, Some(rule.id))) >= baseline {
                 RuleStatus::Observed
             } else {
                 RuleStatus::Stale
@@ -794,6 +791,20 @@ mod tests {
                 };
                 assert_eq!(statuses[rule.id], expected, "{} fixed", fixed.id);
             }
+        }
+    }
+
+    #[test]
+    fn rule_statuses_do_not_flag_unrelated_regression_as_stale() {
+        let mut regressed = relayed_record();
+        regressed.tracer_payloads[0].env = "wrong".into();
+        let statuses = statuses(regressed);
+        for rule in RULES {
+            let expected = match rule.kind {
+                RuleKind::Target => RuleStatus::Applied,
+                RuleKind::Gap { .. } => RuleStatus::Observed,
+            };
+            assert_eq!(statuses[rule.id], expected, "{}", rule.id);
         }
     }
 
