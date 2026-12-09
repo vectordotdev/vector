@@ -48,7 +48,7 @@ administration: {
 		type:             #Type
 		version_postfix:  string | *""
 		library?:         string
-		options: [...{#Option & {_file_type: file_type, _version_postfix: version_postfix}}]
+		options:          [...{#Option & {_file_type: file_type, _version_postfix: version_postfix}}]
 	}
 
 	downloads: [#Download, ...#Download] &

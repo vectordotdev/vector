@@ -19,7 +19,7 @@ use vector_lib::{
     lookup::{OwnedValuePath, event_path, metadata_path, owned_value_path, path},
     schema::Definition,
 };
-use vrl::value::{KeyString, Kind, kind::Collection};
+use vrl::value::{KeyString, Kind, ObjectMap, kind::Collection};
 
 use super::util::decompression::{
     CappedDecoder, max_decompressed_size_bytes, max_zlib_compressed_frame_size_bytes,
@@ -27,8 +27,7 @@ use super::util::decompression::{
 use super::util::net::{SocketListenAddr, TcpSource, TcpSourceAck, TcpSourceAcker};
 use crate::{
     config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput, log_schema,
+        DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput, log_schema,
     },
     event::{Event, LogEvent, Value},
     tcp::TcpKeepaliveConfig,
@@ -64,9 +63,6 @@ pub struct LogstashConfig {
     /// connection but never complete (or never start) a handshake.
     #[configurable(metadata(docs::type_unit = "seconds"))]
     tls_handshake_timeout_secs: Option<NonZeroU64>,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -125,7 +121,6 @@ impl Default for LogstashConfig {
             permit_origin: None,
             tls: None,
             receive_buffer_bytes: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             connection_limit: None,
             tls_handshake_timeout_secs: None,
             log_namespace: None,
@@ -168,8 +163,8 @@ impl SourceConfig for LogstashConfig {
             self.receive_buffer_bytes,
             None,
             self.tls_handshake_timeout_secs,
+            cx.acknowledgements,
             cx,
-            self.acknowledgements,
             self.connection_limit,
             self.permit_origin.clone().map(Into::into),
             LogstashConfig::NAME,
@@ -870,7 +865,7 @@ impl From<LogstashEventFrame> for Event {
                 .fields
                 .into_iter()
                 .map(|(key, value)| (key, Value::from(value)))
-                .collect::<BTreeMap<_, _>>(),
+                .collect::<ObjectMap>(),
         ))
     }
 }
@@ -932,12 +927,14 @@ mod test {
             permit_origin: None,
             keepalive: None,
             receive_buffer_bytes: None,
-            acknowledgements: true.into(),
             connection_limit: None,
             tls_handshake_timeout_secs: None,
             log_namespace: None,
         }
-        .build(SourceContext::new_test(sender, None))
+        .build(SourceContext {
+            acknowledgements: true,
+            ..SourceContext::new_test(sender, None)
+        })
         .await
         .unwrap();
         tokio::spawn(source);
@@ -1816,7 +1813,6 @@ mod integration_tests {
                 keepalive: None,
                 permit_origin: None,
                 receive_buffer_bytes: None,
-                acknowledgements: false.into(),
                 connection_limit: None,
                 tls_handshake_timeout_secs: None,
                 log_namespace: None,
