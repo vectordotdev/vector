@@ -679,7 +679,7 @@ fn series_to_proto_message(
     let timestamp = encode_timestamp(metric.timestamp());
 
     // our internal representation is in milliseconds but the expected output is in seconds
-    let maybe_interval = metric.interval_ms().map(|i| i.get() / 1000);
+    let maybe_interval = encode_interval(metric);
 
     let (points, metric_type) = match metric.value() {
         MetricValue::Counter { value } => {
@@ -772,6 +772,10 @@ pub(super) fn get_namespaced_name(metric: &Metric, default_namespace: &Option<Ar
         '.',
         metric.name(),
     )
+}
+
+pub(super) fn encode_interval(metric: &Metric) -> Option<u32> {
+    metric.interval_ms().map(|interval| interval.get() / 1_000)
 }
 
 fn encode_tag_pairs<'a>(pairs: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> Vec<String> {
