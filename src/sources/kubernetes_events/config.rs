@@ -58,6 +58,14 @@ pub(super) struct KubernetesEventsConfig {
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Maximum Event Age"))]
     pub(super) max_event_age_seconds: u64,
 
+    /// Keep `metadata.managedFields` in emitted events.
+    ///
+    /// Kubernetes uses this field to record which client manages which fields of the Event for
+    /// server-side apply. It is rarely useful for analyzing events and makes each payload larger,
+    /// so it is removed by default, including from `old_event` and the deduplication cache.
+    #[serde(default)]
+    pub(super) include_managed_fields: bool,
+
     /// Deduplication settings.
     #[serde(default)]
     pub(super) deduplication: KubernetesEventsDeduplicationConfig,
@@ -257,6 +265,7 @@ impl Default for KubernetesEventsConfig {
             selectors: KubernetesEventsSelectorsConfig::default(),
             include: KubernetesEventsIncludeConfig::default(),
             max_event_age_seconds: DEFAULT_MAX_EVENT_AGE_SECS,
+            include_managed_fields: false,
             deduplication: KubernetesEventsDeduplicationConfig::default(),
             watch_timeout_seconds: DEFAULT_WATCH_TIMEOUT_SECS,
             leader_election: KubernetesEventsLeaderElectionConfig::default(),

@@ -121,8 +121,11 @@ components: sources: kubernetes_events: {
 		description: "Represents a Kubernetes [`Event`](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.29/#event-v1-events-k8s-io) object."
 		fields: {
 			event: {
-				description: "The full Kubernetes event payload."
-				required:    true
+				description: """
+					The full Kubernetes event payload. `metadata.managedFields` is removed unless
+					`include_managed_fields` is `true`.
+					"""
+				required: true
 				type: object: options: {}
 			}
 			event_uid: {

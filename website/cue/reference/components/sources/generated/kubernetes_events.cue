@@ -79,6 +79,17 @@ generated: components: sources: kubernetes_events: configuration: {
 			}
 		}
 	}
+	include_managed_fields: {
+		description: """
+			Keep `metadata.managedFields` in emitted events.
+
+			Kubernetes uses this field to record which client manages which fields of the Event for
+			server-side apply. It is rarely useful for analyzing events and makes each payload larger,
+			so it is removed by default, including from `old_event` and the deduplication cache.
+			"""
+		required: false
+		type: bool: default: false
+	}
 	kube_config_file: {
 		description: "Path to a kubeconfig file. If omitted, in-cluster configuration or the local kubeconfig is used."
 		required:    false

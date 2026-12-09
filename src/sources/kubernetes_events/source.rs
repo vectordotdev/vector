@@ -147,6 +147,7 @@ pub(super) struct KubernetesEventsSource {
     dedupe_max_entries: NonZeroUsize,
     watcher_config: watcher::Config,
     include_previous_event: bool,
+    include_managed_fields: bool,
     events_received: EventsReceivedHandle,
     leader_election: Option<LeaderElectionSettings>,
     checkpoint_configuration_hash: String,
@@ -256,6 +257,7 @@ impl KubernetesEventsSource {
             dedupe_max_entries: config.deduplication.max_entries,
             watcher_config,
             include_previous_event: config.deduplication.include_previous_event,
+            include_managed_fields: config.include_managed_fields,
             events_received: register(EventsReceived),
             leader_election: LeaderElectionSettings::from_config(&config.leader_election)?,
             checkpoint_configuration_hash,
@@ -552,11 +554,17 @@ impl KubernetesEventsSource {
     fn process_apply_event(
         &self,
         namespace: Option<&str>,
-        event: KubeEvent,
+        mut event: KubeEvent,
         log_namespace: LogNamespace,
         deduper: &mut Deduper,
         apply_kind: Option<ApplyKind>,
     ) -> Option<ProcessedEvent> {
+        // Strip before anything keeps the event, so neither the output, `old_event`, nor the
+        // deduplication cache carries the server-side apply bookkeeping.
+        if !self.include_managed_fields {
+            event.metadata.managed_fields = None;
+        }
+
         let EventIdentity {
             uid,
             resource_version,
@@ -1225,6 +1233,59 @@ mod tests {
                 deduper.evaluate("uid", "rv", include_previous_event),
                 DedupResult::Duplicate
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_fields_are_removed_unless_enabled() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
+
+        fn with_managed_fields(resource_version: &str) -> KubeEvent {
+            let mut event = make_event("uid", resource_version, Utc::now());
+            event.metadata.managed_fields = Some(vec![ManagedFieldsEntry {
+                manager: Some("kubelet".to_string()),
+                operation: Some("Update".to_string()),
+                ..Default::default()
+            }]);
+            event
+        }
+
+        for include_managed_fields in [false, true] {
+            let mut source = make_source_with_config(&KubernetesEventsConfig {
+                include_managed_fields,
+                deduplication: KubernetesEventsDeduplicationConfig {
+                    include_previous_event: true,
+                    ..Default::default()
+                },
+                ..KubernetesEventsConfig::default()
+            });
+            let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+            let first = source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(with_managed_fields("1")),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .expect("first version should be emitted");
+            deduper.commit(first.dedupe_record);
+            let second = source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(with_managed_fields("2")),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .expect("second version should be emitted");
+
+            let log = second.event.as_log().value();
+            for field in ["event", "old_event"] {
+                assert_eq!(
+                    log.get(path!(field, "metadata", "managedFields")).is_some(),
+                    include_managed_fields,
+                    "{field}.metadata.managedFields with include_managed_fields={include_managed_fields}"
+                );
+            }
         }
     }
 
