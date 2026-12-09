@@ -77,7 +77,8 @@ mod tests {
     use vector_common::decompression::CappedDecoder;
     use vector_lib::{
         config::{Tags, Telemetry, init_telemetry},
-        event::{BatchNotifier, BatchStatus},
+        event::{BatchNotifier, BatchStatus, MetricValue},
+        metrics::Controller,
     };
 
     use super::*;
@@ -348,6 +349,69 @@ mod tests {
 
         assert_eq!(num_lines, output_lines.len());
         assert_eq!(input_lines, output_lines);
+    }
+
+    #[tokio::test]
+    async fn emits_batch_size_histograms() {
+        let num_lines = 10;
+        let max_events = 5;
+
+        let (_guard, in_addr) = next_addr();
+        let config = format!(
+            r#"
+                address = "http://{in_addr}/"
+                batch.max_events = {max_events}
+                request.concurrency = 1
+            "#
+        );
+        let config: VectorConfig = toml::from_str(&config).unwrap();
+
+        let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+        let (rx, trigger, server) = build_test_server_generic(in_addr, move || {
+            hyper::Response::builder()
+                .header("grpc-status", "0")
+                .header("content-type", "application/grpc")
+                .body(hyper::Body::from(encode_body(proto::PushEventsResponse {})))
+                .unwrap()
+        });
+        tokio::spawn(server);
+
+        let (_input_lines, events) = random_lines_with_stream(8, num_lines, None);
+
+        run_and_assert_sink_compliance(sink, events, &HTTP_SINK_TAGS).await;
+
+        drop(trigger);
+        assert_eq!(num_lines, get_received(rx, |_| {}).await.len());
+
+        let metrics = Controller::get().unwrap().capture_metrics();
+        let histogram = |name: &str| {
+            metrics
+                .iter()
+                .find(|metric| metric.name() == name)
+                .map(|metric| match metric.value() {
+                    MetricValue::AggregatedHistogram { count, sum, .. } => (*count, *sum),
+                    value => panic!("{name} should be a histogram, got {value:?}"),
+                })
+                .unwrap_or_else(|| panic!("{name} was not emitted"))
+        };
+        let sent_bytes_total = metrics
+            .iter()
+            .filter(|metric| metric.name() == "component_sent_bytes_total")
+            .map(|metric| match metric.value() {
+                MetricValue::Counter { value } => *value,
+                value => panic!("component_sent_bytes_total should be a counter, got {value:?}"),
+            })
+            .sum::<f64>();
+
+        let expected_batches = (num_lines / max_events) as u64;
+        assert_eq!(
+            histogram("component_sent_batch_events"),
+            (expected_batches, num_lines as f64)
+        );
+        assert_eq!(
+            histogram("component_sent_batch_bytes"),
+            (expected_batches, sent_bytes_total)
+        );
     }
 
     #[tokio::test]
