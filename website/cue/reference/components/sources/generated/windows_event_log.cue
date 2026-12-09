@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: windows_event_log: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled for this source.
-
-			When enabled, the source will wait for downstream sinks to acknowledge
-			receipt of events before updating checkpoints. This provides exactly-once
-			delivery guarantees at the cost of potential duplicate events on restart
-			if acknowledgements are pending.
-
-			When disabled (default), checkpoints are updated immediately after reading
-			events, which may result in data loss if Vector crashes before events are
-			delivered to sinks.
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	batch_size: {
 		description: """
 			Batch size for event processing.

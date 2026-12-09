@@ -1,4 +1,3 @@
-use crate::config::SourceAcknowledgementsConfig;
 use crate::http::KeepaliveConfig;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -349,17 +348,17 @@ async fn source_with_sender(
             address: "{}"
             compression: none
             store_api_key: {}
-            acknowledgements: {}
             multiple_outputs: {}
             split_metric_namespace: {}
             trace_proto: v1v2
         "#},
-        address, store_api_key, acknowledgements, multiple_outputs, split_metric_namespace
+        address, store_api_key, multiple_outputs, split_metric_namespace
     ))
     .unwrap();
     let schema_definitions =
         HashMap::from([(Some(LOGS.to_owned()), test_logs_schema_definition())]);
-    let context = SourceContext::new_test(sender, Some(schema_definitions));
+    let mut context = SourceContext::new_test(sender, Some(schema_definitions));
+    context.acknowledgements = acknowledgements;
     tokio::spawn(async move {
         config.build(context).await.unwrap().await.unwrap();
     });
@@ -2348,7 +2347,6 @@ fn test_config_outputs_with_disabled_data_types() {
             store_api_key: true,
             framing: default_framing_message_based(),
             decoding: default_decoding(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             multiple_outputs,
             enabled_data_types: None,
             disable_logs: Some(disable_logs),
@@ -2889,7 +2887,6 @@ fn test_config_outputs() {
             store_api_key: true,
             framing: default_framing_message_based(),
             decoding,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             multiple_outputs,
             enabled_data_types: None,
             disable_logs: None,
@@ -4253,7 +4250,6 @@ impl ValidatableComponent for DatadogAgentConfig {
             }
             .into(),
             decoding: BytesDeserializerConfig::new().into(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             multiple_outputs: false,
             enabled_data_types: None,
             disable_logs: None,

@@ -14,7 +14,6 @@ use vector_common::{
     request_metadata::GetEventCountTags,
 };
 use vector_config::configurable_component;
-use vrl::compiler::value::VrlValueConvert;
 
 use super::{
     BatchNotifier, EventFinalizer, EventFinalizers, EventMetadata, Finalizable, MergeFinalizable,

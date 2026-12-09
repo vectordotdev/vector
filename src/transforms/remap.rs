@@ -648,36 +648,43 @@ where
             }
             Err(reason) => {
                 let (reason, error, drop) = match reason {
-                    Terminate::Abort(error) => {
-                        if !self.reroute_dropped {
-                            emit(RemapMappingAbort {
-                                event_dropped: self.drop_on_abort,
-                                error: &error,
-                            });
-                        }
-                        ("abort", error, self.drop_on_abort)
-                    }
-                    Terminate::Error(error) => {
-                        if !self.reroute_dropped {
-                            emit(RemapMappingError {
-                                error: error.to_string(),
-                                event_dropped: self.drop_on_error,
-                            });
-                        }
-                        ("error", error, self.drop_on_error)
-                    }
+                    Terminate::Abort(error) => ("abort", error, self.drop_on_abort),
+                    Terminate::Error(error) => ("error", error, self.drop_on_error),
                     Terminate::Interrupted => unreachable!("interruptions are handled above"),
                 };
+                let forward = !drop || self.reroute_dropped;
 
-                if !drop {
-                    let event = original_event.expect("event will be set");
+                // The original is only kept when the compiler says the program can fail or abort.
+                // If it fails anyway, there's nothing to forward, so drop the event instead.
+                if forward && original_event.is_none() {
+                    emit(RemapMappingError {
+                        error: format!("{error} (internal error: no original event to forward)"),
+                        event_dropped: true,
+                    });
+                    return;
+                }
 
-                    push_default(event, output);
-                } else if self.reroute_dropped {
-                    let mut event = original_event.expect("event will be set");
+                if !self.reroute_dropped {
+                    if reason == "abort" {
+                        emit(RemapMappingAbort {
+                            event_dropped: drop,
+                            error: &error,
+                        });
+                    } else {
+                        emit(RemapMappingError {
+                            error: error.to_string(),
+                            event_dropped: drop,
+                        });
+                    }
+                }
 
-                    self.annotate_dropped(&mut event, reason, &error);
-                    push_dropped(event, output);
+                if let Some(mut event) = original_event.filter(|_| forward) {
+                    if drop {
+                        self.annotate_dropped(&mut event, reason, &error);
+                        push_dropped(event, output);
+                    } else {
+                        push_default(event, output);
+                    }
                 }
             }
         }
@@ -819,6 +826,29 @@ mod tests {
         }
     }
 
+    /// Fails the first event, even if the program can't fail, then runs the program normally.
+    #[derive(Default)]
+    struct FailFirstRunner {
+        failed: bool,
+        runner: AstRunner,
+    }
+
+    impl VrlRunner for FailFirstRunner {
+        fn run(
+            &mut self,
+            target: &mut VrlTarget,
+            program: &Program,
+            timezone: &TimeZone,
+        ) -> std::result::Result<Value, Terminate> {
+            if self.failed {
+                self.runner.run(target, program, timezone)
+            } else {
+                self.failed = true;
+                Err(Terminate::Error("unexpected failure".into()))
+            }
+        }
+    }
+
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<RemapConfig>();
@@ -904,6 +934,71 @@ mod tests {
                 output.named.values().map(OutputBuffer::len).sum::<usize>(),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn missing_original_event_is_dropped() {
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().expect("no controller");
+        let counter = |metrics: &[Metric], name: &str| -> f64 {
+            metrics
+                .iter()
+                .filter(|metric| metric.name() == name)
+                .map(|metric| match metric.value() {
+                    MetricValue::Counter { value } => *value,
+                    value => panic!("{name} is not a counter: {value:?}"),
+                })
+                .sum()
+        };
+
+        // Forward to the default output, then to `dropped`.
+        for (drop_on_error, reroute_dropped) in [(false, false), (true, true)] {
+            controller.reset();
+            let config = RemapConfig {
+                source: Some(".foo = 1".to_owned()),
+                drop_on_error,
+                reroute_dropped,
+                ..Default::default()
+            };
+            let transform = remap_with_runner::<FailFirstRunner>(config).unwrap();
+            assert!(!transform.program.info().fallible);
+            let mut state = transform.new_state();
+
+            let output =
+                collect_outputs(&transform, &mut state, Event::from(LogEvent::from("first")));
+            assert_eq!(output.primary.len(), 0);
+            assert_eq!(
+                output.named.values().map(OutputBuffer::len).sum::<usize>(),
+                0
+            );
+
+            let metrics = controller.capture_metrics();
+            assert_eq!(counter(&metrics, "component_errors_total"), 1.0);
+            let discarded = metrics
+                .iter()
+                .find(|metric| metric.name() == "component_discarded_events_total")
+                .expect("dropped event is counted");
+            assert_eq!(discarded.tag_value("intentional").as_deref(), Some("false"));
+            assert_eq!(counter(&metrics, "component_discarded_events_total"), 1.0);
+
+            let output = collect_outputs(
+                &transform,
+                &mut state,
+                Event::from(LogEvent::from("second")),
+            );
+            assert_eq!(
+                output.named.values().map(OutputBuffer::len).sum::<usize>(),
+                0
+            );
+            let events = output.primary.into_events().collect::<Vec<_>>();
+            assert_eq!(events.len(), 1);
+            let log = events[0].as_log();
+            assert_eq!(
+                log.get(event_path!("message")),
+                Some(&Value::from("second"))
+            );
+            assert_eq!(log.get(event_path!("foo")), Some(&Value::from(1)));
         }
     }
 
