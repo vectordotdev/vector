@@ -1,10 +1,16 @@
 //! Deduplication state for Kubernetes events, keyed by object UID and `resourceVersion`.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use k8s_openapi::api::events::v1::Event as KubeEvent;
 use lru::LruCache;
+use smallvec::{SmallVec, smallvec};
 use tokio::time::Instant;
+
+/// Number of recently committed `resourceVersion`s retained per UID so that replays from an
+/// older checkpoint are recognized even after the cache has advanced past them.
+const RESOURCE_VERSION_HISTORY: usize = 4;
+
 /// Deduplication cache keyed by event UID.
 ///
 /// Entries are kept in least-recently-seen order, so expired entries are always at the LRU end
@@ -17,15 +23,17 @@ pub(super) struct Deduper {
 }
 
 struct CachedEvent {
-    event: Option<KubeEvent>,
-    resource_version: String,
+    event: Option<Arc<KubeEvent>>,
+    /// Recently committed `resourceVersion`s, oldest first. Later versions are never assumed to
+    /// sort after earlier ones because `resourceVersion` is opaque.
+    resource_versions: SmallVec<[String; RESOURCE_VERSION_HISTORY]>,
     last_seen: Instant,
 }
 
 #[derive(Debug)]
 pub(super) enum DedupResult {
     Added,
-    Updated { previous: Option<Box<KubeEvent>> },
+    Updated { previous: Option<Arc<KubeEvent>> },
     Duplicate,
 }
 
@@ -34,7 +42,7 @@ pub(super) enum DedupResult {
 pub(super) struct PendingDedupeRecord {
     pub(super) uid: String,
     pub(super) resource_version: String,
-    pub(super) event: Option<KubeEvent>,
+    pub(super) event: Option<Arc<KubeEvent>>,
 }
 
 impl Deduper {
@@ -61,15 +69,12 @@ impl Deduper {
         // `last_seen` so that the LRU end always holds the oldest entry.
         match self.entries.peek_mut(uid) {
             Some(entry) => {
-                if resource_version == entry.resource_version {
+                if entry.remembers(resource_version) {
                     entry.last_seen = now;
                     self.entries.promote(uid);
                     DedupResult::Duplicate
                 } else {
-                    let previous = include_previous
-                        .then(|| entry.event.clone())
-                        .flatten()
-                        .map(Box::new);
+                    let previous = include_previous.then(|| entry.event.clone()).flatten();
                     DedupResult::Updated { previous }
                 }
             }
@@ -91,14 +96,23 @@ impl Deduper {
     pub(super) fn commit(&mut self, record: PendingDedupeRecord) {
         let now = Instant::now();
         self.prune_at(now);
-        self.entries.put(
-            record.uid,
-            CachedEvent {
-                event: record.event,
-                resource_version: record.resource_version,
-                last_seen: now,
-            },
-        );
+        let PendingDedupeRecord {
+            uid,
+            resource_version,
+            event,
+        } = record;
+        match self.entries.get_mut(&uid) {
+            // A replay of an already known version counts as having seen the entry, but must not
+            // rewind the cached version or payload.
+            Some(entry) => {
+                entry.last_seen = now;
+                entry.remember(resource_version, event);
+            }
+            None => {
+                self.entries
+                    .put(uid, CachedEvent::new(resource_version, event, now));
+            }
+        }
 
         let mut evicted = 0usize;
         while self.entries.len() > self.max_entries.get() {
@@ -128,7 +142,7 @@ impl Deduper {
             self.commit(PendingDedupeRecord {
                 uid,
                 resource_version,
-                event: Some(event.clone()),
+                event: Some(Arc::new(event.clone())),
             });
         }
         result
@@ -172,8 +186,35 @@ impl Deduper {
 }
 
 impl CachedEvent {
+    fn new(resource_version: String, event: Option<Arc<KubeEvent>>, last_seen: Instant) -> Self {
+        Self {
+            event,
+            resource_versions: smallvec![resource_version],
+            last_seen,
+        }
+    }
+
     fn is_expired(&self, now: Instant, retention: Duration) -> bool {
         now.saturating_duration_since(self.last_seen) >= retention
+    }
+
+    fn remembers(&self, resource_version: &str) -> bool {
+        self.resource_versions
+            .iter()
+            .any(|known| known == resource_version)
+    }
+
+    /// Makes `resource_version` the latest version of this entry. Replays of an already known
+    /// version are ignored so that an older checkpoint cannot rewind the cached state.
+    fn remember(&mut self, resource_version: String, event: Option<Arc<KubeEvent>>) {
+        if self.remembers(&resource_version) {
+            return;
+        }
+        if self.resource_versions.len() == RESOURCE_VERSION_HISTORY {
+            self.resource_versions.remove(0);
+        }
+        self.resource_versions.push(resource_version);
+        self.event = event;
     }
 }
 
@@ -293,7 +334,7 @@ mod tests {
         deduper.commit(PendingDedupeRecord {
             uid: "uid".to_string(),
             resource_version: "1".to_string(),
-            event: Some(first_event),
+            event: Some(Arc::new(first_event)),
         });
 
         assert!(matches!(
@@ -312,7 +353,7 @@ mod tests {
         deduper.commit(PendingDedupeRecord {
             uid: "uid".to_string(),
             resource_version: "2".to_string(),
-            event: Some(updated_event),
+            event: Some(Arc::new(updated_event)),
         });
         assert_eq!(
             deduper.entries.peek("uid").and_then(|entry| entry
@@ -357,7 +398,7 @@ mod tests {
         deduper.commit(PendingDedupeRecord {
             uid: "uid".to_string(),
             resource_version: "1".to_string(),
-            event: Some(event),
+            event: Some(Arc::new(event)),
         });
 
         if let Some(entry) = deduper.entries.peek_mut("uid") {
@@ -400,6 +441,47 @@ mod tests {
     }
 
     #[test]
+    fn deduper_ignores_replayed_older_resource_version() {
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let rv5 = make_event("uid", "5", timestamp);
+        let rv6 = make_event("uid", "6", timestamp);
+
+        deduper.commit(PendingDedupeRecord {
+            uid: "uid".to_string(),
+            resource_version: "5".to_string(),
+            event: Some(Arc::new(rv5.clone())),
+        });
+        deduper.commit(PendingDedupeRecord {
+            uid: "uid".to_string(),
+            resource_version: "6".to_string(),
+            event: Some(Arc::new(rv6)),
+        });
+
+        // A replica replaying from an older checkpoint re-emits rv5 after rv6 was committed.
+        assert!(matches!(
+            deduper.evaluate("uid", "5", true),
+            DedupResult::Duplicate
+        ));
+        // Committing the replayed version, as the filtered-event path does, must not rewind the
+        // cached version or payload either.
+        deduper.commit(PendingDedupeRecord {
+            uid: "uid".to_string(),
+            resource_version: "5".to_string(),
+            event: Some(Arc::new(rv5)),
+        });
+        assert!(matches!(
+            deduper.evaluate("uid", "6", true),
+            DedupResult::Duplicate
+        ));
+        assert!(matches!(
+            deduper.evaluate("uid", "7", true),
+            DedupResult::Updated { previous: Some(previous) }
+                if previous.metadata.resource_version.as_deref() == Some("6")
+        ));
+    }
+
+    #[test]
     fn deduper_lazily_expires_accessed_uid() {
         let retention = Duration::from_secs(60);
         let mut deduper = Deduper::new(retention, NonZeroUsize::MAX);
@@ -409,7 +491,7 @@ mod tests {
         deduper.commit(PendingDedupeRecord {
             uid: "uid".to_string(),
             resource_version: "1".to_string(),
-            event: Some(event),
+            event: Some(Arc::new(event)),
         });
         if let Some(entry) = deduper.entries.peek_mut("uid") {
             entry.last_seen = ago(retention + Duration::from_secs(1));
@@ -469,7 +551,7 @@ mod tests {
             deduper.commit(PendingDedupeRecord {
                 uid: uid.to_string(),
                 resource_version: "1".to_string(),
-                event: Some(make_event(uid, "1", timestamp)),
+                event: Some(Arc::new(make_event(uid, "1", timestamp))),
             });
         }
         // Evaluating an update must not move `old` ahead of `live` without refreshing it.
@@ -495,7 +577,7 @@ mod tests {
         deduper.commit(PendingDedupeRecord {
             uid: "uid".to_string(),
             resource_version: "1".to_string(),
-            event: Some(first),
+            event: Some(Arc::new(first)),
         });
         deduper.invalidate_previous_events();
 
@@ -511,7 +593,7 @@ mod tests {
         deduper.commit(PendingDedupeRecord {
             uid: "uid".to_string(),
             resource_version: "2".to_string(),
-            event: Some(make_event("uid", "2", timestamp)),
+            event: Some(Arc::new(make_event("uid", "2", timestamp))),
         });
         assert!(matches!(
             deduper.evaluate("uid", "3", true),

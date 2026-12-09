@@ -4,7 +4,10 @@ use std::{
     collections::HashSet,
     num::NonZeroUsize,
     pin::{Pin, pin},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -582,7 +585,7 @@ impl KubernetesEventsSource {
                 received_at: Utc::now(),
             },
             timestamp,
-            previous.filter(|_| self.include_previous_event).as_deref(),
+            previous.as_deref(),
             log_namespace,
         )?;
 
@@ -594,7 +597,7 @@ impl KubernetesEventsSource {
             dedupe_record: PendingDedupeRecord {
                 uid,
                 resource_version,
-                event: self.include_previous_event.then_some(event),
+                event: self.include_previous_event.then(|| Arc::new(event)),
             },
         })
     }
@@ -614,7 +617,7 @@ impl KubernetesEventsSource {
             deduper.commit(PendingDedupeRecord {
                 uid,
                 resource_version,
-                event: Some(event),
+                event: Some(Arc::new(event)),
             });
         }
         debug!(message = "Skipping Kubernetes event.", reason);
