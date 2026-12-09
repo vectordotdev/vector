@@ -9,6 +9,29 @@ use crate::trace::idx::{
     any_value::Value as IdxValue,
 };
 
+const BYTES_TAG_KEY: &str = "$bytes";
+
+/// Wraps binary `bytesValue` / `meta_struct` data in a tagged object so it stays distinct from
+/// UTF-8 strings across `vector-core` protobuf round-trips, which decode every `RawBytes` value as
+/// `Value::Bytes`.
+pub(super) fn bytes_value(bytes: Bytes) -> Value {
+    Value::Object(ObjectMap::from([(
+        BYTES_TAG_KEY.into(),
+        Value::Bytes(bytes),
+    )]))
+}
+
+pub(super) fn as_tagged_bytes(entries: &ObjectMap) -> Option<Bytes> {
+    if entries.len() != 1 {
+        return None;
+    }
+    match entries.get(BYTES_TAG_KEY)? {
+        Value::Bytes(bytes) => Some(bytes.clone()),
+        Value::String(text) => Some(Bytes::copy_from_slice(text.as_bytes())),
+        _ => None,
+    }
+}
+
 pub(super) fn to_value(
     table: &StringTable<'_>,
     value: &AnyValue,
@@ -19,7 +42,7 @@ pub(super) fn to_value(
         Some(IdxValue::BoolValue(bool_value)) => Ok(Value::from(*bool_value)),
         Some(IdxValue::IntValue(int_value)) => Ok(Value::from(*int_value)),
         Some(IdxValue::DoubleValue(double_value)) => Ok(float_value(*double_value)),
-        Some(IdxValue::BytesValue(bytes)) => Ok(Value::from(Bytes::copy_from_slice(bytes))),
+        Some(IdxValue::BytesValue(bytes)) => Ok(bytes_value(Bytes::copy_from_slice(bytes))),
         Some(IdxValue::ArrayValue(array)) => Ok(Value::Array(
             array
                 .values
@@ -83,7 +106,9 @@ pub(super) fn attributes_to_object(
 pub(super) fn from_value(interner: &mut super::native::Interner, value: &Value) -> AnyValue {
     let value = match value {
         Value::String(text) => IdxValue::StringValueRef(interner.intern(text)),
-        Value::Bytes(bytes) => IdxValue::BytesValue(bytes.to_vec()),
+        Value::Bytes(bytes) => {
+            IdxValue::StringValueRef(interner.intern(&String::from_utf8_lossy(bytes)))
+        }
         Value::Boolean(bool_value) => IdxValue::BoolValue(*bool_value),
         Value::Integer(int_value) => IdxValue::IntValue(*int_value),
         Value::Float(float_value) => IdxValue::DoubleValue(float_value.into_inner()),
@@ -94,15 +119,21 @@ pub(super) fn from_value(interner: &mut super::native::Interner, value: &Value) 
                 .map(|item| from_value(interner, item))
                 .collect(),
         }),
-        Value::Object(entries) => IdxValue::KeyValueList(KeyValueList {
-            key_values: entries
-                .iter()
-                .map(|(key, item)| KeyValue {
-                    key: interner.intern(key),
-                    value: Some(from_value(interner, item)),
+        Value::Object(entries) => {
+            if let Some(bytes) = as_tagged_bytes(entries) {
+                IdxValue::BytesValue(bytes.to_vec())
+            } else {
+                IdxValue::KeyValueList(KeyValueList {
+                    key_values: entries
+                        .iter()
+                        .map(|(key, item)| KeyValue {
+                            key: interner.intern(key),
+                            value: Some(from_value(interner, item)),
+                        })
+                        .collect(),
                 })
-                .collect(),
-        }),
+            }
+        }
         Value::Timestamp(_) | Value::Regex(_) => {
             IdxValue::StringValueRef(interner.intern(&value.to_string_lossy()))
         }

@@ -8,7 +8,8 @@ use chrono::{TimeZone, Utc};
 use vector_core::event::{ObjectMap, Value};
 
 use super::any_value::{
-    UnsetAttribute, attributes_to_object, float_value, from_value, object_to_attributes,
+    UnsetAttribute, attributes_to_object, bytes_value, float_value, from_value,
+    object_to_attributes,
 };
 use crate::{
     idx::{
@@ -102,7 +103,9 @@ pub fn encode_tracer_payload(event: &ObjectMap) -> idx::TracerPayload {
     let hostname_ref = interner.intern(&field_text(event, "payload_hostname"));
     let app_version_ref = interner.intern(&field_text(event, "app_version"));
     let mut attributes = field_object(event, "payload_attributes")
-        .map_or_default(|attributes| object_to_attributes(&mut interner, attributes));
+        .map_or_else(BTreeMap::new, |attributes| {
+            object_to_attributes(&mut interner, attributes)
+        });
     // Agent payload tags are not an idx field. They fill payload attribute keys that are
     // not already set, so a native event does not drop them on the way back out. A key
     // that is already in `payload_attributes` keeps that value.
@@ -303,17 +306,8 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
             sampling_mechanism = mechanism;
             chunk.tags.remove(SAMPLING_MECHANISM_TAG);
         }
-    } else if let Some(index) = root_index {
-        let root = &mut chunk.spans[index];
-        if !root.metrics.contains_key(SAMPLING_MECHANISM_TAG)
-            && !root.meta_struct.contains_key(SAMPLING_MECHANISM_TAG)
-            && let Some(value) = root.meta.get(SAMPLING_MECHANISM_TAG)
-            && let Some(mechanism) = parse_sampling_mechanism(value)
-            && mechanism != 0
-        {
-            sampling_mechanism = mechanism;
-            root.meta.remove(SAMPLING_MECHANISM_TAG);
-        }
+    } else {
+        sampling_mechanism = extract_sampling_mechanism(&mut chunk.spans, root_index);
     }
 
     let trace_low = root_index.map_or(0, |index| chunk.spans[index].trace_id);
@@ -359,6 +353,38 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
         ),
         ("spans".into(), Value::Array(spans)),
     ])
+}
+
+fn extract_sampling_mechanism(spans: &mut [trace::Span], root_index: Option<usize>) -> u32 {
+    if let Some(index) = root_index
+        && let Some(mechanism) = take_sampling_mechanism(&mut spans[index])
+    {
+        return mechanism;
+    }
+    for (index, span) in spans.iter_mut().enumerate() {
+        if Some(index) == root_index {
+            continue;
+        }
+        if let Some(mechanism) = take_sampling_mechanism(span) {
+            return mechanism;
+        }
+    }
+    0
+}
+
+fn take_sampling_mechanism(span: &mut trace::Span) -> Option<u32> {
+    if span.metrics.contains_key(SAMPLING_MECHANISM_TAG)
+        || span.meta_struct.contains_key(SAMPLING_MECHANISM_TAG)
+    {
+        return None;
+    }
+    let mechanism = span
+        .meta
+        .get(SAMPLING_MECHANISM_TAG)
+        .and_then(|value| parse_sampling_mechanism(value))
+        .filter(|&mechanism| mechanism != 0)?;
+    span.meta.remove(SAMPLING_MECHANISM_TAG);
+    Some(mechanism)
 }
 
 fn extract_trace_id_high(spans: &mut [trace::Span], root_index: Option<usize>) -> u64 {
@@ -441,7 +467,7 @@ fn decode_legacy_span(mut span: trace::Span) -> ObjectMap {
         attributes.insert(key.into(), float_value(value));
     }
     for (key, value) in span.meta_struct {
-        attributes.insert(key.into(), Value::from(Bytes::from(value)));
+        attributes.insert(key.into(), bytes_value(Bytes::from(value)));
     }
 
     let links = span
@@ -522,7 +548,7 @@ fn decode_legacy_event_attribute(value: trace::AttributeAnyValue) -> Value {
         AttributeAnyValueType::IntValue => Value::from(value.int_value),
         AttributeAnyValueType::DoubleValue => float_value(value.double_value),
         AttributeAnyValueType::ArrayValue => {
-            Value::Array(value.array_value.map_or_default(|array| {
+            Value::Array(value.array_value.map_or_else(Vec::new, |array| {
                 array
                     .values
                     .into_iter()
@@ -561,8 +587,9 @@ fn encode_chunk(interner: &mut Interner, event: &ObjectMap) -> idx::TraceChunk {
     idx::TraceChunk {
         priority: i32_field(event, "priority"),
         origin_ref: interner.intern(&field_text(event, "origin")),
-        attributes: field_object(event, "attributes")
-            .map_or_default(|attributes| object_to_attributes(interner, attributes)),
+        attributes: field_object(event, "attributes").map_or_else(BTreeMap::new, |attributes| {
+            object_to_attributes(interner, attributes)
+        }),
         spans,
         dropped_trace: field_bool(event, "dropped"),
         trace_id: trace_id_bytes(&field_text(event, "trace_id")),
@@ -580,8 +607,9 @@ fn encode_span(interner: &mut Interner, span: &ObjectMap) -> idx::Span {
         start: timestamp_nanos(span, "start"),
         duration: u64_field(span, "duration"),
         error: field_bool(span, "error"),
-        attributes: field_object(span, "attributes")
-            .map_or_default(|attributes| object_to_attributes(interner, attributes)),
+        attributes: field_object(span, "attributes").map_or_else(BTreeMap::new, |attributes| {
+            object_to_attributes(interner, attributes)
+        }),
         type_ref: interner.intern(&field_text(span, "type")),
         links: field_array(span, "links")
             .iter()
@@ -604,8 +632,9 @@ fn encode_link(interner: &mut Interner, link: &ObjectMap) -> idx::SpanLink {
     idx::SpanLink {
         trace_id: trace_id_bytes(&field_text(link, "trace_id")),
         span_id: parse_u64_hex(&field_text(link, "span_id")),
-        attributes: field_object(link, "attributes")
-            .map_or_default(|attributes| object_to_attributes(interner, attributes)),
+        attributes: field_object(link, "attributes").map_or_else(BTreeMap::new, |attributes| {
+            object_to_attributes(interner, attributes)
+        }),
         tracestate_ref: interner.intern(&field_text(link, "tracestate")),
         flags: u32_field(link, "flags"),
     }
@@ -615,8 +644,9 @@ fn encode_event(interner: &mut Interner, event: &ObjectMap) -> idx::SpanEvent {
     idx::SpanEvent {
         time: timestamp_nanos(event, "time"),
         name_ref: interner.intern(&field_text(event, "name")),
-        attributes: field_object(event, "attributes")
-            .map_or_default(|attributes| object_to_attributes(interner, attributes)),
+        attributes: field_object(event, "attributes").map_or_else(BTreeMap::new, |attributes| {
+            object_to_attributes(interner, attributes)
+        }),
     }
 }
 
@@ -658,15 +688,22 @@ fn trace_id_hex(bytes: &[u8]) -> String {
 }
 
 fn trace_id_bytes(text: &str) -> Vec<u8> {
-    let padded = format!("{text:0>32}");
-    let hex = padded.get(padded.len().saturating_sub(32)..).unwrap_or("");
-    let (high_hex, low_hex) = hex.split_at_checked(16).unwrap_or(("", ""));
+    let (high_hex, low_hex) = if text.len() == 32 && text.is_ascii() {
+        text.split_at(16)
+    } else {
+        let padded = format!("{text:0>32}");
+        let hex = padded.get(padded.len().saturating_sub(32)..).unwrap_or("");
+        let (high_hex, low_hex) = hex.split_at_checked(16).unwrap_or(("", ""));
+        let high = u64::from_str_radix(high_hex, 16).unwrap_or(0);
+        let low = u64::from_str_radix(low_hex, 16).unwrap_or(0);
+        return join_trace_id(high, low).to_vec();
+    };
     let high = u64::from_str_radix(high_hex, 16).unwrap_or(0);
     let low = u64::from_str_radix(low_hex, 16).unwrap_or(0);
     join_trace_id(high, low).to_vec()
 }
 
-fn parse_u64_hex(text: &str) -> u64 {
+pub(super) fn parse_u64_hex(text: &str) -> u64 {
     u64::from_str_radix(text, 16).unwrap_or(0)
 }
 
@@ -760,6 +797,6 @@ fn timestamp_from_nanos(nanos: u64) -> Value {
     clippy::cast_possible_wrap,
     reason = "Native duration keeps the protobuf uint64 bit pattern in an i64."
 )]
-const fn u64_as_i64(value: u64) -> i64 {
+pub(super) const fn u64_as_i64(value: u64) -> i64 {
     value as i64
 }

@@ -144,6 +144,7 @@ fn sample_payload() -> idx::TracerPayload {
             time: 99,
             name_ref: strings.intern("exception"),
             attributes: strings.map(vec![
+                ("msg", strings.string("boom")),
                 ("flag", boolean(true)),
                 ("blob", bytes(&[0xff, 0xfe])),
                 ("nested", array(vec![array(vec![int(1)])])),
@@ -239,10 +240,10 @@ fn protobuf_round_trip_keeps_native_values_and_drops_container_debug() {
         "array-key": ["item", true, 1],
         "map-key": { "a": 1, "b": "z" },
     });
-    attributes
-        .as_object_mut()
-        .unwrap()
-        .insert("bytes-key".into(), bytes_value(b"hi"));
+    attributes.as_object_mut().unwrap().insert(
+        "bytes-key".into(),
+        super::any_value::bytes_value(bytes::Bytes::from_static(b"hi")),
+    );
     assert_eq!(span.get("attributes").unwrap(), &attributes);
 
     let encoded = encode_tracer_payload(event);
@@ -342,10 +343,94 @@ fn native_to_legacy_matches_the_idx_mapping_cases() {
     assert_eq!(
         event.get("attributes").unwrap(),
         &value!({
+            msg: "boom",
             flag: true,
             nested: "[[1]]",
             blob: "\"//4=\"",
         })
+    );
+}
+
+#[test]
+fn protobuf_event_round_trip_preserves_strings_and_bytes() {
+    use prost::Message;
+    use vector_core::event::{Event, EventArray, TraceEvent, TraceLayout, proto};
+
+    let decoded = decode_tracer_payload(sample_payload()).unwrap();
+    let mut trace = TraceEvent::default();
+    trace
+        .metadata_mut()
+        .set_trace_layout(TraceLayout::DatadogIdx);
+    *trace.value_mut() = Value::Object(decoded[0].clone());
+
+    let encoded_bytes =
+        proto::EventArray::from(EventArray::from(Event::Trace(trace))).encode_to_vec();
+    let decoded_proto = proto::EventArray::decode(encoded_bytes.as_slice()).unwrap();
+    let EventArray::Traces(mut traces) = EventArray::try_from(decoded_proto).unwrap() else {
+        panic!("expected trace event array");
+    };
+    let round_tripped = traces.remove(0);
+    let event = round_tripped.as_map();
+
+    // Confirm `vector-core` decoded string attributes as `Value::Bytes` so this test
+    // actually exercises the disk-buffer / native-protobuf path.
+    let span_attrs = event.get("spans").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap()
+        .get("attributes")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert!(matches!(span_attrs.get("str-key"), Some(Value::Bytes(_))));
+
+    // `encode_tracer_payload` still encodes strings as `StringValueRef` and bytes as `BytesValue`.
+    let reencoded = encode_tracer_payload(event);
+    let table = idx::StringTable::new(&reencoded.strings);
+    let encoded_span = &reencoded.chunks[0].spans[0];
+    let str_key_ref = reencoded
+        .strings
+        .iter()
+        .position(|s| s == "str-key")
+        .unwrap();
+    let bytes_key_ref = reencoded
+        .strings
+        .iter()
+        .position(|s| s == "bytes-key")
+        .unwrap();
+    assert!(matches!(
+        encoded_span.attributes.get(&u32::try_from(str_key_ref).unwrap()),
+        Some(AnyValue {
+            value: Some(IdxValue::StringValueRef(idx_ref))
+        }) if table.get(*idx_ref) == Ok("hello")
+    ));
+    assert!(matches!(
+        encoded_span.attributes.get(&u32::try_from(bytes_key_ref).unwrap()),
+        Some(AnyValue {
+            value: Some(IdxValue::BytesValue(data))
+        }) if data == b"hi"
+    ));
+
+    // `native_to_legacy` keeps strings in `meta` / plain span-event attributes and bytes in `meta_struct`.
+    let legacy = native_to_legacy(event);
+    let legacy_span = legacy.get("spans").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    let meta = legacy_span.get("meta").unwrap().as_object().unwrap();
+    let meta_struct = legacy_span.get("meta_struct").unwrap().as_object().unwrap();
+    assert_eq!(meta.get("str-key").unwrap(), &Value::from("hello"));
+    assert!(!meta_struct.contains_key("str-key"));
+    assert_eq!(meta_struct.get("bytes-key").unwrap(), &bytes_value(b"hi"));
+    let legacy_event_attrs = legacy_span.get("span_events").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap()
+        .get("attributes")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(legacy_event_attrs.get("msg").unwrap(), &Value::from("boom"));
+    assert_eq!(
+        legacy_event_attrs.get("blob").unwrap(),
+        &Value::from("\"//4=\"")
     );
 }
 
@@ -568,7 +653,10 @@ fn legacy_tracer_payload_decodes_to_native() {
             ("http.method".into(), Value::from("GET")),
             ("http.status_code".into(), Value::from(200.0)),
             ("nan_metric".into(), Value::Null),
-            ("appsec".into(), bytes_value(b"blob")),
+            (
+                "appsec".into(),
+                super::any_value::bytes_value(bytes::Bytes::from_static(b"blob")),
+            ),
         ]))
     );
     assert_eq!(
@@ -729,4 +817,68 @@ fn legacy_tracer_payload_edge_cases() {
         .as_object()
         .unwrap();
     assert_eq!(root.get("attributes").unwrap(), &value!({}));
+}
+
+#[test]
+fn legacy_tracer_payload_scans_non_root_spans_for_sampling_mechanism() {
+    let payload = trace::TracerPayload {
+        chunks: vec![trace::TraceChunk {
+            spans: vec![
+                trace::Span {
+                    trace_id: 1,
+                    span_id: 1,
+                    parent_id: 0,
+                    meta: BTreeMap::from([("_dd.p.dm".into(), "-0".into())]),
+                    ..Default::default()
+                },
+                trace::Span {
+                    trace_id: 1,
+                    span_id: 2,
+                    parent_id: 1,
+                    meta: BTreeMap::from([("_dd.p.dm".into(), "not-a-number".into())]),
+                    ..Default::default()
+                },
+                trace::Span {
+                    trace_id: 1,
+                    span_id: 3,
+                    parent_id: 1,
+                    meta: BTreeMap::from([("_dd.p.dm".into(), "-5".into())]),
+                    metrics: BTreeMap::from([("_dd.p.dm".into(), 5.0)]),
+                    ..Default::default()
+                },
+                trace::Span {
+                    trace_id: 1,
+                    span_id: 4,
+                    parent_id: 1,
+                    meta: BTreeMap::from([("_dd.p.dm".into(), "-8".into())]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let decoded = decode_legacy_tracer_payload(payload);
+    assert_eq!(
+        decoded[0].get("sampling_mechanism").unwrap(),
+        &Value::from(8)
+    );
+    let spans = decoded[0].get("spans").unwrap().as_array().unwrap();
+    assert_eq!(
+        spans[0].as_object().unwrap().get("attributes").unwrap(),
+        &value!({ "_dd.p.dm": "-0" })
+    );
+    assert_eq!(
+        spans[1].as_object().unwrap().get("attributes").unwrap(),
+        &value!({ "_dd.p.dm": "not-a-number" })
+    );
+    assert_eq!(
+        spans[2].as_object().unwrap().get("attributes").unwrap(),
+        &value!({ "_dd.p.dm": 5.0 })
+    );
+    assert_eq!(
+        spans[3].as_object().unwrap().get("attributes").unwrap(),
+        &value!({})
+    );
 }

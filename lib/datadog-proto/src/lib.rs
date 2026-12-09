@@ -34,13 +34,18 @@ pub mod trace {
 
     /// Conversions between idx protobuf messages and Vector trace events.
     #[cfg(feature = "vector-events")]
-    pub use crate::events;
+    pub mod events {
+        pub use crate::events::{
+            decode_legacy_tracer_payload, decode_tracer_payload, double_text_len,
+            encode_tracer_payload, event_attribute_becomes_json, native_to_legacy,
+        };
+    }
 
     include!(concat!(env!("OUT_DIR"), "/datadog.trace.rs"));
 }
 
 #[cfg(feature = "vector-events")]
-pub mod events;
+mod events;
 
 mod idx;
 

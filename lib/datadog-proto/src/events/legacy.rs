@@ -1,12 +1,14 @@
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use fixed_decimal::{Decimal, FloatPrecision};
-use ordered_float::NotNan;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use vector_core::event::{ObjectMap, Value};
 
-use super::native::{
-    SAMPLING_MECHANISM_TAG, TRACE_ID_HIGH_TAG, field_array, field_bool, field_i64, field_object,
-    field_text, field_timestamp, trace_halves,
+use super::{
+    any_value::{as_tagged_bytes, float_value},
+    native::{
+        SAMPLING_MECHANISM_TAG, TRACE_ID_HIGH_TAG, field_array, field_bool, field_i64,
+        field_object, field_text, field_timestamp, parse_u64_hex, trace_halves, u64_as_i64,
+    },
 };
 use crate::idx::{encode_u64_id_hex, format_sampling_mechanism};
 
@@ -177,6 +179,12 @@ fn split_span_attributes(attributes: Option<&ObjectMap>) -> SpanAttributes {
             Value::String(text) => {
                 split.meta.insert(key.clone(), Value::String(text.clone()));
             }
+            Value::Bytes(bytes) => {
+                split.meta.insert(
+                    key.clone(),
+                    Value::from(String::from_utf8_lossy(bytes).into_owned()),
+                );
+            }
             Value::Boolean(bool_value) => {
                 split.meta.insert(
                     key.clone(),
@@ -193,15 +201,19 @@ fn split_span_attributes(attributes: Option<&ObjectMap>) -> SpanAttributes {
                     .metrics
                     .insert(key.clone(), Value::Float(*float_value));
             }
-            Value::Bytes(bytes) => {
-                split
-                    .meta_struct
-                    .insert(key.clone(), Value::from(bytes.clone()));
-            }
             Value::Null => {
                 split.metrics.insert(key.clone(), Value::Null);
             }
-            Value::Array(_) | Value::Object(_) => {
+            Value::Object(entries) => {
+                if let Some(bytes) = as_tagged_bytes(entries) {
+                    split.meta_struct.insert(key.clone(), Value::Bytes(bytes));
+                } else {
+                    split
+                        .meta
+                        .insert(key.clone(), Value::from(json_text(&value_to_json(value))));
+                }
+            }
+            Value::Array(_) => {
                 split
                     .meta
                     .insert(key.clone(), Value::from(json_text(&value_to_json(value))));
@@ -244,7 +256,14 @@ fn value_as_legacy_string(value: &Value) -> String {
         Value::Integer(int_value) => int_value.to_string(),
         Value::Float(float_value) => format_f64(float_value.into_inner()),
         Value::Null => "NaN".to_owned(),
-        Value::Array(_) | Value::Object(_) => json_text(&value_to_json(value)),
+        Value::Object(entries) => {
+            if let Some(bytes) = as_tagged_bytes(entries) {
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                json_text(&value_to_json(value))
+            }
+        }
+        Value::Array(_) => json_text(&value_to_json(value)),
         Value::Timestamp(_) | Value::Regex(_) => value.to_string_lossy().into_owned(),
     }
 }
@@ -261,7 +280,7 @@ fn event_attribute_value(value: &Value) -> Value {
 #[must_use]
 pub fn event_attribute_becomes_json(value: &Value) -> bool {
     match value {
-        Value::Bytes(_) | Value::Object(_) => true,
+        Value::Object(_) => true,
         Value::Array(items) => !items.iter().all(is_scalar),
         _ => false,
     }
@@ -270,19 +289,27 @@ pub fn event_attribute_becomes_json(value: &Value) -> bool {
 const fn is_scalar(value: &Value) -> bool {
     matches!(
         value,
-        Value::Null | Value::String(_) | Value::Boolean(_) | Value::Integer(_) | Value::Float(_)
+        Value::Null
+            | Value::String(_)
+            | Value::Bytes(_)
+            | Value::Boolean(_)
+            | Value::Integer(_)
+            | Value::Float(_)
     )
 }
 
 fn value_to_json(value: &Value) -> JsonValue {
     match value {
         Value::String(text) => JsonValue::String(text.to_string()),
-        Value::Bytes(bytes) => JsonValue::String(BASE64_STANDARD.encode(bytes)),
+        Value::Bytes(bytes) => JsonValue::String(String::from_utf8_lossy(bytes).into_owned()),
         Value::Boolean(bool_value) => JsonValue::Bool(*bool_value),
         Value::Integer(int_value) => JsonValue::Number((*int_value).into()),
         Value::Float(float_value) => json_f64(float_value.into_inner()),
         Value::Array(items) => JsonValue::Array(items.iter().map(value_to_json).collect()),
         Value::Object(entries) => {
+            if let Some(bytes) = as_tagged_bytes(entries) {
+                return JsonValue::String(BASE64_STANDARD.encode(&bytes));
+            }
             let mut object = JsonMap::new();
             for (key, item) in entries {
                 object.insert(key.to_string(), value_to_json(item));
@@ -328,16 +355,12 @@ fn format_f64(value: f64) -> String {
     }
 }
 
-fn metric_from_float(value: f64) -> Value {
-    NotNan::new(value).map_or(Value::Null, Value::Float)
-}
-
 #[allow(
     clippy::cast_precision_loss,
     reason = "Legacy span metrics are f64, and the Datadog traces sink drops other metric types."
 )]
 fn metric_from_int(value: i64) -> Value {
-    metric_from_float(value as f64)
+    float_value(value as f64)
 }
 
 fn owned_text(map: &ObjectMap, key: &str) -> Value {
@@ -359,18 +382,6 @@ fn span_id(span: &ObjectMap) -> u64 {
 
 fn parent_id(span: &ObjectMap) -> u64 {
     parse_u64_hex(&field_text(span, "parent_id"))
-}
-
-fn parse_u64_hex(text: &str) -> u64 {
-    u64::from_str_radix(text, 16).unwrap_or(0)
-}
-
-#[allow(
-    clippy::cast_possible_wrap,
-    reason = "Preserve the signed conversion used by the legacy trace shape."
-)]
-const fn u64_as_i64(value: u64) -> i64 {
-    value as i64
 }
 
 #[allow(
