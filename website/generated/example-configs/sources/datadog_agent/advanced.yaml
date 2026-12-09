@@ -13,3 +13,4 @@ sources:
     parse_ddtags: false
     split_metric_namespace: true
     store_api_key: true
+    traces_layout: legacy

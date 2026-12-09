@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use chrono::Utc;
+use datadog_proto::trace::events::native_to_legacy;
+use vector_lib::event::TraceLayout;
 use vrl::event_path;
 
 use super::{
@@ -185,6 +187,14 @@ impl Aggregator {
     /// Iterates over a trace's constituting spans and upon matching conditions it updates statistics (mostly using the top level span).
     pub(crate) fn handle_trace(&mut self, partition_key: &PartitionKey, trace: &TraceEvent) {
         // Based on https://github.com/DataDog/datadog-agent/blob/cfa750c7412faa98e87a015f8ee670e5828bbe7f/pkg/trace/stats/concentrator.go#L148-L184
+
+        let legacy;
+        let trace = if trace.metadata().trace_layout() == Some(TraceLayout::DatadogIdx) {
+            legacy = legacy_trace_for_stats(trace);
+            &legacy
+        } else {
+            trace
+        };
 
         let spans = match trace.get(event_path!("spans")) {
             Some(Value::Array(v)) => v.iter().filter_map(|s| s.as_object()).collect(),
@@ -412,6 +422,17 @@ fn metric_value_is_1(span: &ObjectMap, key: &str) -> bool {
     }
 }
 
+fn legacy_trace_for_stats(trace: &TraceEvent) -> TraceEvent {
+    let map = trace
+        .value()
+        .as_object()
+        .map(native_to_legacy)
+        .unwrap_or_default();
+    let mut legacy = TraceEvent::default();
+    *legacy.value_mut() = Value::Object(map);
+    legacy
+}
+
 /// Returns true if span is top-level.
 fn has_top_level(span: &ObjectMap) -> bool {
     // Based on: https://github.com/DataDog/datadog-agent/blob/cfa750c7412faa98e87a015f8ee670e5828bbe7f/pkg/trace/traceutil/span.go#L28-L31
@@ -436,5 +457,60 @@ fn is_partial_snapshot(span: &ObjectMap) -> bool {
     match get_metric_value_float(span, PARTIAL_VERSION_KEY) {
         Some(f) => f >= 0.0,
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vector_lib::event::TraceLayout;
+    use vrl::value;
+
+    use super::Aggregator;
+    use crate::{event::TraceEvent, sinks::datadog::traces::apm_stats::PartitionKey};
+
+    #[test]
+    fn native_events_contribute_apm_stats() {
+        let mut trace = TraceEvent::default();
+        trace
+            .metadata_mut()
+            .set_trace_layout(TraceLayout::DatadogIdx);
+        *trace.value_mut() = value!({
+            app_version: "1.2.3",
+            container_id: "box",
+            origin: "lambda",
+            trace_id: "0000000000000000000000000000002a",
+            spans: [{
+                service: "svc",
+                name: "op",
+                resource: "res",
+                "type": "web",
+                span_id: "0000000000000001",
+                parent_id: "0000000000000000",
+                duration: 10,
+                error: true,
+                attributes: { "_dd.measured": 1 },
+            }],
+        });
+
+        let key = PartitionKey {
+            api_key: None,
+            env: Some("prod".into()),
+            hostname: Some("host".into()),
+            agent_version: None,
+            target_tps: None,
+            error_tps: None,
+            idx: true,
+        };
+        let mut aggregator = Aggregator::new(Arc::from("key"));
+        aggregator.handle_trace(&key, &trace);
+        let payloads = aggregator.flush(true);
+        let stats = &payloads[0].stats[0].stats[0];
+        assert_eq!(stats.service, "svc");
+        assert_eq!(stats.name, "op");
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.duration, 10);
     }
 }
