@@ -1,11 +1,15 @@
 use std::{collections::HashMap, pin::Pin, sync::Arc};
 
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream};
 
 use crate::{
     config::OutputId,
-    event::{Event, EventArray, EventContainer, EventMutRef, into_event_stream},
+    event::{
+        Event, EventArray, EventContainer, EventMutRef, array::events_into_arrays,
+        into_event_stream,
+    },
     schema::Definition,
+    source_sender::chunk_size_events,
 };
 
 mod outputs;
@@ -252,7 +256,15 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
     ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
         // This is an awful lot of boxes
         let stream = stream.flat_map(into_event_stream).boxed();
-        Box::new(self.0).transform(stream).map(Into::into).boxed()
+        // The wrapped transform emits single events. Re-batch them so every downstream hop
+        // (fanout, buffer, utilization, metrics) pays its per-array cost once per batch instead
+        // of once per event. `ready_chunks` only takes events that are already available, so
+        // no event waits for a batch to fill.
+        Box::new(self.0)
+            .transform(stream)
+            .ready_chunks(chunk_size_events())
+            .flat_map(|events| stream::iter(events_into_arrays(events, None)))
+            .boxed()
     }
 }
 
@@ -457,5 +469,57 @@ mod test {
         buf.push(LogEvent::default().into());
         assert_eq!(buf.len(), 4);
         assert_eq!(buf.0.len(), 3);
+    }
+
+    struct IdentityTask;
+
+    impl TaskTransform<Event> for IdentityTask {
+        fn transform(
+            self: Box<Self>,
+            task: Pin<Box<dyn Stream<Item = Event> + Send>>,
+        ) -> Pin<Box<dyn Stream<Item = Event> + Send>> {
+            task
+        }
+    }
+
+    #[test]
+    fn event_task_batches_ready_events_in_order_without_waiting() {
+        use futures::{FutureExt, channel::mpsc};
+
+        let [first, second, third, fourth, alone] =
+            ["first", "second", "third", "fourth", "alone"].map(LogEvent::from);
+        let metric = Metric::new(
+            "counter",
+            MetricKind::Incremental,
+            MetricValue::Counter { value: 1.0 },
+        );
+        let (tx, rx) = mpsc::unbounded();
+        let mut output = Transform::event_task(IdentityTask)
+            .into_task()
+            .transform(rx.boxed());
+        let mut next = || output.next().now_or_never();
+
+        for array in [
+            EventArray::from(vec![first.clone(), second.clone()]),
+            EventArray::from(third.clone()),
+            EventArray::from(metric.clone()),
+            EventArray::from(fourth.clone()),
+        ] {
+            tx.unbounded_send(array).unwrap();
+        }
+        // Ready events are merged across input arrays, split by type, in order.
+        assert_eq!(
+            next(),
+            Some(Some(EventArray::from(vec![first, second, third])))
+        );
+        assert_eq!(next(), Some(Some(EventArray::from(metric))));
+        assert_eq!(next(), Some(Some(EventArray::from(fourth))));
+        assert_eq!(next(), None);
+
+        // An event that arrives alone is emitted at once, not held for a fuller batch.
+        tx.unbounded_send(EventArray::from(alone.clone())).unwrap();
+        assert_eq!(next(), Some(Some(EventArray::from(alone))));
+        drop(tx);
+        assert_eq!(next(), Some(None));
     }
 }
