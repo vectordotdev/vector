@@ -21,8 +21,8 @@ use crate::{
     },
 };
 
-const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
-const TRACE_ID_HIGH_TAG: &str = "_dd.p.tid";
+pub(super) const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
+pub(super) const TRACE_ID_HIGH_TAG: &str = "_dd.p.tid";
 
 /// One native trace event per chunk in `payload`.
 ///
@@ -296,12 +296,13 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
         .or_else(|| (!chunk.spans.is_empty()).then_some(0));
 
     let mut sampling_mechanism = 0_u32;
-    if let Some(value) = chunk.tags.get(SAMPLING_MECHANISM_TAG)
-        && let Some(mechanism) = parse_sampling_mechanism(value)
-        && mechanism != 0
-    {
-        sampling_mechanism = mechanism;
-        chunk.tags.remove(SAMPLING_MECHANISM_TAG);
+    if let Some(value) = chunk.tags.get(SAMPLING_MECHANISM_TAG) {
+        if let Some(mechanism) = parse_sampling_mechanism(value)
+            && mechanism != 0
+        {
+            sampling_mechanism = mechanism;
+            chunk.tags.remove(SAMPLING_MECHANISM_TAG);
+        }
     } else if let Some(index) = root_index {
         let root = &mut chunk.spans[index];
         if !root.metrics.contains_key(SAMPLING_MECHANISM_TAG)
@@ -317,11 +318,7 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
 
     let trace_low = root_index.map_or(0, |index| chunk.spans[index].trace_id);
     let trace_high = extract_trace_id_high(&mut chunk.spans, root_index);
-    let trace_id = format!(
-        "{}{}",
-        encode_u64_id_hex(trace_high),
-        encode_u64_id_hex(trace_low)
-    );
+    let trace_id = format_trace_id_hex(trace_high, trace_low);
 
     let spans = chunk
         .spans
@@ -390,6 +387,7 @@ fn take_trace_id_high(span: &mut trace::Span) -> Option<u64> {
     let high = span
         .meta
         .get(TRACE_ID_HIGH_TAG)
+        .filter(|value| !value.starts_with('+'))
         .and_then(|value| u64::from_str_radix(value, 16).ok())?;
     span.meta.remove(TRACE_ID_HIGH_TAG);
     Some(high)
@@ -484,11 +482,7 @@ fn decode_legacy_span(mut span: trace::Span) -> ObjectMap {
 }
 
 fn decode_legacy_link(link: trace::SpanLink) -> ObjectMap {
-    let trace_id = format!(
-        "{}{}",
-        encode_u64_id_hex(link.trace_id_high),
-        encode_u64_id_hex(link.trace_id)
-    );
+    let trace_id = format_trace_id_hex(link.trace_id_high, link.trace_id);
     ObjectMap::from([
         ("trace_id".into(), Value::from(trace_id)),
         (
@@ -654,9 +648,13 @@ pub(super) fn trace_halves(text: &str) -> (u64, u64) {
     split_trace_id(&trace_id_bytes(text))
 }
 
+fn format_trace_id_hex(high: u64, low: u64) -> String {
+    format!("{high:016x}{low:016x}")
+}
+
 fn trace_id_hex(bytes: &[u8]) -> String {
     let (high, low) = split_trace_id(bytes);
-    format!("{}{}", encode_u64_id_hex(high), encode_u64_id_hex(low))
+    format_trace_id_hex(high, low)
 }
 
 fn trace_id_bytes(text: &str) -> Vec<u8> {

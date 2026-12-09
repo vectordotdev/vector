@@ -509,7 +509,7 @@ fn sample_legacy_payload(high_id: u64) -> trace::TracerPayload {
 }
 
 #[test]
-fn legacy_tracer_payload_decodes_to_native_and_round_trips() {
+fn legacy_tracer_payload_decodes_to_native() {
     let high_id = u64::MAX - 5;
     let decoded = decode_legacy_tracer_payload(sample_legacy_payload(high_id));
     assert_eq!(decoded.len(), 1);
@@ -655,7 +655,8 @@ fn legacy_tracer_payload_edge_cases() {
                     meta: BTreeMap::from([
                         ("span.kind".into(), "custom".into()),
                         ("env".into(), "from-meta".into()),
-                        ("_dd.p.tid".into(), "not-hex".into()),
+                        ("_dd.p.tid".into(), "+1".into()),
+                        ("_dd.p.dm".into(), "-4".into()),
                     ]),
                     metrics: BTreeMap::from([("env".into(), 1.0)]),
                     ..Default::default()
@@ -698,7 +699,8 @@ fn legacy_tracer_payload_edge_cases() {
         &value!({
             "span.kind": "custom",
             env: 1.0,
-            "_dd.p.tid": "not-hex",
+            "_dd.p.tid": "+1",
+            "_dd.p.dm": "-4",
         })
     );
     let child = spans[1].as_object().unwrap();
