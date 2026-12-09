@@ -142,6 +142,13 @@ impl From<SocketListenAddr> for String {
     }
 }
 
+#[cfg(any(feature = "sources-utils-net-tcp", feature = "sources-utils-net-udp"))]
+pub(crate) fn shared_listenfd() -> &'static std::sync::Mutex<listenfd::ListenFd> {
+    static LISTENFD: std::sync::OnceLock<std::sync::Mutex<listenfd::ListenFd>> =
+        std::sync::OnceLock::new();
+    LISTENFD.get_or_init(|| std::sync::Mutex::new(listenfd::ListenFd::from_env()))
+}
+
 #[cfg(test)]
 mod test {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -185,5 +192,43 @@ mod test {
         // typo
         let test: Result<Config, serde_yaml::Error> = serde_yaml::from_str(r#"addr: "system""#);
         assert!(test.is_err());
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "sources-utils-net-tcp",
+        feature = "sources-utils-net-udp"
+    ))]
+    #[tokio::test]
+    async fn fixed_socket_binds_do_not_consume_systemd_env() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use vector_lib::tls::MaybeTlsSettings;
+
+        use super::{try_bind_tcp_listener, try_bind_udp_socket};
+
+        let pid = std::process::id().to_string();
+        // SAFETY: Only this test touches LISTEN_PID / LISTEN_FDS in this module.
+        unsafe {
+            std::env::set_var("LISTEN_PID", &pid);
+            std::env::set_var("LISTEN_FDS", "2");
+        }
+
+        let addr =
+            SocketListenAddr::SocketAddr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+        let tcp_res = try_bind_tcp_listener(addr, &MaybeTlsSettings::Raw(()), None, None).await;
+        let udp_res = try_bind_udp_socket(addr).await;
+
+        let listen_fds_after = std::env::var("LISTEN_FDS").ok();
+
+        // SAFETY: Restoring environment variables set by this test.
+        unsafe {
+            std::env::remove_var("LISTEN_PID");
+            std::env::remove_var("LISTEN_FDS");
+        }
+
+        assert!(tcp_res.is_ok(), "TCP bind failed: {tcp_res:?}");
+        assert!(udp_res.is_ok(), "UDP bind failed: {udp_res:?}");
+        assert_eq!(listen_fds_after.as_deref(), Some("2"));
     }
 }
