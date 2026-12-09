@@ -2,7 +2,7 @@
 name: Vector minor release
 about: Use this template for a new minor release.
 title: "Vector [version] release"
-labels: "domain: releasing"
+labels: "domain:releasing"
 ---
 
 # Prepare the release
@@ -17,7 +17,8 @@ export RELEASE_BRANCH="v${NEW_VECTOR_VERSION%.*}"
 - [ ] Cut a new release of [VRL](https://github.com/vectordotdev/vrl) if needed.
   - VRL release steps: https://github.com/vectordotdev/vrl/blob/main/release/README.md
 - [ ] Run the [Prepare release](https://github.com/vectordotdev/vector/actions/workflows/release_prepare.yml)
-      workflow from `master` with `version` set to the stable Vector version and `vrl_version` to the exact released VRL version.
+      workflow from `master`. Leave the version inputs empty for the next Vector minor release and
+      latest stable VRL tag, or supply overrides.
   - The workflow activates the `RELEASE_FREEZE_RULESET_ID` ruleset and grants `vectordotdev-bot` an **Always** bypass
     to some of `master`'s rulesets (`RELEASE_FREEZE_BOT_BYPASS`).
   - If preparation fails after activation, the freeze remains active. Retry, or run
@@ -47,7 +48,9 @@ The tag starts the release workflow; do not create the tag or release branch man
 - [ ] Confirm that the release changelog was published to https://vector.dev/releases/
   - Refer to the internal releasing doc to monitor the deployment.
 - [ ] Confirm that [Homebrew](https://github.com/vectordotdev/homebrew-brew) was released ([workflow](https://github.com/vectordotdev/homebrew-brew/actions/workflows/release.yml))
-- [ ] Release Linux packages. Refer to the internal releasing doc.
+- [ ] Confirm that the [Package Repositories workflow](https://github.com/vectordotdev/vector/actions/workflows/package-repositories.yml) finished successfully for this tag.
+  - Have another Vector team member approve the protected publishing and signing jobs.
+  - If the workflow did not start, dispatch it on `master` with the successful Release Suite run ID and release tag.
 
 - [ ] Wait for the Helm chart [Post Release](https://github.com/vectordotdev/helm-charts/actions/workflows/release-post.yml) to complete.
   - See [releasing Helm chart](https://github.com/vectordotdev/helm-charts/blob/develop/RELEASING.md).

@@ -34,7 +34,6 @@ pub struct DorisConfig {
     /// The endpoint must contain an HTTP scheme, and may specify a
     /// hostname or IP address and port.
     #[configurable(metadata(docs::examples = "http://127.0.0.1:8030"))]
-    #[configurable(metadata(docs::required = true))]
     pub endpoints: Vec<UriSerde>,
 
     /// The database that contains the table data will be inserted into.
@@ -97,7 +96,7 @@ pub struct DorisConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -234,7 +233,7 @@ impl ValidatedSink for DorisConfig {
         let commons = DorisCommon::parse_many(self)?;
         let common = &commons[0];
 
-        let client = HttpClient::new(common.tls_settings.clone(), &cx.proxy)?;
+        let client = HttpClient::new(common.tls_settings.clone().into(), &cx.proxy)?;
 
         let services_futures = commons
             .iter()
@@ -278,10 +277,10 @@ impl ValidatedSink for DorisConfig {
             .collect::<Vec<_>>();
 
         let service = request_settings.distributed_service(
-            DorisRetryLogic {},
+            &DorisRetryLogic {},
             services,
-            health_config,
-            DorisHealthLogic,
+            &health_config,
+            &DorisHealthLogic,
             1, // Buffer bound is hardcoded to 1 for sinks
         );
 

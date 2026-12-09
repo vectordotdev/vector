@@ -1,9 +1,10 @@
-//! The `vector` source. See [VectorConfig].
+//! The `vector` source. See [`VectorConfig`].
 use std::net::SocketAddr;
+use vector_lib::internal_event::{emit, register};
 
 use chrono::Utc;
 use futures::TryFutureExt;
-use tonic::{Request, Response, Status, transport::server::RoutesBuilder};
+use tonic::{Request, Response, Status, service::RoutesBuilder};
 use tonic_health::server::health_reporter;
 use tower::layer::util::Identity;
 use vector_lib::{
@@ -17,13 +18,9 @@ use vector_lib::{
 
 use crate::{
     SourceSender,
-    config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput,
-    },
+    config::{DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
     internal_events::{EventsReceived, GrpcEventDecodeError, StreamClosedError},
     proto::vector as proto,
-    serde::bool_or_struct,
     sources::{
         Source,
         util::{
@@ -62,7 +59,7 @@ impl proto::Service for Service {
             match Event::try_from(wrapper) {
                 Ok(event) => events.push(event),
                 Err(error) => {
-                    emit!(GrpcEventDecodeError { error: &error });
+                    emit(GrpcEventDecodeError { error: &error });
                     return Err(Status::invalid_argument(error.to_string()));
                 }
             }
@@ -84,7 +81,7 @@ impl proto::Service for Service {
 
         let count = events.len();
         let byte_size = events.estimated_json_encoded_size_of();
-        let events_received = register!(EventsReceived);
+        let events_received = register(EventsReceived);
         events_received.emit(CountByteSize(count, byte_size));
 
         let receiver = BatchNotifier::maybe_apply_to(self.acknowledgements, &mut events);
@@ -94,10 +91,10 @@ impl proto::Service for Service {
             .send_batch(events)
             .map_err(|error| {
                 let message = error.to_string();
-                emit!(StreamClosedError { count });
+                emit(StreamClosedError { count });
                 Status::unavailable(message)
             })
-            .and_then(|_| handle_batch_status(receiver))
+            .and_then(|()| handle_batch_status(receiver))
             .await?;
 
         Ok(Response::new(proto::PushEventsResponse {}))
@@ -145,9 +142,6 @@ pub struct VectorConfig {
     #[serde(default)]
     tls: Option<TlsEnableableConfig>,
 
-    #[serde(default, deserialize_with = "bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     #[serde(default)]
     keepalive: GrpcKeepaliveConfig,
 
@@ -159,6 +153,7 @@ pub struct VectorConfig {
 
 impl VectorConfig {
     /// Creates a `VectorConfig` with the given address.
+    #[must_use]
     pub fn from_address(addr: SocketAddr) -> Self {
         Self {
             address: addr,
@@ -173,8 +168,7 @@ impl Default for VectorConfig {
             version: None,
             address: "0.0.0.0:6000".parse().unwrap(),
             tls: None,
-            acknowledgements: Default::default(),
-            keepalive: Default::default(),
+            keepalive: GrpcKeepaliveConfig::default(),
             log_namespace: None,
         }
     }
@@ -191,7 +185,7 @@ impl GenerateConfig for VectorConfig {
 impl SourceConfig for VectorConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<Source> {
         let tls_settings = MaybeTlsSettings::from_config(self.tls.as_ref(), true)?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         // Create the custom Vector service (existing).
@@ -210,7 +204,7 @@ impl SourceConfig for VectorConfig {
         .max_decoding_message_size(max_decompressed_size_bytes());
 
         // Create the standard gRPC health service
-        let (mut health_reporter, health_service) = health_reporter();
+        let (health_reporter, health_service) = health_reporter();
 
         // Register the Vector service as serving in the health reporter
         health_reporter
@@ -234,6 +228,7 @@ impl SourceConfig for VectorConfig {
         )
         .map_err(|error| {
             error!(message = "Source future failed.", %error);
+            crate::sources::SourceError::from(error)
         });
 
         Ok(Box::pin(source))
@@ -310,6 +305,7 @@ mod test {
 
                 [keepalive]
                 max_connection_age_secs = 1
+                max_connection_age_grace_secs = 1
             "#
         );
         let source: VectorConfig = toml::from_str(&source_config).unwrap();
@@ -339,6 +335,124 @@ mod test {
         assert_eq!(read, 0);
     }
 
+    #[tokio::test]
+    async fn max_connection_age_grace_closes_open_stream() {
+        use tokio::time::{Duration, timeout};
+        use tonic::transport::Channel;
+        use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source: VectorConfig = toml::from_str(&format!(
+            "address = \"{addr}\"\n[keepalive]\nmax_connection_age_secs = 1\nmax_connection_age_grace_secs = 2"
+        ))
+        .unwrap();
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut watch = HealthClient::new(channel)
+            .watch(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(watch.message().await.unwrap().is_some());
+
+        // The GOAWAY at the age leaves the stream open; the grace then closes the connection.
+        assert!(
+            timeout(Duration::from_secs(2), watch.message())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_secs(3), watch.message())
+                .await
+                .expect("connection should close at age + grace")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn max_connection_age_sends_goaway_and_finishes_in_flight_request() {
+        use bytes::Bytes;
+        use tokio::{
+            net::TcpStream,
+            time::{Duration, sleep, timeout},
+        };
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source: VectorConfig = toml::from_str(&format!(
+            "address = \"{addr}\"\n[keepalive]\nmax_connection_age_secs = 1"
+        ))
+        .unwrap();
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (client, connection) = h2::client::handshake(tcp).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let mut client = client.ready().await.unwrap();
+
+        let request = || {
+            http::Request::post(format!("http://{addr}/vector.Vector/HealthCheck"))
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .body(())
+                .unwrap()
+        };
+        // Open the request but hold back its body until the connection has passed its max age.
+        let (response, mut request_body) = client.send_request(request(), false).unwrap();
+        sleep(Duration::from_millis(1500)).await;
+
+        let error = client
+            .send_request(request(), true)
+            .expect_err("server should refuse new streams after GOAWAY");
+        assert!(error.is_go_away() && error.is_remote(), "{error:?}");
+        assert_eq!(error.reason(), Some(h2::Reason::NO_ERROR));
+
+        // An empty `HealthCheckRequest` is a bare 5-byte gRPC message header.
+        request_body
+            .send_data(Bytes::from_static(&[0; 5]), true)
+            .unwrap();
+        let mut response_body = timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_body();
+        while let Some(chunk) = response_body.data().await {
+            let chunk = chunk.unwrap();
+            response_body
+                .flow_control()
+                .release_capacity(chunk.len())
+                .unwrap();
+        }
+        let trailers = response_body.trailers().await.unwrap().unwrap();
+        assert_eq!(trailers["grpc-status"], "0");
+
+        // With no streams left, the server closes the connection cleanly.
+        drop(client);
+        timeout(Duration::from_secs(2), connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
     fn output_schema_definition_vector_namespace() {
         let config = VectorConfig::default();
@@ -361,7 +475,7 @@ mod test {
                     None,
                 );
 
-        assert_eq!(definitions, Some(expected_definition))
+        assert_eq!(definitions, Some(expected_definition));
     }
 
     #[test]
@@ -380,7 +494,7 @@ mod test {
         .with_event_field(&owned_value_path!("source_type"), Kind::bytes(), None)
         .with_event_field(&owned_value_path!("timestamp"), Kind::timestamp(), None);
 
-        assert_eq!(definitions, Some(expected_definition))
+        assert_eq!(definitions, Some(expected_definition));
     }
 }
 
@@ -416,10 +530,10 @@ mod tests {
         // to ensure interoperability.
         let sink_config = match compression {
             Some(c) => indoc::formatdoc! {r#"
-                address: "{addr}"
+                address: "http://{addr}"
                 compression: "{c}"
             "#},
-            None => format!("address: \"{addr}\"\n"),
+            None => format!("address: \"http://{addr}\"\n"),
         };
         let sink: SinkConfig = serde_yaml::from_str(&sink_config).unwrap();
         let cx = SinkContext::default();
@@ -452,6 +566,62 @@ mod tests {
     #[tokio::test]
     async fn receive_zstd_compressed_message() {
         run_test(Some("zstd")).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_deeply_nested_protobuf() {
+        use vector_lib::event::proto::{
+            EventWrapper, Log, Value, ValueArray, ValueMap, event_wrapper, value,
+        };
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source: VectorConfig = serde_yaml::from_str(&format!("address: \"{addr}\"\n")).unwrap();
+        let (tx, rx) = SourceSender::new_test();
+        let server = tokio::spawn(
+            source
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .unwrap(),
+        );
+        test_util::wait_for_tcp(addr).await;
+        let mut client = proto::Client::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+
+        let request = |depth| {
+            let mut nested = Value {
+                kind: Some(value::Kind::Integer(1)),
+            };
+            for _ in 0..depth {
+                nested = Value {
+                    kind: Some(value::Kind::Array(ValueArray {
+                        items: vec![nested],
+                    })),
+                };
+            }
+            proto::PushEventsRequest {
+                events: vec![EventWrapper {
+                    event: Some(event_wrapper::Event::Log(Log {
+                        value: Some(Value {
+                            kind: Some(value::Kind::Map(ValueMap {
+                                fields: [("nested".to_owned(), nested)].into(),
+                            })),
+                        }),
+                        ..Default::default()
+                    })),
+                }],
+            }
+        };
+
+        // Each array adds two Protobuf message levels. This exceeds Prost's depth
+        // budget while remaining well below the request-size limit.
+        let error = client.push_events(request(64)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(error.message().contains("recursion limit reached"));
+
+        client.push_events(request(1)).await.unwrap();
+        assert_eq!(test_util::collect_ready(rx).len(), 1);
+        server.abort();
     }
 
     #[tokio::test]
@@ -492,80 +662,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_connection_age_allows_client_reconnect() {
-        use tokio::time::{Duration, sleep};
-        use tonic::transport::Channel;
-
-        use crate::sources::util::grpc::test_support::{
-            max_connection_age_connection_observations,
-            reset_max_connection_age_connection_observations,
-        };
-
-        let (_guard, addr) = test_util::addr::next_addr();
-
-        let config = format!(
-            r#"
-                address = "{addr}"
-
-                [keepalive]
-                max_connection_age_secs = 1
-            "#
-        );
-        let source: VectorConfig = toml::from_str(&config).unwrap();
-
-        reset_max_connection_age_connection_observations();
-
-        let (tx, _rx) = SourceSender::new_test();
-        let server = source
-            .build(SourceContext::new_test(tx, None))
-            .await
-            .unwrap();
-        tokio::spawn(server);
-        test_util::wait_for_tcp(addr).await;
-
-        let endpoint = format!("http://{addr}");
-        let channel = Channel::from_shared(endpoint)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        let mut client = proto::Client::new(channel);
-
-        let response = client
-            .health_check(proto::HealthCheckRequest {})
-            .await
-            .unwrap();
-        assert_eq!(
-            response.into_inner().status,
-            proto::ServingStatus::Serving as i32
-        );
-        let observations_before_expiry = max_connection_age_connection_observations();
-        assert!(!observations_before_expiry.is_empty());
-
-        sleep(Duration::from_millis(1500)).await;
-
-        let response = client
-            .health_check(proto::HealthCheckRequest {})
-            .await
-            .unwrap();
-        assert_eq!(
-            response.into_inner().status,
-            proto::ServingStatus::Serving as i32
-        );
-        let observations = max_connection_age_connection_observations();
-        assert!(
-            observations.len() > observations_before_expiry.len(),
-            "expected second RPC to reconnect after max connection age elapsed, got observations: {observations:?}",
-        );
-        assert!(observations.iter().any(|peer_addr| {
-            !observations_before_expiry
-                .iter()
-                .any(|observed| observed == peer_addr)
-        }));
-    }
-
-    #[tokio::test]
     async fn standard_grpc_health_check_works() {
+        use tonic_health::pb::health_check_response::ServingStatus;
+
         use tonic::transport::Channel;
         use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 
@@ -600,7 +699,6 @@ mod tests {
             .await
             .unwrap();
 
-        use tonic_health::pb::health_check_response::ServingStatus;
         assert_eq!(response.into_inner().status, ServingStatus::Serving as i32);
 
         // Check the named Vector service health
@@ -612,5 +710,47 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.into_inner().status, ServingStatus::Serving as i32);
+    }
+
+    #[tokio::test]
+    async fn sink_reconnects_after_source_max_connection_age() {
+        use futures::StreamExt;
+        use tokio::time::{Duration, sleep};
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source: VectorConfig = toml::from_str(&format!(
+            "address = \"{addr}\"\n[keepalive]\nmax_connection_age_secs = 1"
+        ))
+        .unwrap();
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        // Retries are disabled, so the second batch must succeed on a new connection.
+        let sink: SinkConfig = toml::from_str(&format!(
+            "address = \"http://{addr}\"\nbatch.timeout_secs = 0.1\nrequest.retry_attempts = 0"
+        ))
+        .unwrap();
+        let (sink, _) = sink.build(SinkContext::default()).await.unwrap();
+
+        let (first_batch, first_receiver) = BatchNotifier::new_with_receiver();
+        let (_, first_stream) = test_util::random_events_with_stream(16, 5, Some(first_batch));
+        let (second_batch, second_receiver) = BatchNotifier::new_with_receiver();
+        let (_, second_stream) = test_util::random_events_with_stream(16, 5, Some(second_batch));
+        let wait_for_max_age = futures::stream::once(async move {
+            assert_eq!(first_receiver.await, BatchStatus::Delivered);
+            sleep(Duration::from_millis(1500)).await;
+        })
+        .filter_map(|()| std::future::ready(None));
+
+        sink.run(first_stream.chain(wait_for_max_age).chain(second_stream))
+            .await
+            .unwrap();
+
+        assert_eq!(second_receiver.await, BatchStatus::Delivered);
     }
 }

@@ -88,7 +88,7 @@ generated: components: sinks: webhdfs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "http://127.0.0.1:9870/"
+			default:  "http://127.0.0.1:9870/"
 			examples: ["http://127.0.0.1:9870"]
 		}
 	}
@@ -112,6 +112,11 @@ generated: components: sinks: webhdfs: configuration: {
 			default: ""
 			syntax:  "template"
 		}
+	}
+	request: {
+		description: "Settings for outbound requests, including timeouts and retries."
+		required:    false
+		type:        _schemaDefinitions["vector::sinks::util::service::TowerRequestConfig"]
 	}
 	root: {
 		description: """

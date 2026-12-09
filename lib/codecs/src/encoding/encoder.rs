@@ -1,4 +1,4 @@
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio_util::codec::Encoder as _;
 use vector_common::internal_event::emit;
 use vector_core::event::Event;
@@ -68,11 +68,15 @@ impl BatchEncoder {
     }
 
     /// Encode a batch of events into a `BatchOutput`.
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(
-        clippy::missing_errors_doc,
-        reason = "The codec API error documentation needs a separate audit."
-    )]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the serializer is Parquet, which only supports the
+    /// `tokio_util::codec::Encoder` interface. For Arrow, returns
+    /// `Error::SchemaConstraintViolation` if a non-nullable top-level schema field is missing or
+    /// null in a log event, and `Error::SerializingError` if `events` contains no log events, a log
+    /// event cannot be serialized to JSON, or the values cannot be decoded into the schema
+    /// (including null values in non-nullable nested fields).
     pub fn encode_batch(&self, events: &[Event]) -> Result<BatchOutput, Error> {
         match &self.serializer {
             BatchSerializer::Arrow(serializer) => {
@@ -167,11 +171,10 @@ where
     Framer: Clone,
 {
     /// Serialize the event without applying framing.
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(
-        clippy::missing_errors_doc,
-        reason = "The codec API error documentation needs a separate audit."
-    )]
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::SerializingError` if the serializer fails to encode the event.
     pub fn serialize(&mut self, event: Event, buffer: &mut BytesMut) -> Result<(), Error> {
         let len = buffer.len();
         let mut payload = buffer.split_off(len);
@@ -185,10 +188,39 @@ where
 
     /// Serialize the event without applying framing, at the start of the provided buffer.
     fn serialize_at_start(&mut self, event: Event, buffer: &mut BytesMut) -> Result<(), Error> {
-        self.serializer.encode(event, buffer).map_err(|error| {
-            emit(EncoderSerializeError { error: &error });
-            Error::SerializingError(error)
-        })
+        self.serializer
+            .encode(event, buffer)
+            .map_err(report_serialization_error)
+    }
+}
+
+fn report_serialization_error(error: vector_common::Error) -> Error {
+    emit(EncoderSerializeError { error: &error });
+    Error::SerializingError(error)
+}
+
+impl<Framer> Encoder<Framer>
+where
+    Framer: Clone,
+    Self: tokio_util::codec::Encoder<Event, Error = Error>,
+{
+    /// Encode one event into owned bytes, applying the configured framing if any.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or framing fails.
+    pub fn encode_to_bytes(&mut self, event: Event) -> Result<Bytes, Error> {
+        let mut buffer = BytesMut::new();
+        self.encode_into(event, &mut buffer)?;
+        Ok(buffer.freeze())
+    }
+
+    /// Append one encoded event to the buffer, applying the configured framing if any.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or framing fails. On error, the buffer retains its
+    /// original contents.
+    pub fn encode_into(&mut self, event: Event, buffer: &mut BytesMut) -> Result<(), Error> {
+        self.encode(event, buffer)
     }
 }
 
@@ -199,6 +231,34 @@ impl Encoder<Framer> {
     #[must_use]
     pub const fn new(framer: Framer, serializer: Serializer) -> Self {
         Self { framer, serializer }
+    }
+
+    /// Encode all events into one payload. Unframed OTLP encoding groups adjacent native logs.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or framing fails and leaves the buffer unchanged.
+    pub fn encode_batch_into(
+        &mut self,
+        events: impl IntoIterator<Item = Event>,
+        buffer: &mut BytesMut,
+    ) -> Result<(), Error> {
+        let mut payload = buffer.split_off(buffer.len());
+        #[cfg(feature = "opentelemetry")]
+        if let (Framer::Bytes(_), Serializer::Otlp(serializer)) =
+            (&self.framer, &mut self.serializer)
+        {
+            serializer
+                .encode_batch(events, &mut payload)
+                .map_err(report_serialization_error)?;
+            buffer.unsplit(payload);
+            return Ok(());
+        }
+
+        for event in events {
+            self.encode_into(event, &mut payload)?;
+        }
+        buffer.unsplit(payload);
+        Ok(())
     }
 
     /// Get the framer.
@@ -320,14 +380,7 @@ impl tokio_util::codec::Encoder<Event> for Encoder<()> {
     type Error = Error;
 
     fn encode(&mut self, event: Event, buffer: &mut BytesMut) -> Result<(), Self::Error> {
-        let len = buffer.len();
-        let mut payload = buffer.split_off(len);
-
-        self.serialize_at_start(event, &mut payload)?;
-
-        buffer.unsplit(payload);
-
-        Ok(())
+        self.serialize(event, buffer)
     }
 }
 
@@ -393,6 +446,40 @@ mod tests {
             self.1 += 1;
             result
         }
+    }
+
+    #[test]
+    fn test_encode_to_bytes_uses_configured_framing() {
+        let event = Event::Log(LogEvent::from("foo"));
+        let framed = Encoder::<Framer>::default()
+            .encode_to_bytes(event.clone())
+            .unwrap();
+        let unframed = Encoder::<()>::default().encode_to_bytes(event).unwrap();
+
+        assert_eq!(framed.as_ref(), b"foo\n");
+        assert_eq!(unframed.as_ref(), b"foo");
+    }
+
+    #[test]
+    fn test_encode_into_preserves_existing_bytes_on_framing_error() {
+        let mut encoder = Encoder::<Framer>::new(
+            Framer::Boxed(Box::new(ErrorNthEncoder::new(ParenEncoder::new(), 1))),
+            crate::encoding::TextSerializerConfig::default()
+                .build()
+                .into(),
+        );
+        let mut buffer = BytesMut::from("prefix");
+
+        encoder
+            .encode_into(Event::Log(LogEvent::from("foo")), &mut buffer)
+            .unwrap();
+        assert_eq!(buffer.as_ref(), b"prefix(foo)");
+
+        let error = encoder
+            .encode_into(Event::Log(LogEvent::from("bar")), &mut buffer)
+            .unwrap_err();
+        assert!(matches!(error, Error::FramingError(_)));
+        assert_eq!(buffer.as_ref(), b"prefix(foo)");
     }
 
     #[tokio::test]

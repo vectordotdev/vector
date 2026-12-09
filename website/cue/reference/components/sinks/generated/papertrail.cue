@@ -35,9 +35,9 @@ generated: components: sinks: papertrail: configuration: {
 		description: "The value to use as the `process` in Papertrail."
 		required:    false
 		type: string: {
-			default: "vector"
+			default:  "vector"
 			examples: ["{{ process }}", "my-process"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	send_buffer_bytes: {

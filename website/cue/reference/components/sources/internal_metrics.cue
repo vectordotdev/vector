@@ -9,11 +9,11 @@ components: sources: internal_metrics: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -27,7 +27,7 @@ components: sources: internal_metrics: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -42,12 +42,12 @@ components: sources: internal_metrics: {
 			pid: {
 				description: "The process ID of the Vector instance."
 				required:    false
-				examples: ["4232"]
+				examples:    ["4232"]
 			}
 			host: {
 				description: "The hostname of the system Vector is running on."
 				required:    false
-				examples: [_values.local_host]
+				examples:    [_values.local_host]
 			}
 		}
 
@@ -125,10 +125,12 @@ components: sources: internal_metrics: {
 			tags:              _internal_metrics_tags
 		}
 		connection_send_errors_total: {
-			description:       "The total number of errors sending data via the connection."
-			type:              "counter"
-			default_namespace: "vector"
-			tags:              _internal_metrics_tags
+			description:        "The total number of errors sending data via the connection."
+			type:               "counter"
+			default_namespace:  "vector"
+			tags:               _internal_metrics_tags
+			deprecated:         true
+			deprecated_message: "This metric has been deprecated in favor of [`component_errors_total`](#component_errors_total)."
 		}
 		connection_shutdown_total: {
 			description:       "The total number of times the connection has been shut down."
@@ -158,7 +160,20 @@ components: sources: internal_metrics: {
 			description:       "The total number of times the Vector instance has been stopped."
 			type:              "counter"
 			default_namespace: "vector"
-			tags:              _internal_metrics_tags
+			tags: _internal_metrics_tags & {
+				reason: {
+					description: "The reason for the shutdown, or `none` if no error triggered it."
+					required:    true
+					enum: {
+						"none":                     "No error triggered the shutdown, such as after a shutdown signal or after all sources finish."
+						"api_failed":               "The API failed to start."
+						"reload_failed_to_restore": "A reload failed, and Vector couldn't restore the previous configuration."
+						"source_aborted":           "A source task stopped unexpectedly during execution."
+						"transform_aborted":        "A transform task stopped unexpectedly during execution."
+						"sink_aborted":             "A sink task stopped unexpectedly during execution."
+					}
+				}
+			}
 		}
 
 		// Metrics emitted by one or more components
@@ -410,7 +425,7 @@ components: sources: internal_metrics: {
 			tags:              _buffer_tags
 		}
 		component_cpu_usage_ns_total: {
-			description:       "The CPU time consumed by a component in nanoseconds. Available for transforms only. Emitted only on Linux, macOS, and Windows."
+			description:       "The CPU time consumed by a component in nanoseconds. Available for transforms and sinks. Emitted only on Linux, macOS, and Windows. On Windows, the value is a rough estimate because thread CPU time is updated only at the scheduler clock tick. CPU spent on threads that third-party libraries manage on their own is not counted, notably librdkafka threads in the `kafka` sink; see the `measure_cpu_usage` option of each component for details."
 			type:              "counter"
 			default_namespace: "vector"
 			tags:              _component_tags
@@ -581,31 +596,25 @@ components: sources: internal_metrics: {
 			description:       "The total number of events emitted by this component."
 			type:              "counter"
 			default_namespace: "vector"
-			tags: _component_tags & {output: _output}
+			tags:              _component_tags & {output: _output}
 		}
 		component_sent_event_bytes_total: {
 			description:       "The total number of event bytes emitted by this component."
 			type:              "counter"
 			default_namespace: "vector"
-			tags: _component_tags & {output: _output}
+			tags:              _component_tags & {output: _output}
 		}
 		datadog_logs_reserved_attribute_conflicts_total: {
 			description:       "The total number of conflicts encountered when relocating fields with semantic meaning to a Datadog reserved attribute."
 			type:              "counter"
 			default_namespace: "vector"
-			tags: _component_tags & {meaning: _meaning}
+			tags:              _component_tags & {meaning: _meaning}
 		}
 		internal_metrics_cardinality: {
 			description:       "The total number of metrics emitted from the internal metrics registry."
 			type:              "gauge"
 			default_namespace: "vector"
-			tags: {}
-		}
-		internal_metrics_cardinality_total: {
-			description:       "The total number of metrics emitted from the internal metrics registry. This metric is deprecated in favor of `internal_metrics_cardinality`."
-			type:              "counter"
-			default_namespace: "vector"
-			tags:              internal_metrics_cardinality.tags
+			tags:              {}
 		}
 		kafka_queue_messages: {
 			description:       "Current number of messages in producer queues."
@@ -878,10 +887,12 @@ components: sources: internal_metrics: {
 			tags:              _internal_metrics_tags
 		}
 		metadata_refresh_failed_total: {
-			description:       "The total number of failed efforts to refresh AWS EC2 metadata."
-			type:              "counter"
-			default_namespace: "vector"
-			tags:              _component_tags
+			description:        "The total number of failed efforts to refresh AWS EC2 metadata."
+			type:               "counter"
+			default_namespace:  "vector"
+			tags:               _component_tags
+			deprecated:         true
+			deprecated_message: "This metric has been deprecated in favor of [`component_errors_total`](#component_errors_total)."
 		}
 		metadata_refresh_successful_total: {
 			description:       "The total number of AWS EC2 metadata refreshes."
@@ -894,6 +905,12 @@ components: sources: internal_metrics: {
 			type:              "gauge"
 			default_namespace: "vector"
 			tags:              _internal_metrics_tags
+		}
+		prometheus_kubernetes_service_discovery_targets_discovered: {
+			description:       "The number of scrape targets that the `prometheus_scrape` source currently discovers from Kubernetes Pods."
+			type:              "gauge"
+			default_namespace: "vector"
+			tags:              _component_tags
 		}
 		source_lag_time_seconds: {
 			description:       "The difference between the timestamp recorded in each event and the time when it was ingested, expressed as fractional seconds."
@@ -912,26 +929,6 @@ components: sources: internal_metrics: {
 			type:              "histogram"
 			default_namespace: "vector"
 			tags:              _component_tags
-		}
-		source_buffer_max_byte_size: {
-			description:       "The maximum number of bytes the source buffer can hold. The outputs of the source send data to this buffer."
-			type:              "gauge"
-			default_namespace: "vector"
-			tags: _component_tags & {
-				output: _output
-			}
-			deprecated:         true
-			deprecated_message: "This metric has been deprecated in favor of [`source_buffer_max_size_bytes`](#source_buffer_max_size_bytes)."
-		}
-		source_buffer_max_event_size: {
-			description:       "The maximum number of events the source buffer can hold. The outputs of the source send data to this buffer."
-			type:              "gauge"
-			default_namespace: "vector"
-			tags: _component_tags & {
-				output: _output
-			}
-			deprecated:         true
-			deprecated_message: "This metric has been deprecated in favor of [`source_buffer_max_size_events`](#source_buffer_max_size_events)."
 		}
 		source_buffer_max_size_bytes: {
 			description:       "The maximum number of bytes the source buffer can hold. The outputs of the source send data to this buffer."
@@ -1078,22 +1075,6 @@ components: sources: internal_metrics: {
 					required: false
 				}
 			}
-		}
-		transform_buffer_max_byte_size: {
-			description:        "The maximum number of bytes the buffer that feeds into a transform can hold."
-			type:               "gauge"
-			default_namespace:  "vector"
-			tags:               _component_tags
-			deprecated:         true
-			deprecated_message: "This metric has been deprecated in favor of [`transform_buffer_max_size_bytes`](#transform_buffer_max_size_bytes)."
-		}
-		transform_buffer_max_event_size: {
-			description:        "The maximum number of events the buffer that feeds into a transform can hold."
-			type:               "gauge"
-			default_namespace:  "vector"
-			tags:               _component_tags
-			deprecated:         true
-			deprecated_message: "This metric has been deprecated in favor of [`transform_buffer_max_size_events`](#transform_buffer_max_size_events)."
 		}
 		transform_buffer_max_size_bytes: {
 			description:       "The maximum number of bytes the buffer that feeds into a transform can hold."
@@ -1250,12 +1231,12 @@ components: sources: internal_metrics: {
 		_component_id: {
 			description: "The Vector component ID."
 			required:    true
-			examples: ["my_source", "my_sink"]
+			examples:    ["my_source", "my_sink"]
 		}
 		_component_type: {
 			description: "The Vector component type."
 			required:    true
-			examples: ["file", "http", "honeycomb", "splunk_hec"]
+			examples:    ["file", "http", "honeycomb", "splunk_hec"]
 		}
 		_buffer_tags: _component_tags & {
 			buffer_id: _buffer_id
@@ -1283,7 +1264,7 @@ components: sources: internal_metrics: {
 		_endpoint: {
 			description: "The absolute path of originating file."
 			required:    true
-			examples: ["http://localhost:8080/server-status?auto"]
+			examples:    ["http://localhost:8080/server-status?auto"]
 		}
 		_error_type: {
 			description: "The type of the error"
@@ -1334,7 +1315,7 @@ components: sources: internal_metrics: {
 		_host: {
 			description: "The hostname of the originating system."
 			required:    true
-			examples: [_values.local_host]
+			examples:    [_values.local_host]
 		}
 		_meaning: {
 			description: "The semantic meaning."

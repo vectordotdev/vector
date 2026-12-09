@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: kafka: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	auto_offset_reset: {
 		description: """
 			If offsets for consumer group do not exist, set them using this strategy.
@@ -26,7 +9,7 @@ generated: components: sources: kafka: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "largest"
+			default:  "largest"
 			examples: ["smallest", "earliest", "beginning", "largest", "latest", "end", "error"]
 		}
 	}
@@ -46,9 +29,9 @@ generated: components: sources: kafka: configuration: {
 		description: "The frequency that the consumer offsets are committed (written) to offset storage."
 		required:    false
 		type: uint: {
-			default: 5000
+			default:  5000
 			examples: [5000, 10000]
-			unit: "milliseconds"
+			unit:     "milliseconds"
 		}
 	}
 	decoding: {
@@ -57,7 +40,7 @@ generated: components: sources: kafka: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::2c0db0ef1f05c78303bd4391"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
 	}
 	decompression: {
 		description: """
@@ -123,9 +106,9 @@ generated: components: sources: kafka: configuration: {
 		description: "Maximum time the broker may wait to fill the response."
 		required:    false
 		type: uint: {
-			default: 100
+			default:  100
 			examples: [50, 100]
-			unit: "milliseconds"
+			unit:     "milliseconds"
 		}
 	}
 	framing: {
@@ -154,7 +137,7 @@ generated: components: sources: kafka: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "headers"
+			default:  "headers"
 			examples: ["headers"]
 		}
 	}
@@ -168,7 +151,7 @@ generated: components: sources: kafka: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "message_key"
+			default:  "message_key"
 			examples: ["message_key"]
 		}
 	}
@@ -193,7 +176,7 @@ generated: components: sources: kafka: configuration: {
 		}
 	}
 	metrics: {
-		description: "Metrics (beta) configuration."
+		description: "Metrics configuration."
 		required:    false
 		type: object: options: topic_lag_metric: {
 			description: "Expose topic lag metrics for all topics and partitions. Metric names are `kafka_consumer_lag`."
@@ -227,7 +210,7 @@ generated: components: sources: kafka: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "partition"
+			default:  "partition"
 			examples: ["partition"]
 		}
 	}
@@ -240,18 +223,18 @@ generated: components: sources: kafka: configuration: {
 		description: "The Kafka session timeout."
 		required:    false
 		type: uint: {
-			default: 10000
+			default:  10000
 			examples: [5000, 10000]
-			unit: "milliseconds"
+			unit:     "milliseconds"
 		}
 	}
 	socket_timeout_ms: {
 		description: "Timeout for network requests."
 		required:    false
 		type: uint: {
-			default: 60000
+			default:  60000
 			examples: [30000, 60000]
-			unit: "milliseconds"
+			unit:     "milliseconds"
 		}
 	}
 	tls: {

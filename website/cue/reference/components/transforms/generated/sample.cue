@@ -19,8 +19,11 @@ generated: components: transforms: sample: configuration: {
 		required: false
 		type: string: {
 			examples: ["{{ service }}", "{{ hostname }}-{{ service }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
+		warnings: [
+			"Prefer grouping by fields with a small, stable set of values, such as `service` or `host`. When the template interpolates event content (for example `{{ message }}` or `{{ request_id }}`), every distinct rendered value creates a new group: exceeding `max_state_bytes` then evicts the least recently used groups' sampling state."
+		]
 	}
 	internal_metrics: {
 		description: "Configuration of internal metrics for the Sample transform."
@@ -59,6 +62,21 @@ generated: components: transforms: sample: configuration: {
 		required: false
 		type: string: examples: ["message"]
 	}
+	max_state_bytes: {
+		description: """
+			The maximum number of bytes of per-group sampling state that is retained.
+
+			Each group is counted by the size of its rendered `group_by` value plus a fixed per-group
+			overhead for its sampling state and cache bookkeeping. When this limit is reached, the least
+			recently used groups' state is evicted. A group whose state alone exceeds this limit is
+			sampled but not retained.
+			"""
+		required: false
+		type: uint: {
+			default: 134217728
+			unit:    "bytes"
+		}
+	}
 	rate: {
 		description: """
 			The rate at which events are forwarded, expressed as `1/N`.
@@ -69,8 +87,8 @@ generated: components: transforms: sample: configuration: {
 
 			Exactly one of `rate` or `ratio` must be set.
 			"""
-		required: false
-		required_one_of: ["rate", "ratio"]
+		required:              false
+		required_one_of:       ["rate", "ratio"]
 		required_one_of_group: "sampling_strategy"
 		type: uint: {}
 	}
@@ -96,8 +114,8 @@ generated: components: transforms: sample: configuration: {
 
 			Exactly one of `rate` or `ratio` must be set.
 			"""
-		required: false
-		required_one_of: ["rate", "ratio"]
+		required:              false
+		required_one_of:       ["rate", "ratio"]
 		required_one_of_group: "sampling_strategy"
 		type: float: examples: [
 			0.13
@@ -119,7 +137,7 @@ generated: components: transforms: sample: configuration: {
 		description: "The event key in which the sample rate is stored. If set to an empty string, the sample rate will not be added to the event."
 		required:    false
 		type: string: {
-			default: "sample_rate"
+			default:  "sample_rate"
 			examples: ["sample_rate"]
 		}
 	}

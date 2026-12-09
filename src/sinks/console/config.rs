@@ -51,7 +51,7 @@ pub struct ConsoleSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -102,12 +102,12 @@ impl ValidatedSink for ConsoleSinkConfig {
         let encoder = Encoder::<Framer>::new(framer, serializer);
 
         let sink: VectorSink = match self.target {
-            Target::Stdout => VectorSink::from_event_streamsink(WriterSink {
+            Target::Stdout => VectorSink::from_detailed_event_streamsink(WriterSink {
                 output: io::stdout(),
                 transformer,
                 encoder,
             }),
-            Target::Stderr => VectorSink::from_event_streamsink(WriterSink {
+            Target::Stderr => VectorSink::from_detailed_event_streamsink(WriterSink {
                 output: io::stderr(),
                 transformer,
                 encoder,
