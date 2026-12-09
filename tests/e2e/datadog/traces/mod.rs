@@ -1285,21 +1285,33 @@ mod tests {
         }
 
         // Sink-owned `_dd.p.dm` in `metrics` and `meta_struct` is stripped on target and
-        // preserved by the gap.
-        let mut with_other_maps = dm_record(Some("-4"), None);
+        // preserved by the gap, without `collision-meta-kept` clobbering the canonical value.
+        let mut with_other_maps = dm_record(Some("-3"), Some("-4"));
         let span = &mut with_other_maps.tracer_payloads[0].chunks[0].spans[0];
         span.metrics.insert("_dd.p.dm".into(), 4.0);
         span.meta_struct.insert("_dd.p.dm".into(), vec![1, 2, 3]);
-        let with_gap_span =
-            &expected_mapping(with_other_maps.clone(), None).tracer_payloads[0].chunks[0].spans[0];
+        let with_gap = expected_mapping(with_other_maps.clone(), None);
+        assert_eq!(dm_values(&with_gap), (Some("-3"), Some("-4")));
+        let with_gap_span = &with_gap.tracer_payloads[0].chunks[0].spans[0];
         assert_eq!(with_gap_span.metrics.get("_dd.p.dm"), Some(&4.0));
         assert_eq!(
             with_gap_span.meta_struct.get("_dd.p.dm").map(Vec::as_slice),
             Some([1, 2, 3].as_slice())
         );
-        let target_span =
-            &expected_mapping(with_other_maps, Some(GAP)).tracer_payloads[0].chunks[0].spans[0];
+        let target = expected_mapping(with_other_maps, Some(GAP));
+        assert_eq!(dm_values(&target), (Some("-3"), Some("-3")));
+        let target_span = &target.tracer_payloads[0].chunks[0].spans[0];
         assert!(!target_span.metrics.contains_key("_dd.p.dm"));
         assert!(!target_span.meta_struct.contains_key("_dd.p.dm"));
+
+        // Unparseable `_dd.p.dm` colliding with `metrics` also stays dropped on target.
+        let mut bad_collision = dm_record(None, Some("bad"));
+        bad_collision.tracer_payloads[0].chunks[0].spans[0]
+            .metrics
+            .insert("_dd.p.dm".into(), 4.0);
+        assert_eq!(
+            dm_values(&expected_mapping(bad_collision, Some(GAP))),
+            (None, None)
+        );
     }
 }

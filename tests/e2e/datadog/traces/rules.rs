@@ -189,7 +189,7 @@ pub(super) const RULES: &[Rule] = &[
             let original_span = &original.tracer_payloads[0].chunks[0].spans[0];
             let span = &mut record.tracer_payloads[0].chunks[0].spans[0];
             for (key, value) in &original_span.meta {
-                if original_span.metrics.contains_key(key) {
+                if span.metrics.contains_key(key) {
                     span.meta.insert(key.clone(), value.clone());
                 }
             }
