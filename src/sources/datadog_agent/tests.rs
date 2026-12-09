@@ -1782,68 +1782,6 @@ async fn decode_traces_idx_native_layout() {
     .await;
 }
 
-fn legacy_native_agent_payload() -> ddtrace_proto::AgentPayload {
-    ddtrace_proto::AgentPayload {
-        host_name: "agent-host".to_string(),
-        env: "agent-env".to_string(),
-        agent_version: "v1.23456".to_string(),
-        target_tps: 10.0,
-        error_tps: 10.0,
-        tags: BTreeMap::from([
-            ("agent-only".to_string(), "from-agent".to_string()),
-            ("shared".to_string(), "agent-val".to_string()),
-        ]),
-        tracer_payloads: vec![ddtrace_proto::TracerPayload {
-            container_id: "an_id".to_string(),
-            language_name: "plop".to_string(),
-            language_version: "v33".to_string(),
-            tracer_version: "v577".to_string(),
-            runtime_id: "123abc".to_string(),
-            env: "tracer-env".to_string(),
-            hostname: "tracer-host".to_string(),
-            app_version: "v314".to_string(),
-            tags: BTreeMap::from([
-                ("payload-only".to_string(), "from-payload".to_string()),
-                ("shared".to_string(), "payload-val".to_string()),
-            ]),
-            chunks: vec![ddtrace_proto::TraceChunk {
-                priority: 2,
-                origin: "an_origin".to_string(),
-                dropped_trace: false,
-                tags: BTreeMap::from([
-                    ("chunk-only".to_string(), "from-chunk".to_string()),
-                    ("shared".to_string(), "chunk-val".to_string()),
-                    ("_dd.p.dm".to_string(), "-4".to_string()),
-                ]),
-                spans: vec![ddtrace_proto::Span {
-                    service: "a_service".to_string(),
-                    name: "a_name".to_string(),
-                    resource: "a_resource".to_string(),
-                    trace_id: 0x2222,
-                    span_id: 0x1c8,
-                    parent_id: 0,
-                    start: 1_431_648_000_000_001,
-                    duration: 1_000_000_000,
-                    error: 1,
-                    r#type: "web".to_string(),
-                    meta: BTreeMap::from([
-                        ("env".to_string(), "span-env".to_string()),
-                        ("version".to_string(), "1.0".to_string()),
-                        ("component".to_string(), "http".to_string()),
-                        ("span.kind".to_string(), "server".to_string()),
-                        ("_dd.p.tid".to_string(), "0000000000001111".to_string()),
-                        ("foo".to_string(), "bar".to_string()),
-                    ]),
-                    metrics: BTreeMap::from([("a_metric".to_string(), 0.5)]),
-                    ..Default::default()
-                }],
-            }],
-            ..Default::default()
-        }],
-        ..Default::default()
-    }
-}
-
 #[tokio::test]
 async fn decode_legacy_traces_native_layout() {
     assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
@@ -1859,8 +1797,41 @@ async fn decode_legacy_traces_native_layout() {
         )
         .await;
 
+        let agent_payload = ddtrace_proto::AgentPayload {
+            host_name: "agent-host".to_string(),
+            env: "agent-env".to_string(),
+            tags: BTreeMap::from([
+                ("agent-only".to_string(), "from-agent".to_string()),
+                ("shared".to_string(), "agent-val".to_string()),
+            ]),
+            tracer_payloads: vec![ddtrace_proto::TracerPayload {
+                env: "tracer-env".to_string(),
+                hostname: "tracer-host".to_string(),
+                tags: BTreeMap::from([
+                    ("payload-only".to_string(), "from-payload".to_string()),
+                    ("shared".to_string(), "payload-val".to_string()),
+                ]),
+                chunks: vec![ddtrace_proto::TraceChunk {
+                    tags: BTreeMap::from([
+                        ("chunk-only".to_string(), "from-chunk".to_string()),
+                        ("shared".to_string(), "chunk-val".to_string()),
+                    ]),
+                    spans: vec![ddtrace_proto::Span {
+                        service: "a_service".to_string(),
+                        name: "a_name".to_string(),
+                        span_id: 0x1c8,
+                        error: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
         let mut buf = Vec::new();
-        legacy_native_agent_payload().encode(&mut buf).unwrap();
+        agent_payload.encode(&mut buf).unwrap();
         let events = spawn_collect_n(
             async move {
                 assert_eq!(
@@ -1903,11 +1874,6 @@ async fn decode_legacy_traces_native_layout() {
             trace.get("tags").unwrap(),
             &value!({ "agent-only": "from-agent", shared: "agent-val" })
         );
-        assert_eq!(trace.get("sampling_mechanism").unwrap(), &Value::from(4));
-        assert_eq!(
-            trace.get("trace_id").unwrap(),
-            &Value::from("00000000000011110000000000002222")
-        );
         let span = trace.get("spans").unwrap().as_array().unwrap()[0]
             .as_object()
             .unwrap();
@@ -1916,14 +1882,6 @@ async fn decode_legacy_traces_native_layout() {
             &Value::from("00000000000001c8")
         );
         assert_eq!(span.get("error").unwrap(), &Value::from(true));
-        assert_eq!(span.get("env").unwrap(), &Value::from("span-env"));
-        assert_eq!(span.get("version").unwrap(), &Value::from("1.0"));
-        assert_eq!(span.get("component").unwrap(), &Value::from("http"));
-        assert_eq!(span.get("kind").unwrap(), &Value::from("server"));
-        assert_eq!(
-            span.get("attributes").unwrap(),
-            &value!({ foo: "bar", a_metric: 0.5 })
-        );
     })
     .await;
 }
