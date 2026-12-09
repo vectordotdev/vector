@@ -250,7 +250,7 @@ class Probe:
     def wait_stable(self):
         # Ready alone is insufficient: survive the initial load/OOM burst with
         # unchanged restart counts for 30 seconds before starting the warmup.
-        log("Waiting for Vector pods to stabilise under load...")
+        log("Waiting for Vector pods to stabilize under load...")
         start = stable_since = time.monotonic()
         previous = None
         while time.monotonic() - start < 300:
@@ -273,7 +273,7 @@ class Probe:
                 log("Pods stable and ready.")
                 return
             time.sleep(5)
-        raise RuntimeError("Vector pods did not stabilise within 300s")
+        raise RuntimeError("Vector pods did not stabilize within 300s")
 
     def avg_cpu(self):
         # values.yaml requests and limits one CPU per Vector pod; the

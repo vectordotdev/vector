@@ -533,7 +533,7 @@ The playbook first scales Vector to 0 replicas with autoscaling disabled and
 waits for its pods to terminate, so every invocation starts from the same clean
 state instead of measuring a transition from the replica count left by a
 previous run. It then installs the producer once with a unique `runId` so the
-lading workload restarts, waits 20 seconds for lading to initialise, and runs
+lading workload restarts, waits 20 seconds for lading to initialize, and runs
 each experiment in sequence.
 
 Install the collection once from the `k8s-autoscaling/` directory:
@@ -543,7 +543,7 @@ ansible-galaxy collection install -r scripts/requirements.yaml
 ```
 
 The playbook deploys the workloads and runs each experiment in sequence; the
-probe helper (`scripts/probe.py`) waits for the pods to stabilise, measures
+probe helper (`scripts/probe.py`) waits for the pods to stabilize, measures
 throughput over a 30-second window, and watches the HPA until it reaches
 equilibrium. Helm remains the sole owner of the Deployment and HPA
 configuration. The probe inherits the same `KUBECONFIG` as the playbook and
