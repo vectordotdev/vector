@@ -332,6 +332,33 @@ jobs:
           max_attempts: 3
           command: vdev e2e run ${{ matrix.service }} ${{ runner.debug == '1' && '--always-show-logs' || '' }}
 
+      - name: Collect multiservice trace evidence
+        if: failure() && steps.check.outputs.should_run == 'true' && matrix.service == 'opentelemetry-traces-multiservice'
+        run: |
+          mkdir -p target/otel-traces-multiservice-evidence
+          git rev-parse HEAD > target/otel-traces-multiservice-evidence/revision.txt
+          cp -R tests/e2e/opentelemetry-traces-multiservice/config tests/e2e/opentelemetry-traces-multiservice/data target/otel-traces-multiservice-evidence/
+          if docker volume inspect opentelemetry_traces_multiservice_evidence >/dev/null 2>&1; then
+            docker run --rm \
+              -v opentelemetry_traces_multiservice_evidence:/output/opentelemetry-traces-multiservice:ro \
+              -v "$PWD/target/otel-traces-multiservice-evidence:/evidence" \
+              alpine:3.20 sh -c 'if [ -d /output/opentelemetry-traces-multiservice ]; then cp -R /output/opentelemetry-traces-multiservice/. /evidence/; fi'
+          fi
+          summaries=(target/otel-traces-multiservice-evidence/*/summary.md)
+          if [ -f "${summaries[0]}" ]; then
+            cat "${summaries[@]}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Multiservice trace test did not produce a validation summary. See the failed job steps.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload multiservice trace evidence
+        if: failure() && steps.check.outputs.should_run == 'true' && matrix.service == 'opentelemetry-traces-multiservice'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otel-traces-multiservice-${{ inputs.ref || github.sha }}
+          path: target/otel-traces-multiservice-evidence/
+          retention-days: 14
+
   integration-test-suite:
     name: Integration Test Suite
     runs-on: ubuntu-24.04

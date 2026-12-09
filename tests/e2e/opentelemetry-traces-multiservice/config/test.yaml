@@ -50,4 +50,5 @@ paths:
   - "lib/vector-core/src/event/typed_trace/**"
   - "tests/e2e/opentelemetry/mod.rs"
   - "tests/e2e/opentelemetry/multiservice_traces/**"
+  - "tests/e2e/opentelemetry-common/collector.Dockerfile"
   - "tests/e2e/opentelemetry-traces-multiservice/**"
