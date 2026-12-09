@@ -5,10 +5,10 @@ use smallvec::{SmallVec, smallvec};
 use vector_config::configurable_component;
 use vector_core::{
     config::{DataType, LogNamespace, log_schema},
-    event::Event,
+    event::{Event, LogEvent},
     schema,
 };
-use vrl::value::{Kind, value::simdutf_bytes_utf8_lossy};
+use vrl::value::{Kind, Value, value::simdutf_bytes_utf8_lossy};
 
 use super::{Deserializer, default_lossy};
 
@@ -112,7 +112,7 @@ impl Deserializer for JsonDeserializer {
             return Ok(smallvec![]);
         }
 
-        let json: serde_json::Value = if self.lossy {
+        let json: Value = if self.lossy {
             serde_json::from_str(&simdutf_bytes_utf8_lossy(&bytes))
         } else {
             serde_json::from_slice(&bytes)
@@ -120,13 +120,13 @@ impl Deserializer for JsonDeserializer {
         .map_err(|error| format!("Error parsing JSON: {error:?}"))?;
 
         // If the root is an Array, split it into multiple events
-        let mut events = if let serde_json::Value::Array(values) = json {
+        let mut events = if let Value::Array(values) = json {
             values
                 .into_iter()
-                .map(|json| Event::from_json_value(json, log_namespace))
+                .map(|json| value_to_event(json, log_namespace))
                 .collect::<Result<SmallVec<[Event; 1]>, _>>()?
         } else {
-            smallvec![Event::from_json_value(json, log_namespace)?]
+            smallvec![value_to_event(json, log_namespace)?]
         };
 
         let events = match log_namespace {
@@ -151,6 +151,16 @@ impl Deserializer for JsonDeserializer {
     }
 }
 
+fn value_to_event(value: Value, log_namespace: LogNamespace) -> vector_common::Result<Event> {
+    match (log_namespace, value) {
+        (LogNamespace::Vector, value) => Ok(LogEvent::from(value).into()),
+        (LogNamespace::Legacy, Value::Object(fields)) => Ok(LogEvent::from(fields).into()),
+        (LogNamespace::Legacy, _) => {
+            Err("Attempted to convert non-Object JSON into an Event.".into())
+        }
+    }
+}
+
 impl From<&JsonDeserializerConfig> for JsonDeserializer {
     fn from(config: &JsonDeserializerConfig) -> Self {
         Self {
@@ -162,7 +172,6 @@ impl From<&JsonDeserializerConfig> for JsonDeserializer {
 #[cfg(test)]
 mod tests {
     use vector_core::config::log_schema;
-    use vrl::core::Value;
 
     use super::*;
 
@@ -207,6 +216,31 @@ mod tests {
         assert_eq!(log["."], Value::Null);
 
         assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn deserialize_non_object_legacy_namespace_error() {
+        let deserializer = JsonDeserializer::default();
+
+        for input in ["null", "[{ \"foo\": 1 }, 2]"] {
+            assert!(
+                deserializer
+                    .parse(Bytes::from(input), LogNamespace::Legacy)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn deserialize_u64_above_i64_max_as_float() {
+        let input = Bytes::from(r#"{ "n": 18446744073709551615 }"#);
+        let deserializer = JsonDeserializer::default();
+
+        let events = deserializer.parse(input, LogNamespace::Legacy).unwrap();
+        assert_eq!(
+            events[0].as_log()["n"],
+            Value::from(1.844_674_407_370_955_2e19_f64)
+        );
     }
 
     #[test]
