@@ -42,9 +42,8 @@ Usage
 
    The playbook only installs the producer and Vector releases: it expects the
    consumer, ingress-nginx, Vector ingress, and the vectordotdev Helm repo
-   from the [Setup](../../k8s-autoscaling.md#setup) and
-   [Manual scaling](../../k8s-autoscaling.md#manual-scaling) steps of the
-   guide to already be deployed (helm installs run from the guide directory):
+   from the [Setup](../../k8s-autoscaling.md#setup) section of the guide to
+   already be deployed (helm installs run from the guide directory):
 
     helm upgrade --install consumer manifests/consumer-chart \
       -n vector-perf --create-namespace --wait --timeout=3m
