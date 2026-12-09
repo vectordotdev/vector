@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     num::NonZeroUsize,
     pin::{Pin, pin},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -47,8 +48,9 @@ use tower::util::MapResponseLayer;
 use vector_lib::{
     config::{LegacyKey, LogNamespace, log_schema},
     internal_event::{
-        ByteSize, BytesReceived, BytesReceivedHandle, CountByteSize, EventsReceived,
-        EventsReceivedHandle, InternalEventHandle as _, Protocol, emit, register,
+        ByteSize, BytesReceived, BytesReceivedHandle, ComponentEventsDropped, CountByteSize,
+        EventsReceived, EventsReceivedHandle, InternalEventHandle as _, Protocol, UNINTENTIONAL,
+        emit, register,
     },
     lookup::{event_path, path},
 };
@@ -811,6 +813,23 @@ async fn send_event(out: &mut SourceSender, event: Event) -> Result<(), ()> {
     Ok(())
 }
 
+const CANCELLED_SEND_REASON: &str =
+    "Leadership ended before the event was sent; the next leader replays it.";
+
+/// Counts an event whose send was cancelled before the send future ever started.
+///
+/// Once the send future is polled, `SourceSender` emits `ComponentEventsDropped` itself for the
+/// events still buffered inside it. Emitting here as well would count the same event twice, so the
+/// caller only uses this while the send has not started.
+fn count_cancelled_event_before_send(send_started: &AtomicBool) {
+    if !send_started.load(Ordering::Relaxed) {
+        emit(ComponentEventsDropped::<UNINTENTIONAL> {
+            count: 1,
+            reason: CANCELLED_SEND_REASON,
+        });
+    }
+}
+
 async fn send_event_with_leadership(
     out: &mut SourceSender,
     event: Event,
@@ -819,17 +838,25 @@ async fn send_event_with_leadership(
     checkpoints: &ResourceVersionCheckpoints,
 ) -> Result<Option<LeadershipEnd>, ()> {
     let mut send = pin!(out.send_batch([event]));
+    let send_started = AtomicBool::new(false);
     loop {
         select! {
             biased;
 
-            _ = &mut *shutdown => return Ok(Some(LeadershipEnd::Shutdown)),
+            _ = &mut *shutdown => {
+                count_cancelled_event_before_send(&send_started);
+                return Ok(Some(LeadershipEnd::Shutdown));
+            }
             end = renewer.step(checkpoints) => {
                 if let Some(end) = end {
+                    count_cancelled_event_before_send(&send_started);
                     return Ok(Some(end));
                 }
             }
-            result = &mut send => {
+            result = async {
+                send_started.store(true, Ordering::Relaxed);
+                send.as_mut().await
+            } => {
                 if result.is_err() {
                     emit(StreamClosedError { count: 1 });
                     return Err(());
