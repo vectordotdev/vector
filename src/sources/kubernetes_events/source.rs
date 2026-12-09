@@ -449,7 +449,7 @@ impl KubernetesEventsSource {
         let mut prune_deadline = deduper.next_expiration();
         let mut prune_sleep = pin!(sleep_until(prune_deadline.unwrap_or_else(Instant::now)));
 
-        loop {
+        let end = loop {
             let next_prune = deduper.next_expiration();
             if next_prune != prune_deadline {
                 prune_deadline = next_prune;
@@ -461,10 +461,10 @@ impl KubernetesEventsSource {
             select! {
                 biased;
 
-                _ = &mut *shutdown => return Ok(LeadershipEnd::Shutdown),
+                _ = &mut *shutdown => break LeadershipEnd::Shutdown,
                 end = renewer.step(&checkpoints) => {
                     if let Some(end) = end {
-                        return Ok(end);
+                        break end;
                     }
                 }
                 () = &mut prune_sleep, if prune_deadline.is_some() => {
@@ -492,7 +492,7 @@ impl KubernetesEventsSource {
                                 )
                                 .await?
                                 {
-                                    return Ok(end);
+                                    break end;
                                 }
                                 deduper.commit(dedupe_record);
                             }
@@ -503,11 +503,22 @@ impl KubernetesEventsSource {
                         Some((_, _, Err(error))) => {
                             emit_watch_error(error);
                         }
-                        None => return Ok(LeadershipEnd::RestartWatch),
+                        None => break LeadershipEnd::RestartWatch,
                     }
                 }
             }
+        };
+
+        // Hand the Lease back so another replica can take over without waiting for it to expire.
+        // The release writes the checkpoints of the last successfully sent event; nothing is sent
+        // after it starts.
+        if matches!(end, LeadershipEnd::Shutdown) {
+            coordinator
+                .release(&checkpoints, renewer.deadline_at())
+                .await;
         }
+
+        Ok(end)
     }
 
     fn handle_event(

@@ -385,6 +385,105 @@ impl LeaseCoordinator {
             });
         }
     }
+
+    /// Releases the Lease during graceful shutdown, mirroring client-go's `ReleaseOnCancel`.
+    ///
+    /// The outgoing leader writes its final checkpoints and clears the holder so that another
+    /// replica can take over immediately instead of waiting for `lease_duration` to expire.
+    /// The write is only attempted while the local fence still holds: past `fence_deadline`
+    /// another replica may already be leading, and a late release could clear its hold.
+    pub(super) async fn release(
+        &self,
+        checkpoints: &ResourceVersionCheckpoints,
+        fence_deadline: Instant,
+    ) {
+        let remaining = fence_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            debug!(
+                message =
+                    "Skipping Kubernetes events Lease release after the leadership fence expired.",
+                lease_namespace = self.settings.lease_namespace.as_str(),
+                lease_name = self.settings.lease_name.as_str(),
+            );
+            return;
+        }
+
+        // A failed release is not data loss: the Lease simply expires as it would without this
+        // write, and the next leader replays events since the last renewal. Never let it delay
+        // shutdown past the point where another replica may lead.
+        let budget = remaining.min(self.settings.renew_deadline);
+        match timeout(budget, self.write_release(checkpoints)).await {
+            Ok(Ok(ReleaseOutcome::Released)) => {
+                debug!(
+                    message = "Released the Kubernetes events Lease.",
+                    lease_namespace = self.settings.lease_namespace.as_str(),
+                    lease_name = self.settings.lease_name.as_str(),
+                    checkpoint_streams = checkpoints.len(),
+                );
+            }
+            Ok(Ok(ReleaseOutcome::NotHolder)) => {
+                debug!(
+                    message =
+                        "Another replica holds the Kubernetes events Lease; not releasing it.",
+                    lease_namespace = self.settings.lease_namespace.as_str(),
+                    lease_name = self.settings.lease_name.as_str(),
+                );
+            }
+            Ok(Err(error)) => {
+                warn!(
+                    message = "Failed to release the Kubernetes events Lease.",
+                    %error,
+                    lease_namespace = self.settings.lease_namespace.as_str(),
+                    lease_name = self.settings.lease_name.as_str(),
+                );
+            }
+            Err(_) => {
+                warn!(
+                    message = "Timed out releasing the Kubernetes events Lease.",
+                    lease_namespace = self.settings.lease_namespace.as_str(),
+                    lease_name = self.settings.lease_name.as_str(),
+                );
+            }
+        }
+    }
+
+    /// Clears the holder on a Lease this replica still holds, recording the final checkpoints in
+    /// the same compare-and-swap write. Returns without writing when another replica holds it.
+    async fn write_release(
+        &self,
+        checkpoints: &ResourceVersionCheckpoints,
+    ) -> Result<ReleaseOutcome, KubeError> {
+        let mut lease = self.api.get(&self.settings.lease_name).await?;
+        let held_by_self = lease
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.holder_identity.as_deref())
+            .is_some_and(|holder| holder == self.settings.identity);
+        if !held_by_self {
+            return Ok(ReleaseOutcome::NotHolder);
+        }
+
+        let mut spec = lease.spec.take().unwrap_or_default();
+        // Like client-go's `ReleaseOnCancel`, an empty holder with a one-second duration makes the
+        // Lease immediately available while `acquireTime` and `leaseTransitions` keep their history.
+        spec.holder_identity = Some(String::new());
+        spec.lease_duration_seconds = Some(1);
+        spec.renew_time = Some(kube_micro_time(Utc::now()));
+        lease.spec = Some(spec);
+        set_checkpoint_annotation(&mut lease.metadata, checkpoints);
+
+        self.api
+            .replace(&self.settings.lease_name, &PostParams::default(), &lease)
+            .await?;
+        Ok(ReleaseOutcome::Released)
+    }
+}
+
+/// Whether a graceful shutdown wrote the Lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleaseOutcome {
+    Released,
+    NotHolder,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -433,7 +532,8 @@ impl<'a> LeadershipRenewer<'a> {
         }
     }
 
-    fn deadline_at(&self) -> Instant {
+    /// The instant after which this replica must stop acting as leader.
+    pub(super) fn deadline_at(&self) -> Instant {
         self.last_renewal + self.coordinator.settings.renew_deadline
     }
 
@@ -1789,5 +1889,232 @@ mod tests {
                 .map(String::as_str),
             Some("keep-me")
         );
+    }
+
+    fn recording_coordinator(lease: Lease) -> (LeaseCoordinator, Arc<RecordedRequests>) {
+        let requests = Arc::new(RecordedRequests::new(Vec::new()));
+        let client = echoing_lease_client(lease, Arc::clone(&requests));
+        let coordinator = LeaseCoordinator::new(client, leader_settings("vector-0"));
+        (coordinator, requests)
+    }
+
+    /// A Lease API that serves `lease` on reads and rejects every replace with a conflict.
+    fn conflicting_replace_client(lease: Lease, requests: Arc<RecordedRequests>) -> Client {
+        let service = service_fn(move |request: Request<Body>| {
+            let requests = Arc::clone(&requests);
+            let lease = lease.clone();
+            async move {
+                let recorded = record_lease_request(request).await;
+                let replaces = recorded.0 == http::Method::PUT;
+                record(&requests, recorded);
+                let response = if replaces {
+                    status_response(StatusCode::CONFLICT, "Conflict", 409)
+                } else {
+                    json_response(
+                        StatusCode::OK,
+                        serde_json::to_vec(&lease).expect("lease should serialize"),
+                    )
+                };
+                Ok::<_, std::io::Error>(response)
+            }
+        });
+        Client::new(service, "default")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_release_clears_holder_and_writes_checkpoints() {
+        let now = Utc::now();
+        let acquire_time = now - ChronoDuration::seconds(30);
+        let mut lease = make_lease(
+            Some("vector-0"),
+            Some(now - ChronoDuration::seconds(2)),
+            Some(3),
+        );
+        let lease_spec = lease.spec.get_or_insert_with(LeaseSpec::default);
+        lease_spec.acquire_time = Some(kube_micro_time(acquire_time));
+        annotate_checkpoints(&mut lease, &checkpoints("config", &[("all", "100")]));
+        let (coordinator, requests) = recording_coordinator(lease);
+        let latest = checkpoints("config", &[("all", "123"), ("namespace/default", "120")]);
+
+        coordinator
+            .release(&latest, Instant::now() + Duration::from_secs(5))
+            .await;
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        assert_eq!(requests.len(), 2, "release must GET and then replace once");
+        assert_eq!(requests[0].0, http::Method::GET);
+        assert_eq!(requests[1].0, http::Method::PUT);
+
+        let released: Lease =
+            serde_json::from_slice(&requests[1].3).expect("replace body should be a Lease");
+        let spec = released
+            .spec
+            .clone()
+            .expect("released lease should have a spec");
+        assert_eq!(
+            spec.holder_identity.as_deref(),
+            Some(""),
+            "the release must clear the holder so another replica can take over"
+        );
+        assert_eq!(spec.lease_duration_seconds, Some(1));
+        assert_eq!(
+            spec.lease_transitions,
+            Some(3),
+            "release must preserve the lease transition history"
+        );
+        assert_eq!(
+            spec.acquire_time
+                .and_then(|time| kube_timestamp_to_chrono(time.0)),
+            Some(acquire_time),
+            "release must preserve the acquisition time"
+        );
+        assert_eq!(
+            released.metadata.resource_version.as_deref(),
+            Some("1"),
+            "the replace must carry the resource version read by the GET"
+        );
+        assert_eq!(
+            lease_checkpoints(&released),
+            CheckpointLoad::Loaded(latest),
+            "release must persist the checkpoints of the last successfully sent event"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_release_skips_lease_held_by_another_identity() {
+        let lease = make_lease(Some("vector-1"), Some(Utc::now()), Some(2));
+        let (coordinator, requests) = recording_coordinator(lease);
+
+        coordinator
+            .release(
+                &checkpoints("config", &[("all", "123")]),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        assert_eq!(
+            requests.len(),
+            1,
+            "a replica that does not hold the Lease must not replace it"
+        );
+        assert_eq!(requests[0].0, http::Method::GET);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn released_lease_is_taken_without_waiting_for_expiry() {
+        let lease = make_lease(Some("vector-0"), Some(Utc::now()), Some(2));
+        let (coordinator, requests) = recording_coordinator(lease);
+
+        coordinator
+            .release(
+                &checkpoints("config", &[("all", "123")]),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+
+        let released = {
+            let requests = requests
+                .lock()
+                .expect("recorded requests mutex should not be poisoned");
+            serde_json::from_slice::<Lease>(&requests[1].3).expect("replace body should be a Lease")
+        };
+        let takes_over_at = Utc::now();
+        let prepared = prepare_lease_update(
+            released,
+            &leader_settings("vector-1"),
+            takes_over_at,
+            false,
+            None,
+        )
+        .expect("a released Lease must be acquirable without waiting for expiry");
+        let spec = prepared.spec.expect("lease spec should be set");
+
+        assert_eq!(spec.holder_identity.as_deref(), Some("vector-1"));
+        assert_eq!(
+            spec.lease_transitions,
+            Some(3),
+            "taking over a released Lease is a transition"
+        );
+        assert_eq!(
+            spec.acquire_time
+                .and_then(|time| kube_timestamp_to_chrono(time.0)),
+            Some(takes_over_at)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_release_is_skipped_past_the_renew_deadline() {
+        let lease = make_lease(Some("vector-0"), Some(Utc::now()), Some(1));
+        let (coordinator, requests) = recording_coordinator(lease);
+
+        coordinator
+            .release(&checkpoints("config", &[]), Instant::now())
+            .await;
+
+        assert!(
+            requests
+                .lock()
+                .expect("recorded requests mutex should not be poisoned")
+                .is_empty(),
+            "a replica whose leadership fence expired must not write the Lease"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_release_is_bounded_by_the_fence_and_renew_deadline() {
+        let coordinator = stalled_coordinator();
+        let checkpoints = checkpoints("config", &[]);
+
+        let short_fence = Instant::now();
+        coordinator
+            .release(&checkpoints, short_fence + Duration::from_secs(3))
+            .await;
+        assert_eq!(
+            short_fence.elapsed(),
+            Duration::from_secs(3),
+            "a release must not outlive the remaining fence time"
+        );
+
+        let long_fence = Instant::now();
+        coordinator
+            .release(&checkpoints, long_fence + Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            long_fence.elapsed(),
+            coordinator.settings.renew_deadline,
+            "a release must not outlive renew_deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_release_does_not_retry_a_conflicting_replace() {
+        let requests = Arc::new(RecordedRequests::new(Vec::new()));
+        let client = conflicting_replace_client(
+            make_lease(Some("vector-0"), Some(Utc::now()), Some(1)),
+            Arc::clone(&requests),
+        );
+        let coordinator = LeaseCoordinator::new(client, leader_settings("vector-0"));
+
+        coordinator
+            .release(
+                &checkpoints("config", &[("all", "123")]),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        assert_eq!(
+            requests.len(),
+            2,
+            "a conflicting release must fail without retrying"
+        );
+        assert_eq!(requests[1].0, http::Method::PUT);
     }
 }

@@ -103,6 +103,9 @@ components: sources: kubernetes_events: {
 				changes hands, the new leader resumes each watch from that API-server checkpoint instead
 				of replaying all retained Event objects.
 
+				On a graceful shutdown the leader writes its final checkpoints and releases the Lease, so
+				another replica takes over immediately instead of waiting for the lease to expire.
+
 				Delivery into Vector is at-least-once while the stored `resourceVersion` remains in watch
 				history: checkpoints only advance over events that were handed to the topology. Duplicates
 				remain possible in the failover window (for example, when a partitioned leader keeps sending
