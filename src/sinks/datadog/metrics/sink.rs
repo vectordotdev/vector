@@ -19,7 +19,7 @@ use vector_lib::{
 
 use super::{
     config::{DatadogMetricsEndpoint, SeriesApiVersion},
-    count_aggregation::aggregate_counts,
+    count_aggregation::{CountAggregationConfig, aggregate_counts},
     normalizer::DatadogMetricsNormalizer,
     request_builder::DatadogMetricsRequestBuilder,
     service::DatadogMetricsRequest,
@@ -76,7 +76,7 @@ pub(crate) struct DatadogMetricsSink<S> {
     sketches_batch_settings: BatcherSettings,
     protocol: String,
     series_api_version: SeriesApiVersion,
-    aggregate_counts: bool,
+    count_aggregation: Option<CountAggregationConfig>,
 }
 
 impl<S> DatadogMetricsSink<S>
@@ -94,7 +94,7 @@ where
         sketches_batch_settings: BatcherSettings,
         protocol: String,
         series_api_version: SeriesApiVersion,
-        aggregate_counts: bool,
+        count_aggregation: Option<CountAggregationConfig>,
     ) -> Self {
         DatadogMetricsSink {
             service,
@@ -103,7 +103,7 @@ where
             sketches_batch_settings,
             protocol,
             series_api_version,
-            aggregate_counts,
+            count_aggregation,
         }
     }
 
@@ -116,6 +116,7 @@ where
         let mut splitter: MetricSplitter<AggregatedSummarySplitter> = MetricSplitter::default();
         let series_batch_settings = self.series_batch_settings;
         let sketches_batch_settings = self.sketches_batch_settings;
+        let aggregate_counts_enabled = self.count_aggregation.is_some();
         let partitioner = DatadogMetricsTypePartitioner {
             series_api_version: self.series_api_version,
         };
@@ -131,8 +132,8 @@ where
             // sketches so that we can send them in a more DD-native format and thus avoid needing to directly specify
             // what quantiles to generate, etc.
             .normalized_with_default::<DatadogMetricsNormalizer>();
-        let metrics = if self.aggregate_counts {
-            aggregate_counts(metrics, series_batch_settings).boxed()
+        let metrics = if let Some(config) = self.count_aggregation {
+            aggregate_counts(metrics, series_batch_settings, config).boxed()
         } else {
             metrics.boxed()
         };
@@ -161,7 +162,7 @@ where
             // This also sorts metrics by name, which significantly improves HTTP compression.
             .concurrent_map(
                 default_request_builder_concurrency_limit(),
-                |((api_key, endpoint), metrics)| {
+                move |((api_key, endpoint), metrics)| {
                     // `concurrent_map` spawns this future on a detached task. The closure itself
                     // runs within `run_inner`'s span, so `in_current_span` captures the sink span
                     // here and re-enters it on the spawned task to preserve the sink's automatic
@@ -169,7 +170,10 @@ where
                     Box::pin(
                         async move {
                             let collapsed_metrics =
-                                sort_and_collapse_counters_by_series_and_timestamp(metrics);
+                                sort_and_collapse_counters_by_series_and_timestamp(
+                                    metrics,
+                                    aggregate_counts_enabled,
+                                );
                             ((api_key, endpoint), collapsed_metrics)
                         }
                         .in_current_span(),
@@ -229,7 +233,10 @@ where
 ///
 /// Note that the time complexity of this function is O(n log n) and the space complexity is O(1).
 /// If needed, we can trade space for time by using a `HashMap`, which would be O(n) time and O(n) space.
-fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) -> Vec<Metric> {
+fn sort_and_collapse_counters_by_series_and_timestamp(
+    mut metrics: Vec<Metric>,
+    aggregate_counts_enabled: bool,
+) -> Vec<Metric> {
     let now_ts = Utc::now().timestamp();
 
     // Sort by series and timestamp which is required for the below dedupe to behave as desired.
@@ -239,11 +246,13 @@ fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) 
         (
             a.value().as_name(),
             a.series(),
+            a.interval_ms(),
             a.timestamp().map_or(now_ts, |dt| dt.timestamp()),
         )
             .cmp(&(
                 b.value().as_name(),
                 b.series(),
+                b.interval_ms(),
                 b.timestamp().map_or(now_ts, |dt| dt.timestamp()),
             ))
     });
@@ -253,7 +262,12 @@ fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) 
     // they share the same functionality and `dedupe_by`'s implementation is more optimized, doing the
     // operation in place.
     metrics.dedup_by(|left, right| {
-        if left.series() != right.series() {
+        // COUNTs have already been grouped by their encoded identity before batching. Raw
+        // MetricSeries equality can equate different encoded hosts from multivalued tags.
+        if aggregate_counts_enabled && left.interval_ms().is_none() {
+            return false;
+        }
+        if left.series() != right.series() || left.interval_ms() != right.interval_ms() {
             return false;
         }
 
@@ -287,14 +301,21 @@ fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) 
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, time::Duration};
+    use std::{collections::HashSet, num::NonZeroU32, time::Duration};
 
     use chrono::{DateTime, Utc};
+    use futures_util::{StreamExt as _, stream};
     use proptest::prelude::*;
-    use vector_lib::event::{Metric, MetricKind, MetricValue};
     use vector_lib::metric_tags;
+    use vector_lib::{
+        event::{Metric, MetricKind, MetricValue},
+        stream::BatcherSettings,
+    };
 
     use super::sort_and_collapse_counters_by_series_and_timestamp;
+    use crate::sinks::datadog::metrics::count_aggregation::{
+        CountAggregationConfig, aggregate_counts,
+    };
 
     fn arb_collapsible_metrics() -> impl Strategy<Value = Vec<Metric>> {
         let ts = Utc::now();
@@ -330,10 +351,71 @@ mod tests {
     }
 
     #[test]
+    fn collapse_keeps_count_and_rate_intervals_separate() {
+        let timestamp = Utc::now();
+        let input = vec![
+            create_counter("requests", 3.0).with_timestamp(Some(timestamp)),
+            create_counter("requests", 10.0)
+                .with_timestamp(Some(timestamp))
+                .with_interval_ms(NonZeroU32::new(1_000)),
+            create_counter("requests", 20.0)
+                .with_timestamp(Some(timestamp))
+                .with_interval_ms(NonZeroU32::new(2_000)),
+            create_counter("requests", 4.0).with_timestamp(Some(timestamp)),
+        ];
+        let output = sort_and_collapse_counters_by_series_and_timestamp(input, false);
+        assert_eq!(output.len(), 3);
+        for (metric, (interval, value)) in output.iter().zip([
+            (None, 7.0),
+            (NonZeroU32::new(1_000), 10.0),
+            (NonZeroU32::new(2_000), 20.0),
+        ]) {
+            assert_eq!(metric.interval_ms(), interval);
+            assert_eq!(metric.value(), &MetricValue::Counter { value });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collapse_does_not_remerge_preaggregated_count_hosts() {
+        let input =
+            [("first", "second", 3.0), ("second", "first", 5.0)].map(|(first, second, value)| {
+                let mut tags = metric_tags!();
+                tags.insert("host".into(), first);
+                tags.insert("host".into(), second);
+                create_counter("requests", value).with_tags(Some(tags))
+            });
+        assert_eq!(input[0].series(), input[1].series());
+        let metrics = aggregate_counts(
+            stream::iter(input),
+            BatcherSettings {
+                timeout: Duration::from_secs(1),
+                size_limit: 5_242_880,
+                item_limit: 100_000,
+            },
+            CountAggregationConfig::default(),
+        )
+        .collect()
+        .await;
+        let output = sort_and_collapse_counters_by_series_and_timestamp(metrics, true);
+        assert_eq!(output.len(), 2);
+        let mut actual: Vec<_> = output
+            .iter()
+            .map(|metric| {
+                let MetricValue::Counter { value } = metric.value() else {
+                    unreachable!()
+                };
+                (metric.tags().unwrap().get("host").unwrap(), *value)
+            })
+            .collect();
+        actual.sort_by_key(|(host, _)| *host);
+        assert_eq!(actual, [("first", 5.0), ("second", 3.0)]);
+    }
+
+    #[test]
     fn collapse_no_metrics() {
         let input = Vec::new();
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -342,7 +424,7 @@ mod tests {
     fn collapse_single_metric() {
         let input = vec![create_counter("basic", 42.0)];
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -351,7 +433,7 @@ mod tests {
     fn collapse_identical_metrics_gauge() {
         let input = vec![create_gauge("basic", 42.0), create_gauge("basic", 42.0)];
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
 
@@ -366,7 +448,7 @@ mod tests {
             create_gauge("basic", gauge_value),
         ];
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -391,7 +473,7 @@ mod tests {
 
         let expected_counter_value = input.len() as f64 * counter_value;
         let expected = vec![create_counter("basic", expected_counter_value)];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -423,7 +505,7 @@ mod tests {
             create_gauge("gauge", gauge_value),
             create_gauge("gauge", gauge_value),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -442,7 +524,7 @@ mod tests {
             create_counter("zzz", 1.0),
             create_gauge("aaa", 1.0),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
         assert_eq!(expected, actual);
     }
 
@@ -466,7 +548,7 @@ mod tests {
             create_counter("basic", counter_value * 2.).with_timestamp(Some(ts_1)),
             create_counter("basic", counter_value * 3.),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -498,7 +580,7 @@ mod tests {
                 "b" => "b",
             ))),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -554,7 +636,7 @@ mod tests {
             expected_output.sort_by_cached_key(MetricCollapseSort::from_metric);
             expected_output.dedup_by(collapse_dedup_fn);
 
-            let actual_output = sort_and_collapse_counters_by_series_and_timestamp(input);
+            let actual_output = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
             prop_assert_eq!(expected_output, actual_output);
         }

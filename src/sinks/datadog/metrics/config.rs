@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use http::Uri;
 use tower::ServiceBuilder;
 use vector_lib::{
@@ -325,7 +327,11 @@ impl DatadogMetricsConfig {
             sketches_batcher_settings,
             protocol,
             self.series_api_version,
-            self.aggregate_counts,
+            self.aggregate_counts
+                .then(|| super::count_aggregation::CountAggregationConfig {
+                    default_namespace: self.default_namespace.clone().map(Arc::from),
+                    default_api_key: Some(Arc::from(dd_common.default_api_key.inner())),
+                }),
         );
 
         Ok(VectorSink::from_event_streamsink(sink))

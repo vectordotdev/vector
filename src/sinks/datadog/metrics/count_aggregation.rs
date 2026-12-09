@@ -10,14 +10,44 @@ use futures_util::{Stream, StreamExt as _, pin_mut};
 use tokio::time::{Instant, sleep_until};
 use vector_lib::{
     ByteSizeOf,
-    event::{EventFinalizer, Metric, MetricKind, MetricValue, metric::MetricSeries},
+    config::log_schema,
+    event::{EventFinalizer, Metric, MetricKind, MetricValue},
     stream::BatcherSettings,
 };
 
-type CountKey = (Option<Arc<str>>, MetricSeries);
+use super::encoder::{SeriesTags, get_namespaced_name, split_series_tags};
+
+#[derive(Default)]
+pub(super) struct CountAggregationConfig {
+    pub(super) default_namespace: Option<Arc<str>>,
+    pub(super) default_api_key: Option<Arc<str>>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct CountKey {
+    api_key: Option<Arc<str>>,
+    name: String,
+    tags: Vec<String>,
+    resources: Vec<(String, String)>,
+}
+
+impl ByteSizeOf for CountKey {
+    fn allocated_bytes(&self) -> usize {
+        self.api_key.as_ref().map_or(0, |key| key.len())
+            + self.name.allocated_bytes()
+            + self.tags.allocated_bytes()
+            + self.resources.capacity() * size_of::<(String, String)>()
+            + self
+                .resources
+                .iter()
+                .map(|(kind, name)| kind.allocated_bytes() + name.allocated_bytes())
+                .sum::<usize>()
+    }
+}
 
 #[derive(Default)]
 struct CountBucket {
+    config: CountAggregationConfig,
     metrics: HashMap<CountKey, Metric>,
     bytes: usize,
     events: usize,
@@ -35,12 +65,26 @@ impl CountBucket {
         // separately even when the data folds into an existing series.
         self.bytes += metric.metadata().finalizers().len()
             * (size_of::<Arc<EventFinalizer>>() + size_of::<EventFinalizer>());
-        let key = (metric.metadata().datadog_api_key(), metric.series().clone());
+        let SeriesTags {
+            tags,
+            mut resources,
+            ..
+        } = split_series_tags(&metric, log_schema());
+        resources.sort_unstable();
+        let key = CountKey {
+            api_key: metric
+                .metadata()
+                .datadog_api_key()
+                .or_else(|| self.config.default_api_key.clone()),
+            name: get_namespaced_name(&metric, &self.config.default_namespace),
+            tags,
+            resources,
+        };
         match self.metrics.entry(key) {
             Entry::Vacant(entry) => {
-                // The key owns a second copy of the series. As in the existing batcher, a single
+                // The key owns the encoded series identity. As in the existing batcher, a single
                 // oversized metric must be admitted so an empty buffer cannot deadlock.
-                self.bytes += metric.size_of() + entry.key().1.size_of();
+                self.bytes += metric.size_of() + entry.key().size_of();
                 entry.insert(metric);
             }
             Entry::Occupied(mut entry) => {
@@ -66,33 +110,32 @@ impl CountBucket {
 
 /// Emit each COUNT series at most once per processing-time second, before size-based batching.
 ///
-/// The clock is anchored to UTC once, then advanced monotonically. Source timestamps, including
-/// absent, late, or future timestamps, do not reopen emitted seconds. This is an opt-in receipt-time
-/// policy, not event-time aggregation. The watermark is process-local; forced termination and
-/// backward wall-clock changes spanning restarts require separate source/durability guarantees.
+/// Each bucket samples UTC while retaining a monotonic timestamp watermark. Source timestamps,
+/// including absent, late, or future timestamps, do not reopen emitted seconds. This is an opt-in
+/// receipt-time policy, not event-time aggregation. The watermark is process-local; forced
+/// termination and backward clock changes spanning restarts need separate durability guarantees.
 pub(super) fn aggregate_counts(
     input: impl Stream<Item = Metric> + Send,
     limits: BatcherSettings,
+    config: CountAggregationConfig,
 ) -> impl Stream<Item = Metric> + Send {
-    aggregate_counts_at(input, limits, Utc::now())
+    aggregate_counts_with_clock(input, limits, config, Utc::now)
 }
 
 /// Panics if subsecond nanoseconds exceed one second or elapsed time exceeds Chrono's range.
-fn aggregate_counts_at(
+fn aggregate_counts_with_clock(
     input: impl Stream<Item = Metric> + Send,
     limits: BatcherSettings,
-    now: DateTime<Utc>,
+    config: CountAggregationConfig,
+    mut clock: impl FnMut() -> DateTime<Utc> + Send,
 ) -> impl Stream<Item = Metric> + Send {
-    let fraction = Duration::from_nanos(u64::from(now.timestamp_subsec_nanos()));
+    let now = clock();
     let mut timestamp = now - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
-    let mut deadline = Instant::now()
-        + Duration::from_secs(1)
-            .checked_sub(fraction)
-            .expect("subsecond nanoseconds do not exceed one second");
+    let mut deadline = next_second_deadline(now);
 
     stream! {
         pin_mut!(input);
-        let mut bucket = CountBucket::default();
+        let mut bucket = CountBucket { config, ..CountBucket::default() };
         let mut input_done = false;
         loop {
             tokio::select! {
@@ -111,7 +154,10 @@ fn aggregate_counts_at(
                     timestamp += TimeDelta::seconds(
                         i64::try_from(seconds).expect("elapsed seconds fit in i64"),
                     );
-                    deadline += Duration::from_secs(seconds);
+                    let now = clock();
+                    let wall_timestamp = now - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
+                    timestamp = timestamp.max(wall_timestamp);
+                    deadline = next_second_deadline(now);
                 }
                 metric = input.next(), if !input_done && !bucket.is_full(limits) => {
                     match metric {
@@ -134,12 +180,24 @@ fn aggregate_counts_at(
     }
 }
 
+fn next_second_deadline(now: DateTime<Utc>) -> Instant {
+    let fraction = Duration::from_nanos(u64::from(now.timestamp_subsec_nanos()));
+    Instant::now()
+        + Duration::from_secs(1)
+            .checked_sub(fraction)
+            .expect("subsecond nanoseconds do not exceed one second")
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroU32, sync::Arc, time::Duration};
+    use std::{
+        num::NonZeroU32,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use chrono::{DateTime, TimeDelta, Utc};
-    use futures::{FutureExt as _, StreamExt as _, channel::mpsc, stream};
+    use futures::{FutureExt as _, Stream, StreamExt as _, channel::mpsc, stream};
     use tokio::time::{Instant, advance};
     use vector_lib::{
         event::{
@@ -151,7 +209,21 @@ mod tests {
         stream::BatcherSettings,
     };
 
-    use super::{CountBucket, aggregate_counts_at};
+    use super::{CountAggregationConfig, CountBucket, aggregate_counts_with_clock};
+
+    fn aggregate_counts_at(
+        input: impl Stream<Item = Metric> + Send,
+        limits: BatcherSettings,
+        now: DateTime<Utc>,
+    ) -> impl Stream<Item = Metric> + Send {
+        let origin = Instant::now();
+        aggregate_counts_with_clock(
+            input,
+            limits,
+            CountAggregationConfig::default(),
+            move || now + TimeDelta::from_std(origin.elapsed()).unwrap(),
+        )
+    }
 
     fn start() -> DateTime<Utc> {
         DateTime::from_timestamp(100, 0).unwrap()
@@ -171,6 +243,171 @@ mod tests {
             MetricKind::Incremental,
             MetricValue::Counter { value },
         )
+    }
+
+    #[test]
+    fn encoded_name_aliases_share_a_count_bucket() {
+        let mut bucket = CountBucket::default();
+        bucket.push(count(3.0).with_namespace(Some("app")), start());
+        bucket.push(
+            Metric::new(
+                "app.requests",
+                MetricKind::Incremental,
+                MetricValue::Counter { value: 5.0 },
+            ),
+            start(),
+        );
+        let output: Vec<_> = bucket.drain().collect();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].value(), &MetricValue::Counter { value: 8.0 });
+    }
+
+    #[test]
+    fn multivalue_host_order_preserves_the_encoded_host() {
+        let mut bucket = CountBucket::default();
+        for (hosts, value) in [(["first", "second"], 3.0), (["second", "first"], 5.0)] {
+            let mut tags = metric_tags!();
+            for host in hosts {
+                tags.insert("host".into(), host);
+            }
+            bucket.push(count(value).with_tags(Some(tags)), start());
+        }
+        let output: Vec<_> = bucket.drain().collect();
+        assert_eq!(output.len(), 2);
+        let mut actual: Vec<_> = output
+            .iter()
+            .map(|metric| {
+                let MetricValue::Counter { value } = metric.value() else {
+                    unreachable!()
+                };
+                (metric.tags().unwrap().get("host").unwrap(), *value)
+            })
+            .collect();
+        actual.sort_by_key(|(host, _)| *host);
+        assert_eq!(actual, [("first", 5.0), ("second", 3.0)]);
+    }
+
+    #[test]
+    fn default_namespace_aliases_share_a_count_bucket() {
+        let mut bucket = CountBucket {
+            config: CountAggregationConfig {
+                default_namespace: Some(Arc::from("app")),
+                ..CountAggregationConfig::default()
+            },
+            ..CountBucket::default()
+        };
+        bucket.push(count(3.0), start());
+        bucket.push(count(5.0).with_namespace(Some("app")), start());
+        let output: Vec<_> = bucket.drain().collect();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].value(), &MetricValue::Counter { value: 8.0 });
+    }
+
+    #[test]
+    fn explicit_default_api_key_shares_a_count_bucket() {
+        for forwarded_first in [false, true] {
+            let mut bucket = CountBucket {
+                config: CountAggregationConfig {
+                    default_api_key: Some(Arc::from("default-key")),
+                    ..CountAggregationConfig::default()
+                },
+                ..CountBucket::default()
+            };
+            let mut forwarded = count(5.0);
+            forwarded
+                .metadata_mut()
+                .set_datadog_api_key(Arc::from("default-key"));
+            let input = if forwarded_first {
+                [forwarded, count(3.0)]
+            } else {
+                [count(3.0), forwarded]
+            };
+            for metric in input {
+                bucket.push(metric, start());
+            }
+            let output: Vec<_> = bucket.drain().collect();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].value(), &MetricValue::Counter { value: 8.0 });
+            assert_eq!(
+                output[0]
+                    .metadata()
+                    .datadog_api_key()
+                    .unwrap_or_else(|| Arc::from("default-key"))
+                    .as_ref(),
+                "default-key"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forward_clock_correction_refreshes_the_next_count_second() {
+        let clock = Arc::new(Mutex::new(start()));
+        let current = Arc::clone(&clock);
+        let (sender, input) = mpsc::unbounded();
+        let mut output = Box::pin(aggregate_counts_with_clock(
+            input,
+            limits(),
+            CountAggregationConfig::default(),
+            move || *current.lock().unwrap(),
+        ));
+        sender.unbounded_send(count(2.0)).unwrap();
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(output.next().await.unwrap().timestamp(), Some(start()));
+
+        *clock.lock().unwrap() = start() + TimeDelta::hours(1) + TimeDelta::milliseconds(750);
+        sender.unbounded_send(count(3.0)).unwrap();
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_millis(249)).await;
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            output.next().await.unwrap().timestamp(),
+            Some(start() + TimeDelta::hours(1))
+        );
+
+        *clock.lock().unwrap() = start() - TimeDelta::seconds(30) + TimeDelta::milliseconds(250);
+        sender.unbounded_send(count(4.0)).unwrap();
+        drop(sender);
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_millis(749)).await;
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            output.next().await.unwrap().timestamp(),
+            Some(start() + TimeDelta::seconds(3_601))
+        );
+        assert_eq!(output.next().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backward_clock_correction_does_not_reopen_a_count_second() {
+        let clock = Arc::new(Mutex::new(start()));
+        let current = Arc::clone(&clock);
+        let (sender, input) = mpsc::unbounded();
+        let mut output = Box::pin(aggregate_counts_with_clock(
+            input,
+            limits(),
+            CountAggregationConfig::default(),
+            move || *current.lock().unwrap(),
+        ));
+        sender.unbounded_send(count(2.0)).unwrap();
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(output.next().await.unwrap().timestamp(), Some(start()));
+
+        *clock.lock().unwrap() = start() - TimeDelta::seconds(30) + TimeDelta::milliseconds(250);
+        sender.unbounded_send(count(3.0)).unwrap();
+        drop(sender);
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_millis(749)).await;
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            output.next().await.unwrap().timestamp(),
+            Some(start() + TimeDelta::seconds(1))
+        );
+        assert_eq!(output.next().await, None);
     }
 
     #[tokio::test(start_paused = true)]
