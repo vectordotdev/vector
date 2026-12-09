@@ -4,4 +4,4 @@ The `datadog_agent` source can emit traces in the idx-native event layout, and t
 
 `max_trace_expansion_bytes` now also counts object keys and the intermediate values built while decoding each indexed payload, including with the default `legacy` layout. A request that was close to the limit before can now be rejected with HTTP 422. Raise the limit if that happens after upgrading.
 
-authors: bruceg
+authors: bruceg tessneau

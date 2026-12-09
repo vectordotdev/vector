@@ -3,7 +3,6 @@ use std::{collections::BTreeMap, sync::Arc};
 use chrono::Utc;
 use datadog_proto::trace::events::native_to_legacy;
 use vector_lib::event::TraceLayout;
-use vrl::event_path;
 
 use super::{
     BUCKET_DURATION_NANOSECONDS, ClientStatsBucket, ClientStatsPayload, PartitionKey,
@@ -190,13 +189,19 @@ impl Aggregator {
 
         let legacy;
         let trace = if trace.metadata().trace_layout() == Some(TraceLayout::DatadogIdx) {
-            legacy = legacy_trace_for_stats(trace);
+            legacy = trace
+                .value()
+                .as_object()
+                .map(native_to_legacy)
+                .unwrap_or_default();
             &legacy
+        } else if let Some(map) = trace.value().as_object() {
+            map
         } else {
-            trace
+            return;
         };
 
-        let spans = match trace.get(event_path!("spans")) {
+        let spans = match trace.get("spans") {
             Some(Value::Array(v)) => v.iter().filter_map(|s| s.as_object()).collect(),
             _ => vec![],
         };
@@ -206,16 +211,16 @@ impl Aggregator {
             env: partition_key.env.clone().unwrap_or_default(),
             hostname: partition_key.hostname.clone().unwrap_or_default(),
             version: trace
-                .get(event_path!("app_version"))
+                .get("app_version")
                 .map(|v| v.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             container_id: trace
-                .get(event_path!("container_id"))
+                .get("container_id")
                 .map(|v| v.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
         let synthetics = trace
-            .get(event_path!("origin"))
+            .get("origin")
             .is_some_and(|v| v.to_string_lossy().starts_with(TAG_SYNTHETICS));
 
         for span in &spans {
@@ -420,17 +425,6 @@ fn metric_value_is_1(span: &ObjectMap, key: &str) -> bool {
         Some(f) => f == 1.0,
         None => false,
     }
-}
-
-fn legacy_trace_for_stats(trace: &TraceEvent) -> TraceEvent {
-    let map = trace
-        .value()
-        .as_object()
-        .map(native_to_legacy)
-        .unwrap_or_default();
-    let mut legacy = TraceEvent::default();
-    *legacy.value_mut() = Value::Object(map);
-    legacy
 }
 
 /// Returns true if span is top-level.
