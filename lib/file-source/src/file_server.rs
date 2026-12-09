@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use file_source_common::{
     FileFingerprint, FileSourceInternalEvents, Fingerprinter, OwnerGeneration, PrefixWanted,
     ReadFrom,
-    checkpointer::{Checkpointer, CheckpointsView, ReaderCheckpoint},
+    checkpointer::{Checkpointer, CheckpointsView, ReaderCheckpoint, StartPosition},
 };
 use futures::{
     Future, Sink, SinkExt,
@@ -1334,8 +1334,14 @@ where
 
         let checkpoints = checkpointer.view();
 
-        for (_key, path, file_id) in existing_files {
-            self.watch_new_file(path, file_id, &mut fp_map, &checkpoints, true)
+        // Selected before any of these files registers a reader: one that shares its fingerprint
+        // with another would otherwise start where that reader was opened, not at the checkpoint.
+        let selected: Vec<_> = existing_files
+            .iter()
+            .map(|(_, _, file_id)| checkpoints.get_start(*file_id, !self.ignore_checkpoints))
+            .collect();
+        for ((_key, path, file_id), start) in existing_files.into_iter().zip(selected) {
+            self.watch_new_file(path, file_id, start, &mut fp_map, &checkpoints, true)
                 .await;
         }
         self.emit_open_and_idle_counts(&fp_map);
@@ -2638,7 +2644,10 @@ where
                     }
                 } else {
                     // untracked file fingerprint
-                    self.watch_new_file(path, file_id, fp_map, checkpoints, false)
+                    // Opting out of checkpoints ignores persisted positions only: live readers'
+                    // progress, such as an archive preserved by a rekey, still applies.
+                    let start = checkpoints.get_start(file_id, !self.ignore_checkpoints);
+                    self.watch_new_file(path, file_id, start, fp_map, checkpoints, false)
                         .await;
                     if let Some(watcher) = fp_map.get(&file_id) {
                         tracked_path_index.inserted(
@@ -3553,6 +3562,7 @@ where
         &mut self,
         path: PathBuf,
         file_id: FileFingerprint,
+        start: Option<StartPosition>,
         fp_map: &mut ReaderRegistry,
         checkpoints: &CheckpointsView,
         startup: bool,
@@ -3574,17 +3584,14 @@ where
         // `kubernetes_logs` source returns the files well after start-up, once it has populated
         // them from the k8s metadata, so we now just always use the checkpoints unless opted out.
         // https://github.com/vectordotdev/vector/issues/7139
-        // Opting out ignores persisted positions only: live readers' progress, such as an archive
-        // preserved by a rekey, still applies.
-        let (read_from, checkpoint_is_durable, resume_checkpointed_gzip) =
-            match checkpoints.get_start(file_id, !self.ignore_checkpoints) {
-                Some(start) => (
-                    ReadFrom::Checkpoint(start.position),
-                    start.durable,
-                    start.resume_gzip,
-                ),
-                None => (fallback, false, false),
-            };
+        let (read_from, checkpoint_is_durable, resume_checkpointed_gzip) = match start {
+            Some(start) => (
+                ReadFrom::Checkpoint(start.position),
+                start.durable,
+                start.resume_gzip,
+            ),
+            None => (fallback, false, false),
+        };
 
         match FileWatcher::new_with_checkpointed_gzip(
             path.clone(),
@@ -3638,18 +3645,18 @@ where
                 if let Some(previous) = fp_map.get(&file_id) {
                     checkpoints.discard_reader(previous.generation(), previous.get_file_position());
                 }
+                // `ignore_older` opens a file at its end whatever the checkpoint says. Nothing in
+                // between was read, so the checkpoint keeps its own position.
+                let position =
+                    start.map_or_else(|| watcher.get_file_position(), |start| start.position);
                 if checkpoint_is_durable {
                     checkpoints.register_reader_from_checkpoint(
                         Some(file_id),
                         watcher.generation(),
-                        watcher.get_file_position(),
+                        position,
                     );
                 } else {
-                    checkpoints.register_reader(
-                        Some(file_id),
-                        watcher.generation(),
-                        watcher.get_file_position(),
-                    );
+                    checkpoints.register_reader(Some(file_id), watcher.generation(), position);
                 }
                 checkpoints.set_reader_gzip_read_skipped(
                     watcher.generation(),
@@ -8090,7 +8097,14 @@ mod tests {
         let checkpoints = CheckpointsView::default();
         let mut readers = ReaderRegistry::new();
         server
-            .watch_new_file(current.clone(), file_id, &mut readers, &checkpoints, true)
+            .watch_new_file(
+                current.clone(),
+                file_id,
+                checkpoints.get_start(file_id, true),
+                &mut readers,
+                &checkpoints,
+                true,
+            )
             .await;
         let watcher = readers.get_mut(&file_id).unwrap();
         let generation = watcher.generation();
@@ -8555,7 +8569,14 @@ mod tests {
         let checkpoints = CheckpointsView::default();
         let mut readers = ReaderRegistry::new();
         server
-            .watch_new_file(source.clone(), key, &mut readers, &checkpoints, true)
+            .watch_new_file(
+                source.clone(),
+                key,
+                checkpoints.get_start(key, true),
+                &mut readers,
+                &checkpoints,
+                true,
+            )
             .await;
         assert!(readers[&key].gzip_read_skipped());
 
@@ -8678,13 +8699,167 @@ mod tests {
 
         let mut readers = ReaderRegistry::new();
         server
-            .watch_new_file(path, key, &mut readers, &checkpoints, false)
+            .watch_new_file(
+                path,
+                key,
+                checkpoints.get_start(key, true),
+                &mut readers,
+                &checkpoints,
+                false,
+            )
             .await;
 
         assert_eq!(
             readers[&key].get_file_position(),
             10,
             "ignore_checkpoints concerns persisted positions, not live reader progress"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_skipped_by_ignore_older_does_not_position_another_with_its_fingerprint() {
+        #[derive(Clone, Copy, Debug)]
+        enum FreshFile {
+            OpenedLast,
+            OpenedFirst,
+            AppearsLater,
+        }
+
+        /// Run over a file skipped by `ignore_older` and a fresh one that share their first line,
+        /// and return the emitted lines.
+        async fn run(order: FreshFile, checkpoint: Option<u64>) -> Vec<Bytes> {
+            let directory = tempfile::tempdir().unwrap();
+            let data_dir = tempfile::tempdir().unwrap();
+            let skipped = directory.path().join("skipped.log");
+            let fresh = directory.path().join("fresh.log");
+            let write_fresh = || std::fs::write(&fresh, b"header\nfresh\n").unwrap();
+
+            // Startup opens files in creation order.
+            if matches!(order, FreshFile::OpenedFirst) {
+                write_fresh();
+                sleep(Duration::from_millis(20)).await;
+            }
+            std::fs::write(
+                &skipped,
+                b"header\nan old record, longer than the fresh file\n",
+            )
+            .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&skipped)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+            if matches!(order, FreshFile::OpenedLast) {
+                sleep(Duration::from_millis(20)).await;
+                write_fresh();
+            }
+
+            let paths_provider = crate::paths_provider::Glob::new(
+                &[directory.path().join("*.log")],
+                &[],
+                glob::MatchOptions::default(),
+                NoopEmitter,
+            )
+            .unwrap();
+            let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+            server.ignore_checkpoints = false;
+            server.ignore_before = calculate_ignore_before(Some(60));
+            server.glob_minimum_cooldown = Duration::from_millis(20);
+            if let Some(position) = checkpoint {
+                let mut small = file_source_common::KnownSmallFiles::default();
+                let key = server
+                    .fingerprinter
+                    .fingerprint_or_emit(&skipped, &mut small, &NoopEmitter)
+                    .await
+                    .unwrap();
+                let previous = Checkpointer::new(data_dir.path());
+                previous.view().register_reader_from_checkpoint(
+                    Some(key),
+                    file_source_common::next_owner_generation(),
+                    position,
+                );
+                previous.write_checkpoints().await.unwrap();
+            }
+
+            let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (result, ()) = futures::future::join(
+                server.run(
+                    CollectSink(Arc::clone(&lines)),
+                    Box::pin(sleep(Duration::from_millis(600))),
+                    Box::pin(sleep(Duration::from_millis(600))),
+                    Checkpointer::new(data_dir.path()),
+                ),
+                async {
+                    if matches!(order, FreshFile::AppearsLater) {
+                        sleep(Duration::from_millis(200)).await;
+                        write_fresh();
+                    }
+                },
+            )
+            .await;
+            result.unwrap();
+            let lines = lines.lock().unwrap();
+            lines.iter().map(|line| line.text.clone()).collect()
+        }
+
+        let expected = [Bytes::from_static(b"header"), Bytes::from_static(b"fresh")];
+        for order in [
+            FreshFile::OpenedLast,
+            FreshFile::OpenedFirst,
+            FreshFile::AppearsLater,
+        ] {
+            assert_eq!(run(order, None).await, expected, "{order:?}");
+            assert_eq!(
+                run(order, Some(7)).await,
+                expected[1..],
+                "{order:?}, resuming from a checkpoint"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_skipped_by_ignore_older_keeps_its_persisted_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"read\nunread\n").unwrap();
+        let paths_provider = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&path),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        // Every file is older than a cutoff in the future.
+        server.ignore_before = Some(Utc::now() + chrono::Duration::hours(1));
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let key = server
+            .fingerprinter
+            .fingerprint_or_emit(&path, &mut small, &NoopEmitter)
+            .await
+            .unwrap();
+        let checkpointer = Checkpointer::new(data_dir.path());
+        let checkpoints = checkpointer.view();
+        let mut readers = ReaderRegistry::new();
+        let start = Some(StartPosition {
+            position: 5,
+            durable: true,
+            resume_gzip: false,
+        });
+        server
+            .watch_new_file(path, key, start, &mut readers, &checkpoints, true)
+            .await;
+        assert_eq!(readers[&key].get_file_position(), 12);
+        checkpointer.write_checkpoints().await.unwrap();
+
+        let mut restored = Checkpointer::new(data_dir.path());
+        restored.read_checkpoints(None).await;
+        assert_eq!(
+            restored.view().get(key),
+            Some(5),
+            "the skipped records were never read"
         );
     }
 
@@ -8716,7 +8891,14 @@ mod tests {
         let mut readers = ReaderRegistry::new();
         for path in [first, second.clone()] {
             server
-                .watch_new_file(path, key, &mut readers, &checkpoints, true)
+                .watch_new_file(
+                    path,
+                    key,
+                    checkpoints.get_start(key, true),
+                    &mut readers,
+                    &checkpoints,
+                    true,
+                )
                 .await;
         }
         let survivor = &readers[&key];
@@ -10446,7 +10628,14 @@ mod tests {
         let checkpoints = resumed.view();
         let mut readers = ReaderRegistry::new();
         server
-            .watch_new_file(path, key, &mut readers, &checkpoints, true)
+            .watch_new_file(
+                path,
+                key,
+                checkpoints.get_start(key, true),
+                &mut readers,
+                &checkpoints,
+                true,
+            )
             .await;
         let reader = readers.get_mut(&key).unwrap();
         assert_eq!(reader.get_file_position(), 6);
@@ -10500,6 +10689,7 @@ mod tests {
             .watch_new_file(
                 path.clone(),
                 key,
+                first_checkpointer.view().get_start(key, true),
                 &mut first_readers,
                 &first_checkpointer.view(),
                 true,
@@ -10522,7 +10712,14 @@ mod tests {
         let checkpoints = restored.view();
         let mut readers = ReaderRegistry::new();
         restarted_server
-            .watch_new_file(path, key, &mut readers, &checkpoints, true)
+            .watch_new_file(
+                path,
+                key,
+                checkpoints.get_start(key, true),
+                &mut readers,
+                &checkpoints,
+                true,
+            )
             .await;
 
         let mut lines = Vec::new();
@@ -10671,6 +10868,7 @@ mod tests {
             .watch_new_file(
                 path,
                 new_key,
+                restored_checkpoints.get_start(new_key, true),
                 &mut restarted_readers,
                 &restored_checkpoints,
                 true,
@@ -10903,7 +11101,14 @@ mod tests {
         let stale = FileFingerprint::DevInode(u64::MAX, u64::MAX);
         assert_ne!(stale, file_id);
         file_server
-            .watch_new_file(path.clone(), stale, &mut fp_map, &checkpoints, false)
+            .watch_new_file(
+                path.clone(),
+                stale,
+                checkpoints.get_start(stale, true),
+                &mut fp_map,
+                &checkpoints,
+                false,
+            )
             .await;
         assert_eq!(
             fp_map.len(),
@@ -10912,7 +11117,14 @@ mod tests {
         );
         assert_eq!(checkpoints.get(stale), None);
         file_server
-            .watch_new_file(path.clone(), file_id, &mut fp_map, &checkpoints, false)
+            .watch_new_file(
+                path.clone(),
+                file_id,
+                checkpoints.get_start(file_id, true),
+                &mut fp_map,
+                &checkpoints,
+                false,
+            )
             .await;
 
         let watcher = fp_map.get(&file_id).expect("the watcher must be installed");
@@ -10948,11 +11160,25 @@ mod tests {
         let mut readers = ReaderRegistry::new();
 
         server
-            .watch_new_file(path.clone(), file_id, &mut readers, &checkpoints, true)
+            .watch_new_file(
+                path.clone(),
+                file_id,
+                checkpoints.get_start(file_id, true),
+                &mut readers,
+                &checkpoints,
+                true,
+            )
             .await;
         let first_generation = readers.get(&file_id).unwrap().generation();
         server
-            .watch_new_file(path, file_id, &mut readers, &checkpoints, true)
+            .watch_new_file(
+                path,
+                file_id,
+                checkpoints.get_start(file_id, true),
+                &mut readers,
+                &checkpoints,
+                true,
+            )
             .await;
 
         let reader = readers.get(&file_id).unwrap();

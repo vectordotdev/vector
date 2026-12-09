@@ -271,7 +271,8 @@ impl CheckpointsView {
     }
 
     /// Return the current progress for one reader, without including other generations that share
-    /// its fingerprint.
+    /// its fingerprint. Where a reader was merely opened is not progress: until it emits a record,
+    /// it has none beyond its checkpoint, however much of the file it was told to skip.
     ///
     /// # Panics
     ///
@@ -281,7 +282,15 @@ impl CheckpointsView {
             .read()
             .expect("reader checkpoints poisoned")
             .get(&generation)
-            .map(|reader| reader.read_position.max(reader.acknowledged))
+            .map(|reader| {
+                if reader.acknowledgement_target > reader.acknowledged {
+                    reader.read_position.max(reader.acknowledged)
+                } else if reader.durable {
+                    reader.acknowledged
+                } else {
+                    0
+                }
+            })
     }
 
     /// Return the last position that is safe to persist, excluding a rotation drain that is still
