@@ -195,6 +195,8 @@ pub enum TlsError {
     CaStackPush { source: ErrorStack },
     #[snafu(display("Invalid TLS cipher policy: {}", source))]
     InvalidCipherPolicy { source: ErrorStack },
+    #[snafu(display("Invalid TLS cipher policy: `{}` {}", field, reason))]
+    MalformedCipherPolicy { field: &'static str, reason: String },
     #[snafu(display("A TLS cipher policy is already set"))]
     CipherPolicyAlreadySet,
 }

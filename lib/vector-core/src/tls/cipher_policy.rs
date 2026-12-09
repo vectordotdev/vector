@@ -2,8 +2,13 @@
 //!
 //! `SslConnector::builder` and `SslAcceptor::mozilla_intermediate` set their own cipher lists,
 //! which replace any `CipherString` set in the OpenSSL configuration file. An application that
-//! embeds Vector and needs a specific TLS 1.2 cipher list or TLS 1.3 ciphersuite policy on every
-//! TLS connection sets it once, at startup, with [`set_cipher_policy`].
+//! embeds Vector and needs a specific TLS 1.2 cipher list or TLS 1.3 ciphersuite policy sets it
+//! once, at startup, with [`set_cipher_policy`].
+//!
+//! The policy covers the contexts built by [`super::tls_connector_builder`] and
+//! [`super::TlsSettings::acceptor`], which most clients and servers use. It doesn't reach TLS that
+//! a dependency manages itself, for example the Kubernetes client (`kube`), librdkafka, or a
+//! `reqwest` client with its own TLS backend. Those need their own configuration.
 
 use std::sync::OnceLock;
 
@@ -13,11 +18,14 @@ use openssl::{
 };
 use snafu::ResultExt;
 
-use super::{CipherPolicyAlreadySetSnafu, InvalidCipherPolicySnafu, Result};
+use super::{
+    CipherPolicyAlreadySetSnafu, InvalidCipherPolicySnafu, MalformedCipherPolicySnafu, Result,
+};
 
 static CIPHER_POLICY: OnceLock<CipherPolicy> = OnceLock::new();
 
-/// The ciphers offered and accepted by every TLS context Vector builds.
+/// The ciphers offered and accepted by the TLS contexts Vector builds. See
+/// [`set_cipher_policy`] for which contexts those are.
 ///
 /// A `None` field keeps that context's default.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -31,6 +39,38 @@ pub struct CipherPolicy {
 }
 
 impl CipherPolicy {
+    /// Rejects what OpenSSL would panic on or silently accept.
+    fn validate(&self) -> Result<()> {
+        for (field, value) in [
+            ("cipher_list", &self.cipher_list),
+            ("ciphersuites", &self.ciphersuites),
+        ] {
+            if value.as_deref().is_some_and(|value| value.contains('\0')) {
+                return MalformedCipherPolicySnafu {
+                    field,
+                    reason: "contains a NUL byte",
+                }
+                .fail();
+            }
+        }
+        // `set_ciphersuites` also accepts the IANA name of a TLS 1.2 suite, for example
+        // `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`, and adds it to the context's TLS 1.2 ciphers, where
+        // `cipher_list` no longer controls it. IANA names of TLS 1.2 and earlier suites contain
+        // `_WITH_`; TLS 1.3 names don't.
+        if let Some(suite) = self
+            .ciphersuites
+            .as_deref()
+            .and_then(|suites| suites.split(':').find(|suite| suite.contains("_WITH_")))
+        {
+            return MalformedCipherPolicySnafu {
+                field: "ciphersuites",
+                reason: format!("names the TLS 1.2 suite `{suite}`; list it in `cipher_list`"),
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
     fn apply(&self, context: &mut SslContextBuilder) -> std::result::Result<(), ErrorStack> {
         if let Some(cipher_list) = &self.cipher_list {
             context.set_cipher_list(cipher_list)?;
@@ -42,15 +82,20 @@ impl CipherPolicy {
     }
 }
 
-/// Sets the cipher policy for every TLS client and server context Vector builds from now on.
+/// Sets the cipher policy for the TLS client and server contexts Vector builds from now on: those
+/// built by [`super::tls_connector_builder`] and [`super::TlsSettings::acceptor`]. TLS that a
+/// dependency manages itself, for example the Kubernetes client (`kube`), librdkafka, or a
+/// `reqwest` client with its own TLS backend, isn't covered and needs its own configuration.
 ///
 /// Call once, before building any TLS context. Contexts built earlier keep their ciphers.
 ///
 /// # Errors
 ///
 /// Returns an error if OpenSSL rejects the cipher list or the ciphersuites, for example because
-/// none of the named ciphers is available, or if a policy is already set.
+/// none of the named ciphers is available, if either contains a NUL byte, if the ciphersuites
+/// name a TLS 1.2 suite, or if a policy is already set.
 pub fn set_cipher_policy(policy: CipherPolicy) -> Result<()> {
+    policy.validate()?;
     let mut probe = SslContextBuilder::new(SslMethod::tls()).context(InvalidCipherPolicySnafu)?;
     policy.apply(&mut probe).context(InvalidCipherPolicySnafu)?;
     CIPHER_POLICY
@@ -199,6 +244,37 @@ mod tests {
             assert!(matches!(
                 set_cipher_policy(policy),
                 Err(TlsError::InvalidCipherPolicy { .. })
+            ));
+        }
+        for (policy, bad_field) in [
+            (
+                CipherPolicy {
+                    cipher_list: Some("ECDHE-RSA-AES128-GCM-SHA256\0".into()),
+                    ciphersuites: None,
+                },
+                "cipher_list",
+            ),
+            (
+                CipherPolicy {
+                    cipher_list: None,
+                    ciphersuites: Some("TLS_AES_128_GCM_SHA256\0".into()),
+                },
+                "ciphersuites",
+            ),
+            // OpenSSL accepts this and would allow the CBC suite on TLS 1.2.
+            (
+                CipherPolicy {
+                    cipher_list: Some(TLS12_ALLOWED.into()),
+                    ciphersuites: Some(
+                        "TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA".into(),
+                    ),
+                },
+                "ciphersuites",
+            ),
+        ] {
+            assert!(matches!(
+                set_cipher_policy(policy),
+                Err(TlsError::MalformedCipherPolicy { field, .. }) if field == bad_field
             ));
         }
         assert!(cipher_policy().is_none());
