@@ -33,12 +33,10 @@ jobs:
   # Jobs install the publisher version and SHA-256 pinned by that checkout.
   # Trust authorized GitHub release publishers: run/tag and checksum checks do not
   # prove build provenance. Stronger provenance verification is deferred.
-  # Enable only after historical backfill and the repository/key migration are ready.
   inputs:
     if: >-
       github.repository_id == '146327667' &&
       github.ref == 'refs/heads/master' &&
-      vars.PACKAGE_REPOSITORIES_ENABLED == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
