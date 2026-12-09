@@ -547,6 +547,12 @@ where
                 }
             },
             Event::Metric(metric) => {
+                // The tags leave out the message, because error messages have too many distinct
+                // values. `%vector.dropped` has all of it, as for logs that use the Vector namespace.
+                metric
+                    .metadata_mut()
+                    .value_mut()
+                    .insert(path!("vector", "dropped"), self.dropped_data(reason, error));
                 if let Some(metadata_key) = log_schema().metadata_key() {
                     metric.replace_tag(format!("{metadata_key}.dropped.reason"), reason.into());
                     metric.replace_tag(
@@ -1765,6 +1771,34 @@ mod tests {
     }
 
     #[test]
+    fn dropped_metric_error_can_be_read_downstream() {
+        let edit = remap(RemapConfig {
+            source: Some(".tags.code = string!(.tags.missing)".to_owned()),
+            drop_on_error: true,
+            reroute_dropped: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut edit_state = edit.new_state();
+        let dropped = transform_one_fallible(&edit, &mut edit_state, gauge_with_region())
+            .expect_err("the metric should go to the dropped output");
+
+        // Metric encodings don't include `%` metadata, so a `remap` that takes the `dropped`
+        // output reads the error.
+        let read = remap(RemapConfig {
+            source: Some(".tags.error = %vector.dropped.message".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut read_state = read.new_state();
+        let output = transform_one(&read, &mut read_state, dropped).unwrap();
+        assert_eq!(
+            output.as_metric().tag_value("error").as_deref(),
+            Some("function call error for \"string\" at (13:35): expected string, got null")
+        );
+    }
+
+    #[test]
     fn remap_timezone_fallback() {
         let error = Event::from_json_value(
             serde_json::json!({"timestamp": "2022-12-27 00:00:00"}),
@@ -2006,8 +2040,21 @@ mod tests {
                     MetricValue::Counter { value: 1.0 },
                     // The schema definition is set in the topology, which isn't used in this test. Setting the definition
                     // to the actual value to skip the assertion here
-                    EventMetadata::default()
-                        .with_schema_definition(output.metadata().schema_definition()),
+                    EventMetadata::default_with_value(
+                        serde_json::json!({
+                            "vector": {
+                                "dropped": {
+                                    "reason": "abort",
+                                    "message": "aborted",
+                                    "component_id": "remapper",
+                                    "component_type": "remap",
+                                    "component_kind": "transform",
+                                }
+                            }
+                        })
+                        .into(),
+                    )
+                    .with_schema_definition(output.metadata().schema_definition()),
                 )
                 .with_tags(Some(metric_tags! {
                     "hello" => "goodbye",
@@ -2029,8 +2076,21 @@ mod tests {
                     MetricValue::Counter { value: 1.0 },
                     // The schema definition is set in the topology, which isn't used in this test. Setting the definition
                     // to the actual value to skip the assertion here
-                    EventMetadata::default()
-                        .with_schema_definition(output.metadata().schema_definition()),
+                    EventMetadata::default_with_value(
+                        serde_json::json!({
+                            "vector": {
+                                "dropped": {
+                                    "reason": "error",
+                                    "message": "function call error for \"string\" at (62:82): expected string, got null",
+                                    "component_id": "remapper",
+                                    "component_type": "remap",
+                                    "component_kind": "transform",
+                                }
+                            }
+                        })
+                        .into(),
+                    )
+                    .with_schema_definition(output.metadata().schema_definition()),
                 )
                 .with_tags(Some(metric_tags! {
                     "not_hello" => "oops",

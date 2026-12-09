@@ -223,6 +223,15 @@ components: transforms: "remap": {
 				output can be accessed by specifying `foo.dropped` as the input to another
 				component. Events sent to this output will be in their original form,
 				omitting any partial modification that took place before the error or abort.
+
+				These events also get an object that says why they were dropped, with
+				`reason` (`error` or `abort`), `message`, `component_id`, `component_type`,
+				and `component_kind`. Metrics and logs that use the Vector namespace get it
+				in `%vector.dropped`, and other logs get it in `.metadata.dropped`. Metrics
+				also get `metadata.dropped.*` tags, without the message. Metric encodings
+				don't include `%` metadata, so to see the message of a dropped metric, read
+				it in a `remap` transform that takes this output, for example with
+				`log(%vector.dropped.message, level: "warn")`.
 				"""
 		},
 	]
