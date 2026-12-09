@@ -195,19 +195,19 @@ pub(super) struct KubernetesEventsLeaderElectionConfig {
     #[configurable(metadata(docs::examples = "observability"))]
     pub(super) lease_namespace: Option<String>,
 
-    /// Environment variable containing this replica's leader election identity.
+    /// Identity of this replica for leader election.
     ///
-    /// Vector reads this environment variable and falls back to `HOSTNAME` if it is unset or
-    /// empty.
+    /// Defaults to the `VECTOR_SELF_POD_NAME` environment variable. If the value is empty or is
+    /// still the default `${VECTOR_SELF_POD_NAME}` template, Vector reads the
+    /// `VECTOR_SELF_POD_NAME` environment variable and falls back to `HOSTNAME` when it is unset
+    /// or empty.
     ///
     /// The resolved value must be unique per replica; if two replicas share an identity, both
-    /// treat the Lease as self-held and stream events simultaneously. In Kubernetes, expose
-    /// `metadata.name` via the Downward API as `VECTOR_SELF_POD_NAME`, or point
-    /// `identity_env_var` at another environment variable with a unique per-replica value (for
-    /// example, when running multiple Vector processes on the same host).
-    #[serde(default = "default_identity_env_var")]
-    #[configurable(metadata(docs::examples = "VECTOR_SELF_POD_NAME"))]
-    pub(super) identity_env_var: String,
+    /// treat the Lease as self-held and stream events simultaneously. Set an explicit value when
+    /// multiple Vector processes run on the same host.
+    #[serde(default = "default_identity_env_template")]
+    #[configurable(metadata(docs::examples = "vector-0"))]
+    pub(super) identity: String,
 
     /// Lease duration.
     ///
@@ -237,7 +237,7 @@ impl Default for KubernetesEventsLeaderElectionConfig {
             enabled: false,
             lease_name: None,
             lease_namespace: None,
-            identity_env_var: DEFAULT_IDENTITY_ENV_VAR.to_string(),
+            identity: default_identity_env_template(),
             lease_duration_seconds: DEFAULT_LEASE_DURATION_SECS,
             renew_deadline_seconds: DEFAULT_RENEW_DEADLINE_SECS,
             retry_period_seconds: DEFAULT_RETRY_PERIOD_SECS,
@@ -279,8 +279,8 @@ const fn default_watch_timeout_seconds() -> u32 {
     DEFAULT_WATCH_TIMEOUT_SECS
 }
 
-fn default_identity_env_var() -> String {
-    DEFAULT_IDENTITY_ENV_VAR.to_string()
+pub(super) fn default_identity_env_template() -> String {
+    format!("${{{DEFAULT_IDENTITY_ENV_VAR}}}")
 }
 
 const fn default_lease_duration_seconds() -> u64 {

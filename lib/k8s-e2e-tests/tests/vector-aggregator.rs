@@ -191,7 +191,6 @@ fn kubernetes_events_leader_election_values(
                 enabled: true
                 lease_name: "{lease_name}"
                 lease_namespace: "{namespace}"
-                identity_env_var: HOSTNAME
                 lease_duration_seconds: 8
                 renew_deadline_seconds: 5
                 retry_period_seconds: 1

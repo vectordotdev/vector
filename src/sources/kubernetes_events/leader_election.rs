@@ -24,7 +24,10 @@ use tokio::select;
 use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use vector_lib::internal_event::emit;
 
-use super::config::{self, FALLBACK_IDENTITY_ENV_VAR, KubernetesEventsLeaderElectionConfig};
+use super::config::{
+    self, DEFAULT_IDENTITY_ENV_VAR, FALLBACK_IDENTITY_ENV_VAR,
+    KubernetesEventsLeaderElectionConfig, default_identity_env_template,
+};
 #[cfg(test)]
 use super::kube_timestamp_to_chrono;
 use crate::{
@@ -180,7 +183,7 @@ impl LeaderElectionSettings {
         Ok(Some(Self {
             lease_name,
             lease_namespace: resolve_lease_namespace(config.lease_namespace.as_deref()),
-            identity: resolve_identity(&config.identity_env_var)?,
+            identity: resolve_identity(&config.identity)?,
             lease_duration: Duration::from_secs(config.lease_duration_seconds),
             renew_deadline: Duration::from_secs(config.renew_deadline_seconds),
             retry_period: Duration::from_secs(config.retry_period_seconds),
@@ -491,26 +494,30 @@ impl<'a> LeadershipRenewer<'a> {
     }
 }
 
-fn resolve_identity(identity_env_var: &str) -> crate::Result<String> {
-    resolve_identity_from(identity_env_var, |name| env::var(name).ok()).map_err(Into::into)
+fn resolve_identity(configured: &str) -> crate::Result<String> {
+    resolve_identity_from(configured, |name| env::var(name).ok()).map_err(Into::into)
 }
 
 fn resolve_identity_from(
-    identity_env_var: &str,
+    configured: &str,
     mut get_env: impl FnMut(&str) -> Option<String>,
 ) -> Result<String, String> {
-    if let Some(identity) = get_env(identity_env_var).and_then(non_empty_trimmed) {
-        return Ok(identity);
-    }
-
-    if identity_env_var != FALLBACK_IDENTITY_ENV_VAR
-        && let Some(identity) = get_env(FALLBACK_IDENTITY_ENV_VAR).and_then(non_empty_trimmed)
+    if let Some(identity) = non_empty_trimmed(configured)
+        && identity != default_identity_env_template()
     {
         return Ok(identity);
     }
 
+    if let Some(identity) = get_env(DEFAULT_IDENTITY_ENV_VAR).and_then(non_empty_trimmed) {
+        return Ok(identity);
+    }
+
+    if let Some(identity) = get_env(FALLBACK_IDENTITY_ENV_VAR).and_then(non_empty_trimmed) {
+        return Ok(identity);
+    }
+
     Err(format!(
-        "leader election is enabled but neither {identity_env_var} nor {FALLBACK_IDENTITY_ENV_VAR} is set"
+        "leader election is enabled but neither {DEFAULT_IDENTITY_ENV_VAR} nor {FALLBACK_IDENTITY_ENV_VAR} is set"
     ))
 }
 
@@ -835,20 +842,52 @@ mod tests {
     }
 
     #[test]
-    fn leader_election_identity_uses_configured_env_var() {
-        let identity = resolve_identity_from("POD_NAME", |name| match name {
-            "POD_NAME" => Some("vector-0".to_string()),
-            FALLBACK_IDENTITY_ENV_VAR => Some("fallback".to_string()),
-            _ => None,
-        })
-        .expect("identity should resolve");
+    fn leader_election_rejects_lease_duration_beyond_kubernetes_range() {
+        let config = KubernetesEventsLeaderElectionConfig {
+            enabled: true,
+            lease_name: Some("events".to_string()),
+            lease_duration_seconds: i32::MAX as u64 + 1,
+            ..KubernetesEventsLeaderElectionConfig::default()
+        };
+
+        let error = LeaderElectionSettings::from_config(&config)
+            .expect_err("the Lease API rejects durations beyond i32::MAX");
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "leader_election.lease_duration_seconds must not exceed {}",
+                i32::MAX
+            )
+        );
+    }
+
+    #[test]
+    fn leader_election_identity_uses_configured_value() {
+        let identity =
+            resolve_identity_from(" vector-0 ", |_| None).expect("identity should resolve");
 
         assert_eq!(identity, "vector-0");
     }
 
     #[test]
+    fn leader_election_identity_resolves_env_var_for_blank_or_default_value() {
+        let default = default_identity_env_template();
+        for configured in ["", "  ", default.as_str()] {
+            let identity = resolve_identity_from(configured, |name| match name {
+                DEFAULT_IDENTITY_ENV_VAR => Some("vector-0".to_string()),
+                FALLBACK_IDENTITY_ENV_VAR => Some("vector-hostname".to_string()),
+                _ => None,
+            })
+            .expect("identity should resolve");
+
+            assert_eq!(identity, "vector-0");
+        }
+    }
+
+    #[test]
     fn leader_election_identity_falls_back_to_hostname() {
-        let identity = resolve_identity_from("POD_NAME", |name| match name {
+        let identity = resolve_identity_from(&default_identity_env_template(), |name| match name {
             FALLBACK_IDENTITY_ENV_VAR => Some("vector-hostname".to_string()),
             _ => None,
         })
@@ -859,10 +898,10 @@ mod tests {
 
     #[test]
     fn leader_election_identity_errors_when_missing() {
-        let error =
-            resolve_identity_from("POD_NAME", |_| None).expect_err("identity should be required");
+        let error = resolve_identity_from(&default_identity_env_template(), |_| None)
+            .expect_err("identity should be required");
 
-        assert!(error.contains("POD_NAME"));
+        assert!(error.contains(DEFAULT_IDENTITY_ENV_VAR));
         assert!(error.contains(FALLBACK_IDENTITY_ENV_VAR));
     }
 
