@@ -342,10 +342,21 @@ impl LeaseCoordinator {
             return Ok(LeaseUpdate::HeldByOther);
         };
 
-        let replaced = self
+        let replaced = match self
             .api
             .replace(&self.settings.lease_name, &PostParams::default(), &updated)
-            .await?;
+            .await
+        {
+            Ok(replaced) => replaced,
+            // Standbys racing for the same expired Lease all read the same resourceVersion, so
+            // all but one of their writes lose the compare-and-swap. While acquiring, that is
+            // ordinary contention rather than a failure: the next tick retries. A renewal is the
+            // leader's own lease, so a conflict there is a real error that must stay retryable.
+            Err(KubeError::Api(status)) if status.is_conflict() && checkpoints.is_none() => {
+                return Ok(LeaseUpdate::HeldByOther);
+            }
+            Err(error) => return Err(error),
+        };
         self.observe_lease(&replaced);
         Ok(LeaseUpdate::Held { prior_checkpoints })
     }
@@ -1488,6 +1499,99 @@ mod tests {
                 http::Method::POST
             ],
             "losing the create race must return to waiting and retry the acquisition"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn lost_acquisition_race_is_silent_and_retried() {
+        use crate::event::Metric;
+        use vector_lib::{event::MetricValue, metrics::Controller};
+
+        fn error_count(controller: &Controller) -> f64 {
+            controller
+                .capture_metrics()
+                .into_iter()
+                .filter(|metric: &Metric| metric.name() == "component_errors_total")
+                .filter_map(|metric| match metric.value() {
+                    MetricValue::Counter { value } => Some(*value),
+                    _ => None,
+                })
+                .sum()
+        }
+
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().unwrap();
+        controller.reset();
+
+        // A lease held by another replica, already past its duration. The spec is fixed so the
+        // replica's local observation of it keeps aging across requests.
+        let expired_lease = serde_json::to_vec(&make_lease(
+            Some("vector-1"),
+            Some(Utc::now() - ChronoDuration::seconds(16)),
+            Some(2),
+        ))
+        .unwrap();
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let service = {
+            let put_count = Arc::clone(&put_count);
+            service_fn(move |request: Request<Body>| {
+                let response = if request.method() == http::Method::PUT {
+                    put_count.fetch_add(1, Ordering::SeqCst);
+                    json_response(
+                        StatusCode::CONFLICT,
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Failure",
+                            "message": "the object has been modified",
+                            "reason": "Conflict",
+                            "code": 409,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                } else {
+                    json_response(StatusCode::OK, expired_lease.clone())
+                };
+                async move { Ok::<_, std::io::Error>(response) }
+            })
+        };
+        let coordinator =
+            LeaseCoordinator::new(Client::new(service, "default"), leader_settings("vector-0"));
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+
+        // Observe the lease once; only after the lease duration has passed locally may this
+        // replica treat it as expired and try to take it.
+        assert_eq!(
+            coordinator
+                .try_acquire_or_renew(None)
+                .await
+                .expect("observing another replica's lease is not an error"),
+            LeaseUpdate::HeldByOther
+        );
+        tokio::time::advance(coordinator.settings.lease_duration).await;
+
+        // The takeover write loses the compare-and-swap to whichever replica won the race.
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                coordinator.wait_for_leadership(&mut shutdown, "config"),
+            )
+            .await
+            .is_err(),
+            "a lost acquisition race must keep waiting for leadership"
+        );
+
+        assert_eq!(
+            put_count.load(Ordering::SeqCst),
+            1,
+            "the takeover must reach the conflicting replace"
+        );
+        assert_eq!(
+            error_count(controller),
+            0.0,
+            "losing an acquisition race must not count as a leader election error"
         );
     }
 
