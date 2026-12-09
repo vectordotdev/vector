@@ -36,8 +36,7 @@ use crate::{
 };
 
 const CHECKPOINTS_ANNOTATION: &str = "kubernetes-events.vector.dev/resource-version-checkpoints";
-const LEGACY_WATERMARK_ANNOTATION: &str = "kubernetes-events.vector.dev/watermark";
-const CHECKPOINTS_VERSION: u8 = 2;
+const CHECKPOINTS_VERSION: u8 = 1;
 // Kubernetes validates the combined byte length of all annotation keys and values against this
 // limit. Keeping the calculation local avoids turning an oversized checkpoint into renewal loss.
 const KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES: usize = 256 * 1024;
@@ -60,14 +59,12 @@ impl ResourceVersionCheckpoints {
     }
 
     /// Resumes from the checkpoints loaded from the Lease, or starts fresh if they are missing,
-    /// unreadable, or were written for a different configuration.
+    /// unreadable, written in an incompatible format version, or for a different configuration.
     fn resume(load: CheckpointLoad, configuration_hash: &str) -> (Self, CheckpointResume) {
         let status = match &load {
             CheckpointLoad::Missing => CheckpointResume::Missing,
             CheckpointLoad::InvalidJson => CheckpointResume::Invalid,
-            CheckpointLoad::Loaded(checkpoints) if checkpoints.version != CHECKPOINTS_VERSION => {
-                CheckpointResume::VersionMismatch
-            }
+            CheckpointLoad::VersionMismatch => CheckpointResume::VersionMismatch,
             CheckpointLoad::Loaded(checkpoints)
                 if checkpoints.configuration_hash != configuration_hash =>
             {
@@ -105,6 +102,7 @@ impl ResourceVersionCheckpoints {
 enum CheckpointLoad {
     Missing,
     InvalidJson,
+    VersionMismatch,
     Loaded(ResourceVersionCheckpoints),
 }
 
@@ -155,6 +153,13 @@ impl LeaderElectionSettings {
 
         if config.lease_duration_seconds == 0 {
             return Err("leader_election.lease_duration_seconds must be greater than 0".into());
+        }
+        if config.lease_duration_seconds > i32::MAX as u64 {
+            return Err(format!(
+                "leader_election.lease_duration_seconds must not exceed {}",
+                i32::MAX
+            )
+            .into());
         }
         if config.renew_deadline_seconds == 0 {
             return Err("leader_election.renew_deadline_seconds must be greater than 0".into());
@@ -584,6 +589,12 @@ fn prepare_lease_update(
     Some(lease)
 }
 
+/// The leading fields of the checkpoint annotation, read before parsing the full payload.
+#[derive(Deserialize)]
+struct CheckpointHeader {
+    version: u8,
+}
+
 fn lease_checkpoints(lease: &Lease) -> CheckpointLoad {
     let Some(raw) = lease
         .metadata
@@ -593,6 +604,13 @@ fn lease_checkpoints(lease: &Lease) -> CheckpointLoad {
     else {
         return CheckpointLoad::Missing;
     };
+
+    let Ok(header) = serde_json::from_str::<CheckpointHeader>(raw) else {
+        return CheckpointLoad::InvalidJson;
+    };
+    if header.version != CHECKPOINTS_VERSION {
+        return CheckpointLoad::VersionMismatch;
+    }
 
     serde_json::from_str(raw).map_or(CheckpointLoad::InvalidJson, CheckpointLoad::Loaded)
 }
@@ -609,15 +627,12 @@ fn set_checkpoint_annotation(metadata: &mut ObjectMeta, checkpoints: &ResourceVe
         .as_ref()
         .into_iter()
         .flatten()
-        .filter(|(key, _)| {
-            key.as_str() != CHECKPOINTS_ANNOTATION && key.as_str() != LEGACY_WATERMARK_ANNOTATION
-        })
+        .filter(|(key, _)| key.as_str() != CHECKPOINTS_ANNOTATION)
         .map(|(key, value)| key.len() + value.len())
         .sum::<usize>();
     let size = other_annotations_size + CHECKPOINTS_ANNOTATION.len() + serialized.len();
 
     let annotations = metadata.annotations.get_or_insert_with(Default::default);
-    annotations.remove(LEGACY_WATERMARK_ANNOTATION);
     if size <= KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES {
         annotations.insert(CHECKPOINTS_ANNOTATION.to_string(), serialized);
     } else {
@@ -661,7 +676,8 @@ fn locally_observed_lease_is_expired(
 }
 
 fn duration_as_i32(duration: Duration) -> i32 {
-    i32::try_from(duration.as_secs()).unwrap_or(i32::MAX)
+    i32::try_from(duration.as_secs())
+        .expect("leader election durations are bounded by i32::MAX in from_config")
 }
 
 fn kube_micro_time(timestamp: DateTime<Utc>) -> MicroTime {
@@ -1122,6 +1138,22 @@ mod tests {
     }
 
     #[test]
+    fn lease_checkpoints_reports_version_mismatch_before_parsing_streams() {
+        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let mut lease = make_lease(Some("vector-0"), Some(now), Some(1));
+        lease
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(
+                CHECKPOINTS_ANNOTATION.to_string(),
+                r#"{"version":0,"configuration_hash":"config","streams":[]}"#.into(),
+            );
+
+        assert_eq!(lease_checkpoints(&lease), CheckpointLoad::VersionMismatch);
+    }
+
+    #[test]
     fn checkpoint_resume_requires_matching_configuration_and_version() {
         let persisted = checkpoints("config-a", &[("all", "123")]);
         assert_eq!(
@@ -1132,15 +1164,11 @@ mod tests {
             (persisted.clone(), CheckpointResume::Resumed)
         );
 
-        let (reset, status) = ResourceVersionCheckpoints::resume(
-            CheckpointLoad::Loaded(persisted.clone()),
-            "config-b",
-        );
+        let (reset, status) =
+            ResourceVersionCheckpoints::resume(CheckpointLoad::Loaded(persisted), "config-b");
         assert_eq!(reset.get("all"), None);
         assert_eq!(status, CheckpointResume::ConfigurationChanged);
 
-        let mut future = persisted;
-        future.version = CHECKPOINTS_VERSION + 1;
         let (reset, status) =
             ResourceVersionCheckpoints::resume(CheckpointLoad::VersionMismatch, "config-a");
         assert_eq!(reset.get("all"), None);
@@ -1208,15 +1236,11 @@ mod tests {
     fn lease_update_omits_checkpoints_that_exceed_annotation_limit() {
         let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
         let mut lease = make_lease(Some("vector-0"), Some(now), Some(1));
-        let annotations = lease
+        lease
             .metadata
             .annotations
-            .get_or_insert_with(Default::default);
-        annotations.insert(
-            LEGACY_WATERMARK_ANNOTATION.to_string(),
-            "legacy".to_string(),
-        );
-        annotations.insert("example.com/other".to_string(), "keep-me".to_string());
+            .get_or_insert_with(Default::default)
+            .insert("example.com/other".to_string(), "keep-me".to_string());
 
         let oversized = checkpoints(
             "config",
@@ -1236,7 +1260,6 @@ mod tests {
             .expect("unrelated annotations should remain");
 
         assert!(!annotations.contains_key(CHECKPOINTS_ANNOTATION));
-        assert!(!annotations.contains_key(LEGACY_WATERMARK_ANNOTATION));
         assert_eq!(
             annotations.get("example.com/other").map(String::as_str),
             Some("keep-me")
@@ -1282,38 +1305,6 @@ mod tests {
                 .and_then(|annotations| annotations.get("example.com/other"))
                 .map(String::as_str),
             Some("keep-me")
-        );
-    }
-
-    #[test]
-    fn checkpoint_write_removes_legacy_watermark() {
-        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let mut lease = make_lease(Some("vector-0"), Some(now), Some(1));
-        lease
-            .metadata
-            .annotations
-            .get_or_insert_with(Default::default)
-            .insert(
-                LEGACY_WATERMARK_ANNOTATION.to_string(),
-                "legacy".to_string(),
-            );
-        let updated = checkpoints("config", &[("all", "123")]);
-
-        let prepared = prepare_lease_update(
-            lease,
-            &leader_settings("vector-0"),
-            now,
-            false,
-            Some(&updated),
-        )
-        .expect("self-held lease should renew");
-
-        assert!(
-            prepared
-                .metadata
-                .annotations
-                .as_ref()
-                .is_none_or(|annotations| !annotations.contains_key(LEGACY_WATERMARK_ANNOTATION))
         );
     }
 }
