@@ -204,6 +204,7 @@ def measure_stable_pods(probe, attempts=3):
     for attempt in range(1, attempts + 1):
         pods = probe.pods(running=True)
         names = [pod["metadata"]["name"] for pod in pods]
+        uids = {pod["metadata"]["uid"] for pod in pods}
         try:
             result = measure_pods(pods)
         except subprocess.CalledProcessError as error:
@@ -224,7 +225,7 @@ def measure_stable_pods(probe, attempts=3):
             log(f"Measurement attempt {attempt}/{attempts} failed ({error}); retrying...")
             time.sleep(15)
             continue
-        if probe.pods(running=True) != pods:
+        if {pod["metadata"]["uid"] for pod in probe.pods(running=True)} != uids:
             if attempt == attempts:
                 raise RuntimeError(
                     f"Pod set changed during measurement ({len(pods)} pods); "
