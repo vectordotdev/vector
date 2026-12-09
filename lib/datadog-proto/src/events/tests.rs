@@ -882,3 +882,20 @@ fn legacy_tracer_payload_scans_non_root_spans_for_sampling_mechanism() {
         &value!({})
     );
 }
+
+#[test]
+fn non_utf8_bytes_attribute_encodes_as_bytes_value() {
+    let raw = bytes::Bytes::from_static(&[0xff, 0xfe]);
+    let event = ObjectMap::from([(
+        "attributes".into(),
+        Value::Object(ObjectMap::from([("bin".into(), Value::Bytes(raw.clone()))])),
+    )]);
+    let encoded = encode_tracer_payload(&event);
+    let key_ref = u32::try_from(encoded.strings.iter().position(|s| s == "bin").unwrap()).unwrap();
+    assert_eq!(
+        encoded.chunks[0].attributes.get(&key_ref),
+        Some(&AnyValue {
+            value: Some(IdxValue::BytesValue(raw.to_vec())),
+        })
+    );
+}
