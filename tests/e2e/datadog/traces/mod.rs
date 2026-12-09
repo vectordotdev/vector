@@ -1201,4 +1201,117 @@ mod tests {
         differences.retain(|difference| difference.contains("span=0000000000000003"));
         assert_eq!(differences.len(), 2, "{differences:#?}");
     }
+
+    fn dm_record(chunk_dm: Option<&str>, span_dm: Option<&str>) -> AgentPayload {
+        let mut s = span("service", 1, 2, 0);
+        if let Some(value) = span_dm {
+            s.meta.insert("_dd.p.dm".into(), value.into());
+        }
+        let mut chunk = TraceChunk {
+            priority: 1,
+            spans: vec![s],
+            ..Default::default()
+        };
+        if let Some(value) = chunk_dm {
+            chunk.tags.insert("_dd.p.dm".into(), value.into());
+        }
+        AgentPayload {
+            tracer_payloads: vec![TracerPayload {
+                language_name: "python".into(),
+                chunks: vec![chunk],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn dm_values(record: &AgentPayload) -> (Option<&str>, Option<&str>) {
+        let chunk = &record.tracer_payloads[0].chunks[0];
+        (
+            chunk.tags.get("_dd.p.dm").map(String::as_str),
+            chunk.spans[0].meta.get("_dd.p.dm").map(String::as_str),
+        )
+    }
+
+    #[test]
+    fn sampling_mechanism_target_and_gap_cover_edge_cases() {
+        const GAP: &str = "sampling-mechanism-not-propagated";
+
+        // Chunk tag propagates to untagged span on target, stays absent with gap.
+        let input = dm_record(Some("-4"), None);
+        assert_eq!(
+            dm_values(&expected_mapping(input.clone(), None)),
+            (Some("-4"), None)
+        );
+        assert_eq!(
+            dm_values(&expected_mapping(input, Some(GAP))),
+            (Some("-4"), Some("-4"))
+        );
+
+        // Unsigned form canonicalizes to `-<n>` on target; gap keeps original.
+        let unsigned = dm_record(Some("4"), None);
+        assert_eq!(
+            dm_values(&expected_mapping(unsigned.clone(), None)),
+            (Some("4"), None)
+        );
+        assert_eq!(
+            dm_values(&expected_mapping(unsigned, Some(GAP))),
+            (Some("-4"), Some("-4"))
+        );
+
+        // Chunk tag wins over differing span meta on target.
+        assert_eq!(
+            dm_values(&expected_mapping(
+                dm_record(Some("-3"), Some("-4")),
+                Some(GAP)
+            )),
+            (Some("-3"), Some("-3"))
+        );
+
+        // Span-only mechanism propagates to chunk tags on target.
+        assert_eq!(
+            dm_values(&expected_mapping(dm_record(None, Some("-4")), Some(GAP))),
+            (Some("-4"), Some("-4"))
+        );
+
+        // Unparseable values are dropped on target and preserved by the gap.
+        for bad in ["+4", "bad"] {
+            let input = dm_record(Some(bad), Some(bad));
+            assert_eq!(
+                dm_values(&expected_mapping(input.clone(), None)),
+                (Some(bad), Some(bad))
+            );
+            assert_eq!(dm_values(&expected_mapping(input, Some(GAP))), (None, None));
+        }
+
+        // Sink-owned `_dd.p.dm` in `metrics` and `meta_struct` is stripped on target and
+        // preserved by the gap, without `collision-meta-kept` clobbering the canonical value.
+        let mut with_other_maps = dm_record(Some("-3"), Some("-4"));
+        let span = &mut with_other_maps.tracer_payloads[0].chunks[0].spans[0];
+        span.metrics.insert("_dd.p.dm".into(), 4.0);
+        span.meta_struct.insert("_dd.p.dm".into(), vec![1, 2, 3]);
+        let with_gap = expected_mapping(with_other_maps.clone(), None);
+        assert_eq!(dm_values(&with_gap), (Some("-3"), Some("-4")));
+        let with_gap_span = &with_gap.tracer_payloads[0].chunks[0].spans[0];
+        assert_eq!(with_gap_span.metrics.get("_dd.p.dm"), Some(&4.0));
+        assert_eq!(
+            with_gap_span.meta_struct.get("_dd.p.dm").map(Vec::as_slice),
+            Some([1, 2, 3].as_slice())
+        );
+        let target = expected_mapping(with_other_maps, Some(GAP));
+        assert_eq!(dm_values(&target), (Some("-3"), Some("-3")));
+        let target_span = &target.tracer_payloads[0].chunks[0].spans[0];
+        assert!(!target_span.metrics.contains_key("_dd.p.dm"));
+        assert!(!target_span.meta_struct.contains_key("_dd.p.dm"));
+
+        // Unparseable `_dd.p.dm` colliding with `metrics` also stays dropped on target.
+        let mut bad_collision = dm_record(None, Some("bad"));
+        bad_collision.tracer_payloads[0].chunks[0].spans[0]
+            .metrics
+            .insert("_dd.p.dm".into(), 4.0);
+        assert_eq!(
+            dm_values(&expected_mapping(bad_collision, Some(GAP))),
+            (None, None)
+        );
+    }
 }
