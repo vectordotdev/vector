@@ -416,7 +416,7 @@ components: sources: internal_metrics: {
 			tags:              _component_tags
 		}
 		component_batch_flushes_total: {
-			description:       "The number of batches the sink released for sending, grouped by the reason the batch was released."
+			description:       "The number of batches released by a sink batcher, tagged by flush reason."
 			type:              "counter"
 			default_namespace: "vector"
 			tags: _component_tags & {
@@ -572,7 +572,7 @@ components: sources: internal_metrics: {
 			}
 		}
 		component_sent_batch_events: {
-			description:       "The number of events in each batch the sink delivered successfully."
+			description:       "The number of events in each batch delivered by the sink."
 			type:              "histogram"
 			default_namespace: "vector"
 			tags:              _component_tags

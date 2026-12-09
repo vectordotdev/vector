@@ -194,7 +194,8 @@ mod test {
         assert_eq!(batch, Some(vec![1, 2]));
     }
 
-    fn flush_count(reason: &str) -> f64 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn flush_count(reason: &str) -> u64 {
         vector_core::metrics::Controller::get()
             .unwrap()
             .capture_metrics()
@@ -203,8 +204,8 @@ mod test {
                 metric.name() == "component_batch_flushes_total"
                     && metric.tag_value("reason").as_deref() == Some(reason)
             })
-            .map_or(0.0, |metric| match metric.value() {
-                vector_core::event::MetricValue::Counter { value } => *value,
+            .map_or(0, |metric| match metric.value() {
+                vector_core::event::MetricValue::Counter { value } => *value as u64,
                 value => panic!("expected a counter, got {value:?}"),
             })
     }
@@ -230,8 +231,8 @@ mod test {
         let batches: Vec<_> = batcher.collect().await;
 
         assert_eq!(batches, vec![vec![1, 2], vec![3], vec![4, 5], vec![6]]);
-        assert_eq!(flush_count("size"), 2.0);
-        assert_eq!(flush_count("timeout"), 1.0);
-        assert_eq!(flush_count("shutdown"), 1.0);
+        assert_eq!(flush_count("size"), 2);
+        assert_eq!(flush_count("timeout"), 1);
+        assert_eq!(flush_count("shutdown"), 1);
     }
 }

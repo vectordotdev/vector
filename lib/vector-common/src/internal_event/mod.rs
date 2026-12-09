@@ -26,9 +26,7 @@ pub use metrics::SharedString;
 pub use optional_tag::OptionalTag;
 pub use prelude::{error_stage, error_type};
 pub use service::{CallError, PollReadyError};
-pub use sink_batch::{
-    BatchFlushReason, BatchFlushed, BatchFlushedHandle, BatchSent, BatchSentHandle,
-};
+pub use sink_batch::{BatchFlushReason, BatchFlushed, BatchSent};
 
 use crate::json_size::JsonSize;
 
