@@ -13,7 +13,7 @@ components: sources: kubernetes_events: {
 		deployment_roles: ["aggregator"]
 		development:      "beta"
 		egress_method:    "stream"
-		stateful:         false
+		stateful:         true
 	}
 
 	features: {
@@ -45,8 +45,9 @@ components: sources: kubernetes_events: {
 			"""
 				The service account running Vector must be allowed to `list` and `watch` `events` in the
 				`events.k8s.io` API group (via a `ClusterRole` when `namespaces` is empty, or a `Role` in
-				each configured namespace). Kubernetes's built-in `view` `ClusterRole` only grants access to
-				core-group `events` (`apiGroups: [""]`), not `events.k8s.io`.
+				each configured namespace). Before Kubernetes 1.35, the built-in `view` `ClusterRole` only
+				grants access to core-group `events` (`apiGroups: [""]`), not `events.k8s.io`. From
+				Kubernetes 1.35 onward it covers `events.k8s.io` as well.
 				""",
 			"""
 				When `leader_election.enabled` is `true`, the service account must also be allowed to `get`,
@@ -79,9 +80,15 @@ components: sources: kubernetes_events: {
 				  - apiGroups: ["events.k8s.io"]
 				    resources: ["events"]
 				    verbs: ["list", "watch"]
+				  - apiGroups: ["coordination.k8s.io"]
+				    resources: ["leases"]
+				    verbs: ["get", "create", "update"]
 				```
 
-				When `namespaces` is set, grant the same rule with a `Role` and `RoleBinding` in each
+				The `coordination.k8s.io` `leases` rule is only needed when `leader_election.enabled`
+				is `true`, and is only used in the lease namespace.
+
+				When `namespaces` is set, grant the same rules with a `Role` and `RoleBinding` in each
 				configured namespace instead.
 				"""
 		}
