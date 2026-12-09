@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     io::Cursor,
     sync::{
         Arc, Mutex,
@@ -21,12 +22,12 @@ use crate::{
     encoding::FixedEncodable,
     test::{SizedRecord, acknowledge, install_tracing_helpers},
     variants::disk_v2::{
-        Buffer, DiskBufferConfig, DiskBufferConfigBuilder, WriterError, common::MAX_FILE_ID,
-        record::RECORD_HEADER_LEN, writer::RecordWriter,
+        Buffer, BufferReader, BufferWriter, DiskBufferConfig, DiskBufferConfigBuilder, WriterError,
+        common::MAX_FILE_ID, ledger::Ledger, record::RECORD_HEADER_LEN, writer::RecordWriter,
     },
 };
 
-use super::read_next_some;
+use super::{read_next, read_next_some};
 
 mod action;
 use self::action::{Action, arb_actions};
@@ -35,7 +36,7 @@ mod common;
 use self::common::{Progress, arb_buffer_config};
 
 mod filesystem;
-use self::filesystem::TestFilesystem;
+use self::filesystem::{TestFilesystem, WriteCompletion};
 
 mod record;
 use self::record::Record;
@@ -90,17 +91,8 @@ async fn assert_parked_reader_reads_flushed_record(
     after_flush: AfterFlush,
 ) {
     let dir = tempdir().unwrap();
-    let config = DiskBufferConfigBuilder::from_path(dir.path())
-        .filesystem(TestFilesystem::default())
-        .write_buffer_size(write_buffer_size)
-        // Syncing the data file also lands deferred writes, so it must not happen during the test.
-        .flush_interval(Duration::from_secs(3600))
-        .build()
-        .unwrap();
     let (mut writer, mut reader, ledger) =
-        Buffer::from_config_inner(config, BufferUsageHandle::noop())
-            .await
-            .unwrap();
+        create_buffer_with_test_filesystem(dir.path(), write_buffer_size).await;
     writer
         .write_record(SizedRecord::new(record_size))
         .await
@@ -108,7 +100,9 @@ async fn assert_parked_reader_reads_flushed_record(
     writer.flush().await.unwrap();
     let first = read_next_some(&mut reader).await;
 
-    ledger.filesystem().set_deferred_writes(true);
+    ledger
+        .filesystem()
+        .set_write_completion(WriteCompletion::OnFlush);
     let mut pending_read = spawn(read_next_some(&mut reader));
     assert_pending!(pending_read.poll());
     writer
@@ -154,6 +148,133 @@ async fn reader_reads_buffered_record_flushed_before_close() {
 #[tokio::test]
 async fn reader_reads_unbuffered_record_written_before_close() {
     assert_parked_reader_reads_flushed_record(64, 128, AfterFlush::Close).await;
+}
+
+type TestBufferParts = (
+    BufferWriter<SizedRecord, TestFilesystem>,
+    BufferReader<SizedRecord, TestFilesystem>,
+    Arc<Ledger<TestFilesystem>>,
+);
+
+/// Creates a buffer on a [`TestFilesystem`] whose data file is never synced during a test.
+///
+/// Syncing the data file lands queued and deferred writes, so it must not happen behind a test's
+/// back.
+async fn create_buffer_with_test_filesystem(
+    path: &std::path::Path,
+    write_buffer_size: usize,
+) -> TestBufferParts {
+    let config = DiskBufferConfigBuilder::from_path(path)
+        .filesystem(TestFilesystem::default())
+        .write_buffer_size(write_buffer_size)
+        .flush_interval(Duration::from_secs(3600))
+        .build()
+        .unwrap();
+    Buffer::from_config_inner(config, BufferUsageHandle::noop())
+        .await
+        .unwrap()
+}
+
+/// Polls `future` to completion, landing the writes it queues each time it waits for them.
+fn complete_with_queued_writes<F: Future>(filesystem: &TestFilesystem, future: F) -> F::Output {
+    let mut task = spawn(future);
+    loop {
+        if let Poll::Ready(output) = task.poll() {
+            return output;
+        }
+        assert!(
+            filesystem.complete_queued_writes(),
+            "future is waiting for something other than a queued write"
+        );
+    }
+}
+
+/// What else is dropped while the first, cancelled write is still in flight.
+enum WhileInFlight {
+    /// Nothing; the first write lands before anything else happens.
+    Nothing,
+    /// A write of another buffered record and then a flush, both waiting on the first write.
+    BufferedWriteAndFlush,
+}
+
+/// Asserts that dropping a write and flush while the data file write is in flight neither
+/// duplicates the record nor loses track of it.
+///
+/// The data file accepts the bytes before the flush waits for them, so the record lands in the
+/// file even though the future is dropped. A later flush has to finish publishing it without
+/// writing it again, and the next record must follow it.
+///
+/// While that write is in flight, the data file accepts nothing more, so a dropped write or flush
+/// behind it must keep any records it was handling for a later flush.
+async fn assert_cancelled_write_lands_once(
+    write_buffer_size: usize,
+    while_in_flight: WhileInFlight,
+) {
+    let dir = tempdir().unwrap();
+    let (mut writer, mut reader, ledger) =
+        create_buffer_with_test_filesystem(dir.path(), write_buffer_size).await;
+    let filesystem = ledger.filesystem();
+    filesystem.set_write_completion(WriteCompletion::Manual);
+    let first = SizedRecord::new(128);
+    let second = SizedRecord::new(129);
+    let mut expected = vec![first.clone()];
+
+    let mut cancelled = spawn(async {
+        writer.write_record(first.clone()).await.unwrap();
+        writer.flush().await.unwrap();
+    });
+    assert_pending!(cancelled.poll());
+    drop(cancelled);
+
+    if matches!(while_in_flight, WhileInFlight::BufferedWriteAndFlush) {
+        let buffered = SizedRecord::new(130);
+        let mut write = spawn(writer.write_record(buffered.clone()));
+        assert_pending!(write.poll());
+        drop(write);
+        let mut flush = spawn(writer.flush());
+        assert_pending!(flush.poll());
+        drop(flush);
+        expected.push(buffered);
+    }
+    assert!(filesystem.complete_queued_writes());
+
+    complete_with_queued_writes(filesystem, writer.flush()).unwrap();
+    complete_with_queued_writes(filesystem, writer.write_record(second.clone())).unwrap();
+    complete_with_queued_writes(filesystem, writer.flush()).unwrap();
+    writer.close();
+    expected.push(second);
+
+    let mut records = Vec::new();
+    while let Some(record) = timeout(Duration::from_secs(1), read_next(&mut reader))
+        .await
+        .expect("reader should reach end of input")
+    {
+        records.push(record);
+    }
+    assert_eq!(records, expected);
+    for record in records {
+        acknowledge(record).await;
+    }
+    timeout(Duration::from_secs(1), reader.finish())
+        .await
+        .expect("finish should not wait once every record is acknowledged")
+        .unwrap();
+    assert_eq!(ledger.get_total_buffer_size(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_flush_does_not_duplicate_buffered_record() {
+    assert_cancelled_write_lands_once(4096, WhileInFlight::Nothing).await;
+}
+
+#[tokio::test]
+async fn cancelled_write_publishes_unbuffered_record_once() {
+    assert_cancelled_write_lands_once(64, WhileInFlight::Nothing).await;
+}
+
+#[tokio::test]
+async fn flush_cancelled_behind_in_flight_write_keeps_buffered_record() {
+    assert_cancelled_write_lands_once(4096, WhileInFlight::BufferedWriteAndFlush).await;
 }
 
 /// Model for the filesystem.

@@ -4,6 +4,7 @@ use std::{
     fmt,
     io::{self, ErrorKind},
     marker::PhantomData,
+    mem,
     num::NonZeroUsize,
     path::Path,
     sync::Arc,
@@ -324,13 +325,18 @@ pub(super) struct FlushResult {
 /// order to provide this information, we track the number of events represented by a record when
 /// writing its serialized form.
 ///
-/// If an implicit buffer flush must be performed before a write can complete, or a manual flush is
-/// requested, we return this information to the caller, letting them know how many events, and how
-/// many bytes, were flushed.
+/// Writes handed to the inner writer are reported only once the inner writer has completed them,
+/// by [`TrackingBufWriter::complete_writes`] or [`TrackingBufWriter::flush`], so the caller can
+/// publish them as readable. Until then, their events and bytes are held as handed-off writes.
 struct TrackingBufWriter<W> {
     inner: W,
     buf: Vec<u8>,
     unflushed_events: usize,
+    /// Events and bytes handed to `inner` that it may not have completed yet.
+    ///
+    /// These survive a cancelled [`TrackingBufWriter::complete_writes`], so that a later call
+    /// reports them once rather than either losing them or writing the bytes again.
+    handed_off: Option<FlushResult>,
 }
 
 impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
@@ -340,6 +346,7 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
             inner,
             buf: Vec::with_capacity(cap),
             unflushed_events: 0,
+            handed_off: None,
         }
     }
 
@@ -347,89 +354,103 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
     ///
     /// If enough internal buffer capacity is available, then this write will be buffered internally
     /// until [`flush`] is called.  If there's not enough remaining internal buffer capacity, then
-    /// the internal buffer will be flushed to the inner writer first.  If the given buffer is
-    /// larger than the internal buffer capacity, then it will be written directly to the inner
+    /// the internal buffer will be handed to the inner writer first.  If the given buffer is
+    /// larger than the internal buffer capacity, then it will be handed directly to the inner
     /// writer.
     ///
     /// Internally, a counter is kept of how many buffered events are waiting to be flushed. This
-    /// count is incremented every time `write` can fully buffer the record without having to flush
-    /// to the inner writer.
+    /// count is incremented every time `write` can fully buffer the record without having to hand
+    /// it to the inner writer.
     ///
-    /// If this call requires the internal buffer to be flushed out to the inner writer, then the
-    /// write result will indicate how many buffered events were flushed, and their total size in
-    /// bytes.  Additionally, if the given buffer is larger than the internal buffer itself, it will
-    /// also be included in the write result as well.
+    /// This does not wait for the inner writer to complete what it was handed. Call
+    /// [`complete_writes`] afterwards to wait for that and learn how many events, and how many
+    /// bytes, it covered.
     ///
     /// # Errors
     ///
     /// If a write to the inner writer occurs, and that write encounters an error, an error variant
     /// will be returned describing the error.
-    async fn write(&mut self, event_count: usize, buf: &[u8]) -> io::Result<Option<FlushResult>> {
-        let mut flush_result = None;
-
-        // If this write would cause us to exceed our internal buffer capacity, flush whatever we
+    async fn write(&mut self, event_count: usize, buf: &[u8]) -> io::Result<()> {
+        // If this write would cause us to exceed our internal buffer capacity, hand off whatever we
         // have buffered already.
         if self.buf.len() + buf.len() > self.buf.capacity() {
-            flush_result = self.flush().await?;
+            self.write_buffered().await?;
         }
 
         // If the given buffer is too large to be buffered at all, then bypass the internal buffer.
         if buf.len() >= self.buf.capacity() {
-            Self::write_all_and_flush(&mut self.inner, buf).await?;
-
-            let flush_result = flush_result.get_or_insert(FlushResult::default());
-            flush_result.events_flushed += event_count as u64;
-            flush_result.bytes_flushed += buf.len() as u64;
+            self.inner.write_all(buf).await?;
+            self.track_handed_off(event_count as u64, buf.len() as u64);
         } else {
             self.buf.extend_from_slice(buf);
             self.unflushed_events += event_count;
         }
 
-        Ok(flush_result)
+        Ok(())
     }
 
-    /// Flushes the internal buffer to the underlying writer.
+    /// Hands the internal buffer to the inner writer without waiting for the write to complete.
     ///
-    /// Internally, a counter is kept of how many buffered events are waiting to be flushed. This
-    /// count is incremented every time `write` can fully buffer the record without having to flush
-    /// to the inner writer.
+    /// The buffer and its event count are only cleared once the inner writer has accepted the
+    /// bytes, so a call dropped while the inner writer is still busy with an earlier write keeps
+    /// both for the next call.
+    async fn write_buffered(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+
+        let result = self.inner.write_all(&self.buf[..]).await;
+        let events = mem::take(&mut self.unflushed_events) as u64;
+        let bytes = self.buf.len() as u64;
+        self.buf.clear();
+
+        result.map(|()| self.track_handed_off(events, bytes))
+    }
+
+    fn track_handed_off(&mut self, events: u64, bytes: u64) {
+        let handed_off = self.handed_off.get_or_insert_with(FlushResult::default);
+        handed_off.events_flushed += events;
+        handed_off.bytes_flushed += bytes;
+    }
+
+    /// Waits until the inner writer has completed every write handed to it.
     ///
-    /// If any buffered record are present, then the write result will indicate how many
-    /// individual events were flushed, including their total size in bytes.
+    /// A successful `write_all` only means the inner writer accepted the bytes. For `tokio::fs::File`
+    /// that is before the write itself has run, so a reader woken right after could still find the
+    /// data file without the new bytes, and nothing would wake it again once they land. Flushing the
+    /// inner writer waits for the queued write to finish, but does not synchronize the file to disk.
+    ///
+    /// Returns how many events, and how many bytes, the completed writes covered, if any.
+    ///
+    /// # Cancel safety
+    ///
+    /// This is cancel safe. If it is dropped before the inner writer completes, the handed-off
+    /// writes are kept and reported by the next call.
+    ///
+    /// # Errors
+    ///
+    /// If the inner writer fails to complete a write, an error variant will be returned describing
+    /// the error.
+    async fn complete_writes(&mut self) -> io::Result<Option<FlushResult>> {
+        if self.handed_off.is_some() {
+            self.inner.flush().await?;
+        }
+        Ok(self.handed_off.take())
+    }
+
+    /// Flushes the internal buffer to the underlying writer, and waits for it to complete.
+    ///
+    /// If any writes were completed, the result will indicate how many individual events were
+    /// flushed, including their total size in bytes. This includes writes handed off earlier by
+    /// [`write`] that had not yet been completed.
     ///
     /// # Errors
     ///
     /// If a write to the underlying writer occurs, and that write encounters an error, an error variant
     /// will be returned describing the error.
     async fn flush(&mut self) -> io::Result<Option<FlushResult>> {
-        if self.buf.is_empty() {
-            return Ok(None);
-        }
-
-        let events_flushed = self.unflushed_events as u64;
-        let bytes_flushed = self.buf.len() as u64;
-
-        let result = Self::write_all_and_flush(&mut self.inner, &self.buf[..]).await;
-        self.unflushed_events = 0;
-        self.buf.clear();
-
-        result.map(|()| {
-            Some(FlushResult {
-                events_flushed,
-                bytes_flushed,
-            })
-        })
-    }
-
-    /// Writes `buf` to `inner` and waits until the inner writer has completed the write.
-    ///
-    /// A successful `write_all` only means the inner writer accepted the bytes. For `tokio::fs::File`
-    /// that is before the write itself has run, so a reader woken right after could still find the
-    /// data file without the new bytes, and nothing would wake it again once they land. Flushing the
-    /// inner writer waits for the queued write to finish, but does not synchronize the file to disk.
-    async fn write_all_and_flush(inner: &mut W, buf: &[u8]) -> io::Result<()> {
-        inner.write_all(buf).await?;
-        inner.flush().await
+        self.write_buffered().await?;
+        self.complete_writes().await
     }
 
     /// Gets a reference to the underlying writer.
@@ -453,6 +474,7 @@ impl<W: fmt::Debug> fmt::Debug for TrackingBufWriter<W> {
                 &format_args!("{}/{}", self.buf.len(), self.buf.capacity()),
             )
             .field("unflushed_events", &self.unflushed_events)
+            .field("handed_off", &self.handed_off)
             .finish()
     }
 }
@@ -691,27 +713,24 @@ where
         record: T,
     ) -> Result<(usize, Option<FlushResult>), WriterError<T>> {
         let token = self.archive_record(id, record)?;
-        self.flush_record(token).await
+        let bytes_written = self.flush_record(token).await?;
+        let flush_result = self.complete_writes().await.context(IoSnafu)?;
+        Ok((bytes_written, flush_result))
     }
 
     /// Flushes the previously-archived record.
     ///
     /// If the flush is successful, the number of bytes written to the buffer are returned.
-    /// Additionally, if any internal buffers required an implicit flush, the result of that flush
-    /// operation is returned as well.
     ///
     /// As we internally buffers write to the underlying data file, to reduce the number of syscalls
     /// required to pushed serialized records to the data file, we sometimes will write a record
-    /// which would overflow the internal buffer.  Doing so means we have to first flush the buffer
-    /// before continuing with buffering the current write.  As some invariants are based on knowing
-    /// when a record has actually been written to the data file, we return any information of
-    /// implicit flushes so that the writer can be aware of when data has actually made it to the
-    /// data file or not.
+    /// which would overflow the internal buffer.  Doing so means we have to first hand the buffer
+    /// to the data file before continuing with buffering the current write.  This does not wait for
+    /// the data file to complete those writes, so the caller can account for the record before
+    /// waiting. Call [`Self::complete_writes`] afterwards to wait for them and learn how many
+    /// events, and how many bytes, are now readable.
     #[instrument(skip(self), level = "trace")]
-    pub async fn flush_record(
-        &mut self,
-        token: WriteToken,
-    ) -> Result<(usize, Option<FlushResult>), WriterError<T>> {
+    pub async fn flush_record(&mut self, token: WriteToken) -> Result<usize, WriterError<T>> {
         // Make sure the write token we've been given matches whatever the last call to `archive_record` generated.
         let event_count = token.event_count();
         let serialized_len = token.serialized_len();
@@ -721,8 +740,7 @@ where
             "using write token from non-contiguous archival call"
         );
 
-        let flush_result = self
-            .writer
+        self.writer
             .write(event_count, &self.ser_buf[..])
             .await
             .context(IoSnafu)?;
@@ -750,7 +768,21 @@ where
             );
         }
 
-        Ok((serialized_len, flush_result))
+        Ok(serialized_len)
+    }
+
+    /// Waits for the data file to complete the writes handed to it by [`Self::flush_record`].
+    ///
+    /// Returns how many events, and how many bytes, the completed writes covered, if any. This is
+    /// cancel safe: writes not yet reported are reported by the next call, or by [`Self::flush`].
+    ///
+    /// # Errors
+    ///
+    /// If the data file fails to complete a write, an error variant will be returned describing the
+    /// error.
+    #[instrument(skip(self), level = "trace")]
+    pub async fn complete_writes(&mut self) -> io::Result<Option<FlushResult>> {
+        self.writer.complete_writes().await
     }
 
     /// Recovers an archived record that has not yet been flushed.
@@ -961,6 +993,21 @@ where
         self.next_record_id = self
             .ledger
             .publish_writer_progress(flushed_events, flushed_bytes);
+    }
+
+    /// Waits for the data file to complete the writes handed to it, then publishes them, which
+    /// also notifies the reader once all shared state reflects the readable bytes.
+    ///
+    /// This is cancel safe: writes not yet published are published by the next call or flush.
+    async fn publish_completed_writes(&mut self) -> io::Result<()> {
+        let flush_result = match self.writer.as_mut() {
+            Some(writer) => writer.complete_writes().await?,
+            None => None,
+        };
+        if let Some(flush_result) = flush_result {
+            self.publish_flushed_progress(flush_result.events_flushed, flush_result.bytes_flushed);
+        }
+        Ok(())
     }
 
     fn can_write(&self) -> bool {
@@ -1829,14 +1876,15 @@ where
             .as_mut()
             .expect("writer should exist after `ensure_ready_for_write`");
 
-        let (bytes_written, flush_result) = if can_write_record {
+        let bytes_written = if can_write_record {
             // We always return errors here because flushing the record won't return a recoverable
             // error like `DataFileFull`, as that gets checked during archiving. The guard fires
             // Errored automatically on `?` exit.
-            let result = writer.flush_record(token).await?;
-            // Record is durable on disk; disarm so finalizers resolve as Delivered.
+            let bytes_written = writer.flush_record(token).await?;
+            // The record is now buffered or handed to the data file, which will complete the write
+            // even if this future is dropped; disarm so finalizers resolve as Delivered.
             record_finalizers.disarm();
-            result
+            bytes_written
         } else {
             // The record would not fit given the current size of the buffer, so we need to recover it from the
             // writer and hand it back. This looks a little weird because we want to surface deserialize/decoding
@@ -1860,12 +1908,11 @@ where
         // could lead to record ID gaps.
         self.track_write(record_events.get(), bytes_written as u64);
 
-        // If we did flush some buffered writes during this write, however, we now compensate for
-        // that after updating our internal state. Publishing the flushed state also notifies the
-        // reader, after all shared state reflects the readable bytes.
-        if let Some(flush_result) = flush_result {
-            self.publish_flushed_progress(flush_result.events_flushed, flush_result.bytes_flushed);
-        }
+        // If this write handed any buffered writes to the data file, wait for them and publish
+        // them. Waiting only after `track_write` keeps this cancel safe: if this future is dropped
+        // while waiting, the record is already accounted for, and the next flush publishes the
+        // handed-off writes instead of losing or rewriting them.
+        self.publish_completed_writes().await.context(IoSnafu)?;
 
         // A record at or above the write-buffer size forces the buffered writer to
         // flush mid-record, exercising the large-record path that splits a single
