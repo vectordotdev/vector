@@ -77,7 +77,5 @@ components: sinks: vector: {
 
 	how_it_works: components.sinks.vector.how_it_works
 
-	telemetry: metrics: {
-		component_sent_batch_events: components.sources.internal_metrics.output.metrics.component_sent_batch_events
-	}
+	telemetry: metrics: {}
 }

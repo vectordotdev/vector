@@ -17,7 +17,7 @@ use super::{VectorSinkError, compression::VectorCompression};
 use crate::{
     Error,
     event::{EventFinalizers, EventStatus, Finalizable},
-    internal_events::{EndpointBytesSent, VectorSinkBatchDelivered},
+    internal_events::EndpointBytesSent,
     proto::vector as proto_vector,
     sinks::util::uri,
 };
@@ -110,7 +110,6 @@ impl Service<VectorRequest> for VectorService {
         let mut service = self.clone();
         let byte_size = list.request.encoded_len();
         let metadata = std::mem::take(list.metadata_mut());
-        let event_count = metadata.event_count();
         let events_byte_size = metadata.into_events_estimated_json_encoded_byte_size();
 
         let future = async move {
@@ -123,7 +122,6 @@ impl Service<VectorRequest> for VectorService {
                         protocol: &service.protocol,
                         endpoint: &service.endpoint,
                     });
-                    emit!(VectorSinkBatchDelivered { count: event_count });
 
                     VectorResponse { events_byte_size }
                 })

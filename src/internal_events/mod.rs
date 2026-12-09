@@ -149,8 +149,6 @@ mod throttle;
 mod udp;
 #[cfg(unix)]
 mod unix;
-#[cfg(feature = "sinks-vector")]
-mod vector_sink;
 #[cfg(any(feature = "sources-websocket", feature = "sinks-websocket"))]
 mod websocket;
 #[cfg(feature = "sinks-websocket_server")]
@@ -297,8 +295,6 @@ pub(crate) use self::tag_cardinality_limit::*;
 pub(crate) use self::throttle::*;
 #[cfg(unix)]
 pub(crate) use self::unix::*;
-#[cfg(feature = "sinks-vector")]
-pub(crate) use self::vector_sink::*;
 #[cfg(any(feature = "sources-websocket", feature = "sinks-websocket"))]
 pub(crate) use self::websocket::*;
 #[cfg(feature = "sinks-websocket_server")]
