@@ -159,7 +159,6 @@ pub enum HistogramName {
     SourceBufferUtilization,
     TransformBufferUtilization,
     ComponentSentBatchEvents,
-    ComponentSentBatchBytes,
 }
 
 impl HistogramName {
@@ -196,7 +195,6 @@ impl HistogramName {
             Self::SourceBufferUtilization => "source_buffer_utilization",
             Self::TransformBufferUtilization => "transform_buffer_utilization",
             Self::ComponentSentBatchEvents => "component_sent_batch_events",
-            Self::ComponentSentBatchBytes => "component_sent_batch_bytes",
         }
     }
 }
