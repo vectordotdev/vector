@@ -36,7 +36,7 @@ use crate::{
     schema,
     sinks::{
         Healthcheck,
-        gcp_chronicle::{
+        gcp_chronicle_unstructured::{
             compression::ChronicleCompression,
             partitioner::{ChroniclePartitionKey, ChroniclePartitioner},
             sink::ChronicleSink,
@@ -242,7 +242,7 @@ pub struct ChronicleUnstructuredConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,

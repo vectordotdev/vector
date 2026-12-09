@@ -10888,9 +10888,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap 2.14.2",
@@ -13156,7 +13156,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vdev"
-version = "0.3.48"
+version = "0.3.51"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -13398,6 +13398,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-reflection",
+ "tonic-types",
  "tower",
  "tower-http",
  "tower-test",
@@ -13605,6 +13606,7 @@ dependencies = [
  "enumflags2",
  "env-test-util",
  "float_eq",
+ "foreign-types",
  "futures",
  "futures-util",
  "indexmap 2.14.2",
@@ -13892,11 +13894,12 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 [[package]]
 name = "vrl"
 version = "0.40.0"
-source = "git+https://github.com/vectordotdev/vrl.git?branch=main#677c2c195f976bf21751439f337b6b204e7b70c2"
+source = "git+https://github.com/vectordotdev/vrl.git?branch=main#4c91f1833ee8fae25fd7671ce258b5798d45e557"
 dependencies = [
  "aes",
  "aes-siv",
  "arbitrary",
+ "arrayvec",
  "base16",
  "base62",
  "base64-simd",
@@ -14003,6 +14006,7 @@ dependencies = [
  "webbrowser",
  "woothee",
  "xxhash-rust",
+ "zmij",
  "zstd 0.14.5",
 ]
 

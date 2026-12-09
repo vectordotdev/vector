@@ -18,10 +18,7 @@ use vector_lib::{
 
 use crate::{
     SourceSender,
-    config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput,
-    },
+    config::{DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
     internal_events::{EventsReceived, GrpcEventDecodeError, StreamClosedError},
     proto::vector as proto,
     sources::{
@@ -145,9 +142,6 @@ pub struct VectorConfig {
     #[serde(default)]
     tls: Option<TlsEnableableConfig>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     #[serde(default)]
     keepalive: GrpcKeepaliveConfig,
 
@@ -190,7 +184,7 @@ impl VectorConfig {
         if tls_reloader.is_some() && tls_settings.is_raw() {
             return Err(TlsError::ReloaderWithoutTls.into());
         }
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         // Create the custom Vector service (existing).
@@ -246,7 +240,6 @@ impl Default for VectorConfig {
             version: None,
             address: "0.0.0.0:6000".parse().unwrap(),
             tls: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: GrpcKeepaliveConfig::default(),
             log_namespace: None,
         }
