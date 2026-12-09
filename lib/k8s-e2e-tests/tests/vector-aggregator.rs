@@ -12,6 +12,8 @@ use tokio::io::AsyncWriteExt;
 
 const KUBERNETES_EVENTS_LEADER_ELECTION_REASON: &str = "VectorLeaderElectionTest";
 const DUPLICATE_CHECK_WINDOW: Duration = Duration::from_secs(3);
+const KUBERNETES_EVENTS_CHECKPOINTS_ANNOTATION: &str =
+    "kubernetes-events.vector.dev/resource-version-checkpoints";
 
 /// This test validates that vector can deploy with the default
 /// aggregator settings.
@@ -160,6 +162,11 @@ async fn kubernetes_events_leader_election() -> Result<(), Box<dyn std::error::E
     let second_applied = apply_test_event(&namespace, &second_event).await?;
     wait_for_single_holder_emission(&namespace, &override_name, &second_holder, &second_applied)
         .await?;
+
+    // The new leader must resume from the Lease checkpoint rather than replaying the stream,
+    // so the event the previous leader already delivered is never emitted again.
+    assert_no_emission(&namespace, &override_name, &first_applied).await?;
+    wait_for_lease_checkpoints(&namespace, &lease_name).await?;
     drop(vector);
     Ok(())
 }
@@ -355,6 +362,58 @@ async fn event_emissions_by_pod(
         emissions.insert(pod, count);
     }
     Ok(emissions)
+}
+
+/// Fails as soon as any surviving replica emits the event, and passes once a quiet window
+/// elapses with no emission from any of them.
+async fn assert_no_emission(
+    namespace: &str,
+    pod_name_prefix: &str,
+    applied: &AppliedEvent,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + DUPLICATE_CHECK_WINDOW;
+
+    loop {
+        let emissions = event_emissions_by_pod(namespace, pod_name_prefix, applied).await?;
+        if let Some((pod, count)) = emissions.iter().find(|(_, count)| **count > 0) {
+            return Err(format!(
+                "expected no emission of event {} (uid={}, rv={}) after failover, but pod {pod} emitted it {count} time(s); got {emissions:?}",
+                applied.name, applied.uid, applied.resource_version
+            )
+            .into());
+        }
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn wait_for_lease_checkpoints(
+    namespace: &str,
+    lease_name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    loop {
+        let output = kubectl(&["get", "lease", "-n", namespace, lease_name, "-o", "json"]).await?;
+        let lease: serde_json::Value = serde_json::from_str(&output)?;
+        let checkpoints = lease["metadata"]["annotations"]
+            .get(KUBERNETES_EVENTS_CHECKPOINTS_ANNOTATION)
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty());
+
+        if let Some(checkpoints) = checkpoints {
+            return Ok(checkpoints.to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for lease {lease_name} to carry the {KUBERNETES_EVENTS_CHECKPOINTS_ANNOTATION} annotation"
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn wait_for_lease_holder(
