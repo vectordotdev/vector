@@ -10,6 +10,7 @@ use crate::trace::idx::{
 };
 
 const BYTES_TAG_KEY: &str = "$bytes";
+const ESCAPED_OBJECT_KEY: &str = "$object";
 
 /// Wraps binary `bytesValue` / `meta_struct` data in a tagged object so it stays distinct from
 /// UTF-8 strings across `vector-core` protobuf round-trips, which decode every `RawBytes` value as
@@ -29,6 +30,21 @@ pub(super) fn as_tagged_bytes(entries: &ObjectMap) -> Option<Bytes> {
         Value::Bytes(bytes) => Some(bytes.clone()),
         Value::String(text) => Some(Bytes::copy_from_slice(text.as_bytes())),
         _ => None,
+    }
+}
+
+pub(super) fn as_escaped_object(entries: &ObjectMap) -> Option<&ObjectMap> {
+    if entries.len() != 1 {
+        return None;
+    }
+    entries.get(ESCAPED_OBJECT_KEY).and_then(Value::as_object)
+}
+
+fn escape_object_if_needed(object: ObjectMap) -> ObjectMap {
+    if as_tagged_bytes(&object).is_some() || as_escaped_object(&object).is_some() {
+        ObjectMap::from([(ESCAPED_OBJECT_KEY.into(), Value::Object(object))])
+    } else {
+        object
     }
 }
 
@@ -62,7 +78,7 @@ pub(super) fn to_value(
                     .unwrap_or(Value::Null);
                 object.insert(key.into(), item);
             }
-            Ok(Value::Object(object))
+            Ok(Value::Object(escape_object_if_needed(object)))
         }
     }
 }
@@ -124,6 +140,7 @@ pub(super) fn from_value(interner: &mut super::native::Interner, value: &Value) 
             if let Some(bytes) = as_tagged_bytes(entries) {
                 IdxValue::BytesValue(bytes.to_vec())
             } else {
+                let entries = as_escaped_object(entries).unwrap_or(entries);
                 IdxValue::KeyValueList(KeyValueList {
                     key_values: entries
                         .iter()

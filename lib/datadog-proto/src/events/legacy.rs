@@ -4,7 +4,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use vector_core::event::{ObjectMap, Value};
 
 use super::{
-    any_value::{as_tagged_bytes, float_value},
+    any_value::{as_escaped_object, as_tagged_bytes, float_value},
     native::{
         SAMPLING_MECHANISM_TAG, TRACE_ID_HIGH_TAG, field_array, field_bool, field_i64,
         field_object, field_text, field_timestamp, parse_u64_hex, trace_halves, u64_as_i64,
@@ -310,6 +310,7 @@ fn value_to_json(value: &Value) -> JsonValue {
             if let Some(bytes) = as_tagged_bytes(entries) {
                 return JsonValue::String(BASE64_STANDARD.encode(&bytes));
             }
+            let entries = as_escaped_object(entries).unwrap_or(entries);
             let mut object = JsonMap::new();
             for (key, item) in entries {
                 object.insert(key.to_string(), value_to_json(item));

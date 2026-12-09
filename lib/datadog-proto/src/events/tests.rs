@@ -899,3 +899,94 @@ fn non_utf8_bytes_attribute_encodes_as_bytes_value() {
         })
     );
 }
+
+#[test]
+fn colliding_key_value_lists_are_escaped_and_round_trip() {
+    use prost::Message;
+    use vector_core::event::{Event, EventArray, TraceEvent, TraceLayout, proto};
+
+    let strings = Strings::new();
+    let span = idx::Span {
+        attributes: strings.map(vec![
+            (
+                "user-bytes-obj",
+                strings.list(vec![("$bytes", strings.string("hello"))]),
+            ),
+            (
+                "user-object-obj",
+                strings.list(vec![("$object", strings.list(vec![("a", int(1))]))]),
+            ),
+        ]),
+        ..Default::default()
+    };
+    let payload = idx::TracerPayload {
+        chunks: vec![idx::TraceChunk {
+            spans: vec![span],
+            ..Default::default()
+        }],
+        strings: strings.0.into_inner(),
+        ..Default::default()
+    };
+
+    let decoded = decode_tracer_payload(payload).unwrap();
+    let mut trace = TraceEvent::default();
+    trace
+        .metadata_mut()
+        .set_trace_layout(TraceLayout::DatadogIdx);
+    *trace.value_mut() = Value::Object(decoded[0].clone());
+    let encoded_bytes =
+        proto::EventArray::from(EventArray::from(Event::Trace(trace))).encode_to_vec();
+    let decoded_proto = proto::EventArray::decode(encoded_bytes.as_slice()).unwrap();
+    let EventArray::Traces(mut traces) = EventArray::try_from(decoded_proto).unwrap() else {
+        panic!("expected trace event array");
+    };
+    let buffered = traces.remove(0);
+    let event = buffered.as_map();
+
+    // `native_to_legacy` keeps both in `meta` as JSON, never moving them to `meta_struct`.
+    let legacy = native_to_legacy(event);
+    let legacy_span = legacy.get("spans").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    let meta = legacy_span.get("meta").unwrap().as_object().unwrap();
+    let meta_struct = legacy_span.get("meta_struct").unwrap().as_object().unwrap();
+    assert_eq!(
+        meta.get("user-bytes-obj").unwrap(),
+        &Value::from("{\"$bytes\":\"hello\"}")
+    );
+    assert_eq!(
+        meta.get("user-object-obj").unwrap(),
+        &Value::from("{\"$object\":{\"a\":1}}")
+    );
+    assert!(meta_struct.is_empty());
+
+    // `encode_tracer_payload` encodes both back as `KeyValueList`, not `BytesValue`.
+    let reencoded = encode_tracer_payload(event);
+    let table = idx::StringTable::new(&reencoded.strings);
+    let encoded_span = &reencoded.chunks[0].spans[0];
+    let bytes_obj_ref = u32::try_from(
+        reencoded
+            .strings
+            .iter()
+            .position(|s| s == "user-bytes-obj")
+            .unwrap(),
+    )
+    .unwrap();
+    match encoded_span.attributes.get(&bytes_obj_ref) {
+        Some(AnyValue {
+            value: Some(IdxValue::KeyValueList(list)),
+        }) => {
+            assert_eq!(list.key_values.len(), 1);
+            assert_eq!(table.get(list.key_values[0].key), Ok("$bytes"));
+            assert!(matches!(
+                list.key_values[0].value,
+                Some(AnyValue {
+                    value: Some(IdxValue::StringValueRef(idx_ref))
+                }) if table.get(idx_ref) == Ok("hello")
+            ));
+        }
+        other => panic!("expected KeyValueList for user-bytes-obj, got {other:?}"),
+    }
+    let round_tripped = decode_tracer_payload(reencoded).unwrap();
+    assert_eq!(round_tripped, decoded);
+}
