@@ -100,7 +100,7 @@ pub struct NotifyDiscovery {
     /// the logical path. These registrations are supplemental: they are retained even though
     /// they are not themselves implied by an include directory.
     symlink_parent_watches: HashSet<PathBuf>,
-    /// Canonical targets of file symlinks found during the most recent full discovery pass.
+    /// What `file_symlink_targets` returned for the files matched by the last full discovery pass.
     matched_file_symlink_targets: MatchedFileSymlinkTargets,
     receiver: mpsc::Receiver<NotifyMessage>,
     /// Set by `watcher`'s notify callback on a `BackendError`, regardless of whether the
@@ -517,7 +517,8 @@ impl NotifyDiscovery {
         // still follow the symlink and miss its replacement.
         let mut symlink_parent_watches = HashSet::new();
         for path in wanted.keys() {
-            symlink_parent_watches.extend(find_symlink_parents(path).await);
+            let links = find_symlinks(path).await;
+            symlink_parent_watches.extend(links.iter().map(|link| parent_directory(link)));
         }
         self.symlink_parent_watches = symlink_parent_watches;
 
@@ -997,34 +998,59 @@ async fn find_existing_ancestor(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Return the parent directory of every symlink component in `path`. Checking the components
-/// individually matters for a path whose final directory does not exist yet: its canonical form can
-/// preserve the unresolved suffix, but the parent of that suffix would still be reached through the
-/// symlink and would not observe replacement of the symlink itself.
+/// Return every symlink met while resolving `path`. Checking the components individually matters for
+/// a path whose final directory does not exist yet: its canonical form can preserve the unresolved
+/// suffix, but the parent of that suffix would still be reached through the symlink and would not
+/// observe replacement of the symlink itself.
 ///
 /// Every one, not just the first: in `/a/link1/link2/*.log` each link can be retargeted
 /// independently, and a watch on `/a` alone sees nothing when `link2` is replaced. The walk keeps
 /// the logical spelling rather than canonicalizing as it goes, since `symlink_metadata` resolves
 /// every component but the last -- so a nested link is still reported as a link -- and the watch
 /// belongs on the path the configuration named.
-async fn find_symlink_parents(path: &Path) -> Vec<PathBuf> {
-    let mut parents = Vec::new();
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
-        prefix.push(component.as_os_str());
-        let Ok(metadata) = fs::symlink_metadata(&prefix).await else {
-            break;
-        };
-        if metadata.file_type().is_symlink() {
-            parents.push(
-                prefix
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
-            );
+///
+/// A link's target is walked the same way, since it can itself pass through links: with
+/// `app.log -> /data/current/app.log` and `/data/current -> v1`, only `/data` sees `current` being
+/// retargeted. The configuration names no spelling for those links, so they are returned under their
+/// canonical parent, which also makes a cycle end at a link already returned.
+async fn find_symlinks(path: &Path) -> Vec<PathBuf> {
+    let mut links = Vec::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(walked) = pending.pop() {
+        let mut prefix = PathBuf::new();
+        for component in walked.components() {
+            prefix.push(component.as_os_str());
+            let Ok(metadata) = fs::symlink_metadata(&prefix).await else {
+                break;
+            };
+            if !metadata.file_type().is_symlink() {
+                continue;
+            }
+            let parent = parent_directory(&prefix);
+            let link = if path.starts_with(&prefix) {
+                prefix.clone()
+            } else {
+                match fs::canonicalize(&parent).await {
+                    Ok(parent) => parent.join(component),
+                    Err(_) => break,
+                }
+            };
+            if links.contains(&link) {
+                continue;
+            }
+            links.push(link);
+            if let Ok(target) = fs::read_link(&prefix).await {
+                pending.push(parent.join(target));
+            }
         }
     }
-    parents
+    links
+}
+
+fn parent_directory(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
 async fn find_literal_file_symlink_targets(
@@ -1039,49 +1065,35 @@ async fn find_literal_file_symlink_targets(
         {
             continue;
         }
-        let metadata = match fs::symlink_metadata(path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                unresolved = true;
-                continue;
-            }
-        };
-        if !metadata.file_type().is_symlink() {
-            continue;
-        }
-        match fs::canonicalize(path).await {
-            Ok(target) => match fs::metadata(&target).await {
-                Ok(metadata) if metadata.is_file() => {
-                    targets.insert(target);
-                }
-                Ok(_) => {}
-                Err(_) => unresolved = true,
-            },
+        match file_symlink_targets(path).await {
+            Ok(found) => targets.extend(found),
             Err(_) => unresolved = true,
         }
     }
     (targets, unresolved)
 }
 
-pub(crate) async fn matched_file_symlink_target(
-    path: &Path,
-) -> Result<Option<PathBuf>, std::io::Error> {
+/// The paths whose parent directories must be watched for a file symlink at `path`: its canonical
+/// target, and every further link its target is reached through. Empty for anything else.
+pub(crate) async fn file_symlink_targets(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
     let metadata = match fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
     if !metadata.file_type().is_symlink() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let target = fs::canonicalize(path).await?;
-    if fs::metadata(&target).await?.is_file() {
-        Ok(Some(target))
-    } else {
-        Ok(None)
+    if !fs::metadata(&target).await?.is_file() {
+        return Ok(Vec::new());
     }
+    let mut targets = find_symlinks(path).await;
+    // Links within `path` itself are covered by the watches on its include pattern.
+    targets.retain(|link| !path.starts_with(link));
+    targets.push(target);
+    Ok(targets)
 }
 
 /// Canonicalize a watched directory when it exists, while preserving the unresolved suffix for a
@@ -2553,15 +2565,12 @@ mod tests {
         assert!(discovery.is_watched_dir(&logical_dir));
         assert!(!discovery.is_watched_dir(&first_target_dir));
 
-        let first_canonical = matched_file_symlink_target(&include)
-            .await
-            .unwrap()
-            .expect("the matched path is a file symlink");
+        let first_canonical = file_symlink_targets(&include).await.unwrap();
         assert!(
             discovery
                 .update_matched_file_symlink_targets(
                     std::slice::from_ref(&pattern),
-                    HashSet::from([first_canonical]),
+                    first_canonical.into_iter().collect(),
                     false,
                     &NoopEmitter,
                 )
@@ -2579,15 +2588,12 @@ mod tests {
 
         std::fs::remove_file(&include).unwrap();
         std::os::unix::fs::symlink(&second_target, &include).unwrap();
-        let second_canonical = matched_file_symlink_target(&include)
-            .await
-            .unwrap()
-            .expect("the retargeted path is a file symlink");
+        let second_canonical = file_symlink_targets(&include).await.unwrap();
         assert!(
             discovery
                 .update_matched_file_symlink_targets(
                     std::slice::from_ref(&pattern),
-                    HashSet::from([second_canonical]),
+                    second_canonical.into_iter().collect(),
                     false,
                     &NoopEmitter,
                 )
@@ -2690,14 +2696,83 @@ mod tests {
         let link2 = real_outer.join("link2");
         std::os::unix::fs::symlink(&real_inner, &link2).unwrap();
 
-        let parents = find_symlink_parents(&link1.join("link2")).await;
+        let found = find_symlinks(&link1.join("link2")).await;
         assert!(
-            parents.contains(&root.path().to_path_buf()),
-            "the parent of the outer link must be watched, got {parents:?}"
+            found.contains(&link1),
+            "the parent of the outer link must be watched, got {found:?}"
         );
         assert!(
-            parents.contains(&link1),
-            "the parent of the inner link must be watched too, got {parents:?}"
+            found.contains(&link1.join("link2")),
+            "the parent of the inner link must be watched too, got {found:?}"
+        );
+    }
+
+    /// A file or directory symlink can resolve through further symlinks, and retargeting one of those
+    /// is visible only in its own parent directory.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn retargeting_an_intermediate_symlink_is_observed() {
+        for (include, link, target) in [
+            ("logs/app.log", "logs/app.log", "../data/current/app.log"),
+            ("logs/*.log", "logs/app.log", "../data/current/app.log"),
+            ("linked/*.log", "linked", "data/current"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path().join("data");
+            for directory in ["logs", "data", "data/v1", "data/v2"] {
+                std::fs::create_dir(root.path().join(directory)).unwrap();
+            }
+            std::fs::write(data.join("v1/app.log"), b"first\n").unwrap();
+            std::fs::write(data.join("v2/app.log"), b"second\n").unwrap();
+            let current = data.join("current");
+            std::os::unix::fs::symlink("v1", &current).unwrap();
+            std::os::unix::fs::symlink(target, root.path().join(link)).unwrap();
+
+            let pattern = root.path().join(include);
+            let matched = root.path().join(link);
+            let mut discovery = NotifyDiscovery::new(std::slice::from_ref(&pattern), &NoopEmitter)
+                .await
+                .unwrap();
+            // What a full discovery pass reports for the files its globs matched.
+            let targets = file_symlink_targets(&matched).await.unwrap();
+            assert!(
+                discovery
+                    .update_matched_file_symlink_targets(
+                        std::slice::from_ref(&pattern),
+                        targets.into_iter().collect(),
+                        false,
+                        &NoopEmitter,
+                    )
+                    .await
+            );
+
+            std::fs::remove_file(&current).unwrap();
+            std::os::unix::fs::symlink("v2", &current).unwrap();
+            assert!(
+                wait_for_notify_path(&mut discovery, &current).await,
+                "{include}: nothing reported the retargeted link"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_cycles_end_the_walk() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("second", root.join("first")).unwrap();
+        std::os::unix::fs::symlink("./first", root.join("second")).unwrap();
+        std::os::unix::fs::symlink(root.join("first"), root.join("entry")).unwrap();
+
+        let links = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            find_symlinks(&root.join("entry")),
+        )
+        .await
+        .expect("a cycle must not be followed forever");
+        assert_eq!(
+            links,
+            ["entry", "first", "second"].map(|name| root.join(name))
         );
     }
 

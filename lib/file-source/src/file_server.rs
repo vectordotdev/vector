@@ -29,7 +29,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     file_watcher::{FileWatcher, RawLineResult, identify_event_paths, identify_paths_in_tree},
-    notify_watcher::{NotifyDiscovery, NotifyMessage, matched_file_symlink_target},
+    notify_watcher::{NotifyDiscovery, NotifyMessage, file_symlink_targets},
     paths_provider::PathsProvider,
 };
 
@@ -2075,11 +2075,8 @@ where
         let mut retired_identity_index = RetiredIdentityIndex::default();
         for path in self.paths_provider.paths() {
             if notify_discovery.is_some() {
-                match matched_file_symlink_target(&path).await {
-                    Ok(Some(target)) => {
-                        matched_file_symlink_targets.insert(target);
-                    }
-                    Ok(None) => {}
+                match file_symlink_targets(&path).await {
+                    Ok(targets) => matched_file_symlink_targets.extend(targets),
                     Err(_) => unresolved_matched_file_symlinks = true,
                 }
             }
