@@ -1242,6 +1242,7 @@ statistic-benches = []
 remap-benches = ["transforms-remap"]
 transform-benches = ["transforms-filter", "transforms-dedupe", "transforms-reduce", "transforms-route"]
 loki-benches = ["sinks-loki"]
+splunk-hec-benches = ["sinks-splunk_hec"]
 enrichment-tables-benches = ["enrichment-tables-geoip", "enrichment-tables-mmdb", "enrichment-tables-memory"]
 proptest = ["dep:proptest", "dep:proptest-derive", "vrl/proptest"]
 
@@ -1275,6 +1276,11 @@ required-features = ["language-benches"]
 name = "loki"
 harness = false
 required-features = ["loki-benches"]
+
+[[bench]]
+name = "splunk_hec"
+harness = false
+required-features = ["splunk-hec-benches"]
 
 [[bench]]
 name = "distribution_statistic"
