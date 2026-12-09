@@ -1,40 +1,46 @@
 use std::{error::Error, time::Duration};
 
-use http::Response;
+use metrics::{Counter, Histogram};
 use vector_lib::{
     NamedInternalEvent, counter, histogram,
     internal_event::{
-        CounterName, HistogramName, InternalEvent, LossyF64, error_stage, error_type,
+        Count, CounterName, HistogramName, InternalEvent, LossyF64, error_stage, error_type,
     },
     json_size::JsonSize,
 };
 
 const HTTP_STATUS_LABEL: &str = "status";
 
-#[derive(Debug, NamedInternalEvent)]
-pub struct HttpServerRequestReceived;
+registered_event! {
+    HttpServerRequestReceived => {
+        requests_received: Counter = counter!(CounterName::HttpServerRequestsReceivedTotal),
+    }
 
-impl InternalEvent for HttpServerRequestReceived {
-    fn emit(self) {
+    fn emit(&self, count: Count) {
         debug!(message = "Received HTTP request.");
-        counter!(CounterName::HttpServerRequestsReceivedTotal).increment(1);
+        self.requests_received.increment(count.0 as u64);
     }
 }
 
-#[derive(Debug, NamedInternalEvent)]
-pub struct HttpServerResponseSent<'a, B> {
-    pub response: &'a Response<B>,
-    pub latency: Duration,
-}
+registered_event! {
+    HttpServerResponseSent { status: u16, } => {
+        responses_sent: Counter = counter!(
+            CounterName::HttpServerResponsesSentTotal,
+            &[(HTTP_STATUS_LABEL, self.status.to_string())],
+        ),
+        handler_duration: Histogram = histogram!(
+            HistogramName::HttpServerHandlerDurationSeconds,
+            &[(HTTP_STATUS_LABEL, self.status.to_string())],
+        ),
+    }
 
-impl<B> InternalEvent for HttpServerResponseSent<'_, B> {
-    fn emit(self) {
-        let labels = &[(
-            HTTP_STATUS_LABEL,
-            self.response.status().as_u16().to_string(),
-        )];
-        counter!(CounterName::HttpServerResponsesSentTotal, labels).increment(1);
-        histogram!(HistogramName::HttpServerHandlerDurationSeconds, labels).record(self.latency);
+    fn emit(&self, latency: Duration) {
+        self.responses_sent.increment(1);
+        self.handler_duration.record(latency);
+    }
+
+    fn register(_fixed: (), status: u16) {
+        vector_lib::internal_event::register(HttpServerResponseSent { status })
     }
 }
 

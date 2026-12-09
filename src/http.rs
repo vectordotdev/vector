@@ -1,12 +1,18 @@
 #![allow(missing_docs)]
 use std::{
-    collections::HashMap, error::Error as StdError, future::Future, net::SocketAddr, pin::pin,
+    collections::HashMap,
+    error::Error as StdError,
+    future::Future,
+    net::SocketAddr,
+    pin::pin,
+    sync::{Arc, RwLock},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use futures::{Stream, StreamExt, future::BoxFuture};
 use headers::{Authorization, HeaderMapExt};
-use http::{Request, Response, Version};
+use http::{Method, Request, Response, Version};
 use hyper::body::Incoming;
 use hyper_util::{
     rt::TokioIo,
@@ -15,7 +21,7 @@ use hyper_util::{
 };
 use serde_with::serde_as;
 use tokio::{net::TcpStream, time::Instant};
-use tower::{Layer, Service};
+use tower::{Layer, Service, layer::util::Stack};
 use tower_http::{
     classify::{ServerErrorsAsFailures, SharedClassifier},
     trace::TraceLayer,
@@ -25,7 +31,7 @@ use vector_http::CpuTimedExecutor;
 use vector_lib::{
     configurable::configurable_component,
     cpu_time::spawn_timed_without_span,
-    internal_event::emit,
+    internal_event::{Count, InternalEventHandle, Registered, RegisteredEventCache, register},
     sensitive_string::SensitiveString,
     tcp::TcpKeepaliveConfig,
     tls::{MaybeTlsIncomingStream, TlsError},
@@ -168,23 +174,27 @@ pub fn get_http_scheme_from_uri(uri: &http::Uri) -> &'static str {
 /// Builds a [`TraceLayer`] configured for a HTTP server.
 ///
 /// This layer emits HTTP specific telemetry for requests received, responses sent, and handler duration.
+/// Build it once per server and clone it per connection, so that connections share its metric handles.
 #[must_use]
 #[expect(
     clippy::type_complexity,
     reason = "The closure types are `impl Fn` and cannot be named in a type alias."
 )]
-pub fn build_http_trace_layer<T, U>(
+pub fn build_http_trace_layer<T>(
     span: Span,
-) -> TraceLayer<
-    SharedClassifier<ServerErrorsAsFailures>,
-    impl Fn(&Request<T>) -> Span + Clone,
-    impl Fn(&Request<T>, &Span) + Clone,
-    impl Fn(&Response<U>, Duration, &Span) + Clone,
-    (),
-    (),
-    (),
+) -> Stack<
+    HttpServerMetrics,
+    TraceLayer<
+        SharedClassifier<ServerErrorsAsFailures>,
+        impl Fn(&Request<T>) -> Span + Clone,
+        (),
+        (),
+        (),
+        (),
+        (),
+    >,
 > {
-    TraceLayer::new_for_http()
+    let trace_layer = TraceLayer::new_for_http()
         .make_span_with(move |request: &Request<T>| {
             // This is an error span so that the labels are always present for metrics.
             error_span!(
@@ -194,15 +204,92 @@ pub fn build_http_trace_layer<T, U>(
                path = %request.uri().path(),
             )
         })
-        .on_request(Box::new(|_request: &Request<T>, _span: &Span| {
-            emit(HttpServerRequestReceived);
-        }))
-        .on_response(|response: &Response<U>, latency: Duration, _span: &Span| {
-            emit(HttpServerResponseSent { response, latency });
-        })
+        .on_request(())
+        .on_response(())
         .on_failure(())
         .on_body_chunk(())
-        .on_eos(())
+        .on_eos(());
+    // Inside the request span, which carries the `method` and `path` labels.
+    Stack::new(HttpServerMetrics::default(), trace_layer)
+}
+
+/// Past this many paths, metrics are registered per request so arbitrary paths cannot grow the cache.
+const MAX_CACHED_PATHS: usize = 256;
+
+/// The registered request and response metrics of one (method, path) pair.
+struct RouteMetrics {
+    requests: Registered<HttpServerRequestReceived>,
+    responses: RegisteredEventCache<(), HttpServerResponseSent>,
+}
+
+/// Emits the HTTP server metrics with handles registered once per (method, path, status).
+/// As a [`Layer`] (`S = ()`), it wraps a service in an `HttpServerMetrics<S>` sharing its cache.
+#[derive(Clone, Default)]
+pub struct HttpServerMetrics<S = ()> {
+    inner: S,
+    routes: Arc<RwLock<RouteCache>>,
+}
+
+type RouteCache = HashMap<String, Vec<(Method, Arc<RouteMetrics>)>>;
+
+impl<S> HttpServerMetrics<S> {
+    fn route(&self, method: &Method, path: &str) -> Arc<RouteMetrics> {
+        let routes = self.routes.read().expect("lock poisoned");
+        if let Some((_, route)) = routes
+            .get(path)
+            .and_then(|methods| methods.iter().find(|(m, _)| m == method))
+        {
+            return Arc::clone(route);
+        }
+        drop(routes);
+        let route = Arc::new(RouteMetrics {
+            requests: register(HttpServerRequestReceived),
+            responses: RegisteredEventCache::new(()),
+        });
+        let mut routes = self.routes.write().expect("lock poisoned");
+        if routes.len() < MAX_CACHED_PATHS {
+            let methods = routes.entry(path.to_owned()).or_default();
+            methods.push((method.clone(), Arc::clone(&route)));
+        }
+        route
+    }
+}
+
+impl<S> Layer<S> for HttpServerMetrics {
+    type Service = HttpServerMetrics<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        let routes = Arc::clone(&self.routes);
+        HttpServerMetrics { inner, routes }
+    }
+}
+
+impl<S, T, U> Service<Request<T>> for HttpServerMetrics<S>
+where
+    S: Service<Request<T>, Response = Response<U>>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request<T>) -> Self::Future {
+        let start = std::time::Instant::now();
+        let route = self.route(request.method(), request.uri().path());
+        route.requests.emit(Count(1));
+        let response = self.inner.call(request);
+        Box::pin(async move {
+            let response = response.await?;
+            route
+                .responses
+                .emit(&response.status().as_u16(), start.elapsed());
+            Ok(response)
+        })
+    }
 }
 
 /// Configuration of HTTP server keepalive parameters.
@@ -573,6 +660,67 @@ mod tests {
 
     use super::*;
     use crate::{config::ProxyConfig, test_util::addr::next_addr, tls::MaybeTlsSettings};
+
+    #[tokio::test]
+    async fn trace_layer_metrics_per_method_path_and_status() {
+        crate::test_util::trace_init();
+        let span = info_span!("source", component_id = "trace_layer_metrics");
+        let mut service = ServiceBuilder::new()
+            .layer(build_http_trace_layer(span))
+            .service_fn(|request: Request<vector_http::RequestBody>| async move {
+                let mut response = Response::new(empty_body());
+                if request.uri().path() != "/a" {
+                    *response.status_mut() = http::StatusCode::NOT_FOUND;
+                }
+                Ok::<_, Infallible>(response)
+            });
+        // Past the cache limit, metrics must still be counted on the same series.
+        let paths = (0..=MAX_CACHED_PATHS).map(|i| format!("/p{i}"));
+        let paths = ["/a", "/a", "/b"]
+            .map(String::from)
+            .into_iter()
+            .chain(paths);
+        for path in paths.chain(["/p256".to_owned()]) {
+            let request = Request::post(path).body(empty_body()).unwrap();
+            service.call(request).await.unwrap();
+        }
+
+        let mut series = crate::metrics::Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .into_iter()
+            .filter(|m| m.tag_value("component_id").as_deref() == Some("trace_layer_metrics"))
+            .filter(|m| ["/a", "/b", "/p256"].contains(&m.tag_value("path").unwrap().as_str()))
+            .map(|m| {
+                let value = match m.value() {
+                    crate::event::MetricValue::Counter { value } => value.to_string(),
+                    crate::event::MetricValue::AggregatedHistogram { count, .. } => {
+                        count.to_string()
+                    }
+                    value => panic!("unexpected {value:?}"),
+                };
+                let tags = ["method", "path", "status"].map(|t| m.tag_value(t).unwrap_or_default());
+                (m.name().to_owned(), tags, value)
+            })
+            .collect::<Vec<_>>();
+        series.sort();
+        let expected = [
+            ("http_server_handler_duration_seconds", "/a", "200", "2"),
+            ("http_server_handler_duration_seconds", "/b", "404", "1"),
+            ("http_server_handler_duration_seconds", "/p256", "404", "2"),
+            ("http_server_requests_received_total", "/a", "", "2"),
+            ("http_server_requests_received_total", "/b", "", "1"),
+            ("http_server_requests_received_total", "/p256", "", "2"),
+            ("http_server_responses_sent_total", "/a", "200", "2"),
+            ("http_server_responses_sent_total", "/b", "404", "1"),
+            ("http_server_responses_sent_total", "/p256", "404", "2"),
+        ]
+        .map(|(name, path, status, value)| {
+            let tags = ["POST", path, status].map(String::from);
+            (name.to_owned(), tags, value.to_owned())
+        });
+        assert_eq!(series, expected);
+    }
 
     #[test]
     fn test_auth_apply() {

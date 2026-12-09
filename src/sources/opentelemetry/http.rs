@@ -94,7 +94,7 @@ pub(crate) async fn run_http_server(
 
     info!(message = "Building HTTP server.", address = %address);
 
-    let span = Span::current();
+    let trace_layer = build_http_trace_layer(Span::current());
     // Admission wraps the Warp service, so rejected requests cannot reach `capped_body`.
     let admitted = request_control.layer(warp::service(routes));
     serve(
@@ -102,7 +102,7 @@ pub(crate) async fn run_http_server(
         shutdown.map(|_| ()),
         move |conn| {
             ServiceBuilder::new()
-                .layer(build_http_trace_layer(span.clone()))
+                .layer(trace_layer.clone())
                 .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
                     MaxConnectionAgeLayer::new(
                         Duration::from_secs(secs),

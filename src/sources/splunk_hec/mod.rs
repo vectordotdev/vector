@@ -277,13 +277,13 @@ impl SplunkConfig {
 
         let keepalive_settings = self.keepalive.clone();
         Ok(Box::pin(async move {
-            let span = Span::current();
+            let trace_layer = build_http_trace_layer(Span::current());
             serve(
                 listener.accept_stream(),
                 shutdown.map(|_| ()),
                 move |conn| {
                     ServiceBuilder::new()
-                        .layer(build_http_trace_layer(span.clone()))
+                        .layer(trace_layer.clone())
                         .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
                             MaxConnectionAgeLayer::new(
                                 Duration::from_secs(secs),
