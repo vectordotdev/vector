@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use vector_lib::event::TraceLayout;
 
-use super::{super::IdxTracesLayout, super::ddtrace_proto, handler::new_trace_event};
+use super::{super::TracesLayout, super::ddtrace_proto, handler::event_from_map};
 use crate::event::{ObjectMap, TraceEvent, Value};
 use ddtrace_proto::{
     events::{
@@ -114,7 +114,7 @@ impl std::error::Error for IdxConversionError {}
 pub(super) fn convert_idx_tracer_payload_with_layout(
     payload: ddtrace_proto::idx::TracerPayload,
     budget: &ExpansionBudget,
-    layout: IdxTracesLayout,
+    layout: TracesLayout,
 ) -> Result<Vec<TraceEvent>, IdxConversionError> {
     // Reject before decoding. `referenced_bytes` bounds the copies decoding builds, including
     // native fields the legacy projection later drops. It can reject a payload whose final
@@ -124,7 +124,7 @@ pub(super) fn convert_idx_tracer_payload_with_layout(
     // charged, so on the legacy layout the native chunks that have not yet been converted and the
     // charged legacy events can coexist. The pre-decode check keeps the former near the limit and
     // `charge_map` bounds the latter, so the transient peak is about twice the limit.
-    if layout == IdxTracesLayout::Legacy {
+    if layout == TracesLayout::Legacy {
         // A key-value list keeps the last entry for each key, so `charge_map` sees only the
         // surviving entries. Charge the entries it overwrites too, so the legacy layout counts
         // every entry in the payload.
@@ -135,13 +135,13 @@ pub(super) fn convert_idx_tracer_payload_with_layout(
         .into_iter()
         .map(|chunk| {
             let (map, trace_layout) = match layout {
-                IdxTracesLayout::Legacy => {
+                TracesLayout::Legacy => {
                     // Rendering a compound value as JSON keeps each string beside its escaped
                     // text. `charge_map` sees only the finished JSON.
                     charge_json_string_copies(budget, &chunk)?;
                     (native_to_legacy(&chunk), TraceLayout::Datadog)
                 }
-                IdxTracesLayout::Native => (chunk, TraceLayout::DatadogIdx),
+                TracesLayout::Native => (chunk, TraceLayout::DatadogIdx),
             };
             charge_map(budget, &map)?;
             Ok(event_from_map(map, trace_layout))
@@ -369,13 +369,6 @@ fn array_items(value: Option<&Value>) -> &[Value] {
     value.and_then(Value::as_array).unwrap_or(&[])
 }
 
-fn event_from_map(map: ObjectMap, layout: TraceLayout) -> TraceEvent {
-    let mut event = new_trace_event();
-    event.metadata_mut().set_trace_layout(layout);
-    *event.value_mut() = Value::Object(map);
-    event
-}
-
 fn charge_map(budget: &ExpansionBudget, map: &ObjectMap) -> Result<(), IdxConversionError> {
     for (key, value) in map {
         budget.charge(key.len().saturating_add(STRING_COPY_OVERHEAD_BYTES))?;
@@ -488,7 +481,7 @@ impl ByteCounter<'_> {
 
 fn referenced_bytes(
     payload: &idx::TracerPayload,
-    layout: IdxTracesLayout,
+    layout: TracesLayout,
 ) -> Result<usize, IdxConversionError> {
     let mut counter = ByteCounter {
         table: StringTable::new(&payload.strings),
@@ -502,7 +495,7 @@ fn referenced_bytes(
         payload.runtime_id_ref,
         payload.app_version_ref,
     ];
-    let legacy = layout == IdxTracesLayout::Legacy;
+    let legacy = layout == TracesLayout::Legacy;
     // Payload attributes are stored once and copied onto every chunk.
     counter.add_attributes(&payload.attributes, legacy)?;
     let payload_attributes = std::mem::take(&mut counter.total);

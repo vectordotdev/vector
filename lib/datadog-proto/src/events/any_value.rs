@@ -120,6 +120,6 @@ pub(super) fn object_to_attributes(
         .collect()
 }
 
-fn float_value(value: f64) -> Value {
+pub(super) fn float_value(value: f64) -> Value {
     NotNan::new(value).map_or(Value::Null, Value::Float)
 }

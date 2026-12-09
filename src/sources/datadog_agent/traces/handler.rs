@@ -15,7 +15,9 @@ use vrl::event_path;
 use warp::{Filter, Rejection, Reply, filters::BoxedFilter, path, path::FullPath, reply::Response};
 
 use super::{
-    super::{ApiKeyQueryParams, DatadogAgentSource, RequestHandler, TRACES, ddtrace_proto},
+    super::{
+        ApiKeyQueryParams, DatadogAgentSource, RequestHandler, TRACES, TracesLayout, ddtrace_proto,
+    },
     idx::{ExpansionBudget, IdxConversionError, convert_idx_tracer_payload_with_layout},
 };
 use crate::{
@@ -120,13 +122,13 @@ fn handle_dd_trace_payload(
     let mut trace_events: Vec<TraceEvent> = decoded_payload
         .tracer_payloads
         .into_iter()
-        .flat_map(convert_dd_tracer_payload)
+        .flat_map(|payload| convert_dd_tracer_payload_with_layout(payload, source.traces_layout))
         .collect();
     let legacy_event_count = trace_events.len();
     let has_idx_payloads = !decoded_payload.idx_tracer_payloads.is_empty();
     let budget = ExpansionBudget::new(source.max_trace_expansion_bytes);
     for payload in decoded_payload.idx_tracer_payloads {
-        match convert_idx_tracer_payload_with_layout(payload, &budget, source.idx_traces_layout) {
+        match convert_idx_tracer_payload_with_layout(payload, &budget, source.traces_layout) {
             Ok(events) => trace_events.extend(events),
             Err(error) => {
                 match &error {
@@ -228,6 +230,26 @@ pub(super) fn new_trace_event() -> TraceEvent {
         .metadata_mut()
         .set_trace_layout(TraceLayout::Datadog);
     trace_event
+}
+
+pub(super) fn event_from_map(map: ObjectMap, layout: TraceLayout) -> TraceEvent {
+    let mut event = new_trace_event();
+    event.metadata_mut().set_trace_layout(layout);
+    *event.value_mut() = Value::Object(map);
+    event
+}
+
+fn convert_dd_tracer_payload_with_layout(
+    payload: ddtrace_proto::TracerPayload,
+    layout: TracesLayout,
+) -> Vec<TraceEvent> {
+    match layout {
+        TracesLayout::Legacy => convert_dd_tracer_payload(payload),
+        TracesLayout::Native => ddtrace_proto::events::decode_legacy_tracer_payload(payload)
+            .into_iter()
+            .map(|chunk| event_from_map(chunk, TraceLayout::DatadogIdx))
+            .collect(),
+    }
 }
 
 pub(super) fn convert_dd_tracer_payload(payload: ddtrace_proto::TracerPayload) -> Vec<TraceEvent> {

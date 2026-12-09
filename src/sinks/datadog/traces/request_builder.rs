@@ -890,6 +890,71 @@ mod test {
     }
 
     #[test]
+    fn legacy_tracer_payload_decoded_to_native_round_trips_as_idx_payload() {
+        use std::collections::BTreeMap;
+
+        use datadog_proto::trace::events::{decode_legacy_tracer_payload, decode_tracer_payload};
+
+        let legacy = super::dd_proto::TracerPayload {
+            env: "tracer-env".into(),
+            hostname: "tracer-host".into(),
+            tags: BTreeMap::from([("shared".into(), "payload-val".into())]),
+            chunks: vec![super::dd_proto::TraceChunk {
+                tags: BTreeMap::from([("chunk-only".into(), "from-chunk".into())]),
+                spans: vec![super::dd_proto::Span {
+                    service: "svc".into(),
+                    name: "op".into(),
+                    trace_id: 0x2222,
+                    span_id: 7,
+                    error: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut map = decode_legacy_tracer_payload(legacy)
+            .into_iter()
+            .next()
+            .unwrap();
+        map.insert(
+            "tags".into(),
+            value!({ shared: "agent-val", "agent-only": "from-agent" }),
+        );
+        let (bytes, processed) = encode_traces(
+            &idx_partition_key(),
+            vec![native_trace(Value::Object(map))],
+            1024 * 1024,
+        )
+        .pop()
+        .unwrap()
+        .unwrap();
+        assert_eq!(processed.len(), 1);
+
+        let payload = agent_payload(bytes.as_slice());
+        assert_eq!(payload.tracer_payloads.len(), 0);
+        let decoded =
+            decode_tracer_payload(payload.idx_tracer_payloads.into_iter().next().unwrap()).unwrap();
+        assert_eq!(
+            decoded[0].get("payload_env").unwrap(),
+            &Value::from("tracer-env")
+        );
+        assert_eq!(
+            decoded[0].get("payload_hostname").unwrap(),
+            &Value::from("tracer-host")
+        );
+        assert_eq!(
+            decoded[0].get("attributes").unwrap(),
+            &value!({ "chunk-only": "from-chunk" })
+        );
+        assert_eq!(
+            decoded[0].get("payload_attributes").unwrap(),
+            &value!({ shared: "payload-val", "agent-only": "from-agent" })
+        );
+    }
+
+    #[test]
     fn idx_traces_split_and_drop_when_they_exceed_the_payload_limit() {
         assert_too_large_event_is_dropped(&idx_partition_key(), [32, 8_000, 32]);
     }

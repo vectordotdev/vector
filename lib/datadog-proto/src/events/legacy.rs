@@ -5,12 +5,10 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use vector_core::event::{ObjectMap, Value};
 
 use super::native::{
-    field_array, field_bool, field_i64, field_object, field_text, field_timestamp, trace_halves,
+    SAMPLING_MECHANISM_TAG, TRACE_ID_HIGH_TAG, field_array, field_bool, field_i64, field_object,
+    field_text, field_timestamp, trace_halves,
 };
 use crate::idx::{encode_u64_id_hex, format_sampling_mechanism};
-
-const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
-const TRACE_ID_HIGH_TAG: &str = "_dd.p.tid";
 
 /// Projects one native idx trace event into the legacy Datadog trace shape.
 ///

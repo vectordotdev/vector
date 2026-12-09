@@ -1,13 +1,28 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 
+use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use vector_core::event::{ObjectMap, Value};
 
-use super::any_value::{UnsetAttribute, attributes_to_object, from_value, object_to_attributes};
-use crate::{
-    idx::{encode_u64_id_hex, join_trace_id, span_kind_from_name, span_kind_name, split_trace_id},
-    trace::idx::{self, InvalidStringRef, SpanKind, StringTable},
+use super::any_value::{
+    UnsetAttribute, attributes_to_object, float_value, from_value, object_to_attributes,
 };
+use crate::{
+    idx::{
+        encode_u64_id_hex, join_trace_id, parse_sampling_mechanism, span_kind_from_name,
+        span_kind_name, split_trace_id,
+    },
+    trace::{
+        self,
+        idx::{self, InvalidStringRef, SpanKind, StringTable},
+    },
+};
+
+pub(super) const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
+pub(super) const TRACE_ID_HIGH_TAG: &str = "_dd.p.tid";
 
 /// One native trace event per chunk in `payload`.
 ///
@@ -40,6 +55,33 @@ pub fn decode_tracer_payload(
         .chunks
         .into_iter()
         .map(|chunk| decode_chunk(&table, &fields, chunk))
+        .collect()
+}
+
+/// One native trace event per chunk in legacy `payload`.
+///
+/// Preserves the separate payload-level and chunk-level metadata while they are still intact:
+/// `chunk.tags` becomes `attributes`, `payload.tags` becomes `payload_attributes`, and
+/// `payload.env` / `payload.hostname` become `payload_env` / `payload_hostname`.
+/// `containerDebug` is dropped.
+#[must_use]
+pub fn decode_legacy_tracer_payload(payload: trace::TracerPayload) -> Vec<ObjectMap> {
+    let payload_attributes = string_map_to_object(payload.tags);
+    let fields = TracerFields {
+        container_id: &payload.container_id,
+        language_name: &payload.language_name,
+        language_version: &payload.language_version,
+        tracer_version: &payload.tracer_version,
+        runtime_id: &payload.runtime_id,
+        app_version: &payload.app_version,
+        payload_env: &payload.env,
+        payload_hostname: &payload.hostname,
+        payload_attributes,
+    };
+    payload
+        .chunks
+        .into_iter()
+        .map(|chunk| decode_legacy_chunk(&fields, chunk))
         .collect()
 }
 
@@ -246,6 +288,270 @@ fn decode_event(
     ]))
 }
 
+fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) -> ObjectMap {
+    let root_index = chunk
+        .spans
+        .iter()
+        .position(|span| span.parent_id == 0)
+        .or_else(|| (!chunk.spans.is_empty()).then_some(0));
+
+    let mut sampling_mechanism = 0_u32;
+    if let Some(value) = chunk.tags.get(SAMPLING_MECHANISM_TAG) {
+        if let Some(mechanism) = parse_sampling_mechanism(value)
+            && mechanism != 0
+        {
+            sampling_mechanism = mechanism;
+            chunk.tags.remove(SAMPLING_MECHANISM_TAG);
+        }
+    } else if let Some(index) = root_index {
+        let root = &mut chunk.spans[index];
+        if !root.metrics.contains_key(SAMPLING_MECHANISM_TAG)
+            && !root.meta_struct.contains_key(SAMPLING_MECHANISM_TAG)
+            && let Some(value) = root.meta.get(SAMPLING_MECHANISM_TAG)
+            && let Some(mechanism) = parse_sampling_mechanism(value)
+            && mechanism != 0
+        {
+            sampling_mechanism = mechanism;
+            root.meta.remove(SAMPLING_MECHANISM_TAG);
+        }
+    }
+
+    let trace_low = root_index.map_or(0, |index| chunk.spans[index].trace_id);
+    let trace_high = extract_trace_id_high(&mut chunk.spans, root_index);
+    let trace_id = format_trace_id_hex(trace_high, trace_low);
+
+    let spans = chunk
+        .spans
+        .into_iter()
+        .map(|span| Value::Object(decode_legacy_span(span)))
+        .collect();
+
+    ObjectMap::from([
+        ("container_id".into(), Value::from(fields.container_id)),
+        ("language_name".into(), Value::from(fields.language_name)),
+        (
+            "language_version".into(),
+            Value::from(fields.language_version),
+        ),
+        ("tracer_version".into(), Value::from(fields.tracer_version)),
+        ("runtime_id".into(), Value::from(fields.runtime_id)),
+        ("app_version".into(), Value::from(fields.app_version)),
+        ("payload_env".into(), Value::from(fields.payload_env)),
+        (
+            "payload_hostname".into(),
+            Value::from(fields.payload_hostname),
+        ),
+        (
+            "payload_attributes".into(),
+            Value::Object(fields.payload_attributes.clone()),
+        ),
+        ("priority".into(), Value::from(i64::from(chunk.priority))),
+        ("origin".into(), Value::from(chunk.origin)),
+        ("dropped".into(), Value::from(chunk.dropped_trace)),
+        (
+            "sampling_mechanism".into(),
+            Value::from(i64::from(sampling_mechanism)),
+        ),
+        ("trace_id".into(), Value::from(trace_id)),
+        (
+            "attributes".into(),
+            Value::Object(string_map_to_object(chunk.tags)),
+        ),
+        ("spans".into(), Value::Array(spans)),
+    ])
+}
+
+fn extract_trace_id_high(spans: &mut [trace::Span], root_index: Option<usize>) -> u64 {
+    if let Some(index) = root_index
+        && let Some(high) = take_trace_id_high(&mut spans[index])
+    {
+        return high;
+    }
+    for (index, span) in spans.iter_mut().enumerate() {
+        if Some(index) == root_index {
+            continue;
+        }
+        if let Some(high) = take_trace_id_high(span) {
+            return high;
+        }
+    }
+    0
+}
+
+fn take_trace_id_high(span: &mut trace::Span) -> Option<u64> {
+    if span.metrics.contains_key(TRACE_ID_HIGH_TAG)
+        || span.meta_struct.contains_key(TRACE_ID_HIGH_TAG)
+    {
+        return None;
+    }
+    let high = span
+        .meta
+        .get(TRACE_ID_HIGH_TAG)
+        .filter(|value| !value.starts_with('+'))
+        .and_then(|value| u64::from_str_radix(value, 16).ok())?;
+    span.meta.remove(TRACE_ID_HIGH_TAG);
+    Some(high)
+}
+
+fn take_promoted_meta(
+    meta: &mut BTreeMap<String, String>,
+    metrics: &BTreeMap<String, f64>,
+    meta_struct: &BTreeMap<String, Vec<u8>>,
+    key: &str,
+) -> String {
+    if metrics.contains_key(key) || meta_struct.contains_key(key) {
+        return String::new();
+    }
+    meta.remove(key).unwrap_or_default()
+}
+
+fn take_promoted_span_kind(
+    meta: &mut BTreeMap<String, String>,
+    metrics: &BTreeMap<String, f64>,
+    meta_struct: &BTreeMap<String, Vec<u8>>,
+) -> &'static str {
+    if metrics.contains_key("span.kind") || meta_struct.contains_key("span.kind") {
+        return "unknown";
+    }
+    let kind = match meta.get("span.kind").map(String::as_str) {
+        Some("internal") => "internal",
+        Some("server") => "server",
+        Some("client") => "client",
+        Some("producer") => "producer",
+        Some("consumer") => "consumer",
+        _ => return "unknown",
+    };
+    meta.remove("span.kind");
+    kind
+}
+
+fn decode_legacy_span(mut span: trace::Span) -> ObjectMap {
+    let env = take_promoted_meta(&mut span.meta, &span.metrics, &span.meta_struct, "env");
+    let version = take_promoted_meta(&mut span.meta, &span.metrics, &span.meta_struct, "version");
+    let component = take_promoted_meta(
+        &mut span.meta,
+        &span.metrics,
+        &span.meta_struct,
+        "component",
+    );
+    let kind = take_promoted_span_kind(&mut span.meta, &span.metrics, &span.meta_struct);
+
+    let mut attributes = string_map_to_object(span.meta);
+    for (key, value) in span.metrics {
+        attributes.insert(key.into(), float_value(value));
+    }
+    for (key, value) in span.meta_struct {
+        attributes.insert(key.into(), Value::from(Bytes::from(value)));
+    }
+
+    let links = span
+        .span_links
+        .into_iter()
+        .map(|link| Value::Object(decode_legacy_link(link)))
+        .collect();
+    let events = span
+        .span_events
+        .into_iter()
+        .map(|event| Value::Object(decode_legacy_event(event)))
+        .collect();
+
+    ObjectMap::from([
+        ("service".into(), Value::from(span.service)),
+        ("name".into(), Value::from(span.name)),
+        ("resource".into(), Value::from(span.resource)),
+        ("type".into(), Value::from(span.r#type)),
+        (
+            "span_id".into(),
+            Value::from(encode_u64_id_hex(span.span_id)),
+        ),
+        (
+            "parent_id".into(),
+            Value::from(encode_u64_id_hex(span.parent_id)),
+        ),
+        ("start".into(), Value::from(Utc.timestamp_nanos(span.start))),
+        ("duration".into(), Value::from(span.duration)),
+        ("error".into(), Value::from(span.error != 0)),
+        ("env".into(), Value::from(env)),
+        ("version".into(), Value::from(version)),
+        ("component".into(), Value::from(component)),
+        ("kind".into(), Value::from(kind)),
+        ("attributes".into(), Value::Object(attributes)),
+        ("links".into(), Value::Array(links)),
+        ("events".into(), Value::Array(events)),
+    ])
+}
+
+fn decode_legacy_link(link: trace::SpanLink) -> ObjectMap {
+    let trace_id = format_trace_id_hex(link.trace_id_high, link.trace_id);
+    ObjectMap::from([
+        ("trace_id".into(), Value::from(trace_id)),
+        (
+            "span_id".into(),
+            Value::from(encode_u64_id_hex(link.span_id)),
+        ),
+        (
+            "attributes".into(),
+            Value::Object(string_map_to_object(link.attributes)),
+        ),
+        ("tracestate".into(), Value::from(link.tracestate)),
+        ("flags".into(), Value::from(i64::from(link.flags))),
+    ])
+}
+
+fn decode_legacy_event(event: trace::SpanEvent) -> ObjectMap {
+    let attributes = event
+        .attributes
+        .into_iter()
+        .map(|(key, value)| (key.into(), decode_legacy_event_attribute(value)))
+        .collect();
+    ObjectMap::from([
+        ("time".into(), timestamp_from_nanos(event.time_unix_nano)),
+        ("name".into(), Value::from(event.name)),
+        ("attributes".into(), Value::Object(attributes)),
+    ])
+}
+
+fn decode_legacy_event_attribute(value: trace::AttributeAnyValue) -> Value {
+    use trace::attribute_any_value::AttributeAnyValueType;
+
+    match AttributeAnyValueType::try_from(value.r#type)
+        .unwrap_or(AttributeAnyValueType::StringValue)
+    {
+        AttributeAnyValueType::StringValue => Value::from(value.string_value),
+        AttributeAnyValueType::BoolValue => Value::from(value.bool_value),
+        AttributeAnyValueType::IntValue => Value::from(value.int_value),
+        AttributeAnyValueType::DoubleValue => float_value(value.double_value),
+        AttributeAnyValueType::ArrayValue => {
+            Value::Array(value.array_value.map_or_default(|array| {
+                array
+                    .values
+                    .into_iter()
+                    .map(decode_legacy_event_array_value)
+                    .collect()
+            }))
+        }
+    }
+}
+
+fn decode_legacy_event_array_value(value: trace::AttributeArrayValue) -> Value {
+    use trace::attribute_array_value::AttributeArrayValueType;
+
+    match AttributeArrayValueType::try_from(value.r#type)
+        .unwrap_or(AttributeArrayValueType::StringValue)
+    {
+        AttributeArrayValueType::StringValue => Value::from(value.string_value),
+        AttributeArrayValueType::BoolValue => Value::from(value.bool_value),
+        AttributeArrayValueType::IntValue => Value::from(value.int_value),
+        AttributeArrayValueType::DoubleValue => float_value(value.double_value),
+    }
+}
+
+fn string_map_to_object(map: BTreeMap<String, String>) -> ObjectMap {
+    map.into_iter()
+        .map(|(key, value)| (key.into(), Value::from(value)))
+        .collect()
+}
+
 fn encode_chunk(interner: &mut Interner, event: &ObjectMap) -> idx::TraceChunk {
     let spans = field_array(event, "spans")
         .iter()
@@ -342,9 +648,13 @@ pub(super) fn trace_halves(text: &str) -> (u64, u64) {
     split_trace_id(&trace_id_bytes(text))
 }
 
+fn format_trace_id_hex(high: u64, low: u64) -> String {
+    format!("{high:016x}{low:016x}")
+}
+
 fn trace_id_hex(bytes: &[u8]) -> String {
     let (high, low) = split_trace_id(bytes);
-    format!("{}{}", encode_u64_id_hex(high), encode_u64_id_hex(low))
+    format_trace_id_hex(high, low)
 }
 
 fn trace_id_bytes(text: &str) -> Vec<u8> {

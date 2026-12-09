@@ -97,35 +97,6 @@ generated: components: sources: datadog_agent: configuration: {
 		required: false
 		type:     _schemaDefinitions["derived::codecs::decoding::FramingConfig::2a4f9b813a8f495175f80ccf"]
 	}
-	idx_traces_layout: {
-		description: """
-			The event layout used for traces received in the Datadog indexed (`idx`) format.
-
-			`legacy` converts idx traces into the same events as the legacy trace format.
-			`native` keeps idx types, such as bools and arrays, and marks the events so the
-			`datadog_traces` sink can send them back as indexed payloads. An unset tag becomes
-			an empty string, and an unset span attribute is omitted. Legacy tracer payloads
-			are unaffected.
-			"""
-		required: false
-		type: string: {
-			default: "legacy"
-			enum: {
-				legacy: """
-					The legacy Datadog trace event shape.
-
-					Indexed traces are converted into the same events as the legacy trace format.
-					"""
-				native: """
-					The idx-native event shape.
-
-					Bools, numbers, arrays, and key-value lists keep their types. An unset tag becomes
-					an empty string, and an unset span attribute is omitted. The `datadog_traces`
-					sink sends these events as indexed payloads.
-					"""
-			}
-		}
-	}
 	keepalive: {
 		description: "Configuration of HTTP server keepalive parameters."
 		required:    false
@@ -207,5 +178,37 @@ generated: components: sources: datadog_agent: configuration: {
 		description: "Configures the TLS options for incoming/outgoing connections."
 		required:    false
 		type:        _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsEnableableConfig>"]
+	}
+	traces_layout: {
+		description: """
+			The event layout used for traces received by this source.
+
+			`legacy` emits the legacy Datadog trace event shape for both legacy and indexed (`idx`)
+			trace payloads. `native` emits the idx-native event shape for both legacy and indexed
+			trace payloads, keeping idx types such as bools and arrays, preserving separate chunk,
+			payload, and agent tag levels, and marking events so the `datadog_traces` sink sends
+			them as indexed payloads (`idxTracerPayloads`). For indexed payloads, an unset tag
+			becomes an empty string, and an unset span attribute is omitted.
+			"""
+		required: false
+		type: string: {
+			default: "legacy"
+			enum: {
+				legacy: """
+					The legacy Datadog trace event shape.
+
+					Both legacy and indexed traces are converted into the legacy Datadog trace event shape.
+					"""
+				native: """
+					The idx-native event shape.
+
+					Both legacy and indexed traces are emitted in the idx-native event shape. Bools, numbers,
+					arrays, and key-value lists keep their types, and separate chunk, payload, and agent tag
+					levels are preserved. For indexed payloads, an unset tag becomes an empty string, and an
+					unset span attribute is omitted. The `datadog_traces` sink sends these events as indexed
+					payloads.
+					"""
+			}
+		}
 	}
 }
