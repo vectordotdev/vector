@@ -16,9 +16,9 @@ use kube::{
 };
 use tokio::time::{sleep, timeout};
 
+use super::config::DEFAULT_WATCH_TIMEOUT_SECS;
+
 const WATCH_EOF_RETRY_DELAY: Duration = Duration::from_secs(1);
-/// Server-side watch timeout assumed when none is configured; matches the source default.
-const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(290);
 /// Extra time, beyond the server-side timeout, to wait for the API server before treating a
 /// request or an open watch as stalled.
 const CLIENT_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
@@ -118,12 +118,12 @@ pub(super) fn resumable_watcher(
     // The Kubernetes client has no read timeout, so a connection that stops delivering data
     // without closing would otherwise block forever. The API server ends each request within the
     // server-side timeout, so anything silent for longer than that is treated as stalled.
-    let client_timeout = config.timeout.map_or(DEFAULT_WATCH_TIMEOUT, |seconds| {
-        Duration::from_secs(u64::from(seconds))
-    }) + CLIENT_TIMEOUT_GRACE;
+    let client_timeout = Duration::from_secs(u64::from(
+        config.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT_SECS),
+    )) + CLIENT_TIMEOUT_GRACE;
 
     stream! {
-        let mut resource_version = initial_resource_version;
+        let mut resource_version = resumable_resource_version(initial_resource_version);
 
         'restart: loop {
             if resource_version.is_none() {
@@ -184,6 +184,10 @@ pub(super) fn resumable_watcher(
             let version = resource_version
                 .as_deref()
                 .expect("resource version is set after initial list");
+            // kube-client does not check the HTTP status when opening a watch, so an API server
+            // `410 Gone` response normally surfaces in-stream as `Err(KubeError::Api)` below. A
+            // client middleware can still fail the request itself with that error; a stale
+            // resourceVersion must lead to a fresh list on either path instead of retrying forever.
             let mut watch = match timeout(client_timeout, api.watch(&watch_params(&config), version)).await {
                 Ok(Ok(watch)) => Box::pin(watch),
                 Ok(Err(error)) => {
@@ -312,6 +316,15 @@ fn is_gone_error(error: &KubeError) -> bool {
     matches!(error, KubeError::Api(status) if status.code == 410)
 }
 
+/// Resource versions `"0"` (which asks for unordered full state) and the empty string carry no
+/// position in the watch history, so resuming from either is treated as having no checkpoint.
+fn resumable_resource_version(version: Option<String>) -> Option<String> {
+    version.filter(|version| {
+        let version = version.trim();
+        !version.is_empty() && version != "0"
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +403,40 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains("watch=true"));
         assert!(requests[0].contains("resourceVersion=40"));
+    }
+
+    #[tokio::test]
+    async fn zero_or_empty_resource_version_starts_with_a_list() {
+        for version in ["", "  ", "0", " 0 "] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = {
+                let requests = Arc::clone(&requests);
+                service_fn(move |request: Request<Body>| {
+                    requests.lock().unwrap().push(request.uri().to_string());
+                    let body = serde_json::json!({
+                        "apiVersion": "events.k8s.io/v1",
+                        "kind": "EventList",
+                        "metadata": { "resourceVersion": "50" },
+                        "items": [],
+                    })
+                    .to_string();
+                    async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
+                })
+            };
+            let api = Api::all(Client::new(service, "default"));
+            let mut events = Box::pin(resumable_watcher(
+                api,
+                watcher::Config::default(),
+                Some(version.to_string()),
+            ));
+
+            assert!(
+                matches!(events.next().await.unwrap().unwrap(), Event::Init),
+                "resource version {version:?} should start with an initial list"
+            );
+            let requests = requests.lock().unwrap();
+            assert!(!requests[0].contains("watch=true"));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -724,6 +771,65 @@ mod tests {
         assert!(matches!(
             error,
             Error::WatchFailed(KubeError::Api(status)) if status.code == 410
+        ));
+        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("50")
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("watch=true"));
+        assert!(requests[0].contains("resourceVersion=40"));
+        assert!(!requests[1].contains("watch=true"));
+        assert!(!requests[1].contains("resourceVersion="));
+    }
+
+    #[tokio::test]
+    async fn watch_start_410_error_falls_back_to_a_fresh_list() {
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let service = {
+            let request_count = Arc::clone(&request_count);
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
+                requests.lock().unwrap().push(request.uri().to_string());
+                let result = if request_number == 0 {
+                    // A middleware failing the request, rather than the API server's response
+                    // body, reports the `410 Gone` from `Api::watch` itself.
+                    Err(KubeError::Api(
+                        Status::failure("too old resource version: 40", "Gone")
+                            .with_code(410)
+                            .boxed(),
+                    ))
+                } else {
+                    Ok(json_response(
+                        serde_json::json!({
+                            "apiVersion": "events.k8s.io/v1",
+                            "kind": "EventList",
+                            "metadata": { "resourceVersion": "50" },
+                            "items": [],
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    ))
+                };
+                async move { result }
+            })
+        };
+        let api = Api::all(Client::new(service, "default"));
+        let mut events = Box::pin(resumable_watcher(
+            api,
+            watcher::Config::default(),
+            Some("40".to_string()),
+        ));
+
+        let error = events.next().await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            Error::WatchStartFailed(KubeError::Api(status)) if status.code == 410
         ));
         assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
         assert_eq!(
