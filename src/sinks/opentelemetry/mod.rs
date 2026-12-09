@@ -1,3 +1,9 @@
+mod grpc;
+
+#[cfg(all(test, feature = "opentelemetry-integration-tests"))]
+mod integration_tests;
+
+use grpc::{GrpcSinkConfig, ValidatedGrpc};
 use indoc::indoc;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::Value;
@@ -5,7 +11,7 @@ use vector_config::component::GenerateConfig;
 use vector_lib::{codecs::encoding::SerializerConfig, configurable::configurable_component};
 
 use crate::{
-    config::{AcknowledgementsConfig, Input, SinkConfig, SinkContext, ValidatedSink},
+    config::{AcknowledgementsConfig, DataType, Input, SinkConfig, SinkContext, ValidatedSink},
     sinks::{
         Healthcheck, VectorSink,
         http::config::{HttpSinkConfig, ValidatedHttp},
@@ -13,19 +19,25 @@ use crate::{
 };
 
 /// Configuration for the `OpenTelemetry` sink.
-#[configurable_component(sink("opentelemetry", "Deliver OTLP data over HTTP."))]
+#[configurable_component(sink("opentelemetry", "Deliver OTLP data over HTTP or gRPC."))]
 #[derive(Clone, Debug)]
 #[serde(from = "OpenTelemetryConfigInput", into = "OpenTelemetryConfigInput")]
-pub struct OpenTelemetryConfig(HttpSinkConfig);
+pub struct OpenTelemetryConfig(FlatOpenTelemetryConfig);
 
 /// The canonical flat configuration for the OpenTelemetry sink.
 #[configurable_component]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[serde(tag = "protocol", rename_all = "snake_case")]
 #[configurable(metadata(docs::enum_tag_description = "The transport protocol to use."))]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Only one configuration is stored per sink."
+)]
 enum FlatOpenTelemetryConfig {
     /// Send OTLP data over HTTP.
     Http(HttpSinkConfig),
+    /// Send OTLP logs and metrics over gRPC.
+    Grpc(GrpcSinkConfig),
 }
 
 /// Both layouts accepted while the nested HTTP configuration is deprecated.
@@ -78,7 +90,7 @@ impl<'de> Deserialize<'de> for OpenTelemetryConfigInput {
 impl From<OpenTelemetryConfigInput> for OpenTelemetryConfig {
     fn from(input: OpenTelemetryConfigInput) -> Self {
         match input {
-            OpenTelemetryConfigInput::Flat(FlatOpenTelemetryConfig::Http(config)) => Self(config),
+            OpenTelemetryConfigInput::Flat(config) => Self(config),
             OpenTelemetryConfigInput::Legacy(LegacyOpenTelemetryConfig {
                 protocol: Protocol::Http(config),
             }) => {
@@ -87,7 +99,7 @@ impl From<OpenTelemetryConfigInput> for OpenTelemetryConfig {
                                sink is deprecated. Use `protocol: http` and move the other settings under \
                                `protocol` to the sink's top level.",
                 );
-                Self(config)
+                Self(FlatOpenTelemetryConfig::Http(config))
             }
         }
     }
@@ -95,7 +107,7 @@ impl From<OpenTelemetryConfigInput> for OpenTelemetryConfig {
 
 impl From<OpenTelemetryConfig> for OpenTelemetryConfigInput {
     fn from(config: OpenTelemetryConfig) -> Self {
-        Self::Flat(FlatOpenTelemetryConfig::Http(config.0))
+        Self::Flat(config.0)
     }
 }
 
@@ -115,34 +127,62 @@ impl GenerateConfig for OpenTelemetryConfig {
 #[typetag::serde(name = "opentelemetry")]
 impl SinkConfig for OpenTelemetryConfig {
     fn confinement_config(&self) -> Option<&crate::template::ConfinementConfig> {
-        Some(&self.0.confinement)
+        Some(match &self.0 {
+            FlatOpenTelemetryConfig::Http(config) => &config.confinement,
+            FlatOpenTelemetryConfig::Grpc(config) => &config.confinement,
+        })
     }
 
     fn input(&self) -> Input {
-        self.0.input()
+        match &self.0 {
+            FlatOpenTelemetryConfig::Http(config) => config.input(),
+            FlatOpenTelemetryConfig::Grpc(_) => Input::new(DataType::Log | DataType::Metric),
+        }
     }
 
     fn acknowledgements(&self) -> &AcknowledgementsConfig {
-        self.0.acknowledgements()
+        match &self.0 {
+            FlatOpenTelemetryConfig::Http(config) => config.acknowledgements(),
+            FlatOpenTelemetryConfig::Grpc(config) => &config.acknowledgements,
+        }
     }
+}
+
+pub enum ValidatedOpenTelemetry {
+    Http(ValidatedHttp),
+    Grpc(ValidatedGrpc),
 }
 
 #[async_trait::async_trait]
 impl ValidatedSink for OpenTelemetryConfig {
-    type Validated = ValidatedHttp;
+    type Validated = ValidatedOpenTelemetry;
 
-    fn validate(&self) -> crate::Result<ValidatedHttp> {
-        self.0.validate()
+    fn validate(&self) -> crate::Result<Self::Validated> {
+        match &self.0 {
+            FlatOpenTelemetryConfig::Http(config) => {
+                config.validate().map(ValidatedOpenTelemetry::Http)
+            }
+            FlatOpenTelemetryConfig::Grpc(config) => {
+                config.validate().map(ValidatedOpenTelemetry::Grpc)
+            }
+        }
     }
 
     async fn build(
         &self,
-        validated: &ValidatedHttp,
+        validated: &Self::Validated,
         cx: SinkContext,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
-        warn_on_invalid_otlp_batching(&self.0);
-        // Report template confinement warnings under `opentelemetry`.
-        Box::pin(self.0.build_from_validated(validated, cx, Self::NAME)).await
+        match (&self.0, validated) {
+            (FlatOpenTelemetryConfig::Http(config), ValidatedOpenTelemetry::Http(validated)) => {
+                warn_on_invalid_otlp_batching(config);
+                Box::pin(config.build_from_validated(validated, cx, Self::NAME)).await
+            }
+            (FlatOpenTelemetryConfig::Grpc(config), ValidatedOpenTelemetry::Grpc(validated)) => {
+                config.build(validated, cx)
+            }
+            _ => Err("validated OpenTelemetry transport does not match config".into()),
+        }
     }
 }
 
@@ -163,10 +203,23 @@ fn warn_on_invalid_otlp_batching(config: &HttpSinkConfig) {
 
 #[cfg(test)]
 mod test {
+    use futures::StreamExt as _;
+    use prost::Message as _;
     use serde_json::json;
+    use vector_lib::{
+        event::{BatchNotifier, BatchStatus, Event, LogEvent},
+        opentelemetry::proto::{
+            collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value::Value as PbValue,
+        },
+    };
+    use vrl::event_path;
 
     use super::*;
-    use crate::config::{ComponentKey, Format, loading::ConfigBuilderLoader};
+    use crate::{
+        config::{ComponentKey, Format, loading::ConfigBuilderLoader},
+        sinks::util::test::build_test_server,
+        test_util::addr::next_addr,
+    };
 
     #[test]
     fn generate_config() {
@@ -252,7 +305,7 @@ mod test {
     }
 
     #[test]
-    fn config_loader_preserves_http_field_errors() {
+    fn config_loader_preserves_transport_field_errors() {
         for (options, expected) in [
             (
                 json!({
@@ -275,6 +328,14 @@ mod test {
                 "Coercion failed at 'sinks.otel.protocol.batch.max_events': Expected integer",
             ),
             (
+                json!({"protocol": "grpc", "uri": "http://localhost:4317", "batch": {"max_events": "invalid"}}),
+                "sinks.otel.batch.max_events",
+            ),
+            (
+                json!({"protocol": "grpc"}),
+                "Missing required property 'uri'",
+            ),
+            (
                 json!({"protocol": "http", "encoding": {"codec": "otlp"}}),
                 "Missing required property 'uri'",
             ),
@@ -292,6 +353,198 @@ mod test {
             assert!(
                 errors.iter().any(|error| error.contains(expected)),
                 "expected {expected:?}, got {errors:?} for {input}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn builds_from_retained_validation_for_both_protocols() {
+        for value in [
+            json!({
+                "protocol": "http",
+                "uri": "http://localhost:4318/v1/logs",
+                "encoding": {"codec": "otlp"},
+            }),
+            json!({"protocol": "grpc", "uri": "localhost:4317"}),
+        ] {
+            let config: OpenTelemetryConfig = serde_json::from_value(value).unwrap();
+            let validated = config.validate().unwrap();
+            let mut cx = SinkContext::default();
+            cx.healthcheck.enabled = false;
+            let (_, healthcheck) = ValidatedSink::build(&config, &validated, cx).await.unwrap();
+            healthcheck.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_groups_native_logs_after_filtering_and_preserves_otlp_envelopes() {
+        let (_guard, address) = next_addr();
+        let (requests, trigger, server) = build_test_server(address);
+        tokio::spawn(server);
+        let config: OpenTelemetryConfig = serde_json::from_value(json!({
+            "protocol": "http",
+            "uri": format!("http://{address}/v1/logs"),
+            "encoding": {"codec": "otlp", "except_fields": ["resources.ignored"]},
+            "compression": "none",
+        }))
+        .unwrap();
+
+        let native_log = |message, ignored| {
+            let mut log = LogEvent::from(message);
+            log.insert(event_path!("resources", "service.name"), "checkout");
+            log.insert(event_path!("resources", "ignored"), ignored);
+            log
+        };
+        let envelope = LogEvent::try_from(json!({
+            "resourceLogs": [{
+                "schemaUrl": "https://opentelemetry.io/schemas/1.27.0",
+                "scopeLogs": [{
+                    "logRecords": [
+                        {"body": {"stringValue": "relayed first"}},
+                        {"body": {"stringValue": "relayed second"}}
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        let (batch, status) = BatchNotifier::new_with_receiver();
+        let events = [
+            native_log("first", "a"),
+            native_log("second", "b"),
+            envelope,
+            native_log("third", "c"),
+        ]
+        .map(|log| Event::Log(log.with_batch_notifier(&batch)));
+        drop(batch);
+
+        let (sink, _) = SinkConfig::build(&config, SinkContext::default())
+            .await
+            .unwrap();
+        sink.run_events(events).await.unwrap();
+        drop(trigger);
+        assert_eq!(status.await, BatchStatus::Delivered);
+
+        let requests: Vec<_> = requests.collect().await;
+        let [(parts, body)] = requests.as_slice() else {
+            panic!("expected one OTLP request");
+        };
+        assert_eq!(parts.uri.path(), "/v1/logs");
+        let request = ExportLogsServiceRequest::decode(body.clone()).unwrap();
+        let [first, relayed, last] = request.resource_logs.as_slice() else {
+            panic!("expected two native groups and one relayed group");
+        };
+        assert_eq!(first.resource, last.resource);
+        assert_eq!(first.resource.as_ref().unwrap().attributes.len(), 1);
+        assert_eq!(
+            relayed.schema_url,
+            "https://opentelemetry.io/schemas/1.27.0"
+        );
+        for (group, expected) in [
+            (first, &["first", "second"][..]),
+            (relayed, &["relayed first", "relayed second"][..]),
+            (last, &["third"][..]),
+        ] {
+            let [scope] = group.scope_logs.as_slice() else {
+                panic!("expected one scope group");
+            };
+            let messages: Vec<_> = scope
+                .log_records
+                .iter()
+                .map(|record| match &record.body.as_ref().unwrap().value {
+                    Some(PbValue::StringValue(message)) => message.as_str(),
+                    _ => panic!("expected a string log body"),
+                })
+                .collect();
+            assert_eq!(messages, expected);
+        }
+    }
+
+    #[test]
+    fn validates_grpc_configuration_without_environment_access() {
+        let config: OpenTelemetryConfig = serde_json::from_value(json!({
+            "protocol": "grpc",
+            "uri": "https://localhost:4317",
+            "tls": {"ca_file": "/nonexistent/vector-24972-ca.pem"}
+        }))
+        .unwrap();
+        config
+            .validate()
+            .expect("structural validation must not read TLS files");
+
+        for extra in [
+            json!({"uri": ""}),
+            json!({"uri": "http://localhost:notaport"}),
+            json!({"batch": {"max_events": 0}}),
+            json!({"request": {"headers": {"invalid key": "value"}}}),
+        ] {
+            let mut value = json!({"protocol": "grpc", "uri": "http://localhost:4317"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let config: OpenTelemetryConfig = serde_json::from_value(value.clone()).unwrap();
+            assert!(
+                config.validate().is_err(),
+                "invalid configuration accepted: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn grpc_dynamic_authority_requires_explicit_opt_out() {
+        let mut value = json!({"protocol": "grpc", "uri": "http://{{ host }}:4317"});
+        let config: OpenTelemetryConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(config.validate().is_err());
+
+        value["dangerously_allow_unconfined_template_resolution"] = json!(true);
+        let config: OpenTelemetryConfig = serde_json::from_value(value).unwrap();
+        config
+            .validate()
+            .expect("explicit opt-out should be retained");
+    }
+
+    #[test]
+    fn grpc_accepts_only_supported_compression_algorithms() {
+        for (compression, valid) in [
+            (json!("none"), true),
+            (json!("gzip"), true),
+            (json!("zstd"), true),
+            (json!("snappy"), false),
+            (json!({"algorithm": "gzip", "level": 1}), false),
+        ] {
+            let config = json!({"protocol": "grpc", "uri": "http://localhost:4317", "compression": compression});
+            let config: OpenTelemetryConfig = serde_json::from_value(config).unwrap();
+            assert_eq!(config.validate().is_ok(), valid, "{compression}");
+        }
+    }
+
+    #[test]
+    fn config_loader_rejects_http_only_fields_for_grpc() {
+        let config = indoc! {"
+            sinks:
+              otel:
+                type: opentelemetry
+                inputs: [in]
+                uri: http://localhost:4317
+                protocol: grpc
+        "};
+        for (field, value) in [
+            ("auth", "{strategy: bearer, token: test-token}"),
+            ("encoding", "{codec: otlp, except_fields: [example_field]}"),
+            ("framing", "{method: bytes}"),
+            ("method", "post"),
+            ("payload_prefix", "prefix"),
+            ("payload_suffix", "suffix"),
+            ("retry_strategy", "{type: custom, status_codes: [502]}"),
+        ] {
+            let input = format!("{config}    {field}: {value}\n");
+            let errors = ConfigBuilderLoader::default()
+                .load_from_input(input.as_bytes(), Format::Yaml)
+                .unwrap_err();
+            let expected = format!("`{field}`");
+            assert!(
+                errors.iter().any(|error| error.contains(&expected)),
+                "unexpected errors: {errors:?}"
             );
         }
     }

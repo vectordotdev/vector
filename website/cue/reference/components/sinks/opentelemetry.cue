@@ -39,13 +39,19 @@ components: sinks: opentelemetry: {
 			"""]
 		warnings: [
 			"""
+				The gRPC transport accepts logs and metrics. Each request defaults to a maximum
+				of 1,000 events or 4 MiB of uncompressed Protobuf. Set `compression` to `none`,
+				`gzip`, or `zstd` and use `request.headers.authorization` for credentials.
+				gRPC uses the default compression level. Use the HTTP transport for traces.
+				""",
+			"""
 				The nested `protocol` block for OTLP/HTTP is deprecated. Use `protocol: http` and move
 				its settings to the sink's top level. See the
 				[migration guide](/deprecations/#opentelemetry-nested-protocol).
 				""",
 			"""
-				Batching only works with `encoding.codec: otlp`, which encodes events as protobuf
-				and supports native batching (recommended). The legacy `encoding.codec: json` path
+				For OTLP/HTTP, batching requires `encoding.codec: otlp`, which encodes events as
+				protobuf. The legacy `encoding.codec: json` path
 				produces newline-delimited JSON, which is not a valid OTLP request body, so on
 				that path you must either set `batch.max_events: 1` or merge events into a single
 				envelope upstream with the [`reduce`](\(urls.vector_reduce_transform)) transform.
@@ -55,11 +61,7 @@ components: sinks: opentelemetry: {
 	}
 
 	configuration: generated.components.sinks.opentelemetry.configuration
-	configuration: {
-		encoding: type: object: examples: [{codec: "otlp"}]
-		payload_prefix: relevant_when: #"encoding.codec = "json""#
-		payload_suffix: relevant_when: #"encoding.codec = "json""#
-	}
+	configuration: encoding: type: object: examples: [{codec: "otlp"}]
 	how_it_works: {
 		otlp_root_fields: {
 			title: "Events with the OTLP structure"
@@ -105,9 +107,10 @@ components: sinks: opentelemetry: {
 				- A `bytesValue` body or attribute that is valid UTF-8 is sent as a `stringValue`.
 				- A record without `timeUnixNano` is sent with `timeUnixNano` set to the observed
 				  time, because the source uses the observed time as the event timestamp.
-				- Each log record is sent in its own `resourceLogs` and `scopeLogs` entry. Records
-				  that had the same resource and scope in the original request are not grouped again,
-				  so the resource and scope are repeated for each record and the request is larger.
+				- For OTLP/HTTP with the default bytes framing, adjacent native logs in the same
+				  request share a `resourceLogs` entry when their resources match. Within that
+				  resource, adjacent records with matching instrumentation scopes share a
+				  `scopeLogs` entry. This preserves record order and reduces repeated metadata.
 
 				To send OTLP logs from the source exactly as received, with the original grouping, use
 				`use_otlp_decoding` on the source. With this option, the events have the OTLP structure
