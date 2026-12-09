@@ -2,7 +2,7 @@
 #
 # This workflow runs under any of the following conditions:
 #    - manual dispatch in GH UI
-#    - on a PR commit if the kubernetes_logs source was changed
+#    - on a PR commit if a kubernetes source was changed
 #    - in the merge queue
 #    - on a weekly schedule (Monday 01:00 UTC)
 #    - on demand by either of the following comments in a PR:
