@@ -6,18 +6,12 @@ use vector_lib::{
 #[derive(Debug, NamedInternalEvent)]
 pub struct VectorSinkBatchDelivered {
     pub count: usize,
-    pub byte_size: usize,
 }
 
 impl InternalEvent for VectorSinkBatchDelivered {
     #[allow(clippy::cast_precision_loss)]
     fn emit(self) {
-        trace!(
-            message = "Batch delivered.",
-            count = %self.count,
-            byte_size = %self.byte_size,
-        );
+        trace!(message = "Batch delivered.", count = %self.count);
         histogram!(HistogramName::ComponentSentBatchEvents).record(self.count as f64);
-        histogram!(HistogramName::ComponentSentBatchBytes).record(self.byte_size as f64);
     }
 }

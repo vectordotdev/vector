@@ -555,12 +555,6 @@ components: sources: internal_metrics: {
 				}
 			}
 		}
-		component_sent_batch_bytes: {
-			description:       "The encoded size in bytes (before compression) of each batch delivered by the sink."
-			type:              "histogram"
-			default_namespace: "vector"
-			tags:              _component_tags
-		}
 		component_sent_batch_events: {
 			description:       "The number of events in each batch delivered by the sink."
 			type:              "histogram"

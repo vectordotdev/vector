@@ -384,33 +384,18 @@ mod tests {
         assert_eq!(num_lines, get_received(rx, |_| {}).await.len());
 
         let metrics = Controller::get().unwrap().capture_metrics();
-        let histogram = |name: &str| {
-            metrics
-                .iter()
-                .find(|metric| metric.name() == name)
-                .map(|metric| match metric.value() {
-                    MetricValue::AggregatedHistogram { count, sum, .. } => (*count, *sum),
-                    value => panic!("{name} should be a histogram, got {value:?}"),
-                })
-                .unwrap_or_else(|| panic!("{name} was not emitted"))
-        };
-        let sent_bytes_total = metrics
+        let (count, sum) = metrics
             .iter()
-            .filter(|metric| metric.name() == "component_sent_bytes_total")
+            .find(|metric| metric.name() == "component_sent_batch_events")
             .map(|metric| match metric.value() {
-                MetricValue::Counter { value } => *value,
-                value => panic!("component_sent_bytes_total should be a counter, got {value:?}"),
+                MetricValue::AggregatedHistogram { count, sum, .. } => (*count, *sum),
+                value => panic!("component_sent_batch_events should be a histogram, got {value:?}"),
             })
-            .sum::<f64>();
+            .expect("component_sent_batch_events was not emitted");
 
-        let expected_batches = (num_lines / max_events) as u64;
         assert_eq!(
-            histogram("component_sent_batch_events"),
-            (expected_batches, num_lines as f64)
-        );
-        assert_eq!(
-            histogram("component_sent_batch_bytes"),
-            (expected_batches, sent_bytes_total)
+            (count, sum),
+            ((num_lines / max_events) as u64, num_lines as f64)
         );
     }
 

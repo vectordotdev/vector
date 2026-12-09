@@ -123,10 +123,7 @@ impl Service<VectorRequest> for VectorService {
                         protocol: &service.protocol,
                         endpoint: &service.endpoint,
                     });
-                    emit!(VectorSinkBatchDelivered {
-                        count: event_count,
-                        byte_size,
-                    });
+                    emit!(VectorSinkBatchDelivered { count: event_count });
 
                     VectorResponse { events_byte_size }
                 })
