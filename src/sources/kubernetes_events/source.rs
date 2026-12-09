@@ -940,7 +940,7 @@ pub(crate) enum InvalidEventErrorCode {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_util::{kube_timestamp, make_event};
+    use super::super::test_util::{kube_timestamp, make_event, query_param};
     use super::*;
     use crate::sources::kubernetes_events::config::{
         KubernetesEventsDeduplicationConfig, KubernetesEventsIncludeConfig,
@@ -2329,14 +2329,6 @@ mod tests {
             .collect()
     }
 
-    fn query_parameter<'a>(uri: &'a str, name: &str) -> Option<&'a str> {
-        let query = uri.split_once('?')?.1;
-        query.split('&').find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key == name).then_some(value)
-        })
-    }
-
     async fn wait_for_lease_write(
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
         what: &str,
@@ -2382,8 +2374,8 @@ mod tests {
 
                     let uri = request.uri().to_string();
                     assert!(
-                        query_parameter(&uri, "watch") == Some("true")
-                            && query_parameter(&uri, "resourceVersion") == Some("40"),
+                        query_param(&uri, "watch").as_deref() == Some("true")
+                            && query_param(&uri, "resourceVersion").as_deref() == Some("40"),
                         "expected a watch resumed from resourceVersion 40, got {uri}"
                     );
                     Ok(mock_stream_response(mock_watch_body(vec![
@@ -2506,8 +2498,8 @@ mod tests {
 
                     let uri = request.uri().to_string();
                     assert!(
-                        query_parameter(&uri, "watch") == Some("true")
-                            && query_parameter(&uri, "resourceVersion") == Some("40"),
+                        query_param(&uri, "watch").as_deref() == Some("true")
+                            && query_param(&uri, "resourceVersion").as_deref() == Some("40"),
                         "expected a watch resumed from resourceVersion 40, got {uri}"
                     );
                     Ok(mock_stream_response(mock_watch_body(vec![
@@ -2595,9 +2587,7 @@ mod tests {
                 async move {
                     let uri = request.uri().to_string();
                     requests.lock().unwrap().push(uri.clone());
-                    let resource_version = query_parameter(&uri, "resourceVersion")
-                        .unwrap_or_default()
-                        .to_string();
+                    let resource_version = query_param(&uri, "resourceVersion").unwrap_or_default();
                     Ok::<_, std::io::Error>(mock_stream_response(mock_watch_body(vec![(
                         mock_watch_line(
                             "MODIFIED",
@@ -2645,12 +2635,12 @@ mod tests {
                     panic!("missing watch request for namespace {namespace}: {requests:?}")
                 });
             assert_eq!(
-                query_parameter(uri, "watch"),
+                query_param(uri, "watch").as_deref(),
                 Some("true"),
                 "namespace {namespace} should resume with a watch: {uri}"
             );
             assert_eq!(
-                query_parameter(uri, "resourceVersion"),
+                query_param(uri, "resourceVersion").as_deref(),
                 Some(resource_version),
                 "namespace {namespace} should resume from its own checkpoint: {uri}"
             );
@@ -2692,8 +2682,8 @@ mod tests {
 
                     let uri = request.uri().to_string();
                     assert!(
-                        query_parameter(&uri, "watch") == Some("true")
-                            && query_parameter(&uri, "resourceVersion") == Some("40"),
+                        query_param(&uri, "watch").as_deref() == Some("true")
+                            && query_param(&uri, "resourceVersion").as_deref() == Some("40"),
                         "expected a watch resumed from resourceVersion 40, got {uri}"
                     );
                     Ok(mock_stream_response(mock_watch_body(vec![
@@ -2936,7 +2926,7 @@ mod tests {
                     }
 
                     watched.lock().unwrap().push(uri.clone());
-                    if query_parameter(&uri, "watch").is_some() {
+                    if query_param(&uri, "watch").is_some() {
                         let index = watch_requests.fetch_add(1, Ordering::SeqCst);
                         let lines = if index == 0 {
                             Vec::new()

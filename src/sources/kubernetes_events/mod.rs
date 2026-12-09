@@ -58,4 +58,11 @@ mod test_util {
             ..KubeEvent::default()
         }
     }
+
+    /// Decoded value of query parameter `name` on a request URI recorded by a mock API server.
+    pub(super) fn query_param(uri: &str, name: &str) -> Option<String> {
+        let uri: http::Uri = uri.parse().expect("recorded request URI should parse");
+        url::form_urlencoded::parse(uri.query()?.as_bytes())
+            .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+    }
 }

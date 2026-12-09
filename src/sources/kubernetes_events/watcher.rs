@@ -335,7 +335,7 @@ fn resumable_resource_version(version: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sources::kubernetes_events::test_util::make_event;
+    use crate::sources::kubernetes_events::test_util::{make_event, query_param};
     use chrono::Utc;
     use http::{Request, Response, header::CONTENT_TYPE};
     use kube::{Client, client::Body};
@@ -350,17 +350,6 @@ mod tests {
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(value.into()))
             .unwrap()
-    }
-
-    /// Decoded value of the `name` query parameter on a request URI.
-    fn query_param(uri: &str, name: &str) -> Option<String> {
-        let query = uri.split_once('?').map_or("", |(_, query)| query);
-        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            if key == name {
-                return Some(value.into_owned());
-            }
-        }
-        None
     }
 
     #[test]
