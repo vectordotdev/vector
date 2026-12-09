@@ -73,34 +73,11 @@ pub(super) const RULES: &[Rule] = &[
             tracer.tags.clone_from(&chunk.tags);
         },
     },
-    // The source stores TPS as Float, but the sink partitioner reads Integer.
-    Rule {
-        id: "tps-zeroed",
-        kind: RuleKind::Gap { owner: "sink" },
-        rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
-        apply: |_, record| {
-            record.target_tps = 0.0;
-            record.error_tps = 0.0;
-        },
-    },
     Rule {
         id: "rare-sampler-dropped",
         kind: RuleKind::Gap { owner: "sink" },
         rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
         apply: |_, record| record.rare_sampler_enabled = false,
-    },
-    // The legacy relay keeps both values of a key in `meta` and `metrics`.
-    Rule {
-        id: "collision-meta-kept",
-        kind: RuleKind::Gap {
-            owner: "source and sink",
-        },
-        rfc: "#datadog-attribute-partitions-convention-versus-invariant",
-        apply: |original, record| {
-            record.tracer_payloads[0].chunks[0].spans[0]
-                .meta
-                .clone_from(&original.tracer_payloads[0].chunks[0].spans[0].meta);
-        },
     },
 ];
 
@@ -188,12 +165,10 @@ pub(super) mod fixtures {
         output
     }
 
-    /// Today's relay output, written independently of `RULES`. The collision is kept.
+    /// Today's relay output, written independently of `RULES`.
     pub fn relayed_record() -> AgentPayload {
         let mut output = full_record();
         output.tags.clear();
-        output.target_tps = 0.0;
-        output.error_tps = 0.0;
         output.rare_sampler_enabled = false;
         let tracer = &mut output.tracer_payloads[0];
         tracer.env = "agent-env".into();
@@ -207,6 +182,7 @@ pub(super) mod fixtures {
             ("tracer-chunk".into(), "tracer-wins".into()),
         ]);
         tracer.chunks[0].tags = tracer.tags.clone();
+        tracer.chunks[0].spans[0].meta.remove("http.status_code");
         output
     }
 }
