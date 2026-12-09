@@ -11,7 +11,12 @@ use futures::stream::{Fuse, Stream, StreamExt};
 use pin_project::pin_project;
 use tokio_util::time::{DelayQueue, delay_queue::Key};
 use twox_hash::XxHash64;
-use vector_common::byte_size_of::ByteSizeOf;
+use vector_common::{
+    byte_size_of::ByteSizeOf,
+    internal_event::{
+        BatchFlushReason, BatchFlushed, InternalEventHandle as _, Registered, register,
+    },
+};
 use vector_core::{partition::Partitioner, time::KeyedTimer};
 
 use crate::batcher::{
@@ -202,6 +207,7 @@ where
     #[pin]
     /// The stream this `Batcher` wraps
     stream: Fuse<St>,
+    flushed: Registered<BatchFlushed>,
 }
 
 impl<St, Prt, C, F, B> PartitionedBatcher<St, Prt, ExpirationQueue<Prt::Key>, C, F, B>
@@ -221,6 +227,7 @@ where
             timer: ExpirationQueue::new(timeout),
             partitioner,
             stream: stream.fuse(),
+            flushed: register(BatchFlushed),
         }
     }
 }
@@ -243,6 +250,7 @@ where
             timer,
             partitioner,
             stream: stream.fuse(),
+            flushed: register(BatchFlushed),
         }
     }
 }
@@ -279,6 +287,7 @@ where
                             .batches
                             .remove(&item_key)
                             .expect("batch should exist if it is set to expire");
+                        this.flushed.emit(BatchFlushReason::Timeout);
                         this.closed_batches.push((item_key, batch.take_batch()));
                     }
                 },
@@ -290,11 +299,12 @@ where
                     // we finish.
                     if !this.batches.is_empty() {
                         this.timer.clear();
-                        this.closed_batches.extend(
-                            this.batches
-                                .drain()
-                                .map(|(key, mut batch)| (key, batch.take_batch())),
-                        );
+                        let flushed = &*this.flushed;
+                        this.closed_batches
+                            .extend(this.batches.drain().map(|(key, mut batch)| {
+                                flushed.emit(BatchFlushReason::Shutdown);
+                                (key, batch.take_batch())
+                            }));
                         continue;
                     }
                     return Poll::Ready(None);
@@ -316,6 +326,7 @@ where
 
                     let (fits, metadata) = batch.item_fits_in_batch(&item);
                     if !fits {
+                        this.flushed.emit(BatchFlushReason::Size);
                         // This batch is too full to accept a new item, so we move the contents of
                         // the batch into `closed_batches` to be push out of this stream on the
                         // next iteration.
@@ -331,6 +342,7 @@ where
                     // Insert the item into the batch.
                     batch.push(item, metadata);
                     if batch.is_batch_full() {
+                        this.flushed.emit(BatchFlushReason::Size);
                         // If the insertion means the batch is now full, we clear out the batch and
                         // remove it from the list.
                         this.closed_batches

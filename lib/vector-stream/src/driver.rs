@@ -6,8 +6,8 @@ use tower::Service;
 use tracing::Instrument;
 use vector_common::{
     internal_event::{
-        ByteSize, BytesSent, CallError, InternalEventHandle as _, PollReadyError, Registered,
-        RegisteredEventCache, SharedString, TaggedEventsSent, emit, register,
+        BatchSent, ByteSize, BytesSent, CallError, InternalEventHandle as _, PollReadyError,
+        Registered, RegisteredEventCache, SharedString, TaggedEventsSent, emit, register,
     },
     request_metadata::{GroupedCountByteSize, MetaDescriptive},
 };
@@ -99,6 +99,7 @@ where
 
         let bytes_sent = protocol.map(|protocol| register(BytesSent { protocol }));
         let events_sent = RegisteredEventCache::new(());
+        let batch_sent = register(BatchSent);
 
         loop {
             // Core behavior of the loop:
@@ -166,6 +167,7 @@ where
                         let finalizers = req.take_finalizers();
                         let bytes_sent = bytes_sent.clone();
                         let events_sent = events_sent.clone();
+                        let batch_sent = batch_sent.clone();
                         let event_count = req.get_metadata().event_count();
 
                         let fut = svc.call(req)
@@ -177,6 +179,7 @@ where
                                 event_count,
                                 bytes_sent.as_ref(),
                                 &events_sent,
+                                &batch_sent,
                             ))
                             .instrument(info_span!("request", request_id).or_current());
 
@@ -203,6 +206,7 @@ where
         event_count: usize,
         bytes_sent: Option<&Registered<BytesSent>>,
         events_sent: &RegisteredEventCache<(), TaggedEventsSent>,
+        batch_sent: &Registered<BatchSent>,
     ) {
         match result {
             Err(error) => {
@@ -220,6 +224,9 @@ where
                     }
 
                     response.events_sent().emit_event(events_sent);
+                    if event_count > 0 {
+                        batch_sent.emit(event_count);
+                    }
 
                 // This condition occurs specifically when the `HttpBatchService::call()` is called *within* the `Service::call()`
                 } else if response.event_status() == EventStatus::Rejected {

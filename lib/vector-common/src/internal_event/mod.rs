@@ -9,6 +9,7 @@ pub mod metric_name;
 mod optional_tag;
 mod prelude;
 pub mod service;
+mod sink_batch;
 
 use std::ops::{Add, AddAssign};
 
@@ -25,6 +26,9 @@ pub use metrics::SharedString;
 pub use optional_tag::OptionalTag;
 pub use prelude::{error_stage, error_type};
 pub use service::{CallError, PollReadyError};
+pub use sink_batch::{
+    BatchFlushReason, BatchFlushed, BatchFlushedHandle, BatchSent, BatchSentHandle,
+};
 
 use crate::json_size::JsonSize;
 

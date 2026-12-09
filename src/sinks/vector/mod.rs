@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn emits_batch_size_histograms() {
+    async fn emits_batch_metrics() {
         let num_lines = 10;
         let max_events = 5;
 
@@ -384,18 +384,27 @@ mod tests {
         assert_eq!(num_lines, get_received(rx, |_| {}).await.len());
 
         let metrics = Controller::get().unwrap().capture_metrics();
-        let (count, sum) = metrics
-            .iter()
-            .find(|metric| metric.name() == "component_sent_batch_events")
-            .map(|metric| match metric.value() {
-                MetricValue::AggregatedHistogram { count, sum, .. } => (*count, *sum),
-                value => panic!("component_sent_batch_events should be a histogram, got {value:?}"),
-            })
-            .expect("component_sent_batch_events was not emitted");
+        let value = |name: &str, reason: Option<&str>| {
+            metrics
+                .iter()
+                .find(|metric| {
+                    metric.name() == name && metric.tag_value("reason").as_deref() == reason
+                })
+                .map(|metric| metric.value().clone())
+                .unwrap_or_else(|| panic!("{name} was not emitted"))
+        };
 
+        let batches = (num_lines / max_events) as u64;
+        assert!(matches!(
+            value("component_sent_batch_events", None),
+            MetricValue::AggregatedHistogram { count, sum, .. }
+                if count == batches && sum == num_lines as f64
+        ));
         assert_eq!(
-            (count, sum),
-            ((num_lines / max_events) as u64, num_lines as f64)
+            value("component_batch_flushes_total", Some("size")),
+            MetricValue::Counter {
+                value: batches as f64
+            }
         );
     }
 

@@ -14,6 +14,9 @@ use futures::{
 };
 use pin_project::pin_project;
 use tokio::time::Sleep;
+use vector_common::internal_event::{
+    BatchFlushReason, BatchFlushed, InternalEventHandle as _, Registered, register,
+};
 
 #[pin_project]
 pub struct Batcher<S, C> {
@@ -25,6 +28,8 @@ pub struct Batcher<S, C> {
 
     #[pin]
     timer: Maybe<Sleep>,
+
+    flushed: Registered<BatchFlushed>,
 }
 
 /// An `Option`, but with pin projection
@@ -44,6 +49,7 @@ where
             state: config,
             stream: stream.fuse(),
             timer: Maybe::None,
+            flushed: register(BatchFlushed),
         }
     }
 }
@@ -64,6 +70,7 @@ where
                         if this.state.len() == 0 {
                             Poll::Ready(None)
                         } else {
+                            this.flushed.emit(BatchFlushReason::Shutdown);
                             Poll::Ready(Some(this.state.take_batch()))
                         }
                     };
@@ -74,12 +81,14 @@ where
                         this.state.push(item, item_metadata);
                         if this.state.is_batch_full() {
                             this.timer.set(Maybe::None);
+                            this.flushed.emit(BatchFlushReason::Size);
                             return Poll::Ready(Some(this.state.take_batch()));
                         } else if this.state.len() == 1 {
                             this.timer
                                 .set(Maybe::Some(tokio::time::sleep(this.state.timeout())));
                         }
                     } else {
+                        this.flushed.emit(BatchFlushReason::Size);
                         let output = Poll::Ready(Some(this.state.take_batch()));
                         this.state.push(item, item_metadata);
                         this.timer
@@ -96,6 +105,7 @@ where
                                 this.state.len() != 0,
                                 "timer should have been cancelled"
                             );
+                            this.flushed.emit(BatchFlushReason::Timeout);
                             Poll::Ready(Some(this.state.take_batch()))
                         } else {
                             Poll::Pending
@@ -116,7 +126,7 @@ where
 mod test {
     use std::{num::NonZeroUsize, time::Duration};
 
-    use futures::stream;
+    use futures::{FutureExt, stream};
 
     use super::*;
     use crate::BatcherSettings;
@@ -182,5 +192,46 @@ mod test {
         tokio::time::advance(timeout).await;
         let batch = next.await;
         assert_eq!(batch, Some(vec![1, 2]));
+    }
+
+    fn flush_count(reason: &str) -> f64 {
+        vector_core::metrics::Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .into_iter()
+            .find(|metric| {
+                metric.name() == "component_batch_flushes_total"
+                    && metric.tag_value("reason").as_deref() == Some(reason)
+            })
+            .map_or(0.0, |metric| match metric.value() {
+                vector_core::event::MetricValue::Counter { value } => *value,
+                value => panic!("expected a counter, got {value:?}"),
+            })
+    }
+
+    #[tokio::test]
+    async fn counts_flush_reasons() {
+        vector_core::metrics::init_test();
+        tokio::time::pause();
+
+        let timeout = Duration::from_millis(100);
+        let stream = stream::iter([1, 2, 3])
+            .chain(stream::once(tokio::time::sleep(timeout * 2).map(|()| 4)))
+            .chain(stream::iter([5, 6]));
+        let batcher = Batcher::new(
+            stream,
+            BatcherSettings::new(
+                timeout,
+                NonZeroUsize::new(10000).unwrap(),
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .as_item_size_config(|x: &u32| *x as usize),
+        );
+        let batches: Vec<_> = batcher.collect().await;
+
+        assert_eq!(batches, vec![vec![1, 2], vec![3], vec![4, 5], vec![6]]);
+        assert_eq!(flush_count("size"), 2.0);
+        assert_eq!(flush_count("timeout"), 1.0);
+        assert_eq!(flush_count("shutdown"), 1.0);
     }
 }

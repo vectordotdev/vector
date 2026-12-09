@@ -648,5 +648,12 @@ components: sinks: [Name=string]: {
 		component_sent_events_total:          components.sources.internal_metrics.output.metrics.component_sent_events_total
 		component_sent_event_bytes_total:     components.sources.internal_metrics.output.metrics.component_sent_event_bytes_total
 		utilization:                          components.sources.internal_metrics.output.metrics.utilization
+
+		if features.send != _|_ && features.send.batch != _|_ {
+			if features.send.batch.enabled {
+				component_batch_flushes_total: components.sources.internal_metrics.output.metrics.component_batch_flushes_total
+				component_sent_batch_events:   components.sources.internal_metrics.output.metrics.component_sent_batch_events
+			}
+		}
 	}
 }
