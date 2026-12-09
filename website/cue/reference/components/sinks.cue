@@ -648,51 +648,5 @@ components: sinks: [Name=string]: {
 		component_sent_events_total:          components.sources.internal_metrics.output.metrics.component_sent_events_total
 		component_sent_event_bytes_total:     components.sources.internal_metrics.output.metrics.component_sent_event_bytes_total
 		utilization:                          components.sources.internal_metrics.output.metrics.utilization
-
-		if _extra_driver_sinks[Name] != _|_ {
-			component_sent_batch_events: components.sources.internal_metrics.output.metrics.component_sent_batch_events
-		}
-		if _extra_batcher_sinks[Name] != _|_ {
-			component_batch_flushes_total: components.sources.internal_metrics.output.metrics.component_batch_flushes_total
-		}
-		if features.send != _|_ && features.send.batch != _|_ && _legacy_batch_sinks[Name] == _|_ {
-			if features.send.batch.enabled {
-				component_sent_batch_events: components.sources.internal_metrics.output.metrics.component_sent_batch_events
-				if features.send.batch.timeout_secs != null {
-					component_batch_flushes_total: components.sources.internal_metrics.output.metrics.component_batch_flushes_total
-				}
-			}
-		}
 	}
-}
-
-// Batch-enabled sinks still on the legacy `BatchSink`/`PartitionBatchSink` path
-// rather than `vector-stream`'s `Driver` and batchers.
-_legacy_batch_sinks: {
-	aws_cloudwatch_metrics: true
-	gcp_pubsub:             true
-	influxdb_logs:          true
-	influxdb_metrics:       true
-	sematext_metrics:       true
-}
-
-// Sinks without `features.send.batch.enabled` that still run through `vector-stream`'s `Driver`.
-_extra_driver_sinks: {
-	amqp:           true
-	aws_sns:        true
-	aws_sqs:        true
-	datadog_events: true
-	mqtt:           true
-	nats:           true
-	opentelemetry:  true
-	pulsar:         true
-	statsd:         true
-	webhdfs:        true
-}
-
-// Sinks without `features.send.batch.enabled` that still run through `vector-stream`'s batchers.
-_extra_batcher_sinks: {
-	opentelemetry: true
-	statsd:        true
-	webhdfs:       true
 }
