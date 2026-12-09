@@ -3,24 +3,27 @@ use vector_lib::{
     internal_event::{CounterName, InternalEvent, error_stage, error_type},
 };
 
+use crate::sources::kubernetes_events::{InvalidEventErrorCode, LeaseErrorCode, WatchErrorCode};
+
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct KubernetesEventsWatchError<E> {
     pub(crate) error: E,
-    pub(crate) error_code: &'static str,
+    pub(crate) error_code: WatchErrorCode,
 }
 
 impl<E: std::fmt::Display> InternalEvent for KubernetesEventsWatchError<E> {
     fn emit(self) {
+        let error_code: &'static str = self.error_code.into();
         error!(
             message = "Kubernetes events watcher error.",
             error = %self.error,
-            error_code = self.error_code,
+            error_code,
             error_type = error_type::READER_FAILED,
             stage = error_stage::RECEIVING,
         );
         counter!(
             CounterName::ComponentErrorsTotal,
-            "error_code" => self.error_code,
+            "error_code" => error_code,
             "error_type" => error_type::READER_FAILED,
             "stage" => error_stage::RECEIVING,
         )
@@ -76,20 +79,21 @@ impl<E: std::fmt::Display> InternalEvent for KubernetesEventsSerializationError<
 
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct KubernetesEventsInvalidEventError {
-    pub(crate) error_code: &'static str,
+    pub(crate) error_code: InvalidEventErrorCode,
 }
 
 impl InternalEvent for KubernetesEventsInvalidEventError {
     fn emit(self) {
+        let error_code: &'static str = self.error_code.into();
         error!(
             message = "Received Kubernetes event without identity.",
-            error_code = self.error_code,
+            error_code,
             error_type = error_type::PARSER_FAILED,
             stage = error_stage::PROCESSING,
         );
         counter!(
             CounterName::ComponentErrorsTotal,
-            "error_code" => self.error_code,
+            "error_code" => error_code,
             "error_type" => error_type::PARSER_FAILED,
             "stage" => error_stage::PROCESSING,
         )
@@ -156,21 +160,22 @@ impl InternalEvent for KubernetesEventsCheckpointSkipped {
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct KubernetesEventsLeaderElectionError<E> {
     pub(crate) error: E,
-    pub(crate) error_code: &'static str,
+    pub(crate) error_code: LeaseErrorCode,
 }
 
 impl<E: std::fmt::Display> InternalEvent for KubernetesEventsLeaderElectionError<E> {
     fn emit(self) {
+        let error_code: &'static str = self.error_code.into();
         error!(
             message = "Kubernetes events leader election error.",
             error = %self.error,
-            error_code = self.error_code,
+            error_code,
             error_type = error_type::READER_FAILED,
             stage = error_stage::RECEIVING,
         );
         counter!(
             CounterName::ComponentErrorsTotal,
-            "error_code" => self.error_code,
+            "error_code" => error_code,
             "error_type" => error_type::READER_FAILED,
             "stage" => error_stage::RECEIVING,
         )
@@ -180,20 +185,21 @@ impl<E: std::fmt::Display> InternalEvent for KubernetesEventsLeaderElectionError
 
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct KubernetesEventsLeaderElectionTimeoutError {
-    pub(crate) error_code: &'static str,
+    pub(crate) error_code: LeaseErrorCode,
 }
 
 impl InternalEvent for KubernetesEventsLeaderElectionTimeoutError {
     fn emit(self) {
+        let error_code: &'static str = self.error_code.into();
         error!(
             message = "Kubernetes events Lease request timed out.",
-            error_code = self.error_code,
+            error_code,
             error_type = error_type::TIMED_OUT,
             stage = error_stage::RECEIVING,
         );
         counter!(
             CounterName::ComponentErrorsTotal,
-            "error_code" => self.error_code,
+            "error_code" => error_code,
             "error_type" => error_type::TIMED_OUT,
             "stage" => error_stage::RECEIVING,
         )

@@ -19,6 +19,10 @@ mod leader_election;
 mod source;
 mod watcher;
 
+pub(crate) use self::{
+    leader_election::LeaseErrorCode, source::InvalidEventErrorCode, watcher::WatchErrorCode,
+};
+
 use chrono::{DateTime, Utc};
 use k8s_openapi::jiff::Timestamp as KubeTimestamp;
 

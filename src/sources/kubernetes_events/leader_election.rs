@@ -255,10 +255,10 @@ impl LeaseCoordinator {
                 Ok(Ok(LeaseUpdate::HeldByOther)) => {}
                 Ok(Err(error)) => emit(KubernetesEventsLeaderElectionError {
                     error,
-                    error_code: "lease_acquire_failed",
+                    error_code: LeaseErrorCode::AcquireFailed,
                 }),
                 Err(_) => emit(KubernetesEventsLeaderElectionTimeoutError {
-                    error_code: "lease_acquire_timed_out",
+                    error_code: LeaseErrorCode::AcquireTimedOut,
                 }),
             }
 
@@ -486,6 +486,16 @@ enum ReleaseOutcome {
     NotHolder,
 }
 
+/// Bounded `error_code` tags for Lease request failures.
+#[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum LeaseErrorCode {
+    AcquireFailed,
+    AcquireTimedOut,
+    RenewFailed,
+    RenewTimedOut,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum LeaseUpdate {
     Held { prior_checkpoints: CheckpointLoad },
@@ -540,7 +550,7 @@ impl<'a> LeadershipRenewer<'a> {
     fn expire(&mut self) -> LeadershipEnd {
         if self.in_flight.take().is_some() {
             emit(KubernetesEventsLeaderElectionTimeoutError {
-                error_code: "lease_renew_timed_out",
+                error_code: LeaseErrorCode::RenewTimedOut,
             });
         }
         LeadershipEnd::Lost("renew_deadline_exceeded")
@@ -606,7 +616,7 @@ impl<'a> LeadershipRenewer<'a> {
             Err(error) => {
                 emit(KubernetesEventsLeaderElectionError {
                     error,
-                    error_code: "lease_renew_failed",
+                    error_code: LeaseErrorCode::RenewFailed,
                 });
                 if now >= self.deadline_at() {
                     Some(LeadershipEnd::Lost("renew_deadline_exceeded"))

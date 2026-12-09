@@ -818,7 +818,7 @@ fn emit_watch_error(error: checkpoint_watcher::Error) {
         emit(KubernetesEventsWatchTimeoutError { error });
     } else {
         emit(KubernetesEventsWatchError {
-            error_code: error.error_code(),
+            error_code: (&error).into(),
             error,
         });
     }
@@ -912,14 +912,14 @@ fn event_timestamp(event: &KubeEvent) -> DateTime<Utc> {
 fn event_identity(event: &KubeEvent) -> Option<EventIdentity> {
     let Some(uid) = event.metadata.uid.clone() else {
         emit(KubernetesEventsInvalidEventError {
-            error_code: "missing_uid",
+            error_code: InvalidEventErrorCode::MissingUid,
         });
         return None;
     };
 
     let Some(resource_version) = event.metadata.resource_version.clone() else {
         emit(KubernetesEventsInvalidEventError {
-            error_code: "missing_resource_version",
+            error_code: InvalidEventErrorCode::MissingResourceVersion,
         });
         return None;
     };
@@ -928,6 +928,14 @@ fn event_identity(event: &KubeEvent) -> Option<EventIdentity> {
         uid,
         resource_version,
     })
+}
+
+/// Bounded `error_code` tags for events rejected by [`event_identity`].
+#[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum InvalidEventErrorCode {
+    MissingUid,
+    MissingResourceVersion,
 }
 
 #[cfg(test)]

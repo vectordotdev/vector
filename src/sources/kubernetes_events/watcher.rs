@@ -56,7 +56,14 @@ impl Event {
     }
 }
 
-#[derive(Debug)]
+/// Watch stream failures. [`WatchErrorCode`] mirrors the variants as bounded `error_code` tags.
+#[derive(Debug, strum::EnumDiscriminants)]
+#[strum_discriminants(
+    name(WatchErrorCode),
+    vis(pub(crate)),
+    derive(strum::IntoStaticStr),
+    strum(serialize_all = "snake_case")
+)]
 pub(super) enum Error {
     InitialListFailed(KubeError),
     WatchStartFailed(KubeError),
@@ -67,20 +74,6 @@ pub(super) enum Error {
         timeout: Duration,
     },
     NoResourceVersion,
-}
-
-impl Error {
-    /// Bounded tag distinguishing this failure in `component_errors_total`.
-    pub(super) const fn error_code(&self) -> &'static str {
-        match self {
-            Self::InitialListFailed(_) => "initial_list_failed",
-            Self::WatchStartFailed(_) => "watch_start_failed",
-            Self::WatchStatus(_) => "watch_status",
-            Self::WatchFailed(_) => "watch_failed",
-            Self::TimedOut { .. } => "watch_timed_out",
-            Self::NoResourceVersion => "no_resource_version",
-        }
-    }
 }
 
 impl std::fmt::Display for Error {
