@@ -188,11 +188,15 @@ where
 
     /// Serialize the event without applying framing, at the start of the provided buffer.
     fn serialize_at_start(&mut self, event: Event, buffer: &mut BytesMut) -> Result<(), Error> {
-        self.serializer.encode(event, buffer).map_err(|error| {
-            emit(EncoderSerializeError { error: &error });
-            Error::SerializingError(error)
-        })
+        self.serializer
+            .encode(event, buffer)
+            .map_err(report_serialization_error)
     }
+}
+
+fn report_serialization_error(error: vector_common::Error) -> Error {
+    emit(EncoderSerializeError { error: &error });
+    Error::SerializingError(error)
 }
 
 impl<Framer> Encoder<Framer>
@@ -227,6 +231,34 @@ impl Encoder<Framer> {
     #[must_use]
     pub const fn new(framer: Framer, serializer: Serializer) -> Self {
         Self { framer, serializer }
+    }
+
+    /// Encode all events into one payload. Unframed OTLP encoding groups adjacent native logs.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or framing fails and leaves the buffer unchanged.
+    pub fn encode_batch_into(
+        &mut self,
+        events: impl IntoIterator<Item = Event>,
+        buffer: &mut BytesMut,
+    ) -> Result<(), Error> {
+        let mut payload = buffer.split_off(buffer.len());
+        #[cfg(feature = "opentelemetry")]
+        if let (Framer::Bytes(_), Serializer::Otlp(serializer)) =
+            (&self.framer, &mut self.serializer)
+        {
+            serializer
+                .encode_batch(events, &mut payload)
+                .map_err(report_serialization_error)?;
+            buffer.unsplit(payload);
+            return Ok(());
+        }
+
+        for event in events {
+            self.encode_into(event, &mut payload)?;
+        }
+        buffer.unsplit(payload);
+        Ok(())
     }
 
     /// Get the framer.
