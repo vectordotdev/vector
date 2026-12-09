@@ -38,4 +38,16 @@ lifecycle:
         services: [otel-collector-sink]
         timeout_secs: 30
 
-# Intentionally absent from the automatic CI matrices and changed-file filters.
+paths:
+  - "src/sources/opentelemetry/**"
+  - "src/sinks/opentelemetry/**"
+  - "src/internal_events/opentelemetry_*"
+  - "lib/codecs/src/**/otlp.rs"
+  - "lib/codecs/src/internal_events.rs"
+  - "lib/opentelemetry-proto/**"
+  - "lib/vector-core/src/event/proto.rs"
+  - "lib/vector-core/src/event/trace.rs"
+  - "lib/vector-core/src/event/typed_trace/**"
+  - "tests/e2e/opentelemetry/mod.rs"
+  - "tests/e2e/opentelemetry/multiservice_traces/**"
+  - "tests/e2e/opentelemetry-traces-multiservice/**"

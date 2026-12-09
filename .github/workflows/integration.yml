@@ -269,7 +269,8 @@ jobs:
             "opentelemetry-logs",
             "opentelemetry-metrics",
             "opentelemetry-metrics-native",
-            "opentelemetry-traces"
+            "opentelemetry-traces",
+            "opentelemetry-traces-multiservice"
           ]
     timeout-minutes: 90
 
