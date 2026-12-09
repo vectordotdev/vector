@@ -20,8 +20,9 @@ use crate::{
     config::{DataType, SourceConfig, SourceContext, SourceOutput},
     event::{EstimatedJsonEncodedSizeOf, Event, LogEvent},
     internal_events::{
-        KubernetesEventsLeaderAcquired, KubernetesEventsLeaderLost, KubernetesEventsReceived,
-        KubernetesEventsSerializationError, KubernetesEventsWatchError, StreamClosedError,
+        KubernetesEventsInvalidEventError, KubernetesEventsLeaderAcquired,
+        KubernetesEventsLeaderLost, KubernetesEventsSerializationError, KubernetesEventsWatchError,
+        StreamClosedError,
     },
     shutdown::ShutdownSignal,
 };
@@ -46,8 +47,8 @@ use tower::util::MapResponseLayer;
 use vector_lib::{
     config::{LegacyKey, LogNamespace, log_schema},
     internal_event::{
-        ByteSize, BytesReceived, BytesReceivedHandle, InternalEventHandle as _, Protocol, emit,
-        register,
+        ByteSize, BytesReceived, BytesReceivedHandle, CountByteSize, EventsReceived,
+        EventsReceivedHandle, InternalEventHandle as _, Protocol, emit, register,
     },
     lookup::{event_path, path},
 };
@@ -141,6 +142,7 @@ pub(super) struct KubernetesEventsSource {
     dedupe_max_entries: NonZeroUsize,
     watcher_config: watcher::Config,
     include_previous_event: bool,
+    events_received: EventsReceivedHandle,
     leader_election: Option<LeaderElectionSettings>,
     checkpoint_configuration_hash: String,
 }
@@ -249,6 +251,7 @@ impl KubernetesEventsSource {
             dedupe_max_entries: config.deduplication.max_entries,
             watcher_config,
             include_previous_event: config.deduplication.include_previous_event,
+            events_received: register(EventsReceived),
             leader_election: LeaderElectionSettings::from_config(&config.leader_election)?,
             checkpoint_configuration_hash,
         })
@@ -558,11 +561,7 @@ impl KubernetesEventsSource {
         let (verb, previous) =
             match deduper.evaluate(&uid, &resource_version, self.include_previous_event) {
                 DedupResult::Duplicate => {
-                    debug!(
-                        message = "Skipping Kubernetes event.",
-                        reason = "duplicate",
-                        internal_log_rate_limit = true,
-                    );
+                    debug!(message = "Skipping Kubernetes event.", reason = "duplicate");
                     return None;
                 }
                 DedupResult::Added if apply_kind == Some(ApplyKind::Modified) => ("UPDATED", None),
@@ -586,7 +585,7 @@ impl KubernetesEventsSource {
         )?;
 
         let byte_size = log.estimated_json_encoded_size_of();
-        emit(KubernetesEventsReceived { byte_size });
+        self.events_received.emit(CountByteSize(1, byte_size));
 
         Some(ProcessedEvent {
             event: Event::from(log),
@@ -616,11 +615,7 @@ impl KubernetesEventsSource {
                 event: Some(event),
             });
         }
-        debug!(
-            message = "Skipping Kubernetes event.",
-            reason,
-            internal_log_rate_limit = true,
-        );
+        debug!(message = "Skipping Kubernetes event.", reason);
     }
 
     fn type_allowed(&self, event: &KubeEvent) -> bool {
@@ -864,15 +859,15 @@ fn event_timestamp(event: &KubeEvent) -> DateTime<Utc> {
 
 fn event_identity(event: &KubeEvent) -> Option<EventIdentity> {
     let Some(uid) = event.metadata.uid.clone() else {
-        emit(KubernetesEventsSerializationError {
-            error: "event is missing metadata.uid",
+        emit(KubernetesEventsInvalidEventError {
+            error_code: "missing_uid",
         });
         return None;
     };
 
     let Some(resource_version) = event.metadata.resource_version.clone() else {
-        emit(KubernetesEventsSerializationError {
-            error: "event is missing metadata.resourceVersion",
+        emit(KubernetesEventsInvalidEventError {
+            error_code: "missing_resource_version",
         });
         return None;
     };
@@ -1656,7 +1651,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn events_client_counts_list_and_watch_bytes_separately_from_emitted_event_bytes() {
+    async fn events_client_counts_list_and_watch_response_bytes() {
         use crate::event::Metric;
         use http::{Request, header::CONTENT_TYPE};
         use kube::client::Body;
@@ -1752,22 +1747,6 @@ mod tests {
         assert_eq!(
             counter_value(controller, "component_received_bytes_total"),
             Some(expected)
-        );
-        assert_eq!(
-            counter_value(controller, "component_received_event_bytes_total"),
-            None
-        );
-
-        emit(KubernetesEventsReceived {
-            byte_size: vector_lib::json_size::JsonSize::new(7),
-        });
-        assert_eq!(
-            counter_value(controller, "component_received_bytes_total"),
-            Some(expected)
-        );
-        assert_eq!(
-            counter_value(controller, "component_received_event_bytes_total"),
-            Some(7.0)
         );
     }
 

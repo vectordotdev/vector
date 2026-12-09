@@ -110,7 +110,6 @@ impl Deduper {
                 message = "Kubernetes events deduplication cache is full; evicted least recently seen entries.",
                 evicted,
                 max_entries = self.max_entries.get(),
-                internal_log_rate_limit = true,
             );
         }
     }

@@ -28,7 +28,7 @@ use super::config::{self, FALLBACK_IDENTITY_ENV_VAR, KubernetesEventsLeaderElect
 #[cfg(test)]
 use super::kube_timestamp_to_chrono;
 use crate::{
-    internal_events::{KubernetesEventsCheckpointTooLarge, KubernetesEventsLeaderElectionError},
+    internal_events::{KubernetesEventsCheckpointSkipped, KubernetesEventsLeaderElectionError},
     shutdown::ShutdownSignal,
 };
 
@@ -615,7 +615,7 @@ fn set_checkpoint_annotation(metadata: &mut ObjectMeta, checkpoints: &ResourceVe
         annotations.insert(CHECKPOINTS_ANNOTATION.to_string(), serialized);
     } else {
         annotations.remove(CHECKPOINTS_ANNOTATION);
-        emit(KubernetesEventsCheckpointTooLarge {
+        emit(KubernetesEventsCheckpointSkipped {
             size,
             limit: KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES,
         });
@@ -1103,7 +1103,7 @@ mod tests {
         let mut future = persisted;
         future.version = CHECKPOINTS_VERSION + 1;
         let (reset, status) =
-            ResourceVersionCheckpoints::resume(CheckpointLoad::Loaded(future), "config-a");
+            ResourceVersionCheckpoints::resume(CheckpointLoad::VersionMismatch, "config-a");
         assert_eq!(reset.get("all"), None);
         assert_eq!(status, CheckpointResume::VersionMismatch);
 

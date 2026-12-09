@@ -1,27 +1,7 @@
 use vector_lib::{
     NamedInternalEvent, counter,
     internal_event::{CounterName, InternalEvent, error_stage, error_type},
-    json_size::JsonSize,
 };
-
-#[derive(Debug, NamedInternalEvent)]
-pub(crate) struct KubernetesEventsReceived {
-    pub(crate) byte_size: JsonSize,
-}
-
-impl InternalEvent for KubernetesEventsReceived {
-    fn emit(self) {
-        trace!(
-            message = "Events received.",
-            count = 1,
-            byte_size = %self.byte_size,
-        );
-
-        counter!(CounterName::ComponentReceivedEventsTotal).increment(1);
-        counter!(CounterName::ComponentReceivedEventBytesTotal)
-            .increment(self.byte_size.get() as u64);
-    }
-}
 
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct KubernetesEventsWatchError<E> {
@@ -61,6 +41,29 @@ impl<E: std::fmt::Display> InternalEvent for KubernetesEventsSerializationError<
         counter!(
             CounterName::ComponentErrorsTotal,
             "error_type" => error_type::ENCODER_FAILED,
+            "stage" => error_stage::PROCESSING,
+        )
+        .increment(1);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct KubernetesEventsInvalidEventError {
+    pub(crate) error_code: &'static str,
+}
+
+impl InternalEvent for KubernetesEventsInvalidEventError {
+    fn emit(self) {
+        error!(
+            message = "Received Kubernetes event without identity.",
+            error_code = self.error_code,
+            error_type = error_type::PARSER_FAILED,
+            stage = error_stage::PROCESSING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => self.error_code,
+            "error_type" => error_type::PARSER_FAILED,
             "stage" => error_stage::PROCESSING,
         )
         .increment(1);
@@ -108,25 +111,24 @@ impl InternalEvent for KubernetesEventsLeaderLost {
 }
 
 #[derive(Debug, NamedInternalEvent)]
-pub(crate) struct KubernetesEventsLeaderElectionError<E> {
-    pub(crate) error: E,
-}
-
-#[derive(Debug, NamedInternalEvent)]
-pub(crate) struct KubernetesEventsCheckpointTooLarge {
+pub(crate) struct KubernetesEventsCheckpointSkipped {
     pub(crate) size: usize,
     pub(crate) limit: usize,
 }
 
-impl InternalEvent for KubernetesEventsCheckpointTooLarge {
+impl InternalEvent for KubernetesEventsCheckpointSkipped {
     fn emit(self) {
         warn!(
             message = "Kubernetes events checkpoints exceed the Lease annotation size limit; continuing without persistent checkpoints.",
             size = self.size,
             limit = self.limit,
-            internal_log_rate_limit = true,
         );
     }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct KubernetesEventsLeaderElectionError<E> {
+    pub(crate) error: E,
 }
 
 impl<E: std::fmt::Display> InternalEvent for KubernetesEventsLeaderElectionError<E> {
