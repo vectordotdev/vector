@@ -1,29 +1,12 @@
 //! The expected relay output: RFC target rules plus today's known gaps from them. A PR that
 //! fixes a gap deletes it here and updates `relayed_record` below.
 
-use std::collections::BTreeMap;
-
 use datadog_proto::trace::{
     AgentPayload, Span,
     idx::{format_sampling_mechanism, parse_sampling_mechanism},
 };
 
 const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
-
-fn restore_key<V: Clone>(
-    target: &mut BTreeMap<String, V>,
-    original: &BTreeMap<String, V>,
-    key: &str,
-) {
-    match original.get(key) {
-        Some(value) => {
-            target.insert(key.to_owned(), value.clone());
-        }
-        None => {
-            target.remove(key);
-        }
-    }
-}
 
 pub(super) const DATADOG_MAPPING_RFC: &str = "https://github.com/vectordotdev/vector/blob/master/rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md";
 
@@ -99,38 +82,6 @@ pub(super) const RULES: &[Rule] = &[
         apply: |_, record| {
             let Span { meta, metrics, .. } = &mut record.tracer_payloads[0].chunks[0].spans[0];
             meta.retain(|key, _| !metrics.contains_key(key));
-        },
-    },
-    // The legacy relay passes `_dd.p.dm` through unchanged instead of lifting it to chunk
-    // state and emitting it on every span. Runs before `tags-collapsed` so restored chunk
-    // tags mirror onto tracer tags the same way the legacy relay does.
-    Rule {
-        id: "sampling-mechanism-not-propagated",
-        kind: RuleKind::Gap {
-            owner: "source and sink",
-        },
-        rfc: "#sampling-mechanism",
-        apply: |original, record| {
-            let original_chunk = &original.tracer_payloads[0].chunks[0];
-            let chunk = &mut record.tracer_payloads[0].chunks[0];
-            restore_key(
-                &mut chunk.tags,
-                &original_chunk.tags,
-                SAMPLING_MECHANISM_TAG,
-            );
-            let original_span = &original_chunk.spans[0];
-            let span = &mut chunk.spans[0];
-            restore_key(&mut span.meta, &original_span.meta, SAMPLING_MECHANISM_TAG);
-            restore_key(
-                &mut span.metrics,
-                &original_span.metrics,
-                SAMPLING_MECHANISM_TAG,
-            );
-            restore_key(
-                &mut span.meta_struct,
-                &original_span.meta_struct,
-                SAMPLING_MECHANISM_TAG,
-            );
         },
     },
     // The source discards tracer env, and the sink writes the Agent env instead.
@@ -274,6 +225,9 @@ pub(super) mod fixtures {
         ]);
         tracer.chunks[0].tags = tracer.tags.clone();
         tracer.chunks[0].spans[0].meta.remove("http.status_code");
+        tracer.chunks[0].spans[0]
+            .meta
+            .insert("_dd.p.dm".into(), "-4".into());
         output
     }
 }
