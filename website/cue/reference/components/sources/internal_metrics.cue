@@ -587,7 +587,7 @@ components: sources: internal_metrics: {
 			}
 		}
 		component_sent_batch_events: {
-			description:       "The number of events in each batch delivered by the sink."
+			description:       "Each observation counts the events in a sink driver request reported as delivered. Client libraries may group multiple driver requests into one outbound batch."
 			type:              "histogram"
 			default_namespace: "vector"
 			tags:              _component_tags
