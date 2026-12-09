@@ -1748,6 +1748,10 @@ mod tests {
             counter_value(controller, "component_received_bytes_total"),
             Some(expected)
         );
+        assert_eq!(
+            counter_value(controller, "component_received_event_bytes_total"),
+            None
+        );
     }
 
     #[tokio::test(start_paused = true)]
