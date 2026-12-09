@@ -3719,9 +3719,18 @@ dependencies = [
 name = "datadog-proto"
 version = "0.64.0-dev"
 dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "fixed_decimal",
+ "ordered-float 5.5.1",
  "proptest",
  "prost 0.14.3",
  "prost-build 0.14.3",
+ "serde_json",
+ "similar-asserts",
+ "vector-core",
+ "vrl",
 ]
 
 [[package]]

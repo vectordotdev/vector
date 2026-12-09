@@ -792,6 +792,7 @@ fn encode_trace_layout(layout: Option<super::TraceLayout>) -> Option<i32> {
         super::TraceLayout::Datadog => TraceLayout::Datadog as i32,
         super::TraceLayout::OtelFlattened => TraceLayout::OtelFlattened as i32,
         super::TraceLayout::OtlpResourceSpans => TraceLayout::OtlpResourceSpans as i32,
+        super::TraceLayout::DatadogIdx => TraceLayout::DatadogIdx as i32,
         super::TraceLayout::Unrecognized(value) => value,
     })
 }
@@ -802,6 +803,7 @@ fn decode_trace_layout(value: Option<i32>) -> Option<super::TraceLayout> {
         Ok(TraceLayout::Datadog) => super::TraceLayout::Datadog,
         Ok(TraceLayout::OtelFlattened) => super::TraceLayout::OtelFlattened,
         Ok(TraceLayout::OtlpResourceSpans) => super::TraceLayout::OtlpResourceSpans,
+        Ok(TraceLayout::DatadogIdx) => super::TraceLayout::DatadogIdx,
         Ok(TraceLayout::Unspecified) | Err(_) => super::TraceLayout::Unrecognized(value),
     })
 }
