@@ -277,6 +277,78 @@ async fn flush_cancelled_behind_in_flight_write_keeps_buffered_record() {
     assert_cancelled_write_lands_once(4096, WhileInFlight::BufferedWriteAndFlush).await;
 }
 
+/// What becomes of a flush whose bytes have already landed in the data file.
+enum LandedFlush {
+    /// The flush completes and publishes the record.
+    Completes,
+    /// The flush is dropped and the writer closes, so the record is never published.
+    DroppedThenClosed,
+}
+
+/// Asserts that a reader does not return a record that the writer has written but not published.
+///
+/// With `tokio::fs::File`, bytes reach the data file when the queued write completes, which can be
+/// before the writer resumes from its flush and publishes them. A reader that returned the record in
+/// that window would let its acknowledgement subtract bytes that the ledger has not yet counted.
+async fn assert_reader_waits_for_published_record(landed_flush: LandedFlush) {
+    let dir = tempdir().unwrap();
+    let (mut writer, mut reader, ledger) =
+        create_buffer_with_test_filesystem(dir.path(), 4096).await;
+    let filesystem = ledger.filesystem();
+    writer.write_record(SizedRecord::new(128)).await.unwrap();
+    writer.flush().await.unwrap();
+    let first = read_next_some(&mut reader).await;
+
+    filesystem.set_write_completion(WriteCompletion::Manual);
+    writer.write_record(SizedRecord::new(129)).await.unwrap();
+    let mut flush = spawn(writer.flush());
+    assert_pending!(flush.poll());
+    assert!(filesystem.complete_queued_writes());
+
+    let mut pending_read = spawn(read_next(&mut reader));
+    assert_pending!(pending_read.poll());
+
+    let expected = match landed_flush {
+        LandedFlush::Completes => {
+            assert_ready!(flush.poll()).unwrap();
+            drop(flush);
+            Some(SizedRecord::new(129))
+        }
+        LandedFlush::DroppedThenClosed => {
+            drop(flush);
+            writer.close();
+            None
+        }
+    };
+
+    assert!(pending_read.is_woken());
+    let second = assert_ready!(pending_read.poll());
+    drop(pending_read);
+    assert_eq!(second, expected);
+    acknowledge(first).await;
+    if let Some(second) = second {
+        acknowledge(second).await;
+    }
+
+    writer.close();
+    assert!(read_next(&mut reader).await.is_none());
+    timeout(Duration::from_secs(1), reader.finish())
+        .await
+        .expect("finish should not wait once every published record is acknowledged")
+        .unwrap();
+    assert_eq!(ledger.get_total_buffer_size(), 0);
+}
+
+#[tokio::test]
+async fn reader_waits_for_writer_to_publish_landed_record() {
+    assert_reader_waits_for_published_record(LandedFlush::Completes).await;
+}
+
+#[tokio::test]
+async fn reader_ends_input_before_record_writer_never_published() {
+    assert_reader_waits_for_published_record(LandedFlush::DroppedThenClosed).await;
+}
+
 /// Model for the filesystem.
 ///
 /// Provides roughly-equivalent methods as the `Filesystem` trait, and internally holds the state of
