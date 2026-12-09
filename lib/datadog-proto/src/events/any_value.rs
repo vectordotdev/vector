@@ -106,9 +106,10 @@ pub(super) fn attributes_to_object(
 pub(super) fn from_value(interner: &mut super::native::Interner, value: &Value) -> AnyValue {
     let value = match value {
         Value::String(text) => IdxValue::StringValueRef(interner.intern(text)),
-        Value::Bytes(bytes) => {
-            IdxValue::StringValueRef(interner.intern(&String::from_utf8_lossy(bytes)))
-        }
+        Value::Bytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => IdxValue::StringValueRef(interner.intern(text)),
+            Err(_) => IdxValue::BytesValue(bytes.to_vec()),
+        },
         Value::Boolean(bool_value) => IdxValue::BoolValue(*bool_value),
         Value::Integer(int_value) => IdxValue::IntValue(*int_value),
         Value::Float(float_value) => IdxValue::DoubleValue(float_value.into_inner()),
