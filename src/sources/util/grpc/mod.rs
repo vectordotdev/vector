@@ -1,32 +1,29 @@
 use std::{
     convert::Infallible,
+    future::Future,
+    io,
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
     task::{Context, Poll},
     time::Duration,
 };
+use vector_lib::internal_event::emit;
 
-use futures::{FutureExt, StreamExt, future::BoxFuture};
-use http_1::{Request, Response};
-use http_body_1::{Body, Frame, SizeHint};
-use pin_project::pin_project;
+use futures::{FutureExt, StreamExt};
+use http::{Request, Response};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     time::{Sleep, sleep},
 };
 use tonic::{
-    body::BoxBody,
+    body::Body as TonicBody,
     server::NamedService,
     service::Routes,
     transport::server::{Connected, Server},
 };
 use tower::{Layer, Service};
-use tower_http_1::{
+use tower_http::{
     classify::{GrpcErrorsAsFailures, SharedClassifier},
     trace::TraceLayer,
 };
@@ -42,37 +39,15 @@ use vector_lib::configurable::configurable_component;
 mod decompression;
 pub use self::decompression::{DecompressionAndMetrics, DecompressionAndMetricsLayer};
 
-#[cfg(test)]
-static MAX_CONNECTION_AGE_CONNECTION_OBSERVATIONS: std::sync::Mutex<Vec<SocketAddr>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(all(test, feature = "sources-vector", feature = "sinks-vector"))]
-pub(crate) mod test_support {
-    use std::net::SocketAddr;
-
-    use super::MAX_CONNECTION_AGE_CONNECTION_OBSERVATIONS;
-
-    pub(crate) fn reset_max_connection_age_connection_observations() {
-        MAX_CONNECTION_AGE_CONNECTION_OBSERVATIONS
-            .lock()
-            .unwrap()
-            .clear();
-    }
-
-    pub(crate) fn max_connection_age_connection_observations() -> Vec<SocketAddr> {
-        MAX_CONNECTION_AGE_CONNECTION_OBSERVATIONS
-            .lock()
-            .unwrap()
-            .clone()
-    }
-}
-
 /// Configuration of gRPC server keepalive parameters.
 #[configurable_component]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcKeepaliveConfig {
-    /// The maximum amount of time a connection may exist before the server closes it.
+    /// The maximum amount of time a connection may exist before the server closes it gracefully.
+    ///
+    /// The server sends an HTTP/2 GOAWAY frame, lets in-flight requests finish, and then closes
+    /// the connection. Clients open a new connection for later requests.
     ///
     /// When unset, connections are not closed based on age.
     #[serde(default)]
@@ -81,9 +56,10 @@ pub struct GrpcKeepaliveConfig {
     #[configurable(metadata(docs::human_name = "Maximum Connection Age"))]
     pub max_connection_age_secs: Option<u64>,
 
-    /// The grace period added to `max_connection_age_secs` before the server closes the connection.
+    /// How long in-flight requests may continue after the GOAWAY before the server closes the
+    /// connection.
     ///
-    /// This setting only applies when `max_connection_age_secs` is set.
+    /// Defaults to 30 seconds. This setting only applies when `max_connection_age_secs` is set.
     #[serde(default)]
     #[configurable(metadata(docs::examples = 30))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
@@ -92,258 +68,99 @@ pub struct GrpcKeepaliveConfig {
 }
 
 impl GrpcKeepaliveConfig {
-    fn max_connection_lifetime(&self) -> Option<Duration> {
-        self.max_connection_age_secs.map(|max_connection_age_secs| {
-            let age = Duration::from_secs(max_connection_age_secs);
-            let grace = self
-                .max_connection_age_grace_secs
-                .map(Duration::from_secs)
-                .unwrap_or_default();
+    fn server_builder(&self) -> Server {
+        let server = Server::builder()
+            .http2_max_header_list_size(vector_common::constants::HTTP2_MAX_HEADER_LIST_SIZE);
+        match self.max_connection_age_secs {
+            Some(age) => server.max_connection_age(Duration::from_secs(age)),
+            None => server,
+        }
+    }
 
-            age.checked_add(grace).unwrap_or(Duration::MAX)
-        })
+    fn close_after(&self) -> Option<Duration> {
+        let age = Duration::from_secs(self.max_connection_age_secs?);
+        let grace = Duration::from_secs(
+            self.max_connection_age_grace_secs
+                .unwrap_or(DEFAULT_MAX_CONNECTION_AGE_GRACE_SECS),
+        );
+        Some(age.saturating_add(grace))
     }
 }
 
-struct MaxConnectionAgeIo {
+const DEFAULT_MAX_CONNECTION_AGE_GRACE_SECS: u64 = 30;
+
+/// Closes the connection at age + grace, even if a stream such as a health `Watch` is still open
+/// after the GOAWAY, or the client never completed the handshake (hyper sends the GOAWAY only
+/// after it).
+// ponytail: tonic's own `max_connection_age_grace` drops the connection without sending the
+// GOAWAY (grpc/grpc-rust#2905). Remove this and pass the grace to tonic once that is fixed.
+struct CloseAfterIo {
     inner: MaybeTlsIncomingStream<TcpStream>,
-    state: MaxConnectionAgeState,
+    deadline: Option<Pin<Box<Sleep>>>,
 }
 
-impl MaxConnectionAgeIo {
-    fn new(inner: MaybeTlsIncomingStream<TcpStream>, lifetime: Option<Duration>) -> Self {
-        #[cfg(test)]
-        if lifetime.is_some() {
-            MAX_CONNECTION_AGE_CONNECTION_OBSERVATIONS
-                .lock()
-                .unwrap()
-                .push(inner.peer_addr());
-        }
-
+impl CloseAfterIo {
+    fn new(inner: MaybeTlsIncomingStream<TcpStream>, close_after: Option<Duration>) -> Self {
         Self {
             inner,
-            state: MaxConnectionAgeState::new(lifetime),
-        }
-    }
-}
-
-struct MaxConnectionAgeState {
-    deadline: Option<Pin<Box<Sleep>>>,
-    read_expired: bool,
-    active_requests: Arc<AtomicUsize>,
-}
-
-impl MaxConnectionAgeState {
-    fn new(lifetime: Option<Duration>) -> Self {
-        Self {
-            deadline: lifetime.map(|lifetime| Box::pin(sleep(lifetime))),
-            read_expired: false,
-            active_requests: Arc::new(AtomicUsize::new(0)),
+            deadline: close_after.map(|after| Box::pin(sleep(after))),
         }
     }
 
-    fn is_read_expired(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.read_expired {
-            return true;
-        }
-
-        self.read_expired = self
-            .deadline
+    fn is_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.deadline
             .as_mut()
-            .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready());
-
-        self.read_expired
-    }
-
-    fn is_write_expired(&mut self, cx: &mut Context<'_>) -> bool {
-        self.is_read_expired(cx) && self.active_requests.load(Ordering::Acquire) == 0
-    }
-
-    fn active_requests(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.active_requests)
-    }
-
-    #[cfg(test)]
-    fn is_read_expired_for_test(&mut self, cx: &mut Context<'_>) -> bool {
-        self.is_read_expired(cx)
-    }
-
-    #[cfg(test)]
-    fn is_write_expired_for_test(&mut self, cx: &mut Context<'_>) -> bool {
-        self.is_write_expired(cx)
+            .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
     }
 }
 
-impl AsyncRead for MaxConnectionAgeIo {
+impl AsyncRead for CloseAfterIo {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.state.is_read_expired(cx) {
-            Poll::Ready(Ok(()))
-        } else {
-            Pin::new(&mut this.inner).poll_read(cx, buf)
+        if this.is_expired(cx) {
+            // EOF makes hyper drop the connection.
+            return Poll::Ready(Ok(()));
         }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
-impl AsyncWrite for MaxConnectionAgeIo {
+impl AsyncWrite for CloseAfterIo {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
+    ) -> Poll<io::Result<usize>> {
+        // Also checked on writes: h2 stops reading while a write to a stalled peer is pending.
         let this = self.get_mut();
-        if this.state.is_write_expired(cx) {
-            Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-        } else {
-            Pin::new(&mut this.inner).poll_write(cx, buf)
+        if this.is_expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.state.is_write_expired(cx) {
-            Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-        } else {
-            Pin::new(&mut this.inner).poll_flush(cx)
+        if this.is_expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
-impl Connected for MaxConnectionAgeIo {
-    type ConnectInfo = MaxConnectionAgeConnectInfo;
+impl Connected for CloseAfterIo {
+    type ConnectInfo = <MaybeTlsIncomingStream<TcpStream> as Connected>::ConnectInfo;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        MaxConnectionAgeConnectInfo {
-            active_requests: self.state.active_requests(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct MaxConnectionAgeConnectInfo {
-    active_requests: Arc<AtomicUsize>,
-}
-
-#[derive(Clone)]
-struct MaxConnectionAgeLayer;
-
-impl MaxConnectionAgeLayer {
-    const fn new() -> Self {
-        Self
-    }
-}
-
-impl<S> Layer<S> for MaxConnectionAgeLayer {
-    type Service = MaxConnectionAgeService<S>;
-
-    fn layer(&self, service: S) -> Self::Service {
-        MaxConnectionAgeService { service }
-    }
-}
-
-#[derive(Clone)]
-struct MaxConnectionAgeService<S> {
-    service: S,
-}
-
-impl<S> NamedService for MaxConnectionAgeService<S>
-where
-    S: NamedService,
-{
-    const NAME: &'static str = S::NAME;
-}
-
-struct ActiveRequestGuard {
-    active_requests: Arc<AtomicUsize>,
-}
-
-impl ActiveRequestGuard {
-    fn new(active_requests: Arc<AtomicUsize>) -> Self {
-        active_requests.fetch_add(1, Ordering::AcqRel);
-        Self { active_requests }
-    }
-}
-
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        self.active_requests.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-#[pin_project]
-struct MaxConnectionAgeBody<B> {
-    #[pin]
-    inner: B,
-    _guard: Option<ActiveRequestGuard>,
-}
-
-impl<B> MaxConnectionAgeBody<B> {
-    const fn new(inner: B, guard: Option<ActiveRequestGuard>) -> Self {
-        Self {
-            inner,
-            _guard: guard,
-        }
-    }
-}
-
-impl<B> Body for MaxConnectionAgeBody<B>
-where
-    B: Body,
-{
-    type Data = B::Data;
-    type Error = B::Error;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        self.project().inner.poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for MaxConnectionAgeService<S>
-where
-    S: Service<Request<ReqBody>, Response = Response<ResBody>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-    ResBody: Body + Send + 'static,
-{
-    type Response = Response<MaxConnectionAgeBody<ResBody>>;
-    type Error = S::Error;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.service.poll_ready(cx)
-    }
-
-    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
-        let guard = req
-            .extensions()
-            .get::<MaxConnectionAgeConnectInfo>()
-            .map(|connect_info| ActiveRequestGuard::new(Arc::clone(&connect_info.active_requests)));
-        let future = self.service.call(req);
-
-        async move {
-            future
-                .await
-                .map(|response| response.map(|body| MaxConnectionAgeBody::new(body, guard)))
-        }
-        .boxed()
+        self.inner.connect_info()
     }
 }
 
@@ -364,26 +181,26 @@ pub async fn run_grpc_server<S>(
     shutdown: ShutdownSignal,
 ) -> crate::Result<()>
 where
-    S: Service<Request<BoxBody>, Response = Response<BoxBody>, Error = Infallible>
+    S: Service<Request<TonicBody>, Response = Response<TonicBody>, Error = Infallible>
         + NamedService
         + Clone
         + Send
+        + Sync
         + 'static,
     S::Future: Send + 'static,
 {
     let span = Span::current();
     let (tx, rx) = tokio::sync::oneshot::channel::<ShutdownSignalToken>();
     let listener = tls_settings.bind_reloadable(&address, tls_reloader).await?;
-    let max_connection_lifetime = keepalive.max_connection_lifetime();
+    let close_after = keepalive.close_after();
     let stream = listener
         .accept_stream()
-        .map(move |stream| stream.map(|io| MaxConnectionAgeIo::new(io, max_connection_lifetime)));
+        .map(move |stream| stream.map(|io| CloseAfterIo::new(io, close_after)));
 
     info!(%address, "Building gRPC server.");
 
-    Server::builder()
-        .http2_max_header_list_size(vector_common::constants::GRPC_MAX_HEADER_LIST_SIZE)
-        .layer(MaxConnectionAgeLayer::new())
+    keepalive
+        .server_builder()
         .layer(build_grpc_trace_layer(span.clone()))
         // This layer explicitly decompresses payloads, if compressed, and reports the number of message bytes we've
         // received if the message is processed successfully, aka `BytesReceived`. We do this because otherwise the only
@@ -425,24 +242,24 @@ pub async fn run_grpc_server_with_routes<L>(
 ) -> crate::Result<()>
 where
     L: Layer<DecompressionAndMetrics<Routes>> + Clone + Send + 'static,
-    L::Service: Service<Request<BoxBody>, Response = Response<BoxBody>> + Clone + Send + 'static,
-    <L::Service as Service<Request<BoxBody>>>::Future: Send + 'static,
-    <L::Service as Service<Request<BoxBody>>>::Error:
+    L::Service:
+        Service<Request<TonicBody>, Response = Response<TonicBody>> + Clone + Send + 'static,
+    <L::Service as Service<Request<TonicBody>>>::Future: Send + 'static,
+    <L::Service as Service<Request<TonicBody>>>::Error:
         Into<tower::BoxError> + std::fmt::Display + Send + 'static,
 {
     let span = Span::current();
     let (tx, rx) = tokio::sync::oneshot::channel::<ShutdownSignalToken>();
     let listener = tls_settings.bind_reloadable(&address, tls_reloader).await?;
-    let max_connection_lifetime = keepalive.max_connection_lifetime();
+    let close_after = keepalive.close_after();
     let stream = listener
         .accept_stream()
-        .map(move |stream| stream.map(|io| MaxConnectionAgeIo::new(io, max_connection_lifetime)));
+        .map(move |stream| stream.map(|io| CloseAfterIo::new(io, close_after)));
 
     info!(%address, "Building gRPC server.");
 
-    Server::builder()
-        .http2_max_header_list_size(vector_common::constants::GRPC_MAX_HEADER_LIST_SIZE)
-        .layer(MaxConnectionAgeLayer::new())
+    keepalive
+        .server_builder()
         .layer(build_grpc_trace_layer(span.clone()))
         // Request admission must see each HTTP/2 stream before its body is decompressed.
         .layer(request_layer)
@@ -460,19 +277,23 @@ where
 ///
 /// This layer emits gPRC specific telemetry for messages received/sent and handler duration.
 #[must_use]
+#[expect(
+    clippy::type_complexity,
+    reason = "The closure types are `impl Fn` and cannot be named in a type alias."
+)]
 pub fn build_grpc_trace_layer(
     span: Span,
 ) -> TraceLayer<
     SharedClassifier<GrpcErrorsAsFailures>,
-    impl Fn(&Request<BoxBody>) -> Span + Clone,
-    impl Fn(&Request<BoxBody>, &Span) + Clone,
-    impl Fn(&Response<BoxBody>, Duration, &Span) + Clone,
+    impl Fn(&Request<TonicBody>) -> Span + Clone,
+    impl Fn(&Request<TonicBody>, &Span) + Clone,
+    impl Fn(&Response<TonicBody>, Duration, &Span) + Clone,
     (),
     (),
     (),
 > {
     TraceLayer::new_for_grpc()
-        .make_span_with(move |request: &Request<BoxBody>| {
+        .make_span_with(move |request: &Request<TonicBody>| {
             // The path is defined as “/” {service name} “/” {method name}.
             let mut path = request.uri().path().split('/');
             let service = path.nth(1).unwrap_or("_unknown");
@@ -486,12 +307,12 @@ pub fn build_grpc_trace_layer(
                grpc_method = method,
             )
         })
-        .on_request(Box::new(|_request: &Request<BoxBody>, _span: &Span| {
-            emit!(GrpcServerRequestReceived);
+        .on_request(Box::new(|_request: &Request<TonicBody>, _span: &Span| {
+            emit(GrpcServerRequestReceived);
         }))
         .on_response(
-            |response: &Response<BoxBody>, latency: Duration, _span: &Span| {
-                emit!(GrpcServerResponseSent { response, latency });
+            |response: &Response<TonicBody>, latency: Duration, _span: &Span| {
+                emit(GrpcServerResponseSent { response, latency });
             },
         )
         .on_failure(())
@@ -501,119 +322,17 @@ pub fn build_grpc_trace_layer(
 
 #[cfg(test)]
 mod tests {
-    use std::future::{Ready, ready};
+    use std::time::Duration;
 
-    use tonic::body::empty_body;
+    use super::GrpcKeepaliveConfig;
 
-    use super::*;
-
-    #[derive(Clone)]
-    struct EmptyBodyService;
-
-    impl Service<Request<BoxBody>> for EmptyBodyService {
-        type Response = Response<BoxBody>;
-        type Error = Infallible;
-        type Future = Ready<Result<Self::Response, Self::Error>>;
-
-        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, _req: Request<BoxBody>) -> Self::Future {
-            ready(Ok(Response::new(empty_body())))
-        }
-    }
-
-    #[tokio::test]
-    async fn max_connection_age_service_tracks_response_body_until_drop() {
-        let active_requests = Arc::new(AtomicUsize::new(0));
-        let mut service = MaxConnectionAgeService {
-            service: EmptyBodyService,
+    #[test]
+    fn close_after_defaults_grace() {
+        let age_only = GrpcKeepaliveConfig {
+            max_connection_age_secs: Some(60),
+            ..Default::default()
         };
-        let mut request = Request::new(empty_body());
-        request
-            .extensions_mut()
-            .insert(MaxConnectionAgeConnectInfo {
-                active_requests: Arc::clone(&active_requests),
-            });
-
-        assert_eq!(active_requests.load(Ordering::Acquire), 0);
-
-        let response = service
-            .call(request)
-            .await
-            .expect("service call should succeed");
-
-        assert_eq!(active_requests.load(Ordering::Acquire), 1);
-
-        drop(response);
-
-        assert_eq!(active_requests.load(Ordering::Acquire), 0);
-    }
-
-    #[tokio::test]
-    async fn max_connection_age_service_tracks_active_requests_per_connection() {
-        let first_connection_active_requests = Arc::new(AtomicUsize::new(0));
-        let second_connection_active_requests = Arc::new(AtomicUsize::new(0));
-        let mut service = MaxConnectionAgeService {
-            service: EmptyBodyService,
-        };
-        let mut first_request = Request::new(empty_body());
-        first_request
-            .extensions_mut()
-            .insert(MaxConnectionAgeConnectInfo {
-                active_requests: Arc::clone(&first_connection_active_requests),
-            });
-        let mut second_request = Request::new(empty_body());
-        second_request
-            .extensions_mut()
-            .insert(MaxConnectionAgeConnectInfo {
-                active_requests: Arc::clone(&second_connection_active_requests),
-            });
-
-        let first_response = service
-            .call(first_request)
-            .await
-            .expect("first service call should succeed");
-
-        assert_eq!(first_connection_active_requests.load(Ordering::Acquire), 1);
-        assert_eq!(second_connection_active_requests.load(Ordering::Acquire), 0);
-
-        let second_response = service
-            .call(second_request)
-            .await
-            .expect("second service call should succeed");
-
-        assert_eq!(first_connection_active_requests.load(Ordering::Acquire), 1);
-        assert_eq!(second_connection_active_requests.load(Ordering::Acquire), 1);
-
-        drop(second_response);
-
-        assert_eq!(first_connection_active_requests.load(Ordering::Acquire), 1);
-        assert_eq!(second_connection_active_requests.load(Ordering::Acquire), 0);
-
-        drop(first_response);
-
-        assert_eq!(first_connection_active_requests.load(Ordering::Acquire), 0);
-        assert_eq!(second_connection_active_requests.load(Ordering::Acquire), 0);
-    }
-
-    #[tokio::test]
-    async fn max_connection_age_state_stops_reads_at_deadline_before_writes() {
-        let mut state = MaxConnectionAgeState::new(Some(Duration::from_millis(1)));
-        let active_requests = state.active_requests();
-        active_requests.fetch_add(1, Ordering::AcqRel);
-
-        sleep(Duration::from_millis(10)).await;
-
-        let waker = futures::task::noop_waker_ref();
-        let mut cx = Context::from_waker(waker);
-
-        assert!(state.is_read_expired_for_test(&mut cx));
-        assert!(!state.is_write_expired_for_test(&mut cx));
-
-        active_requests.fetch_sub(1, Ordering::AcqRel);
-
-        assert!(state.is_write_expired_for_test(&mut cx));
+        assert_eq!(age_only.close_after(), Some(Duration::from_secs(90)));
+        assert_eq!(GrpcKeepaliveConfig::default().close_after(), None);
     }
 }

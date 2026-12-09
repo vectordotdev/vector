@@ -26,10 +26,10 @@ components: sources: kafka: {
 
 	classes: {
 		deployment_roles: ["aggregator"]
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "at_least_once"
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: components._kafka.support
@@ -56,7 +56,7 @@ components: sources: kafka: {
 					required:    true
 					type: uint: {
 						examples: [100]
-						unit: null
+						unit:     null
 					}
 				}
 				partition: {

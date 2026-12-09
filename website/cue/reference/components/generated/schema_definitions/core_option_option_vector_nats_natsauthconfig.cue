@@ -3,13 +3,13 @@ package metadata
 _schemaDefinitions: "core::option::Option<vector::nats::NatsAuthConfig>": object: options: {
 	credentials_file: {
 		description:   "Credentials file configuration."
-		relevant_when: "strategy = \"credentials_file\""
+		relevant_when: #"strategy = "credentials_file""#
 		required:      true
 		type:          _schemaDefinitions["vector::nats::NatsAuthCredentialsFile"]
 	}
 	nkey: {
 		description:   "NKeys configuration."
-		relevant_when: "strategy = \"nkey\""
+		relevant_when: #"strategy = "nkey""#
 		required:      true
 		type:          _schemaDefinitions["vector::nats::NatsAuthNKey"]
 	}
@@ -33,13 +33,13 @@ _schemaDefinitions: "core::option::Option<vector::nats::NatsAuthConfig>": object
 	}
 	token: {
 		description:   "Token configuration."
-		relevant_when: "strategy = \"token\""
+		relevant_when: #"strategy = "token""#
 		required:      true
 		type:          _schemaDefinitions["vector::nats::NatsAuthToken"]
 	}
 	user_password: {
 		description:   "Username and password configuration."
-		relevant_when: "strategy = \"user_password\""
+		relevant_when: #"strategy = "user_password""#
 		required:      true
 		type:          _schemaDefinitions["vector::nats::NatsAuthUserPassword"]
 	}

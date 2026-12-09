@@ -11,18 +11,18 @@ _schemaDefinitions: "vector::sinks::elasticsearch::config::BulkConfig": object: 
 			"""
 		required: false
 		type: string: {
-			default: "index"
+			default:  "index"
 			examples: ["create", "{{ action }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	index: {
 		description: "The name of the index to write events to."
 		required:    false
 		type: string: {
-			default: "vector-%Y.%m.%d"
+			default:  "vector-%Y.%m.%d"
 			examples: ["application-{{ application_id }}-%Y-%m-%d", "{{ index }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	template_fallback_index: {
@@ -37,7 +37,7 @@ _schemaDefinitions: "vector::sinks::elasticsearch::config::BulkConfig": object: 
 		required:    false
 		type: string: {
 			examples: ["{{ obj_version }}-%Y-%m-%d", "123"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	version_type: {
