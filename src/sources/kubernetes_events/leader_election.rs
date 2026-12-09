@@ -769,13 +769,23 @@ mod tests {
     async fn stalled_acquisition_is_cancelled_on_shutdown() {
         let coordinator = stalled_coordinator();
         let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
-        drop(trigger);
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(1)).await;
+            drop(trigger);
+        });
 
+        let started = Instant::now();
         assert!(
             coordinator
                 .wait_for_leadership(&mut shutdown, "config")
                 .await
                 .is_none()
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(1),
+            "shutdown must cancel the stalled acquisition request instead of waiting out \
+             renew_deadline"
         );
     }
 
@@ -1119,6 +1129,366 @@ mod tests {
             "a replace conflict must be retried until the renewal deadline"
         );
         assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// A Lease API request as observed by the mock, with the instant it arrived.
+    type RecordedRequest = (http::Method, String, Instant, Vec<u8>);
+    type RecordedRequests = std::sync::Mutex<Vec<RecordedRequest>>;
+
+    async fn record_lease_request(request: Request<Body>) -> RecordedRequest {
+        let method = request.method().clone();
+        let path = request.uri().path().to_string();
+        let body = request
+            .into_body()
+            .collect_bytes()
+            .await
+            .expect("lease client requests should have a readable body")
+            .to_vec();
+        (method, path, Instant::now(), body)
+    }
+
+    fn record(requests: &RecordedRequests, request: RecordedRequest) {
+        requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned")
+            .push(request);
+    }
+
+    /// A Lease API that always reports `lease` on reads and echoes writes back, the way the real
+    /// API answers a successful create or compare-and-swap replace.
+    fn echoing_lease_client(lease: Lease, requests: Arc<RecordedRequests>) -> Client {
+        let service = service_fn(move |request: Request<Body>| {
+            let requests = Arc::clone(&requests);
+            let lease = lease.clone();
+            async move {
+                let recorded = record_lease_request(request).await;
+                let method = recorded.0.clone();
+                let body = recorded.3.clone();
+                record(&requests, recorded);
+                let response = if method == http::Method::GET {
+                    serde_json::to_vec(&lease).expect("lease should serialize")
+                } else {
+                    body
+                };
+                Ok::<_, std::io::Error>(json_response(StatusCode::OK, response))
+            }
+        });
+        Client::new(service, "default")
+    }
+
+    fn status_response(status: StatusCode, reason: &str, code: u16) -> Response<Body> {
+        json_response(
+            status,
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Status",
+                "status": "Failure",
+                "message": reason,
+                "reason": reason,
+                "code": code,
+            })
+            .to_string()
+            .into_bytes(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_persists_checkpoints_on_the_lease() {
+        let prior = checkpoints("config", &[("all", "100")]);
+        let mut lease = make_lease(Some("vector-0"), Some(Utc::now()), Some(1));
+        annotate_checkpoints(&mut lease, &prior);
+        let requests = Arc::new(RecordedRequests::new(Vec::new()));
+        let coordinator = LeaseCoordinator::new(
+            echoing_lease_client(lease, Arc::clone(&requests)),
+            leader_settings("vector-0"),
+        );
+        let checkpoints = checkpoints("config", &[("all", "123"), ("namespace/default", "120")]);
+        let mut renewer = LeadershipRenewer::new(&coordinator, Instant::now());
+
+        // The first step schedules the renewal; the second drives it to completion.
+        assert!(
+            renewer.step(&checkpoints).await.is_none(),
+            "starting a renewal must not end leadership"
+        );
+        assert!(
+            renewer.step(&checkpoints).await.is_none(),
+            "a successful renewal must not end leadership"
+        );
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        assert_eq!(
+            requests.len(),
+            2,
+            "one renewal is one read followed by one replace"
+        );
+        assert_eq!(requests[0].0, http::Method::GET);
+        assert_eq!(requests[1].0, http::Method::PUT);
+        assert!(
+            requests[0].1.ends_with("/namespaces/default/leases/events")
+                && requests[1].1.ends_with("/namespaces/default/leases/events"),
+            "a renewal must read and replace the named Lease, but used {} and {}",
+            requests[0].1,
+            requests[1].1
+        );
+
+        let renewed_lease: Lease =
+            serde_json::from_slice(&requests[1].3).expect("the replace body should be a Lease");
+        let annotation = renewed_lease
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(CHECKPOINTS_ANNOTATION))
+            .expect("a renewal must carry the in-memory checkpoints on the Lease");
+        assert_eq!(
+            serde_json::from_str::<ResourceVersionCheckpoints>(annotation)
+                .expect("the checkpoint annotation should deserialize"),
+            checkpoints,
+            "a renewal must replace the persisted checkpoints with the ones handed to step"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_extends_leadership_past_the_deadline() {
+        let lease = make_lease(Some("vector-0"), Some(Utc::now()), Some(1));
+        let requests = Arc::new(RecordedRequests::new(Vec::new()));
+        let coordinator = LeaseCoordinator::new(
+            echoing_lease_client(lease, Arc::clone(&requests)),
+            leader_settings("vector-0"),
+        );
+        let checkpoints = checkpoints("config", &[("all", "123")]);
+        let acquired_at = Instant::now();
+        let mut renewer = LeadershipRenewer::new(&coordinator, acquired_at);
+        let initial_deadline = renewer.deadline_at();
+        let past_two_deadlines = acquired_at + 2 * coordinator.settings.renew_deadline;
+
+        for _ in 0..64 {
+            assert!(
+                renewer.step(&checkpoints).await.is_none(),
+                "renewing a Lease this replica holds must keep leadership past its first deadline"
+            );
+            if Instant::now() >= past_two_deadlines {
+                break;
+            }
+        }
+
+        assert!(
+            Instant::now() >= past_two_deadlines,
+            "the renewal loop should cover two renew deadlines"
+        );
+        assert!(
+            renewer.last_renewal > acquired_at + coordinator.settings.renew_deadline,
+            "successful renewals must move the leadership fence beyond the initial deadline"
+        );
+        assert!(
+            renewer.deadline_at() > initial_deadline,
+            "the fence must move forward with each renewal"
+        );
+        assert!(
+            renewer.deadline_at() > Instant::now(),
+            "the replica must still hold a live lease"
+        );
+        assert!(
+            requests
+                .lock()
+                .expect("recorded requests mutex should not be poisoned")
+                .iter()
+                .filter(|(method, _, _, _)| *method == http::Method::PUT)
+                .count()
+                > 1,
+            "leadership must have been renewed more than once"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_waits_a_full_lease_duration_of_local_observation() {
+        let persisted = checkpoints("config", &[("all", "123"), ("namespace/default", "120")]);
+        let mut lease = make_lease(Some("vector-1"), Some(Utc::now()), Some(2));
+        annotate_checkpoints(&mut lease, &persisted);
+        let requests = Arc::new(RecordedRequests::new(Vec::new()));
+        let coordinator = LeaseCoordinator::new(
+            echoing_lease_client(lease, Arc::clone(&requests)),
+            leader_settings("vector-0"),
+        );
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+
+        let started = Instant::now();
+        let acquired = coordinator
+            .wait_for_leadership(&mut shutdown, "config")
+            .await
+            .expect("an expired lease held by another replica should be taken over");
+
+        assert_eq!(acquired.checkpoint_resume, CheckpointResume::Resumed);
+        assert_eq!(
+            acquired.checkpoints, persisted,
+            "a takeover must resume from the checkpoints persisted on the Lease"
+        );
+
+        let lease_duration = coordinator.settings.lease_duration;
+        let retry_period = coordinator.settings.retry_period;
+        let ticks = lease_duration.as_secs().div_ceil(retry_period.as_secs());
+        let first_tick_after_expiry =
+            retry_period * u32::try_from(ticks).expect("the tick count fits in u32");
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        let writes = requests
+            .iter()
+            .filter(|(method, _, _, _)| *method == http::Method::PUT)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            writes.len(),
+            1,
+            "taking over must replace the Lease exactly once"
+        );
+        assert_eq!(
+            requests.last().map(|request| request.0.clone()),
+            Some(http::Method::PUT),
+            "the takeover must end with the successful replace"
+        );
+
+        let first_write_after = writes[0].2.duration_since(started);
+        assert!(
+            first_write_after >= lease_duration,
+            "another replica's Lease must be observed unchanged for the full lease duration \
+             before takeover, but the takeover write came after only {first_write_after:?}"
+        );
+        assert_eq!(
+            first_write_after, first_tick_after_expiry,
+            "takeover should happen at the first retry tick after the Lease expired"
+        );
+        assert_eq!(
+            acquired.acquired_at.duration_since(started),
+            first_tick_after_expiry
+        );
+        assert!(
+            writes[0].1.ends_with("/namespaces/default/leases/events"),
+            "unexpected takeover path: {}",
+            writes[0].1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_lease_is_created_to_acquire_leadership() {
+        let requests = Arc::new(RecordedRequests::new(Vec::new()));
+        let service = {
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let recorded = record_lease_request(request).await;
+                    let method = recorded.0.clone();
+                    let body = recorded.3.clone();
+                    record(&requests, recorded);
+                    let response = if method == http::Method::GET {
+                        status_response(StatusCode::NOT_FOUND, "NotFound", 404)
+                    } else {
+                        json_response(StatusCode::CREATED, body)
+                    };
+                    Ok::<_, std::io::Error>(response)
+                }
+            })
+        };
+        let coordinator =
+            LeaseCoordinator::new(Client::new(service, "default"), leader_settings("vector-0"));
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+
+        let acquired = coordinator
+            .wait_for_leadership(&mut shutdown, "config")
+            .await
+            .expect("a missing Lease should be created to acquire leadership");
+
+        assert_eq!(acquired.checkpoint_resume, CheckpointResume::Missing);
+        assert_eq!(acquired.checkpoints.len(), 0);
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        let methods = requests
+            .iter()
+            .map(|(method, _, _, _)| method.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(methods, [http::Method::GET, http::Method::POST]);
+        assert!(
+            requests[1].1.ends_with("/namespaces/default/leases"),
+            "a missing Lease must be created in the collection, but was posted to {}",
+            requests[1].1
+        );
+
+        let created: Lease =
+            serde_json::from_slice(&requests[1].3).expect("the create body should be a Lease");
+        assert_eq!(
+            created
+                .spec
+                .and_then(|spec| spec.holder_identity)
+                .as_deref(),
+            Some("vector-0")
+        );
+        assert!(
+            created
+                .metadata
+                .annotations
+                .as_ref()
+                .is_none_or(|annotations| !annotations.contains_key(CHECKPOINTS_ANNOTATION)),
+            "a newly created Lease has no checkpoints to persist"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_create_race_returns_to_waiting() {
+        let requests = Arc::new(RecordedRequests::new(Vec::new()));
+        let service = {
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let recorded = record_lease_request(request).await;
+                    let method = recorded.0.clone();
+                    record(&requests, recorded);
+                    let response = if method == http::Method::GET {
+                        status_response(StatusCode::NOT_FOUND, "NotFound", 404)
+                    } else {
+                        status_response(StatusCode::CONFLICT, "AlreadyExists", 409)
+                    };
+                    Ok::<_, std::io::Error>(response)
+                }
+            })
+        };
+        let coordinator =
+            LeaseCoordinator::new(Client::new(service, "default"), leader_settings("vector-0"));
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        tokio::spawn(async move {
+            sleep(Duration::from_secs(3)).await;
+            drop(trigger);
+        });
+
+        assert!(
+            coordinator
+                .wait_for_leadership(&mut shutdown, "config")
+                .await
+                .is_none(),
+            "losing the create race must not report leadership"
+        );
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        let methods = requests
+            .iter()
+            .map(|(method, _, _, _)| method.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [
+                http::Method::GET,
+                http::Method::POST,
+                http::Method::GET,
+                http::Method::POST
+            ],
+            "losing the create race must return to waiting and retry the acquisition"
+        );
     }
 
     #[test]
