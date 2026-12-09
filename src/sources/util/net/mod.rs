@@ -201,34 +201,62 @@ mod test {
     ))]
     #[tokio::test]
     async fn fixed_socket_binds_do_not_consume_systemd_env() {
-        use std::net::{IpAddr, Ipv4Addr};
+        use std::{
+            net::{IpAddr, Ipv4Addr},
+            process::Command,
+        };
         use vector_lib::tls::MaybeTlsSettings;
 
         use super::{try_bind_tcp_listener, try_bind_udp_socket};
 
-        let pid = std::process::id().to_string();
-        // SAFETY: Only this test touches LISTEN_PID / LISTEN_FDS in this module.
-        unsafe {
-            std::env::set_var("LISTEN_PID", &pid);
-            std::env::set_var("LISTEN_FDS", "2");
+        const SUBPROCESS_ENV: &str = "VECTOR_TEST_SYSTEMD_LISTENFD_SUBPROCESS";
+
+        if std::env::var_os(SUBPROCESS_ENV).is_none() {
+            let exe = std::env::current_exe().expect("failed to locate test binary");
+            let output = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(r#"export LISTEN_PID=$$ LISTEN_FDS=2; exec "$@""#)
+                .arg("sh")
+                .arg(exe)
+                .arg("--exact")
+                .arg("sources::util::net::test::fixed_socket_binds_do_not_consume_systemd_env")
+                .arg("--nocapture")
+                .env(SUBPROCESS_ENV, "1")
+                .output()
+                .expect("failed to spawn isolated test subprocess");
+
+            assert!(
+                output.status.success(),
+                "subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
         }
+
+        let expected_pid = std::process::id().to_string();
+        assert_eq!(
+            std::env::var("LISTEN_PID").ok().as_deref(),
+            Some(expected_pid.as_str())
+        );
+        assert_eq!(std::env::var("LISTEN_FDS").ok().as_deref(), Some("2"));
 
         let addr =
             SocketListenAddr::SocketAddr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
 
-        let tcp_res = try_bind_tcp_listener(addr, &MaybeTlsSettings::Raw(()), None, None).await;
-        let udp_res = try_bind_udp_socket(addr).await;
-
-        let listen_fds_after = std::env::var("LISTEN_FDS").ok();
-
-        // SAFETY: Restoring environment variables set by this test.
-        unsafe {
-            std::env::remove_var("LISTEN_PID");
-            std::env::remove_var("LISTEN_FDS");
+        if let Err(error) =
+            try_bind_tcp_listener(addr, &MaybeTlsSettings::Raw(()), None, None).await
+        {
+            panic!("TCP bind failed: {error}");
+        }
+        if let Err(error) = try_bind_udp_socket(addr).await {
+            panic!("UDP bind failed: {error}");
         }
 
-        assert!(tcp_res.is_ok(), "TCP bind failed: {tcp_res:?}");
-        assert!(udp_res.is_ok(), "UDP bind failed: {udp_res:?}");
-        assert_eq!(listen_fds_after.as_deref(), Some("2"));
+        assert_eq!(
+            std::env::var("LISTEN_PID").ok().as_deref(),
+            Some(expected_pid.as_str())
+        );
+        assert_eq!(std::env::var("LISTEN_FDS").ok().as_deref(), Some("2"));
     }
 }
