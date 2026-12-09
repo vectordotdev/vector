@@ -352,8 +352,8 @@ mod tests {
 
     #[tokio::test]
     async fn emits_batch_metrics() {
-        let num_lines = 10;
-        let max_events = 5;
+        let num_lines: u32 = 10;
+        let max_events: u32 = 5;
 
         let (_guard, in_addr) = next_addr();
         let config = format!(
@@ -370,17 +370,17 @@ mod tests {
             hyper::Response::builder()
                 .header("grpc-status", "0")
                 .header("content-type", "application/grpc")
-                .body(hyper::Body::from(encode_body(proto::PushEventsResponse {})))
+                .body(Full::new(encode_body(&proto::PushEventsResponse {})))
                 .unwrap()
         });
         tokio::spawn(server);
 
-        let (_input_lines, events) = random_lines_with_stream(8, num_lines, None);
+        let (_input_lines, events) = random_lines_with_stream(8, num_lines as usize, None);
 
         run_and_assert_sink_compliance(sink, events, &HTTP_SINK_TAGS).await;
 
         drop(trigger);
-        assert_eq!(num_lines, get_received(rx, |_| {}).await.len());
+        assert_eq!(num_lines as usize, get_received(rx, |_| {}).await.len());
 
         let metrics = Controller::get().unwrap().capture_metrics();
         let value = |name: &str, reason: Option<&str>| {
@@ -389,20 +389,22 @@ mod tests {
                 .find(|metric| {
                     metric.name() == name && metric.tag_value("reason").as_deref() == reason
                 })
-                .map(|metric| metric.value().clone())
-                .unwrap_or_else(|| panic!("{name} was not emitted"))
+                .map_or_else(
+                    || panic!("{name} was not emitted"),
+                    |metric| metric.value().clone(),
+                )
         };
 
-        let batches = (num_lines / max_events) as u64;
+        let batches = num_lines / max_events;
         assert!(matches!(
             value("component_sent_batch_events", None),
             MetricValue::AggregatedHistogram { count, sum, .. }
-                if count == batches && sum == num_lines as f64
+                if count == u64::from(batches) && sum == Some(f64::from(num_lines))
         ));
         assert_eq!(
             value("component_batch_flushes_total", Some("size")),
             MetricValue::Counter {
-                value: batches as f64
+                value: f64::from(batches)
             }
         );
     }
