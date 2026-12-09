@@ -110,9 +110,8 @@ of Vector instead of exposing Vector directly through a ClusterIP Service.
 
 In this section we will deploy all necessary components and a single Vector pod.
 
-For the component setup we need to deploy them in the inverse order of that the events flow,
-meaning we'll start by the socket consumer, then deploy Vector and finally start the Lading
-producer and NGINX.
+Deploy the components in the reverse order of the event flow: start with the socket consumer,
+then deploy Vector, and finally start the lading producer and NGINX.
 
 ### Consumer
 
