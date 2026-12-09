@@ -6,6 +6,7 @@ use vector_lib::{
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct KubernetesEventsWatchError<E> {
     pub(crate) error: E,
+    pub(crate) error_code: &'static str,
 }
 
 impl<E: std::fmt::Display> InternalEvent for KubernetesEventsWatchError<E> {
@@ -13,12 +14,38 @@ impl<E: std::fmt::Display> InternalEvent for KubernetesEventsWatchError<E> {
         error!(
             message = "Kubernetes events watcher error.",
             error = %self.error,
+            error_code = self.error_code,
             error_type = error_type::READER_FAILED,
             stage = error_stage::RECEIVING,
         );
         counter!(
             CounterName::ComponentErrorsTotal,
+            "error_code" => self.error_code,
             "error_type" => error_type::READER_FAILED,
+            "stage" => error_stage::RECEIVING,
+        )
+        .increment(1);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct KubernetesEventsWatchTimeoutError<E> {
+    pub(crate) error: E,
+}
+
+impl<E: std::fmt::Display> InternalEvent for KubernetesEventsWatchTimeoutError<E> {
+    fn emit(self) {
+        error!(
+            message = "Kubernetes events watcher request timed out.",
+            error = %self.error,
+            error_code = "watch_timed_out",
+            error_type = error_type::TIMED_OUT,
+            stage = error_stage::RECEIVING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "watch_timed_out",
+            "error_type" => error_type::TIMED_OUT,
             "stage" => error_stage::RECEIVING,
         )
         .increment(1);
@@ -129,6 +156,7 @@ impl InternalEvent for KubernetesEventsCheckpointSkipped {
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct KubernetesEventsLeaderElectionError<E> {
     pub(crate) error: E,
+    pub(crate) error_code: &'static str,
 }
 
 impl<E: std::fmt::Display> InternalEvent for KubernetesEventsLeaderElectionError<E> {
@@ -136,12 +164,37 @@ impl<E: std::fmt::Display> InternalEvent for KubernetesEventsLeaderElectionError
         error!(
             message = "Kubernetes events leader election error.",
             error = %self.error,
+            error_code = self.error_code,
             error_type = error_type::READER_FAILED,
             stage = error_stage::RECEIVING,
         );
         counter!(
             CounterName::ComponentErrorsTotal,
+            "error_code" => self.error_code,
             "error_type" => error_type::READER_FAILED,
+            "stage" => error_stage::RECEIVING,
+        )
+        .increment(1);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct KubernetesEventsLeaderElectionTimeoutError {
+    pub(crate) error_code: &'static str,
+}
+
+impl InternalEvent for KubernetesEventsLeaderElectionTimeoutError {
+    fn emit(self) {
+        error!(
+            message = "Kubernetes events Lease request timed out.",
+            error_code = self.error_code,
+            error_type = error_type::TIMED_OUT,
+            stage = error_stage::RECEIVING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => self.error_code,
+            "error_type" => error_type::TIMED_OUT,
             "stage" => error_stage::RECEIVING,
         )
         .increment(1);

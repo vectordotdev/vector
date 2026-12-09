@@ -69,6 +69,20 @@ pub(super) enum Error {
     NoResourceVersion,
 }
 
+impl Error {
+    /// Bounded tag distinguishing this failure in `component_errors_total`.
+    pub(super) const fn error_code(&self) -> &'static str {
+        match self {
+            Self::InitialListFailed(_) => "initial_list_failed",
+            Self::WatchStartFailed(_) => "watch_start_failed",
+            Self::WatchStatus(_) => "watch_status",
+            Self::WatchFailed(_) => "watch_failed",
+            Self::TimedOut { .. } => "watch_timed_out",
+            Self::NoResourceVersion => "no_resource_version",
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

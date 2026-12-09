@@ -31,7 +31,10 @@ use super::config::{
 #[cfg(test)]
 use super::kube_timestamp_to_chrono;
 use crate::{
-    internal_events::{KubernetesEventsCheckpointSkipped, KubernetesEventsLeaderElectionError},
+    internal_events::{
+        KubernetesEventsCheckpointSkipped, KubernetesEventsLeaderElectionError,
+        KubernetesEventsLeaderElectionTimeoutError,
+    },
     shutdown::ShutdownSignal,
 };
 
@@ -250,9 +253,12 @@ impl LeaseCoordinator {
                     });
                 }
                 Ok(Ok(LeaseUpdate::HeldByOther)) => {}
-                Ok(Err(error)) => emit(KubernetesEventsLeaderElectionError { error }),
-                Err(_) => emit(KubernetesEventsLeaderElectionError {
-                    error: "Lease acquisition request timed out",
+                Ok(Err(error)) => emit(KubernetesEventsLeaderElectionError {
+                    error,
+                    error_code: "lease_acquire_failed",
+                }),
+                Err(_) => emit(KubernetesEventsLeaderElectionTimeoutError {
+                    error_code: "lease_acquire_timed_out",
                 }),
             }
 
@@ -422,8 +428,8 @@ impl<'a> LeadershipRenewer<'a> {
 
     fn expire(&mut self) -> LeadershipEnd {
         if self.in_flight.take().is_some() {
-            emit(KubernetesEventsLeaderElectionError {
-                error: "Lease renewal request timed out",
+            emit(KubernetesEventsLeaderElectionTimeoutError {
+                error_code: "lease_renew_timed_out",
             });
         }
         LeadershipEnd::Lost("renew_deadline_exceeded")
@@ -487,7 +493,10 @@ impl<'a> LeadershipRenewer<'a> {
                 Some(LeadershipEnd::Lost("lease_taken_by_another_holder"))
             }
             Err(error) => {
-                emit(KubernetesEventsLeaderElectionError { error });
+                emit(KubernetesEventsLeaderElectionError {
+                    error,
+                    error_code: "lease_renew_failed",
+                });
                 if now >= self.deadline_at() {
                     Some(LeadershipEnd::Lost("renew_deadline_exceeded"))
                 } else {

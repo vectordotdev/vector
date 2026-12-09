@@ -26,7 +26,7 @@ use crate::{
     internal_events::{
         KubernetesEventsInvalidEventError, KubernetesEventsLeaderAcquired,
         KubernetesEventsLeaderLost, KubernetesEventsSerializationError, KubernetesEventsWatchError,
-        StreamClosedError,
+        KubernetesEventsWatchTimeoutError, StreamClosedError,
     },
     shutdown::ShutdownSignal,
 };
@@ -367,7 +367,7 @@ impl KubernetesEventsSource {
                             }
                         }
                         Some((_, _, Err(error))) => {
-                            emit(KubernetesEventsWatchError { error });
+                            emit_watch_error(error);
                         }
                         None => break,
                     }
@@ -501,7 +501,7 @@ impl KubernetesEventsSource {
                             }
                         }
                         Some((_, _, Err(error))) => {
-                            emit(KubernetesEventsWatchError { error });
+                            emit_watch_error(error);
                         }
                         None => return Ok(LeadershipEnd::RestartWatch),
                     }
@@ -800,6 +800,17 @@ fn build_log(
     }
 
     Some(log)
+}
+
+fn emit_watch_error(error: checkpoint_watcher::Error) {
+    if matches!(error, checkpoint_watcher::Error::TimedOut { .. }) {
+        emit(KubernetesEventsWatchTimeoutError { error });
+    } else {
+        emit(KubernetesEventsWatchError {
+            error_code: error.error_code(),
+            error,
+        });
+    }
 }
 
 struct ProcessedEvent {
