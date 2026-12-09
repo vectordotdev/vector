@@ -1403,6 +1403,39 @@ fn payload_attributes_without_chunks_count_before_decode() {
 }
 
 #[test]
+fn payloads_without_chunks_accumulate_against_shared_budget() {
+    let strings = Strings::new();
+    let attributes = strings.map(vec![("payload-tag", strings.string(&"t".repeat(8 * 1024)))]);
+    let mut payload = strings.into_payload(Vec::new());
+    payload.attributes = attributes;
+    let budget = ExpansionBudget::new(12 * 1024);
+    assert_eq!(
+        convert_idx_tracer_payload(payload.clone(), &budget)
+            .unwrap()
+            .len(),
+        0
+    );
+    let error = convert_idx_tracer_payload(payload, &budget).unwrap_err();
+    assert_expansion_exceeded(&error);
+}
+
+#[test]
+fn charge_json_string_copies_rejects_escaped_expansion_before_projection() {
+    let chunk = ObjectMap::from([(
+        "spans".into(),
+        Value::Array(vec![Value::Object(ObjectMap::from([(
+            "attributes".into(),
+            Value::Object(ObjectMap::from([(
+                "k".into(),
+                Value::Array(vec![Value::from("\u{1}".repeat(1024))]),
+            )])),
+        )]))]),
+    )]);
+    let error = super::charge_json_string_copies(&ExpansionBudget::new(4096), &chunk).unwrap_err();
+    assert_expansion_exceeded(&error);
+}
+
+#[test]
 fn duplicate_attribute_keys_with_different_indexes_are_charged() {
     let mut payload = one_chunk(|strings| {
         let long = strings.string(&"x".repeat(8 * 1024));

@@ -124,13 +124,18 @@ pub(super) fn convert_idx_tracer_payload_with_layout(
     // charged, so on the legacy layout the native chunks that have not yet been converted and the
     // charged legacy events can coexist. The pre-decode check keeps the former near the limit and
     // `charge_map` bounds the latter, so the transient peak is about twice the limit.
+    let estimated_bytes = referenced_bytes(&payload, layout)?;
+    budget.check_room(estimated_bytes)?;
     if layout == TracesLayout::Legacy {
         // A key-value list keeps the last entry for each key, so `charge_map` sees only the
         // surviving entries. Charge the entries it overwrites too, so the legacy layout counts
         // every entry in the payload.
         charge_overwritten_json_entries(budget, &payload)?;
+        budget.check_room(estimated_bytes)?;
     }
-    budget.check_room(referenced_bytes(&payload, layout)?)?;
+    if payload.chunks.is_empty() {
+        budget.charge(estimated_bytes)?;
+    }
     decode_tracer_payload(payload)?
         .into_iter()
         .map(|chunk| {
@@ -299,17 +304,19 @@ fn charge_json_string_copies(
     budget: &ExpansionBudget,
     chunk: &ObjectMap,
 ) -> Result<(), IdxConversionError> {
-    charge_compound_attributes(budget, chunk.get("attributes"))?;
-    charge_compound_attributes(budget, chunk.get("payload_attributes"))?;
+    let mut escaped_bytes = 0_usize;
+    charge_compound_attributes(budget, chunk.get("attributes"), &mut escaped_bytes)?;
+    charge_compound_attributes(budget, chunk.get("payload_attributes"), &mut escaped_bytes)?;
     for span in array_items(chunk.get("spans")) {
         let Some(span) = span.as_object() else {
             continue;
         };
-        charge_compound_attributes(budget, span.get("attributes"))?;
+        charge_compound_attributes(budget, span.get("attributes"), &mut escaped_bytes)?;
         for link in array_items(span.get("links")) {
             charge_compound_attributes(
                 budget,
                 link.as_object().and_then(|link| link.get("attributes")),
+                &mut escaped_bytes,
             )?;
         }
         for event in array_items(span.get("events")) {
@@ -322,42 +329,51 @@ fn charge_json_string_copies(
             };
             for value in attributes.values() {
                 if event_attribute_becomes_json(value) {
-                    charge_json_strings(budget, value)?;
+                    charge_json_strings(budget, value, &mut escaped_bytes)?;
                 }
             }
         }
     }
-    Ok(())
+    budget.check_room(escaped_bytes)
 }
 
 fn charge_compound_attributes(
     budget: &ExpansionBudget,
     attributes: Option<&Value>,
+    escaped_bytes: &mut usize,
 ) -> Result<(), IdxConversionError> {
     let Some(attributes) = attributes.and_then(Value::as_object) else {
         return Ok(());
     };
     for value in attributes.values() {
         if matches!(value, Value::Array(_) | Value::Object(_)) {
-            charge_json_strings(budget, value)?;
+            charge_json_strings(budget, value, escaped_bytes)?;
         }
     }
     Ok(())
 }
 
-fn charge_json_strings(budget: &ExpansionBudget, value: &Value) -> Result<(), IdxConversionError> {
+fn charge_json_strings(
+    budget: &ExpansionBudget,
+    value: &Value,
+    escaped_bytes: &mut usize,
+) -> Result<(), IdxConversionError> {
     match value {
-        Value::String(text) => budget.charge(text.len()),
+        Value::String(text) => {
+            *escaped_bytes = escaped_bytes.saturating_add(json_string_len(text));
+            budget.charge(text.len())
+        }
         Value::Array(items) => {
             for item in items {
-                charge_json_strings(budget, item)?;
+                charge_json_strings(budget, item, escaped_bytes)?;
             }
             Ok(())
         }
         Value::Object(map) => {
             for (key, item) in map {
+                *escaped_bytes = escaped_bytes.saturating_add(json_string_len(key));
                 budget.charge(key.len())?;
-                charge_json_strings(budget, item)?;
+                charge_json_strings(budget, item, escaped_bytes)?;
             }
             Ok(())
         }
