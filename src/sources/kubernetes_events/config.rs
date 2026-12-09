@@ -50,6 +50,10 @@ pub(super) struct KubernetesEventsConfig {
     pub(super) include: KubernetesEventsIncludeConfig,
 
     /// Maximum age of an event to forward.
+    ///
+    /// Set to `0` to disable the age filter. Without leader election, every start or reload lists
+    /// the retained events again and re-emits every event younger than this age, because there is
+    /// no checkpoint and the deduplication cache starts empty.
     #[serde(default = "default_max_event_age_seconds")]
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Maximum Event Age"))]
     pub(super) max_event_age_seconds: u64,
