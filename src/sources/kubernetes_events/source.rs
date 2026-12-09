@@ -2522,6 +2522,109 @@ mod tests {
         assert!(matches!(epoch.await.unwrap(), LeadershipEnd::Shutdown));
     }
 
+    /// Catches a graceful shutdown that drops leadership without handing the Lease back: the
+    /// epoch must release it with the checkpoint of the last delivered event, even when no
+    /// renewal has written that checkpoint yet.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_releases_the_lease_with_the_latest_checkpoint() {
+        use http::Request;
+        use std::sync::Mutex;
+        use tower::service_fn;
+
+        let puts = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let (put_tx, mut put_rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = {
+            let puts = Arc::clone(&puts);
+            service_fn(move |request: Request<kube::client::Body>| {
+                let puts = Arc::clone(&puts);
+                let put_tx = put_tx.clone();
+                async move {
+                    if request.uri().path().contains("/leases/") {
+                        let body = request
+                            .into_body()
+                            .collect_bytes()
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        if !body.is_empty() {
+                            puts.lock().unwrap().push(body.to_vec());
+                            put_tx.send(()).unwrap_or_default();
+                        }
+                        return Ok::<_, std::io::Error>(mock_json_response(mock_lease_body(
+                            "vector-0", 20, None,
+                        )));
+                    }
+
+                    Ok(mock_stream_response(mock_watch_body(vec![(
+                        mock_watch_line("MODIFIED", &make_event("uid", "41", Utc::now())),
+                        Duration::from_millis(500),
+                    )])))
+                }
+            })
+        };
+
+        let client = Client::new(service, "default");
+        let mut source =
+            KubernetesEventsSource::new(client.clone(), &KubernetesEventsConfig::default())
+                .unwrap();
+        // The first renewal is due at 2s, well after the shutdown below.
+        let coordinator = LeaseCoordinator::new(
+            client,
+            leader_settings(
+                Duration::from_secs(20),
+                Duration::from_secs(10),
+                Duration::from_secs(2),
+            ),
+        );
+        let mut checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        checkpoints.set(checkpoint_stream(None), "40".to_string());
+        let acquired = AcquiredLeadership {
+            checkpoints,
+            checkpoint_resume: super::super::leader_election::CheckpointResume::Resumed,
+            acquired_at: Instant::now(),
+        };
+        let (mut out, mut rx) = SourceSender::new_test();
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        let epoch = tokio::spawn(async move {
+            source
+                .run_leadership_epoch(
+                    &mut out,
+                    &mut shutdown,
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                    &coordinator,
+                    acquired,
+                )
+                .await
+                .unwrap()
+        });
+
+        rx.next()
+            .await
+            .expect("the watch event should be delivered");
+        drop(trigger);
+        wait_for_lease_write(&mut put_rx, "the shutdown release").await;
+        assert!(matches!(epoch.await.unwrap(), LeadershipEnd::Shutdown));
+
+        let puts = puts.lock().unwrap();
+        assert_eq!(
+            puts.len(),
+            1,
+            "shutdown should write the Lease exactly once"
+        );
+        let lease: serde_json::Value = serde_json::from_slice(&puts[0]).unwrap();
+        assert_eq!(
+            lease["spec"]["holderIdentity"], "",
+            "the release must clear the holder so another replica can take over at once"
+        );
+        assert_eq!(
+            mock_lease_checkpoint(&puts[0], &checkpoint_stream(None)).as_deref(),
+            Some("41"),
+            "the release must carry the checkpoint of the last delivered event"
+        );
+    }
+
     /// Catches checkpoints advanced before the event is actually delivered: an event stuck behind
     /// a full output channel must never appear on the Lease.
     #[tokio::test(start_paused = true)]
