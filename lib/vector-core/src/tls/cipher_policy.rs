@@ -144,18 +144,17 @@ mod tests {
         config.set_verify_hostname(false);
         let client = config
             .connect("localhost", TcpStream::connect(addr).unwrap())
-            .ok()
-            .map(|stream| {
-                stream
-                    .ssl()
-                    .current_cipher()
-                    .unwrap()
-                    .standard_name()
-                    .unwrap()
-                    .to_owned()
-            });
+            .ok();
         let server_ok = server.join().unwrap();
-        client.filter(|_| server_ok)
+        client.filter(|_| server_ok).map(|stream| {
+            stream
+                .ssl()
+                .current_cipher()
+                .unwrap()
+                .standard_name()
+                .unwrap()
+                .to_owned()
+        })
     }
 
     fn plain_connector(version: SslVersion, cipher: &str) -> SslConnector {
