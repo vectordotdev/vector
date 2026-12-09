@@ -1041,7 +1041,7 @@ mod tests {
 
         assert!(
             processed.is_some(),
-            "bootstrap events should be emitted rather than suppressed by lease timing"
+            "bootstrap events should be emitted through the normal event pipeline"
         );
         let dedupe_record = processed.unwrap().dedupe_record;
         deduper.commit(dedupe_record);
@@ -1105,24 +1105,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_events_are_never_suppressed_by_event_timestamp() {
-        let mut source = make_source();
+    async fn init_apply_events_respect_max_event_age_boundary() {
+        let mut source = make_source_with_config(&KubernetesEventsConfig {
+            max_event_age_seconds: 60,
+            ..KubernetesEventsConfig::default()
+        });
         let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
-        let delayed = make_event(
-            "uid-delayed",
-            "rv1",
-            Utc::now() - ChronoDuration::minutes(30),
-        );
-        let processed = source.handle_event(
-            None,
-            checkpoint_watcher::Event::InitApply(delayed),
-            LogNamespace::Legacy,
-            &mut deduper,
+
+        let fresh = make_event("uid-fresh", "rv1", Utc::now() - ChronoDuration::seconds(30));
+        assert!(
+            source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(fresh),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .is_some(),
+            "initial-list events younger than max_event_age_seconds should be emitted"
         );
 
+        let stale = make_event(
+            "uid-stale",
+            "rv2",
+            Utc::now() - ChronoDuration::seconds(120),
+        );
         assert!(
-            processed.is_some(),
-            "event timestamps cannot prove whether an initial-list object was delivered"
+            source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(stale),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .is_none(),
+            "initial-list events older than max_event_age_seconds should be dropped"
         );
     }
 
