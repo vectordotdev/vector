@@ -83,9 +83,10 @@ impl CipherPolicy {
 }
 
 /// Sets the cipher policy for the TLS client and server contexts Vector builds from now on: those
-/// built by [`super::tls_connector_builder`] and [`super::TlsSettings::acceptor`]. TLS that a
-/// dependency manages itself, for example the Kubernetes client (`kube`), librdkafka, or a
-/// `reqwest` client with its own TLS backend, isn't covered and needs its own configuration.
+/// built by [`super::tls_connector_builder`] and [`super::TlsSettings::acceptor`], and any context
+/// passed to [`apply_cipher_policy`], which the `postgresql_metrics` source does for its connector.
+/// TLS that a dependency manages itself, for example the Kubernetes client (`kube`), librdkafka,
+/// or a `reqwest` client with its own TLS backend, isn't covered and needs its own configuration.
 ///
 /// Call once, before building any TLS context. Contexts built earlier keep their ciphers.
 ///
