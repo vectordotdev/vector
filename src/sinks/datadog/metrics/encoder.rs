@@ -764,7 +764,7 @@ where
     clippy::ref_option,
     reason = "Preserve the current parameter type and caller contracts during the lint rollout."
 )]
-fn get_namespaced_name(metric: &Metric, default_namespace: &Option<Arc<str>>) -> String {
+pub(super) fn get_namespaced_name(metric: &Metric, default_namespace: &Option<Arc<str>>) -> String {
     encode_namespace(
         metric
             .namespace()
