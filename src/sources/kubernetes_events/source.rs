@@ -2009,7 +2009,10 @@ mod tests {
                 .unwrap()
         });
 
-        for _ in 0..8 {
+        // Renewals settle at ~5s, 10s, and 15s while the renew deadline is 10s, so delivering
+        // events for 15s requires every completed renewal to push the fence forward; a renewer
+        // that kept the original deadline would lose leadership at 10s and end this stream.
+        for _ in 0..15 {
             assert!(
                 tokio::time::timeout(Duration::from_secs(3), rx.next())
                     .await
@@ -2178,6 +2181,887 @@ mod tests {
         assert_eq!(
             counter_sum(controller, "component_discarded_events_total"),
             0.0
+        );
+    }
+
+    const CHECKPOINTS_ANNOTATION_KEY: &str =
+        "kubernetes-events.vector.dev/resource-version-checkpoints";
+
+    type MockBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+
+    fn leader_settings(
+        lease_duration: Duration,
+        renew_deadline: Duration,
+        retry_period: Duration,
+    ) -> LeaderElectionSettings {
+        LeaderElectionSettings {
+            lease_name: "events".to_string(),
+            lease_namespace: "default".to_string(),
+            identity: "vector-0".to_string(),
+            lease_duration,
+            renew_deadline,
+            retry_period,
+        }
+    }
+
+    fn mock_json_response(body: impl Into<Vec<u8>>) -> Response<MockBody> {
+        use http_body_util::{BodyExt as _, Full};
+
+        let body: MockBody = Full::new(Bytes::from(body.into()))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        Response::builder()
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("mock response should build")
+    }
+
+    fn mock_status_response() -> Response<MockBody> {
+        use http_body_util::{BodyExt as _, Full};
+
+        let body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Failure",
+            "message": "apiserver unavailable",
+            "reason": "InternalError",
+            "code": 500,
+        })
+        .to_string();
+        let body: MockBody = Full::new(Bytes::from(body))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        Response::builder()
+            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("mock response should build")
+    }
+
+    fn mock_stream_response<S>(stream: S) -> Response<MockBody>
+    where
+        S: futures::Stream<Item = Result<http_body::Frame<Bytes>, std::io::Error>> + Send + 'static,
+    {
+        use http_body_util::{BodyExt as _, StreamBody};
+
+        let body: MockBody = StreamBody::new(stream).boxed_unsync();
+        Response::builder()
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .expect("mock response should build")
+    }
+
+    fn mock_watch_line(kind: &str, event: &KubeEvent) -> String {
+        format!("{}\n", serde_json::json!({ "type": kind, "object": event }))
+    }
+
+    /// A watch body that yields `lines` after their delays and then never closes, so the watcher
+    /// does not reconnect with a fresh request during a test.
+    fn mock_watch_body(
+        lines: Vec<(String, Duration)>,
+    ) -> impl futures::Stream<Item = Result<http_body::Frame<Bytes>, std::io::Error>> + Send + 'static
+    {
+        futures::stream::unfold((lines, 0usize), |(lines, index)| async move {
+            let (line, delay) = lines
+                .get(index)
+                .map(|(line, delay)| (line.clone(), *delay))?;
+            tokio::time::sleep(delay).await;
+            Some((
+                Ok::<_, std::io::Error>(http_body::Frame::data(Bytes::from(line))),
+                (lines, index + 1),
+            ))
+        })
+        .chain(futures::stream::pending())
+    }
+
+    fn mock_lease_body(
+        holder_identity: &str,
+        lease_duration_seconds: u32,
+        annotations: Option<serde_json::Value>,
+    ) -> String {
+        let mut lease = serde_json::json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": {
+                "name": "events",
+                "namespace": "default",
+                "resourceVersion": "1",
+            },
+            "spec": {
+                "holderIdentity": holder_identity,
+                "leaseDurationSeconds": lease_duration_seconds,
+            },
+        });
+        if let Some(annotations) = annotations {
+            lease["metadata"]["annotations"] = annotations;
+        }
+        lease.to_string()
+    }
+
+    /// Decodes the resource version a Lease PUT body advertises for `stream`.
+    fn mock_lease_checkpoint(body: &[u8], stream: &str) -> Option<String> {
+        let lease: serde_json::Value =
+            serde_json::from_slice(body).expect("lease body should be JSON");
+        let raw = lease["metadata"]["annotations"]
+            .get(CHECKPOINTS_ANNOTATION_KEY)
+            .and_then(serde_json::Value::as_str)?;
+        let checkpoints: ResourceVersionCheckpoints =
+            serde_json::from_str(raw).expect("checkpoint annotation should be valid JSON");
+        checkpoints.get(stream).map(ToString::to_string)
+    }
+
+    fn recorded_lease_checkpoints(
+        puts: &std::sync::Mutex<Vec<Vec<u8>>>,
+        stream: &str,
+    ) -> Vec<Option<String>> {
+        puts.lock()
+            .unwrap()
+            .iter()
+            .map(|body| mock_lease_checkpoint(body, stream))
+            .collect()
+    }
+
+    fn query_parameter<'a>(uri: &'a str, name: &str) -> Option<&'a str> {
+        let query = uri.split_once('?')?.1;
+        query.split('&').find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then_some(value)
+        })
+    }
+
+    async fn wait_for_lease_write(
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        what: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(60), receiver.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+            .unwrap_or_else(|| panic!("mock stopped before {what}"));
+    }
+
+    /// Catches checkpoints that never leave the in-memory map: the renewal PUT after each watch
+    /// event must advertise the advanced resource version, not the resume checkpoint.
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn epoch_persists_checkpoint_advancement_on_lease_renewal() {
+        use http::Request;
+        use std::sync::Mutex;
+        use tower::service_fn;
+
+        let puts = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let (put_tx, mut put_rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = {
+            let puts = Arc::clone(&puts);
+            let put_tx = put_tx.clone();
+            service_fn(move |request: Request<kube::client::Body>| {
+                let puts = Arc::clone(&puts);
+                let put_tx = put_tx.clone();
+                async move {
+                    if request.uri().path().contains("/leases/") {
+                        let body = request
+                            .into_body()
+                            .collect_bytes()
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        if !body.is_empty() {
+                            puts.lock().unwrap().push(body.to_vec());
+                            put_tx.send(()).unwrap_or_default();
+                        }
+                        return Ok::<_, std::io::Error>(mock_json_response(mock_lease_body(
+                            "vector-0", 20, None,
+                        )));
+                    }
+
+                    let uri = request.uri().to_string();
+                    assert!(
+                        query_parameter(&uri, "watch") == Some("true")
+                            && query_parameter(&uri, "resourceVersion") == Some("40"),
+                        "expected a watch resumed from resourceVersion 40, got {uri}"
+                    );
+                    Ok(mock_stream_response(mock_watch_body(vec![
+                        (
+                            mock_watch_line("MODIFIED", &make_event("uid", "41", Utc::now())),
+                            Duration::from_millis(500),
+                        ),
+                        (
+                            mock_watch_line("MODIFIED", &make_event("uid", "42", Utc::now())),
+                            Duration::from_secs(2),
+                        ),
+                    ])))
+                }
+            })
+        };
+
+        let client = Client::new(service, "default");
+        let mut source =
+            KubernetesEventsSource::new(client.clone(), &KubernetesEventsConfig::default())
+                .unwrap();
+        let coordinator = LeaseCoordinator::new(
+            client,
+            leader_settings(
+                Duration::from_secs(20),
+                Duration::from_secs(10),
+                Duration::from_secs(2),
+            ),
+        );
+        let mut checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        checkpoints.set(checkpoint_stream(None), "40".to_string());
+        let acquired = AcquiredLeadership {
+            checkpoints,
+            checkpoint_resume: super::super::leader_election::CheckpointResume::Resumed,
+            acquired_at: Instant::now(),
+        };
+        let (mut out, mut rx) = SourceSender::new_test();
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        let epoch = tokio::spawn(async move {
+            source
+                .run_leadership_epoch(
+                    &mut out,
+                    &mut shutdown,
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                    &coordinator,
+                    acquired,
+                )
+                .await
+                .unwrap()
+        });
+
+        wait_for_lease_write(&mut put_rx, "the first renewal").await;
+        assert_eq!(
+            recorded_lease_checkpoints(&puts, &checkpoint_stream(None)),
+            [Some("41".to_string())],
+            "the renewal after the first watch event must advertise its resource version"
+        );
+        wait_for_lease_write(&mut put_rx, "the second renewal").await;
+        assert_eq!(
+            recorded_lease_checkpoints(&puts, &checkpoint_stream(None)),
+            [Some("41".to_string()), Some("42".to_string())],
+            "a later renewal must advertise the advanced checkpoint"
+        );
+
+        for expected in ["41", "42"] {
+            let event = rx
+                .next()
+                .await
+                .expect("both watch events should be delivered");
+            assert_eq!(
+                event
+                    .as_log()
+                    .value()
+                    .get(path!("event", "metadata", "resourceVersion")),
+                Some(&value!(expected)),
+                "the watch events should reach the source output in order"
+            );
+        }
+
+        drop(trigger);
+        assert!(matches!(epoch.await.unwrap(), LeadershipEnd::Shutdown));
+    }
+
+    /// Catches checkpoints advanced before the event is actually delivered: an event stuck behind
+    /// a full output channel must never appear on the Lease.
+    #[tokio::test(start_paused = true)]
+    async fn blocked_event_is_never_advertised_as_a_checkpoint() {
+        use http::Request;
+        use std::sync::{Mutex, atomic::AtomicUsize};
+        use tower::service_fn;
+
+        let puts = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let lease_requests = Arc::new(AtomicUsize::new(0));
+        let service = {
+            let puts = Arc::clone(&puts);
+            let lease_requests = Arc::clone(&lease_requests);
+            service_fn(move |request: Request<kube::client::Body>| {
+                let puts = Arc::clone(&puts);
+                let lease_requests = Arc::clone(&lease_requests);
+                async move {
+                    if request.uri().path().contains("/leases/") {
+                        let body = request
+                            .into_body()
+                            .collect_bytes()
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        // The first GET/PUT pair succeeds; every later renewal fails.
+                        if lease_requests.fetch_add(1, Ordering::SeqCst) < 2 {
+                            if !body.is_empty() {
+                                puts.lock().unwrap().push(body.to_vec());
+                            }
+                            return Ok::<_, std::io::Error>(mock_json_response(mock_lease_body(
+                                "vector-0", 20, None,
+                            )));
+                        }
+                        return Ok(mock_status_response());
+                    }
+
+                    let uri = request.uri().to_string();
+                    assert!(
+                        query_parameter(&uri, "watch") == Some("true")
+                            && query_parameter(&uri, "resourceVersion") == Some("40"),
+                        "expected a watch resumed from resourceVersion 40, got {uri}"
+                    );
+                    Ok(mock_stream_response(mock_watch_body(vec![
+                        (
+                            mock_watch_line("MODIFIED", &make_event("uid", "41", Utc::now())),
+                            Duration::from_millis(500),
+                        ),
+                        (
+                            mock_watch_line("MODIFIED", &make_event("uid", "42", Utc::now())),
+                            Duration::from_secs(1),
+                        ),
+                    ])))
+                }
+            })
+        };
+
+        let client = Client::new(service, "default");
+        let mut source =
+            KubernetesEventsSource::new(client.clone(), &KubernetesEventsConfig::default())
+                .unwrap();
+        let coordinator = LeaseCoordinator::new(
+            client,
+            leader_settings(
+                Duration::from_secs(20),
+                Duration::from_secs(10),
+                Duration::from_secs(3),
+            ),
+        );
+        let mut checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        checkpoints.set(checkpoint_stream(None), "40".to_string());
+        let acquired = AcquiredLeadership {
+            checkpoints,
+            checkpoint_resume: super::super::leader_election::CheckpointResume::Resumed,
+            acquired_at: Instant::now(),
+        };
+        // Fill the single buffer slot so delivering the first watch event blocks.
+        let (mut out, _rx) = SourceSender::new_test_sender_with_options(1, None);
+        out.send_event(Event::from(LogEvent::default()))
+            .await
+            .expect("seeding the output channel should succeed");
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        let epoch = tokio::spawn(async move {
+            source
+                .run_leadership_epoch(
+                    &mut out,
+                    &mut shutdown,
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                    &coordinator,
+                    acquired,
+                )
+                .await
+                .unwrap()
+        });
+
+        assert!(
+            matches!(
+                epoch.await.unwrap(),
+                LeadershipEnd::Lost("renew_deadline_exceeded")
+            ),
+            "renewals that stop succeeding must end the epoch at the renew deadline"
+        );
+        assert_eq!(
+            recorded_lease_checkpoints(&puts, &checkpoint_stream(None)),
+            [Some("40".to_string())],
+            "an event blocked behind a full output channel must not be checkpointed"
+        );
+    }
+
+    /// Catches a watch stream that always resumes from the single-cluster checkpoint instead of
+    /// the checkpoint of its own namespace.
+    #[tokio::test(start_paused = true)]
+    async fn each_namespace_stream_resumes_from_its_own_checkpoint() {
+        use http::Request;
+        use std::sync::Mutex;
+        use tower::service_fn;
+
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let service = {
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<kube::client::Body>| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let uri = request.uri().to_string();
+                    requests.lock().unwrap().push(uri.clone());
+                    let resource_version = query_parameter(&uri, "resourceVersion")
+                        .unwrap_or_default()
+                        .to_string();
+                    Ok::<_, std::io::Error>(mock_stream_response(mock_watch_body(vec![(
+                        mock_watch_line(
+                            "MODIFIED",
+                            &make_event("uid", &resource_version, Utc::now()),
+                        ),
+                        Duration::ZERO,
+                    )])))
+                }
+            })
+        };
+
+        let client = Client::new(service, "default");
+        let source = KubernetesEventsSource::new(
+            client,
+            &KubernetesEventsConfig {
+                namespaces: vec!["b".to_string(), "a".to_string()],
+                ..KubernetesEventsConfig::default()
+            },
+        )
+        .unwrap();
+        let mut checkpoints =
+            ResourceVersionCheckpoints::new(source.checkpoint_configuration_hash.clone());
+        checkpoints.set(checkpoint_stream(Some("a")), "40".to_string());
+        checkpoints.set(checkpoint_stream(Some("b")), "70".to_string());
+        let mut streams = source.build_streams(Some(&checkpoints));
+
+        for _ in 0..2 {
+            assert!(
+                streams.next().await.is_some(),
+                "each namespace stream should yield a watch event"
+            );
+        }
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "each namespace should issue one resumed watch and no list: {requests:?}"
+        );
+        for (namespace, resource_version) in [("a", "40"), ("b", "70")] {
+            let uri = requests
+                .iter()
+                .find(|uri| uri.contains(&format!("/namespaces/{namespace}/events")))
+                .unwrap_or_else(|| {
+                    panic!("missing watch request for namespace {namespace}: {requests:?}")
+                });
+            assert_eq!(
+                query_parameter(uri, "watch"),
+                Some("true"),
+                "namespace {namespace} should resume with a watch: {uri}"
+            );
+            assert_eq!(
+                query_parameter(uri, "resourceVersion"),
+                Some(resource_version),
+                "namespace {namespace} should resume from its own checkpoint: {uri}"
+            );
+        }
+    }
+
+    /// Catches a deleted event that stays in the deduplication cache, which would turn the next
+    /// ADDED for the same UID into an UPDATED, and a delete that does not advance the checkpoint.
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn deleted_events_leave_the_deduper_and_advance_the_checkpoint() {
+        use http::Request;
+        use std::sync::Mutex;
+        use tower::service_fn;
+
+        let puts = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let (put_tx, mut put_rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = {
+            let puts = Arc::clone(&puts);
+            let put_tx = put_tx.clone();
+            service_fn(move |request: Request<kube::client::Body>| {
+                let puts = Arc::clone(&puts);
+                let put_tx = put_tx.clone();
+                async move {
+                    if request.uri().path().contains("/leases/") {
+                        let body = request
+                            .into_body()
+                            .collect_bytes()
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        if !body.is_empty() {
+                            puts.lock().unwrap().push(body.to_vec());
+                            put_tx.send(()).unwrap_or_default();
+                        }
+                        return Ok::<_, std::io::Error>(mock_json_response(mock_lease_body(
+                            "vector-0", 20, None,
+                        )));
+                    }
+
+                    let uri = request.uri().to_string();
+                    assert!(
+                        query_parameter(&uri, "watch") == Some("true")
+                            && query_parameter(&uri, "resourceVersion") == Some("40"),
+                        "expected a watch resumed from resourceVersion 40, got {uri}"
+                    );
+                    Ok(mock_stream_response(mock_watch_body(vec![
+                        (
+                            mock_watch_line("ADDED", &make_event("uid", "41", Utc::now())),
+                            Duration::from_millis(500),
+                        ),
+                        (
+                            mock_watch_line("DELETED", &make_event("uid", "42", Utc::now())),
+                            Duration::from_millis(500),
+                        ),
+                        (
+                            mock_watch_line("ADDED", &make_event("uid", "43", Utc::now())),
+                            Duration::from_secs(1),
+                        ),
+                    ])))
+                }
+            })
+        };
+
+        let client = Client::new(service, "default");
+        let mut source =
+            KubernetesEventsSource::new(client.clone(), &KubernetesEventsConfig::default())
+                .unwrap();
+        let coordinator = LeaseCoordinator::new(
+            client,
+            leader_settings(
+                Duration::from_secs(20),
+                Duration::from_secs(10),
+                Duration::from_secs(2),
+            ),
+        );
+        let mut checkpoints = ResourceVersionCheckpoints::new("config".to_string());
+        checkpoints.set(checkpoint_stream(None), "40".to_string());
+        let acquired = AcquiredLeadership {
+            checkpoints,
+            checkpoint_resume: super::super::leader_election::CheckpointResume::Resumed,
+            acquired_at: Instant::now(),
+        };
+        let (mut out, mut rx) = SourceSender::new_test();
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        let epoch = tokio::spawn(async move {
+            source
+                .run_leadership_epoch(
+                    &mut out,
+                    &mut shutdown,
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                    &coordinator,
+                    acquired,
+                )
+                .await
+                .unwrap()
+        });
+
+        let added = rx
+            .next()
+            .await
+            .expect("the ADDED event should be delivered");
+        assert_eq!(
+            added.as_log().value().get(path!("verb")),
+            Some(&value!("ADDED"))
+        );
+
+        // The delete is handled before the first renewal, so the Lease must advertise it.
+        wait_for_lease_write(&mut put_rx, "the first renewal").await;
+        assert_eq!(
+            recorded_lease_checkpoints(&puts, &checkpoint_stream(None)),
+            [Some("42".to_string())],
+            "a delete must advance the persisted resource version"
+        );
+
+        let readded = rx
+            .next()
+            .await
+            .expect("the re-added event should be delivered");
+        assert_eq!(
+            readded
+                .as_log()
+                .value()
+                .get(path!("event", "metadata", "resourceVersion")),
+            Some(&value!("43")),
+            "the delete itself must not be emitted"
+        );
+        assert_eq!(
+            readded.as_log().value().get(path!("verb")),
+            Some(&value!("ADDED")),
+            "an event re-added after its delete is not an update of the cached event"
+        );
+
+        wait_for_lease_write(&mut put_rx, "the second renewal").await;
+        assert_eq!(
+            recorded_lease_checkpoints(&puts, &checkpoint_stream(None)),
+            [Some("42".to_string()), Some("43".to_string())],
+            "the re-added event must also advance the checkpoint"
+        );
+
+        drop(trigger);
+        assert!(matches!(epoch.await.unwrap(), LeadershipEnd::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn reason_and_involved_object_kind_filters_are_enforced() {
+        use k8s_openapi::api::core::v1::ObjectReference;
+
+        let mut source = make_source_with_config(&KubernetesEventsConfig {
+            include: KubernetesEventsIncludeConfig {
+                reasons: vec!["FailedScheduling".to_string()],
+                involved_object_kinds: vec!["Pod".to_string()],
+                ..Default::default()
+            },
+            ..KubernetesEventsConfig::default()
+        });
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        let mut wrong_reason = make_event("uid-reason", "1", Utc::now());
+        wrong_reason.reason = Some("BackOff".to_string());
+        wrong_reason.regarding = Some(ObjectReference {
+            kind: Some("Pod".to_string()),
+            ..Default::default()
+        });
+
+        let mut wrong_kind = make_event("uid-kind", "2", Utc::now());
+        wrong_kind.reason = Some("FailedScheduling".to_string());
+        wrong_kind.regarding = Some(ObjectReference {
+            kind: Some("Node".to_string()),
+            ..Default::default()
+        });
+
+        let mut missing_regarding = make_event("uid-no-regarding", "3", Utc::now());
+        missing_regarding.reason = Some("FailedScheduling".to_string());
+
+        let mut missing_kind = make_event("uid-no-kind", "4", Utc::now());
+        missing_kind.reason = Some("FailedScheduling".to_string());
+        missing_kind.regarding = Some(ObjectReference::default());
+
+        for (uid, event) in [
+            ("uid-reason", wrong_reason),
+            ("uid-kind", wrong_kind),
+            ("uid-no-regarding", missing_regarding),
+            ("uid-no-kind", missing_kind),
+        ] {
+            assert!(
+                source
+                    .handle_event(
+                        None,
+                        checkpoint_watcher::Event::InitApply(event),
+                        LogNamespace::Legacy,
+                        &mut deduper,
+                    )
+                    .is_none(),
+                "{uid} does not match every non-empty filter and must be dropped"
+            );
+        }
+
+        let mut accepted = make_event("uid-accepted", "5", Utc::now());
+        accepted.reason = Some("FailedScheduling".to_string());
+        accepted.regarding = Some(ObjectReference {
+            kind: Some("Pod".to_string()),
+            ..Default::default()
+        });
+        assert!(
+            source
+                .handle_event(
+                    None,
+                    checkpoint_watcher::Event::InitApply(accepted),
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                )
+                .is_some(),
+            "an event matching every filter should be emitted"
+        );
+    }
+
+    /// Catches cached payloads that survive a leadership change (`old_event` leaking from the
+    /// previous leader) and a deduplication cache that is cleared on loss (a replayed
+    /// resource version being emitted again).
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn lost_leadership_invalidates_previous_payloads_without_replaying() {
+        use http::{Method, Request};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize},
+        };
+        use tower::service_fn;
+
+        let last_lease = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let takeover = Arc::new(AtomicBool::new(false));
+        let watch_requests = Arc::new(AtomicUsize::new(0));
+        let watched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (put_tx, mut put_rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = {
+            let last_lease = Arc::clone(&last_lease);
+            let takeover = Arc::clone(&takeover);
+            let watch_requests = Arc::clone(&watch_requests);
+            let watched = Arc::clone(&watched);
+            let put_tx = put_tx.clone();
+            service_fn(move |request: Request<kube::client::Body>| {
+                let last_lease = Arc::clone(&last_lease);
+                let takeover = Arc::clone(&takeover);
+                let watch_requests = Arc::clone(&watch_requests);
+                let watched = Arc::clone(&watched);
+                let put_tx = put_tx.clone();
+                async move {
+                    let uri = request.uri().to_string();
+                    let method = request.method().clone();
+                    let body = request
+                        .into_body()
+                        .collect_bytes()
+                        .await
+                        .map_err(std::io::Error::other)?;
+
+                    if uri.contains("/leases/") {
+                        if method == Method::GET {
+                            let annotations = last_lease
+                                .lock()
+                                .unwrap()
+                                .as_deref()
+                                .and_then(|body| {
+                                    serde_json::from_slice::<serde_json::Value>(body).ok()
+                                })
+                                .and_then(|lease| lease["metadata"].get("annotations").cloned());
+                            let holder = if takeover.load(Ordering::SeqCst) {
+                                "vector-1"
+                            } else {
+                                ""
+                            };
+                            return Ok::<_, std::io::Error>(mock_json_response(mock_lease_body(
+                                holder,
+                                15,
+                                annotations,
+                            )));
+                        }
+                        last_lease.lock().unwrap().replace(body.to_vec());
+                        put_tx.send(()).unwrap_or_default();
+                        return Ok(mock_json_response(body.to_vec()));
+                    }
+
+                    watched.lock().unwrap().push(uri.clone());
+                    if query_parameter(&uri, "watch").is_some() {
+                        let index = watch_requests.fetch_add(1, Ordering::SeqCst);
+                        let lines = if index == 0 {
+                            Vec::new()
+                        } else {
+                            vec![
+                                (
+                                    mock_watch_line(
+                                        "MODIFIED",
+                                        &make_event("uid", "41", Utc::now()),
+                                    ),
+                                    Duration::ZERO,
+                                ),
+                                (
+                                    mock_watch_line(
+                                        "MODIFIED",
+                                        &make_event("uid", "42", Utc::now()),
+                                    ),
+                                    Duration::ZERO,
+                                ),
+                            ]
+                        };
+                        return Ok(mock_stream_response(mock_watch_body(lines)));
+                    }
+
+                    Ok(mock_json_response(
+                        serde_json::json!({
+                            "apiVersion": "events.k8s.io/v1",
+                            "kind": "EventList",
+                            "metadata": { "resourceVersion": "41" },
+                            "items": [make_event("uid", "41", Utc::now())],
+                        })
+                        .to_string(),
+                    ))
+                }
+            })
+        };
+
+        let client = Client::new(service, "default");
+        let mut source = KubernetesEventsSource::new(
+            client,
+            &KubernetesEventsConfig {
+                deduplication: KubernetesEventsDeduplicationConfig {
+                    include_previous_event: true,
+                    ..Default::default()
+                },
+                ..KubernetesEventsConfig::default()
+            },
+        )
+        .unwrap();
+        let settings = leader_settings(
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        );
+        let (mut out, mut rx) = SourceSender::new_test();
+        let (trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+        let mut deduper = Deduper::new(Duration::from_secs(120), NonZeroUsize::MAX);
+
+        let runner = tokio::spawn(async move {
+            source
+                .run_with_leader_election(
+                    &mut out,
+                    &mut shutdown,
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                    settings,
+                )
+                .await
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(30), rx.next())
+            .await
+            .expect("the first epoch should deliver the listed event")
+            .expect("the source should keep its output open");
+        assert_eq!(
+            first
+                .as_log()
+                .value()
+                .get(path!("event", "metadata", "resourceVersion")),
+            Some(&value!("41"))
+        );
+        assert_eq!(
+            first.as_log().value().get(path!("verb")),
+            Some(&value!("ADDED"))
+        );
+
+        // Wait until a renewal carries the checkpoint so the takeover lease resumes from it.
+        let checkpoint = loop {
+            wait_for_lease_write(&mut put_rx, "a lease write").await;
+            let lease = last_lease
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the lease write should be recorded");
+            if let Some(checkpoint) = mock_lease_checkpoint(&lease, &checkpoint_stream(None)) {
+                break checkpoint;
+            }
+        };
+        assert_eq!(checkpoint, "41");
+        takeover.store(true, Ordering::SeqCst);
+
+        let second = tokio::time::timeout(Duration::from_secs(120), rx.next())
+            .await
+            .expect("the reacquired epoch should deliver the updated event")
+            .expect("the source should keep its output open");
+        let second_log = second.as_log();
+        assert_eq!(
+            second_log
+                .value()
+                .get(path!("event", "metadata", "resourceVersion")),
+            Some(&value!("42")),
+            "a replayed resource version must stay suppressed across a leadership change"
+        );
+        assert_eq!(
+            second_log.value().get(path!("verb")),
+            Some(&value!("UPDATED"))
+        );
+        assert!(
+            second_log.value().get(path!("old_event")).is_none(),
+            "payloads cached before leadership was lost must not be reported as previous events"
+        );
+
+        drop(trigger);
+        assert!(runner.await.unwrap().is_ok());
+
+        let watched = watched.lock().unwrap();
+        let lists = watched
+            .iter()
+            .filter(|uri| !uri.contains("watch=true"))
+            .count();
+        assert_eq!(
+            lists, 1,
+            "the reacquired epoch must resume from the lease checkpoint instead of listing again: {watched:?}"
         );
     }
 }
