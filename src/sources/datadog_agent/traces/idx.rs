@@ -124,17 +124,18 @@ pub(super) fn convert_idx_tracer_payload_with_layout(
     // charged, so on the legacy layout the native chunks that have not yet been converted and the
     // charged legacy events can coexist. The pre-decode check keeps the former near the limit and
     // `charge_map` bounds the latter, so the transient peak is about twice the limit.
-    let estimated_bytes = referenced_bytes(&payload, layout)?;
-    budget.check_room(estimated_bytes)?;
-    if layout == TracesLayout::Legacy {
-        // A key-value list keeps the last entry for each key, so `charge_map` sees only the
-        // surviving entries. Charge the entries it overwrites too, so the legacy layout counts
-        // every entry in the payload.
-        charge_overwritten_json_entries(budget, &payload)?;
-        budget.check_room(estimated_bytes)?;
-    }
     if payload.chunks.is_empty() {
-        budget.charge(estimated_bytes)?;
+        budget.charge(referenced_bytes(&payload, TracesLayout::Native)?)?;
+    } else {
+        let estimated_bytes = referenced_bytes(&payload, layout)?;
+        budget.check_room(estimated_bytes)?;
+        if layout == TracesLayout::Legacy {
+            // A key-value list keeps the last entry for each key, so `charge_map` sees only the
+            // surviving entries. Charge the entries it overwrites too, so the legacy layout counts
+            // every entry in the payload.
+            charge_overwritten_json_entries(budget, &payload)?;
+            budget.check_room(estimated_bytes)?;
+        }
     }
     decode_tracer_payload(payload)?
         .into_iter()
@@ -453,7 +454,10 @@ impl ByteCounter<'_> {
         use idx::any_value::Value as IdxValue;
         match &value.value {
             Some(IdxValue::StringValueRef(index)) => self.add_ref(*index)?,
-            Some(IdxValue::BytesValue(bytes)) => self.add(bytes.len()),
+            Some(IdxValue::BytesValue(bytes)) => {
+                self.add("$bytes".len());
+                self.add(bytes.len());
+            }
             Some(IdxValue::DoubleValue(double)) if doubles_become_text => {
                 self.add(double_text_len(*double));
             }
@@ -480,10 +484,8 @@ impl ByteCounter<'_> {
     fn add_array_item(&mut self, value: &idx::AnyValue) -> Result<(), IdxConversionError> {
         use idx::any_value::Value as IdxValue;
         match &value.value {
-            Some(IdxValue::StringValueRef(_) | IdxValue::BytesValue(_)) => {
-                self.add_value(value, false)
-            }
-            Some(IdxValue::ArrayValue(_) | IdxValue::KeyValueList(_)) => {
+            Some(IdxValue::StringValueRef(_)) => self.add_value(value, false),
+            Some(IdxValue::ArrayValue(_) | IdxValue::KeyValueList(_) | IdxValue::BytesValue(_)) => {
                 self.add(0);
                 self.add_value(value, false)
             }
