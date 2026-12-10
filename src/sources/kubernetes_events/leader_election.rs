@@ -1616,7 +1616,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn graceful_release_writes_checkpoints_and_allows_immediate_takeover() {
-        let now = Utc::now();
+        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
         let acquire_time = now - ChronoDuration::seconds(30);
         let mut lease = make_lease(
             Some("vector-0"),
