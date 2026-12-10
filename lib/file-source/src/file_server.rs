@@ -2175,21 +2175,37 @@ where
 
                 let generation = watcher.generation();
                 let needs_fingerprint = checkpoints.reader_needs_fingerprint(generation);
-                let reader_restarted = watcher.take_reader_restarted();
-                let matching_fingerprint = if (reader_restarted || needs_fingerprint)
-                    && let Some(fingerprint) = outcome.fingerprint()
+                let mut reader_restarted = watcher.take_reader_restarted();
+                // Appending never changes a complete fingerprint, so another one, or none, means
+                // the file was rewritten even though it neither shrank nor changed format.
+                let rewritten = !reader_restarted
+                    && (rewrite_suspected || outcome.fingerprint().is_some())
+                    && checkpoints
+                        .reader_fingerprint(generation)
+                        .is_some_and(|bound| outcome.fingerprint() != Some(bound));
+                let fingerprint_verified = (reader_restarted || needs_fingerprint || rewritten)
                     && self
                         .fingerprinter
-                        .fingerprint_matches_identity(&path, Some(fingerprint), identity)
+                        .fingerprint_matches_identity(&path, outcome.fingerprint(), identity)
+                        .await;
+                let matching_fingerprint = outcome.fingerprint().filter(|_| fingerprint_verified);
+                if rewritten {
+                    if !fingerprint_verified {
+                        // The file changed again since it was fingerprinted; the next pass retries.
+                        continue;
+                    }
+                    if let Err(error) = watcher
+                        .reconcile_rewrite(!rewrite_suspected, outcome.partial_prefix())
                         .await
-                {
-                    Some(fingerprint)
-                } else {
-                    None
-                };
+                    {
+                        self.emitter.emit_file_watch_error(&path, error);
+                        continue;
+                    }
+                    reader_restarted = watcher.take_reader_restarted();
+                }
                 if reader_restarted {
                     // Retired readers are excluded from the end-of-discovery checkpoint sweep.
-                    // If reopening found a truncation or format change, reset their checkpoint here
+                    // If the file was truncated, rewritten or changed format, reset it here
                     // before the ordinary read loop emits data from the new position. If this pass
                     // cannot verify the new fingerprint, keep the generation unkeyed so a later
                     // complete fingerprint can bind it instead of reviving the stale key.
@@ -13398,6 +13414,84 @@ mod tests {
         assert_ne!(watcher.generation(), old_generation);
         assert_eq!(checkpoints.get_acknowledged(old_key), None);
         assert_eq!(checkpoints.get_acknowledged(rewritten_key), Some(0));
+    }
+
+    /// Neither the size nor the format shows this rewrite, only the fingerprint does.
+    #[tokio::test]
+    async fn included_archive_is_read_from_the_start_after_a_larger_rewrite() {
+        for (idle, rewritten, complete) in [
+            (false, b"new-a\nnew-b\n".as_slice(), true),
+            (true, b"new-a\nnew-b\n", true),
+            (false, b"new-a without its end", false),
+            (true, b"new-a without its end", false),
+        ] {
+            let case = format!("idle={idle}, complete={complete}");
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("a-current.log");
+            let archive = directory.path().join("z-archive.log");
+            std::fs::write(&path, b"old\n").unwrap();
+            let paths = crate::paths_provider::Glob::new(
+                &[directory.path().join("*.log")],
+                &[],
+                glob::MatchOptions::default(),
+                NoopEmitter,
+            )
+            .unwrap();
+            let mut server = test_file_server(paths, directory.path().to_path_buf());
+            let mut small = file_source_common::KnownSmallFiles::default();
+            let old_key = fingerprint(&mut server, &path).await;
+            let mut watcher = FileWatcher::new(
+                path.clone(),
+                ReadFrom::Beginning,
+                None,
+                1024,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+            .await
+            .unwrap();
+            watcher.read_line().await.unwrap().raw_line.unwrap();
+            if idle {
+                watcher.deactivate().await;
+            }
+            let identity = watcher.identity().unwrap();
+            let checkpoints = CheckpointsView::default();
+            checkpoints.register_reader(Some(old_key), watcher.generation(), 4);
+            let mut readers = ReaderRegistry::from([(old_key, watcher)]);
+
+            std::fs::rename(&path, &archive).unwrap();
+            std::fs::write(&archive, rewritten).unwrap();
+            std::fs::write(&path, b"current\n").unwrap();
+            let _ = server
+                .discover(
+                    &mut readers,
+                    &mut small,
+                    &checkpoints,
+                    None,
+                    &NotifyWakeup::default(),
+                )
+                .await;
+
+            assert!(!readers.contains_key(&old_key), "{case}");
+            assert_eq!(checkpoints.get_acknowledged(old_key), None, "{case}");
+            let (_, watcher) = readers
+                .reading_mut()
+                .find(|(_, watcher)| watcher.identity() == Some(identity))
+                .expect("the archive must keep its reader");
+            assert_eq!(watcher.retired, !complete, "{case}");
+            assert_eq!(
+                checkpoints.reader_needs_fingerprint(watcher.generation()),
+                !complete,
+                "{case}"
+            );
+            let mut lines = Vec::new();
+            read_watcher_batch(watcher, old_key, &mut lines, 1024, |_| {})
+                .await
+                .unwrap();
+            let first_line = lines.first().map(|line| line.text.as_ref());
+            let expected = rewritten.split(|byte| *byte == b'\n').next();
+            assert_eq!(first_line, expected, "{case}");
+        }
     }
 
     #[cfg(unix)]

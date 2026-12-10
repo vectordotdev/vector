@@ -629,6 +629,19 @@ impl CheckpointsView {
         true
     }
 
+    /// The complete fingerprint of the content this reader is bound to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal lock is poisoned.
+    pub fn reader_fingerprint(&self, generation: OwnerGeneration) -> Option<FileFingerprint> {
+        self.readers
+            .read()
+            .expect("reader checkpoints poisoned")
+            .get(&generation)
+            .and_then(|reader| reader.fingerprint)
+    }
+
     /// A short replacement may finish its fingerprint only after becoming an archive.
     ///
     /// # Panics
