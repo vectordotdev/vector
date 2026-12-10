@@ -30,8 +30,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::{
     file_watcher::{FileWatcher, RawLineResult, identify_event_paths, identify_paths_in_tree},
     notify_watcher::{
-        NotifyDiscovery, NotifyMessage, file_symlink_targets, is_behind_matched_symlink,
-        literal_directories,
+        NotifyDiscovery, NotifyMessage, file_symlink_targets, matches_directory_symlink,
     },
     paths_provider::PathsProvider,
 };
@@ -2090,24 +2089,14 @@ where
             PrefixWanted::No
         };
         let mut matched_file_symlink_targets = HashSet::new();
-        let mut matched_files_uncovered = false;
-        let cwd = std::env::current_dir().ok();
-        let literal_directories =
-            literal_directories(&self.paths_provider.watch_roots(), cwd.as_deref());
-        let mut matched_directories = HashSet::new();
+        let mut matches_uncovered = notify_discovery.is_some()
+            && matches_directory_symlink(&self.paths_provider.watch_roots());
         let mut retired_identity_index = RetiredIdentityIndex::default();
         for path in self.paths_provider.paths() {
             if notify_discovery.is_some() {
                 match file_symlink_targets(&path).await {
                     Ok(targets) => matched_file_symlink_targets.extend(targets),
-                    Err(_) => matched_files_uncovered = true,
-                }
-                if !matched_files_uncovered
-                    && let Some(directory) = crate::absolutize(&path, cwd.as_deref()).parent()
-                    && matched_directories.insert(directory.to_owned())
-                {
-                    matched_files_uncovered =
-                        is_behind_matched_symlink(directory, &literal_directories).await;
+                    Err(_) => matches_uncovered = true,
                 }
             }
             let has_retired_identities = fp_map.has_retired_identities();
@@ -2768,7 +2757,7 @@ where
                 .update_matched_file_symlink_targets(
                     &self.paths_provider.watch_roots(),
                     matched_file_symlink_targets,
-                    matched_files_uncovered,
+                    matches_uncovered,
                     &self.emitter,
                 )
                 .await;
@@ -13593,23 +13582,34 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_directory_symlink_matched_by_a_wildcard_leaves_coverage_incomplete() {
-        for (include, covered) in [
-            ("logs/*/*.log", false),
-            ("logs/**/*.log", false),
+        for (include, target, covered) in [
+            ("logs/*/*.log", "../data/current", false),
+            ("logs/**/*.log", "../data/current", false),
+            // Nothing matches behind these links yet.
+            ("logs/*/*.log", "../data/empty", false),
+            ("logs/*/nested/*.log", "../data/empty", false),
+            ("logs/**/*.log", "../data/empty", false),
+            ("logs/*/*.log", "../data/missing", false),
+            ("logs/**/*.log", "../data/missing", false),
             // Links in the literal part of a pattern have watches of their own.
-            ("logs/link/*.log", true),
-            ("logs/link/*/*.log", true),
-            ("data/v1/*/*.log", true),
+            ("logs/link/*.log", "../data/current", true),
+            ("logs/link/*/*.log", "../data/current", true),
+            ("logs/link/**/*.log", "../data/current", true),
+            ("data/v1/*/*.log", "../data/current", true),
+            // A wildcard also matches files, and no directory is reached through this link.
+            ("logs/*/*.log", "../data/v1/app.log", true),
+            ("logs/**/*.log", "../data/v1/app.log", true),
         ] {
             let root = tempfile::tempdir().unwrap();
             let root = root.path();
             std::fs::create_dir_all(root.join("data/v1/nested")).unwrap();
+            std::fs::create_dir(root.join("data/empty")).unwrap();
             std::fs::create_dir(root.join("logs")).unwrap();
             std::fs::write(root.join("data/v1/app.log"), b"first\n").unwrap();
             std::fs::write(root.join("data/v1/nested/app.log"), b"second\n").unwrap();
             std::os::unix::fs::symlink("v1", root.join("data/current")).unwrap();
             let link = root.join("logs/link");
-            std::os::unix::fs::symlink("../data/current", &link).unwrap();
+            std::os::unix::fs::symlink(target, &link).unwrap();
 
             let pattern = root.join(include);
             let mut discovery = NotifyDiscovery::new(std::slice::from_ref(&pattern), &NoopEmitter)
@@ -13636,8 +13636,11 @@ mod tests {
                     &wakeup,
                 )
                 .await;
-            assert_ne!(readers.keys().count(), 0, "{include}");
-            assert_eq!(!discovery.has_uncovered_roots(), covered, "{include}");
+            assert_eq!(
+                !discovery.has_uncovered_roots(),
+                covered,
+                "{include} with {target}"
+            );
 
             if !covered {
                 std::fs::remove_file(&link).unwrap();
@@ -13650,7 +13653,7 @@ mod tests {
                         &wakeup,
                     )
                     .await;
-                assert!(!discovery.has_uncovered_roots(), "{include}");
+                assert!(!discovery.has_uncovered_roots(), "{include} with {target}");
             }
         }
     }

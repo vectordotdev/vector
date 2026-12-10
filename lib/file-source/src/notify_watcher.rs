@@ -1101,41 +1101,50 @@ pub(crate) async fn file_symlink_targets(path: &Path) -> Result<Vec<PathBuf>, st
     Ok(targets)
 }
 
-/// The directories the literal part of each pattern names. `resync_watches` follows the symlinks
-/// leading to them.
-pub(crate) fn literal_directories(
-    include_patterns: &[PathBuf],
-    cwd: Option<&Path>,
-) -> Vec<PathBuf> {
-    compute_watch_directories(include_patterns)
-        .into_keys()
-        .map(|directory| crate::absolutize(&directory, cwd))
-        .collect()
-}
-
-/// Whether a matched file's `directory` is reached through a symlink that a wildcard matched.
+/// Whether a wildcard in `include_patterns` matches a symlink to a directory, or a dangling one.
 ///
 /// Events do not cover such a directory: not every backend follows the link, and none registers the
-/// new directory when the link, or another one it leads through, is retargeted.
-pub(crate) async fn is_behind_matched_symlink(
-    directory: &Path,
-    literal_directories: &[PathBuf],
-) -> bool {
-    for ancestor in directory.ancestors() {
-        if literal_directories
-            .iter()
-            .any(|literal| literal.starts_with(ancestor))
-        {
-            break;
+/// new directory when the link, or another one it leads through, is retargeted. The links themselves
+/// are looked up, since no file needs to match behind them yet.
+pub(crate) fn matches_directory_symlink(include_patterns: &[PathBuf]) -> bool {
+    include_patterns.iter().any(|pattern| {
+        let mut directory = PathBuf::new();
+        let mut seen_glob = false;
+        let mut components = pattern.components().peekable();
+        while let Some(component) = components.next() {
+            // The last component names the files.
+            if components.peek().is_none() {
+                break;
+            }
+            directory.push(component);
+            let recursive = component.as_os_str() == "**";
+            if recursive {
+                // `**` alone matches the directory before it too, and skips dangling links.
+                directory.push("*");
+            }
+            // `resync_watches` follows the symlinks in the literal part of a pattern.
+            seen_glob |= contains_glob_metachar(&component.as_os_str().to_string_lossy());
+            if seen_glob && contains_directory_symlink(&directory) {
+                return true;
+            }
+            if recursive {
+                // That covered every level below.
+                break;
+            }
         }
-        if fs::symlink_metadata(ancestor)
-            .await
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            return true;
-        }
-    }
-    false
+        false
+    })
+}
+
+fn contains_directory_symlink(pattern: &Path) -> bool {
+    pattern
+        .to_str()
+        .and_then(|pattern| glob::glob(pattern).ok())
+        .is_some_and(|paths| {
+            paths.flatten().any(|path| {
+                path.is_symlink() && !std::fs::metadata(&path).is_ok_and(|target| !target.is_dir())
+            })
+        })
 }
 
 /// Canonicalize a watched directory when it exists, while preserving the unresolved suffix for a
