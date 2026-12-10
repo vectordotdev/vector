@@ -225,8 +225,8 @@ impl CloudwatchLogsSvc {
         let retention = config.retention.clone();
 
         let kms_key = config.kms_key.clone();
-        let tags = config.tags.clone();
-        let log_group_class = config.log_group_class.clone();
+        let tags = config.tags;
+        let log_group_class = config.log_group_class;
 
         CloudwatchLogsSvc {
             headers,

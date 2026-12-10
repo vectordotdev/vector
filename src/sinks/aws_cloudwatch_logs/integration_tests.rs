@@ -436,22 +436,23 @@ async fn cloudwatch_dynamic_group_with_log_group_class_default() {
     let group_name = gen_name();
 
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(group_name.as_str()).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
+        confinement: ConfinementConfig::default(),
         log_group_class: None,
     };
 
@@ -484,22 +485,23 @@ async fn cloudwatch_dynamic_group_with_log_group_class_set() {
     let group_name = gen_name();
 
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(group_name.as_str()).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
+        confinement: ConfinementConfig::default(),
         log_group_class: Some("infrequent_access".to_string()),
     };
 
