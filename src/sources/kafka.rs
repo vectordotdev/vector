@@ -907,6 +907,8 @@ async fn coordinate_kafka_callbacks(
                                 warn!("Failed to get queue for assigned partition {}:{}.", &tp.0, tp.1);
                             }}
                         }
+                        #[cfg(all(test, feature = "kafka-integration-tests"))]
+                        consumer.context().test_progress.send_modify(|progress| progress.assigned_partitions = end_signals.len());
                         // ensure this is retained until all individual queues are set up
                         drop(done);
                     }
@@ -932,6 +934,8 @@ async fn coordinate_kafka_callbacks(
                             }}
                         }
 
+                        #[cfg(all(test, feature = "kafka-integration-tests"))]
+                        consumer.context().test_progress.send_modify(|progress| progress.assigned_partitions = end_signals.len());
                         state.keep_draining(deadline)
                     }
                 },
@@ -990,6 +994,8 @@ async fn coordinate_kafka_callbacks(
                     draining.consumer_state.expect_drain.retain(|tp| {
                         if let Some(handle) = abort_handles.get(tp) {
                             handle.abort();
+                            #[cfg(all(test, feature = "kafka-integration-tests"))]
+                            consumer.context().test_progress.send_modify(|progress| progress.aborted_tasks += 1);
                             true
                         } else {
                             error!(message = "Partition expected to drain has no consumer task.", topic = %tp.0, partition = tp.1);
@@ -1384,9 +1390,20 @@ enum KafkaCallback {
     ShuttingDown(SyncSender<()>),
 }
 
+#[cfg(all(test, feature = "kafka-integration-tests"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct ConsumerProgress {
+    aborted_tasks: usize,
+    assigned_partitions: usize,
+}
+
 struct KafkaSourceContext {
     acknowledgements: bool,
     stats: kafka::KafkaStatisticsContext,
+
+    /// Lets integration tests observe assignment completion and actual partition-task aborts.
+    #[cfg(all(test, feature = "kafka-integration-tests"))]
+    test_progress: tokio::sync::watch::Sender<ConsumerProgress>,
 
     /// A callback channel used to coordinate between the main consumer task and the acknowledgement task
     callbacks: UnboundedSender<KafkaCallback>,
@@ -1408,6 +1425,8 @@ impl KafkaSourceContext {
                 span,
             },
             acknowledgements,
+            #[cfg(all(test, feature = "kafka-integration-tests"))]
+            test_progress: tokio::sync::watch::channel(ConsumerProgress::default()).0,
             consumer: OnceLock::default(),
             callbacks,
         }
@@ -2136,6 +2155,22 @@ mod integration_test {
         eof: bool,
         log_namespace: LogNamespace,
     ) -> (Trigger, Tripwire) {
+        let (trigger, done, _) =
+            spawn_kafka_with_progress(out, config, acknowledgements, eof, log_namespace);
+        (trigger, done)
+    }
+
+    fn spawn_kafka_with_progress(
+        out: SourceSender,
+        config: KafkaSourceConfig,
+        acknowledgements: bool,
+        eof: bool,
+        log_namespace: LogNamespace,
+    ) -> (
+        Trigger,
+        Tripwire,
+        tokio::sync::watch::Receiver<ConsumerProgress>,
+    ) {
         let (trigger_shutdown, shutdown, shutdown_done) = ShutdownSignal::new_wired();
 
         let decoder = DecodingConfig::new(
@@ -2154,6 +2189,7 @@ mod integration_test {
             .unwrap();
 
         let (consumer, callback_rx) = create_consumer(&config, acknowledgements).unwrap();
+        let progress = consumer.context().test_progress.subscribe();
 
         tokio::spawn(kafka_source(
             config,
@@ -2166,7 +2202,7 @@ mod integration_test {
             eof,
             log_namespace,
         ));
-        (trigger_shutdown, shutdown_done)
+        (trigger_shutdown, shutdown_done, progress)
     }
 
     fn fetch_tpl_offset(group_id: &str, topic: &str, partition: i32) -> Offset {
@@ -2559,6 +2595,17 @@ mod integration_test {
         (pipe, Box::pin(recv))
     }
 
+    async fn wait_for_consumer_progress(
+        progress: &mut tokio::sync::watch::Receiver<ConsumerProgress>,
+        condition: impl FnMut(&ConsumerProgress) -> bool,
+        message: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(30), progress.wait_for(condition))
+            .await
+            .expect(message)
+            .expect("Source stopped before reaching the expected consumer state.");
+    }
+
     /// Collect unique `(partition, offset)` pairs from `rx` into `received` until it holds
     /// `expected` entries or `deadline` has passed.
     async fn collect_offsets(
@@ -2594,7 +2641,7 @@ mod integration_test {
         const INITIAL_COUNT: usize = 2000;
         const FOLLOW_UP_COUNT: usize = 400;
         const REBALANCES: usize = 2;
-        const SETTLE: Duration = Duration::from_secs(4);
+        let partition_count = usize::try_from(PARTITIONS).unwrap();
 
         trace_init();
 
@@ -2611,22 +2658,50 @@ mod integration_test {
 
         // Source A: output is not polled yet, so its partition tasks block on a full channel.
         let (tx_a, mut rx_a) = ack_pipeline(1);
-        let (_trigger_a, _done_a) =
-            spawn_kafka(tx_a, config.clone(), true, false, LogNamespace::Legacy);
-        sleep(SETTLE).await;
+        let (_trigger_a, _done_a, mut progress_a) =
+            spawn_kafka_with_progress(tx_a, config.clone(), true, false, LogNamespace::Legacy);
+        wait_for_consumer_progress(
+            &mut progress_a,
+            |progress| progress.assigned_partitions == partition_count,
+            "Source A was not assigned every partition before the first rebalance.",
+        )
+        .await;
 
         // Repeatedly add and remove a second, equally blocked, member of the group. Every join
         // revokes partitions from A (aborting its blocked tasks), every leave hands them back.
         // B's output is never polled, so B never acknowledges and never stores an offset; the
         // offset counts below rely on A being the only member that commits.
         for _ in 0..REBALANCES {
+            let abort_count = progress_a.borrow_and_update().aborted_tasks;
             let (tx_b, _rx_b) = ack_pipeline(1);
-            let (trigger_b, done_b) =
-                spawn_kafka(tx_b, config.clone(), true, false, LogNamespace::Legacy);
-            sleep(SETTLE).await;
+            let (trigger_b, done_b, mut progress_b) =
+                spawn_kafka_with_progress(tx_b, config.clone(), true, false, LogNamespace::Legacy);
+            // Require a new abort from A before removing B. A slow group join must
+            // fail this test rather than let it pass without exercising the drain.
+            wait_for_consumer_progress(
+                &mut progress_a,
+                |progress| progress.aborted_tasks > abort_count,
+                "Source A did not abort a partition task while B was in the group.",
+            )
+            .await;
+            wait_for_consumer_progress(
+                &mut progress_b,
+                |progress| progress.assigned_partitions > 0,
+                "Source B was not assigned any partitions after A's aborted drain.",
+            )
+            .await;
             drop(trigger_b);
-            done_b.await;
-            sleep(SETTLE).await;
+            tokio::time::timeout(Duration::from_secs(30), done_b)
+                .await
+                .expect("Source B did not shut down after its rebalance.");
+            // Cooperative rebalances need another assignment round to return B's
+            // partitions to A. Start the next attempt only once that has happened.
+            wait_for_consumer_progress(
+                &mut progress_a,
+                |progress| progress.assigned_partitions == partition_count,
+                "Source A was not reassigned every partition after B left.",
+            )
+            .await;
         }
 
         // Release the backpressure and drain everything that was produced so far. Afterwards
