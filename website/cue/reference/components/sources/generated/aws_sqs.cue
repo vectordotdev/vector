@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: aws_sqs: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	auth: {
 		description: "Configuration of the authentication strategy for interacting with AWS services."
 		required:    false
@@ -44,7 +27,7 @@ generated: components: sources: aws_sqs: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::2c0db0ef1f05c78303bd4391"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
 	}
 	delete_message: {
 		description: """

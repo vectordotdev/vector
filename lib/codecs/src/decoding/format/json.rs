@@ -2,13 +2,17 @@ use bytes::Bytes;
 use chrono::Utc;
 use derivative::Derivative;
 use smallvec::{SmallVec, smallvec};
+use std::fmt;
 use vector_config::configurable_component;
+
+use ordered_float::NotNan;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use vector_core::{
     config::{DataType, LogNamespace, log_schema},
-    event::Event,
+    event::{Event, LogEvent},
     schema,
 };
-use vrl::value::{Kind, value::simdutf_bytes_utf8_lossy};
+use vrl::value::{Kind, ObjectMap, Value, value::simdutf_bytes_utf8_lossy};
 
 use super::{Deserializer, default_lossy};
 
@@ -23,21 +27,25 @@ pub struct JsonDeserializerConfig {
 
 impl JsonDeserializerConfig {
     /// Creates a new `JsonDeserializerConfig`.
+    #[must_use]
     pub fn new(options: JsonDeserializerOptions) -> Self {
         Self { json: options }
     }
 
     /// Build the `JsonDeserializer` from this configuration.
+    #[must_use]
     pub fn build(&self) -> JsonDeserializer {
         Into::<JsonDeserializer>::into(self)
     }
 
     /// Return the type of event build by this deserializer.
+    #[must_use]
     pub fn output_type(&self) -> DataType {
         DataType::Log
     }
 
     /// The schema produced by the deserializer.
+    #[must_use]
     pub fn schema_definition(&self, log_namespace: LogNamespace) -> schema::Definition {
         match log_namespace {
             LogNamespace::Legacy => {
@@ -90,6 +98,7 @@ pub struct JsonDeserializer {
 
 impl JsonDeserializer {
     /// Creates a new `JsonDeserializer`.
+    #[must_use]
     pub fn new(lossy: bool) -> Self {
         Self { lossy }
     }
@@ -107,19 +116,21 @@ impl Deserializer for JsonDeserializer {
             return Ok(smallvec![]);
         }
 
-        let json: serde_json::Value = match self.lossy {
-            true => serde_json::from_str(&simdutf_bytes_utf8_lossy(&bytes)),
-            false => serde_json::from_slice(&bytes),
+        let JsonValue(json) = if self.lossy {
+            serde_json::from_str(&simdutf_bytes_utf8_lossy(&bytes))
+        } else {
+            serde_json::from_slice(&bytes)
         }
         .map_err(|error| format!("Error parsing JSON: {error:?}"))?;
 
         // If the root is an Array, split it into multiple events
-        let mut events = match json {
-            serde_json::Value::Array(values) => values
+        let mut events = if let Value::Array(values) = json {
+            values
                 .into_iter()
-                .map(|json| Event::from_json_value(json, log_namespace))
-                .collect::<Result<SmallVec<[Event; 1]>, _>>()?,
-            _ => smallvec![Event::from_json_value(json, log_namespace)?],
+                .map(|value| event_from_value(value, log_namespace))
+                .collect::<Result<SmallVec<[Event; 1]>, _>>()?
+        } else {
+            smallvec![event_from_value(json, log_namespace)?]
         };
 
         let events = match log_namespace {
@@ -144,6 +155,99 @@ impl Deserializer for JsonDeserializer {
     }
 }
 
+/// Builds an event from a decoded JSON value, like `Event::from_json_value`.
+fn event_from_value(value: Value, log_namespace: LogNamespace) -> vector_common::Result<Event> {
+    match log_namespace {
+        LogNamespace::Vector => Ok(LogEvent::from(value).into()),
+        LogNamespace::Legacy => match value {
+            Value::Object(fields) => Ok(LogEvent::from(fields).into()),
+            _ => Err("Attempted to convert non-Object JSON into an Event.".into()),
+        },
+    }
+}
+
+/// A JSON document deserialized straight into a VRL [`Value`].
+///
+/// This yields the same value as parsing into a `serde_json::Value` and converting it with
+/// `Value::from`, but skips building the intermediate tree, whose objects are
+/// insertion-ordered maps keyed with `SipHash` that are thrown away right after the conversion.
+struct JsonValue(Value);
+
+impl<'de> serde::Deserialize<'de> for JsonValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(JsonValueVisitor)
+            .map(JsonValue)
+    }
+}
+
+struct JsonValueVisitor;
+
+impl<'de> Visitor<'de> for JsonValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Boolean(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        // Integers that do not fit in an `i64` are kept as their decimal string, as the
+        // conversion from `serde_json::Value` does.
+        Ok(i64::try_from(value).map_or_else(|_| Value::from(value.to_string()), Value::from))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        NotNan::new(value)
+            .map(Value::Float)
+            .map_err(|_| E::invalid_value(de::Unexpected::Float(value), &self))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(JsonValue(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = ObjectMap::new();
+        // Like `serde_json::Value`, a repeated key keeps the last value.
+        while let Some((key, JsonValue(value))) = map.next_entry::<String, JsonValue>()? {
+            object.insert(key.into(), value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
 impl From<&JsonDeserializerConfig> for JsonDeserializer {
     fn from(config: &JsonDeserializerConfig) -> Self {
         Self {
@@ -158,6 +262,53 @@ mod tests {
     use vrl::core::Value;
 
     use super::*;
+
+    #[test]
+    fn decodes_like_serde_json_value_conversion() {
+        let inputs = [
+            r#"{ "foo": 123 }"#,
+            r#"{"a":{"b":[1,-2,3.5,1e3,-0.0,true,false,null,"x"]},"c":"\u00e9\n\"q\""}"#,
+            r#"{"big":18446744073709551615,"max":9223372036854775807,"min":-9223372036854775808}"#,
+            r#"{"dup":1,"other":2,"dup":3}"#,
+            r#"[{"a":1},{"b":[]},{"c":{}}]"#,
+            "[]",
+            "{}",
+            r#""just a string""#,
+            "42",
+            "null",
+            r#"{"deep":[[[[[[{"k":[{"v":"\ud83d\ude00"}]}]]]]]]}"#,
+        ];
+        for input in inputs {
+            for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+                let expected = match serde_json::from_str::<serde_json::Value>(input).unwrap() {
+                    serde_json::Value::Array(values) => values
+                        .into_iter()
+                        .map(|json| Event::from_json_value(json, namespace))
+                        .collect::<Result<Vec<_>, _>>(),
+                    json => Event::from_json_value(json, namespace).map(|event| vec![event]),
+                };
+                let JsonValue(value) = serde_json::from_str(input).unwrap();
+                let actual = match value {
+                    Value::Array(values) => values
+                        .into_iter()
+                        .map(|value| event_from_value(value, namespace))
+                        .collect::<Result<Vec<_>, _>>(),
+                    value => event_from_value(value, namespace).map(|event| vec![event]),
+                };
+                match (expected, actual) {
+                    (Ok(expected), Ok(actual)) => {
+                        assert_eq!(expected, actual, "input {input} in {namespace:?}");
+                    }
+                    (Err(expected), Err(actual)) => {
+                        assert_eq!(expected.to_string(), actual.to_string());
+                    }
+                    (expected, actual) => {
+                        panic!("input {input} in {namespace:?}: {expected:?} != {actual:?}")
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn deserialize_json() {
@@ -188,7 +339,7 @@ mod tests {
 
     #[test]
     fn deserialize_non_object_vector_namespace() {
-        let input = Bytes::from(r#"null"#);
+        let input = Bytes::from(r"null");
         let deserializer = JsonDeserializer::default();
 
         let namespace = LogNamespace::Vector;

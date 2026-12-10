@@ -25,6 +25,7 @@ concurrency:
 jobs:
   warm:
     name: Warm shared workspace cache
+    if: github.repository == 'vectordotdev/vector'
     runs-on: ubuntu-24.04-8core
     timeout-minutes: 90
     steps:
@@ -36,21 +37,19 @@ jobs:
           protoc: true
           libsasl2: true
           vdev: true
+          cargo-nextest: true
           cargo-cache: true
           cache-save: true
 
-      # Warm BOTH cargo profiles. cargo's fingerprint differs between build-mode
-      # (.rlib, emitted by `cargo build`/`cargo test`) and check-mode (.rmeta,
-      # emitted by `cargo clippy`/`cargo check`), so a build-only cache does not
-      # accelerate clippy at all: it re-checks the whole dep graph. We therefore
-      # seed both so every consumer gets a real cache hit.
-
-      # build-mode: serves `test` (cargo nextest) consumers.
-      - name: Seed build-mode (.rlib)
+      # Cargo stores separate artifacts for build and check modes.
+      - name: Seed all-features build
         run: cargo build --workspace --tests --all-features --locked
 
-      # check-mode: serves check-clippy / check-generated-docs.
-      # Runs the exact command those jobs use (`vdev check rust` ->
-      # `cargo clippy --workspace --all-targets --all-features`) so fingerprints match.
-      - name: Seed check-mode (.rmeta)
+      - name: Seed Clippy check
         run: make check-clippy
+
+      # Match the feature set Test Suite uses in unit-tests.yml.
+      - name: Seed unit-test build
+        run: >-
+          cargo nextest run --workspace --no-default-features
+          --features default,component-validation-tests --locked --no-run

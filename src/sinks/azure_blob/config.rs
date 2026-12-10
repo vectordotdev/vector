@@ -12,6 +12,7 @@ use azure_core::{
 use azure_storage_blob::{BlobContainerClient, BlobContainerClientOptions};
 
 use bytes::Bytes;
+use chrono::NaiveDate;
 use futures::FutureExt;
 use snafu::Snafu;
 use tower::ServiceBuilder;
@@ -148,6 +149,16 @@ pub struct AzureBlobSinkConfig {
     #[configurable(metadata(docs::examples = "https://mylogstorage.blob.core.windows.net/"))]
     #[configurable(required_one_of = "azure_blob_credentials")]
     pub(super) blob_endpoint: Option<String>,
+
+    /// The Azure Blob Storage service API version to use for requests.
+    ///
+    /// This sets the `x-ms-version` request header. If unset, Shared Key authentication uses
+    /// `2025-11-05`, and other authentication methods use the version selected by the Azure SDK.
+    /// Setting an older version can be useful with Azure Stack or other storage services that do
+    /// not support the default version. The configured version must support every operation and
+    /// option used by this sink.
+    #[configurable(metadata(docs::examples = "2021-08-06"))]
+    pub(super) api_version: Option<String>,
 
     /// The Azure Blob Storage Account container name.
     #[configurable(metadata(docs::examples = "my-logs"))]
@@ -292,7 +303,7 @@ pub struct AzureBlobSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub(super) acknowledgements: AcknowledgementsConfig,
@@ -304,6 +315,11 @@ pub struct AzureBlobSinkConfig {
     pub confinement: ConfinementConfig,
 }
 
+/// Returns the default blob prefix.
+///
+/// # Panics
+/// Panics if the built-in prefix is invalid.
+#[must_use]
 pub fn default_blob_prefix() -> Template {
     Template::try_from(DEFAULT_KEY_PREFIX).unwrap()
 }
@@ -315,6 +331,7 @@ impl GenerateConfig for AzureBlobSinkConfig {
             connection_string: Some(String::from("DefaultEndpointsProtocol=https;AccountName=some-account-name;AccountKey=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=;").into()),
             account_name: None,
             blob_endpoint: None,
+            api_version: None,
             container_name: String::from("logs"),
             blob_prefix: default_blob_prefix(),
             blob_time_format: Some(String::from("%s")),
@@ -326,7 +343,7 @@ impl GenerateConfig for AzureBlobSinkConfig {
             metadata: None,
             batch: BatchConfig::default(),
             request: TowerRequestConfig::default(),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
             tls: None,
             confinement: ConfinementConfig::default(),
         })
@@ -382,7 +399,9 @@ impl ValidatedSink for AzureBlobSinkConfig {
     type Validated = ValidatedAzureBlob;
 
     fn validate(&self) -> crate::Result<ValidatedAzureBlob> {
+        validate_api_version(self.api_version.as_deref())?;
         self.encoding.validate()?;
+
         if self.blob_type == AzureBlobType::Append && !supports_append(self.compression) {
             // An error rather than a warning because of zlib: standard zlib decoders return only
             // the first block and report success, so the loss is invisible to the consumer.
@@ -444,7 +463,7 @@ impl ValidatedSink for AzureBlobSinkConfig {
             .map_err(|e| format!("Invalid connection string: {e}"))?;
         // Reject the deterministic conflict between credentials implied by the
         // connection string (SAS or Shared Key) and an explicit `auth`.
-        validate_auth_conflict(&parsed_connection_string.auth(), &self.auth)?;
+        validate_auth_conflict(&parsed_connection_string.auth(), self.auth.as_ref())?;
         // Force the base64 decode of a Shared Key account key during validation so
         // malformed keys are rejected up front rather than at build time.
         if let Auth::SharedKey {
@@ -452,13 +471,8 @@ impl ValidatedSink for AzureBlobSinkConfig {
             account_key,
         } = parsed_connection_string.auth()
         {
-            SharedKeyAuthorizationPolicy::new(
-                account_name,
-                account_key,
-                // Use an Azurite-supported storage service version
-                String::from("2025-11-05"),
-            )
-            .map_err(|e| format!("Failed to create SharedKey policy: {e}"))?;
+            SharedKeyAuthorizationPolicy::new(account_name, &account_key)
+                .map_err(|e| format!("Failed to create SharedKey policy: {e}"))?;
         }
         let container_url = parsed_connection_string
             .container_url(&self.container_name)
@@ -516,15 +530,16 @@ impl ValidatedSink for AzureBlobSinkConfig {
         cx: SinkContext,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
         let client = build_client(
-            self.auth.clone(),
-            validated.parsed_connection_string.clone(),
+            self.auth.as_ref(),
+            &validated.parsed_connection_string,
             validated.container_url.clone(),
+            self.api_version.as_deref(),
             cx.proxy(),
-            self.tls.clone(),
+            self.tls.as_ref(),
         )?;
 
-        let healthcheck = build_healthcheck(self.container_name.clone(), Arc::clone(&client))?;
-        let sink = self.build_processor(client, validated)?;
+        let healthcheck = build_healthcheck(self.container_name.clone(), Arc::clone(&client));
+        let sink = self.build_processor(client, validated);
         Ok((sink, healthcheck))
     }
 }
@@ -551,11 +566,13 @@ const fn supports_append(compression: Compression) -> bool {
 }
 
 impl AzureBlobSinkConfig {
+    /// Builds the sink from validated settings.
+    #[must_use]
     pub fn build_processor(
         &self,
         client: Arc<BlobContainerClient>,
         validated: &ValidatedAzureBlob,
-    ) -> crate::Result<VectorSink> {
+    ) -> VectorSink {
         let service = ServiceBuilder::new()
             .settings(validated.request_settings.clone(), AzureBlobRetryLogic)
             .service(AzureBlobService::new(client));
@@ -580,7 +597,7 @@ impl AzureBlobSinkConfig {
             validated.batcher_settings,
         );
 
-        Ok(VectorSink::from_event_streamsink(sink))
+        VectorSink::from_event_streamsink(sink)
     }
 
     /// Builds the event encoder for this `blob_type`.
@@ -657,6 +674,10 @@ impl AzureBlobSinkConfig {
         )
     }
 
+    /// Builds the blob-key partitioner.
+    ///
+    /// # Errors
+    /// Returns an error if the blob prefix cannot be confined.
     pub fn key_partitioner(&self) -> crate::Result<KeyPartitioner> {
         let tpl = self.confined_blob_prefix()?;
         Ok(KeyPartitioner::new(tpl, None))
@@ -687,6 +708,7 @@ mod tests {
             metadata: None,
             account_name: None,
             blob_endpoint: None,
+            api_version: None,
             container_name: "my-logs".to_string(),
             blob_prefix: "blob".try_into().unwrap(),
             blob_time_format: None,
@@ -700,7 +722,7 @@ mod tests {
             compression: Compression::gzip_default(),
             batch: BatchConfig::default(),
             request: TowerRequestConfig::default(),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
             tls: None,
             confinement: ConfinementConfig::default(),
         }
@@ -709,6 +731,51 @@ mod tests {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<AzureBlobSinkConfig>();
+    }
+
+    #[test]
+    fn api_version_defaults_and_overrides() {
+        let sdk_default = BlobContainerClientOptions::default().version;
+        for (auth, default_version) in [
+            (Auth::None, sdk_default.as_str()),
+            (
+                Auth::Sas {
+                    query: "sv=2021-08-06".into(),
+                },
+                sdk_default.as_str(),
+            ),
+            (
+                Auth::SharedKey {
+                    account_name: "account".into(),
+                    account_key: "a2V5".into(),
+                },
+                "2025-11-05",
+            ),
+        ] {
+            let mut options = BlobContainerClientOptions::default();
+            set_api_version(&mut options, None, &auth);
+            assert_eq!(options.version, default_version);
+
+            set_api_version(&mut options, Some("2021-08-06"), &auth);
+            assert_eq!(options.version, "2021-08-06");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_api_version() {
+        for api_version in ["2021-13-40", "2021-8-6"] {
+            let mut config = test_config(Some("AccountName=mylogstorage"), None);
+            config.api_version = Some(api_version.to_owned());
+
+            let error = config.validate().unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Invalid Azure Blob Storage API version `{api_version}`; expected YYYY-MM-DD"
+                )
+            );
+        }
     }
 
     #[test]
@@ -758,6 +825,7 @@ mod tests {
             metadata: None,
             account_name: None,
             blob_endpoint: None,
+            api_version: None,
             container_name: "my-logs".to_string(),
             blob_prefix: "blob".try_into().unwrap(),
             blob_time_format: None,
@@ -771,7 +839,7 @@ mod tests {
             compression: Compression::gzip_default(),
             batch: BatchConfig::default(),
             request: TowerRequestConfig::default(),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
             tls: None,
             confinement: ConfinementConfig::default(),
         };
@@ -825,6 +893,7 @@ mod tests {
             metadata: None,
             account_name: None,
             blob_endpoint: None,
+            api_version: None,
             container_name: "my-logs".to_string(),
             blob_prefix: "blob".try_into().unwrap(),
             blob_time_format: None,
@@ -838,7 +907,7 @@ mod tests {
             compression: Compression::gzip_default(),
             batch: BatchConfig::default(),
             request: TowerRequestConfig::default(),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
             tls: None,
             confinement: ConfinementConfig::default(),
         };
@@ -937,6 +1006,7 @@ mod tests {
 
 #[derive(Debug, Clone)]
 pub struct AzureBlobRequest {
+    pub finalizers: EventFinalizers,
     pub blob_data: Bytes,
     pub content_encoding: Option<&'static str>,
     pub content_type: &'static str,
@@ -952,7 +1022,7 @@ pub struct AzureBlobRequest {
 
 impl Finalizable for AzureBlobRequest {
     fn take_finalizers(&mut self) -> EventFinalizers {
-        std::mem::take(&mut self.metadata.finalizers)
+        std::mem::take(&mut self.finalizers)
     }
 }
 
@@ -970,7 +1040,6 @@ impl MetaDescriptive for AzureBlobRequest {
 pub struct AzureBlobMetadata {
     pub partition_key: String,
     pub count: usize,
-    pub finalizers: EventFinalizers,
 }
 
 #[derive(Debug, Clone)]
@@ -1019,10 +1088,8 @@ pub enum HealthcheckError {
     Unknown { status: StatusCode },
 }
 
-pub fn build_healthcheck(
-    container_name: String,
-    client: Arc<BlobContainerClient>,
-) -> crate::Result<Healthcheck> {
+/// Builds the container healthcheck.
+pub fn build_healthcheck(container_name: String, client: Arc<BlobContainerClient>) -> Healthcheck {
     let healthcheck = async move {
         let resp: crate::Result<()> = match client.get_properties(None).await {
             Ok(_) => Ok(()),
@@ -1041,7 +1108,7 @@ pub fn build_healthcheck(
         resp
     };
 
-    Ok(healthcheck.boxed())
+    healthcheck.boxed()
 }
 
 /// Reject the deterministic conflict between credentials implied by the
@@ -1051,7 +1118,7 @@ pub fn build_healthcheck(
 /// by `validate` and `build_client`.
 fn validate_auth_conflict(
     parsed_auth: &Auth,
-    auth: &Option<AzureAuthentication>,
+    auth: Option<&AzureAuthentication>,
 ) -> crate::Result<()> {
     match (parsed_auth, auth) {
         (Auth::Sas { .. }, Some(_)) => Err(
@@ -1066,12 +1133,18 @@ fn validate_auth_conflict(
     }
 }
 
+/// Builds the Blob container client.
+///
+/// # Errors
+/// Returns an error for conflicting or invalid authentication, proxy settings,
+/// TLS certificates, or client configuration.
 pub fn build_client(
-    auth: Option<AzureAuthentication>,
-    parsed: ParsedConnectionString,
+    auth: Option<&AzureAuthentication>,
+    parsed: &ParsedConnectionString,
     url: Url,
+    api_version: Option<&str>,
     proxy: &crate::config::ProxyConfig,
-    tls: Option<AzureBlobTlsConfig>,
+    tls: Option<&AzureBlobTlsConfig>,
 ) -> crate::Result<Arc<BlobContainerClient>> {
     // The connection string and container URL were parsed and validated during
     // `validate`; only credential construction remains here.
@@ -1081,11 +1154,13 @@ pub fn build_client(
     // and an explicit `auth` was already rejected during `validate`; re-check
     // here so `build_client` stays safe when called directly (e.g. integration
     // tests).
-    validate_auth_conflict(&parsed.auth(), &auth)?;
+    let connection_auth = parsed.auth();
+    validate_auth_conflict(&connection_auth, auth)?;
 
     // Prepare options; attach Shared Key policy if needed
     let mut options = BlobContainerClientOptions::default();
-    match (parsed.auth(), &auth) {
+    set_api_version(&mut options, api_version, &connection_auth);
+    match (connection_auth, auth) {
         (Auth::None, None) => {
             warn!("No authentication method provided, requests will be anonymous.");
         }
@@ -1101,80 +1176,62 @@ pub fn build_client(
         ) => {
             info!("Using Shared Key authentication.");
 
-            let policy = SharedKeyAuthorizationPolicy::new(
-                account_name,
-                account_key,
-                // Use an Azurite-supported storage service version
-                String::from("2025-11-05"),
-            )
-            .map_err(|e| format!("Failed to create SharedKey policy: {e}"))?;
+            let policy = SharedKeyAuthorizationPolicy::new(account_name, &account_key)
+                .map_err(|e| format!("Failed to create SharedKey policy: {e}"))?;
             options
                 .client_options
                 .per_call_policies
                 .push(Arc::new(policy));
         }
-        (Auth::None, Some(AzureAuthentication::Specific(..))) => {
+        (_, Some(auth @ AzureAuthentication::Specific(..))) => {
             info!("Using Azure Authentication method.");
-            let credential_result: Arc<dyn TokenCredential> =
-                auth.unwrap().credential().map_err(|e| {
-                    Error::with_message(
-                        ErrorKind::Credential,
-                        format!("Failed to configure Azure Authentication: {e}"),
-                    )
-                })?;
+            let credential_result: Arc<dyn TokenCredential> = auth.credential().map_err(|e| {
+                Error::with_message(
+                    ErrorKind::Credential,
+                    format!("Failed to configure Azure Authentication: {e}"),
+                )
+            })?;
             credential = Some(credential_result);
         }
-        (Auth::Sas { .. }, Some(AzureAuthentication::Specific(..))) => {
-            unreachable!("connection string SAS + explicit auth rejected in validate")
-        }
-        (Auth::SharedKey { .. }, Some(AzureAuthentication::Specific(..))) => {
-            unreachable!("connection string Shared Key + explicit auth rejected in validate")
-        }
         #[cfg(test)]
-        (Auth::None, Some(AzureAuthentication::MockCredential)) => {
+        (_, Some(auth @ AzureAuthentication::MockCredential)) => {
             warn!("Using mock token credential authentication.");
-            credential = Some(auth.unwrap().credential().unwrap());
-        }
-        #[cfg(test)]
-        (_, Some(AzureAuthentication::MockCredential)) => {
-            unreachable!("connection string auth + mock credential rejected in validate")
+            credential = Some(auth.credential()?);
         }
     }
 
     // Use reqwest v0.13 since Azure SDK only implements HttpClient for reqwest::Client v0.13
-    let mut reqwest_builder = reqwest_13::ClientBuilder::new();
+    let mut reqwest_builder = reqwest::ClientBuilder::new();
     let bypass_proxy = {
         let host = url.host_str().unwrap_or("");
         let port = url.port();
         proxy.no_proxy.matches(host)
-            || port
-                .map(|p| proxy.no_proxy.matches(&format!("{host}:{p}")))
-                .unwrap_or(false)
+            || port.is_some_and(|p| proxy.no_proxy.matches(&format!("{host}:{p}")))
     };
     if bypass_proxy || !proxy.enabled {
         // Ensure no proxy (and disable any potential system proxy auto-detection)
         reqwest_builder = reqwest_builder.no_proxy();
     } else {
         if let Some(http) = &proxy.http {
-            let p = reqwest_13::Proxy::http(http)
-                .map_err(|e| format!("Invalid HTTP proxy URL: {e}"))?;
+            let p =
+                reqwest::Proxy::http(http).map_err(|e| format!("Invalid HTTP proxy URL: {e}"))?;
             // If credentials are embedded in the proxy URL, reqwest will handle them.
             reqwest_builder = reqwest_builder.proxy(p);
         }
         if let Some(https) = &proxy.https {
-            let p = reqwest_13::Proxy::https(https)
+            let p = reqwest::Proxy::https(https)
                 .map_err(|e| format!("Invalid HTTPS proxy URL: {e}"))?;
             // If credentials are embedded in the proxy URL, reqwest will handle them.
             reqwest_builder = reqwest_builder.proxy(p);
         }
     }
 
-    if let Some(AzureBlobTlsConfig { ca_file }) = &tls
+    if let Some(AzureBlobTlsConfig { ca_file }) = tls
         && let Some(ca_file) = ca_file
     {
         let mut buf = Vec::new();
         File::open(ca_file)?.read_to_end(&mut buf)?;
-        let cert = reqwest_13::Certificate::from_pem(&buf)?;
+        let cert = reqwest::Certificate::from_pem(&buf)?;
 
         warn!("Adding TLS root certificate from {}", ca_file.display());
         reqwest_builder = reqwest_builder.add_root_certificate(cert);
@@ -1188,4 +1245,37 @@ pub fn build_client(
     let client =
         BlobContainerClient::new(url, credential, Some(options)).map_err(|e| format!("{e}"))?;
     Ok(Arc::new(client))
+}
+
+fn set_api_version(
+    options: &mut BlobContainerClientOptions,
+    api_version: Option<&str>,
+    auth: &Auth,
+) {
+    let version = match (api_version, auth) {
+        (Some(version), _) => version,
+        // Preserve the version previously selected by the Shared Key signing policy.
+        (None, Auth::SharedKey { .. }) => "2025-11-05",
+        (None, _) => return,
+    };
+    version.clone_into(&mut options.version);
+}
+
+fn validate_api_version(api_version: Option<&str>) -> crate::Result<()> {
+    if let Some(api_version) = api_version {
+        let bytes = api_version.as_bytes();
+        let is_canonical = bytes.len() == 10
+            && bytes.iter().enumerate().all(|(index, byte)| match index {
+                4 | 7 => *byte == b'-',
+                _ => byte.is_ascii_digit(),
+            });
+
+        if !is_canonical || NaiveDate::parse_from_str(api_version, "%Y-%m-%d").is_err() {
+            return Err(format!(
+                "Invalid Azure Blob Storage API version `{api_version}`; expected YYYY-MM-DD"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }

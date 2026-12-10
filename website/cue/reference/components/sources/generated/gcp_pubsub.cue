@@ -24,23 +24,6 @@ generated: components: sources: gcp_pubsub: configuration: {
 			unit:    "seconds"
 		}
 	}
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	api_key: {
 		description: """
 			An [API key][gcp_api_key].
@@ -59,7 +42,9 @@ generated: components: sources: gcp_pubsub: configuration: {
 	}
 	credentials_path: {
 		description: """
-			Path to a [service account][gcp_service_account_credentials] credentials JSON file.
+			Path to a [service account][gcp_service_account_credentials] or
+			[Workload Identity Federation][gcp_workload_identity_federation] (`external_account`)
+			credentials JSON file.
 
 			Either an API key or a path to a service account credentials JSON file can be specified.
 
@@ -68,7 +53,11 @@ generated: components: sources: gcp_pubsub: configuration: {
 			running on. If this is not on a GCE instance, then you must define it with an API key or service account
 			credentials JSON file.
 
+			Token requests for these credentials do not use the component's `proxy` settings. To send them
+			through a proxy, set the `HTTPS_PROXY` (or `HTTP_PROXY`) environment variable.
+
 			[gcp_service_account_credentials]: https://cloud.google.com/docs/authentication/production#manually
+			[gcp_workload_identity_federation]: https://cloud.google.com/iam/docs/workload-identity-federation
 			"""
 		required: false
 		type: string: {}
@@ -79,13 +68,13 @@ generated: components: sources: gcp_pubsub: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::2c0db0ef1f05c78303bd4391"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
 	}
 	endpoint: {
 		description: "The endpoint from which to pull data."
 		required:    false
 		type: string: {
-			default: "https://pubsub.googleapis.com"
+			default:  "https://pubsub.googleapis.com"
 			examples: ["https://us-central1-pubsub.googleapis.com"]
 		}
 	}

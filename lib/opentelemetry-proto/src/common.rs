@@ -1,14 +1,16 @@
 use bytes::Bytes;
 use ordered_float::NotNan;
 use vector_core::event::metric::{TagValue, TagValueSet};
-use vrl::value::{ObjectMap, Value};
+use vrl::value::{ObjectMap, Value, value::timestamp_to_string};
 
-use super::proto::common::v1::{AnyValue, ArrayValue, KeyValue, any_value::Value as PBValue};
+use super::proto::common::v1::{
+    AnyValue, ArrayValue, KeyValue, KeyValueList, any_value::Value as PBValue,
+};
 
 impl From<PBValue> for Value {
     fn from(av: PBValue) -> Self {
         match av {
-            PBValue::StringValue(v) => Value::Bytes(Bytes::from(v)),
+            PBValue::StringValue(v) => Value::from(v),
             PBValue::BoolValue(v) => Value::Boolean(v),
             PBValue::IntValue(v) => Value::Integer(v),
             PBValue::DoubleValue(v) => NotNan::new(v).map_or(Value::Null, Value::Float),
@@ -21,6 +23,34 @@ impl From<PBValue> for Value {
             ),
             PBValue::KvlistValue(arr) => kv_list_into_value(arr.values),
         }
+    }
+}
+
+/// Inverse of `From<PBValue> for Value`. Strings and valid UTF-8 bytes become `string_value`.
+/// Non-UTF-8 bytes become `bytes_value`. Timestamps and regexes have no OTLP equivalent and
+/// are encoded as strings. `Null` becomes an empty `AnyValue`.
+impl From<Value> for AnyValue {
+    fn from(value: Value) -> Self {
+        let value = match value {
+            Value::Bytes(bytes) => match String::from_utf8(Vec::from(bytes)) {
+                Ok(string) => PBValue::StringValue(string),
+                Err(error) => PBValue::BytesValue(error.into_bytes()),
+            },
+            Value::String(string) => PBValue::StringValue(string.into()),
+            Value::Regex(regex) => PBValue::StringValue(regex.as_str().to_owned()),
+            Value::Integer(int) => PBValue::IntValue(int),
+            Value::Float(float) => PBValue::DoubleValue(float.into_inner()),
+            Value::Boolean(boolean) => PBValue::BoolValue(boolean),
+            Value::Timestamp(timestamp) => PBValue::StringValue(timestamp_to_string(&timestamp)),
+            Value::Object(object) => PBValue::KvlistValue(KeyValueList {
+                values: object_into_kv_list(object),
+            }),
+            Value::Array(array) => PBValue::ArrayValue(ArrayValue {
+                values: array.into_iter().map(Into::into).collect(),
+            }),
+            Value::Null => return Self { value: None },
+        };
+        Self { value: Some(value) }
     }
 }
 
@@ -78,6 +108,18 @@ pub fn kv_list_into_value(arr: Vec<KeyValue>) -> Value {
             })
             .collect::<ObjectMap>(),
     )
+}
+
+/// Inverse of [`kv_list_into_value`].
+#[must_use]
+pub fn object_into_kv_list(object: ObjectMap) -> Vec<KeyValue> {
+    object
+        .into_iter()
+        .map(|(key, value)| KeyValue {
+            key: key.into(),
+            value: Some(value.into()),
+        })
+        .collect()
 }
 
 #[must_use]

@@ -27,17 +27,17 @@ releases: "0.26.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["source: mongodb_metrics"]
 			description: """
 				The `mongodb_metrics` sink now uses 64 bit integers rather than 32 bit integers for
 				all integer metric values to avoid overflow issues.
 				"""
-			pr_numbers: [14628]
+			pr_numbers:   [14628]
 			contributors: ["KernelErr"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				The VRL `parse_key_value` function now allows tabs to be used as the delimiter.
@@ -45,7 +45,7 @@ releases: "0.26.0": {
 			pr_numbers: [14790]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sources: kafka"]
 			description: """
 				The `kafka` source now flushes commits when a rebalance event occurs. This avoids
@@ -55,18 +55,18 @@ releases: "0.26.0": {
 			pr_numbers: [10434]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sinks: aws_s3"]
 			description: """
 				Template support was added for the `aws_s3` `ssekms_key_id` parameter to template
 				this value based an event field.
 				"""
-			pr_numbers: [14639]
+			pr_numbers:   [14639]
 			contributors: ["fluetm"]
 		},
 		{
-			type: "chore"
-			scopes: ["transforms: route"]
+			type:     "chore"
+			scopes:   ["transforms: route"]
 			breaking: true
 			description: """
 				The deprecated `swimlane` alias for the `route` transform was removed.
@@ -78,8 +78,8 @@ releases: "0.26.0": {
 			pr_numbers: [14903]
 		},
 		{
-			type: "chore"
-			scopes: ["transforms: route"]
+			type:     "chore"
+			scopes:   ["transforms: route"]
 			breaking: true
 			description: """
 				The deprecated `check_fields` condition type was removed.
@@ -91,7 +91,7 @@ releases: "0.26.0": {
 			pr_numbers: [14903]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				Vector's internal telemetry for bytes processed by components was updated to be an
@@ -108,7 +108,7 @@ releases: "0.26.0": {
 			pr_numbers: [14139]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["transforms: tag_cardinality_limit"]
 			description: """
 				A fix for the `tag_cardinality_limit` transform removes a case where it would
@@ -118,7 +118,7 @@ releases: "0.26.0": {
 			pr_numbers: [14889]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["config"]
 			description: """
 				Vector now validates field paths specified in configuration (for example in
@@ -128,7 +128,7 @@ releases: "0.26.0": {
 			pr_numbers: [14887]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["file"]
 			description: """
 				The `file` source now fails to start if `include` option is not specified. The
@@ -138,7 +138,7 @@ releases: "0.26.0": {
 			pr_numbers: [14956]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sinks: elasticsearch"]
 			description: """
 				The `elasticsearch` sink now supports an
@@ -150,22 +150,22 @@ releases: "0.26.0": {
 				It can be set to `auto` to attempt to automatically determine the Elasticsearch
 				version by querying the Elasticsearch version endpoint.
 				"""
-			pr_numbers: [14918, 15082]
+			pr_numbers:   [14918, 15082]
 			contributors: ["ktff"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl: stdlib", "vrl"]
 			description: """
 				A new [`decode_mime_q`](/docs/reference/vrl/functions/#decode_mime_q) function was
 				added to VRL to decode data in
 				[`encoded-word`](https://datatracker.ietf.org/doc/html/rfc2047#section-2) format.
 				"""
-			pr_numbers: [14813]
+			pr_numbers:   [14813]
 			contributors: ["ktff"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				The performance of VRL programs that use regular expression matching was improved.
@@ -173,45 +173,45 @@ releases: "0.26.0": {
 			pr_numbers: [15079]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["file"]
 			description: """
 				The `file` source no longer repeats source lines across restarts when line
 				aggregation is being used.
 				"""
-			pr_numbers: [14858]
+			pr_numbers:   [14858]
 			contributors: ["jches"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl: stdlib", "vrl"]
 			description: """
 				The `parse_cef` VRL function now correctly handles UTF-8 escape characters.
 				"""
-			pr_numbers: [15092]
+			pr_numbers:   [15092]
 			contributors: ["ktff"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector now outputs an error message when starting with an invalid thread count (0)
 				rather than just exiting silently.
 				"""
-			pr_numbers: [15111]
+			pr_numbers:   [15111]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sinks: blackhole"]
 			description: """
 				The `blackhole` sink now emits the `component_sent_bytes_total` metric.
 				"""
-			pr_numbers: [15109]
+			pr_numbers:   [15109]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sinks: splunk_hec"]
 			description: """
 				The `splunk_hec_logs` sink has a new
@@ -222,13 +222,13 @@ releases: "0.26.0": {
 			pr_numbers: [15261]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sources: aws_s3"]
 			description: """
 				The `aws_s3` source now correctly ignores `s3:TestEvent` messages. This was meant to
 				be included in v0.25.0 but there was an issue in the deserialization implementation.
 				"""
-			pr_numbers: [15331]
+			pr_numbers:   [15331]
 			contributors: ["nrhtr"]
 		},
 	]
@@ -327,8 +327,17 @@ releases: "0.26.0": {
 		{sha: "81a002df76dd34edf4425acfa195cf413d1047c5", date: "2022-10-27 07:00:40 UTC", description: "Introduce 'regression detection' flow", pr_number: 14935, scopes: ["ci"], type: "feat", breaking_change: false, author: "Brian L. Troutwine", files_count: 83, insertions_count: 10574, deletions_count: 0},
 		{sha: "82806d2a2c689512875e8703f2a47adf289d5d28", date: "2022-10-27 06:36:15 UTC", description: "require the `include` config option since it is actually required for the source to function", pr_number: 14956, scopes: ["file source"], type: "fix", breaking_change: false, author: "neuronull", files_count: 2, insertions_count: 54, deletions_count: 12},
 		{sha: "8f6f0e7ad3cdbaee79d43c8504c9b8c5096e8635", date: "2022-10-28 03:16:54 UTC", description: "RFC for enhanced metric tags storage", pr_number: 14838, scopes: ["core"], type: "chore", breaking_change: false, author: "Bruce Guenter", files_count: 1, insertions_count: 368, deletions_count: 0},
-		{sha: "0b838602fbe0bb40cdd03f08695b9d50569e9fc0", date: "2022-10-28 07:03:02 UTC"
-			description: "Small cleanup on existing log namespace feature", pr_number: 14979, scopes: ["http_client source"], type: "chore", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 2, deletions_count: 7
+		{sha:              "0b838602fbe0bb40cdd03f08695b9d50569e9fc0"
+			date:             "2022-10-28 07:03:02 UTC"
+			description:      "Small cleanup on existing log namespace feature"
+			pr_number:        14979
+			scopes:           ["http_client source"]
+			type:             "chore"
+			breaking_change:  false
+			author:           "Spencer Gilbert"
+			files_count:      1
+			insertions_count: 2
+			deletions_count:  7
 		},
 		{sha: "5979dd4f752185849fb47d4075867e04edb5ae3b", date: "2022-10-29 01:06:40 UTC", description: "Add clarifying note to `tag_cardinality_limit` transform. ", pr_number: 14970, scopes: ["external docs"], type: "chore", breaking_change: false, author: "neuronull", files_count: 1, insertions_count: 6, deletions_count: 0},
 		{sha: "e46d861967fdd465cc84fa248c4a874ab3bf87d9", date: "2022-10-29 03:48:46 UTC", description: "Fix file source defaults", pr_number: 15002, scopes: ["file source"], type: "fix", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 41, deletions_count: 19},

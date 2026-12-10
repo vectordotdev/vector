@@ -8,19 +8,22 @@ generated: components: transforms: exclusive_route: configuration: routes: {
 		"""
 	required: true
 	type: array: items: type: object: {
-		examples: [{
-			condition: {
-				source: "exists(.foo) && exists(.bar)"
-				type:   "vrl"
-			}
-			name: "foo-and-bar-exist"
-		}, {
-			condition: {
-				source: "exists(.foo)"
-				type:   "vrl"
-			}
-			name: "only-foo-exists"
-		}]
+		examples: [
+			{
+				condition: {
+					source: "exists(.foo) && exists(.bar)"
+					type:   "vrl"
+				}
+				name: "foo-and-bar-exist"
+			},
+			{
+				condition: {
+					source: "exists(.foo)"
+					type:   "vrl"
+				}
+				name: "only-foo-exists"
+			},
+		]
 		options: {
 			condition: {
 				description: "Each condition represents a filter which is applied to each event."

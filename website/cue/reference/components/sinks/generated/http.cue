@@ -118,8 +118,8 @@ generated: components: sinks: http: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: ""
-			examples: ["{\"data\":"]
+			default:  ""
+			examples: [#"{"data":"#]
 		}
 	}
 	payload_suffix: {
@@ -168,7 +168,7 @@ generated: components: sinks: http: configuration: {
 		required: true
 		type: string: {
 			examples: ["https://10.22.212.22:9000/endpoint"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 }

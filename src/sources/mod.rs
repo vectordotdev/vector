@@ -27,6 +27,8 @@ pub mod eventstoredb_metrics;
 pub mod exec;
 #[cfg(feature = "sources-file")]
 pub mod file;
+#[cfg(all(unix, feature = "sources-file_descriptor"))]
+pub mod file_descriptor;
 #[cfg(any(
     feature = "sources-stdin",
     all(unix, feature = "sources-file_descriptor")
@@ -88,6 +90,8 @@ pub mod splunk_hec;
 pub mod static_metrics;
 #[cfg(feature = "sources-statsd")]
 pub mod statsd;
+#[cfg(feature = "sources-stdin")]
+pub mod stdin;
 #[cfg(feature = "sources-syslog")]
 pub mod syslog;
 #[cfg(feature = "sources-vector")]
@@ -99,7 +103,7 @@ pub mod windows_event_log;
 
 pub mod util;
 
-pub use vector_lib::source::Source;
+pub use vector_lib::source::{Source, SourceError, opaque_source, source_with_error};
 
 #[allow(dead_code)] // Easier than listing out all the features that use this
 /// Common build errors

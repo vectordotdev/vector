@@ -13,7 +13,7 @@ releases: "0.27.1": {
 		"""
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["internal_metrics", "observability"]
 			description: """
 				Vector again correctly tags the `component_events_in_total` and
@@ -24,7 +24,7 @@ releases: "0.27.1": {
 			pr_numbers: [16416, 16439]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector again allows for nested paths to be used in `log_schema` configuration. There
@@ -33,7 +33,7 @@ releases: "0.27.1": {
 			pr_numbers: [16410]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["security"]
 			description: """
 				Vector's OpenSSL dependency was upgraded to `1.1.1t` to resolve
