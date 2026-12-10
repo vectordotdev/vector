@@ -9,7 +9,8 @@ releases: "0.61.0": {
 		- [1 breaking change](/releases/0.61.0/#breaking-changes)
 		- [3 security changes](/releases/0.61.0/#security-changes)
 		- [2 new features](/releases/0.61.0/#new-features)
-		- [6 enhancements](/releases/0.61.0/#enhancements)
+		- [3 enhancements](/releases/0.61.0/#enhancements)
+		- [3 performance improvements](/releases/0.61.0/#performance-improvements)
 		- [11 bug fixes](/releases/0.61.0/#bug-fixes)
 
 		Upgrading to 0.61? Read the [upgrade guide](/releases/0.61.0/#upgrade-guide).
@@ -26,7 +27,7 @@ releases: "0.61.0": {
 				options and delivery behavior. The new sink selects an OpenSearch-compatible bulk
 				API version by default, so an explicit `api_version: v7` is not needed.
 				"""#
-			pr_numbers: [26722]
+			pr_numbers:   [26722]
 			contributors: ["pront"]
 		},
 		{
@@ -34,7 +35,7 @@ releases: "0.61.0": {
 			description: #"""
 				The `aws_ecs_metrics` source now uses the correct values for `ECS_CONTAINER_METADATA_URI_V4` and `ECS_CONTAINER_METADATA_URI` to resolve the metadata endpoint, ensuring metadata v4 endpoints are targeted properly.
 				"""#
-			pr_numbers: [26729]
+			pr_numbers:   [26729]
 			contributors: ["Captain1653"]
 		},
 		{
@@ -42,7 +43,7 @@ releases: "0.61.0": {
 			description: #"""
 				The `datadog_agent` source now accepts the v3 series metrics intake format used by default by Datadog Agent 7.81.0 and newer.
 				"""#
-			pr_numbers: [26264]
+			pr_numbers:   [26264]
 			contributors: ["arfa79"]
 		},
 		{
@@ -50,7 +51,7 @@ releases: "0.61.0": {
 			description: #"""
 				Fixed `vdev check docs` reporting unrelated dirty working tree files after running `cue fmt`. The check now snapshots CUE files before and after formatting so only files actually modified by the formatter are reported.
 				"""#
-			pr_numbers: [26725]
+			pr_numbers:   [26725]
 			contributors: ["patrickswedish"]
 		},
 		{
@@ -58,7 +59,7 @@ releases: "0.61.0": {
 			description: #"""
 				The VRL playground loads faster and keeps controls disabled until ready.
 				"""#
-			pr_numbers: [26813]
+			pr_numbers:   [26813]
 			contributors: ["pront"]
 		},
 		{
@@ -69,7 +70,7 @@ releases: "0.61.0": {
 				level and `component_errors_total` is incremented with `error_code="decoder_frame_too_long"`.
 				Previously these drops were only logged as a warning. Dropping behavior is otherwise unchanged.
 				"""#
-			pr_numbers: [26746]
+			pr_numbers:   [26746]
 			contributors: ["taylorchandleryoung"]
 		},
 		{
@@ -77,7 +78,7 @@ releases: "0.61.0": {
 			description: #"""
 				The `databricks_zerobus` sink now verifies server certificates and hostnames for OAuth and Unity Catalog schema requests. Previously, these requests disabled TLS verification, which could expose OAuth credentials and schema responses to a network attacker.
 				"""#
-			pr_numbers: [26925]
+			pr_numbers:   [26925]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -89,7 +90,7 @@ releases: "0.61.0": {
 				- `replacement_unreferenced`: A changed sink no longer uses its previous disk buffer. If the reload succeeds, the new sink will not read any data left in the old buffer.
 				- `unreferenced`: A disk buffer in the data directory is not used by the current configuration. It may still be draining through a detached sink instance. If not, any data it holds is not being processed.
 				"""#
-			pr_numbers: [26050]
+			pr_numbers:   [26050]
 			contributors: ["Jansen-w"]
 		},
 		{
@@ -97,7 +98,7 @@ releases: "0.61.0": {
 			description: #"""
 				The `distroless-libc` Docker image now uses `gcr.io/distroless/cc-debian13` as its base instead of `cc-debian12`. The Debian 12 CA bundle still trusts the `emSign ECC Root CA - G3` and `AAA Certificate Services` roots that the eMudhra intermediate certificate compromise affects (CVE-2026-111943). The Debian 13 bundle removes them.
 				"""#
-			pr_numbers: [26911]
+			pr_numbers:   [26911]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -107,7 +108,7 @@ releases: "0.61.0": {
 				resets a streaming pull. Since Vector 0.35.0 it logged an error and waited `retry_delay_secs`.
 				It also trusts every certificate in `tls.ca_file`, not only the last one.
 				"""#
-			pr_numbers: [26770]
+			pr_numbers:   [26770]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -116,7 +117,7 @@ releases: "0.61.0": {
 				The `gcp_pubsub` source no longer delays Vector shutdown when the shutdown starts while the source
 				connects, waits to retry, or holds an open stream with acknowledgements enabled.
 				"""#
-			pr_numbers: [26815]
+			pr_numbers:   [26815]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -125,7 +126,7 @@ releases: "0.61.0": {
 				The `gcp_pubsub` source now honors `tls.verify_certificate`, `tls.verify_hostname`,
 				`tls.server_name`, and `tls.alpn_protocols`. It also uses the configured proxy.
 				"""#
-			pr_numbers: [26808]
+			pr_numbers:   [26808]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -134,7 +135,7 @@ releases: "0.61.0": {
 				The `gcp_pubsub` source and HTTPS connections from `vector top` and `vector tap`
 				now use the same system certificate authorities as other Vector components.
 				"""#
-			pr_numbers: [26808]
+			pr_numbers:   [26808]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -144,7 +145,7 @@ releases: "0.61.0": {
 				gRPC status `UNIMPLEMENTED` instead of HTTP 404. These requests no longer log an error or
 				increment `component_errors_total`.
 				"""#
-			pr_numbers: [26770]
+			pr_numbers:   [26770]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -154,24 +155,24 @@ releases: "0.61.0": {
 				
 				Before it stops, the sink sends its queued messages and completes pending QoS exchanges. A configuration reload that waits for the sink, for example because the replacement reuses its buffer, also waits for this step. If the connection fails during this step, the sink stops without a reconnect and the reload continues.
 				"""#
-			pr_numbers: [26793]
+			pr_numbers:   [26793]
 			contributors: ["thomasqueirozb"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Avoid storing a copy of the default schema definition on every event when the shared default applies, reducing allocation and reference-count overhead when creating events.
 				"""#
-			pr_numbers: [26744]
+			pr_numbers:   [26744]
 			contributors: ["bruceg"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Optimized the log event estimated size cache to eliminate locked operations on
 				its value while building events, improving ingestion performance.
 				"""#
-			pr_numbers: [26713]
+			pr_numbers:   [26713]
 			contributors: ["bruceg"]
 		},
 		{
@@ -179,7 +180,7 @@ releases: "0.61.0": {
 			description: #"""
 				Fixed a race in the `redis` source with `data_type: list` that could lose a list entry during graceful shutdown. The source now waits up to five seconds for an in-flight pop to finish and forwards any returned entry before stopping. Blocking pops time out after one second on an empty list, keeping shutdown responsive when Redis is healthy.
 				"""#
-			pr_numbers: [26691]
+			pr_numbers:   [26691]
 			contributors: ["dsavov"]
 		},
 		{
@@ -191,7 +192,7 @@ releases: "0.61.0": {
 				Scheme-less endpoints that connect to plaintext sources now fail TLS handshakes.
 				Use explicit `http://` endpoints or enable TLS on the receiving source.
 				"""#
-			pr_numbers: [26699]
+			pr_numbers:   [26699]
 			contributors: ["JinchengCao"]
 		},
 		{
@@ -200,7 +201,7 @@ releases: "0.61.0": {
 				The `vector` sink now sends configured credentials to HTTP forward proxies and applies
 				`tls.server_name` to TLS connections through CONNECT proxies.
 				"""#
-			pr_numbers: [26770]
+			pr_numbers:   [26770]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -209,7 +210,7 @@ releases: "0.61.0": {
 				Fixed a startup race in `vector top` on Unix. Depending on thread timing, it could exit with
 				`The cursor position could not be read within a normal duration` before drawing the dashboard.
 				"""#
-			pr_numbers: [26817]
+			pr_numbers:   [26817]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -217,15 +218,15 @@ releases: "0.61.0": {
 			description: #"""
 				Updated the bundled Mozilla root certificate store to remove the `emSign ECC Root CA - G3` root following the eMudhra intermediate certificate compromise, along with other roots Mozilla has since distrusted. TLS connections to servers whose chains end at a removed root now fail validation.
 				"""#
-			pr_numbers: [26748]
+			pr_numbers:   [26748]
 			contributors: ["thomasqueirozb"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Configuration reloads on Windows no longer wait an extra 200 milliseconds after the changed components stop.
 				"""#
-			pr_numbers: [26832]
+			pr_numbers:   [26832]
 			contributors: ["thomasqueirozb"]
 		},
 	]
@@ -250,9 +251,13 @@ releases: "0.61.0": {
 		- `http_request` now uses the platform certificate verifier for HTTPS connections.
 		
 		*Thanks to [pront](https://github.com/pront) for contributing PR [#2026](https://github.com/vectordotdev/vrl/pull/2026)!*
+
 		- Accept `critical` keyword in `to_syslog_severity` in addition to `crit`.
 		
 		*Thanks to [slopggobblercobbler81](https://github.com/slopggobblercobbler81) for contributing PR [#2010](https://github.com/vectordotdev/vrl/pull/2010)!*
+
+		#### Performance Improvements
+
 		- VRL programs that assign objects or arrays now run faster and allocate less: an assignment whose value
 		isn't used (for example, any statement that isn't the last expression of a block) no longer makes a deep
 		copy of the assigned value.

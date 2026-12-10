@@ -10,7 +10,7 @@ generated: components: sinks: gcp_chronicle_unstructured: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	api_key: {
 		description: """
@@ -121,8 +121,8 @@ generated: components: sinks: gcp_chronicle_unstructured: configuration: {
 
 			Exactly one of `endpoint` or `region` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoint", "region"]
+		required:              false
+		required_one_of:       ["endpoint", "region"]
 		required_one_of_group: "region_or_endpoint"
 		type: string: examples: ["http://127.0.0.1:8080", "http://example.com:12345"]
 	}
@@ -158,7 +158,7 @@ generated: components: sinks: gcp_chronicle_unstructured: configuration: {
 		required: true
 		type: string: {
 			examples: ["WINDOWS_DNS", "{{ log_type }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	namespace: {
@@ -166,7 +166,7 @@ generated: components: sinks: gcp_chronicle_unstructured: configuration: {
 		required:    false
 		type: string: {
 			examples: ["production", "production-{{ namespace }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	region: {
@@ -175,8 +175,8 @@ generated: components: sinks: gcp_chronicle_unstructured: configuration: {
 
 			Exactly one of `endpoint` or `region` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoint", "region"]
+		required:              false
+		required_one_of:       ["endpoint", "region"]
 		required_one_of_group: "region_or_endpoint"
 		type: string: enum: {
 			asia:      "APAC region (this is the same as the Singapore region endpoint retained for backwards compatibility)"

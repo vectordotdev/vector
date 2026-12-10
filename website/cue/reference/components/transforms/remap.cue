@@ -29,7 +29,7 @@ components: transforms: "remap": {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.remap.configuration
@@ -73,7 +73,7 @@ components: transforms: "remap": {
 	how_it_works: {
 		remap_language: {
 			title: "Vector Remap Language"
-			body:  #"""
+			body: #"""
 				The Vector Remap Language (VRL) is a restrictive, fast, and safe language we
 				designed specifically for mapping observability data. It avoids the need to
 				chain together many fundamental Vector transforms to accomplish rudimentary
@@ -88,7 +88,7 @@ components: transforms: "remap": {
 		}
 		event_data_model: {
 			title: "Event Data Model"
-			body:  """
+			body: """
 				You can use the remap transform to handle all event types (log, metric, trace).
 				The `remap` transform cannot convert from one event type to another, the input type must match the output type.
 				For example, a log event can only be remap-ed and outputted as a log event and cannot be converted to a metric.
@@ -176,7 +176,7 @@ components: transforms: "remap": {
 		}
 		lazy_event_mutation: {
 			title: "Lazy Event Mutation"
-			body:  #"""
+			body: #"""
 				When you make changes to an event through VRL's path assignment syntax, the change
 				isn't immediately applied to the actual event. If the program fails to run to
 				completion, any changes made until that point are dropped and the event is kept in

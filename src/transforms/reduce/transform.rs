@@ -54,7 +54,7 @@ fn is_covered_by_strategy(
 ) -> bool {
     let mut current = OwnedTargetPath::event_root();
     for component in &path.path.segments {
-        current = current.with_field_appended(&component.to_string());
+        current.path.push_segment(component.clone());
         if strategies.contains_key(&current) {
             return true;
         }
@@ -110,21 +110,9 @@ impl ReduceState {
                     continue;
                 }
 
-                let maybe_strategy = strategies.get(&parsed_path);
                 match self.fields.entry(parsed_path) {
                     Entry::Vacant(entry) => {
-                        if let Some(strategy) = maybe_strategy {
-                            match get_value_merger(value.clone(), strategy) {
-                                Ok(m) => {
-                                    entry.insert(m);
-                                }
-                                Err(error) => {
-                                    warn!(message = "Failed to merge value.", %error);
-                                }
-                            }
-                        } else {
-                            entry.insert(value.clone().into());
-                        }
+                        entry.insert(value.clone().into());
                     }
                     Entry::Occupied(mut entry) => {
                         if let Err(error) = entry.get_mut().add(value.clone()) {
@@ -1220,6 +1208,19 @@ mod test {
             error.to_string(),
             "Merge strategies with indexes are currently not supported. Path: `nested.msg[0]`"
         );
+    }
+
+    #[test]
+    fn quoted_field_strategy_applies_once() {
+        let path = parse_target_path("\"a-b\"").unwrap();
+        let strategies = IndexMap::from([(path.clone(), MergeStrategy::Sum)]);
+        let mut state = ReduceState::new();
+        for value in [1, 2] {
+            let mut event = LogEvent::default();
+            event.insert(&path, value);
+            state.add_event(&event, &strategies);
+        }
+        assert_eq!(state.flush().get(&path), Some(&Value::from(3)));
     }
 
     #[tokio::test]

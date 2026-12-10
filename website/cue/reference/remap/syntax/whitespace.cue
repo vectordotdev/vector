@@ -1,7 +1,7 @@
 package metadata
 
 remap: syntax: whitespace: {
-	title:       "Whitespace"
+	title: "Whitespace"
 	description: """
 		Whitespace is any non-empty string as defined by the [Unicode `White_Space` property](\(urls.unicode_whitespace)).
 
