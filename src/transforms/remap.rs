@@ -547,11 +547,9 @@ where
                 }
             },
             Event::Metric(metric) => {
-                // The tags leave out the message, because error messages have too many distinct
-                // values, so `%remap.dropped` has the whole object. It isn't `%vector.dropped` as
-                // for logs: `metric_to_log` keeps the metadata, and `%vector` marks a log as using
-                // the Vector namespace. It's skipped if `%` or `%remap` isn't an object, because
-                // inserting would replace it.
+                // The message has high cardinality, so it goes in `%remap.dropped`, not a tag. Logs
+                // use `%vector`, but `metric_to_log` keeps the metadata, and `%vector` marks the
+                // Vector namespace. Skip a non-object `%` or `%remap`, since `insert` replaces it.
                 let metadata = metric.metadata_mut().value_mut();
                 if metadata.is_object() && metadata.get(path!("remap")).is_none_or(Value::is_object)
                 {
@@ -737,6 +735,8 @@ mod tests {
     use vrl::{event_path, objectmap, value::kind::Collection};
 
     use super::*;
+    #[cfg(feature = "transforms-metric_to_log")]
+    use crate::transforms::metric_to_log::MetricToLog;
     use crate::{
         config::{ConfigBuilder, build_unit_tests},
         event::{
@@ -1858,9 +1858,7 @@ mod tests {
 
     #[cfg(feature = "transforms-metric_to_log")]
     #[test]
-    fn dropped_metric_keeps_its_log_namespace_in_metric_to_log() {
-        use crate::transforms::metric_to_log::MetricToLog;
-
+    fn metric_to_log_preserves_namespace_and_dropped_metadata() {
         // `metric_to_log` keeps the metric's metadata, and `%vector` marks a log as using the
         // Vector namespace, so the error must neither change the namespace nor get lost.
         let dropped = dropped_metric(gauge_with_region()).into_metric();
@@ -1875,7 +1873,7 @@ mod tests {
             .expect("the metric should convert to a log");
             assert_eq!(log.namespace(), namespace);
             assert_eq!(
-                log.get((PathPrefix::Metadata, path!("remap", "dropped", "reason"))),
+                log.get(metadata_path!("remap", "dropped", "reason")),
                 Some(&Value::from("error")),
                 "{namespace:?}"
             );
