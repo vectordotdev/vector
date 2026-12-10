@@ -464,21 +464,266 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{
+        future::{Ready, ready},
+        io,
+        time::Duration,
+    };
 
     use bytes::Bytes;
+    use futures::{StreamExt as _, stream, stream::BoxStream};
+    use stream_cancel::{StreamExt as _, Trigger, Tripwire};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWrite, DuplexStream, duplex},
+        sync::mpsc,
+        time::timeout,
+    };
+    use tokio_stream::wrappers::ReceiverStream;
+    use tokio_test::io::Builder;
     use vector_lib::{
-        event::{BatchNotifier, BatchStatus, EventFinalizer},
+        event::{BatchNotifier, BatchStatus, EventArray, EventFinalizer, LogEvent, MetricValue},
         finalization::EventFinalizers,
         json_size::JsonSize,
+        metrics::Controller,
     };
 
     use super::{
-        MAX_PENDING_BYTES, MAX_PENDING_ITEMS, PendingBatch, add_full_jitter,
-        is_peer_shutdown_error, peer_shutdown_io_error,
+        BytesSink, MAX_PENDING_BYTES, MAX_PENDING_ITEMS, PendingBatch, ShutdownCheck, SocketMode,
+        add_full_jitter, is_peer_shutdown_error, peer_shutdown_io_error, run_stream_sink,
     };
-    use crate::{common::backoff::ExponentialBackoff, sinks::util::EncodedEvent};
-    use std::time::Duration;
+    use crate::{
+        common::backoff::ExponentialBackoff,
+        event::{Event, Finalizable as _},
+        internal_events::SocketStreamSendError,
+        sinks::{
+            VectorSink,
+            util::{EncodedEvent, StreamSink},
+        },
+        test_util::trace_init,
+    };
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    // The retry uses a different transport from the one that fails the first write.
+    type TestWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+    fn connection(writer: impl AsyncWrite + Send + Unpin + 'static) -> BytesSink<TestWriter> {
+        BytesSink::new(Box::new(writer), |_| ShutdownCheck::Alive, SocketMode::Tcp)
+    }
+
+    fn reset_connection() -> BytesSink<TestWriter> {
+        // Accept a byte first so a successful retry must replay the whole record.
+        connection(
+            Builder::new()
+                .write(b"r")
+                .write_error(io::ErrorKind::ConnectionReset.into())
+                .build(),
+        )
+    }
+
+    fn retry_connections(
+        retry_writer: impl AsyncWrite + Send + Unpin + 'static,
+    ) -> impl FnMut() -> Ready<BytesSink<TestWriter>> {
+        let mut connections = [reset_connection(), connection(retry_writer)].into_iter();
+        move || ready(connections.next().expect("unexpected extra connection"))
+    }
+
+    fn record(finalizers: EventFinalizers) -> EncodedEvent<Bytes> {
+        EncodedEvent {
+            item: Bytes::from_static(b"record\n"),
+            finalizers,
+            byte_size: 7,
+            json_byte_size: JsonSize::new(11),
+        }
+    }
+
+    fn report_reset(error: &io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        vector_lib::internal_event::emit(SocketStreamSendError {
+            mode: SocketMode::Tcp,
+            error,
+        });
+    }
+
+    async fn detach_after_retry_starts(peer: &mut DuplexStream, trigger: Trigger) {
+        // The retry can write at most two bytes of the record: one initially and one
+        // after this read. Keep the peer alive so the remaining bytes stay blocked.
+        let mut byte = [0];
+        peer.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"r");
+        trigger.cancel();
+    }
+
+    fn counter_value(name: &str) -> f64 {
+        Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .iter()
+            .filter(|metric| metric.name() == name)
+            .filter_map(|metric| match metric.value() {
+                MetricValue::Counter { value } => Some(*value),
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_input_ends_counts_delivery_once() {
+        trace_init();
+        Controller::get().unwrap().reset();
+
+        let (batch, mut status) = BatchNotifier::new_with_receiver();
+        let (sender, input) = mpsc::channel(2);
+        for data in [b"record\n", b"second\n"] {
+            sender
+                .try_send(EncodedEvent {
+                    item: Bytes::from_static(data),
+                    ..record(EventFinalizers::new(EventFinalizer::new(batch.clone())))
+                })
+                .unwrap();
+        }
+        drop(batch);
+
+        let mut sender = Some(sender);
+        let retry_writer = Builder::new().write(b"record\nsecond\n").build();
+        timeout(
+            TEST_TIMEOUT,
+            run_stream_sink(
+                ReceiverStream::new(input),
+                None,
+                retry_connections(retry_writer),
+                |error| {
+                    report_reset(error);
+                    assert!(matches!(
+                        status.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
+                    drop(sender.take().expect("expected a single failed write"));
+                },
+            ),
+        )
+        .await
+        .expect("normal EOF must allow retry to finish");
+
+        assert_eq!(status.try_recv(), Ok(BatchStatus::Delivered));
+        assert!((counter_value("component_errors_total") - 1.0).abs() < f64::EPSILON);
+        assert!(counter_value("component_discarded_events_total").abs() < f64::EPSILON);
+        assert!((counter_value("component_sent_events_total") - 2.0).abs() < f64::EPSILON);
+        assert!((counter_value("component_sent_event_bytes_total") - 22.0).abs() < f64::EPSILON);
+        assert!((counter_value("component_sent_bytes_total") - 14.0).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detaching_interrupts_a_stalled_retry() {
+        let (batch, mut status) = BatchNotifier::new_with_receiver();
+        let event = record(EventFinalizers::new(EventFinalizer::new(batch)));
+        let (trigger, detach) = Tripwire::new();
+        let input = stream::iter([event])
+            .chain(stream::pending())
+            .take_until_if(detach.clone());
+        let (writer, mut peer) = duplex(1);
+
+        timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                run_stream_sink(input, Some(detach), retry_connections(writer), report_reset),
+                detach_after_retry_starts(&mut peer, trigger),
+            );
+        })
+        .await
+        .expect("detachment must interrupt the blocked retry write");
+        assert_eq!(status.try_recv(), Ok(BatchStatus::Errored));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detaching_during_backoff_leaves_the_input_backlog_unread() {
+        let (batch, mut status) = BatchNotifier::new_with_receiver();
+        let events = (0..MAX_PENDING_ITEMS)
+            .map(|_| record(EventFinalizers::new(EventFinalizer::new(batch.clone()))))
+            .collect::<Vec<_>>();
+        drop(batch);
+        let (trigger, detach) = Tripwire::new();
+        let input = stream::iter(events)
+            .chain(stream::poll_fn(|_| {
+                panic!("the old sink polled the backlog")
+            }))
+            .take_until_if(detach.clone());
+        let mut first = Some(reset_connection());
+        let mut trigger = Some(trigger);
+
+        timeout(
+            TEST_TIMEOUT,
+            run_stream_sink(
+                input,
+                Some(detach),
+                || ready(first.take().expect("detachment must prevent a reconnect")),
+                |error| {
+                    report_reset(error);
+                    trigger.take().unwrap().cancel();
+                },
+            ),
+        )
+        .await
+        .expect("detachment must interrupt retry backoff");
+        assert_eq!(status.try_recv(), Ok(BatchStatus::Errored));
+    }
+
+    struct TestStreamSink {
+        writer: DuplexStream,
+        detach: Tripwire,
+    }
+
+    #[async_trait::async_trait]
+    impl StreamSink<Event> for TestStreamSink {
+        async fn run(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
+            run_stream_sink(
+                input.map(|mut event| record(event.take_finalizers())),
+                Some(self.detach),
+                retry_connections(self.writer),
+                report_reset,
+            )
+            .await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detaching_errors_the_unsent_rest_of_an_event_array() {
+        trace_init();
+        Controller::get().unwrap().reset();
+
+        let (queued_batch, mut queued_status) = BatchNotifier::new_with_receiver();
+        let (suffix_batch, mut suffix_status) = BatchNotifier::new_with_receiver();
+        let mut logs = (0..MAX_PENDING_ITEMS)
+            .map(|_| LogEvent::from_str_legacy("queued").with_batch_notifier(&queued_batch))
+            .collect::<Vec<_>>();
+        // The array adapter still owns this event when the retry queue reaches its cap.
+        logs.push(LogEvent::from_str_legacy("suffix").with_batch_notifier(&suffix_batch));
+        drop((queued_batch, suffix_batch));
+
+        let (trigger, detach) = Tripwire::new();
+        let input = stream::iter([EventArray::Logs(logs)])
+            .chain(stream::pending())
+            .take_until_if(detach.clone());
+        let (writer, mut peer) = duplex(1);
+        let sink = VectorSink::from_event_streamsink(TestStreamSink { writer, detach });
+
+        timeout(TEST_TIMEOUT, async {
+            let (result, ()) = tokio::join!(
+                sink.run(input),
+                detach_after_retry_starts(&mut peer, trigger),
+            );
+            result.unwrap();
+        })
+        .await
+        .expect("detachment must release the queued events and the array suffix");
+        assert_eq!(queued_status.try_recv(), Ok(BatchStatus::Errored));
+        assert_eq!(suffix_status.try_recv(), Ok(BatchStatus::Errored));
+        let expected_discarded = f64::from(u32::try_from(MAX_PENDING_ITEMS + 1).unwrap());
+        assert!(
+            (counter_value("component_discarded_events_total") - expected_discarded).abs()
+                < f64::EPSILON
+        );
+    }
 
     fn encoded(len: usize) -> EncodedEvent<Bytes> {
         EncodedEvent {
