@@ -550,11 +550,13 @@ where
                 // The tags leave out the message, because error messages have too many distinct
                 // values, so `%remap.dropped` has the whole object. It isn't `%vector.dropped` as
                 // for logs: `metric_to_log` keeps the metadata, and `%vector` marks a log as using
-                // the Vector namespace.
-                metric
-                    .metadata_mut()
-                    .value_mut()
-                    .insert(path!("remap", "dropped"), self.dropped_data(reason, error));
+                // the Vector namespace. It's skipped if `%` or `%remap` isn't an object, because
+                // inserting would replace it.
+                let metadata = metric.metadata_mut().value_mut();
+                if metadata.is_object() && metadata.get(path!("remap")).is_none_or(Value::is_object)
+                {
+                    metadata.insert(path!("remap", "dropped"), self.dropped_data(reason, error));
+                }
                 if let Some(metadata_key) = log_schema().metadata_key() {
                     metric.replace_tag(format!("{metadata_key}.dropped.reason"), reason.into());
                     metric.replace_tag(
@@ -1772,8 +1774,8 @@ mod tests {
         );
     }
 
-    /// Sends `gauge_with_region()` through a failing program and returns what reaches `dropped`.
-    fn dropped_gauge() -> Event {
+    /// Sends `metric` through a failing program and returns what reaches `dropped`.
+    fn dropped_metric(metric: Event) -> Event {
         let edit = remap(RemapConfig {
             source: Some(".tags.code = string!(.tags.missing)".to_owned()),
             drop_on_error: true,
@@ -1782,8 +1784,28 @@ mod tests {
         })
         .unwrap();
         let mut edit_state = edit.new_state();
-        transform_one_fallible(&edit, &mut edit_state, gauge_with_region())
+        transform_one_fallible(&edit, &mut edit_state, metric)
             .expect_err("the metric should go to the dropped output")
+    }
+
+    #[test]
+    fn dropped_metric_keeps_metadata_that_is_not_an_object() {
+        // Adding `%remap.dropped` would replace these values, so only the tags are added.
+        for metadata in [
+            serde_json::json!({"remap": "keep"}),
+            serde_json::json!("keep"),
+        ] {
+            let metadata = Value::from(metadata);
+            let mut metric = gauge_with_region();
+            *metric.metadata_mut().value_mut() = metadata.clone();
+            let dropped = dropped_metric(metric).into_metric();
+            assert_eq!(dropped.metadata().value(), &metadata);
+            assert_eq!(
+                dropped.tag_value("metadata.dropped.reason").as_deref(),
+                Some("error"),
+                "{metadata}"
+            );
+        }
     }
 
     #[test]
@@ -1794,7 +1816,8 @@ mod tests {
         })
         .unwrap();
         let mut read_state = read.new_state();
-        let output = transform_one(&read, &mut read_state, dropped_gauge()).unwrap();
+        let output =
+            transform_one(&read, &mut read_state, dropped_metric(gauge_with_region())).unwrap();
         assert_eq!(
             output.as_metric().tag_value("error").as_deref(),
             Some("function call error for \"string\" at (13:35): expected string, got null")
@@ -1808,7 +1831,7 @@ mod tests {
 
         // `metric_to_log` keeps the metric's metadata, and `%vector` marks a log as using the
         // Vector namespace, so the error must neither change the namespace nor get lost.
-        let dropped = dropped_gauge().into_metric();
+        let dropped = dropped_metric(gauge_with_region()).into_metric();
         for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
             let log = MetricToLog::new(
                 None,
