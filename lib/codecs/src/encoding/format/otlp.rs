@@ -1,11 +1,11 @@
 use crate::encoding::ProtobufSerializer;
 use bytes::BytesMut;
-use opentelemetry_proto::logs::log_event_to_export_request;
+use opentelemetry_proto::logs::{LogsRequestBuilder, ResourceLog, log_event_to_export_request};
 use opentelemetry_proto::metrics::metric_event_to_export_request;
 use opentelemetry_proto::proto::{
     DESCRIPTOR_BYTES, LOGS_REQUEST_MESSAGE_TYPE, METRICS_REQUEST_MESSAGE_TYPE,
     RESOURCE_LOGS_JSON_FIELD, RESOURCE_METRICS_JSON_FIELD, RESOURCE_SPANS_JSON_FIELD,
-    TRACES_REQUEST_MESSAGE_TYPE, collector::logs::v1::ExportLogsServiceRequest,
+    TRACES_REQUEST_MESSAGE_TYPE,
 };
 use prost::Message;
 use tokio_util::codec::Encoder;
@@ -135,36 +135,26 @@ impl OtlpSerializer {
         events: impl IntoIterator<Item = Event>,
         buffer: &mut BytesMut,
     ) -> vector_common::Result<()> {
-        let mut pending = ExportLogsServiceRequest::default();
+        let mut pending = LogsRequestBuilder::default();
         for event in events {
             match event {
                 Event::Log(log) => {
                     if let Some(descriptor) = self.log_descriptor(&log) {
-                        flush_native_logs(&mut pending, buffer)?;
+                        pending.encode_and_clear(buffer)?;
                         descriptor.encode(Event::Log(log), buffer)?;
                     } else {
-                        pending.push_native_log(log);
+                        pending.push_log(ResourceLog::from_log_event(log));
                     }
                 }
                 event => {
-                    flush_native_logs(&mut pending, buffer)?;
+                    pending.encode_and_clear(buffer)?;
                     self.encode(event, buffer)?;
                 }
             }
         }
-        flush_native_logs(&mut pending, buffer)
+        pending.encode_and_clear(buffer)?;
+        Ok(())
     }
-}
-
-fn flush_native_logs(
-    request: &mut ExportLogsServiceRequest,
-    buffer: &mut BytesMut,
-) -> vector_common::Result<()> {
-    if !request.resource_logs.is_empty() {
-        request.encode(buffer)?;
-        request.resource_logs.clear();
-    }
-    Ok(())
 }
 
 impl Encoder<Event> for OtlpSerializer {
