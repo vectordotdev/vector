@@ -658,12 +658,13 @@ async fn topology_keeps_draining_removed_sink_with_memory_stage_when_readded() {
     let mut test = Box::pin(RemovedDrainingSink::start(None, buffer)).await;
     let (new_sink, _new_events) = unlimited_permits_sink();
 
-    // The old instance still holds the buffer, so building the new one fails.
+    // The old instance still holds the buffer, so building the new one fails once the reload's
+    // wait for the buffer's lock to be released runs out.
     let reload = test
         .topology
         .reload_config_and_respawn(test.readd(new_sink), ExtraContext::default());
     assert!(matches!(
-        timeout(Duration::from_secs(5), reload).await.unwrap(),
+        timeout(Duration::from_secs(15), reload).await.unwrap(),
         Err(ReloadError::TopologyBuildFailed)
     ));
 
