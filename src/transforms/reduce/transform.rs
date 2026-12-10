@@ -368,9 +368,12 @@ const BATCH_EVENTS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 ///
 /// A shard's batch leaves as soon as it holds `BATCH_EVENTS` events; this only bounds the wait
 /// at low throughput, or for the shards that get few events, such as next to a hot key.
-/// `expire_after_ms` and `end_every_period_ms` cap it, so that shards don't see events much later
-/// than a single task would.
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(5);
+
+/// Below this `expire_after_ms` or `end_every_period_ms`, the router sends the ready events right
+/// away instead of batching them: waiting up to `MAX_BATCH_DELAY` in a partial batch could split a
+/// group whose events arrive just within the window.
+const MIN_BATCHED_WINDOW: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub struct ShardedReduce {
@@ -411,17 +414,20 @@ impl TaskTransform<Event> for ShardedReduce {
 
         drop(output_tx);
 
-        let max_batch_delay = [Some(self.reduce.expire_after), self.reduce.end_every_period]
+        let partitioner = ShardPartitioner {
+            hasher: RandomState::new(),
+            group_by: self.reduce.group_by,
+            shards: self.shards.get(),
+        };
+        if [Some(self.reduce.expire_after), self.reduce.end_every_period]
             .into_iter()
             .flatten()
-            .fold(MAX_BATCH_DELAY, Duration::min);
-
-        tasks.spawn_timed(route(
-            self.reduce.group_by,
-            shards_senders,
-            max_batch_delay,
-            input_rx,
-        ));
+            .any(|window| window < MIN_BATCHED_WINDOW)
+        {
+            tasks.spawn_timed(route_unbatched(partitioner, shards_senders, input_rx));
+        } else {
+            tasks.spawn_timed(route_batched(partitioner, shards_senders, input_rx));
+        }
 
         stream::select(
             ReceiverStream::new(output_rx),
@@ -449,18 +455,13 @@ async fn run_shard(
     }
 }
 
-async fn route(
-    group_by: Vec<OwnedTargetPath>,
+/// Sends each shard its events in batches that fill across input arrays.
+async fn route_batched(
+    partitioner: ShardPartitioner,
     shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
-    max_batch_delay: Duration,
     input: Pin<Box<dyn Stream<Item = Event> + Send>>,
 ) {
-    let partitioner = ShardPartitioner {
-        hasher: RandomState::new(),
-        group_by,
-        shards: shard_senders.len(),
-    };
-    let settings = BatcherSettings::new(max_batch_delay, BATCH_EVENTS, BATCH_EVENTS);
+    let settings = BatcherSettings::new(MAX_BATCH_DELAY, BATCH_EVENTS, BATCH_EVENTS);
     let mut batches =
         PartitionedBatcher::new(input, partitioner, settings.timeout, move |_: &usize| {
             settings.as_item_size_config(|_: &Event| 1)
@@ -472,6 +473,30 @@ async fn route(
         // `JoinSet` and aborts the other tasks.
         if shard_senders[shard].send(batch).await.is_err() {
             return;
+        }
+    }
+}
+
+/// Sends the ready events as soon as the input pauses, split by shard, without waiting for more.
+async fn route_unbatched(
+    partitioner: ShardPartitioner,
+    shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
+    input: Pin<Box<dyn Stream<Item = Event> + Send>>,
+) {
+    let mut chunks = input.ready_chunks(BATCH_EVENTS.get());
+    while let Some(events) = chunks.next().await {
+        let mut batches = vec![Vec::new(); shard_senders.len()];
+        for event in events {
+            let Ok(PartitionDecision::Route(shard)) = partitioner.partition(&event) else {
+                unreachable!("the shard partitioner routes every event");
+            };
+            batches[shard].push(event);
+        }
+        for (sender, batch) in shard_senders.iter().zip(batches) {
+            // Fails if the shard is gone, as in `route_batched`.
+            if !batch.is_empty() && sender.send(batch).await.is_err() {
+                return;
+            }
         }
     }
 }
