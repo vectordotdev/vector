@@ -2415,15 +2415,19 @@ where
                                 if let Err(error) = updated {
                                     self.emitter.emit_file_watch_error(&path, error);
                                 } else {
-                                    fp_map
-                                        .get_mut(&old_key)
-                                        .expect("relocated reader exists")
-                                        .mark_path_outside_glob();
+                                    let old =
+                                        fp_map.get_mut(&old_key).expect("relocated reader exists");
+                                    old.mark_path_outside_glob();
                                     replacement.mark_found();
-                                    checkpoints.register_reader(
-                                        Some(new_key),
+                                    checkpoints.replace_reader(
+                                        ReaderCheckpoint {
+                                            fingerprint: old_key,
+                                            generation: old.generation(),
+                                            position: old.get_file_position(),
+                                        },
+                                        outcome.fingerprint(),
                                         replacement.generation(),
-                                        replacement.get_file_position(),
+                                        old.emitted_position,
                                     );
                                     if new_key == old_key {
                                         retired_identity_index.retire(fp_map, old_key);
@@ -7837,6 +7841,98 @@ mod tests {
             new_content.extend(batch.into_iter().map(|line| line.text));
         }
         assert_eq!(new_content, vec![Bytes::from_static(b"new-tail")]);
+    }
+
+    #[tokio::test]
+    async fn short_replacement_of_an_excluded_archive_does_not_hijack_its_included_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = directory.path().join("a-current.log");
+        let excluded = directory.path().join("excluded.log");
+        let archive = directory.path().join("z-archive.log");
+        let original = b"header\ndelivered\n";
+        std::fs::write(&current, original).unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[current.clone(), archive.clone()],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        server.ignore_checkpoints = false;
+        server.fingerprinter = Fingerprinter::new(
+            file_source_common::FingerprintStrategy::FirstLinesChecksum {
+                ignored_header_bytes: 0,
+                lines: 2,
+            },
+            1024,
+            true,
+        );
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::new();
+        let wakeup = NotifyWakeup::default();
+
+        let mut passes = Vec::new();
+        for pass in 0..3 {
+            match pass {
+                0 => {}
+                1 => {
+                    let watcher = readers.values_mut().next().unwrap();
+                    watcher.deactivate().await;
+                    assert!(watcher.is_idle());
+                    std::fs::rename(&current, &excluded).unwrap();
+                    std::fs::write(&current, b"short\n").unwrap();
+                }
+                _ => {
+                    std::fs::write(&archive, [original.as_slice(), b"tail\n"].concat()).unwrap();
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&archive)
+                        .unwrap()
+                        .set_times(
+                            std::fs::FileTimes::new().set_modified(
+                                std::time::SystemTime::now() + Duration::from_secs(60),
+                            ),
+                        )
+                        .unwrap();
+                }
+            }
+            let _ = server
+                .discover(&mut readers, &mut small, &checkpoints, None, &wakeup)
+                .await;
+
+            let mut lines = Vec::new();
+            for (&fingerprint, watcher) in readers.reading_mut() {
+                let mut batch = Vec::new();
+                read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
+                    .await
+                    .unwrap();
+                checkpoints.record_read(
+                    watcher.generation(),
+                    watcher.get_file_position(),
+                    batch.last().map(|line| line.end_offset),
+                );
+                for line in batch {
+                    checkpoints.acknowledge_reader(line.generation, line.end_offset);
+                    lines.push(line.text);
+                }
+            }
+            passes.push(lines);
+        }
+
+        assert_eq!(
+            passes,
+            [vec!["header", "delivered"], vec!["short"], vec!["tail"]],
+            "the copy must resume after the records already read from the original"
+        );
+        let current_reader = readers
+            .all_values()
+            .find(|watcher| watcher.path == current)
+            .expect("the short replacement must remain tracked");
+        assert!(!current_reader.retired);
+        assert!(checkpoints.reader_needs_fingerprint(current_reader.generation()));
     }
 
     #[tokio::test]
