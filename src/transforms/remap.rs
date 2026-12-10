@@ -548,11 +548,13 @@ where
             },
             Event::Metric(metric) => {
                 // The tags leave out the message, because error messages have too many distinct
-                // values. `%vector.dropped` has all of it, as for logs that use the Vector namespace.
+                // values, so `%remap.dropped` has the whole object. It isn't `%vector.dropped` as
+                // for logs: `metric_to_log` keeps the metadata, and `%vector` marks a log as using
+                // the Vector namespace.
                 metric
                     .metadata_mut()
                     .value_mut()
-                    .insert(path!("vector", "dropped"), self.dropped_data(reason, error));
+                    .insert(path!("remap", "dropped"), self.dropped_data(reason, error));
                 if let Some(metadata_key) = log_schema().metadata_key() {
                     metric.replace_tag(format!("{metadata_key}.dropped.reason"), reason.into());
                     metric.replace_tag(
@@ -1770,8 +1772,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dropped_metric_error_can_be_read_downstream() {
+    /// Sends `gauge_with_region()` through a failing program and returns what reaches `dropped`.
+    fn dropped_gauge() -> Event {
         let edit = remap(RemapConfig {
             source: Some(".tags.code = string!(.tags.missing)".to_owned()),
             drop_on_error: true,
@@ -1780,22 +1782,49 @@ mod tests {
         })
         .unwrap();
         let mut edit_state = edit.new_state();
-        let dropped = transform_one_fallible(&edit, &mut edit_state, gauge_with_region())
-            .expect_err("the metric should go to the dropped output");
+        transform_one_fallible(&edit, &mut edit_state, gauge_with_region())
+            .expect_err("the metric should go to the dropped output")
+    }
 
-        // Metric encodings don't include `%` metadata, so a `remap` that takes the `dropped`
-        // output reads the error.
+    #[test]
+    fn dropped_metric_error_can_be_read_downstream() {
         let read = remap(RemapConfig {
-            source: Some(".tags.error = %vector.dropped.message".to_owned()),
+            source: Some(".tags.error = %remap.dropped.message".to_owned()),
             ..Default::default()
         })
         .unwrap();
         let mut read_state = read.new_state();
-        let output = transform_one(&read, &mut read_state, dropped).unwrap();
+        let output = transform_one(&read, &mut read_state, dropped_gauge()).unwrap();
         assert_eq!(
             output.as_metric().tag_value("error").as_deref(),
             Some("function call error for \"string\" at (13:35): expected string, got null")
         );
+    }
+
+    #[cfg(feature = "transforms-metric_to_log")]
+    #[test]
+    fn dropped_metric_keeps_its_log_namespace_in_metric_to_log() {
+        use crate::transforms::metric_to_log::MetricToLog;
+
+        // `metric_to_log` keeps the metric's metadata, and `%vector` marks a log as using the
+        // Vector namespace, so the error must neither change the namespace nor get lost.
+        let dropped = dropped_gauge().into_metric();
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            let log = MetricToLog::new(
+                None,
+                TimeZone::default(),
+                namespace,
+                MetricTagValues::Single,
+            )
+            .transform_one(dropped.clone())
+            .expect("the metric should convert to a log");
+            assert_eq!(log.namespace(), namespace);
+            assert_eq!(
+                log.get((PathPrefix::Metadata, path!("remap", "dropped", "reason"))),
+                Some(&Value::from("error")),
+                "{namespace:?}"
+            );
+        }
     }
 
     #[test]
@@ -2042,7 +2071,7 @@ mod tests {
                     // to the actual value to skip the assertion here
                     EventMetadata::default_with_value(
                         serde_json::json!({
-                            "vector": {
+                            "remap": {
                                 "dropped": {
                                     "reason": "abort",
                                     "message": "aborted",
@@ -2078,7 +2107,7 @@ mod tests {
                     // to the actual value to skip the assertion here
                     EventMetadata::default_with_value(
                         serde_json::json!({
-                            "vector": {
+                            "remap": {
                                 "dropped": {
                                     "reason": "error",
                                     "message": "function call error for \"string\" at (62:82): expected string, got null",

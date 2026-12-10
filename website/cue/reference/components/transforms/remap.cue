@@ -226,12 +226,12 @@ components: transforms: "remap": {
 
 				These events also get an object that says why they were dropped, with
 				`reason` (`error` or `abort`), `message`, `component_id`, `component_type`,
-				and `component_kind`. Metrics and logs that use the Vector namespace get it
-				in `%vector.dropped`, and other logs get it in `.metadata.dropped`. Metrics
-				also get `metadata.dropped.*` tags, without the message. Metric encodings
-				don't include `%` metadata, so to see the message of a dropped metric, read
-				it in a `remap` transform that takes this output, for example with
-				`log(%vector.dropped.message, level: "warn")`.
+				and `component_kind`. Logs that use the Vector namespace get it in
+				`%vector.dropped`, other logs get it in `.metadata.dropped`, and metrics get
+				it in `%remap.dropped`. Metrics also get `metadata.dropped.*` tags, without
+				the message. A `remap` transform that takes this output can read the message
+				of a dropped metric, for example with
+				`log(%remap.dropped.message, level: "warn")`.
 				"""
 		},
 	]
