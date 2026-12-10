@@ -688,6 +688,11 @@ impl PrometheusExporter {
                         .flatten(),
                     interval_ms: None,
                 };
+                if let (Some(existing_tags), Some(incoming_tags)) =
+                    (existing.tags_mut(), metric.tags_mut())
+                {
+                    std::mem::swap(existing_tags, incoming_tags);
+                }
                 metadata.refresh_at(now);
                 finalizers.update_status(EventStatus::Delivered);
                 return;
@@ -712,6 +717,11 @@ impl PrometheusExporter {
                     timestamp: metric.timestamp(),
                     interval_ms: None,
                 };
+                if let (Some(existing_tags), Some(incoming_tags)) =
+                    (existing.tags_mut(), metric.tags_mut())
+                {
+                    std::mem::swap(existing_tags, incoming_tags);
+                }
             } else {
                 *existing = if metric.kind() == MetricKind::Incremental {
                     metric.into_absolute()
@@ -786,32 +796,55 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
         let mut batch = Vec::new();
         let mut eof = false;
 
+        let mut pending = Vec::new();
         while !eof && next_batch(&mut input, &mut batch, &mut eof).await {
-            let now = Instant::now();
-            let mut metrics = self.metrics.write().expect(LOCK_FAILED);
-
-            // If we've exceeded our flush interval, go through all of the metrics we're currently
-            // tracking and remove any which have exceeded the flush interval in terms of not
-            // having been updated within that long of a time.
-            //
-            // A zero flush period means expiration is disabled, so we skip sweeping entirely.
-            if !flush_period.is_zero() && now.saturating_duration_since(last_flush) > flush_period {
-                last_flush = now;
-                metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(now));
-            }
-
             for array in batch.drain(..) {
                 match array {
-                    EventArray::Metrics(metric_array) => {
-                        for metric in metric_array {
-                            self.record_metric(&mut metrics, metric, now);
-                        }
+                    EventArray::Metrics(metric_array) => pending.extend(metric_array),
+                    other => pending.extend(
+                        other
+                            .into_events()
+                            .map(vector_lib::event::Event::into_metric),
+                    ),
+                }
+            }
+            if self.config.distributions_as_summaries {
+                for metric in &mut pending {
+                    if matches!(metric.value(), MetricValue::Distribution { .. }) {
+                        let placeholder = Metric::new(
+                            "",
+                            MetricKind::Absolute,
+                            MetricValue::Counter { value: 0.0 },
+                        );
+                        let owned = std::mem::replace(metric, placeholder);
+                        *metric = self.convert_distribution(owned);
                     }
-                    other => {
-                        for event in other.into_events() {
-                            self.record_metric(&mut metrics, event.into_metric(), now);
-                        }
-                    }
+                }
+            }
+
+            let mut drained = pending.drain(..);
+            loop {
+                let mut chunk = (&mut drained).take(MAX_BATCH_EVENTS).peekable();
+                if chunk.peek().is_none() {
+                    break;
+                }
+                let mut metrics = self.metrics.write().expect(LOCK_FAILED);
+                let now = Instant::now();
+
+                // If we've exceeded our flush interval, go through all of the metrics we're
+                // currently tracking and remove any which have exceeded the flush interval in
+                // terms of not having been updated within that long of a time.
+                //
+                // A zero flush period means expiration is disabled, so we skip sweeping entirely.
+                if !flush_period.is_zero()
+                    && now.saturating_duration_since(last_flush) > flush_period
+                {
+                    last_flush = now;
+                    metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(now));
+                }
+
+                for metric in chunk {
+                    self.record_metric(&mut metrics, metric, now);
                 }
             }
         }
