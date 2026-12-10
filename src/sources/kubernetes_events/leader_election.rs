@@ -1018,6 +1018,82 @@ mod tests {
         );
     }
 
+    /// An enabled election refuses every invalid schedule instead of silently running with a
+    /// different cadence or an unnamed Lease.
+    #[test]
+    fn leader_election_rejects_invalid_settings() {
+        let valid = KubernetesEventsLeaderElectionConfig {
+            enabled: true,
+            lease_name: Some("events".to_string()),
+            ..KubernetesEventsLeaderElectionConfig::default()
+        };
+        let cases = [
+            (
+                "zero lease duration",
+                KubernetesEventsLeaderElectionConfig {
+                    lease_duration_seconds: 0,
+                    ..valid.clone()
+                },
+                "leader_election.lease_duration_seconds must be greater than 0",
+            ),
+            (
+                "zero renew deadline",
+                KubernetesEventsLeaderElectionConfig {
+                    renew_deadline_seconds: 0,
+                    ..valid.clone()
+                },
+                "leader_election.renew_deadline_seconds must be greater than 0",
+            ),
+            (
+                "zero retry period",
+                KubernetesEventsLeaderElectionConfig {
+                    retry_period_seconds: 0,
+                    ..valid.clone()
+                },
+                "leader_election.retry_period_seconds must be greater than 0",
+            ),
+            (
+                "renew deadline covering the whole lease",
+                KubernetesEventsLeaderElectionConfig {
+                    lease_duration_seconds: 15,
+                    renew_deadline_seconds: 15,
+                    ..valid.clone()
+                },
+                "leader_election.renew_deadline_seconds must be less than lease_duration_seconds",
+            ),
+            (
+                "retry period longer than the renew deadline",
+                KubernetesEventsLeaderElectionConfig {
+                    renew_deadline_seconds: 10,
+                    retry_period_seconds: 11,
+                    ..valid.clone()
+                },
+                "leader_election.retry_period_seconds must be less than renew_deadline_seconds",
+            ),
+            (
+                "whitespace only lease name",
+                KubernetesEventsLeaderElectionConfig {
+                    lease_name: Some("   ".to_string()),
+                    ..valid
+                },
+                "leader_election.lease_name must be set when leader election is enabled",
+            ),
+        ];
+
+        for (case, config, expected) in cases {
+            let error = match LeaderElectionSettings::from_config(&config) {
+                Ok(settings) => panic!("leader election must reject {case}, accepted {settings:?}"),
+                Err(error) => error,
+            };
+
+            assert_eq!(
+                error.to_string(),
+                expected,
+                "wrong rejection reason for {case}"
+            );
+        }
+    }
+
     #[test]
     fn leader_election_identity_uses_configured_value() {
         let identity =
@@ -1081,6 +1157,24 @@ mod tests {
         );
 
         assert_eq!(namespace, "service-account");
+    }
+
+    /// The pod namespace environment variable outranks the mounted service account namespace, so
+    /// an injected namespace keeps the Lease next to the pods instead of in the default namespace.
+    #[test]
+    fn leader_election_namespace_prefers_pod_namespace_env_over_service_account() {
+        for configured in [None, Some("  ")] {
+            let namespace = resolve_lease_namespace_from(
+                configured,
+                |name| (name == config::POD_NAMESPACE_ENV_VAR).then(|| " env \n".to_string()),
+                || Some("service-account".to_string()),
+            );
+
+            assert_eq!(
+                namespace, "env",
+                "{configured:?} must still defer to the pod namespace environment variable"
+            );
+        }
     }
 
     #[test]
@@ -1250,6 +1344,50 @@ mod tests {
             "a replace conflict must be retried until the renewal deadline"
         );
         assert_eq!(request_count.load(Ordering::SeqCst), 2);
+    }
+
+    /// A renewal whose read shows another replica holding the Lease ends leadership with the
+    /// dedicated loss reason instead of retrying against a Lease someone else won.
+    #[tokio::test(start_paused = true)]
+    async fn renewal_reports_loss_when_the_lease_names_another_holder() {
+        let lease = make_lease(Some("vector-1"), Some(Utc::now()), Some(2));
+        let (coordinator, requests) = recording_coordinator(lease);
+        let checkpoints = checkpoints("config", &[("all", "123")]);
+        let mut renewer = LeadershipRenewer::new(&coordinator, Instant::now());
+
+        // The first step schedules the renewal; the second observes the holder read by its GET.
+        assert!(
+            renewer.step(&checkpoints).await.is_none(),
+            "starting a renewal must not end leadership"
+        );
+        let end = renewer.step(&checkpoints).await;
+        let reason = match end {
+            Some(LeadershipEnd::Lost(reason)) => reason,
+            Some(LeadershipEnd::Shutdown) => {
+                panic!("a renewal that reads another holder must not report shutdown")
+            }
+            Some(LeadershipEnd::RestartWatch) => {
+                panic!("a renewal that reads another holder must not restart the watch")
+            }
+            None => panic!("a renewal that reads another holder must end leadership"),
+        };
+
+        assert_eq!(
+            reason, "lease_taken_by_another_holder",
+            "a renewal that reads a Lease held by another replica must report that loss"
+        );
+
+        let methods = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned")
+            .iter()
+            .map(|(method, _, _, _)| method.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [http::Method::GET],
+            "renewing a Lease another replica holds must not replace it"
+        );
     }
 
     /// A Lease API request as observed by the mock, with the instant it arrived.
@@ -1488,6 +1626,49 @@ mod tests {
             writes[0].1.ends_with("/namespaces/default/leases/events"),
             "unexpected takeover path: {}",
             writes[0].1
+        );
+    }
+
+    /// A replica that restarts keeps leadership through its own Lease: no expiry wait is needed
+    /// and the checkpoints written before the restart are resumed.
+    #[tokio::test(start_paused = true)]
+    async fn restart_with_the_same_identity_resumes_on_the_first_attempt() {
+        let persisted = checkpoints("config", &[("all", "123"), ("namespace/default", "120")]);
+        let mut lease = make_lease(Some("vector-0"), Some(Utc::now()), Some(1));
+        annotate_checkpoints(&mut lease, &persisted);
+        let (coordinator, requests) = recording_coordinator(lease);
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
+
+        let started = Instant::now();
+        let acquired = timeout(
+            Duration::from_secs(60),
+            coordinator.wait_for_leadership(&mut shutdown, "config"),
+        )
+        .await
+        .expect("a Lease held by this replica's own identity must be adopted without waiting")
+        .expect("a self-held Lease must yield leadership");
+
+        assert_eq!(acquired.checkpoint_resume, CheckpointResume::Resumed);
+        assert_eq!(
+            acquired.checkpoints, persisted,
+            "a restarted replica must resume from the checkpoints persisted on the Lease"
+        );
+        assert_eq!(
+            acquired.acquired_at, started,
+            "adopting a Lease this identity already holds must not wait for its lease duration"
+        );
+
+        let requests = requests
+            .lock()
+            .expect("recorded requests mutex should not be poisoned");
+        let methods = requests
+            .iter()
+            .map(|(method, _, _, _)| method.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [http::Method::GET, http::Method::PUT],
+            "adopting a self-held Lease must be one read and one replace"
         );
     }
 
@@ -1863,6 +2044,82 @@ mod tests {
                 .and_then(|spec| spec.renew_time)
                 .and_then(|time| kube_timestamp_to_chrono(time.0)),
             Some(now)
+        );
+    }
+
+    /// Checkpoints that fill the annotation budget byte for byte are persisted, and a single byte
+    /// more is dropped, so the boundary between renewing and losing a checkpoint has no slack.
+    #[test]
+    fn checkpoint_annotation_is_written_at_exactly_the_size_limit() {
+        // The resource version carries the padding; each character adds exactly one byte to the
+        // serialized payload, so derive the padding from the real size instead of hard-coding it.
+        let serialized_len = |padding: usize| {
+            serialize_checkpoints(&checkpoints("config", &[("all", &"7".repeat(padding))])).len()
+        };
+        let padding = KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES
+            - CHECKPOINTS_ANNOTATION.len()
+            - serialized_len(1)
+            + 1;
+        let at_limit = checkpoints("config", &[("all", &"7".repeat(padding))]);
+        assert_eq!(
+            CHECKPOINTS_ANNOTATION.len() + serialize_checkpoints(&at_limit).len(),
+            KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES
+        );
+
+        let mut metadata = ObjectMeta::default();
+        set_checkpoint_annotation(&mut metadata, &at_limit);
+        assert_eq!(
+            metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(CHECKPOINTS_ANNOTATION)),
+            Some(&serialize_checkpoints(&at_limit)),
+            "checkpoints that exactly fill the annotation budget must be persisted"
+        );
+
+        let over_limit = checkpoints("config", &[("all", &"7".repeat(padding + 1))]);
+        let mut metadata = ObjectMeta::default();
+        set_checkpoint_annotation(&mut metadata, &over_limit);
+        assert!(
+            metadata
+                .annotations
+                .as_ref()
+                .is_none_or(|annotations| !annotations.contains_key(CHECKPOINTS_ANNOTATION)),
+            "checkpoints one byte past the annotation budget must not be persisted"
+        );
+    }
+
+    /// An oversized checkpoint clears the checkpoint annotation, so the next leader starts from
+    /// `Missing` instead of resuming from a stale resource version.
+    #[test]
+    fn oversized_checkpoints_clear_the_persisted_checkpoint_annotation() {
+        let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let prior = checkpoints("config", &[("all", "100")]);
+        let mut lease = make_lease(
+            Some("vector-0"),
+            Some(now - ChronoDuration::seconds(2)),
+            Some(1),
+        );
+        annotate_checkpoints(&mut lease, &prior);
+        assert_eq!(lease_checkpoints(&lease), CheckpointLoad::Loaded(prior));
+
+        let oversized = checkpoints(
+            "config",
+            &[("all", &"x".repeat(KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES))],
+        );
+        let prepared = prepare_lease_update(
+            lease,
+            &leader_settings("vector-0"),
+            now,
+            false,
+            Some(&oversized),
+        )
+        .expect("an oversized checkpoint must not prevent lease renewal");
+
+        assert_eq!(
+            lease_checkpoints(&prepared),
+            CheckpointLoad::Missing,
+            "an oversized checkpoint must remove the previous leader's checkpoint annotation"
         );
     }
 

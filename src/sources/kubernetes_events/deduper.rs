@@ -424,6 +424,99 @@ mod tests {
         assert!(deduper.contains("c"));
     }
 
+    /// Catches eviction breaking at `max_entries = 1`: a second UID must evict the first, so the
+    /// evicted UID evaluates as `Added` again while the cache stays at capacity.
+    #[test]
+    fn deduper_with_single_entry_evicts_previous_uid() {
+        let mut deduper = Deduper::new(Duration::from_secs(3600), NonZeroUsize::new(1).unwrap());
+        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+
+        deduper.commit(PendingDedupeRecord {
+            uid: "a".to_string(),
+            resource_version: "1".to_string(),
+            event: Some(Arc::new(make_event("a", "1", timestamp))),
+        });
+        assert_eq!(deduper.len(), 1);
+        assert!(matches!(
+            deduper.evaluate("a", "1", false),
+            DedupResult::Duplicate
+        ));
+
+        deduper.commit(PendingDedupeRecord {
+            uid: "b".to_string(),
+            resource_version: "1".to_string(),
+            event: Some(Arc::new(make_event("b", "1", timestamp))),
+        });
+
+        assert_eq!(deduper.len(), 1);
+        assert!(
+            matches!(deduper.evaluate("a", "1", false), DedupResult::Added),
+            "the first UID should have been evicted and re-evaluated as new"
+        );
+        assert!(
+            matches!(deduper.evaluate("b", "1", false), DedupResult::Duplicate),
+            "the newly committed UID should be retained as a duplicate"
+        );
+    }
+
+    /// Catches eviction on update at capacity: committing a new resourceVersion for an existing
+    /// UID must replace that entry in place instead of evicting any other UID.
+    #[test]
+    fn deduper_update_at_capacity_replaces_entry_without_evicting_others() {
+        let mut deduper = Deduper::new(Duration::from_secs(3600), NonZeroUsize::new(3).unwrap());
+        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+
+        for uid in ["a", "b", "c"] {
+            deduper.commit(PendingDedupeRecord {
+                uid: uid.to_string(),
+                resource_version: "1".to_string(),
+                event: Some(Arc::new(make_event(uid, "1", timestamp))),
+            });
+        }
+        assert_eq!(deduper.len(), 3);
+
+        assert!(matches!(
+            deduper.evaluate("b", "2", false),
+            DedupResult::Updated { .. }
+        ));
+        deduper.commit(PendingDedupeRecord {
+            uid: "b".to_string(),
+            resource_version: "2".to_string(),
+            event: Some(Arc::new(make_event("b", "2", timestamp))),
+        });
+
+        assert_eq!(
+            deduper.len(),
+            3,
+            "replacing an existing entry must not change the entry count"
+        );
+        for uid in ["a", "b", "c"] {
+            assert!(
+                deduper.contains(uid),
+                "committing an update for `b` must not evict `{uid}`"
+            );
+        }
+        assert!(
+            matches!(deduper.evaluate("b", "2", false), DedupResult::Duplicate),
+            "the updated resourceVersion should be cached"
+        );
+        assert!(
+            matches!(
+                deduper.evaluate("b", "1", false),
+                DedupResult::Updated { .. }
+            ),
+            "the previous resourceVersion should have been replaced"
+        );
+        assert!(
+            matches!(deduper.evaluate("a", "1", false), DedupResult::Duplicate),
+            "sibling UID `a` should be untouched"
+        );
+        assert!(
+            matches!(deduper.evaluate("c", "1", false), DedupResult::Duplicate),
+            "sibling UID `c` should be untouched"
+        );
+    }
+
     #[test]
     fn deduper_prunes_expired_entries_behind_updated_entries() {
         let retention = Duration::from_secs(60);

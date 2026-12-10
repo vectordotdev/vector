@@ -476,6 +476,19 @@ mod tests {
             .unwrap()
     }
 
+    type MockResponse = Result<Response<Body>, std::io::Error>;
+    type MockFuture = futures::future::BoxFuture<'static, MockResponse>;
+
+    fn json_future(value: impl Into<Vec<u8>>) -> MockFuture {
+        let response = json_response(value);
+        Box::pin(async move { Ok::<_, std::io::Error>(response) })
+    }
+
+    /// A request the mock API server accepts but never answers.
+    fn pending_future() -> MockFuture {
+        Box::pin(std::future::pending())
+    }
+
     #[test]
     fn only_complete_progress_markers_are_checkpointed() {
         let init_apply = Event::InitApply(make_event("uid", "10", Utc::now()));
@@ -1496,5 +1509,281 @@ mod tests {
             Some("true")
         );
         assert_eq!(query_param(watch, "timeoutSeconds").as_deref(), Some("30"));
+    }
+
+    /// A list carrying neither a collection resource version nor a continue token must fail with
+    /// `NoResourceVersion` and then list again instead of watching from an empty version.
+    #[tokio::test]
+    async fn list_without_resource_version_or_continue_lists_again() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let service = {
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let request_number = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
+                };
+                let body = if request_number == 0 {
+                    serde_json::json!({
+                        "apiVersion": "events.k8s.io/v1",
+                        "kind": "EventList",
+                        "metadata": {},
+                        "items": [],
+                    })
+                } else {
+                    serde_json::json!({
+                        "apiVersion": "events.k8s.io/v1",
+                        "kind": "EventList",
+                        "metadata": { "resourceVersion": "50" },
+                        "items": [],
+                    })
+                };
+                let body = body.to_string();
+                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
+            })
+        };
+        let api = Api::all(Client::new(service, "default"));
+        let mut events = Box::pin(resumable_watcher(api, watcher::Config::default(), None));
+
+        assert!(
+            matches!(
+                events.next().await.unwrap().unwrap_err(),
+                Error::NoResourceVersion
+            ),
+            "a list without a resource version or continue token must be rejected"
+        );
+
+        // The retry is a fresh list: no watch may be opened from a version the list never gave.
+        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("50")
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(query_param(&requests[0], "watch"), None);
+        assert_eq!(query_param(&requests[0], "continue"), None);
+        assert_eq!(query_param(&requests[1], "watch"), None);
+        assert_eq!(query_param(&requests[1], "continue"), None);
+        assert_eq!(query_param(&requests[1], "resourceVersion"), None);
+    }
+
+    /// An `ADDED`/`MODIFIED` watch event with no or an empty `metadata.resourceVersion` must be
+    /// rejected and clear the checkpoint, forcing the next request to be a fresh list.
+    #[tokio::test]
+    async fn watch_event_without_resource_version_lists_again() {
+        for (event_type, version) in [
+            ("ADDED", None::<&str>),
+            ("ADDED", Some("")),
+            ("MODIFIED", None),
+            ("MODIFIED", Some("")),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = {
+                let requests = Arc::clone(&requests);
+                service_fn(move |request: Request<Body>| {
+                    let request_number = {
+                        let mut requests = requests.lock().unwrap();
+                        requests.push(request.uri().to_string());
+                        requests.len() - 1
+                    };
+                    let body = if request_number == 0 {
+                        let mut metadata = serde_json::json!({
+                            "name": "test",
+                            "namespace": "default",
+                            "uid": "uid",
+                        });
+                        if let Some(version) = version {
+                            metadata["resourceVersion"] = serde_json::Value::from(version);
+                        }
+                        format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "type": event_type,
+                                "object": {
+                                    "apiVersion": "events.k8s.io/v1",
+                                    "kind": "Event",
+                                    "metadata": metadata,
+                                },
+                            })
+                        )
+                    } else {
+                        serde_json::json!({
+                            "apiVersion": "events.k8s.io/v1",
+                            "kind": "EventList",
+                            "metadata": { "resourceVersion": "50" },
+                            "items": [],
+                        })
+                        .to_string()
+                    };
+                    async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
+                })
+            };
+            let api = Api::all(Client::new(service, "default"));
+            let mut events = Box::pin(resumable_watcher(
+                api,
+                watcher::Config::default(),
+                Some("40".to_string()),
+            ));
+
+            assert!(
+                matches!(
+                    events.next().await.unwrap().unwrap_err(),
+                    Error::NoResourceVersion
+                ),
+                "{event_type} with resourceVersion {version:?} must be rejected"
+            );
+
+            // Resuming from the retained `40` would skip events, so the checkpoint is dropped and
+            // the stream relists.
+            assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+            assert_eq!(
+                events.next().await.unwrap().unwrap().checkpoint(),
+                Some("50")
+            );
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(query_param(&requests[0], "watch").as_deref(), Some("true"));
+            assert_eq!(
+                query_param(&requests[0], "resourceVersion").as_deref(),
+                Some("40")
+            );
+            assert_eq!(
+                query_param(&requests[1], "watch"),
+                None,
+                "{event_type} with resourceVersion {version:?} must relist"
+            );
+            assert_eq!(query_param(&requests[1], "resourceVersion"), None);
+            assert_eq!(query_param(&requests[1], "continue"), None);
+        }
+    }
+
+    /// An initial list that never answers must time out after the configured timeout plus the
+    /// client grace, report the list operation, and list again.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_initial_list_times_out_after_client_timeout() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let service = {
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let request_number = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
+                };
+                if request_number == 0 {
+                    pending_future()
+                } else {
+                    json_future(
+                        serde_json::json!({
+                            "apiVersion": "events.k8s.io/v1",
+                            "kind": "EventList",
+                            "metadata": { "resourceVersion": "50" },
+                            "items": [],
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                }
+            })
+        };
+        let api = Api::all(Client::new(service, "default"));
+        let config = watcher::Config::default().timeout(10);
+        let client_timeout = Duration::from_secs(10) + CLIENT_TIMEOUT_GRACE;
+        let mut events = Box::pin(resumable_watcher(api, config, None));
+
+        let started_at = tokio::time::Instant::now();
+        let error = events.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            started_at.elapsed(),
+            client_timeout,
+            "the list timeout must be the configured timeout plus the client grace"
+        );
+        match error {
+            Error::TimedOut { operation, timeout } => {
+                assert_eq!(operation, "initial object list");
+                assert_eq!(timeout, client_timeout);
+            }
+            error => panic!("expected an initial list timeout, got {error:?}"),
+        }
+
+        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("50")
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(query_param(&requests[1], "watch"), None);
+        assert_eq!(query_param(&requests[1], "continue"), None);
+    }
+
+    /// A watch request that never answers must time out after the configured timeout plus the
+    /// client grace and report the watch request operation rather than the watch stream one.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_watch_request_times_out_after_client_timeout() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let service = {
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let request_number = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
+                };
+                if request_number == 0 {
+                    json_future(
+                        serde_json::json!({
+                            "apiVersion": "events.k8s.io/v1",
+                            "kind": "EventList",
+                            "metadata": { "resourceVersion": "50" },
+                            "items": [],
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                } else {
+                    pending_future()
+                }
+            })
+        };
+        let api = Api::all(Client::new(service, "default"));
+        let config = watcher::Config::default().timeout(10);
+        let client_timeout = Duration::from_secs(10) + CLIENT_TIMEOUT_GRACE;
+        let mut events = Box::pin(resumable_watcher(api, config, None));
+
+        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("50")
+        );
+
+        let started_at = tokio::time::Instant::now();
+        let error = events.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            started_at.elapsed(),
+            client_timeout,
+            "the watch request timeout must be the configured timeout plus the client grace"
+        );
+        match error {
+            Error::TimedOut { operation, timeout } => {
+                assert_eq!(operation, "watch request");
+                assert_eq!(timeout, client_timeout);
+            }
+            error => panic!("expected a watch request timeout, got {error:?}"),
+        }
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(query_param(&requests[0], "watch"), None);
+        assert!(requests.len() >= 2);
+        assert_eq!(query_param(&requests[1], "watch").as_deref(), Some("true"));
+        assert_eq!(
+            query_param(&requests[1], "resourceVersion").as_deref(),
+            Some("50")
+        );
     }
 }
