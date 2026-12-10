@@ -5,8 +5,6 @@ set -o pipefail
 
 # shellcheck source=scripts/environment/download.sh
 source "$(dirname "${BASH_SOURCE[0]}")/download.sh"
-# shellcheck source=scripts/environment/extract-zip.sh
-source "$(dirname "${BASH_SOURCE[0]}")/extract-zip.sh"
 
 BINSTALL_VERSION="v1.14.1"
 BINSTALL_SHA256SUM_X86_64_LINUX="e1d1231720e6ed497a4b0f8881b08f5df9ce1a938fb3ae6f2444e95eb601fe99"
@@ -75,7 +73,7 @@ fi
 printf '%s  %s\n' "${download_sha256sum}" "$(echo output.*)" | "${sha256_check[@]}"
 
 case "$(echo output.*)" in
-    *.zip) extract_zip output.zip . ;;
+    *.zip) unzip output.* ;;
     *.tgz) tar -xvzf output.* ;;
     *) >&2 echo "output.* not found"; exit 1 ;;
 esac
