@@ -122,6 +122,12 @@ impl std::error::Error for Error {
     }
 }
 
+/// Lists and then watches Events, resuming from `initial_resource_version` when it is set.
+///
+/// Only the `label_selector`, `field_selector`, `timeout`, and `page_size` fields of `config` are
+/// used. `list_semantic`, `initial_list_strategy`, and `bookmarks` are ignored: lists always read
+/// the latest state, the initial state always comes from a list, and bookmarks are always
+/// requested so quiet streams keep advancing their checkpoint.
 #[allow(clippy::too_many_lines)]
 pub(super) fn resumable_watcher(
     api: Api<KubeEvent>,

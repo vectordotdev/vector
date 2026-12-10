@@ -118,7 +118,6 @@ impl Deduper {
         uid: String,
         resource_version: String,
         event: &KubeEvent,
-        _timestamp: chrono::DateTime<chrono::Utc>,
         include_previous: bool,
     ) -> DedupResult {
         let result = self.evaluate(&uid, &resource_version, include_previous);
@@ -195,36 +194,18 @@ mod tests {
 
         let event_added = make_event("uid", "1", first_ts);
         assert!(matches!(
-            deduper.record(
-                "uid".to_string(),
-                "1".to_string(),
-                &event_added,
-                first_ts,
-                false
-            ),
+            deduper.record("uid".to_string(), "1".to_string(), &event_added, false),
             DedupResult::Added
         ));
 
         // Duplicate resourceVersion yields no update.
         assert!(matches!(
-            deduper.record(
-                "uid".to_string(),
-                "1".to_string(),
-                &event_added,
-                first_ts,
-                true
-            ),
+            deduper.record("uid".to_string(), "1".to_string(), &event_added, true),
             DedupResult::Duplicate
         ));
 
         let updated_event = make_event("uid", "2", later_ts);
-        match deduper.record(
-            "uid".to_string(),
-            "2".to_string(),
-            &updated_event,
-            later_ts,
-            true,
-        ) {
+        match deduper.record("uid".to_string(), "2".to_string(), &updated_event, true) {
             DedupResult::Updated { previous } => {
                 let previous = previous.expect("previous event expected");
                 assert_eq!(
@@ -245,24 +226,12 @@ mod tests {
         let event_added = make_event("uid", "z", first_ts);
 
         assert!(matches!(
-            deduper.record(
-                "uid".to_string(),
-                "z".to_string(),
-                &event_added,
-                first_ts,
-                false
-            ),
+            deduper.record("uid".to_string(), "z".to_string(), &event_added, false),
             DedupResult::Added
         ));
 
         let updated_event = make_event("uid", "a", later_ts);
-        match deduper.record(
-            "uid".to_string(),
-            "a".to_string(),
-            &updated_event,
-            later_ts,
-            true,
-        ) {
+        match deduper.record("uid".to_string(), "a".to_string(), &updated_event, true) {
             DedupResult::Updated { previous } => {
                 let previous = previous.expect("previous event expected");
                 assert_eq!(previous.metadata.resource_version.as_deref(), Some("z"));
@@ -329,7 +298,7 @@ mod tests {
         let event = make_event("uid", "1", timestamp);
 
         assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event, timestamp, false),
+            deduper.record("uid".to_string(), "1".to_string(), &event, false),
             DedupResult::Added
         ));
 
@@ -377,7 +346,7 @@ mod tests {
         let event = make_event("uid", "1", timestamp);
 
         assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event, timestamp, false),
+            deduper.record("uid".to_string(), "1".to_string(), &event, false),
             DedupResult::Added
         ));
 
@@ -386,7 +355,7 @@ mod tests {
         }
 
         assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event, timestamp, false),
+            deduper.record("uid".to_string(), "1".to_string(), &event, false),
             DedupResult::Duplicate
         ));
 
@@ -430,7 +399,6 @@ mod tests {
                 uid.to_string(),
                 "1".to_string(),
                 &make_event(uid, "1", timestamp),
-                timestamp,
                 false,
             );
         }
@@ -444,7 +412,6 @@ mod tests {
             "c".to_string(),
             "1".to_string(),
             &make_event("c", "1", timestamp),
-            timestamp,
             false,
         );
 
