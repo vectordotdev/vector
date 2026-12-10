@@ -383,9 +383,10 @@ mod test {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
-        sync::oneshot,
+        sync::{mpsc, oneshot},
         time::timeout,
     };
+    use tokio_stream::wrappers::UnboundedReceiverStream;
     use vector_lib::{
         codecs::encoding::Framer,
         event::{BatchNotifier, BatchStatus, EventArray, LogEvent, MetricValue},
@@ -396,15 +397,25 @@ mod test {
     use crate::test_util::{addr::next_addr, trace_init};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const TEST_SEND_BUFFER_BYTES: usize = 16 * 1_024;
+    const TEST_RECV_BUFFER_BYTES: usize = 64 * 1_024;
+    // Enough 8 KiB frames to reach `MAX_PENDING_BYTES` (4 MiB) across many `FramedWrite`
+    // flushes. A single 4 MiB event is written in one `send()` call, which Windows AFD accepts
+    // in full whenever fewer than `SO_SNDBUF` bytes are already queued; splitting it into
+    // multiple frames above `FramedWrite`'s 8 KiB backpressure boundary ensures the write blocks
+    // on `WouldBlock` across platforms until the peer reads or resets.
+    const FULL_BATCH_EVENT_COUNT: usize = 512;
+    const FULL_BATCH_EVENT_BYTES: usize = 8 * 1_024;
 
     fn test_sink(
         addr: SocketAddr,
         input_detach: Option<Tripwire>,
     ) -> Box<TcpSink<crate::codecs::Encoder<Framer>>> {
         let mut connector = TcpConnector::from_host_port(addr.ip().to_string(), addr.port());
-        // Keep a large event in flight until the reset is observed, rather than allowing the
-        // entire event to fit in the kernel's send buffer before the server accepts it.
-        connector.send_buffer_bytes = Some(1_024);
+        // Keep a multi-frame batch in flight until the reset or stall is observed, while still
+        // allowing two 8 KiB writes in flight at once so Windows loopback does not stall on
+        // delayed ACKs when the peer is reading.
+        connector.send_buffer_bytes = Some(TEST_SEND_BUFFER_BYTES);
         Box::new(TcpSink::new(
             connector,
             Transformer::default(),
@@ -413,11 +424,41 @@ mod test {
         ))
     }
 
+    async fn bind_test_listener(addr: SocketAddr) -> TcpListener {
+        let listener = TcpListener::bind(addr).await.unwrap();
+        SockRef::from(&listener)
+            .set_recv_buffer_size(TEST_RECV_BUFFER_BYTES)
+            .unwrap();
+        listener
+    }
+
+    fn stalling_logs(count: usize, batch: &BatchNotifier) -> Vec<LogEvent> {
+        let payload = "x".repeat(FULL_BATCH_EVENT_BYTES);
+        (0..count)
+            .map(|_| LogEvent::from_str_legacy(&payload).with_batch_notifier(batch))
+            .collect()
+    }
+
+    fn stalling_events(count: usize, batch: &BatchNotifier) -> Vec<Event> {
+        stalling_logs(count, batch)
+            .into_iter()
+            .map(Event::Log)
+            .collect()
+    }
+
     fn reset_connection(socket: TcpStream) {
         SockRef::from(&socket)
             .set_linger(Some(Duration::ZERO))
             .unwrap();
         drop(socket);
+    }
+
+    async fn accept_and_reset_mid_send(listener: &TcpListener) {
+        // Read a byte before resetting so the first attempt fails mid-send rather than while
+        // connecting, which `connect_backoff` would retry without the batch ever failing.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.read_exact(&mut [0; 1]).await.unwrap();
+        reset_connection(socket);
     }
 
     fn counter_value(name: &str) -> f64 {
@@ -484,15 +525,11 @@ mod test {
         trace_init();
 
         let (_guard, addr) = next_addr();
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = bind_test_listener(addr).await;
         let (stalled_tx, stalled_rx) = oneshot::channel();
         let peer = tokio::spawn(async move {
-            // Read before resetting so the first attempt fails mid-send rather than while
-            // connecting, which `connect_backoff` would retry without the batch ever failing.
-            let (mut first, _) = listener.accept().await.unwrap();
-            first.read_exact(&mut [0; 1]).await.unwrap();
-            reset_connection(first);
-            // Accept the retry but never read from it, so the large event can't be written.
+            accept_and_reset_mid_send(&listener).await;
+            // Accept the retry but never read from it, so the multi-frame batch stalls mid-send.
             let (stalled, _) = listener.accept().await.unwrap();
             stalled_tx.send(()).unwrap();
             std::future::pending::<()>().await;
@@ -500,11 +537,10 @@ mod test {
         });
 
         let (batch, batch_status) = BatchNotifier::new_with_receiver();
-        let event = Event::Log(LogEvent::from_str_legacy("x".repeat(4 * 1_024 * 1_024)))
-            .with_batch_notifier(&batch);
+        let events = stalling_events(FULL_BATCH_EVENT_COUNT, &batch);
         drop(batch);
         let (trigger, tripwire) = Tripwire::new();
-        let input = stream::once(ready(event))
+        let input = stream::iter(events)
             .chain(stream::pending())
             .take_until_if(tripwire.clone())
             .boxed();
@@ -528,10 +564,10 @@ mod test {
         trace_init();
 
         let (_guard, addr) = next_addr();
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = bind_test_listener(addr).await;
         let (retry_tx, retry_rx) = oneshot::channel();
         let peer = tokio::spawn(async move {
-            reset_connection(listener.accept().await.unwrap().0);
+            accept_and_reset_mid_send(&listener).await;
             // The second connection proves the first send failed and the batch is being retried.
             reset_connection(listener.accept().await.unwrap().0);
             retry_tx.send(()).unwrap();
@@ -541,16 +577,16 @@ mod test {
         });
 
         let (batch, receiver) = BatchNotifier::new_with_receiver();
-        let event = Event::Log(LogEvent::from_str_legacy("x".repeat(4 * 1_024 * 1_024)))
-            .with_batch_notifier(&batch);
+        let events = stalling_events(FULL_BATCH_EVENT_COUNT, &batch);
         drop(batch);
-        // A second large event stays queued behind the full batch, so the end of the input can't
-        // be observed from the stream itself; only the explicit detach signal can stop retries.
-        let backlog = Event::Log(LogEvent::from_str_legacy("y".repeat(4 * 1_024 * 1_024)));
+        // An extra event stays queued behind the full batch, so the end of the input can't be
+        // observed from the stream itself; only the explicit detach signal can stop retries.
+        let backlog = Event::Log(LogEvent::from_str_legacy("backlog"));
         let (trigger, tripwire) = Tripwire::new();
         // This is the same detachment adapter used by topology::builder when reusing a buffer,
         // which also hands the tripwire to the sink through `SinkContext::input_detach`.
-        let input = stream::iter([event, backlog])
+        let input = stream::iter(events)
+            .chain(stream::once(ready(backlog)))
             .chain(stream::pending())
             .take_until_if(tripwire.clone())
             .boxed();
@@ -580,10 +616,10 @@ mod test {
         Controller::get().unwrap().reset();
 
         let (_guard, addr) = next_addr();
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = bind_test_listener(addr).await;
         let (retry_tx, retry_rx) = oneshot::channel();
         let peer = tokio::spawn(async move {
-            reset_connection(listener.accept().await.unwrap().0);
+            accept_and_reset_mid_send(&listener).await;
             reset_connection(listener.accept().await.unwrap().0);
             retry_tx.send(()).unwrap();
             loop {
@@ -591,16 +627,15 @@ mod test {
             }
         });
 
-        // The first event fills the pending batch on its own, so the second one is still inside
-        // the production `EventArray` adapter, which has already taken the whole array from the
-        // buffer, when the input is detached.
+        // The first `FULL_BATCH_EVENT_COUNT` events fill the pending batch, so the trailing
+        // event is still inside the production `EventArray` adapter, which has already taken the
+        // whole array from the buffer, when the input is detached.
         let (sent_batch, sent_status) = BatchNotifier::new_with_receiver();
         let (unsent_batch, unsent_status) = BatchNotifier::new_with_receiver();
-        let array = EventArray::Logs(vec![
-            LogEvent::from_str_legacy("x".repeat(4 * 1_024 * 1_024))
-                .with_batch_notifier(&sent_batch),
-            LogEvent::from_str_legacy("unsent").with_batch_notifier(&unsent_batch),
-        ]);
+        let mut logs = stalling_logs(FULL_BATCH_EVENT_COUNT, &sent_batch);
+        logs.push(LogEvent::from_str_legacy("unsent").with_batch_notifier(&unsent_batch));
+        let expected_discarded = f64::from(u32::try_from(logs.len()).unwrap());
+        let array = EventArray::Logs(logs);
         drop((sent_batch, unsent_batch));
 
         let (trigger, tripwire) = Tripwire::new();
@@ -618,8 +653,11 @@ mod test {
         assert_eq!(sent_status.await, BatchStatus::Errored);
         // Dropping the event without a status would report it as delivered.
         assert_eq!(unsent_status.await, BatchStatus::Errored);
-        // One event was queued in the batch and one was drained from the input.
-        assert_eq!(counter_value("component_discarded_events_total"), 2.0);
+        // `FULL_BATCH_EVENT_COUNT` events were queued in the batch and one was drained from input.
+        assert_eq!(
+            counter_value("component_discarded_events_total"),
+            expected_discarded
+        );
     }
 
     #[tokio::test]
@@ -666,24 +704,24 @@ mod test {
         trace_init();
 
         let (_guard, addr) = next_addr();
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = bind_test_listener(addr).await;
         let (batch, batch_status) = BatchNotifier::new_with_receiver();
-        let payload = "x".repeat(4 * 1_024 * 1_024);
-        let event = Event::Log(LogEvent::from_str_legacy(&payload)).with_batch_notifier(&batch);
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let events = stalling_events(FULL_BATCH_EVENT_COUNT / 2, &batch);
+        let expected_wire_bytes = events.len() * (FULL_BATCH_EVENT_BYTES + 1);
+        for event in events {
+            input_tx.send(event).unwrap();
+        }
         drop(batch);
 
-        // The input ends normally (as on shutdown) while the sink is backing off after the first
-        // reset. Without a detach, the queued event must still be delivered on reconnect.
-        let input = stream::once(ready(event))
-            .chain(
-                stream::once(tokio::time::sleep(Duration::from_millis(50)))
-                    .filter_map(|()| ready(None)),
-            )
-            .boxed();
+        let input = UnboundedReceiverStream::new(input_rx).boxed();
         let (_trigger, tripwire) = Tripwire::new();
 
         let receive = async {
-            reset_connection(listener.accept().await.unwrap().0);
+            accept_and_reset_mid_send(&listener).await;
+            // End the input normally (as on shutdown) while the sink is retrying after the first
+            // reset. Without a detach, the queued events must still be delivered on reconnect.
+            drop(input_tx);
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             socket.read_to_end(&mut bytes).await.unwrap();
@@ -696,7 +734,7 @@ mod test {
         .unwrap();
 
         result.unwrap();
-        assert_eq!(received.len(), payload.len() + 1);
+        assert_eq!(received.len(), expected_wire_bytes);
         assert_eq!(batch_status.await, BatchStatus::Delivered);
     }
 
@@ -706,15 +744,22 @@ mod test {
         Controller::get().unwrap().reset();
 
         let (_guard, addr) = next_addr();
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = bind_test_listener(addr).await;
         let (batch, batch_status) = BatchNotifier::new_with_receiver();
-        let payload = "x".repeat(4 * 1_024 * 1_024);
-        let event = Event::Log(LogEvent::from_str_legacy(&payload)).with_batch_notifier(&batch);
-        let json_bytes = u32::try_from(event.estimated_json_encoded_size_of().get()).unwrap();
+        let events = stalling_events(FULL_BATCH_EVENT_COUNT / 2, &batch);
+        let event_count = events.len();
+        let expected_wire_bytes = event_count * (FULL_BATCH_EVENT_BYTES + 1);
+        let json_bytes = u32::try_from(
+            events
+                .iter()
+                .map(|event| event.estimated_json_encoded_size_of().get())
+                .sum::<usize>(),
+        )
+        .unwrap();
         drop(batch);
 
         let receive = async {
-            reset_connection(listener.accept().await.unwrap().0);
+            accept_and_reset_mid_send(&listener).await;
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
             socket.read_to_end(&mut bytes).await.unwrap();
@@ -722,7 +767,7 @@ mod test {
         };
         let (result, received) = timeout(TEST_TIMEOUT, async {
             tokio::join!(
-                test_sink(addr, None).run(stream::iter([event]).boxed()),
+                test_sink(addr, None).run(stream::iter(events).boxed()),
                 receive
             )
         })
@@ -730,13 +775,20 @@ mod test {
         .unwrap();
 
         result.unwrap();
-        assert_eq!(received.len(), payload.len() + 1);
-        assert_eq!(&received[..payload.len()], payload.as_bytes());
-        assert_eq!(received.last(), Some(&b'\n'));
+        assert_eq!(received.len(), expected_wire_bytes);
+        let expected_line = format!("{}\n", "x".repeat(FULL_BATCH_EVENT_BYTES));
+        assert!(
+            received
+                .chunks_exact(expected_line.len())
+                .all(|chunk| chunk == expected_line.as_bytes())
+        );
         assert_eq!(batch_status.await, BatchStatus::Delivered);
         assert!(counter_value("component_errors_total") >= 1.0);
         assert_eq!(counter_value("component_discarded_events_total"), 0.0);
-        assert_eq!(counter_value("component_sent_events_total"), 1.0);
+        assert_eq!(
+            counter_value("component_sent_events_total"),
+            f64::from(u32::try_from(event_count).unwrap())
+        );
         assert_eq!(
             counter_value("component_sent_event_bytes_total"),
             f64::from(json_bytes)
