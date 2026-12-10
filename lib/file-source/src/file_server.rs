@@ -2462,6 +2462,8 @@ where
                                 checkpoints
                                     .finish_reader(old.generation(), old.get_file_position());
                                 checkpoints.supersede_reader(old.generation());
+                                checkpoints
+                                    .resume_reader(old.generation(), replacement.generation());
                             } else {
                                 retired_identity_index.retire(fp_map, old_key);
                             }
@@ -3672,6 +3674,9 @@ where
                     );
                 } else {
                     checkpoints.register_reader(Some(file_id), watcher.generation(), position);
+                }
+                if let Some(previous) = start.and_then(|start| start.resumed_from) {
+                    checkpoints.resume_reader(previous, watcher.generation());
                 }
                 checkpoints.set_reader_gzip_read_skipped(
                     watcher.generation(),
@@ -8178,6 +8183,95 @@ mod tests {
         );
     }
 
+    /// A reader that continues from records another reader emitted inherits what was acknowledged
+    /// for them, not merely emitted, and receives the acknowledgements that arrive later.
+    #[tokio::test]
+    async fn resumed_reader_persists_only_what_its_predecessor_delivered() {
+        #[derive(Clone, Copy, Debug)]
+        enum Resume {
+            /// The archive is discovered while the original is still being read.
+            Copy,
+            /// The original was rewritten before its archive was discovered.
+            CopyTruncate,
+        }
+
+        for resume in [Resume::Copy, Resume::CopyTruncate] {
+            for (first_delivered, second_delivered, expected) in [
+                (true, false, Some(6)),
+                (true, true, Some(13)),
+                (false, true, Some(13)),
+                (false, false, None),
+            ] {
+                let case = format!("{resume:?}, {first_delivered}, {second_delivered}");
+                let directory = tempfile::tempdir().unwrap();
+                let current = directory.path().join("app.log");
+                let archive = directory.path().join("app.log.1");
+                std::fs::write(&current, b"first\nsecond\n").unwrap();
+
+                let paths_provider = crate::paths_provider::Glob::new(
+                    &[directory.path().join("app.log*")],
+                    &[],
+                    glob::MatchOptions::default(),
+                    NoopEmitter,
+                )
+                .unwrap();
+                let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+                server.ignore_checkpoints = false;
+                let mut small = file_source_common::KnownSmallFiles::default();
+                let file_id = fingerprint(&mut server, &current).await;
+                let checkpoint_directory = tempfile::tempdir().unwrap();
+                let checkpointer = Checkpointer::new(checkpoint_directory.path());
+                let checkpoints = checkpointer.view();
+                let mut readers = ReaderRegistry::new();
+                let wakeup = NotifyWakeup::default();
+                let _ = server
+                    .discover(&mut readers, &mut small, &checkpoints, None, &wakeup)
+                    .await;
+                let watcher = readers.get_mut(&file_id).unwrap();
+                let generation = watcher.generation();
+                let mut lines = Vec::new();
+                read_watcher_batch(watcher, file_id, &mut lines, usize::MAX, |_| {})
+                    .await
+                    .unwrap();
+                checkpoints.record_read(generation, watcher.get_file_position(), Some(13));
+                if first_delivered {
+                    checkpoints.acknowledge_reader(generation, 6);
+                }
+
+                std::fs::copy(&current, &archive).unwrap();
+                if matches!(resume, Resume::CopyTruncate) {
+                    std::fs::write(&current, b"new\n").unwrap();
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&archive)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                    .unwrap();
+                for _ in 0..2 {
+                    let _ = server
+                        .discover(&mut readers, &mut small, &checkpoints, None, &wakeup)
+                        .await;
+                }
+                let resumed = readers.get(&file_id).expect("the archive must be tracked");
+                assert_eq!(resumed.path, archive, "{case}");
+                assert_eq!(resumed.get_file_position(), 13, "{case}");
+
+                // The second record's status only arrives once the archive has taken over.
+                if second_delivered {
+                    checkpoints.acknowledge_reader(generation, 13);
+                } else {
+                    checkpoints.finalize_reader(generation, 13);
+                }
+                checkpoints.remove_expired_before(Utc::now() + chrono::Duration::seconds(61));
+                checkpointer.write_checkpoints().await.unwrap();
+                let mut restored = Checkpointer::new(checkpoint_directory.path());
+                restored.read_checkpoints(None).await;
+                assert_eq!(restored.view().get(file_id), expected, "{case}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ignoring_checkpoints_keeps_live_progress_for_copy_handoff() {
         let directory = tempfile::tempdir().unwrap();
@@ -8953,6 +9047,7 @@ mod tests {
             position: 5,
             durable: true,
             resume_gzip: false,
+            resumed_from: None,
         });
         server
             .watch_new_file(path, key, start, &mut readers, &checkpoints, true)
