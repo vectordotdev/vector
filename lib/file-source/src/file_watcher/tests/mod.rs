@@ -1967,6 +1967,64 @@ async fn take_final_partial_line_salvages_unterminated_bytes_when_idle_is_reaped
     );
 }
 
+/// A record over `max_line_bytes` is reported as discarded before its delimiter arrives, so the
+/// prefix still buffered at EOF must not be emitted when the watcher is released.
+#[tokio::test]
+async fn discarded_oversized_tail_is_not_emitted_as_a_final_line() {
+    #[derive(Clone, Copy, Debug)]
+    enum Release {
+        Active,
+        Idle,
+        Deleted,
+    }
+
+    for (tail, emitted) in [("123456789", false), ("12345678", true)] {
+        for release in [Release::Active, Release::Idle, Release::Deleted] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.log");
+            std::fs::write(&path, format!("first\n{tail}")).unwrap();
+            let mut watcher = FileWatcher::new(
+                path,
+                ReadFrom::Beginning,
+                None,
+                8,
+                Bytes::from_static(b"\n"),
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(watcher.read_line().await.unwrap().raw_line.is_some());
+            let at_eof = watcher.read_line().await.unwrap();
+            assert!(at_eof.raw_line.is_none());
+            assert_eq!(
+                at_eof.discarded_for_size_and_truncated.is_empty(),
+                emitted,
+                "only the oversized tail is reported as discarded"
+            );
+
+            let last = match release {
+                Release::Active => watcher.take_final_partial_line(),
+                Release::Idle => {
+                    watcher.deactivate().await;
+                    assert!(watcher.is_idle());
+                    watcher.take_final_partial_line()
+                }
+                Release::Deleted => {
+                    watcher.set_file_findable(false);
+                    let last = watcher.read_line().await.unwrap().raw_line;
+                    assert!(watcher.dead());
+                    last
+                }
+            };
+            assert_eq!(
+                last.map(|line| line.bytes),
+                emitted.then(|| Bytes::from(tail)),
+                "release={release:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn take_final_partial_line_salvages_from_active_watcher_too() {
     // Regression test for a bug found in review: `remove_after`-driven removal of an `Active`

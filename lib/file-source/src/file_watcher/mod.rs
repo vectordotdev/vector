@@ -2067,8 +2067,8 @@ impl FileWatcher {
                         unreachable!("state is Active: nothing transitions it mid-read")
                     };
                     let buf = buf.split().freeze();
-                    if buf.is_empty() {
-                        // EOF
+                    if buf.is_empty() || buf.len() > self.max_line_bytes {
+                        // EOF, or the prefix of a record already reported as discarded
                         *reached_eof = true;
                         Ok(RawLineResult {
                             raw_line: None,
@@ -2301,6 +2301,8 @@ impl FileWatcher {
     /// bytes, for either `Active` or `Idle`). Call this right before permanently reaping a watcher
     /// via a path that doesn't already go through `read_line` (which has its own flush for the
     /// `Active` case) -- otherwise these bytes are lost for good.
+    ///
+    /// Bytes over `max_line_bytes` are the prefix of a record already reported as discarded.
     pub fn take_final_partial_line(&mut self) -> Option<RawLine> {
         match &mut self.state {
             WatcherState::Idle {
@@ -2308,9 +2310,10 @@ impl FileWatcher {
                 ..
             } => pending_partial_line
                 .take()
+                .filter(|(_, bytes)| bytes.len() <= self.max_line_bytes)
                 .map(|(offset, bytes)| RawLine { offset, bytes }),
             WatcherState::Active { buf, .. } => {
-                if buf.is_empty() {
+                if buf.is_empty() || buf.len() > self.max_line_bytes {
                     return None;
                 }
                 let bytes = buf.split().freeze();
