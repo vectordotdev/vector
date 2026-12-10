@@ -632,8 +632,14 @@ async fn trace_relay() {
 mod tests {
     use datadog_proto::trace::{Span, SpanEvent, SpanLink, TraceChunk, TracerPayload};
 
-    use super::rules::fixtures::*;
+    use super::rules::{fixtures::*, target_mapping};
     use super::*;
+
+    /// Today's relay output for `full_record`. Built from `RULES` so deleting a gap needs no test
+    /// change; each rule's own `check` verifies its `apply` independently.
+    fn relayed() -> AgentPayload {
+        expected_mapping(full_record(), None)
+    }
 
     fn span(service: &str, trace_id: u64, span_id: u64, parent_id: u64) -> Span {
         Span {
@@ -733,12 +739,14 @@ mod tests {
     }
 
     #[test]
-    fn expected_mapping_covers_target_gaps_and_tag_precedence() {
-        assert_eq!(expected_mapping(full_record(), None), relayed_record());
-        assert_eq!(
-            compare(&[full_record()], &[relayed_record()]),
-            Vec::<String>::new()
-        );
+    fn rules_match_their_hand_written_checks() {
+        assert_eq!(target_mapping(full_record()), target_record());
+        let original = full_record();
+        let mut record = original.clone();
+        for rule in RULES {
+            (rule.apply)(&original, &mut record);
+            (rule.check)(&record);
+        }
     }
 
     #[test]
@@ -762,7 +770,7 @@ mod tests {
             RuleKind::Target => Applied,
             RuleKind::Gap { .. } => Observed,
         };
-        let relayed = statuses(relayed_record());
+        let relayed = statuses(relayed());
         for rule in RULES {
             assert_eq!(relayed[rule.id], unfixed(rule), "{}", rule.id);
         }
@@ -796,7 +804,7 @@ mod tests {
 
     #[test]
     fn rule_statuses_do_not_flag_unrelated_regression_as_stale() {
-        let mut regressed = relayed_record();
+        let mut regressed = relayed();
         regressed.tracer_payloads[0].env = "wrong".into();
         let statuses = statuses(regressed);
         for rule in RULES {
@@ -855,7 +863,7 @@ mod tests {
         // gap produces. Normalizing both sides would let these changes pass unnoticed.
         macro_rules! changed {
             ($($field:ident $([$index:literal])?).+ => $value:expr) => {{
-                let mut output = relayed_record();
+                let mut output = relayed();
                 output.$($field $([$index])?).+ = $value;
                 let differences = compare(&[full_record()], &[output]);
                 assert_eq!(differences.len(), 1, "{}", stringify!($($field).+));
@@ -867,7 +875,7 @@ mod tests {
         changed!(tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
         changed!(target_tps => 7.0);
         changed!(error_tps => 7.0);
-        changed!(rare_sampler_enabled => !relayed_record().rare_sampler_enabled);
+        changed!(rare_sampler_enabled => !relayed().rare_sampler_enabled);
         changed!(tracer_payloads[0].container_id => "wrong".into());
         changed!(tracer_payloads[0].language_name => "wrong".into());
         changed!(tracer_payloads[0].language_version => "wrong".into());
@@ -951,8 +959,8 @@ mod tests {
         let mut second = full_record();
         second.agent_version = "another-agent".into();
         let input = [full_record(), second];
-        let first = relayed_record();
-        let mut second = relayed_record();
+        let first = relayed();
+        let mut second = relayed();
         second.agent_version = "another-agent".into();
         let output = [second, first.clone()];
         assert_eq!(compare(&input, &output), Vec::<String>::new());
@@ -1188,14 +1196,15 @@ mod tests {
             .meta
             .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
         spans.push(span("service", 1, 3, 2));
-        let mut output = relayed_record();
+        let mut output = relayed();
         let output_spans = &mut output.tracer_payloads[0].chunks[0].spans;
         output_spans[0]
             .meta
             .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
-        let mut child = span("service", 1, 3, 2);
-        child.meta.insert("_dd.p.dm".into(), "-4".into());
-        output_spans.push(child);
+        let mut child = full_record();
+        child.tracer_payloads[0].chunks[0].spans = vec![span("service", 1, 3, 2)];
+        let mut child = expected_mapping(child, None);
+        output_spans.push(child.tracer_payloads[0].chunks[0].spans.remove(0));
         assert_eq!(compare(&[input.clone()], &[output]), Vec::<String>::new());
 
         // An unmapped envelope must fail for the legacy untagged child too.
@@ -1239,32 +1248,32 @@ mod tests {
     fn sampling_mechanism_target_covers_edge_cases() {
         // Chunk tag propagates to an untagged span.
         assert_eq!(
-            dm_values(&expected_mapping(dm_record(Some("-4"), None), None)),
+            dm_values(&target_mapping(dm_record(Some("-4"), None))),
             (Some("-4"), Some("-4"))
         );
 
         // Unsigned form canonicalizes to `-<n>`.
         assert_eq!(
-            dm_values(&expected_mapping(dm_record(Some("4"), None), None)),
+            dm_values(&target_mapping(dm_record(Some("4"), None))),
             (Some("-4"), Some("-4"))
         );
 
         // Chunk tag wins over differing span meta.
         assert_eq!(
-            dm_values(&expected_mapping(dm_record(Some("-3"), Some("-4")), None)),
+            dm_values(&target_mapping(dm_record(Some("-3"), Some("-4")))),
             (Some("-3"), Some("-3"))
         );
 
         // Span-only mechanism propagates to chunk tags.
         assert_eq!(
-            dm_values(&expected_mapping(dm_record(None, Some("-4")), None)),
+            dm_values(&target_mapping(dm_record(None, Some("-4")))),
             (Some("-4"), Some("-4"))
         );
 
         // Unparseable values are dropped.
         for bad in ["+4", "bad"] {
             assert_eq!(
-                dm_values(&expected_mapping(dm_record(Some(bad), Some(bad)), None)),
+                dm_values(&target_mapping(dm_record(Some(bad), Some(bad)))),
                 (None, None)
             );
         }
@@ -1274,7 +1283,7 @@ mod tests {
         let span = &mut with_other_maps.tracer_payloads[0].chunks[0].spans[0];
         span.metrics.insert("_dd.p.dm".into(), 4.0);
         span.meta_struct.insert("_dd.p.dm".into(), vec![1, 2, 3]);
-        let target = expected_mapping(with_other_maps, None);
+        let target = target_mapping(with_other_maps);
         assert_eq!(dm_values(&target), (Some("-3"), Some("-3")));
         let target_span = &target.tracer_payloads[0].chunks[0].spans[0];
         assert!(!target_span.metrics.contains_key("_dd.p.dm"));
@@ -1285,9 +1294,6 @@ mod tests {
         bad_collision.tracer_payloads[0].chunks[0].spans[0]
             .metrics
             .insert("_dd.p.dm".into(), 4.0);
-        assert_eq!(
-            dm_values(&expected_mapping(bad_collision, None)),
-            (None, None)
-        );
+        assert_eq!(dm_values(&target_mapping(bad_collision)), (None, None));
     }
 }
