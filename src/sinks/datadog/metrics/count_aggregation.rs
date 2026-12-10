@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
     time::Duration,
@@ -70,7 +71,14 @@ impl CountBucket {
             mut resources,
             ..
         } = split_series_tags(&metric, log_schema());
-        resources.sort_unstable();
+        // Forwarding decoders use the last host/device resource, so their wire order matters.
+        resources.sort_by(|left, right| {
+            if left.0 == right.0 && matches!(left.0.as_str(), "host" | "device") {
+                Ordering::Equal
+            } else {
+                left.cmp(right)
+            }
+        });
         let key = CountKey {
             api_key: metric
                 .metadata()
@@ -200,6 +208,7 @@ mod tests {
     use futures::{FutureExt as _, Stream, StreamExt as _, channel::mpsc, stream};
     use tokio::time::{Instant, advance};
     use vector_lib::{
+        config::log_schema,
         event::{
             BatchNotifier, BatchStatus, EventStatus, Metric, MetricKind, MetricValue,
             metric::MetricSketch,
@@ -210,6 +219,7 @@ mod tests {
     };
 
     use super::{CountAggregationConfig, CountBucket, aggregate_counts_with_clock};
+    use crate::sinks::datadog::metrics::encoder::split_series_tags;
 
     fn aggregate_counts_at(
         input: impl Stream<Item = Metric> + Send,
@@ -285,6 +295,68 @@ mod tests {
             .collect();
         actual.sort_by_key(|(host, _)| *host);
         assert_eq!(actual, [("first", 5.0), ("second", 3.0)]);
+    }
+
+    #[test]
+    fn conflicting_host_and_device_resources_preserve_wire_order() {
+        for kind in ["host", "device"] {
+            for reverse in [false, true] {
+                let mut input = [
+                    count(3.0).with_tags(Some(metric_tags!(
+                        kind => "first",
+                        format!("resource.{kind}") => "second",
+                    ))),
+                    count(5.0).with_tags(Some(metric_tags!(
+                        kind => "second",
+                        format!("resource.{kind}") => "first",
+                    ))),
+                ];
+                if reverse {
+                    input.reverse();
+                }
+                let mut bucket = CountBucket::default();
+                for metric in input {
+                    bucket.push(metric, start());
+                }
+                let output: Vec<_> = bucket.drain().collect();
+                assert_eq!(output.len(), 2, "resource kind: {kind}");
+                let mut actual: Vec<_> = output
+                    .iter()
+                    .map(|metric| {
+                        let MetricValue::Counter { value } = metric.value() else {
+                            unreachable!()
+                        };
+                        let resources = split_series_tags(metric, log_schema()).resources;
+                        let host = resources
+                            .into_iter()
+                            .rfind(|(resource_kind, _)| resource_kind == kind)
+                            .unwrap()
+                            .1;
+                        (host, *value)
+                    })
+                    .collect();
+                actual.sort_by(|left, right| left.0.cmp(&right.0));
+                assert_eq!(
+                    actual,
+                    [("first".to_owned(), 5.0), ("second".to_owned(), 3.0)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generic_resource_value_order_shares_a_count_bucket() {
+        let mut bucket = CountBucket::default();
+        for (resources, value) in [(["first", "second"], 3.0), (["second", "first"], 5.0)] {
+            let mut tags = metric_tags!();
+            for resource in resources {
+                tags.insert("resource.container".into(), resource);
+            }
+            bucket.push(count(value).with_tags(Some(tags)), start());
+        }
+        let output: Vec<_> = bucket.drain().collect();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].value(), &MetricValue::Counter { value: 8.0 });
     }
 
     #[test]
