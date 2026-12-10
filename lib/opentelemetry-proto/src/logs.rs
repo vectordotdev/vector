@@ -319,6 +319,30 @@ impl ExportLogsServiceRequest {
         self.push_log_record(encode_log_record(log, log_schema()));
     }
 
+    /// Append a request prepared by [`log_event_to_export_request`] after another native log.
+    ///
+    /// Return whether the last resource group was reused. Append other request shapes intact.
+    #[must_use]
+    pub fn push_prepared_native_log(&mut self, mut request: Self) -> bool {
+        if let [resource] = request.resource_logs.as_mut_slice()
+            && resource.schema_url.is_empty()
+            && let [scope] = resource.scope_logs.as_mut_slice()
+            && scope.schema_url.is_empty()
+            && let [record] = scope.log_records.as_mut_slice()
+        {
+            let groups = self.resource_logs.len();
+            self.push_log_record(ResourceLog {
+                resource: resource.resource.take(),
+                scope: scope.scope.take(),
+                log_record: std::mem::take(record),
+            });
+            self.resource_logs.len() == groups
+        } else {
+            self.resource_logs.append(&mut request.resource_logs);
+            false
+        }
+    }
+
     fn push_log_record(
         &mut self,
         ResourceLog {

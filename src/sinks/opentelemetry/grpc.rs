@@ -514,7 +514,9 @@ impl Service<OtlpGrpcRequest> for OtlpGrpcService {
 
         let future = async move {
             let had_partial_success = match req.signal {
-                OtlpSignal::Logs(payload) => {
+                OtlpSignal::Logs {
+                    request: payload, ..
+                } => {
                     let mut client = LogsServiceClient::with_origin(transport, req.uri);
                     if let Some(encoding) = compression {
                         client = client.send_compressed(encoding).accept_compressed(encoding);
@@ -607,14 +609,17 @@ impl Partitioner for GrpcPartitioner {
 
 #[derive(Clone)]
 enum OtlpSignal {
-    Logs(ExportLogsServiceRequest),
+    Logs {
+        request: ExportLogsServiceRequest,
+        ends_with_native_log: bool,
+    },
     Metrics(ExportMetricsServiceRequest),
 }
 
 impl OtlpSignal {
     fn encoded_len(&self) -> usize {
         match self {
-            Self::Logs(request) => request.encoded_len(),
+            Self::Logs { request, .. } => request.encoded_len(),
             Self::Metrics(request) => request.encoded_len(),
         }
     }
@@ -625,19 +630,61 @@ impl OtlpGrpcRequest {
         self.metadata.request_encoded_size()
     }
 
-    fn merge(mut self, next: Self) -> Self {
-        match (&mut self.signal, next.signal) {
-            (OtlpSignal::Logs(batch), OtlpSignal::Logs(request)) => {
-                batch.resource_logs.extend(request.resource_logs);
+    fn merge(mut self, next: Self) -> (Self, bool) {
+        let grouped = match (&mut self.signal, next.signal) {
+            (
+                OtlpSignal::Logs {
+                    request: batch,
+                    ends_with_native_log,
+                },
+                OtlpSignal::Logs {
+                    request,
+                    ends_with_native_log: next_is_native,
+                },
+            ) => {
+                let grouped = if *ends_with_native_log && next_is_native {
+                    batch.push_prepared_native_log(request)
+                } else {
+                    batch.resource_logs.extend(request.resource_logs);
+                    false
+                };
+                *ends_with_native_log = next_is_native;
+                grouped
             }
             (OtlpSignal::Metrics(batch), OtlpSignal::Metrics(request)) => {
                 batch.resource_metrics.extend(request.resource_metrics);
+                false
             }
             _ => unreachable!("the partition key includes the signal"),
-        }
+        };
         self.metadata = self.metadata + &next.metadata;
         self.finalizers.merge(next.finalizers);
-        self
+        (self, grouped)
+    }
+
+    fn assemble_batch(batch: Vec<Self>) -> Option<Self> {
+        let mut events = batch.into_iter();
+        let mut request = events.next()?;
+        let mut grouped = false;
+        for event in events {
+            let (merged, reused_group) = request.merge(event);
+            request = merged;
+            grouped |= reused_group;
+        }
+        if grouped {
+            let size = request.signal.encoded_len();
+            debug_assert!(size <= request.metadata.request_encoded_size());
+            request.metadata = RequestMetadata::new(
+                request.metadata.event_count(),
+                request.metadata.events_byte_size(),
+                size,
+                size,
+                request
+                    .metadata
+                    .into_events_estimated_json_encoded_byte_size(),
+            );
+        }
+        Some(request)
     }
 }
 
@@ -724,15 +771,12 @@ where
                     Err(error) => reject_event(finalizers, error),
                 }
             })
-            // Each export has one repeated resource field, so concatenating its entries
-            // adds their individual encoded lengths exactly.
+            // The sum of the ungrouped encoded lengths bounds the size of the assembled request.
             .batched_partitioned(GrpcPartitioner, batch_settings.timeout, move |_| {
                 batch_settings.as_item_size_config(OtlpGrpcRequest::encoded_len)
             })
             .unwrap_infallible()
-            .filter_map(|(_, batch)| {
-                futures::future::ready(batch.into_iter().reduce(OtlpGrpcRequest::merge))
-            })
+            .filter_map(|(_, batch)| futures::future::ready(OtlpGrpcRequest::assemble_batch(batch)))
             .into_driver(self.service)
             .run()
             .await
@@ -748,7 +792,10 @@ fn encode_event(
     match event {
         Event::Log(log) if log.contains(event_path!(RESOURCE_LOGS_JSON_FIELD)) => {
             serializer.encode(Event::Log(log), &mut buf)?;
-            Ok(OtlpSignal::Logs(ExportLogsServiceRequest::decode(buf)?))
+            Ok(OtlpSignal::Logs {
+                request: ExportLogsServiceRequest::decode(buf)?,
+                ends_with_native_log: false,
+            })
         }
         Event::Log(log) if log.contains(event_path!(RESOURCE_METRICS_JSON_FIELD)) => {
             serializer.encode(Event::Log(log), &mut buf)?;
@@ -757,7 +804,10 @@ fn encode_event(
             )?))
         }
         Event::Log(log) if !log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) => {
-            Ok(OtlpSignal::Logs(log_event_to_export_request(log)))
+            Ok(OtlpSignal::Logs {
+                request: log_event_to_export_request(log),
+                ends_with_native_log: true,
+            })
         }
         Event::Log(_) | Event::Trace(_) => {
             Err("OTLP/gRPC export supports only logs and metrics".into())
@@ -792,12 +842,14 @@ fn reject_event(
 mod tests {
     use super::*;
 
+    use serde_json::json;
     use tokio::{net::TcpListener, sync::mpsc};
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::transport::Server;
     use tonic_types::ErrorDetails;
     use tracing::instrument::WithSubscriber as _;
     use vector_lib::{
+        codecs::encoding::{Encoder as EventEncoder, Framer, FramingConfig, SerializerConfig},
         event::{
             BatchNotifier, BatchStatus, LogEvent, Metric, MetricKind, MetricValue, TraceEvent,
         },
@@ -1106,7 +1158,10 @@ mod tests {
             let mut policy =
                 FibonacciRetryPolicy::new(1, local, local, OtlpGrpcRetryLogic, JitterMode::None);
             let mut request = OtlpGrpcRequest {
-                signal: OtlpSignal::Logs(ExportLogsServiceRequest::default()),
+                signal: OtlpSignal::Logs {
+                    request: ExportLogsServiceRequest::default(),
+                    ends_with_native_log: false,
+                },
                 uri: "http://localhost:4317".parse().unwrap(),
                 dynamic_headers: Vec::new(),
                 metadata: RequestMetadata::default(),
@@ -1142,8 +1197,19 @@ mod tests {
             assert!(size <= max_bytes);
             assert_eq!(req.metadata.request_encoded_size(), size);
             let count = req.metadata.event_count();
-            sent.send((matches!(req.signal, OtlpSignal::Logs(_)), count))
-                .unwrap();
+            let is_log_batch = if let OtlpSignal::Logs { request, .. } = req.signal {
+                let [resource] = request.resource_logs.as_slice() else {
+                    panic!("expected one resource group for the native logs");
+                };
+                let [scope] = resource.scope_logs.as_slice() else {
+                    panic!("expected one instrumentation scope");
+                };
+                assert_eq!(scope.log_records.len(), count);
+                true
+            } else {
+                false
+            };
+            sent.send((is_log_batch, count)).unwrap();
             futures::future::ready(Ok::<_, crate::Error>(OtlpGrpcResponse {
                 events_byte_size: req.metadata.into_events_estimated_json_encoded_byte_size(),
                 had_partial_success: false,
@@ -1185,6 +1251,86 @@ mod tests {
         assert_eq!(metric_batches, [1]);
     }
 
+    #[tokio::test]
+    async fn groups_native_logs_like_http_across_the_same_batch() {
+        let config: GrpcSinkConfig = serde_yaml::from_str("uri: http://localhost:4317").unwrap();
+        let native = |message| {
+            let mut log = LogEvent::from(message);
+            log.insert(event_path!("resources", "service.name"), "checkout");
+            log.insert(event_path!("scope", "name"), "sdk");
+            log
+        };
+        let relayed = LogEvent::try_from(json!({
+            "resourceLogs": [{
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]
+                },
+                "scopeLogs": [{
+                    "scope": {"name": "sdk"},
+                    "logRecords": [{"body": {"stringValue": "relayed"}}]
+                }]
+            }]
+        }))
+        .unwrap();
+        let empty_relay = LogEvent::try_from(json!({"resourceLogs": []})).unwrap();
+        let input = [
+            native("first"),
+            native("second"),
+            relayed,
+            native("third"),
+            empty_relay,
+            native("fourth"),
+            native("fifth"),
+        ]
+        .map(Event::Log);
+        let mut http_body = BytesMut::new();
+        EventEncoder::<Framer>::new(
+            FramingConfig::Bytes.build(),
+            SerializerConfig::Otlp.build().unwrap(),
+        )
+        .encode_batch_into(input.clone(), &mut http_body)
+        .unwrap();
+        let expected = ExportLogsServiceRequest::decode(http_body).unwrap();
+        let group_sizes: Vec<_> = expected
+            .resource_logs
+            .iter()
+            .map(|group| group.scope_logs[0].log_records.len())
+            .collect();
+        assert_eq!(group_sizes, [2, 1, 1, 2]);
+        assert_eq!(
+            expected.resource_logs[0].resource,
+            expected.resource_logs[1].resource
+        );
+        assert_eq!(
+            expected.resource_logs[0].scope_logs[0].scope,
+            expected.resource_logs[1].scope_logs[0].scope
+        );
+
+        let (sent, mut received) = mpsc::unbounded_channel();
+        let sink = OtlpGrpcSink {
+            config: config.validate().unwrap(),
+            service: tower::service_fn(move |req: OtlpGrpcRequest| {
+                let OtlpSignal::Logs { request, .. } = req.signal else {
+                    panic!("expected a logs export request");
+                };
+                assert_eq!(req.metadata.event_count(), 7);
+                assert_eq!(req.metadata.request_encoded_size(), request.encoded_len());
+                sent.send(request).unwrap();
+                futures::future::ready(Ok::<_, crate::Error>(OtlpGrpcResponse {
+                    events_byte_size: req.metadata.into_events_estimated_json_encoded_byte_size(),
+                    had_partial_success: false,
+                }))
+            }),
+        };
+        Box::new(sink)
+            .run(Box::pin(futures::stream::iter(input)))
+            .await
+            .unwrap();
+
+        assert_eq!(received.try_recv().unwrap(), expected);
+        assert!(received.try_recv().is_err(), "expected one export");
+    }
+
     #[test]
     fn grpc_origin_preserves_scheme_and_path_prefix() {
         let uri = grpc_origin(&"http://localhost:4317/collector/".parse().unwrap(), true).unwrap();
@@ -1195,8 +1341,10 @@ mod tests {
     #[test]
     fn encodes_native_log() {
         let mut serializer = OtlpSerializer::new().unwrap();
-        let OtlpSignal::Logs(request) =
-            encode_event(&mut serializer, Event::Log(LogEvent::from("native log"))).unwrap()
+        let OtlpSignal::Logs {
+            request,
+            ends_with_native_log: true,
+        } = encode_event(&mut serializer, Event::Log(LogEvent::from("native log"))).unwrap()
         else {
             panic!("expected a logs export request");
         };
