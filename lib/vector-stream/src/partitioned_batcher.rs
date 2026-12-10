@@ -870,24 +870,32 @@ mod test {
         );
         assert_eq!(flush_count("timeout"), 1);
 
-        // Poll::Pending timeout path: key 0 expires while input is pending.
-        assert!(futures::poll!(batcher.next()).is_pending());
-        advance(timeout).await;
+        // Shutdown path: remaining batch (key 0) flushes when input ends.
+        drop(tx);
         assert_eq!(
             batcher.next().await.unwrap().unwrap(),
             (0, vec![TestItem(2)])
         );
-        assert_eq!(flush_count("timeout"), 2);
-
-        // Shutdown path: remaining batch flushes when input ends.
-        tx.unbounded_send(TestItem(1)).unwrap();
-        drop(tx);
-        assert_eq!(
-            batcher.next().await.unwrap().unwrap(),
-            (1, vec![TestItem(1)])
-        );
         assert!(batcher.next().await.is_none());
         assert_eq!(flush_count("shutdown"), 1);
+
+        // Poll::Pending timeout path: TestTimer pops from the end, so the top-of-poll_next
+        // check returns None and the input-Pending check expires key 0.
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(TestItem(2)).unwrap();
+        let partitioner = TestPartitioner {
+            key_space: NonZeroU8::new(2).unwrap(),
+        };
+        let timer = TestTimer::new(vec![Poll::Ready(Some(0)), Poll::Ready(None)]);
+        let mut batcher = PartitionedBatcher::with_timer(rx, partitioner, timer, move |_: &u8| {
+            settings.as_item_size_config(|item: &TestItem| usize::try_from(item.0).unwrap())
+        });
+        assert_eq!(
+            futures::poll!(batcher.next()),
+            Poll::Ready(Some(Ok((0, vec![TestItem(2)]))))
+        );
+        assert_eq!(flush_count("timeout"), 2);
+        drop(tx);
     }
 
     #[tokio::test(start_paused = true)]
