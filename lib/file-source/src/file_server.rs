@@ -3235,7 +3235,11 @@ where
     /// Remove only idle watchers whose deadline is due, after checking each file once more for
     /// delayed or dropped notify events. This pass exists so a notify source can reap an unchanged
     /// idle file without waiting for the reconciliation backstop.
-    async fn remove_idle_watchers_due(&self, fp_map: &mut ReaderRegistry, lines: &mut Vec<Line>) {
+    async fn remove_idle_watchers_due(
+        &mut self,
+        fp_map: &mut ReaderRegistry,
+        lines: &mut Vec<Line>,
+    ) {
         for (&file_id, watcher) in &mut *fp_map {
             self.recheck_idle_watcher_before_removal(watcher, file_id, lines)
                 .await;
@@ -3245,7 +3249,7 @@ where
     /// Recheck an idle watcher's file before applying its removal deadline. A notify event can be
     /// delayed or dropped, so the deadline alone is not enough evidence that the file is unchanged.
     async fn recheck_idle_watcher_before_removal(
-        &self,
+        &mut self,
         watcher: &mut FileWatcher,
         file_id: FileFingerprint,
         lines: &mut Vec<Line>,
@@ -3261,7 +3265,18 @@ where
         }
         match watcher.check_for_new_data().await {
             Ok(true) => {
-                if !watcher.path_has_tracked_identity().await {
+                // No discovery pass has examined this change yet. The saved offset is only valid
+                // for the content it was read from, so a replacement or an in-place rewrite is
+                // left for discovery to reposition.
+                let content_is_tracked = match watcher.identity() {
+                    Some(identity) => {
+                        self.fingerprinter
+                            .fingerprint_matches_identity(&watcher.path, Some(file_id), identity)
+                            .await
+                    }
+                    None => false,
+                };
+                if !content_is_tracked {
                     watcher.invalidate_idle_bookkeeping();
                     watcher.defer_idle_removal(IDLE_REMOVAL_RETRY_INTERVAL);
                     return;
@@ -3303,7 +3318,7 @@ where
         reason = "Shutdown draining keeps its ordering rules in one place."
     )]
     async fn poll_idle_watchers(
-        &self,
+        &mut self,
         fp_map: &mut ReaderRegistry,
         lines: &mut Vec<Line>,
         notify_wakeup: &NotifyWakeup,
@@ -4784,7 +4799,7 @@ mod tests {
         std::fs::remove_file(&archive).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let file_server = FileServer {
+        let mut file_server = FileServer {
             paths_provider,
             max_read_bytes: 1024 * 1024,
             ignore_checkpoints: true,
@@ -5464,6 +5479,21 @@ mod tests {
             reconcile_interval: Duration::from_secs(1),
             idle_timeout: Some(Duration::from_secs(60)),
         }
+    }
+
+    async fn fingerprint(
+        server: &mut FileServer<crate::paths_provider::Glob<NoopEmitter>, NoopEmitter>,
+        path: &Path,
+    ) -> FileFingerprint {
+        server
+            .fingerprinter
+            .fingerprint_or_emit(
+                path,
+                &mut file_source_common::KnownSmallFiles::default(),
+                &NoopEmitter,
+            )
+            .await
+            .expect("the file must fingerprint")
     }
 
     #[tokio::test]
@@ -6205,7 +6235,7 @@ mod tests {
         while watcher.read_line().await.unwrap().raw_line.is_some() {}
         watcher.deactivate().await;
         assert!(watcher.is_idle());
-        let file_id = FileFingerprint::DevInode(0, 0);
+        let file_id = fingerprint(&mut file_server, &path).await;
         let mut fp_map = ReaderRegistry::from([(file_id, watcher)]);
 
         std::fs::OpenOptions::new()
@@ -6269,7 +6299,7 @@ mod tests {
             .unwrap();
             assert!(watcher.read_line().await.unwrap().raw_line.is_some());
             watcher.deactivate().await;
-            let file_id = FileFingerprint::DevInode(0, 0);
+            let file_id = fingerprint(&mut server, &path).await;
             let mut readers = ReaderRegistry::from([(file_id, watcher)]);
 
             std::fs::rename(&path, &archive).unwrap();
@@ -6345,6 +6375,75 @@ mod tests {
             timer_result.is_ok(),
             "timer rechecks must retry after an identity-probe failure"
         );
+    }
+
+    /// The removal timer can be the first to see an in-place rewrite. Resuming at the saved offset
+    /// would start in the middle of the new content, so only discovery may reposition the reader.
+    #[tokio::test]
+    async fn timer_recheck_defers_an_in_place_rewrite_to_discovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("app.log");
+        std::fs::write(&path, b"old\n").unwrap();
+
+        let paths_provider = crate::paths_provider::Glob::new(
+            &[directory.path().join("*.log")],
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut file_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        file_server.remove_after = Some(Duration::ZERO);
+        let mut small = file_source_common::KnownSmallFiles::default();
+        let checkpoints = CheckpointsView::default();
+        let mut readers = ReaderRegistry::default();
+        let mut lines = Vec::new();
+        let _ = file_server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        for watcher in readers.values_mut() {
+            while watcher.read_line().await.unwrap().raw_line.is_some() {}
+            watcher.deactivate().await;
+            assert!(watcher.is_idle());
+        }
+
+        // Opening for write keeps the inode, and the new content already exceeds the old offset.
+        std::fs::write(&path, b"new-a\nnew-b\n").unwrap();
+        file_server
+            .remove_idle_watchers_due(&mut readers, &mut lines)
+            .await;
+
+        assert!(path.exists(), "the rewritten file must not be removed");
+        assert!(lines.is_empty());
+        assert!(
+            readers.values().all(FileWatcher::is_idle),
+            "the timer must leave the rewrite to discovery"
+        );
+
+        let _ = file_server
+            .discover(
+                &mut readers,
+                &mut small,
+                &checkpoints,
+                None,
+                &NotifyWakeup::default(),
+            )
+            .await;
+        file_server
+            .poll_idle_watchers(&mut readers, &mut lines, &NotifyWakeup::default())
+            .await;
+        let watcher = readers.values_mut().next().expect("the reader is retained");
+        let mut read = Vec::new();
+        while let Some(line) = watcher.read_line().await.unwrap().raw_line {
+            read.push(line.bytes);
+        }
+        assert_eq!(read, [&b"new-a"[..], &b"new-b"[..]]);
     }
 
     #[tokio::test]
@@ -6578,9 +6677,10 @@ mod tests {
                     .poll_idle_watchers(&mut readers, &mut lines, &NotifyWakeup::default())
                     .await;
             }
-            assert!(
-                readers.get(&old_key).unwrap().is_active(),
-                "the changed idle file must reactivate"
+            assert_eq!(
+                readers.get(&old_key).unwrap().is_idle(),
+                timer_recheck,
+                "only the timer leaves the rewritten file to discovery"
             );
             restart_reactivated_watchers(&mut readers, &checkpoints);
 
@@ -6608,6 +6708,12 @@ mod tests {
                 "discovery must bind the restarted current-file generation"
             );
 
+            if timer_recheck {
+                server
+                    .poll_idle_watchers(&mut readers, &mut lines, &NotifyWakeup::default())
+                    .await;
+                restart_reactivated_watchers(&mut readers, &checkpoints);
+            }
             for (&fingerprint, watcher) in readers.reading_mut() {
                 let mut batch = Vec::new();
                 read_watcher_batch(watcher, fingerprint, &mut batch, usize::MAX, |_| {})
@@ -6820,7 +6926,7 @@ mod tests {
             NoopEmitter,
         )
         .unwrap();
-        let file_server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let mut file_server = test_file_server(paths_provider, directory.path().to_path_buf());
 
         let mut fp_map = ReaderRegistry::new();
         for (index, path) in [&named, &unnamed].into_iter().enumerate() {
