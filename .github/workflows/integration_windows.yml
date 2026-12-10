@@ -29,7 +29,7 @@ jobs:
               - "tests/integration/windows-event-log/**"
               - "scripts/environment/bootstrap-windows-2025.ps1"
               - "scripts/environment/binstall.sh"
-              - "scripts/environment/extract-zip.sh"
+              - "scripts/environment/download.sh"
               - "scripts/environment/install-protoc.sh"
               - ".github/workflows/integration_windows.yml"
 

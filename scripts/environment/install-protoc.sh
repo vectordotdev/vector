@@ -3,8 +3,6 @@ set -o errexit -o verbose
 
 # shellcheck source=scripts/environment/download.sh
 source "$(dirname "${BASH_SOURCE[0]}")/download.sh"
-# shellcheck source=scripts/environment/extract-zip.sh
-source "$(dirname "${BASH_SOURCE[0]}")/extract-zip.sh"
 
 # A parameter can be optionally passed to this script to specify an alternative
 # location to install protoc. Default is /usr/bin.
