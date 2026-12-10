@@ -1809,6 +1809,38 @@ mod tests {
     }
 
     #[test]
+    fn dropped_metric_describes_its_latest_failure() {
+        // A metric that fails again after `dropped` gets the new error in `%remap.dropped`, so
+        // that it matches the tags.
+        let abort = remap(RemapConfig {
+            source: Some("abort".to_owned()),
+            drop_on_abort: true,
+            reroute_dropped: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut abort_state = abort.new_state();
+        let dropped = transform_one_fallible(
+            &abort,
+            &mut abort_state,
+            dropped_metric(gauge_with_region()),
+        )
+        .expect_err("the metric should go to the dropped output")
+        .into_metric();
+        assert_eq!(
+            dropped
+                .metadata()
+                .value()
+                .get(path!("remap", "dropped", "reason")),
+            Some(&Value::from("abort"))
+        );
+        assert_eq!(
+            dropped.tag_value("metadata.dropped.reason").as_deref(),
+            Some("abort")
+        );
+    }
+
+    #[test]
     fn dropped_metric_error_can_be_read_downstream() {
         let read = remap(RemapConfig {
             source: Some(".tags.error = %remap.dropped.message".to_owned()),

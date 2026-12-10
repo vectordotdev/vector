@@ -229,8 +229,9 @@ components: transforms: "remap": {
 				and `component_kind`. Logs that use the Vector namespace get it in
 				`%vector.dropped`, other logs get it in `.metadata.dropped`, and metrics get
 				it in `%remap.dropped`. Metrics also get `metadata.dropped.*` tags, without
-				the message. A `remap` transform that takes this output can read the message
-				of a dropped metric, for example with
+				the message. If `%` or `%remap` already holds a value that isn't an object,
+				a metric gets only the tags. A `remap` transform that takes this output can
+				read the message of a dropped metric, for example with
 				`log(%remap.dropped.message, level: "warn")`.
 				"""
 		},
