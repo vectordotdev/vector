@@ -1892,6 +1892,167 @@ mod tests {
         );
     }
 
+    /// Catches `build` wiring the byte-counting layer onto the wrong client: events list and watch
+    /// responses must be counted in `component_received_bytes_total`, Lease traffic must not.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn built_source_counts_events_api_bytes_but_not_lease_bytes() {
+        use crate::{
+            config::{SourceConfig, SourceContext},
+            event::Metric,
+            sources::kubernetes_events::config::KubernetesEventsLeaderElectionConfig,
+        };
+        use axum::{body::Body as AxumBody, extract::State, http::Method, response::Response};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use vector_lib::{event::MetricValue, metrics::Controller};
+
+        struct MockApi {
+            lease: Mutex<String>,
+            event_bytes: AtomicUsize,
+            lease_bytes: AtomicUsize,
+        }
+
+        fn json(body: impl Into<AxumBody>) -> Response {
+            Response::builder()
+                .header("content-type", "application/json")
+                .body(body.into())
+                .unwrap()
+        }
+
+        async fn handle(
+            State(api): State<Arc<MockApi>>,
+            request: axum::extract::Request,
+        ) -> Response {
+            let uri = request.uri().to_string();
+            if request.uri().path().contains("/leases") {
+                let method = request.method().clone();
+                let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let mut lease = api.lease.lock().unwrap();
+                if method == Method::PUT {
+                    *lease = String::from_utf8(body.to_vec()).unwrap();
+                }
+                api.lease_bytes.fetch_add(lease.len(), Ordering::SeqCst);
+                return json(lease.clone());
+            }
+
+            if query_param(&uri, "watch").is_some() {
+                let line = mock_watch_line("ADDED", &make_event("watched", "51", Utc::now()));
+                api.event_bytes.fetch_add(line.len(), Ordering::SeqCst);
+                // Keep the watch open so the source does not reconnect during the test.
+                let body =
+                    futures::stream::once(
+                        async move { Ok::<_, std::io::Error>(Bytes::from(line)) },
+                    )
+                    .chain(futures::stream::pending());
+                return json(AxumBody::from_stream(body));
+            }
+
+            let list = serde_json::json!({
+                "apiVersion": "events.k8s.io/v1",
+                "kind": "EventList",
+                "metadata": { "resourceVersion": "50" },
+                "items": [make_event("listed", "45", Utc::now())],
+            })
+            .to_string();
+            api.event_bytes.fetch_add(list.len(), Ordering::SeqCst);
+            json(list)
+        }
+
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().unwrap();
+        controller.reset();
+
+        let api = Arc::new(MockApi {
+            // An unheld Lease, so the source takes it on the first attempt.
+            lease: Mutex::new(mock_lease_body("", 3, None)),
+            event_bytes: AtomicUsize::new(0),
+            lease_bytes: AtomicUsize::new(0),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .fallback(handle)
+            .with_state(Arc::clone(&api));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let kubeconfig = crate::test_util::temp_file();
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "apiVersion: v1
+kind: Config
+clusters:
+- name: mock
+  cluster:
+    server: http://{address}
+contexts:
+- name: mock
+  context:
+    cluster: mock
+    user: mock
+current-context: mock
+users:
+- name: mock
+  user: {{}}
+"
+            ),
+        )
+        .unwrap();
+
+        let config = KubernetesEventsConfig {
+            kube_config_file: Some(kubeconfig),
+            leader_election: KubernetesEventsLeaderElectionConfig {
+                enabled: true,
+                lease_name: Some("events".to_string()),
+                lease_namespace: Some("default".to_string()),
+                identity: "vector-0".to_string(),
+                ..Default::default()
+            },
+            ..KubernetesEventsConfig::default()
+        };
+        let (tx, mut rx) = SourceSender::new_test();
+        let source = config
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        let source = tokio::spawn(source);
+
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(10), rx.next())
+                .await
+                .expect("the listed and the watched event should be emitted")
+                .expect("the source output should stay open");
+        }
+
+        let received_bytes: f64 = controller
+            .capture_metrics()
+            .into_iter()
+            .filter(|metric: &Metric| metric.name() == "component_received_bytes_total")
+            .filter_map(|metric| match metric.value() {
+                MetricValue::Counter { value } => Some(*value),
+                _ => None,
+            })
+            .sum();
+        let event_bytes = api.event_bytes.load(Ordering::SeqCst);
+        assert!(
+            api.lease_bytes.load(Ordering::SeqCst) > 0,
+            "leadership must have been acquired through the mock Lease"
+        );
+        assert_eq!(
+            received_bytes,
+            f64::from(u32::try_from(event_bytes).unwrap()),
+            "only events API response bytes may be counted"
+        );
+
+        source.abort();
+        server.abort();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn run_active_prunes_cached_payloads_while_watch_is_idle_with_bookmarks() {
         use http::{Request, header::CONTENT_TYPE};
