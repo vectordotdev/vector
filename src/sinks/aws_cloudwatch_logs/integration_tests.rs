@@ -463,7 +463,7 @@ async fn cloudwatch_dynamic_group_with_log_group_class_default() {
     let log_group = create_client_test()
         .await
         .describe_log_groups()
-        .log_group_name_pattern(group_name.clone())
+        .log_group_name_prefix(group_name.clone())
         .limit(1)
         .send()
         .await
@@ -512,7 +512,7 @@ async fn cloudwatch_dynamic_group_with_log_group_class_set() {
     let log_group = create_client_test()
         .await
         .describe_log_groups()
-        .log_group_name_pattern(group_name.clone())
+        .log_group_name_prefix(group_name.clone())
         .limit(1)
         .send()
         .await
