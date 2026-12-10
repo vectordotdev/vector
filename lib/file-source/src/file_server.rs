@@ -29,7 +29,10 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     file_watcher::{FileWatcher, RawLineResult, identify_event_paths, identify_paths_in_tree},
-    notify_watcher::{NotifyDiscovery, NotifyMessage, file_symlink_targets},
+    notify_watcher::{
+        NotifyDiscovery, NotifyMessage, file_symlink_targets, is_behind_matched_symlink,
+        literal_directories,
+    },
     paths_provider::PathsProvider,
 };
 
@@ -2087,13 +2090,24 @@ where
             PrefixWanted::No
         };
         let mut matched_file_symlink_targets = HashSet::new();
-        let mut unresolved_matched_file_symlinks = false;
+        let mut matched_files_uncovered = false;
+        let cwd = std::env::current_dir().ok();
+        let literal_directories =
+            literal_directories(&self.paths_provider.watch_roots(), cwd.as_deref());
+        let mut matched_directories = HashSet::new();
         let mut retired_identity_index = RetiredIdentityIndex::default();
         for path in self.paths_provider.paths() {
             if notify_discovery.is_some() {
                 match file_symlink_targets(&path).await {
                     Ok(targets) => matched_file_symlink_targets.extend(targets),
-                    Err(_) => unresolved_matched_file_symlinks = true,
+                    Err(_) => matched_files_uncovered = true,
+                }
+                if !matched_files_uncovered
+                    && let Some(directory) = crate::absolutize(&path, cwd.as_deref()).parent()
+                    && matched_directories.insert(directory.to_owned())
+                {
+                    matched_files_uncovered =
+                        is_behind_matched_symlink(directory, &literal_directories).await;
                 }
             }
             let has_retired_identities = fp_map.has_retired_identities();
@@ -2734,7 +2748,7 @@ where
                 .update_matched_file_symlink_targets(
                     &self.paths_provider.watch_roots(),
                     matched_file_symlink_targets,
-                    unresolved_matched_file_symlinks,
+                    matched_files_uncovered,
                     &self.emitter,
                 )
                 .await;
@@ -13384,6 +13398,71 @@ mod tests {
         assert_ne!(watcher.generation(), old_generation);
         assert_eq!(checkpoints.get_acknowledged(old_key), None);
         assert_eq!(checkpoints.get_acknowledged(rewritten_key), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_symlink_matched_by_a_wildcard_leaves_coverage_incomplete() {
+        for (include, covered) in [
+            ("logs/*/*.log", false),
+            ("logs/**/*.log", false),
+            // Links in the literal part of a pattern have watches of their own.
+            ("logs/link/*.log", true),
+            ("logs/link/*/*.log", true),
+            ("data/v1/*/*.log", true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            std::fs::create_dir_all(root.join("data/v1/nested")).unwrap();
+            std::fs::create_dir(root.join("logs")).unwrap();
+            std::fs::write(root.join("data/v1/app.log"), b"first\n").unwrap();
+            std::fs::write(root.join("data/v1/nested/app.log"), b"second\n").unwrap();
+            std::os::unix::fs::symlink("v1", root.join("data/current")).unwrap();
+            let link = root.join("logs/link");
+            std::os::unix::fs::symlink("../data/current", &link).unwrap();
+
+            let pattern = root.join(include);
+            let mut discovery = NotifyDiscovery::new(std::slice::from_ref(&pattern), &NoopEmitter)
+                .await
+                .unwrap();
+            let paths = crate::paths_provider::Glob::new(
+                &[pattern],
+                &[],
+                glob::MatchOptions::default(),
+                NoopEmitter,
+            )
+            .unwrap();
+            let mut server = test_file_server(paths, root.to_path_buf());
+            let mut readers = ReaderRegistry::new();
+            let mut small = file_source_common::KnownSmallFiles::default();
+            let checkpoints = CheckpointsView::default();
+            let wakeup = NotifyWakeup::default();
+            let _ = server
+                .discover(
+                    &mut readers,
+                    &mut small,
+                    &checkpoints,
+                    Some(&mut discovery),
+                    &wakeup,
+                )
+                .await;
+            assert_ne!(readers.keys().count(), 0, "{include}");
+            assert_eq!(!discovery.has_uncovered_roots(), covered, "{include}");
+
+            if !covered {
+                std::fs::remove_file(&link).unwrap();
+                let _ = server
+                    .discover(
+                        &mut readers,
+                        &mut small,
+                        &checkpoints,
+                        Some(&mut discovery),
+                        &wakeup,
+                    )
+                    .await;
+                assert!(!discovery.has_uncovered_roots(), "{include}");
+            }
+        }
     }
 
     #[tokio::test]

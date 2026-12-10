@@ -1101,6 +1101,43 @@ pub(crate) async fn file_symlink_targets(path: &Path) -> Result<Vec<PathBuf>, st
     Ok(targets)
 }
 
+/// The directories the literal part of each pattern names. `resync_watches` follows the symlinks
+/// leading to them.
+pub(crate) fn literal_directories(
+    include_patterns: &[PathBuf],
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    compute_watch_directories(include_patterns)
+        .into_keys()
+        .map(|directory| crate::absolutize(&directory, cwd))
+        .collect()
+}
+
+/// Whether a matched file's `directory` is reached through a symlink that a wildcard matched.
+///
+/// Events do not cover such a directory: not every backend follows the link, and none registers the
+/// new directory when the link, or another one it leads through, is retargeted.
+pub(crate) async fn is_behind_matched_symlink(
+    directory: &Path,
+    literal_directories: &[PathBuf],
+) -> bool {
+    for ancestor in directory.ancestors() {
+        if literal_directories
+            .iter()
+            .any(|literal| literal.starts_with(ancestor))
+        {
+            break;
+        }
+        if fs::symlink_metadata(ancestor)
+            .await
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Canonicalize a watched directory when it exists, while preserving the unresolved suffix for a
 /// path whose final components have not been created yet. This mirrors the path representation
 /// used by `FSEvents` without preventing fallback watches for not-yet-created directories.
