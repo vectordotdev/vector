@@ -89,6 +89,30 @@ pub(super) struct IndexerAcknowledgement {
     total_pending_acks: AtomicU64,
 }
 
+/// Capacity held by a request until it can return an acknowledgement ID.
+/// Dropping an uncommitted reservation releases capacity without registering a finalizer.
+pub(super) struct AckReservation<'a> {
+    channel: Arc<Channel>,
+    total_pending_acks: &'a AtomicU64,
+    committed: bool,
+}
+
+impl AckReservation<'_> {
+    pub(super) fn commit(mut self, batch_rx: BatchStatusReceiver) -> u64 {
+        let ack_id = self.channel.get_ack_id(batch_rx);
+        self.committed = true;
+        ack_id
+    }
+}
+
+impl Drop for AckReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.total_pending_acks.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl IndexerAcknowledgement {
     #[allow(
         clippy::needless_pass_by_value,
@@ -109,7 +133,10 @@ impl IndexerAcknowledgement {
                     let now = Instant::now();
 
                     channels.retain(|_, channel| {
-                        now.duration_since(channel.get_last_used()).as_secs() <= max_idle_time
+                        // A request holding a reservation must be able to commit to this channel.
+                        Arc::strong_count(channel) > 1
+                            || now.duration_since(channel.get_last_used()).as_secs()
+                                <= max_idle_time
                     });
                 }
             });
@@ -123,6 +150,11 @@ impl IndexerAcknowledgement {
             shutdown,
             total_pending_acks: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_ack_count(&self) -> u64 {
+        self.total_pending_acks.load(Ordering::Relaxed)
     }
 
     #[allow(
@@ -155,17 +187,28 @@ impl IndexerAcknowledgement {
         channel_id: String,
         batch_rx: BatchStatusReceiver,
     ) -> Result<u64, Rejection> {
+        Ok(self.reserve(channel_id).await?.commit(batch_rx))
+    }
+
+    /// Checks capacity before parsing, without publishing an ACK for a possibly invalid request.
+    pub(super) async fn reserve(
+        &self,
+        channel_id: String,
+    ) -> Result<AckReservation<'_>, Rejection> {
         let channel = self.create_or_get_channel(channel_id).await?;
         let total_pending_acks = self.total_pending_acks.fetch_add(1, Ordering::Relaxed) + 1;
+        let reservation = AckReservation {
+            channel,
+            total_pending_acks: &self.total_pending_acks,
+            committed: false,
+        };
         if total_pending_acks > self.max_pending_acks
             && !self.drop_oldest_pending_ack_from_channels().await
         {
-            self.total_pending_acks.fetch_sub(1, Ordering::Relaxed);
             return Err(Rejection::from(ApiError::ServiceUnavailable));
         }
 
-        let ack_id = channel.get_ack_id(batch_rx);
-        Ok(ack_id)
+        Ok(reservation)
     }
 
     /// Gets the requested ack id statuses from a specified channel, creating the channel if it does not exist
@@ -288,6 +331,65 @@ mod tests {
 
     use super::{Channel, HecAcknowledgementsConfig, IndexerAcknowledgement};
     use crate::shutdown::ShutdownSignal;
+
+    #[tokio::test]
+    async fn test_reservation_releases_capacity_without_issuing_ack() {
+        let idx_ack = IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig {
+                max_pending_acks: NonZeroU64::new(1).unwrap(),
+                ..Default::default()
+            },
+            ShutdownSignal::noop(),
+        );
+        let reservation = idx_ack.reserve("channel".to_owned()).await.unwrap();
+        assert_eq!(idx_ack.pending_ack_count(), 1);
+        assert!(idx_ack.reserve("channel".to_owned()).await.is_err());
+        assert_eq!(idx_ack.pending_ack_count(), 1);
+        drop(reservation);
+        assert_eq!(idx_ack.pending_ack_count(), 0);
+        let reservation = idx_ack.reserve("channel".to_owned()).await.unwrap();
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        assert_eq!(reservation.commit(receiver), 0);
+        assert_eq!(idx_ack.pending_ack_count(), 1);
+        drop(batch);
+    }
+
+    #[tokio::test]
+    async fn test_reservation_keeps_channel_alive_until_commit() {
+        let idx_ack = IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig {
+                ack_idle_cleanup: true,
+                max_idle_time: NonZeroU64::new(1).unwrap(),
+                ..Default::default()
+            },
+            ShutdownSignal::noop(),
+        );
+        let reservation = idx_ack.reserve("channel".to_owned()).await.unwrap();
+        sleep(time::Duration::from_secs(3)).await;
+        let channel = idx_ack
+            .create_or_get_channel("channel".to_owned())
+            .await
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&channel, &reservation.channel));
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let ack_id = reservation.commit(receiver);
+        drop(batch);
+        time::timeout(time::Duration::from_secs(5), async {
+            loop {
+                let statuses = idx_ack
+                    .get_acks_status_from_channel("channel".to_owned(), &[ack_id])
+                    .await
+                    .unwrap();
+                if statuses[&ack_id] {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(idx_ack.pending_ack_count(), 0);
+    }
 
     #[tokio::test]
     async fn test_channel_get_ack_id_and_acks_status() {
@@ -517,10 +619,11 @@ mod tests {
             ..Default::default()
         };
         let idx_ack = IndexerAcknowledgement::new(config, shutdown);
-        let _channel = idx_ack
+        let channel = idx_ack
             .create_or_get_channel(String::from("channel-id-1"))
             .await
             .unwrap();
+        drop(channel);
         // Allow channel to expire and free up the max channel limit of 1
         sleep(time::Duration::from_secs(3)).await;
         assert!(

@@ -580,19 +580,16 @@ impl SplunkSource {
                             protocol,
                         });
 
-                        let (batch, mut receiver) =
+                        let (batch, receiver) =
                             BatchNotifier::maybe_new_with_receiver(idx_ack.is_some());
                         let decoder_in_use = decoder.is_some();
 
-                        // Without a decoder, register the ack id BEFORE iteration so
-                        // capacity-exhaustion (`ServiceUnavailable`) short-circuits
-                        // the request without parsing the body - byte-for-byte parity
-                        // with the pre-decoder behavior.
-                        let mut maybe_ack_id = None;
-                        if !decoder_in_use {
-                            maybe_ack_id =
-                                register_ack(idx_ack.clone(), receiver.take(), channel.clone())
-                                    .await?;
+                        // Preserve the early capacity check, but only register an ACK if
+                        // the request succeeds and its ID can be returned to the client.
+                        let mut reservation = None;
+                        if !decoder_in_use && let (Some(ack), Some(channel)) = (&idx_ack, &channel)
+                        {
+                            reservation = Some(ack.reserve(channel.clone()).await?);
                         }
 
                         let mut error = None;
@@ -625,20 +622,15 @@ impl SplunkSource {
                             }
                         }
 
-                        // With a decoder, defer ack registration until we know whether
-                        // the codec emitted anything *and* whether it dropped any
-                        // frames. Also skip ack registration when a later envelope
-                        // errored even if earlier ones produced events: the client
-                        // gets a 400 and never sees the ack id, so registering it
-                        // only leaks pending-ack capacity.
-                        if decoder_in_use {
-                            maybe_ack_id =
-                                if events.is_empty() || had_decode_errors || error.is_some() {
-                                    drop(receiver);
-                                    None
-                                } else {
-                                    register_ack(idx_ack, receiver, channel).await?
-                                };
+                        // A decoder may drop frames or produce no events. Such requests
+                        // must not receive an ACK, even when the response is successful.
+                        if decoder_in_use
+                            && !events.is_empty()
+                            && !had_decode_errors
+                            && error.is_none()
+                            && let (Some(ack), Some(channel)) = (&idx_ack, &channel)
+                        {
+                            reservation = Some(ack.reserve(channel.clone()).await?);
                         }
 
                         if !events.is_empty() {
@@ -656,7 +648,7 @@ impl SplunkSource {
                         if let Some(error) = error {
                             Err(error)
                         } else {
-                            Ok(maybe_ack_id)
+                            Ok(reservation.zip(receiver).map(|(ack, rx)| ack.commit(rx)))
                         }
                     }
                 },
@@ -2085,7 +2077,7 @@ mod tests {
     use vector_lib::codecs::decoding::NewlineDelimitedDecoderConfig;
 
     use chrono::{TimeZone, Utc};
-    use futures_util::Stream;
+    use futures_util::{Stream, StreamExt as _};
     use http::Uri;
     use reqwest::{RequestBuilder, Response};
     use serde::Deserialize;
@@ -3092,6 +3084,153 @@ mod tests {
         code: u8,
         #[serde(rename = "ackId")]
         ack_id: u64,
+    }
+
+    fn ack_test_source(
+        idx_ack: Arc<IndexerAcknowledgement>,
+        log_namespace: LogNamespace,
+    ) -> SplunkSource {
+        SplunkSource {
+            valid_credentials: vec![],
+            protocol: "http",
+            idx_ack: Some(idx_ack),
+            store_hec_token: false,
+            log_namespace,
+            events_received: register(EventsReceived),
+            event_decoder: None,
+            raw_decoder: None,
+        }
+    }
+
+    async fn assert_rejected_event_releases_ack(body: &str, code: u64, prefix: bool) {
+        for log_namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            let idx_ack = Arc::new(IndexerAcknowledgement::new(
+                HecAcknowledgementsConfig {
+                    enabled: Some(true),
+                    max_pending_acks: NonZeroU64::new(1).unwrap(),
+                    ..Default::default()
+                },
+                crate::shutdown::ShutdownSignal::noop(),
+            ));
+            let source = ack_test_source(Arc::clone(&idx_ack), log_namespace);
+            let (sender, mut events) = SourceSender::new_test_finalize(EventStatus::Delivered);
+            let filter = source.event_service(sender).or_else(finish_err);
+            let response = warp::test::request()
+                .method("POST")
+                .path("/event")
+                .header(X_SPLUNK_REQUEST_CHANNEL, "rejected")
+                .body(body)
+                .reply(&filter)
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let response: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+            assert_eq!(response["code"], code);
+            assert!(response.get("ackId").is_none());
+            assert_eq!(response["invalid-event-number"], u64::from(prefix));
+            // A valid prefix is still in the pipeline here, so delivery has not finalized.
+            assert_eq!(idx_ack.pending_ack_count(), 0);
+
+            // Capacity must immediately be reusable even if prefix delivery finishes later.
+            let response = warp::test::request()
+                .method("POST")
+                .path("/event")
+                .header(X_SPLUNK_REQUEST_CHANNEL, "accepted")
+                .body(r#"{"event":"accepted"}"#)
+                .reply(&filter)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let response: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+            let ack_id = response["ackId"].as_u64().unwrap();
+            if prefix {
+                let event = events.next().await.unwrap();
+                let message = match log_namespace {
+                    LogNamespace::Legacy => event.as_log().get(event_path!("message")).unwrap(),
+                    LogNamespace::Vector => event.as_log().value(),
+                };
+                assert_eq!(message, &"prefix".into());
+                drop(event);
+            }
+            drop(events.next().await.unwrap());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let statuses = idx_ack
+                        .get_acks_status_from_channel("accepted".to_owned(), &[ack_id])
+                        .await
+                        .unwrap();
+                    if statuses[&ack_id] {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("accepted request should be acknowledged");
+            assert_eq!(idx_ack.pending_ack_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn ack_rejected_malformed_event_releases_capacity() {
+        assert_rejected_event_releases_ack(r#"{"event":"#, 6, false).await;
+    }
+
+    #[tokio::test]
+    async fn ack_rejected_missing_event_releases_capacity() {
+        assert_rejected_event_releases_ack(r#"{"host":"missing-event"}"#, 12, false).await;
+    }
+
+    #[tokio::test]
+    async fn ack_rejected_partial_batch_releases_capacity() {
+        assert_rejected_event_releases_ack(r#"{"event":"prefix"}{"event":"#, 6, true).await;
+    }
+
+    #[tokio::test]
+    async fn ack_capacity_exhaustion_precedes_event_parsing() {
+        let idx_ack = Arc::new(IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig {
+                max_pending_acks: NonZeroU64::new(1).unwrap(),
+                ..Default::default()
+            },
+            crate::shutdown::ShutdownSignal::noop(),
+        ));
+        let reservation = idx_ack.reserve("busy".to_owned()).await.unwrap();
+        let source = ack_test_source(Arc::clone(&idx_ack), LogNamespace::Legacy);
+        let (sender, _events) = SourceSender::new_test();
+        let filter = source.event_service(sender).or_else(finish_err);
+        let response = warp::test::request()
+            .method("POST")
+            .path("/event")
+            .header(X_SPLUNK_REQUEST_CHANNEL, "busy")
+            .body(r#"{"event":"#)
+            .reply(&filter)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(response["code"], 9);
+        assert_eq!(idx_ack.pending_ack_count(), 1);
+        drop(reservation);
+        assert_eq!(idx_ack.pending_ack_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ack_send_failure_releases_capacity() {
+        let idx_ack = Arc::new(IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig::default(),
+            crate::shutdown::ShutdownSignal::noop(),
+        ));
+        let source = ack_test_source(Arc::clone(&idx_ack), LogNamespace::Legacy);
+        let (sender, events) = SourceSender::new_test();
+        drop(events);
+        let filter = source.event_service(sender).or_else(finish_err);
+        let response = warp::test::request()
+            .method("POST")
+            .path("/event")
+            .header(X_SPLUNK_REQUEST_CHANNEL, "closed")
+            .body(r#"{"event":"valid"}"#)
+            .reply(&filter)
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(idx_ack.pending_ack_count(), 0);
     }
 
     #[tokio::test]
