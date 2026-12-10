@@ -2,6 +2,7 @@ use std::{
     convert::Infallible,
     error::Error as _,
     fmt,
+    mem::{Discriminant, discriminant},
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
@@ -432,12 +433,10 @@ fn fmt_grpc_request_error(
     }
 }
 
-/// A single-signal OTLP export request. One request per signal type ensures
-/// that retries are atomic: a failed metrics export cannot duplicate a
-/// previously-accepted logs export.
+/// An event or assembled export with its destination and delivery metadata.
 #[derive(Clone)]
-struct OtlpGrpcRequest {
-    signal: OtlpSignal,
+struct GrpcRequest<Logs> {
+    signal: OtlpSignal<Logs>,
     uri: Uri,
     /// Per-event rendered values for dynamic (templated) metadata headers.
     dynamic_headers: Vec<MetadataHeader>,
@@ -445,7 +444,12 @@ struct OtlpGrpcRequest {
     metadata: RequestMetadata,
 }
 
-impl Finalizable for OtlpGrpcRequest {
+type PreparedEvent = GrpcRequest<PreparedLog>;
+
+/// A single-signal export. Logs and metrics can be retried independently.
+type OtlpGrpcRequest = GrpcRequest<ExportLogsServiceRequest>;
+
+impl<Logs> Finalizable for GrpcRequest<Logs> {
     fn take_finalizers(&mut self) -> EventFinalizers {
         self.finalizers.take_finalizers()
     }
@@ -580,7 +584,7 @@ fn report_partial_success(rejected: i64, error_message: &str, signal: &str) -> b
 /// Requests can share a batch only if they use the same RPC, URI and metadata.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct BatchPartitionKey {
-    signal: SignalKind,
+    signal: Discriminant<PreparedSignal>,
     uri: Uri,
     headers: Vec<MetadataHeader>,
 }
@@ -596,21 +600,12 @@ impl Partitioner for GrpcPartitioner {
         &self,
         event: &PreparedEvent,
     ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
-        Ok(PartitionDecision::Route(event.key.clone()))
+        Ok(PartitionDecision::Route(BatchPartitionKey {
+            signal: discriminant(&event.signal),
+            uri: event.uri.clone(),
+            headers: event.dynamic_headers.clone(),
+        }))
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum SignalKind {
-    Logs,
-    Metrics,
-}
-
-struct PreparedEvent {
-    signal: PreparedSignal,
-    key: BatchPartitionKey,
-    finalizers: EventFinalizers,
-    metadata: RequestMetadata,
 }
 
 impl PreparedEvent {
@@ -619,49 +614,28 @@ impl PreparedEvent {
     }
 }
 
-impl Finalizable for PreparedEvent {
-    fn take_finalizers(&mut self) -> EventFinalizers {
-        self.finalizers.take_finalizers()
-    }
+#[derive(Clone)]
+enum OtlpSignal<Logs> {
+    Logs(Logs),
+    Metrics(ExportMetricsServiceRequest),
 }
+
+type PreparedSignal = OtlpSignal<PreparedLog>;
 
 #[expect(
     clippy::large_enum_variant,
     reason = "the batcher reduces prepared events as they arrive, so keep native logs inline to avoid boxing each record"
 )]
-enum PreparedSignal {
-    NativeLog(ResourceLog),
-    LogEnvelope(ExportLogsServiceRequest),
-    Metrics(ExportMetricsServiceRequest),
+enum PreparedLog {
+    Native(ResourceLog),
+    Envelope(ExportLogsServiceRequest),
 }
 
 impl PreparedSignal {
-    const fn kind(&self) -> SignalKind {
-        match self {
-            Self::NativeLog(_) | Self::LogEnvelope(_) => SignalKind::Logs,
-            Self::Metrics(_) => SignalKind::Metrics,
-        }
-    }
-
     fn encoded_len(&self) -> usize {
         match self {
-            Self::NativeLog(log) => log.export_encoded_len(),
-            Self::LogEnvelope(request) => request.encoded_len(),
-            Self::Metrics(request) => request.encoded_len(),
-        }
-    }
-}
-
-#[derive(Clone)]
-enum OtlpSignal {
-    Logs(ExportLogsServiceRequest),
-    Metrics(ExportMetricsServiceRequest),
-}
-
-impl OtlpSignal {
-    fn encoded_len(&self) -> usize {
-        match self {
-            Self::Logs(request) => request.encoded_len(),
+            Self::Logs(PreparedLog::Native(log)) => log.export_encoded_len(),
+            Self::Logs(PreparedLog::Envelope(request)) => request.encoded_len(),
             Self::Metrics(request) => request.encoded_len(),
         }
     }
@@ -679,9 +653,9 @@ struct GrpcBatch {
 impl GrpcBatch {
     fn push(&mut self, event: PreparedEvent) {
         match event.signal {
-            PreparedSignal::NativeLog(log) => self.grouped |= self.logs.push_log(log),
-            PreparedSignal::LogEnvelope(request) => self.logs.append_envelope(request),
-            PreparedSignal::Metrics(request) => {
+            OtlpSignal::Logs(PreparedLog::Native(log)) => self.grouped |= self.logs.push_log(log),
+            OtlpSignal::Logs(PreparedLog::Envelope(request)) => self.logs.append_envelope(request),
+            OtlpSignal::Metrics(request) => {
                 if let Some(metrics) = &mut self.metrics {
                     metrics.resource_metrics.extend(request.resource_metrics);
                 } else {
@@ -698,21 +672,23 @@ impl GrpcBatch {
 
     fn into_request(self, key: BatchPartitionKey) -> Option<OtlpGrpcRequest> {
         let mut metadata = self.metadata?;
-        let signal = match key.signal {
-            SignalKind::Logs => OtlpSignal::Logs(self.logs.finish()),
-            SignalKind::Metrics => OtlpSignal::Metrics(self.metrics.expect("metrics partition")),
+        let signal = if let Some(metrics) = self.metrics {
+            OtlpSignal::Metrics(metrics)
+        } else {
+            let logs = self.logs.finish();
+            if self.grouped {
+                let size = logs.encoded_len();
+                debug_assert!(size <= metadata.request_encoded_size());
+                metadata = RequestMetadata::new(
+                    metadata.event_count(),
+                    metadata.events_byte_size(),
+                    size,
+                    size,
+                    metadata.into_events_estimated_json_encoded_byte_size(),
+                );
+            }
+            OtlpSignal::Logs(logs)
         };
-        if self.grouped {
-            let size = signal.encoded_len();
-            debug_assert!(size <= metadata.request_encoded_size());
-            metadata = RequestMetadata::new(
-                metadata.event_count(),
-                metadata.events_byte_size(),
-                size,
-                size,
-                metadata.into_events_estimated_json_encoded_byte_size(),
-            );
-        }
         Some(OtlpGrpcRequest {
             signal,
             uri: key.uri,
@@ -778,37 +754,32 @@ where
                 json_byte_size.add_event(&event, event.estimated_json_encoded_size_of());
                 let byte_size = event.size_of();
                 let finalizers = event.take_finalizers();
-                match encode_event(&mut serializer, event) {
-                    Ok(signal) => {
-                        let encoded_len = signal.encoded_len();
-                        if encoded_len > batch_settings.size_limit {
-                            finalizers.update_status(EventStatus::Rejected);
-                            emit(LargeEventDroppedError {
-                                length: encoded_len,
-                                max_length: batch_settings.size_limit,
-                            });
-                            return futures::future::ready(None);
-                        }
-                        let key = BatchPartitionKey {
-                            signal: signal.kind(),
-                            uri,
-                            headers: dynamic_headers,
-                        };
-                        futures::future::ready(Some(PreparedEvent {
-                            signal,
-                            key,
-                            finalizers,
-                            metadata: RequestMetadata::new(
-                                1,
-                                byte_size,
-                                encoded_len,
-                                encoded_len,
-                                json_byte_size,
-                            ),
-                        }))
-                    }
-                    Err(error) => reject_event(finalizers, error),
+                let signal = match encode_event(&mut serializer, event) {
+                    Ok(signal) => signal,
+                    Err(error) => return reject_event(finalizers, error),
+                };
+                let encoded_len = signal.encoded_len();
+                if encoded_len > batch_settings.size_limit {
+                    finalizers.update_status(EventStatus::Rejected);
+                    emit(LargeEventDroppedError {
+                        length: encoded_len,
+                        max_length: batch_settings.size_limit,
+                    });
+                    return futures::future::ready(None);
                 }
+                futures::future::ready(Some(PreparedEvent {
+                    signal,
+                    uri,
+                    dynamic_headers,
+                    finalizers,
+                    metadata: RequestMetadata::new(
+                        1,
+                        byte_size,
+                        encoded_len,
+                        encoded_len,
+                        json_byte_size,
+                    ),
+                }))
             })
             // The sum of the ungrouped encoded lengths bounds the size of the assembled request.
             .batched_partitioned(GrpcPartitioner, batch_settings.timeout, move |_| {
@@ -834,25 +805,22 @@ fn encode_event(
     match event {
         Event::Log(log) if log.contains(event_path!(RESOURCE_LOGS_JSON_FIELD)) => {
             serializer.encode(Event::Log(log), &mut buf)?;
-            Ok(PreparedSignal::LogEnvelope(
-                ExportLogsServiceRequest::decode(buf)?,
-            ))
+            let request = ExportLogsServiceRequest::decode(buf)?;
+            Ok(OtlpSignal::Logs(PreparedLog::Envelope(request)))
         }
         Event::Log(log) if log.contains(event_path!(RESOURCE_METRICS_JSON_FIELD)) => {
             serializer.encode(Event::Log(log), &mut buf)?;
-            Ok(PreparedSignal::Metrics(
-                ExportMetricsServiceRequest::decode(buf)?,
-            ))
+            Ok(OtlpSignal::Metrics(ExportMetricsServiceRequest::decode(
+                buf,
+            )?))
         }
-        Event::Log(log) if !log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) => {
-            Ok(PreparedSignal::NativeLog(ResourceLog::from_log_event(log)))
-        }
+        Event::Log(log) if !log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) => Ok(
+            OtlpSignal::Logs(PreparedLog::Native(ResourceLog::from_log_event(log))),
+        ),
         Event::Log(_) | Event::Trace(_) => {
             Err("OTLP/gRPC export supports only logs and metrics".into())
         }
-        Event::Metric(metric) => {
-            metric_event_to_export_request(metric).map(PreparedSignal::Metrics)
-        }
+        Event::Metric(metric) => metric_event_to_export_request(metric).map(OtlpSignal::Metrics),
     }
 }
 
@@ -1230,22 +1198,22 @@ mod tests {
 
         let (sent, mut batches) = mpsc::unbounded_channel();
         let service = tower::service_fn(move |req: OtlpGrpcRequest| {
-            let size = req.signal.encoded_len();
+            let count = req.metadata.event_count();
+            let (is_log_batch, size) = match req.signal {
+                OtlpSignal::Logs(request) => {
+                    let [resource] = request.resource_logs.as_slice() else {
+                        panic!("expected one resource group for the native logs");
+                    };
+                    let [scope] = resource.scope_logs.as_slice() else {
+                        panic!("expected one instrumentation scope");
+                    };
+                    assert_eq!(scope.log_records.len(), count);
+                    (true, request.encoded_len())
+                }
+                OtlpSignal::Metrics(request) => (false, request.encoded_len()),
+            };
             assert!(size <= max_bytes);
             assert_eq!(req.metadata.request_encoded_size(), size);
-            let count = req.metadata.event_count();
-            let is_log_batch = if let OtlpSignal::Logs(request) = req.signal {
-                let [resource] = request.resource_logs.as_slice() else {
-                    panic!("expected one resource group for the native logs");
-                };
-                let [scope] = resource.scope_logs.as_slice() else {
-                    panic!("expected one instrumentation scope");
-                };
-                assert_eq!(scope.log_records.len(), count);
-                true
-            } else {
-                false
-            };
             sent.send((is_log_batch, count)).unwrap();
             futures::future::ready(Ok::<_, crate::Error>(OtlpGrpcResponse {
                 events_byte_size: req.metadata.into_events_estimated_json_encoded_byte_size(),
@@ -1378,7 +1346,7 @@ mod tests {
     #[test]
     fn encodes_native_log() {
         let mut serializer = OtlpSerializer::new().unwrap();
-        let PreparedSignal::NativeLog(log) =
+        let OtlpSignal::Logs(PreparedLog::Native(log)) =
             encode_event(&mut serializer, Event::Log(LogEvent::from("native log"))).unwrap()
         else {
             panic!("expected a prepared native log");
@@ -1412,7 +1380,7 @@ mod tests {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         ));
-        let PreparedSignal::Metrics(request) = encode_event(&mut serializer, event).unwrap() else {
+        let OtlpSignal::Metrics(request) = encode_event(&mut serializer, event).unwrap() else {
             panic!("expected a metrics export request");
         };
         assert_eq!(
