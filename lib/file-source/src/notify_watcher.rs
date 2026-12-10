@@ -1112,14 +1112,14 @@ pub(crate) fn matches_directory_symlink(include_patterns: &[PathBuf]) -> bool {
         let mut seen_glob = false;
         let mut components = pattern.components().peekable();
         while let Some(component) = components.next() {
-            // The last component names the files.
+            // The last component names the files. A trailing `**` matches directories only.
             if components.peek().is_none() {
                 break;
             }
             directory.push(component);
             let recursive = component.as_os_str() == "**";
             if recursive {
-                // `**` alone matches the directory before it too, and skips dangling links.
+                // `**` alone skips dangling links.
                 directory.push("*");
             }
             // `resync_watches` follows the symlinks in the literal part of a pattern.
