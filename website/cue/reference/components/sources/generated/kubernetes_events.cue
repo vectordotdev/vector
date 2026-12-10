@@ -99,13 +99,14 @@ generated: components: sources: kubernetes_events: configuration: {
 		description: """
 			Lease-based leader election settings for running multiple replicas safely.
 
-			The elected leader stores the last safely handled Kubernetes `resourceVersion` for each
-			watch stream as an annotation on the Lease object. When another replica takes over, it
-			resumes each watch from that checkpoint. Duplicates can still occur during the failover
-			window, so downstream consumers that require exactly-once behavior should deduplicate on
-			the emitted `event_uid` and the event's `resourceVersion`. If the checkpoint data would
-			exceed Kubernetes' total annotation size limit, Vector keeps renewing the Lease without a
-			checkpoint and the next leader starts with a fresh list.
+			The elected leader saves the last handled Kubernetes `resourceVersion` for each watch stream
+			as an annotation on the Lease object so that another replica taking over can resume watch
+			progress from that checkpoint. Failover is best-effort: events can age out under
+			`max_event_age_seconds`, buffered logs may be lost if a leader stops before delivery, and
+			duplicates can occur during failover or after watch history expires. Downstream consumers
+			can suppress duplicates using the event's `event_uid` and `resourceVersion`. If the
+			checkpoint data would exceed Kubernetes' total annotation size limit, Vector keeps renewing
+			the Lease without a checkpoint and the next leader starts with a fresh list.
 			"""
 		required: false
 		type: object: options: {
@@ -118,8 +119,7 @@ generated: components: sources: kubernetes_events: configuration: {
 				description: """
 					Identity of this replica for leader election.
 
-					Defaults to the `VECTOR_SELF_POD_NAME` environment variable. If the value is empty or is
-					still the default `${VECTOR_SELF_POD_NAME}` template, Vector reads the
+					When leader election is enabled and this option is omitted or empty, Vector reads the
 					`VECTOR_SELF_POD_NAME` environment variable and falls back to `HOSTNAME` when it is unset
 					or empty.
 
@@ -128,10 +128,7 @@ generated: components: sources: kubernetes_events: configuration: {
 					multiple Vector processes run on the same host.
 					"""
 				required: false
-				type: string: {
-					default:  "${VECTOR_SELF_POD_NAME}"
-					examples: ["vector-0"]
-				}
+				type: string: examples: ["vector-0"]
 			}
 			lease_duration_seconds: {
 				description: """

@@ -25,8 +25,7 @@ use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use vector_lib::internal_event::emit;
 
 use super::config::{
-    self, DEFAULT_IDENTITY_ENV_VAR, FALLBACK_IDENTITY_ENV_VAR,
-    KubernetesEventsLeaderElectionConfig, default_identity_env_template,
+    self, DEFAULT_IDENTITY_ENV_VAR, FALLBACK_IDENTITY_ENV_VAR, KubernetesEventsLeaderElectionConfig,
 };
 #[cfg(test)]
 use super::kube_timestamp_to_chrono;
@@ -191,7 +190,7 @@ impl LeaderElectionSettings {
         Ok(Some(Self {
             lease_name,
             lease_namespace: resolve_lease_namespace(config.lease_namespace.as_deref()),
-            identity: resolve_identity(&config.identity)?,
+            identity: resolve_identity(config.identity.as_deref())?,
             lease_duration: Duration::from_secs(config.lease_duration_seconds),
             renew_deadline: Duration::from_secs(config.renew_deadline_seconds),
             retry_period: Duration::from_secs(config.retry_period_seconds),
@@ -629,17 +628,15 @@ impl<'a> LeadershipRenewer<'a> {
     }
 }
 
-fn resolve_identity(configured: &str) -> crate::Result<String> {
+fn resolve_identity(configured: Option<&str>) -> crate::Result<String> {
     resolve_identity_from(configured, |name| env::var(name).ok()).map_err(Into::into)
 }
 
 fn resolve_identity_from(
-    configured: &str,
+    configured: Option<&str>,
     mut get_env: impl FnMut(&str) -> Option<String>,
 ) -> Result<String, String> {
-    if let Some(identity) = non_empty_trimmed(configured)
-        && identity != default_identity_env_template()
-    {
+    if let Some(identity) = configured.and_then(non_empty_trimmed) {
         return Ok(identity);
     }
 
@@ -1021,15 +1018,14 @@ mod tests {
     #[test]
     fn leader_election_identity_uses_configured_value() {
         let identity =
-            resolve_identity_from(" vector-0 ", |_| None).expect("identity should resolve");
+            resolve_identity_from(Some(" vector-0 "), |_| None).expect("identity should resolve");
 
         assert_eq!(identity, "vector-0");
     }
 
     #[test]
-    fn leader_election_identity_resolves_env_var_for_blank_or_default_value() {
-        let default = default_identity_env_template();
-        for configured in ["", "  ", default.as_str()] {
+    fn leader_election_identity_resolves_env_var_when_unset_or_blank() {
+        for configured in [None, Some(""), Some("  ")] {
             let identity = resolve_identity_from(configured, |name| match name {
                 DEFAULT_IDENTITY_ENV_VAR => Some("vector-0".to_string()),
                 FALLBACK_IDENTITY_ENV_VAR => Some("vector-hostname".to_string()),
@@ -1043,7 +1039,7 @@ mod tests {
 
     #[test]
     fn leader_election_identity_falls_back_to_hostname() {
-        let identity = resolve_identity_from(&default_identity_env_template(), |name| match name {
+        let identity = resolve_identity_from(None, |name| match name {
             FALLBACK_IDENTITY_ENV_VAR => Some("vector-hostname".to_string()),
             _ => None,
         })
@@ -1054,8 +1050,7 @@ mod tests {
 
     #[test]
     fn leader_election_identity_errors_when_missing() {
-        let error = resolve_identity_from(&default_identity_env_template(), |_| None)
-            .expect_err("identity should be required");
+        let error = resolve_identity_from(None, |_| None).expect_err("identity should be required");
 
         assert!(error.contains(DEFAULT_IDENTITY_ENV_VAR));
         assert!(error.contains(FALLBACK_IDENTITY_ENV_VAR));
@@ -1975,9 +1970,8 @@ mod tests {
             "release must preserve the lease transition history"
         );
         assert_eq!(
-            spec.acquire_time
-                .and_then(|time| kube_timestamp_to_chrono(time.0)),
-            Some(acquire_time),
+            spec.acquire_time,
+            Some(kube_micro_time(acquire_time)),
             "release must preserve the acquisition time"
         );
         assert_eq!(
@@ -2050,11 +2044,7 @@ mod tests {
             Some(3),
             "taking over a released Lease is a transition"
         );
-        assert_eq!(
-            spec.acquire_time
-                .and_then(|time| kube_timestamp_to_chrono(time.0)),
-            Some(takes_over_at)
-        );
+        assert_eq!(spec.acquire_time, Some(kube_micro_time(takes_over_at)));
     }
 
     #[tokio::test(start_paused = true)]

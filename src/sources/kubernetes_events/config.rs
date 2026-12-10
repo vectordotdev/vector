@@ -79,13 +79,14 @@ pub(super) struct KubernetesEventsConfig {
 
     /// Lease-based leader election settings for running multiple replicas safely.
     ///
-    /// The elected leader stores the last safely handled Kubernetes `resourceVersion` for each
-    /// watch stream as an annotation on the Lease object. When another replica takes over, it
-    /// resumes each watch from that checkpoint. Duplicates can still occur during the failover
-    /// window, so downstream consumers that require exactly-once behavior should deduplicate on
-    /// the emitted `event_uid` and the event's `resourceVersion`. If the checkpoint data would
-    /// exceed Kubernetes' total annotation size limit, Vector keeps renewing the Lease without a
-    /// checkpoint and the next leader starts with a fresh list.
+    /// The elected leader saves the last handled Kubernetes `resourceVersion` for each watch stream
+    /// as an annotation on the Lease object so that another replica taking over can resume watch
+    /// progress from that checkpoint. Failover is best-effort: events can age out under
+    /// `max_event_age_seconds`, buffered logs may be lost if a leader stops before delivery, and
+    /// duplicates can occur during failover or after watch history expires. Downstream consumers
+    /// can suppress duplicates using the event's `event_uid` and `resourceVersion`. If the
+    /// checkpoint data would exceed Kubernetes' total annotation size limit, Vector keeps renewing
+    /// the Lease without a checkpoint and the next leader starts with a fresh list.
     #[serde(default)]
     pub(super) leader_election: KubernetesEventsLeaderElectionConfig,
 
@@ -209,17 +210,16 @@ pub(super) struct KubernetesEventsLeaderElectionConfig {
 
     /// Identity of this replica for leader election.
     ///
-    /// Defaults to the `VECTOR_SELF_POD_NAME` environment variable. If the value is empty or is
-    /// still the default `${VECTOR_SELF_POD_NAME}` template, Vector reads the
+    /// When leader election is enabled and this option is omitted or empty, Vector reads the
     /// `VECTOR_SELF_POD_NAME` environment variable and falls back to `HOSTNAME` when it is unset
     /// or empty.
     ///
     /// The resolved value must be unique per replica; if two replicas share an identity, both
     /// treat the Lease as self-held and stream events simultaneously. Set an explicit value when
     /// multiple Vector processes run on the same host.
-    #[serde(default = "default_identity_env_template")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[configurable(metadata(docs::examples = "vector-0"))]
-    pub(super) identity: String,
+    pub(super) identity: Option<String>,
 
     /// Lease duration.
     ///
@@ -249,7 +249,7 @@ impl Default for KubernetesEventsLeaderElectionConfig {
             enabled: false,
             lease_name: None,
             lease_namespace: None,
-            identity: default_identity_env_template(),
+            identity: None,
             lease_duration_seconds: DEFAULT_LEASE_DURATION_SECS,
             renew_deadline_seconds: DEFAULT_RENEW_DEADLINE_SECS,
             retry_period_seconds: DEFAULT_RETRY_PERIOD_SECS,
@@ -290,10 +290,6 @@ const fn default_dedupe_max_entries() -> NonZeroUsize {
 
 const fn default_watch_timeout_seconds() -> u32 {
     DEFAULT_WATCH_TIMEOUT_SECS
-}
-
-pub(super) fn default_identity_env_template() -> String {
-    format!("${{{DEFAULT_IDENTITY_ENV_VAR}}}")
 }
 
 const fn default_lease_duration_seconds() -> u64 {
@@ -410,9 +406,25 @@ pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
 
 #[cfg(test)]
 mod tests {
-    use vector_lib::{lookup::OwnedTargetPath, schema::Requirement};
+    use vector_lib::{
+        configurable::component::GenerateConfig, lookup::OwnedTargetPath, schema::Requirement,
+    };
 
     use super::*;
+
+    #[test]
+    fn generate_config_omits_leader_election_identity() {
+        let generated = KubernetesEventsConfig::generate_config();
+        let leader_election = generated
+            .get("leader_election")
+            .and_then(serde_json::Value::as_object)
+            .expect("leader_election object should be present");
+
+        assert!(
+            !leader_election.contains_key("identity"),
+            "generated config must not emit an identity placeholder: {leader_election:?}"
+        );
+    }
 
     #[test]
     fn schema_registers_message_and_timestamp_meanings() {
