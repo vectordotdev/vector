@@ -27,6 +27,36 @@ pub trait DriverResponse {
     }
 }
 
+#[derive(Clone)]
+struct SentMetrics {
+    bytes: Option<Registered<BytesSent>>,
+    events: RegisteredEventCache<(), TaggedEventsSent>,
+    batch: Registered<BatchSent>,
+}
+
+impl SentMetrics {
+    fn new(protocol: Option<SharedString>) -> Self {
+        Self {
+            bytes: protocol.map(|protocol| register(BytesSent { protocol })),
+            events: RegisteredEventCache::new(()),
+            batch: register(BatchSent),
+        }
+    }
+
+    fn emit_delivered(&self, response: &impl DriverResponse, event_count: usize) {
+        if let Some(bytes_sent) = &self.bytes
+            && let Some(byte_size) = response.bytes_sent()
+        {
+            bytes_sent.emit(ByteSize(byte_size));
+        }
+
+        response.events_sent().emit_event(&self.events);
+        if event_count > 0 {
+            self.batch.emit(event_count);
+        }
+    }
+}
+
 /// Drives the interaction between a stream of items and a service which processes them
 /// asynchronously.
 ///
@@ -115,9 +145,7 @@ where
         let batched_input = input.ready_chunks(1024);
         pin!(batched_input);
 
-        let bytes_sent = protocol.map(|protocol| register(BytesSent { protocol }));
-        let events_sent = RegisteredEventCache::new(());
-        let batch_sent = register(BatchSent);
+        let sent_metrics = SentMetrics::new(protocol);
 
         loop {
             // Core behavior of the loop:
@@ -183,9 +211,7 @@ where
                             request_id,
                         );
                         let finalizers = req.take_finalizers();
-                        let bytes_sent = bytes_sent.clone();
-                        let events_sent = events_sent.clone();
-                        let batch_sent = batch_sent.clone();
+                        let sent_metrics = sent_metrics.clone();
                         let event_count = req.get_metadata().event_count();
 
                         let fut = svc.call(req)
@@ -195,9 +221,7 @@ where
                                 request_id,
                                 finalizers,
                                 event_count,
-                                bytes_sent.as_ref(),
-                                &events_sent,
-                                &batch_sent,
+                                &sent_metrics,
                                 request_error_status,
                             ))
                             .instrument(info_span!("request", request_id).or_current());
@@ -218,15 +242,12 @@ where
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_response(
         result: Result<Svc::Response, Svc::Error>,
         request_id: usize,
         finalizers: EventFinalizers,
         event_count: usize,
-        bytes_sent: Option<&Registered<BytesSent>>,
-        events_sent: &RegisteredEventCache<(), TaggedEventsSent>,
-        batch_sent: &Registered<BatchSent>,
+        sent_metrics: &SentMetrics,
         request_error_status: EventStatus,
     ) {
         match result {
@@ -242,16 +263,7 @@ where
                 trace!(message = "Service call succeeded.", request_id);
                 finalizers.update_status(response.event_status());
                 if response.event_status() == EventStatus::Delivered {
-                    if let Some(bytes_sent) = bytes_sent
-                        && let Some(byte_size) = response.bytes_sent()
-                    {
-                        bytes_sent.emit(ByteSize(byte_size));
-                    }
-
-                    response.events_sent().emit_event(events_sent);
-                    if event_count > 0 {
-                        batch_sent.emit(event_count);
-                    }
+                    sent_metrics.emit_delivered(&response, event_count);
 
                 // This condition occurs when the service's `call()` performs the request inline and reports a rejection through the response instead of an error
                 } else if response.event_status() == EventStatus::Rejected {
