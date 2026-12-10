@@ -163,14 +163,17 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 		description: """
 			The [log group class][log_group_class] of the target log group.
 
-			Defaults to `standard` when creating the group without this optional configuration.
+			Only applies when Vector creates the log group, i.e. when `create_missing_group` is `true`.
 
-			Allowed values are `standard` and `infrequent_access`.
+			Defaults to `standard` when creating the group without this optional configuration.
 
 			[log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
 			"""
 		required: false
-		type: string: {}
+		type: string: enum: {
+			infrequent_access: "Infrequent Access log group class with a lower ingestion cost and a reduced feature set."
+			standard:          "Standard log group class with the full set of CloudWatch Logs features."
+		}
 	}
 	region: {
 		description: """

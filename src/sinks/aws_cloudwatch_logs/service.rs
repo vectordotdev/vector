@@ -35,7 +35,7 @@ use vector_lib::{
 use crate::sinks::{
     aws_cloudwatch_logs::{
         CloudwatchKey,
-        config::{CloudwatchLogsSinkConfig, Retention},
+        config::{CloudwatchLogsSinkConfig, LogGroupClass, Retention},
         request,
         retry::CloudwatchRetryLogic,
         sink::BatchCloudwatchRequest,
@@ -336,7 +336,7 @@ pub(super) struct CloudwatchLogsSvc {
     retention: Retention,
     kms_key: Option<String>,
     tags: Option<HashMap<String, String>>,
-    log_group_class: Option<String>,
+    log_group_class: Option<LogGroupClass>,
     token: Option<String>,
     token_rx: Option<oneshot::Receiver<Option<String>>>,
 }

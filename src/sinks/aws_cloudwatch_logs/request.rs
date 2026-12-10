@@ -14,7 +14,7 @@ use aws_sdk_cloudwatchlogs::{
         put_log_events::{PutLogEventsError, PutLogEventsOutput},
         put_retention_policy::PutRetentionPolicyError,
     },
-    types::{InputLogEvent, LogGroupClass},
+    types::{InputLogEvent, LogGroupClass as SdkLogGroupClass},
 };
 use aws_smithy_runtime_api::client::{orchestrator::HttpResponse, result::SdkError};
 use futures::{FutureExt, future::BoxFuture};
@@ -22,7 +22,10 @@ use http::HeaderValue;
 use tokio::sync::oneshot;
 
 use crate::sinks::{
-    aws_cloudwatch_logs::{config::Retention, service::CloudwatchError},
+    aws_cloudwatch_logs::{
+        config::{LogGroupClass, Retention},
+        service::CloudwatchError,
+    },
     util::http::OrderedHeaderName,
 };
 
@@ -44,7 +47,16 @@ struct RequestClient {
     retention_days: u32,
     kms_key: Option<String>,
     tags: Option<HashMap<String, String>>,
-    log_group_class: Option<String>,
+    log_group_class: Option<LogGroupClass>,
+}
+
+impl From<LogGroupClass> for SdkLogGroupClass {
+    fn from(class: LogGroupClass) -> Self {
+        match class {
+            LogGroupClass::Standard => Self::Standard,
+            LogGroupClass::InfrequentAccess => Self::InfrequentAccess,
+        }
+    }
 }
 
 type ClientResult<T, E> = BoxFuture<'static, Result<T, SdkError<E, HttpResponse>>>;
@@ -70,7 +82,7 @@ impl CloudwatchFuture {
         retention: &Retention,
         kms_key: Option<String>,
         tags: Option<HashMap<String, String>>,
-        log_group_class: Option<String>,
+        log_group_class: Option<LogGroupClass>,
         mut events: Vec<Vec<InputLogEvent>>,
         token: Option<String>,
         token_tx: oneshot::Sender<Option<String>>,
@@ -304,14 +316,12 @@ impl RequestClient {
         let tags = self.tags.clone();
         let log_group_class = self.log_group_class.clone();
         Box::pin(async move {
-            let log_group_class_parsed =
-                log_group_class.and_then(|s| s.to_uppercase().parse::<LogGroupClass>().ok());
             client
                 .create_log_group()
                 .log_group_name(group_name)
                 .set_kms_key_id(kms_key)
                 .set_tags(tags)
-                .set_log_group_class(log_group_class_parsed)
+                .set_log_group_class(log_group_class.map(Into::into))
                 .send()
                 .await?;
             Ok(())

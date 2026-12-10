@@ -502,7 +502,7 @@ async fn cloudwatch_dynamic_group_with_log_group_class_set() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
-        log_group_class: Some("infrequent_access".to_string()),
+        log_group_class: Some(super::config::LogGroupClass::InfrequentAccess),
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
