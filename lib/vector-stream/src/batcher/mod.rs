@@ -85,11 +85,7 @@ where
                     let (item_fits, item_metadata) = this.state.item_fits_in_batch(&item);
                     if item_fits {
                         this.state.push(item, item_metadata);
-                        if this.state.is_batch_full() {
-                            this.timer.set(Maybe::None);
-                            this.flushed.emit(BatchFlushReason::Size);
-                            return Poll::Ready(Some(this.state.take_batch()));
-                        } else if this.state.len() == 1 {
+                        if this.state.len() == 1 && !this.state.is_batch_full() {
                             this.timer
                                 .set(Maybe::Some(tokio::time::sleep(this.state.timeout())));
                         }
@@ -243,22 +239,26 @@ mod test {
         tokio::time::pause();
 
         let timeout = Duration::from_millis(100);
-        let stream = stream::iter([1, 2, 3])
-            .chain(stream::once(tokio::time::sleep(timeout * 2).map(|()| 4)))
-            .chain(stream::iter([5, 6]));
+        // [1, 2] hits item_limit; 5 overflows [3] (!fits) and fills its own batch (size_limit);
+        // [2] hits timeout; [1] hits shutdown.
+        let stream = stream::iter([1, 2, 3, 5, 2])
+            .chain(stream::once(tokio::time::sleep(timeout * 2).map(|()| 1)));
         let batcher = Batcher::new(
             stream,
             BatcherSettings::new(
                 timeout,
-                NonZeroUsize::new(10000).unwrap(),
+                NonZeroUsize::new(5).unwrap(),
                 NonZeroUsize::new(2).unwrap(),
             )
             .as_item_size_config(|x: &u32| *x as usize),
         );
         let batches: Vec<_> = batcher.collect().await;
 
-        assert_eq!(batches, vec![vec![1, 2], vec![3], vec![4, 5], vec![6]]);
-        assert_eq!(flush_count("size"), 2);
+        assert_eq!(
+            batches,
+            vec![vec![1, 2], vec![3], vec![5], vec![2], vec![1]]
+        );
+        assert_eq!(flush_count("size"), 3);
         assert_eq!(flush_count("timeout"), 1);
         assert_eq!(flush_count("shutdown"), 1);
     }

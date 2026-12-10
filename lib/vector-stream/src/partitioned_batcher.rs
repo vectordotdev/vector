@@ -500,6 +500,7 @@ mod test {
         key_space: NonZeroU8,
     }
 
+    #[derive(Debug, Eq, PartialEq)]
     struct TestItem(u64);
 
     impl ByteSizeOf for TestItem {
@@ -811,6 +812,82 @@ mod test {
         advance(timeout).await;
         let (key, batch) = batcher.next().await.unwrap().unwrap();
         assert_eq!((key, batch.len()), (1, 1));
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn flush_count(reason: &str) -> u64 {
+        vector_core::metrics::Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .into_iter()
+            .find(|metric| {
+                metric.name() == "component_batch_flushes_total"
+                    && metric.tag_value("reason").as_deref() == Some(reason)
+            })
+            .map_or(0, |metric| match metric.value() {
+                vector_core::event::MetricValue::Counter { value } => *value as u64,
+                value => panic!("expected a counter, got {value:?}"),
+            })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counts_flush_reasons() {
+        vector_core::metrics::init_test();
+
+        let timeout = Duration::from_secs(1);
+        let settings = BatcherSettings::new(
+            timeout,
+            NonZeroUsize::new(5).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let partitioner = TestPartitioner {
+            key_space: NonZeroU8::new(2).unwrap(),
+        };
+        let mut batcher = PartitionedBatcher::new(rx, partitioner, timeout, move |_: &u8| {
+            settings.as_item_size_config(|item: &TestItem| usize::try_from(item.0).unwrap())
+        });
+
+        // Overflow (!fits) flushes [2], and pushing 6 fills the new batch (is_batch_full).
+        tx.unbounded_send(TestItem(2)).unwrap();
+        tx.unbounded_send(TestItem(6)).unwrap();
+        let mut got = vec![
+            batcher.next().await.unwrap().unwrap(),
+            batcher.next().await.unwrap().unwrap(),
+        ];
+        got.sort_by_key(|(_, b)| b[0].0);
+        assert_eq!(got, vec![(0, vec![TestItem(2)]), (0, vec![TestItem(6)])]);
+        assert_eq!(flush_count("size"), 2);
+
+        // Early timeout path: key 1 expires while new input for key 0 is ready.
+        tx.unbounded_send(TestItem(1)).unwrap();
+        assert!(futures::poll!(batcher.next()).is_pending());
+        advance(timeout).await;
+        tx.unbounded_send(TestItem(2)).unwrap();
+        assert_eq!(
+            batcher.next().await.unwrap().unwrap(),
+            (1, vec![TestItem(1)])
+        );
+        assert_eq!(flush_count("timeout"), 1);
+
+        // Poll::Pending timeout path: key 0 expires while input is pending.
+        assert!(futures::poll!(batcher.next()).is_pending());
+        advance(timeout).await;
+        assert_eq!(
+            batcher.next().await.unwrap().unwrap(),
+            (0, vec![TestItem(2)])
+        );
+        assert_eq!(flush_count("timeout"), 2);
+
+        // Shutdown path: remaining batch flushes when input ends.
+        tx.unbounded_send(TestItem(1)).unwrap();
+        drop(tx);
+        assert_eq!(
+            batcher.next().await.unwrap().unwrap(),
+            (1, vec![TestItem(1)])
+        );
+        assert!(batcher.next().await.is_none());
+        assert_eq!(flush_count("shutdown"), 1);
     }
 
     #[tokio::test(start_paused = true)]
