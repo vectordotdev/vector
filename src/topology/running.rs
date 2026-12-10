@@ -145,20 +145,15 @@ impl DrainingSink {
     }
 }
 
-/// Waits briefly for the lock of each disk buffer that building `diff` opens rather than reuses.
+/// Waits briefly for the lock of each disk buffer of the given sinks.
 ///
 /// A closed buffer's background tasks can still hold its lock for a moment, whether the buffer
 /// belonged to a stopped draining sink, a changed sink, or components built by a failed reload.
-async fn wait_for_disk_buffer_locks(
+async fn wait_for_disk_buffer_locks<'a>(
     config: &Config,
-    diff: &ConfigDiff,
-    reused: &HashMap<ComponentKey, BuiltBuffer>,
+    sinks: impl Iterator<Item = &'a ComponentKey>,
 ) {
-    let dirs = diff
-        .sinks
-        .changed_and_added()
-        .chain(diff.enrichment_tables.sinks.changed_and_added())
-        .filter(|key| !reused.contains_key(*key))
+    let dirs = sinks
         .flat_map(|key| disk_buffer_directories(config, key))
         .collect::<HashSet<_>>();
     // The waits run together, so the reload waits at most one timeout in total.
@@ -465,8 +460,16 @@ impl RunningTopology {
         let diff = ConfigDiff::new(&self.config, &new_config, components_to_reload);
         // This runs before anything is paused or detached so that intake keeps flowing meanwhile.
         self.stop_draining_sinks(&diff, &new_config).await;
+        // Added sinks' buffers are not closed by `shutdown_diff`, so this waits for them before
+        // it pauses any inputs.
+        let added = diff.sinks.to_add.iter();
+        let added = added.chain(&diff.enrichment_tables.sinks.to_add);
+        wait_for_disk_buffer_locks(&new_config, added).await;
         let buffers = self.shutdown_diff(&diff, &new_config).await;
-        wait_for_disk_buffer_locks(&new_config, &diff, &buffers).await;
+        let changed = diff.sinks.to_change.iter();
+        let changed = changed.chain(&diff.enrichment_tables.sinks.to_change);
+        let not_reused = changed.filter(|key| !buffers.contains_key(*key));
+        wait_for_disk_buffer_locks(&new_config, not_reused).await;
 
         // Try to build all of the new components coming from the new configuration.  If we can
         // successfully build them, we'll attempt to connect them up to the topology and spawn their
@@ -505,7 +508,10 @@ impl RunningTopology {
         warn!("Failed to completely load new configuration. Restoring old configuration.");
 
         let diff = diff.flip();
-        wait_for_disk_buffer_locks(&self.config, &diff, &buffers).await;
+        let rebuilt = diff.sinks.changed_and_added();
+        let rebuilt = rebuilt.chain(diff.enrichment_tables.sinks.changed_and_added());
+        let not_reused = rebuilt.filter(|key| !buffers.contains_key(*key));
+        wait_for_disk_buffer_locks(&self.config, not_reused).await;
         if let Some(mut new_pieces) = TopologyPiecesBuilder::new(&self.config, &diff)
             .with_buffers(buffers)
             .with_extra_context(extra_context.clone())
@@ -1771,12 +1777,13 @@ fn enrichment_table_sink_buffer(
 mod tests {
     use std::{collections::HashSet, io, num::NonZeroU64, time::Duration};
 
+    use futures::StreamExt;
     use tokio::sync::{mpsc, oneshot};
     use tokio_test::{assert_pending, task::spawn};
     use vector_lib::{
         buffers::{BufferConfig, BufferType, WhenFull},
         config::ComponentKey,
-        event::EventArray,
+        event::{Event, EventArray, LogEvent},
         extra_context::ExtraContext,
     };
 
@@ -1784,7 +1791,7 @@ mod tests {
     use crate::{
         config::{Config, SinkOuter},
         test_util::{
-            mock::{basic_sink, basic_source, basic_transform},
+            mock::{basic_sink, basic_sink_with_data, basic_source, basic_transform},
             start_topology, trace_init,
         },
         topology::task::{TaskError, TaskOutput},
@@ -1824,23 +1831,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reload_waits_for_added_disk_buffer_lock_release() {
+    async fn reload_waits_for_added_disk_buffer_lock_before_pausing_inputs() {
         trace_init();
         let data_dir = tempfile::tempdir().unwrap();
         let buffer = BufferConfig::Single(BufferType::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full: WhenFull::Block,
         });
-        let config = |with_out: bool| {
+        let (mut source_tx, source) = basic_source();
+        let (mut other_rx, other) = basic_sink(1);
+        let (_changed_rx, changed) = basic_sink_with_data(1, "old");
+        let mut old_config = Config::builder();
+        old_config.set_data_dir(data_dir.path());
+        old_config.add_source("in", source);
+        old_config.add_sink("other", &["in"], other);
+        old_config.add_sink("changed", &["in"], changed);
+        let new_config = {
             let mut config = Config::builder();
             config.set_data_dir(data_dir.path());
             config.add_source("in", basic_source().1);
             config.add_sink("other", &["in"], basic_sink(1).1);
-            if with_out {
-                let mut out = SinkOuter::new(vec![String::from("in")], basic_sink(1).1);
-                out.buffer = buffer.clone();
-                config.add_sink_outer("out", out);
-            }
+            config.add_sink("changed", &["in"], basic_sink_with_data(1, "new").1);
+            let mut out = SinkOuter::new(vec![String::from("in")], basic_sink(1).1);
+            out.buffer = buffer.clone();
+            config.add_sink_outer("out", out);
             config.build().unwrap()
         };
         // Stands in for a background task of a closed buffer that has not released it yet. No
@@ -1853,14 +1867,25 @@ mod tests {
             )
             .await
             .unwrap();
-        let (mut topology, _) = start_topology(config(false), false).await;
+        let (mut topology, _) = start_topology(old_config.build().unwrap(), false).await;
 
         let mut reload =
-            spawn(topology.reload_config_and_respawn(config(true), ExtraContext::default()));
+            spawn(topology.reload_config_and_respawn(new_config, ExtraContext::default()));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut reload)
                 .await
                 .is_err()
+        );
+        // The changed sink's input is not paused yet, so the unchanged sink keeps receiving.
+        source_tx
+            .send_event(Event::Log(LogEvent::from("during the wait")))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), other_rx.next())
+                .await
+                .unwrap()
+                .is_some()
         );
         drop(held);
         tokio::time::timeout(Duration::from_secs(1), reload)
