@@ -1526,8 +1526,9 @@ where
                 // now fingerprints leaves the map and is discovered now rather than at the
                 // reconciliation backstop.
                 let mut completed_small_file = false;
-                for (_, removal_path) in known_small_files.expired(grace_period) {
-                    completed_small_file |= self
+                let mut still_incomplete = HashSet::new();
+                for (identity, removal_path) in known_small_files.expired(grace_period) {
+                    let outcome = self
                         .fingerprinter
                         .fingerprint_or_emit_detailed(
                             &removal_path,
@@ -1535,9 +1536,11 @@ where
                             &self.emitter,
                             PrefixWanted::No,
                         )
-                        .await
-                        .fingerprint()
-                        .is_some();
+                        .await;
+                    completed_small_file |= outcome.fingerprint().is_some();
+                    if outcome.is_incomplete() {
+                        still_incomplete.insert((identity, removal_path));
+                    }
                 }
                 if completed_small_file {
                     pending_notify_wakeup.mark_all();
@@ -1550,7 +1553,14 @@ where
                 // configuration named: removing a symlink's canonical target would delete a file
                 // outside the watched path. The identity is the task key so the entry can be
                 // dropped once the unlink succeeds.
-                for (identity, removal_path) in known_small_files.expired(grace_period) {
+                //
+                // Dropping a stale spelling above can select another one for the same file. That one
+                // was not fingerprinted, so it waits for its own check on the next pass.
+                for (identity, removal_path) in known_small_files
+                    .expired(grace_period)
+                    .into_iter()
+                    .filter(|entry| still_incomplete.contains(entry))
+                {
                     set.spawn(identity, async move { remove_file(&removal_path).await });
                 }
 
@@ -11609,9 +11619,33 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("app.log");
         std::fs::write(&path, b"partial").unwrap();
+        assert_small_file_is_read_after_it_completes(&directory, &path, None).await;
+    }
 
+    /// The expired alias is the spelling checked first; the file behind it must be checked too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_small_file_is_revalidated_after_its_alias_disappears() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("app.log");
+        std::fs::write(&path, b"partial").unwrap();
+        let alias = path.with_file_name("alias.log");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert_small_file_is_read_after_it_completes(&directory, &path, Some(alias)).await;
+    }
+
+    /// Complete the short file at `path`, and remove its `alias`, before `remove_after` expires and
+    /// without another discovery pass.
+    async fn assert_small_file_is_read_after_it_completes(
+        directory: &tempfile::TempDir,
+        path: &Path,
+        alias: Option<PathBuf>,
+    ) {
+        let includes: Vec<_> = std::iter::once(path.to_owned())
+            .chain(alias.clone())
+            .collect();
         let paths_provider = crate::paths_provider::Glob::new(
-            std::slice::from_ref(&path),
+            &includes,
             &[],
             glob::MatchOptions::default(),
             NoopEmitter,
@@ -11630,7 +11664,7 @@ mod tests {
         let (checkpoint_tx, checkpoint_rx) = tokio::sync::oneshot::channel::<()>();
         let shutdown = Arc::new(std::sync::Mutex::new(Some((shutdown_tx, checkpoint_tx))));
         let shutdown_on_line = Arc::clone(&shutdown);
-        let complete_path = path.clone();
+        let complete_path = path.to_owned();
         let complete_and_fallback_shutdown = tokio::spawn(async move {
             tokio::time::timeout(Duration::from_secs(2), async {
                 while checksum_failures.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -11641,6 +11675,9 @@ mod tests {
             .expect("initial short-file fingerprint should be observed");
 
             tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(alias) = alias {
+                std::fs::remove_file(alias).unwrap();
+            }
             std::fs::write(&complete_path, b"now-valid\n").unwrap();
             tokio::time::sleep(Duration::from_millis(700)).await;
             if let Some((shutdown_tx, checkpoint_tx)) = shutdown.lock().unwrap().take() {
