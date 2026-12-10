@@ -16,7 +16,7 @@ use tokio::{
 };
 use tracing::Instrument;
 use vector_lib::{
-    buffers::{BufferConfig, topology::channel::BufferSender},
+    buffers::{BufferConfig, topology::channel::BufferSender, wait_for_disk_buffer_lock_release},
     extra_context::ExtraContext,
     gauge,
     internal_event::GaugeName,
@@ -92,10 +92,14 @@ pub struct RunningTopology {
     draining_sinks: Vec<DrainingSink>,
 }
 
+/// How long stopping a draining sink waits for its buffer's background tasks to release the
+/// buffer's lock. They hold it only for a scan of the buffer directory.
+const DISK_BUFFER_LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A removed disk-buffered sink whose task is still draining its buffer in the background.
 ///
-/// A helper task owns the sink's task until it finishes or is stopped, so that its buffer, and the
-/// buffer's lock, are released by the time the helper finishes.
+/// A helper task owns the sink's task until it finishes or is stopped, so that the sink's handles
+/// to its buffer are dropped by the time the helper finishes.
 struct DrainingSink {
     buffer_dirs: Vec<PathBuf>,
     stop: oneshot::Sender<Option<Instant>>,
@@ -134,10 +138,20 @@ impl DrainingSink {
     /// Stops the task and closes its buffer, so that a new sink can open the buffer.
     ///
     /// Without a deadline, this waits for as long as the task takes, like [`RunningTopology::stop`].
+    /// The buffer's background tasks can still hold its lock for a moment afterward, so this also
+    /// waits briefly for each buffer's lock to be released.
     async fn stop(self, deadline: Option<Instant>) {
-        // This fails only if the task already finished, which released the buffer.
+        // This fails only if the task already finished, which dropped its buffer.
         _ = self.stop.send(deadline);
         _ = self.helper.await;
+        for dir in &self.buffer_dirs {
+            if !wait_for_disk_buffer_lock_release(dir, DISK_BUFFER_LOCK_RELEASE_TIMEOUT).await {
+                warn!(
+                    message = "Timed out waiting for a stopped sink's disk buffer lock to be released.",
+                    buffer_dir = %dir.display(),
+                );
+            }
+        }
     }
 }
 
@@ -555,11 +569,15 @@ impl RunningTopology {
             .chain(diff.enrichment_tables.sinks.changed_and_added())
             .flat_map(|key| disk_buffer_directories(new_config, key))
             .collect::<HashSet<_>>();
-        let (stopping, draining): (Vec<_>, _) = mem::take(&mut self.draining_sinks)
+        // A sink that just finished draining is stopped too, so that the wait for its buffer's
+        // lock covers it.
+        let (stopping, draining): (Vec<_>, Vec<_>) = mem::take(&mut self.draining_sinks)
+            .into_iter()
+            .partition(|sink| sink.buffer_dirs.iter().any(|dir| needed_dirs.contains(dir)));
+        self.draining_sinks = draining
             .into_iter()
             .filter(|sink| !sink.is_finished())
-            .partition(|sink| sink.buffer_dirs.iter().any(|dir| needed_dirs.contains(dir)));
-        self.draining_sinks = draining;
+            .collect();
 
         let deadline = self
             .graceful_shutdown_duration
@@ -1735,15 +1753,21 @@ fn enrichment_table_sink_buffer(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, io, time::Duration};
+    use std::{collections::HashSet, io, num::NonZeroU64, time::Duration};
 
+    use stream_cancel::Tripwire;
     use tokio::sync::{mpsc, oneshot};
     use tokio_test::{assert_pending, task::spawn};
-    use vector_lib::{config::ComponentKey, extra_context::ExtraContext};
+    use vector_lib::{
+        buffers::{BufferConfig, BufferType, WhenFull},
+        config::ComponentKey,
+        event::EventArray,
+        extra_context::ExtraContext,
+    };
 
-    use super::RunningTopology;
+    use super::{DrainingSink, RunningTopology};
     use crate::{
-        config::Config,
+        config::{Config, ConfigDiff, SinkOuter},
         test_util::{
             mock::{basic_sink, basic_source, basic_transform},
             start_topology, trace_init,
@@ -1782,6 +1806,62 @@ mod tests {
         assert_pending!(shutdown.poll());
         release.send(()).unwrap();
         assert!(!shutdown.await);
+    }
+
+    #[tokio::test]
+    async fn readding_finished_draining_sink_waits_for_buffer_lock_release() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let key = ComponentKey::from("out");
+        let buffer = BufferConfig::Single(BufferType::DiskV2 {
+            max_size: NonZeroU64::new(268_435_488).unwrap(),
+            when_full: WhenFull::Block,
+        });
+        let buffer_dir = buffer.stages()[0]
+            .disk_usage(Some(data_dir.path().to_path_buf()), &key)
+            .unwrap()
+            .data_dir()
+            .to_path_buf();
+        // Stands in for a background task of the buffer that still holds it after the sink's task
+        // has finished.
+        let held = buffer
+            .build::<EventArray>(
+                Some(data_dir.path().to_path_buf()),
+                key.id().into(),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        let task = tokio::spawn(async { Ok(TaskOutput::Healthcheck) });
+        let (trigger, _tripwire) = Tripwire::new();
+        let sink = DrainingSink::new(key, task, trigger.into(), vec![buffer_dir]);
+        while !sink.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        let mut old_config = Config::builder();
+        old_config.set_data_dir(data_dir.path());
+        old_config.add_source("in", basic_source().1);
+        old_config.add_sink("other", &["in"], basic_sink(1).1);
+        let mut new_config = old_config.clone();
+        let mut out = SinkOuter::new(vec![String::from("in")], basic_sink(1).1);
+        out.buffer = buffer;
+        new_config.add_sink_outer("out", out);
+        let (old_config, new_config) = (old_config.build().unwrap(), new_config.build().unwrap());
+        let diff = ConfigDiff::new(&old_config, &new_config, HashSet::new());
+        let (abort_tx, _) = mpsc::unbounded_channel();
+        let mut topology = RunningTopology::new(old_config, abort_tx);
+        topology.draining_sinks.push(sink);
+
+        let mut stop = spawn(topology.stop_draining_sinks(&diff, &new_config));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut stop)
+                .await
+                .is_err()
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), stop)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

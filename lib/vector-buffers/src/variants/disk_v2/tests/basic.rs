@@ -14,7 +14,10 @@ use crate::{
     EventCount, assert_buffer_is_empty,
     buffer_usage_data::BufferUsageHandle,
     test::{MultiEventRecord, SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
-    variants::disk_v2::{BufferWriter, DiskBufferConfigBuilder, Ledger, writer::RecordWriter},
+    variants::disk_v2::{
+        BufferWriter, DiskBufferConfigBuilder, Ledger, wait_for_disk_buffer_lock_release,
+        writer::RecordWriter,
+    },
 };
 
 #[tokio::test]
@@ -40,6 +43,30 @@ async fn dropping_buffer_releases_lock_without_yielding() {
         }
     })
     .await;
+}
+
+/// Waits for the lock of an open buffer, which is dropped first when `release` is set.
+async fn assert_lock_release_wait(release: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let buffer = create_default_buffer_v2::<_, SizedRecord>(dir.path()).await;
+    let mut wait = spawn(wait_for_disk_buffer_lock_release(
+        dir.path(),
+        Duration::from_millis(200),
+    ));
+    assert_pending!(wait.poll());
+    let held = (!release).then_some(buffer);
+    assert_eq!(wait.await, release);
+    drop(held);
+}
+
+#[tokio::test]
+async fn wait_for_lock_release_returns_once_buffer_is_dropped() {
+    assert_lock_release_wait(true).await;
+}
+
+#[tokio::test]
+async fn wait_for_lock_release_gives_up_while_buffer_is_open() {
+    assert_lock_release_wait(false).await;
 }
 
 #[tokio::test]
