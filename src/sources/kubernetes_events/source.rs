@@ -1,7 +1,7 @@
 //! The watch/processing loop of the `kubernetes_events` source.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     num::NonZeroUsize,
     pin::{Pin, pin},
     sync::{
@@ -18,15 +18,16 @@ use super::leader_election::{
     AcquiredLeadership, LeaderElectionSettings, LeadershipEnd, LeadershipRenewer, LeaseCoordinator,
     ResourceVersionCheckpoints,
 };
-use super::watcher::{self as checkpoint_watcher, ApplyKind};
+use super::watcher::{self as checkpoint_watcher, ApplyKind, WatchErrorCode};
 use crate::{
     SourceSender,
     config::{DataType, SourceConfig, SourceContext, SourceOutput},
     event::{EstimatedJsonEncodedSizeOf, Event, LogEvent},
     internal_events::{
         KubernetesEventsInvalidEventError, KubernetesEventsLeaderAcquired,
-        KubernetesEventsLeaderLost, KubernetesEventsSerializationError, KubernetesEventsWatchError,
-        KubernetesEventsWatchTimeoutError, StreamClosedError,
+        KubernetesEventsLeaderLost, KubernetesEventsReadError, KubernetesEventsReadErrorCode,
+        KubernetesEventsSerializationError, KubernetesEventsTimeoutError,
+        KubernetesEventsTimeoutErrorCode, StreamClosedError,
     },
     shutdown::ShutdownSignal,
 };
@@ -65,40 +66,30 @@ type WatchItem = (
 );
 type WatchStream = Pin<Box<dyn Stream<Item = WatchItem> + Send>>;
 
-struct EventIdentity {
-    uid: String,
-    resource_version: String,
-}
-
 #[derive(Serialize)]
-struct CheckpointConfiguration {
+struct CheckpointConfiguration<'a> {
     api_resource: &'static str,
-    namespaces: Vec<String>,
-    field_selector: Option<String>,
-    label_selector: Option<String>,
-    include_types: Vec<String>,
-    include_reasons: Vec<String>,
-    include_involved_object_kinds: Vec<String>,
+    namespaces: BTreeSet<&'a str>,
+    field_selector: Option<&'a str>,
+    label_selector: Option<&'a str>,
+    include_types: BTreeSet<&'a str>,
+    include_reasons: BTreeSet<&'a str>,
+    include_involved_object_kinds: BTreeSet<&'a str>,
     max_event_age_seconds: u64,
 }
 
-fn canonicalize_set(mut values: Vec<String>) -> Vec<String> {
-    values.sort();
-    values.dedup();
-    values
-}
-
 fn checkpoint_configuration_hash(config: &KubernetesEventsConfig) -> String {
+    fn to_set(values: &[String]) -> BTreeSet<&str> {
+        values.iter().map(String::as_str).collect()
+    }
     let configuration = CheckpointConfiguration {
         api_resource: "events.k8s.io/v1/events",
-        namespaces: canonicalize_set(config.namespaces.clone()),
-        field_selector: config.selectors.field.clone(),
-        label_selector: config.selectors.label.clone(),
-        include_types: canonicalize_set(config.include.types.clone()),
-        include_reasons: canonicalize_set(config.include.reasons.clone()),
-        include_involved_object_kinds: canonicalize_set(
-            config.include.involved_object_kinds.clone(),
-        ),
+        namespaces: to_set(&config.namespaces),
+        field_selector: config.selectors.field.as_deref(),
+        label_selector: config.selectors.label.as_deref(),
+        include_types: to_set(&config.include.types),
+        include_reasons: to_set(&config.include.reasons),
+        include_involved_object_kinds: to_set(&config.include.involved_object_kinds),
         max_event_age_seconds: config.max_event_age_seconds,
     };
 
@@ -232,7 +223,13 @@ impl KubernetesEventsSource {
         }
 
         let checkpoint_configuration_hash = checkpoint_configuration_hash(config);
-        let namespaces = canonicalize_set(config.namespaces.clone());
+        let namespaces = config
+            .namespaces
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let type_filter = to_filter(&config.include.types);
         let reason_filter = to_filter(&config.include.reasons);
         let kind_filter = to_filter(&config.include.involved_object_kinds);
@@ -268,37 +265,34 @@ impl KubernetesEventsSource {
         &self,
         checkpoints: Option<&ResourceVersionCheckpoints>,
     ) -> SelectAll<WatchStream> {
-        let mut streams = SelectAll::new();
-
-        if self.namespaces.is_empty() {
-            let api: Api<KubeEvent> = Api::all(self.client.clone());
-            streams.push(self.make_stream(api, None, checkpoints));
+        let targets: Vec<Option<String>> = if self.namespaces.is_empty() {
+            vec![None]
         } else {
-            for namespace in &self.namespaces {
-                let api: Api<KubeEvent> = Api::namespaced(self.client.clone(), namespace);
-                streams.push(self.make_stream(api, Some(namespace.clone()), checkpoints));
-            }
-        }
+            self.namespaces.iter().cloned().map(Some).collect()
+        };
 
-        streams
-    }
-
-    fn make_stream(
-        &self,
-        api: Api<KubeEvent>,
-        namespace: Option<String>,
-        checkpoints: Option<&ResourceVersionCheckpoints>,
-    ) -> WatchStream {
-        let cfg = self.watcher_config.clone();
-        let stream = checkpoint_stream(namespace.as_deref());
-        let initial_resource_version = checkpoints
-            .and_then(|checkpoints| checkpoints.get(&stream))
-            .map(ToString::to_string);
-        Box::pin(
-            checkpoint_watcher::resumable_watcher(api, cfg, initial_resource_version)
-                .default_backoff()
-                .map(move |event| (stream.clone(), namespace.clone(), event)),
-        )
+        targets
+            .into_iter()
+            .map(|namespace| {
+                let api: Api<KubeEvent> = match &namespace {
+                    Some(ns) => Api::namespaced(self.client.clone(), ns),
+                    None => Api::all(self.client.clone()),
+                };
+                let stream = checkpoint_stream(namespace.as_deref());
+                let initial_rv = checkpoints
+                    .and_then(|cp| cp.get(&stream))
+                    .map(ToString::to_string);
+                Box::pin(
+                    checkpoint_watcher::resumable_watcher(
+                        api,
+                        self.watcher_config.clone(),
+                        initial_rv,
+                    )
+                    .default_backoff()
+                    .map(move |event| (stream.clone(), namespace.clone(), event)),
+                ) as WatchStream
+            })
+            .collect()
     }
 
     async fn run(
@@ -321,63 +315,9 @@ impl KubernetesEventsSource {
                 .await;
         }
 
-        self.run_active(&mut out, &mut shutdown, log_namespace, &mut deduper)
+        self.run_epoch(&mut out, &mut shutdown, log_namespace, &mut deduper, None)
             .await
-    }
-
-    async fn run_active(
-        &mut self,
-        out: &mut SourceSender,
-        shutdown: &mut ShutdownSignal,
-        log_namespace: LogNamespace,
-        deduper: &mut Deduper,
-    ) -> Result<(), ()> {
-        let mut streams = self.build_streams(None);
-        let mut prune_deadline = deduper.next_expiration();
-        let mut prune_sleep = pin!(sleep_until(prune_deadline.unwrap_or_else(Instant::now)));
-
-        loop {
-            let next_prune = deduper.next_expiration();
-            if next_prune != prune_deadline {
-                prune_deadline = next_prune;
-                if let Some(deadline) = prune_deadline {
-                    prune_sleep.as_mut().reset(deadline);
-                }
-            }
-
-            select! {
-                _ = &mut *shutdown => break,
-                () = &mut prune_sleep, if prune_deadline.is_some() => {
-                    deduper.prune();
-                }
-                maybe_event = streams.next() => {
-                    match maybe_event {
-                        Some((_, namespace, Ok(event))) => {
-                            if let Some(processed) =
-                                self.handle_event(
-                                    namespace.as_deref(),
-                                    event,
-                                    log_namespace,
-                                    deduper,
-                                )
-                            {
-                                let dedupe_record = processed.dedupe_record;
-                                if send_event(out, processed.event).await.is_err() {
-                                    return Err(());
-                                }
-                                deduper.commit(dedupe_record);
-                            }
-                        }
-                        Some((_, _, Err(error))) => {
-                            emit_watch_error(error);
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        Ok(())
+            .map(|_| ())
     }
 
     async fn run_with_leader_election(
@@ -407,17 +347,16 @@ impl KubernetesEventsSource {
                 lease_namespace: coordinator.settings.lease_namespace.clone(),
                 lease_name: coordinator.settings.lease_name.clone(),
                 checkpoint_streams: acquired.checkpoints.len(),
-                checkpoint_status: acquired.checkpoint_resume.as_str(),
+                checkpoint_status: acquired.checkpoint_resume.into(),
             });
 
             match self
-                .run_leadership_epoch(
+                .run_epoch(
                     out,
                     shutdown,
                     log_namespace,
                     deduper,
-                    &coordinator,
-                    acquired,
+                    Some((&coordinator, acquired)),
                 )
                 .await?
             {
@@ -436,18 +375,22 @@ impl KubernetesEventsSource {
         Ok(())
     }
 
-    async fn run_leadership_epoch(
+    async fn run_epoch(
         &mut self,
         out: &mut SourceSender,
         shutdown: &mut ShutdownSignal,
         log_namespace: LogNamespace,
         deduper: &mut Deduper,
-        coordinator: &LeaseCoordinator,
-        acquired: AcquiredLeadership,
+        leadership: Option<(&LeaseCoordinator, AcquiredLeadership)>,
     ) -> Result<LeadershipEnd, ()> {
-        let mut checkpoints = acquired.checkpoints;
-        let mut streams = self.build_streams(Some(&checkpoints));
-        let mut renewer = LeadershipRenewer::new(coordinator, acquired.acquired_at);
+        let mut active = leadership.map(|(coordinator, acquired)| {
+            (
+                coordinator,
+                LeadershipRenewer::new(coordinator, acquired.acquired_at),
+                acquired.checkpoints,
+            )
+        });
+        let mut streams = self.build_streams(active.as_ref().map(|(_, _, cp)| cp));
         let mut prune_deadline = deduper.next_expiration();
         let mut prune_sleep = pin!(sleep_until(prune_deadline.unwrap_or_else(Instant::now)));
 
@@ -464,57 +407,53 @@ impl KubernetesEventsSource {
                 biased;
 
                 _ = &mut *shutdown => break LeadershipEnd::Shutdown,
-                end = renewer.step(&checkpoints) => {
+                end = async {
+                    let (_, renewer, checkpoints) = active.as_mut().expect("guarded");
+                    renewer.step(checkpoints).await
+                }, if active.is_some() => {
                     if let Some(end) = end {
                         break end;
                     }
                 }
-                () = &mut prune_sleep, if prune_deadline.is_some() => {
-                    deduper.prune();
-                }
-                maybe_event = streams.next() => {
-                    match maybe_event {
-                        Some((stream, namespace, Ok(event))) => {
-                            let checkpoint = event.checkpoint().map(ToString::to_string);
-                            if let Some(processed) =
-                                self.handle_event(
-                                    namespace.as_deref(),
-                                    event,
-                                    log_namespace,
-                                    deduper,
-                                )
+                () = &mut prune_sleep, if prune_deadline.is_some() => deduper.prune(),
+                maybe_event = streams.next() => match maybe_event {
+                    Some((stream, namespace, Ok(event))) => {
+                        let checkpoint = active
+                            .is_some()
+                            .then(|| event.checkpoint().map(ToString::to_string))
+                            .flatten();
+                        if let Some((event, dedupe_record)) =
+                            self.handle_event(namespace.as_deref(), event, log_namespace, deduper)
+                        {
+                            if let Some(end) = send_event(
+                                out,
+                                event,
+                                shutdown,
+                                active.as_mut().map(|(_, renewer, cp)| (renewer, &*cp)),
+                            )
+                            .await?
                             {
-                                let dedupe_record = processed.dedupe_record;
-                                if let Some(end) = send_event_with_leadership(
-                                    out,
-                                    processed.event,
-                                    shutdown,
-                                    &mut renewer,
-                                    &checkpoints,
-                                )
-                                .await?
-                                {
-                                    break end;
-                                }
-                                deduper.commit(dedupe_record);
+                                break end;
                             }
-                            if let Some(resource_version) = checkpoint {
-                                checkpoints.set(stream, resource_version);
-                            }
+                            deduper.commit(dedupe_record);
                         }
-                        Some((_, _, Err(error))) => {
-                            emit_watch_error(error);
+                        if let (Some((_, _, checkpoints)), Some(rv)) = (active.as_mut(), checkpoint)
+                        {
+                            checkpoints.set(stream, rv);
                         }
-                        None => break LeadershipEnd::RestartWatch,
                     }
-                }
+                    Some((_, _, Err(error))) => emit_watch_error(error),
+                    None => break LeadershipEnd::RestartWatch,
+                },
             }
         };
 
         // Hand the Lease back so another replica can take over without waiting for it to expire.
         // The release writes the checkpoints of the last successfully sent event; nothing is sent
         // after it starts.
-        if matches!(end, LeadershipEnd::Shutdown) {
+        if matches!(end, LeadershipEnd::Shutdown)
+            && let Some((coordinator, renewer, checkpoints)) = active
+        {
             coordinator
                 .release(&checkpoints, renewer.deadline_at())
                 .await;
@@ -529,7 +468,7 @@ impl KubernetesEventsSource {
         event: checkpoint_watcher::Event,
         log_namespace: LogNamespace,
         deduper: &mut Deduper,
-    ) -> Option<ProcessedEvent> {
+    ) -> Option<(Event, PendingDedupeRecord)> {
         match event {
             checkpoint_watcher::Event::Apply { event, kind } => {
                 self.process_apply_event(namespace, event, log_namespace, deduper, Some(kind))
@@ -558,20 +497,16 @@ impl KubernetesEventsSource {
         log_namespace: LogNamespace,
         deduper: &mut Deduper,
         apply_kind: Option<ApplyKind>,
-    ) -> Option<ProcessedEvent> {
+    ) -> Option<(Event, PendingDedupeRecord)> {
         // Strip before anything keeps the event, so neither the output, `old_event`, nor the
         // deduplication cache carries the server-side apply bookkeeping.
         if !self.include_managed_fields {
             event.metadata.managed_fields = None;
         }
 
-        let EventIdentity {
-            uid,
-            resource_version,
-        } = event_identity(&event)?;
+        let (uid, resource_version) = event_identity(&event)?;
 
-        if !self.type_allowed(&event) || !self.reason_allowed(&event) || !self.kind_allowed(&event)
-        {
+        if !self.event_allowed(&event) {
             self.skip_event(deduper, uid, resource_version, event, "filtered");
             return None;
         }
@@ -595,15 +530,11 @@ impl KubernetesEventsSource {
 
         let log = build_log(
             &event,
-            &KubernetesEventMetadata {
-                verb,
-                uid: &uid,
-                namespace: namespace.or(event.metadata.namespace.as_deref()),
-                reason: event.reason.as_deref(),
-                type_: event.type_.as_deref(),
-                received_at: Utc::now(),
-            },
+            verb,
+            &uid,
+            namespace.or(event.metadata.namespace.as_deref()),
             timestamp,
+            Utc::now(),
             previous.as_deref(),
             log_namespace,
         )?;
@@ -611,14 +542,14 @@ impl KubernetesEventsSource {
         let byte_size = log.estimated_json_encoded_size_of();
         self.events_received.emit(CountByteSize(1, byte_size));
 
-        Some(ProcessedEvent {
-            event: Event::from(log),
-            dedupe_record: PendingDedupeRecord {
+        Some((
+            Event::from(log),
+            PendingDedupeRecord {
                 uid,
                 resource_version,
                 event: self.include_previous_event.then(|| Arc::new(event)),
             },
-        })
+        ))
     }
 
     /// Skips a Kubernetes event before constructing a Vector log. When previous-event output is
@@ -642,111 +573,39 @@ impl KubernetesEventsSource {
         debug!(message = "Skipping Kubernetes event.", reason);
     }
 
-    fn type_allowed(&self, event: &KubeEvent) -> bool {
-        match (&self.type_filter, &event.type_) {
-            (None, _) => true,
-            (Some(filter), Some(value)) => filter.contains(value),
-            (Some(_), None) => false,
-        }
-    }
-
-    fn reason_allowed(&self, event: &KubeEvent) -> bool {
-        match (&self.reason_filter, &event.reason) {
-            (None, _) => true,
-            (Some(filter), Some(value)) => filter.contains(value),
-            (Some(_), None) => false,
-        }
-    }
-
-    fn kind_allowed(&self, event: &KubeEvent) -> bool {
-        match (&self.kind_filter, &event.regarding) {
-            (None, _) => true,
-            (Some(filter), Some(reference)) => {
-                reference.kind.as_ref().is_some_and(|k| filter.contains(k))
-            }
-            (Some(_), None) => false,
-        }
+    fn event_allowed(&self, event: &KubeEvent) -> bool {
+        let matches = |filter: &Option<HashSet<String>>, value: Option<&str>| {
+            filter
+                .as_ref()
+                .is_none_or(|set| value.is_some_and(|v| set.contains(v)))
+        };
+        matches(&self.type_filter, event.type_.as_deref())
+            && matches(&self.reason_filter, event.reason.as_deref())
+            && matches(
+                &self.kind_filter,
+                event.regarding.as_ref().and_then(|r| r.kind.as_deref()),
+            )
     }
 
     fn is_older_than(&self, timestamp: DateTime<Utc>) -> bool {
-        if self.max_event_age.is_zero() {
-            return false;
-        }
-        match Utc::now().signed_duration_since(timestamp).to_std() {
-            Ok(age) => age > self.max_event_age,
-            Err(_) => false,
-        }
+        !self.max_event_age.is_zero()
+            && Utc::now()
+                .signed_duration_since(timestamp)
+                .to_std()
+                .is_ok_and(|age| age > self.max_event_age)
     }
-}
-
-struct KubernetesEventMetadata<'a> {
-    verb: &'a str,
-    uid: &'a str,
-    namespace: Option<&'a str>,
-    reason: Option<&'a str>,
-    type_: Option<&'a str>,
-    received_at: DateTime<Utc>,
-}
-
-fn insert_kubernetes_events_metadata(
-    log_namespace: LogNamespace,
-    log: &mut LogEvent,
-    metadata: &KubernetesEventMetadata<'_>,
-) {
-    log_namespace.insert_source_metadata(
-        KubernetesEventsConfig::NAME,
-        log,
-        Some(LegacyKey::InsertIfEmpty(path!("verb"))),
-        path!("verb"),
-        metadata.verb,
-    );
-    log_namespace.insert_source_metadata(
-        KubernetesEventsConfig::NAME,
-        log,
-        Some(LegacyKey::InsertIfEmpty(path!("event_uid"))),
-        path!("event_uid"),
-        metadata.uid,
-    );
-    if let Some(namespace) = metadata.namespace {
-        log_namespace.insert_source_metadata(
-            KubernetesEventsConfig::NAME,
-            log,
-            Some(LegacyKey::InsertIfEmpty(path!("namespace"))),
-            path!("namespace"),
-            namespace,
-        );
-    }
-    if let Some(reason) = metadata.reason {
-        log_namespace.insert_source_metadata(
-            KubernetesEventsConfig::NAME,
-            log,
-            Some(LegacyKey::InsertIfEmpty(path!("reason"))),
-            path!("reason"),
-            reason,
-        );
-    }
-    if let Some(type_) = metadata.type_ {
-        log_namespace.insert_source_metadata(
-            KubernetesEventsConfig::NAME,
-            log,
-            Some(LegacyKey::InsertIfEmpty(path!("type"))),
-            path!("type"),
-            type_,
-        );
-    }
-    log_namespace.insert_standard_vector_source_metadata(
-        log,
-        KubernetesEventsConfig::NAME,
-        metadata.received_at,
-    );
 }
 
 /// Builds the Vector log for a Kubernetes event. Returns `None` if the event cannot be
 /// serialized.
+#[allow(clippy::too_many_arguments)]
 fn build_log(
     event: &KubeEvent,
-    metadata: &KubernetesEventMetadata<'_>,
+    verb: &str,
+    uid: &str,
+    namespace: Option<&str>,
     timestamp: DateTime<Utc>,
+    received_at: DateTime<Utc>,
     previous: Option<&KubeEvent>,
     log_namespace: LogNamespace,
 ) -> Option<LogEvent> {
@@ -781,39 +640,57 @@ fn build_log(
         path!("timestamp"),
         timestamp,
     );
-
-    insert_kubernetes_events_metadata(log_namespace, &mut log, metadata);
-
-    if let Some(controller) = &event.reporting_controller {
-        log_namespace.insert_source_metadata(
-            KubernetesEventsConfig::NAME,
-            &mut log,
-            Some(LegacyKey::Overwrite(path!("reporting_controller"))),
+    for (key, value) in [
+        (path!("verb"), Some(verb)),
+        (path!("event_uid"), Some(uid)),
+        (path!("namespace"), namespace),
+        (path!("reason"), event.reason.as_deref()),
+        (path!("type"), event.type_.as_deref()),
+    ] {
+        if let Some(value) = value {
+            log_namespace.insert_source_metadata(
+                KubernetesEventsConfig::NAME,
+                &mut log,
+                Some(LegacyKey::InsertIfEmpty(key)),
+                key,
+                value,
+            );
+        }
+    }
+    log_namespace.insert_standard_vector_source_metadata(
+        &mut log,
+        KubernetesEventsConfig::NAME,
+        received_at,
+    );
+    for (key, value) in [
+        (
             path!("reporting_controller"),
-            controller.clone(),
-        );
-    }
-    if let Some(instance) = &event.reporting_instance {
-        log_namespace.insert_source_metadata(
-            KubernetesEventsConfig::NAME,
-            &mut log,
-            Some(LegacyKey::Overwrite(path!("reporting_instance"))),
+            event.reporting_controller.as_deref(),
+        ),
+        (
             path!("reporting_instance"),
-            instance.clone(),
-        );
+            event.reporting_instance.as_deref(),
+        ),
+    ] {
+        if let Some(value) = value {
+            log_namespace.insert_source_metadata(
+                KubernetesEventsConfig::NAME,
+                &mut log,
+                Some(LegacyKey::Overwrite(key)),
+                key,
+                value,
+            );
+        }
     }
-
     if let Some(previous) = previous {
         match serde_json::to_value(previous) {
-            Ok(value) => {
-                log_namespace.insert_source_metadata(
-                    KubernetesEventsConfig::NAME,
-                    &mut log,
-                    Some(LegacyKey::Overwrite(path!("old_event"))),
-                    path!("old_event"),
-                    value,
-                );
-            }
+            Ok(value) => log_namespace.insert_source_metadata(
+                KubernetesEventsConfig::NAME,
+                &mut log,
+                Some(LegacyKey::Overwrite(path!("old_event"))),
+                path!("old_event"),
+                value,
+            ),
             Err(error) => emit(KubernetesEventsSerializationError { error }),
         }
     }
@@ -823,27 +700,18 @@ fn build_log(
 
 fn emit_watch_error(error: checkpoint_watcher::Error) {
     if matches!(error, checkpoint_watcher::Error::TimedOut { .. }) {
-        emit(KubernetesEventsWatchTimeoutError { error });
+        emit(KubernetesEventsTimeoutError {
+            message: "Kubernetes events watcher request timed out.",
+            error: Some(error.to_string()),
+            error_code: KubernetesEventsTimeoutErrorCode::Watch,
+        });
     } else {
-        emit(KubernetesEventsWatchError {
-            error_code: (&error).into(),
+        emit(KubernetesEventsReadError {
+            message: "Kubernetes events watcher error.",
+            error_code: KubernetesEventsReadErrorCode::Watch(WatchErrorCode::from(&error)),
             error,
         });
     }
-}
-
-struct ProcessedEvent {
-    event: Event,
-    dedupe_record: PendingDedupeRecord,
-}
-
-async fn send_event(out: &mut SourceSender, event: Event) -> Result<(), ()> {
-    if out.send_batch([event]).await.is_err() {
-        emit(StreamClosedError { count: 1 });
-        return Err(());
-    }
-
-    Ok(())
 }
 
 const CANCELLED_SEND_REASON: &str =
@@ -852,8 +720,7 @@ const CANCELLED_SEND_REASON: &str =
 /// Counts an event whose send was cancelled before the send future ever started.
 ///
 /// Once the send future is polled, `SourceSender` emits `ComponentEventsDropped` itself for the
-/// events still buffered inside it. Emitting here as well would count the same event twice, so the
-/// caller only uses this while the send has not started.
+/// events still buffered inside it. Emitting here as well would count the same event twice.
 fn count_cancelled_event_before_send(send_started: &AtomicBool) {
     if !send_started.load(Ordering::Relaxed) {
         emit(ComponentEventsDropped::<UNINTENTIONAL> {
@@ -863,13 +730,20 @@ fn count_cancelled_event_before_send(send_started: &AtomicBool) {
     }
 }
 
-async fn send_event_with_leadership(
+async fn send_event(
     out: &mut SourceSender,
     event: Event,
     shutdown: &mut ShutdownSignal,
-    renewer: &mut LeadershipRenewer<'_>,
-    checkpoints: &ResourceVersionCheckpoints,
+    leadership: Option<(&mut LeadershipRenewer<'_>, &ResourceVersionCheckpoints)>,
 ) -> Result<Option<LeadershipEnd>, ()> {
+    let Some((renewer, checkpoints)) = leadership else {
+        if out.send_batch([event]).await.is_err() {
+            emit(StreamClosedError { count: 1 });
+            return Err(());
+        }
+        return Ok(None);
+    };
+
     let mut send = pin!(out.send_batch([event]));
     let send_started = AtomicBool::new(false);
     loop {
@@ -912,25 +786,20 @@ fn observed_event_timestamp(event: &KubeEvent) -> Option<DateTime<Utc>> {
         .and_then(kube_timestamp_to_chrono)
 }
 
-fn event_identity(event: &KubeEvent) -> Option<EventIdentity> {
+fn event_identity(event: &KubeEvent) -> Option<(String, String)> {
     let Some(uid) = event.metadata.uid.clone() else {
         emit(KubernetesEventsInvalidEventError {
             error_code: InvalidEventErrorCode::MissingUid,
         });
         return None;
     };
-
     let Some(resource_version) = event.metadata.resource_version.clone() else {
         emit(KubernetesEventsInvalidEventError {
             error_code: InvalidEventErrorCode::MissingResourceVersion,
         });
         return None;
     };
-
-    Some(EventIdentity {
-        uid,
-        resource_version,
-    })
+    Some((uid, resource_version))
 }
 
 /// Bounded `error_code` tags for events rejected by [`event_identity`].
@@ -943,7 +812,10 @@ pub(crate) enum InvalidEventErrorCode {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_util::{kube_timestamp, make_event, query_param};
+    use super::super::{
+        kube_timestamp,
+        test_util::{make_event, query_param},
+    };
     use super::*;
     use crate::{
         event::Metric,
@@ -1145,16 +1017,24 @@ mod tests {
         let mut event = make_event("uid", "1", ts);
         event.note = None;
         event.reporting_controller = Some("kubelet".to_string());
-        let metadata = KubernetesEventMetadata {
-            verb: "ADDED",
-            uid: "uid",
-            namespace: Some("kube-system"),
-            reason: Some("FailedScheduling"),
-            type_: Some("Warning"),
-            received_at,
+        event.reason = Some("FailedScheduling".to_string());
+        event.type_ = Some("Warning".to_string());
+
+        let make = |ns| {
+            build_log(
+                &event,
+                "ADDED",
+                "uid",
+                Some("kube-system"),
+                ts,
+                received_at,
+                None,
+                ns,
+            )
+            .unwrap()
         };
 
-        let legacy = build_log(&event, &metadata, ts, None, LogNamespace::Legacy).unwrap();
+        let legacy = make(LogNamespace::Legacy);
         let message_path = log_schema().message_key_target_path().unwrap();
         assert_eq!(legacy.get(message_path), Some(&value!("")));
         assert_eq!(legacy.value().get(path!("timestamp")), Some(&value!(ts)));
@@ -1182,7 +1062,7 @@ mod tests {
             Some(&value!("uid"))
         );
 
-        let vector = build_log(&event, &metadata, ts, None, LogNamespace::Vector).unwrap();
+        let vector = make(LogNamespace::Vector);
         let meta = vector.metadata().value();
         assert_eq!(
             meta.get(path!(KubernetesEventsConfig::NAME, "message")),
@@ -1341,7 +1221,7 @@ mod tests {
             )
             .expect("modified event should be emitted");
         assert_eq!(
-            modified.event.as_log().value().get(path!("verb")),
+            modified.0.as_log().value().get(path!("verb")),
             Some(&value!("UPDATED"))
         );
     }
@@ -1366,11 +1246,8 @@ mod tests {
                 )
                 .expect("event should be emitted");
 
-            assert_eq!(
-                processed.dedupe_record.event.is_some(),
-                include_previous_event
-            );
-            deduper.commit(processed.dedupe_record);
+            assert_eq!(processed.1.event.is_some(), include_previous_event);
+            deduper.commit(processed.1);
             assert!(matches!(
                 deduper.evaluate("uid", "rv", include_previous_event),
                 DedupResult::Duplicate
@@ -1408,7 +1285,7 @@ mod tests {
                     &mut deduper,
                 )
                 .unwrap();
-            deduper.commit(first.dedupe_record);
+            deduper.commit(first.1);
             let second = source
                 .handle_event(
                     None,
@@ -1418,7 +1295,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let log = second.event.as_log().value();
+            let log = second.0.as_log().value();
             for field in ["event", "old_event"] {
                 assert_eq!(
                     log.get(path!(field, "metadata", "managedFields")).is_some(),
@@ -1453,7 +1330,7 @@ mod tests {
                 &mut deduper,
             )
             .unwrap();
-        deduper.commit(first.dedupe_record);
+        deduper.commit(first.1);
 
         let mut filtered = make_event("uid", "2", Utc::now());
         filtered.type_ = Some("Warning".to_string());
@@ -1480,7 +1357,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             latest
-                .event
+                .0
                 .as_log()
                 .value()
                 .get(path!("old_event", "metadata", "resourceVersion")),
@@ -1649,12 +1526,11 @@ mod tests {
             .unwrap();
         let started_at = Instant::now();
         let mut renewer = LeadershipRenewer::new(&coordinator, started_at);
-        let end = send_event_with_leadership(
+        let end = send_event(
             &mut out,
             Event::from(LogEvent::default()),
             &mut shutdown,
-            &mut renewer,
-            &checkpoints,
+            Some((&mut renewer, &checkpoints)),
         )
         .await
         .unwrap();
@@ -1668,12 +1544,11 @@ mod tests {
         let (mut out, mut rx) = SourceSender::new_test();
         let mut renewer = LeadershipRenewer::new(&coordinator, Instant::now());
         tokio::time::advance(Duration::from_secs(6)).await;
-        let end = send_event_with_leadership(
+        let end = send_event(
             &mut out,
             Event::from(LogEvent::default()),
             &mut shutdown,
-            &mut renewer,
-            &checkpoints,
+            Some((&mut renewer, &checkpoints)),
         )
         .await
         .unwrap();
@@ -1728,13 +1603,12 @@ mod tests {
         let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
 
         let end = source
-            .run_leadership_epoch(
+            .run_epoch(
                 &mut out,
                 &mut shutdown,
                 LogNamespace::Legacy,
                 &mut deduper,
-                &coordinator,
-                acquired,
+                Some((&coordinator, acquired)),
             )
             .await
             .unwrap();
@@ -1926,7 +1800,13 @@ mod tests {
 
         let task = tokio::spawn(async move {
             source
-                .run_active(&mut out, &mut shutdown, LogNamespace::Legacy, &mut deduper)
+                .run_epoch(
+                    &mut out,
+                    &mut shutdown,
+                    LogNamespace::Legacy,
+                    &mut deduper,
+                    None,
+                )
                 .await
                 .unwrap();
             deduper
@@ -1987,13 +1867,12 @@ mod tests {
 
         let epoch = tokio::spawn(async move {
             source
-                .run_leadership_epoch(
+                .run_epoch(
                     &mut out,
                     &mut shutdown,
                     LogNamespace::Legacy,
                     &mut deduper,
-                    &coordinator,
-                    acquired,
+                    Some((&coordinator, acquired)),
                 )
                 .await
                 .unwrap()
@@ -2020,10 +1899,16 @@ mod tests {
 
         let (mut out, rx) = SourceSender::new_test();
         drop(rx);
+        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
         assert!(
-            send_event(&mut out, Event::from(LogEvent::default()))
-                .await
-                .is_err()
+            send_event(
+                &mut out,
+                Event::from(LogEvent::default()),
+                &mut shutdown,
+                None
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
             counter_sum(controller, "component_discarded_events_total"),
@@ -2037,15 +1922,13 @@ mod tests {
             Duration::from_secs(6),
         );
         let checkpoints = ResourceVersionCheckpoints::new("config".to_string());
-        let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
         let mut renewer = LeadershipRenewer::new(&coordinator, Instant::now());
         assert!(
-            send_event_with_leadership(
+            send_event(
                 &mut out,
                 Event::from(LogEvent::default()),
                 &mut shutdown,
-                &mut renewer,
-                &checkpoints,
+                Some((&mut renewer, &checkpoints)),
             )
             .await
             .is_err()
@@ -2122,7 +2005,7 @@ mod tests {
                 &mut deduper,
             )
             .unwrap();
-        deduper.commit(processed.dedupe_record);
+        deduper.commit(processed.1);
         assert!(
             source
                 .handle_event(
@@ -2226,13 +2109,12 @@ mod tests {
 
         let epoch = tokio::spawn(async move {
             source
-                .run_leadership_epoch(
+                .run_epoch(
                     &mut out,
                     &mut shutdown,
                     LogNamespace::Legacy,
                     &mut deduper,
-                    &coordinator,
-                    acquired,
+                    Some((&coordinator, acquired)),
                 )
                 .await
                 .unwrap()
@@ -2335,13 +2217,12 @@ mod tests {
 
         let epoch = tokio::spawn(async move {
             source
-                .run_leadership_epoch(
+                .run_epoch(
                     &mut out,
                     &mut shutdown,
                     LogNamespace::Legacy,
                     &mut deduper,
-                    &coordinator,
-                    acquired,
+                    Some((&coordinator, acquired)),
                 )
                 .await
                 .unwrap()
@@ -2425,13 +2306,12 @@ mod tests {
         let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
 
         let end = source
-            .run_leadership_epoch(
+            .run_epoch(
                 &mut out,
                 &mut shutdown,
                 LogNamespace::Legacy,
                 &mut deduper,
-                &coordinator,
-                acquired,
+                Some((&coordinator, acquired)),
             )
             .await
             .unwrap();

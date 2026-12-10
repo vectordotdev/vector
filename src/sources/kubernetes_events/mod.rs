@@ -26,22 +26,21 @@ pub(crate) use self::{
 use chrono::{DateTime, Utc};
 use k8s_openapi::jiff::Timestamp as KubeTimestamp;
 
+fn kube_timestamp(timestamp: DateTime<Utc>) -> KubeTimestamp {
+    KubeTimestamp::from_microsecond(timestamp.timestamp_micros())
+        .expect("timestamp should fit in Kubernetes timestamp range")
+}
+
 fn kube_timestamp_to_chrono(timestamp: KubeTimestamp) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_micros(timestamp.as_microsecond())
 }
 
 #[cfg(test)]
 mod test_util {
-    use super::KubeTimestamp;
+    use super::kube_timestamp;
     use chrono::{DateTime, Utc};
     use k8s_openapi::api::events::v1::Event as KubeEvent;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
-
-    pub(super) fn kube_timestamp(timestamp: DateTime<Utc>) -> KubeTimestamp {
-        KubeTimestamp::from_microsecond(timestamp.timestamp_micros())
-            .expect("timestamp should fit in Kubernetes timestamp range")
-    }
-
     pub(super) fn make_event(
         uid: &str,
         resource_version: &str,

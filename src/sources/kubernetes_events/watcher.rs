@@ -5,6 +5,7 @@
 
 use std::{io, time::Duration};
 
+use super::config::DEFAULT_WATCH_TIMEOUT_SECS;
 use async_stream::stream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
@@ -16,13 +17,12 @@ use kube::{
     core::{Request as KubeRequest, response::Status},
     runtime::watcher,
 };
+use snafu::Snafu;
 use tokio::{
     io::AsyncBufReadExt,
     time::{sleep, timeout},
 };
 use tokio_util::io::StreamReader;
-
-use super::config::DEFAULT_WATCH_TIMEOUT_SECS;
 
 const WATCH_EOF_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Extra time, beyond the server-side timeout, to wait for the API server before treating a
@@ -63,7 +63,7 @@ impl Event {
 }
 
 /// Watch stream failures. [`WatchErrorCode`] mirrors the variants as bounded `error_code` tags.
-#[derive(Debug, strum::EnumDiscriminants)]
+#[derive(Debug, Snafu, strum::EnumDiscriminants)]
 #[strum_discriminants(
     name(WatchErrorCode),
     vis(pub(crate)),
@@ -71,55 +71,24 @@ impl Event {
     strum(serialize_all = "snake_case")
 )]
 pub(super) enum Error {
-    InitialListFailed(KubeError),
-    WatchStartFailed(KubeError),
-    WatchStatus(Box<Status>),
-    WatchFailed(KubeError),
+    #[snafu(display("failed to perform initial object list: {source}"))]
+    InitialListFailed { source: KubeError },
+    #[snafu(display("failed to start watching object: {source}"))]
+    WatchStartFailed { source: KubeError },
+    #[snafu(display("error returned by apiserver during watch: {source}"))]
+    WatchStatus { source: Box<Status> },
+    #[snafu(display("watch stream failed: {source}"))]
+    WatchFailed { source: KubeError },
+    #[snafu(display(
+        "{operation} received no data from the Kubernetes API for {}s",
+        timeout.as_secs()
+    ))]
     TimedOut {
         operation: &'static str,
         timeout: Duration,
     },
+    #[snafu(display("no metadata.resourceVersion in Kubernetes API response"))]
     NoResourceVersion,
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InitialListFailed(error) => {
-                write!(formatter, "failed to perform initial object list: {error}")
-            }
-            Self::WatchStartFailed(error) => {
-                write!(formatter, "failed to start watching object: {error}")
-            }
-            Self::WatchStatus(error) => {
-                write!(
-                    formatter,
-                    "error returned by apiserver during watch: {error}"
-                )
-            }
-            Self::WatchFailed(error) => write!(formatter, "watch stream failed: {error}"),
-            Self::TimedOut { operation, timeout } => write!(
-                formatter,
-                "{operation} received no data from the Kubernetes API for {}s",
-                timeout.as_secs()
-            ),
-            Self::NoResourceVersion => {
-                formatter.write_str("no metadata.resourceVersion in Kubernetes API response")
-            }
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InitialListFailed(error)
-            | Self::WatchStartFailed(error)
-            | Self::WatchFailed(error) => Some(error),
-            Self::WatchStatus(error) => Some(error.as_ref()),
-            Self::TimedOut { .. } | Self::NoResourceVersion => None,
-        }
-    }
 }
 
 /// Lists and then watches Events, resuming from `initial_resource_version` when it is set.
@@ -174,18 +143,25 @@ pub(super) fn resumable_watcher(
             // Both an HTTP `410 Gone` response and a client middleware failing the request with
             // one end up here; a stale resourceVersion must lead to a fresh list instead of
             // retrying forever.
+            let watch_params = WatchParams {
+                label_selector: config.label_selector.clone(),
+                field_selector: config.field_selector.clone(),
+                timeout: config.timeout,
+                bookmarks: true,
+                send_initial_events: false,
+            };
             let mut watch = match timeout(
                 client_timeout,
-                open_watch(&client, &resource_url, &watch_params(&config), version),
+                open_watch(&client, &resource_url, &watch_params, version),
             )
             .await
             {
                 Ok(Ok(watch)) => Box::pin(watch),
-                Ok(Err(error)) => {
-                    if is_gone_error(&error) {
+                Ok(Err(source)) => {
+                    if is_gone_error(&source) {
                         resource_version = None;
                     }
-                    yield Err(Error::WatchStartFailed(error));
+                    yield Err(Error::WatchStartFailed { source });
                     continue;
                 }
                 Err(_) => {
@@ -238,11 +214,19 @@ fn initial_list_stream<'a>(
         let mut init_emitted = false;
 
         loop {
-            let params = list_params(config, continue_token.as_deref());
+            let params = ListParams {
+                label_selector: config.label_selector.clone(),
+                field_selector: config.field_selector.clone(),
+                timeout: config.timeout,
+                limit: config.page_size,
+                continue_token: continue_token.clone(),
+                version_match: None,
+                resource_version: None,
+            };
             let list = match timeout(client_timeout, api.list(&params)).await {
                 Ok(Ok(list)) => list,
-                Ok(Err(error)) => {
-                    yield Err(Error::InitialListFailed(error));
+                Ok(Err(source)) => {
+                    yield Err(Error::InitialListFailed { source });
                     return;
                 }
                 Err(_) => {
@@ -325,52 +309,25 @@ fn handle_watch_item(
         }
         Ok(WatchEvent::Bookmark(bookmark)) => {
             let version = bookmark.metadata.resource_version;
-            if version.is_empty() {
-                *resource_version = None;
-                return Err(Error::NoResourceVersion);
-            }
-            *resource_version = Some(version.clone());
+            update_resource_version(Some(&version), resource_version)?;
             Ok(Event::Bookmark {
                 resource_version: version,
             })
         }
-        Ok(WatchEvent::Error(status)) => {
-            if status.code == 410 {
+        Ok(WatchEvent::Error(source)) => {
+            if source.code == 410 {
                 *resource_version = None;
             }
-            Err(Error::WatchStatus(status))
+            Err(Error::WatchStatus { source })
         }
-        Err(error) => {
-            if is_gone_error(&error) {
+        Err(source) => {
+            if is_gone_error(&source) {
                 *resource_version = None;
             }
-            Err(Error::WatchFailed(error))
+            Err(Error::WatchFailed { source })
         }
     }
 }
-
-fn list_params(config: &watcher::Config, continue_token: Option<&str>) -> ListParams {
-    ListParams {
-        label_selector: config.label_selector.clone(),
-        field_selector: config.field_selector.clone(),
-        timeout: config.timeout,
-        limit: config.page_size,
-        continue_token: continue_token.map(ToString::to_string),
-        version_match: None,
-        resource_version: None,
-    }
-}
-
-fn watch_params(config: &watcher::Config) -> WatchParams {
-    WatchParams {
-        label_selector: config.label_selector.clone(),
-        field_selector: config.field_selector.clone(),
-        timeout: config.timeout,
-        bookmarks: true,
-        send_initial_events: false,
-    }
-}
-
 fn is_gone_error(error: &KubeError) -> bool {
     matches!(error, KubeError::Api(status) if status.code == 410)
 }
@@ -791,12 +748,14 @@ mod tests {
             let error = events.next().await.unwrap().unwrap_err();
             match mode {
                 GoneMode::InStreamStatus => {
-                    assert!(matches!(error, Error::WatchStatus(status) if status.code == 410));
+                    assert!(matches!(error, Error::WatchStatus { source } if source.code == 410));
                 }
                 GoneMode::HttpJsonStatus | GoneMode::HttpEmptyBody => {
                     assert!(matches!(
                         error,
-                        Error::WatchStartFailed(KubeError::Api(status)) if status.code == 410
+                        Error::WatchStartFailed {
+                            source: KubeError::Api(status)
+                        } if status.code == 410
                     ));
                 }
             }
@@ -865,10 +824,12 @@ mod tests {
             if use_empty_http_error {
                 assert!(matches!(
                     error,
-                    Error::WatchStartFailed(KubeError::Api(status)) if status.code == 403
+                    Error::WatchStartFailed {
+                        source: KubeError::Api(status)
+                    } if status.code == 403
                 ));
             } else {
-                assert!(matches!(error, Error::WatchStatus(status) if status.code == 500));
+                assert!(matches!(error, Error::WatchStatus { source } if source.code == 500));
             }
 
             let reconnected = events.next().await.unwrap().unwrap();
@@ -906,7 +867,7 @@ mod tests {
 
         for _ in 0..5 {
             let error = events.next().await.unwrap().unwrap_err();
-            assert!(matches!(error, Error::InitialListFailed(_)));
+            assert!(matches!(error, Error::InitialListFailed { .. }));
         }
 
         assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
@@ -959,7 +920,9 @@ mod tests {
         ));
         assert!(matches!(
             events.next().await.unwrap().unwrap_err(),
-            Error::InitialListFailed(KubeError::Api(status)) if status.code == 410
+            Error::InitialListFailed {
+                source: KubeError::Api(status)
+            } if status.code == 410
         ));
 
         // Restart lists from page 1 instead of retrying the stale continue token.

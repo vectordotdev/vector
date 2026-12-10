@@ -17,7 +17,6 @@ use std::{
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
-use k8s_openapi::jiff::Timestamp as KubeTimestamp;
 use kube::{Api, Client, Error as KubeError, api::PostParams};
 use serde::{Deserialize, Serialize};
 use tokio::select;
@@ -25,19 +24,20 @@ use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use vector_lib::internal_event::emit;
 
 use super::config::{
-    self, DEFAULT_IDENTITY_ENV_VAR, FALLBACK_IDENTITY_ENV_VAR,
-    KubernetesEventsLeaderElectionConfig, default_identity_env_template,
+    self, DEFAULT_IDENTITY_ENV_VAR, DEFAULT_IDENTITY_TEMPLATE, FALLBACK_IDENTITY_ENV_VAR,
+    KubernetesEventsLeaderElectionConfig,
 };
+use super::kube_timestamp;
 #[cfg(test)]
 use super::kube_timestamp_to_chrono;
 use crate::{
     internal_events::{
-        KubernetesEventsCheckpointSkipped, KubernetesEventsLeaderElectionError,
-        KubernetesEventsLeaderElectionTimeoutError,
+        KubernetesEventsCheckpointSkipped, KubernetesEventsReadError,
+        KubernetesEventsReadErrorCode, KubernetesEventsTimeoutError,
+        KubernetesEventsTimeoutErrorCode,
     },
     shutdown::ShutdownSignal,
 };
-
 const CHECKPOINTS_ANNOTATION: &str = "kubernetes-events.vector.dev/resource-version-checkpoints";
 const CHECKPOINTS_VERSION: u8 = 1;
 // Kubernetes validates the combined byte length of all annotation keys and values against this
@@ -61,28 +61,31 @@ impl ResourceVersionCheckpoints {
         }
     }
 
-    /// Resumes from the checkpoints loaded from the Lease, or starts fresh if they are missing,
-    /// unreadable, written in an incompatible format version, or for a different configuration.
-    fn resume(load: CheckpointLoad, configuration_hash: &str) -> (Self, CheckpointResume) {
-        let status = match &load {
-            CheckpointLoad::Missing => CheckpointResume::Missing,
-            CheckpointLoad::InvalidJson => CheckpointResume::Invalid,
-            CheckpointLoad::VersionMismatch => CheckpointResume::VersionMismatch,
-            CheckpointLoad::Loaded(checkpoints)
-                if checkpoints.configuration_hash != configuration_hash =>
-            {
-                CheckpointResume::ConfigurationChanged
-            }
-            CheckpointLoad::Loaded(_) => CheckpointResume::Resumed,
+    /// Loads checkpoints from `lease`, or starts fresh if missing, invalid, incompatible, or for a
+    /// different configuration.
+    fn from_lease(lease: &Lease, configuration_hash: &str) -> (Self, CheckpointResume) {
+        let status = match lease
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(CHECKPOINTS_ANNOTATION))
+        {
+            None => CheckpointResume::Missing,
+            Some(raw) => match serde_json::from_str::<CheckpointHeader>(raw) {
+                Err(_) => CheckpointResume::Invalid,
+                Ok(header) if header.version != CHECKPOINTS_VERSION => {
+                    CheckpointResume::VersionMismatch
+                }
+                Ok(_) => match serde_json::from_str::<Self>(raw) {
+                    Ok(loaded) if loaded.configuration_hash == configuration_hash => {
+                        return (loaded, CheckpointResume::Resumed);
+                    }
+                    Ok(_) => CheckpointResume::ConfigurationChanged,
+                    Err(_) => CheckpointResume::Invalid,
+                },
+            },
         };
-
-        let checkpoints = match load {
-            CheckpointLoad::Loaded(checkpoints) if status == CheckpointResume::Resumed => {
-                checkpoints
-            }
-            _ => Self::new(configuration_hash.to_string()),
-        };
-        (checkpoints, status)
+        (Self::new(configuration_hash.to_string()), status)
     }
 
     pub(super) fn get(&self, stream: &str) -> Option<&str> {
@@ -100,17 +103,9 @@ impl ResourceVersionCheckpoints {
     }
 }
 
-/// Result of reading the checkpoint annotation from a Lease.
-#[derive(Debug, PartialEq, Eq)]
-enum CheckpointLoad {
-    Missing,
-    InvalidJson,
-    VersionMismatch,
-    Loaded(ResourceVersionCheckpoints),
-}
-
 /// How a new leader treated the checkpoints found on the Lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub(super) enum CheckpointResume {
     /// Checkpoints were found and are used to resume the watches.
     Resumed,
@@ -123,19 +118,6 @@ pub(super) enum CheckpointResume {
     /// The checkpoints were written for a different source configuration.
     ConfigurationChanged,
 }
-
-impl CheckpointResume {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Resumed => "resumed",
-            Self::Missing => "missing",
-            Self::Invalid => "invalid",
-            Self::VersionMismatch => "version_mismatch",
-            Self::ConfigurationChanged => "configuration_changed",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct LeaderElectionSettings {
     pub(super) lease_name: String,
@@ -153,9 +135,31 @@ impl LeaderElectionSettings {
         if !config.enabled {
             return Ok(None);
         }
-
-        if config.lease_duration_seconds == 0 {
-            return Err("leader_election.lease_duration_seconds must be greater than 0".into());
+        for (ok, message) in [
+            (
+                config.lease_duration_seconds > 0,
+                "leader_election.lease_duration_seconds must be greater than 0",
+            ),
+            (
+                config.renew_deadline_seconds > 0,
+                "leader_election.renew_deadline_seconds must be greater than 0",
+            ),
+            (
+                config.retry_period_seconds > 0,
+                "leader_election.retry_period_seconds must be greater than 0",
+            ),
+            (
+                config.renew_deadline_seconds < config.lease_duration_seconds,
+                "leader_election.renew_deadline_seconds must be less than lease_duration_seconds",
+            ),
+            (
+                config.retry_period_seconds < config.renew_deadline_seconds,
+                "leader_election.retry_period_seconds must be less than renew_deadline_seconds",
+            ),
+        ] {
+            if !ok {
+                return Err(message.into());
+            }
         }
         if config.lease_duration_seconds > i32::MAX as u64 {
             return Err(format!(
@@ -164,29 +168,11 @@ impl LeaderElectionSettings {
             )
             .into());
         }
-        if config.renew_deadline_seconds == 0 {
-            return Err("leader_election.renew_deadline_seconds must be greater than 0".into());
-        }
-        if config.retry_period_seconds == 0 {
-            return Err("leader_election.retry_period_seconds must be greater than 0".into());
-        }
         let lease_name = config
             .lease_name
             .as_deref()
             .and_then(non_empty_trimmed)
             .ok_or("leader_election.lease_name must be set when leader election is enabled")?;
-        if config.renew_deadline_seconds >= config.lease_duration_seconds {
-            return Err(
-                "leader_election.renew_deadline_seconds must be less than lease_duration_seconds"
-                    .into(),
-            );
-        }
-        if config.retry_period_seconds >= config.renew_deadline_seconds {
-            return Err(
-                "leader_election.retry_period_seconds must be less than renew_deadline_seconds"
-                    .into(),
-            );
-        }
 
         Ok(Some(Self {
             lease_name,
@@ -233,7 +219,7 @@ impl LeaseCoordinator {
             let started = Instant::now();
             let attempt = timeout(
                 self.settings.renew_deadline,
-                self.try_acquire_or_renew(None),
+                self.try_acquire_or_renew(None, Some(checkpoint_configuration_hash)),
             );
             let result = select! {
                 _ = &mut *shutdown => return None,
@@ -241,27 +227,25 @@ impl LeaseCoordinator {
             };
 
             match result {
-                Ok(Ok(LeaseUpdate::Held { prior_checkpoints })) => {
-                    let (checkpoints, checkpoint_resume) = ResourceVersionCheckpoints::resume(
-                        prior_checkpoints,
-                        checkpoint_configuration_hash,
-                    );
+                Ok(Ok(LeaseUpdate::Held(Some((checkpoints, checkpoint_resume))))) => {
                     return Some(AcquiredLeadership {
                         checkpoints,
                         checkpoint_resume,
                         acquired_at: started,
                     });
                 }
-                Ok(Ok(LeaseUpdate::HeldByOther)) => {}
-                Ok(Err(error)) => emit(KubernetesEventsLeaderElectionError {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => emit(KubernetesEventsReadError {
+                    message: "Kubernetes events leader election error.",
                     error,
-                    error_code: LeaseErrorCode::AcquireFailed,
+                    error_code: KubernetesEventsReadErrorCode::Lease(LeaseErrorCode::AcquireFailed),
                 }),
-                Err(_) => emit(KubernetesEventsLeaderElectionTimeoutError {
-                    error_code: LeaseErrorCode::AcquireTimedOut,
+                Err(_) => emit(KubernetesEventsTimeoutError {
+                    message: "Kubernetes events Lease request timed out.",
+                    error: None,
+                    error_code: KubernetesEventsTimeoutErrorCode::Acquire,
                 }),
             }
-
             select! {
                 _ = &mut *shutdown => return None,
                 () = sleep(self.settings.retry_period) => {}
@@ -272,15 +256,22 @@ impl LeaseCoordinator {
     async fn try_acquire_or_renew(
         &self,
         checkpoints: Option<&ResourceVersionCheckpoints>,
+        configuration_hash: Option<&str>,
     ) -> Result<LeaseUpdate, KubeError> {
         let now = Utc::now();
         match self.api.get(&self.settings.lease_name).await {
-            Ok(lease) => self.update_existing_lease(lease, now, checkpoints).await,
+            Ok(lease) => {
+                self.update_existing_lease(lease, now, checkpoints, configuration_hash)
+                    .await
+            }
             Err(KubeError::Api(status)) if status.is_not_found() => {
                 match self.create_lease(now, checkpoints).await {
-                    Ok(_) => Ok(LeaseUpdate::Held {
-                        prior_checkpoints: CheckpointLoad::Missing,
-                    }),
+                    Ok(_) => Ok(LeaseUpdate::Held(configuration_hash.map(|hash| {
+                        (
+                            ResourceVersionCheckpoints::new(hash.to_string()),
+                            CheckpointResume::Missing,
+                        )
+                    }))),
                     Err(KubeError::Api(status))
                         if status.is_already_exists() || status.is_conflict() =>
                     {
@@ -292,7 +283,6 @@ impl LeaseCoordinator {
             Err(error) => Err(error),
         }
     }
-
     async fn create_lease(
         &self,
         now: DateTime<Utc>,
@@ -310,11 +300,11 @@ impl LeaseCoordinator {
         let lease = Lease {
             metadata,
             spec: Some(LeaseSpec {
-                acquire_time: Some(kube_micro_time(now)),
+                acquire_time: Some(MicroTime(kube_timestamp(now))),
                 holder_identity: Some(self.settings.identity.clone()),
-                lease_duration_seconds: Some(duration_as_i32(self.settings.lease_duration)),
+                lease_duration_seconds: Some(self.settings.lease_duration_i32()),
                 lease_transitions: Some(0),
-                renew_time: Some(kube_micro_time(now)),
+                renew_time: Some(MicroTime(kube_timestamp(now))),
                 strategy: None,
                 preferred_holder: None,
             }),
@@ -330,12 +320,19 @@ impl LeaseCoordinator {
         lease: Lease,
         now: DateTime<Utc>,
         checkpoints: Option<&ResourceVersionCheckpoints>,
+        configuration_hash: Option<&str>,
     ) -> Result<LeaseUpdate, KubeError> {
-        let prior_checkpoints = lease_checkpoints(&lease);
-        let locally_expired = lease
-            .spec
-            .as_ref()
-            .is_some_and(|spec| self.observed_lease_is_expired(spec));
+        let resumed =
+            configuration_hash.map(|hash| ResourceVersionCheckpoints::from_lease(&lease, hash));
+        let locally_expired = lease.spec.as_ref().is_some_and(|spec| {
+            let mut observed = self.observed_lease.lock().expect("mutex not poisoned");
+            locally_observed_lease_is_expired(
+                &mut observed,
+                spec,
+                Instant::now(),
+                self.settings.lease_duration,
+            )
+        });
         let Some(updated) =
             prepare_lease_update(lease, &self.settings, now, locally_expired, checkpoints)
         else {
@@ -358,28 +355,12 @@ impl LeaseCoordinator {
             Err(error) => return Err(error),
         };
         self.observe_lease(&replaced);
-        Ok(LeaseUpdate::Held { prior_checkpoints })
-    }
-
-    fn observed_lease_is_expired(&self, spec: &LeaseSpec) -> bool {
-        let mut observed = self
-            .observed_lease
-            .lock()
-            .expect("lease observation mutex should not be poisoned");
-        locally_observed_lease_is_expired(
-            &mut observed,
-            spec,
-            Instant::now(),
-            self.settings.lease_duration,
-        )
+        Ok(LeaseUpdate::Held(resumed))
     }
 
     fn observe_lease(&self, lease: &Lease) {
         if let Some(spec) = lease.spec.clone() {
-            *self
-                .observed_lease
-                .lock()
-                .expect("lease observation mutex should not be poisoned") = Some(ObservedLease {
+            *self.observed_lease.lock().expect("mutex not poisoned") = Some(ObservedLease {
                 spec,
                 observed_at: Instant::now(),
             });
@@ -388,8 +369,6 @@ impl LeaseCoordinator {
 
     /// Releases the Lease during graceful shutdown, mirroring client-go's `ReleaseOnCancel`.
     ///
-    /// The outgoing leader writes its final checkpoints and clears the holder so that another
-    /// replica can take over immediately instead of waiting for `lease_duration` to expire.
     /// The write is only attempted while the local fence still holds: past `fence_deadline`
     /// another replica may already be leading, and a late release could clear its hold.
     pub(super) async fn release(
@@ -397,111 +376,80 @@ impl LeaseCoordinator {
         checkpoints: &ResourceVersionCheckpoints,
         fence_deadline: Instant,
     ) {
+        let lease_namespace = self.settings.lease_namespace.as_str();
+        let lease_name = self.settings.lease_name.as_str();
         let remaining = fence_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             debug!(
                 message =
                     "Skipping Kubernetes events Lease release after the leadership fence expired.",
-                lease_namespace = self.settings.lease_namespace.as_str(),
-                lease_name = self.settings.lease_name.as_str(),
+                lease_namespace, lease_name,
             );
             return;
         }
 
-        // A failed release is not data loss: the Lease simply expires as it would without this
-        // write, and the next leader replays events since the last renewal. Never let it delay
-        // shutdown past the point where another replica may lead.
         let budget = remaining.min(self.settings.renew_deadline);
         match timeout(budget, self.write_release(checkpoints)).await {
-            Ok(Ok(ReleaseOutcome::Released)) => {
-                debug!(
-                    message = "Released the Kubernetes events Lease.",
-                    lease_namespace = self.settings.lease_namespace.as_str(),
-                    lease_name = self.settings.lease_name.as_str(),
-                    checkpoint_streams = checkpoints.len(),
-                );
-            }
-            Ok(Ok(ReleaseOutcome::NotHolder)) => {
-                debug!(
-                    message =
-                        "Another replica holds the Kubernetes events Lease; not releasing it.",
-                    lease_namespace = self.settings.lease_namespace.as_str(),
-                    lease_name = self.settings.lease_name.as_str(),
-                );
-            }
-            Ok(Err(error)) => {
-                warn!(
-                    message = "Failed to release the Kubernetes events Lease.",
-                    %error,
-                    lease_namespace = self.settings.lease_namespace.as_str(),
-                    lease_name = self.settings.lease_name.as_str(),
-                );
-            }
-            Err(_) => {
-                warn!(
-                    message = "Timed out releasing the Kubernetes events Lease.",
-                    lease_namespace = self.settings.lease_namespace.as_str(),
-                    lease_name = self.settings.lease_name.as_str(),
-                );
-            }
+            Ok(Ok(true)) => debug!(
+                message = "Released the Kubernetes events Lease.",
+                lease_namespace,
+                lease_name,
+                checkpoint_streams = checkpoints.len(),
+            ),
+            Ok(Ok(false)) => debug!(
+                message = "Another replica holds the Kubernetes events Lease; not releasing it.",
+                lease_namespace, lease_name,
+            ),
+            Ok(Err(error)) => warn!(
+                message = "Failed to release the Kubernetes events Lease.",
+                %error, lease_namespace, lease_name,
+            ),
+            Err(_) => warn!(
+                message = "Timed out releasing the Kubernetes events Lease.",
+                lease_namespace, lease_name,
+            ),
         }
     }
 
     /// Clears the holder on a Lease this replica still holds, recording the final checkpoints in
-    /// the same compare-and-swap write. Returns without writing when another replica holds it.
+    /// the same compare-and-swap write. Returns `false` without writing when another replica holds it.
     async fn write_release(
         &self,
         checkpoints: &ResourceVersionCheckpoints,
-    ) -> Result<ReleaseOutcome, KubeError> {
+    ) -> Result<bool, KubeError> {
         let mut lease = self.api.get(&self.settings.lease_name).await?;
-        let held_by_self = lease
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.holder_identity.as_deref())
-            .is_some_and(|holder| holder == self.settings.identity);
-        if !held_by_self {
-            return Ok(ReleaseOutcome::NotHolder);
-        }
+        let Some(spec) = lease.spec.as_mut().filter(|spec| {
+            spec.holder_identity.as_deref() == Some(self.settings.identity.as_str())
+        }) else {
+            return Ok(false);
+        };
 
-        let mut spec = lease.spec.take().unwrap_or_default();
         // Like client-go's `ReleaseOnCancel`, an empty holder with a one-second duration makes the
         // Lease immediately available while `acquireTime` and `leaseTransitions` keep their history.
         spec.holder_identity = Some(String::new());
         spec.lease_duration_seconds = Some(1);
-        spec.renew_time = Some(kube_micro_time(Utc::now()));
-        lease.spec = Some(spec);
+        spec.renew_time = Some(MicroTime(kube_timestamp(Utc::now())));
         set_checkpoint_annotation(&mut lease.metadata, checkpoints);
 
         self.api
             .replace(&self.settings.lease_name, &PostParams::default(), &lease)
             .await?;
-        Ok(ReleaseOutcome::Released)
+        Ok(true)
     }
 }
-
-/// Whether a graceful shutdown wrote the Lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReleaseOutcome {
-    Released,
-    NotHolder,
-}
-
 /// Bounded `error_code` tags for Lease request failures.
 #[derive(Clone, Copy, Debug, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum LeaseErrorCode {
     AcquireFailed,
-    AcquireTimedOut,
     RenewFailed,
-    RenewTimedOut,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum LeaseUpdate {
-    Held { prior_checkpoints: CheckpointLoad },
+    Held(Option<(ResourceVersionCheckpoints, CheckpointResume)>),
     HeldByOther,
 }
-
 /// The state observed on the Lease at the moment leadership was acquired.
 pub(super) struct AcquiredLeadership {
     pub(super) checkpoints: ResourceVersionCheckpoints,
@@ -549,13 +497,14 @@ impl<'a> LeadershipRenewer<'a> {
 
     fn expire(&mut self) -> LeadershipEnd {
         if self.in_flight.take().is_some() {
-            emit(KubernetesEventsLeaderElectionTimeoutError {
-                error_code: LeaseErrorCode::RenewTimedOut,
+            emit(KubernetesEventsTimeoutError {
+                message: "Kubernetes events Lease request timed out.",
+                error: None,
+                error_code: KubernetesEventsTimeoutErrorCode::Renew,
             });
         }
         LeadershipEnd::Lost("renew_deadline_exceeded")
     }
-
     /// Cancellation-safe step for `select!` alongside shutdown, watch streams, and sends.
     pub(super) async fn step(
         &mut self,
@@ -580,7 +529,7 @@ impl<'a> LeadershipRenewer<'a> {
                 let coordinator = self.coordinator;
                 let snapshot = checkpoints.clone();
                 self.in_flight = Some(Box::pin(async move {
-                    (started, coordinator.try_acquire_or_renew(Some(&snapshot)).await)
+                    (started, coordinator.try_acquire_or_renew(Some(&snapshot), None).await)
                 }));
                 None
             }
@@ -594,7 +543,7 @@ impl<'a> LeadershipRenewer<'a> {
         let now = Instant::now();
         let retry_period = self.coordinator.settings.retry_period;
         match result {
-            Ok(LeaseUpdate::Held { .. }) => {
+            Ok(LeaseUpdate::Held(_)) => {
                 self.last_renewal = started;
                 let new_deadline = self.deadline_at();
                 if now >= new_deadline {
@@ -614,9 +563,10 @@ impl<'a> LeadershipRenewer<'a> {
                 Some(LeadershipEnd::Lost("lease_taken_by_another_holder"))
             }
             Err(error) => {
-                emit(KubernetesEventsLeaderElectionError {
+                emit(KubernetesEventsReadError {
+                    message: "Kubernetes events leader election error.",
                     error,
-                    error_code: LeaseErrorCode::RenewFailed,
+                    error_code: KubernetesEventsReadErrorCode::Lease(LeaseErrorCode::RenewFailed),
                 });
                 if now >= self.deadline_at() {
                     Some(LeadershipEnd::Lost("renew_deadline_exceeded"))
@@ -637,25 +587,16 @@ fn resolve_identity_from(
     configured: &str,
     mut get_env: impl FnMut(&str) -> Option<String>,
 ) -> Result<String, String> {
-    if let Some(identity) = non_empty_trimmed(configured)
-        && identity != default_identity_env_template()
-    {
-        return Ok(identity);
-    }
-
-    if let Some(identity) = get_env(DEFAULT_IDENTITY_ENV_VAR).and_then(non_empty_trimmed) {
-        return Ok(identity);
-    }
-
-    if let Some(identity) = get_env(FALLBACK_IDENTITY_ENV_VAR).and_then(non_empty_trimmed) {
-        return Ok(identity);
-    }
-
-    Err(format!(
-        "leader election is enabled but neither {DEFAULT_IDENTITY_ENV_VAR} nor {FALLBACK_IDENTITY_ENV_VAR} is set"
-    ))
+    non_empty_trimmed(configured)
+        .filter(|identity| identity != DEFAULT_IDENTITY_TEMPLATE)
+        .or_else(|| get_env(DEFAULT_IDENTITY_ENV_VAR).and_then(non_empty_trimmed))
+        .or_else(|| get_env(FALLBACK_IDENTITY_ENV_VAR).and_then(non_empty_trimmed))
+        .ok_or_else(|| {
+            format!(
+                "leader election is enabled but neither {DEFAULT_IDENTITY_ENV_VAR} nor {FALLBACK_IDENTITY_ENV_VAR} is set"
+            )
+        })
 }
-
 fn resolve_lease_namespace(configured: Option<&str>) -> String {
     resolve_lease_namespace_from(
         configured,
@@ -689,28 +630,21 @@ fn prepare_lease_update(
     checkpoints: Option<&ResourceVersionCheckpoints>,
 ) -> Option<Lease> {
     let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
-    let held_by_self = spec
-        .holder_identity
-        .as_deref()
-        .is_some_and(|holder| holder == settings.identity);
-
-    let held_by_other = spec
-        .holder_identity
-        .as_deref()
-        .is_some_and(|holder| !holder.is_empty() && holder != settings.identity);
-
-    if held_by_other && !locally_expired {
+    let holder = spec.holder_identity.as_deref().unwrap_or_default();
+    let held_by_self = holder == settings.identity;
+    if !holder.is_empty() && !held_by_self && !locally_expired {
         return None;
     }
 
+    let now = MicroTime(kube_timestamp(now));
     if !held_by_self {
-        spec.acquire_time = Some(kube_micro_time(now));
+        spec.acquire_time = Some(now.clone());
         spec.lease_transitions = Some(spec.lease_transitions.unwrap_or(0) + 1);
     }
 
     spec.holder_identity = Some(settings.identity.clone());
-    spec.lease_duration_seconds = Some(duration_as_i32(settings.lease_duration));
-    spec.renew_time = Some(kube_micro_time(now));
+    spec.lease_duration_seconds = Some(settings.lease_duration_i32());
+    spec.renew_time = Some(now);
 
     if let Some(checkpoints) = checkpoints {
         set_checkpoint_annotation(&mut lease.metadata, checkpoints);
@@ -725,33 +659,9 @@ struct CheckpointHeader {
     version: u8,
 }
 
-fn lease_checkpoints(lease: &Lease) -> CheckpointLoad {
-    let Some(raw) = lease
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|annotations| annotations.get(CHECKPOINTS_ANNOTATION))
-    else {
-        return CheckpointLoad::Missing;
-    };
-
-    let Ok(header) = serde_json::from_str::<CheckpointHeader>(raw) else {
-        return CheckpointLoad::InvalidJson;
-    };
-    if header.version != CHECKPOINTS_VERSION {
-        return CheckpointLoad::VersionMismatch;
-    }
-
-    serde_json::from_str(raw).map_or(CheckpointLoad::InvalidJson, CheckpointLoad::Loaded)
-}
-
-fn serialize_checkpoints(checkpoints: &ResourceVersionCheckpoints) -> String {
-    serde_json::to_string(checkpoints)
-        .expect("resource-version checkpoints contain only serializable values")
-}
-
 fn set_checkpoint_annotation(metadata: &mut ObjectMeta, checkpoints: &ResourceVersionCheckpoints) {
-    let serialized = serialize_checkpoints(checkpoints);
+    let serialized = serde_json::to_string(checkpoints)
+        .expect("resource-version checkpoints contain only serializable values");
     let other_annotations_size = metadata
         .annotations
         .as_ref()
@@ -805,16 +715,11 @@ fn locally_observed_lease_is_expired(
     })
 }
 
-fn duration_as_i32(duration: Duration) -> i32 {
-    i32::try_from(duration.as_secs())
-        .expect("leader election durations are bounded by i32::MAX in from_config")
-}
-
-fn kube_micro_time(timestamp: DateTime<Utc>) -> MicroTime {
-    MicroTime(
-        KubeTimestamp::from_microsecond(timestamp.timestamp_micros())
-            .expect("timestamp should fit in Kubernetes timestamp range"),
-    )
+impl LeaderElectionSettings {
+    fn lease_duration_i32(&self) -> i32 {
+        i32::try_from(self.lease_duration.as_secs())
+            .expect("leader election durations are bounded by i32::MAX in from_config")
+    }
 }
 
 #[cfg(test)]
@@ -884,7 +789,7 @@ mod tests {
             spec: Some(LeaseSpec {
                 holder_identity: holder.map(ToString::to_string),
                 lease_duration_seconds: Some(15),
-                renew_time: renew_time.map(kube_micro_time),
+                renew_time: renew_time.map(|t| MicroTime(kube_timestamp(t))),
                 lease_transitions: transitions,
                 ..LeaseSpec::default()
             }),
@@ -906,7 +811,7 @@ mod tests {
             .get_or_insert_with(Default::default)
             .insert(
                 CHECKPOINTS_ANNOTATION.to_string(),
-                serialize_checkpoints(checkpoints),
+                serde_json::to_string(checkpoints).unwrap(),
             );
     }
 
@@ -1065,8 +970,7 @@ mod tests {
             "vector-0"
         );
 
-        let default = default_identity_env_template();
-        for configured in ["", "  ", default.as_str()] {
+        for configured in ["", "  ", DEFAULT_IDENTITY_TEMPLATE] {
             let identity = resolve_identity_from(configured, |name| match name {
                 DEFAULT_IDENTITY_ENV_VAR => Some("vector-pod".to_string()),
                 FALLBACK_IDENTITY_ENV_VAR => Some("vector-host".to_string()),
@@ -1076,13 +980,13 @@ mod tests {
             assert_eq!(identity, "vector-pod");
         }
 
-        let fallback = resolve_identity_from(&default, |name| {
+        let fallback = resolve_identity_from(DEFAULT_IDENTITY_TEMPLATE, |name| {
             (name == FALLBACK_IDENTITY_ENV_VAR).then(|| "vector-host".to_string())
         })
         .unwrap();
         assert_eq!(fallback, "vector-host");
 
-        let error = resolve_identity_from(&default, |_| None).unwrap_err();
+        let error = resolve_identity_from(DEFAULT_IDENTITY_TEMPLATE, |_| None).unwrap_err();
         assert!(error.contains(DEFAULT_IDENTITY_ENV_VAR));
         assert!(error.contains(FALLBACK_IDENTITY_ENV_VAR));
     }
@@ -1210,7 +1114,9 @@ mod tests {
         ));
 
         // A changed lease spec resets the local observation timer.
-        spec.renew_time = Some(kube_micro_time(remote_now + ChronoDuration::hours(1)));
+        spec.renew_time = Some(MicroTime(kube_timestamp(
+            remote_now + ChronoDuration::hours(1),
+        )));
         assert!(!locally_observed_lease_is_expired(
             &mut observed,
             &spec,
@@ -1225,52 +1131,41 @@ mod tests {
         let expected = checkpoints("config-a", &[("all", "123"), ("namespace/default", "120")]);
 
         let mut lease = make_lease(Some("vector-0"), Some(now), Some(1));
-        assert_eq!(lease_checkpoints(&lease), CheckpointLoad::Missing);
+        assert_eq!(
+            ResourceVersionCheckpoints::from_lease(&lease, "config-a"),
+            (
+                ResourceVersionCheckpoints::new("config-a".to_string()),
+                CheckpointResume::Missing
+            )
+        );
 
         annotate_checkpoints(&mut lease, &expected);
         assert_eq!(
-            lease_checkpoints(&lease),
-            CheckpointLoad::Loaded(expected.clone())
-        );
-
-        lease
-            .metadata
-            .annotations
-            .get_or_insert_with(Default::default)
-            .insert(CHECKPOINTS_ANNOTATION.to_string(), "not-json".into());
-        assert_eq!(lease_checkpoints(&lease), CheckpointLoad::InvalidJson);
-
-        // Version mismatch is reported even if the streams schema differs.
-        lease
-            .metadata
-            .annotations
-            .get_or_insert_with(Default::default)
-            .insert(
-                CHECKPOINTS_ANNOTATION.to_string(),
-                r#"{"version":0,"configuration_hash":"config-a","streams":[]}"#.into(),
-            );
-        assert_eq!(lease_checkpoints(&lease), CheckpointLoad::VersionMismatch);
-
-        assert_eq!(
-            ResourceVersionCheckpoints::resume(
-                CheckpointLoad::Loaded(expected.clone()),
-                "config-a"
-            ),
+            ResourceVersionCheckpoints::from_lease(&lease, "config-a"),
             (expected.clone(), CheckpointResume::Resumed)
         );
-        for (load, expected_status) in [
+        assert_eq!(
+            ResourceVersionCheckpoints::from_lease(&lease, "config-b"),
             (
-                CheckpointLoad::Loaded(expected),
-                CheckpointResume::ConfigurationChanged,
-            ),
+                ResourceVersionCheckpoints::new("config-b".to_string()),
+                CheckpointResume::ConfigurationChanged
+            )
+        );
+
+        for (raw, expected_status) in [
+            ("not-json", CheckpointResume::Invalid),
+            // Version mismatch is reported even if the streams schema differs.
             (
-                CheckpointLoad::VersionMismatch,
+                r#"{"version":0,"configuration_hash":"config-a","streams":[]}"#,
                 CheckpointResume::VersionMismatch,
             ),
-            (CheckpointLoad::Missing, CheckpointResume::Missing),
-            (CheckpointLoad::InvalidJson, CheckpointResume::Invalid),
         ] {
-            let (reset, status) = ResourceVersionCheckpoints::resume(load, "config-b");
+            lease
+                .metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(CHECKPOINTS_ANNOTATION.to_string(), raw.into());
+            let (reset, status) = ResourceVersionCheckpoints::from_lease(&lease, "config-b");
             assert_eq!(reset.len(), 0);
             assert_eq!(status, expected_status);
         }
@@ -1297,7 +1192,10 @@ mod tests {
 
         let acquired = prepare_lease_update(lease, &leader_settings("vector-0"), now, true, None)
             .expect("expired lease should be acquired");
-        assert_eq!(lease_checkpoints(&acquired), CheckpointLoad::Loaded(prior));
+        assert_eq!(
+            ResourceVersionCheckpoints::from_lease(&acquired, "config"),
+            (prior, CheckpointResume::Resumed)
+        );
 
         // Renewing replaces checkpoints while keeping unrelated annotations.
         let renewed = prepare_lease_update(
@@ -1308,7 +1206,10 @@ mod tests {
             Some(&updated),
         )
         .expect("self-held lease should renew");
-        assert_eq!(lease_checkpoints(&renewed), CheckpointLoad::Loaded(updated));
+        assert_eq!(
+            ResourceVersionCheckpoints::from_lease(&renewed, "config"),
+            (updated, CheckpointResume::Resumed)
+        );
         assert_eq!(
             renewed
                 .metadata
@@ -1323,7 +1224,9 @@ mod tests {
     #[test]
     fn checkpoint_annotation_enforces_size_limit_and_clears_stale_value() {
         let serialized_len = |padding: usize| {
-            serialize_checkpoints(&checkpoints("config", &[("all", &"7".repeat(padding))])).len()
+            serde_json::to_string(&checkpoints("config", &[("all", &"7".repeat(padding))]))
+                .unwrap()
+                .len()
         };
         let padding = KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES
             - CHECKPOINTS_ANNOTATION.len()
@@ -1332,7 +1235,7 @@ mod tests {
 
         let at_limit = checkpoints("config", &[("all", &"7".repeat(padding))]);
         assert_eq!(
-            CHECKPOINTS_ANNOTATION.len() + serialize_checkpoints(&at_limit).len(),
+            CHECKPOINTS_ANNOTATION.len() + serde_json::to_string(&at_limit).unwrap().len(),
             KUBERNETES_ANNOTATIONS_SIZE_LIMIT_BYTES
         );
         let mut metadata = ObjectMeta::default();
@@ -1342,7 +1245,7 @@ mod tests {
                 .annotations
                 .as_ref()
                 .and_then(|a| a.get(CHECKPOINTS_ANNOTATION)),
-            Some(&serialize_checkpoints(&at_limit))
+            Some(&serde_json::to_string(&at_limit).unwrap())
         );
 
         // One byte over the limit must drop the annotation rather than fail renewal, clearing any
@@ -1365,7 +1268,10 @@ mod tests {
             Some(&over_limit),
         )
         .expect("an oversized checkpoint must not prevent lease renewal");
-        assert_eq!(lease_checkpoints(&prepared), CheckpointLoad::Missing);
+        assert_eq!(
+            ResourceVersionCheckpoints::from_lease(&prepared, "config").1,
+            CheckpointResume::Missing
+        );
         assert_eq!(
             prepared
                 .metadata
@@ -1499,8 +1405,8 @@ mod tests {
         assert!(puts[0].1.ends_with("/namespaces/default/leases/events"));
         let updated_lease: Lease = serde_json::from_slice(&puts[0].3).unwrap();
         assert_eq!(
-            lease_checkpoints(&updated_lease),
-            CheckpointLoad::Loaded(latest)
+            ResourceVersionCheckpoints::from_lease(&updated_lease, "config"),
+            (latest, CheckpointResume::Resumed)
         );
     }
 
@@ -1644,7 +1550,10 @@ mod tests {
                 .and_then(|s| s.holder_identity.as_deref()),
             Some("vector-0")
         );
-        assert_eq!(lease_checkpoints(&created), CheckpointLoad::Missing);
+        assert_eq!(
+            ResourceVersionCheckpoints::from_lease(&created, "config").1,
+            CheckpointResume::Missing
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1678,7 +1587,7 @@ mod tests {
         let (_trigger, mut shutdown, _done) = ShutdownSignal::new_wired();
 
         assert_eq!(
-            coordinator.try_acquire_or_renew(None).await.unwrap(),
+            coordinator.try_acquire_or_renew(None, None).await.unwrap(),
             LeaseUpdate::HeldByOther
         );
         tokio::time::advance(coordinator.settings.lease_duration).await;
@@ -1714,7 +1623,7 @@ mod tests {
             Some(now - ChronoDuration::seconds(2)),
             Some(3),
         );
-        lease.spec.as_mut().unwrap().acquire_time = Some(kube_micro_time(acquire_time));
+        lease.spec.as_mut().unwrap().acquire_time = Some(MicroTime(kube_timestamp(acquire_time)));
         annotate_checkpoints(&mut lease, &checkpoints("config", &[("all", "100")]));
         let (coordinator, requests) = recording_coordinator(lease);
         let latest = checkpoints("config", &[("all", "123"), ("namespace/default", "120")]);
@@ -1741,7 +1650,10 @@ mod tests {
             Some(acquire_time)
         );
         assert_eq!(released.metadata.resource_version.as_deref(), Some("1"));
-        assert_eq!(lease_checkpoints(&released), CheckpointLoad::Loaded(latest));
+        assert_eq!(
+            ResourceVersionCheckpoints::from_lease(&released, "config"),
+            (latest, CheckpointResume::Resumed)
+        );
 
         // Another replica can take over the released Lease immediately without waiting for expiry.
         let takes_over_at = Utc::now();

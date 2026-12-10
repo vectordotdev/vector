@@ -87,15 +87,11 @@ impl Deduper {
             },
         );
 
-        let mut evicted = 0usize;
-        while self.entries.len() > self.max_entries.get() {
+        if self.entries.len() > self.max_entries.get() {
             self.entries.pop_lru();
-            evicted += 1;
-        }
-        if evicted > 0 {
             debug!(
                 message = "Kubernetes events deduplication cache is full; evicted least recently seen entries.",
-                evicted,
+                evicted = 1usize,
                 max_entries = self.max_entries.get(),
             );
         }
@@ -116,11 +112,9 @@ impl Deduper {
     /// Removes expired entries. Because entries are ordered by `last_seen`, this only touches
     /// expired entries plus one live entry.
     fn prune_at(&mut self, now: Instant) {
-        while self
-            .entries
-            .peek_lru()
-            .is_some_and(|(_, entry)| entry.is_expired(now, self.retention))
-        {
+        while self.entries.peek_lru().is_some_and(|(_, entry)| {
+            now.saturating_duration_since(entry.last_seen) >= self.retention
+        }) {
             self.entries.pop_lru();
         }
     }
@@ -137,13 +131,6 @@ impl Deduper {
         }
     }
 }
-
-impl CachedEvent {
-    fn is_expired(&self, now: Instant, retention: Duration) -> bool {
-        now.saturating_duration_since(self.last_seen) >= retention
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::test_util::make_event;
