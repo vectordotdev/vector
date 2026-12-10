@@ -3601,13 +3601,9 @@ where
         // `kubernetes_logs` source returns the files well after start-up, once it has populated
         // them from the k8s metadata, so we now just always use the checkpoints unless opted out.
         // https://github.com/vectordotdev/vector/issues/7139
-        let (read_from, checkpoint_is_durable, resume_checkpointed_gzip) = match start {
-            Some(start) => (
-                ReadFrom::Checkpoint(start.position),
-                start.durable,
-                start.resume_gzip,
-            ),
-            None => (fallback, false, false),
+        let (read_from, resume_checkpointed_gzip) = match start {
+            Some(start) => (ReadFrom::Checkpoint(start.position), start.resume_gzip),
+            None => (fallback, false),
         };
 
         match FileWatcher::new_with_checkpointed_gzip(
@@ -3664,19 +3660,14 @@ where
                 }
                 // `ignore_older` opens a file at its end whatever the checkpoint says. Nothing in
                 // between was read, so the checkpoint keeps its own position.
-                let position =
-                    start.map_or_else(|| watcher.get_file_position(), |start| start.position);
-                if checkpoint_is_durable {
-                    checkpoints.register_reader_from_checkpoint(
+                if let Some(start) = start {
+                    checkpoints.register_reader_at_start(file_id, watcher.generation(), start);
+                } else {
+                    checkpoints.register_reader(
                         Some(file_id),
                         watcher.generation(),
-                        position,
+                        watcher.get_file_position(),
                     );
-                } else {
-                    checkpoints.register_reader(Some(file_id), watcher.generation(), position);
-                }
-                if let Some(previous) = start.and_then(|start| start.resumed_from) {
-                    checkpoints.resume_reader(previous, watcher.generation());
                 }
                 checkpoints.set_reader_gzip_read_skipped(
                     watcher.generation(),
@@ -8272,6 +8263,61 @@ mod tests {
         }
     }
 
+    /// Opening the archive is asynchronous, so the reader it resumes can expire meanwhile.
+    #[tokio::test]
+    async fn resumed_reader_keeps_unacknowledged_records_when_its_predecessor_expires() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("app.log.1");
+        std::fs::write(&archive, b"first\nsecond\n").unwrap();
+        let paths_provider = crate::paths_provider::Glob::new(
+            std::slice::from_ref(&archive),
+            &[],
+            glob::MatchOptions::default(),
+            NoopEmitter,
+        )
+        .unwrap();
+        let mut server = test_file_server(paths_provider, directory.path().to_path_buf());
+        let file_id = fingerprint(&mut server, &archive).await;
+        let checkpoint_directory = tempfile::tempdir().unwrap();
+        let checkpointer = Checkpointer::new(checkpoint_directory.path());
+        let checkpoints = checkpointer.view();
+        let previous = file_source_common::next_owner_generation();
+        checkpoints.register_reader(Some(file_id), previous, 0);
+        checkpoints.record_read(previous, 13, Some(13));
+        checkpoints.acknowledge_reader(previous, 6);
+        checkpoints.finalize_reader(previous, 13);
+        checkpoints.finish_reader(previous, 13);
+
+        let start = checkpoints.get_start(file_id, true);
+        let after_expiry = Utc::now() + chrono::Duration::seconds(61);
+        checkpoints.remove_expired_before(after_expiry);
+        assert_eq!(checkpoints.get_start(file_id, true), None);
+        let mut readers = ReaderRegistry::new();
+        server
+            .watch_new_file(archive, file_id, start, &mut readers, &checkpoints, false)
+            .await;
+        let resumed = readers.get(&file_id).expect("the archive must be tracked");
+        assert_eq!(resumed.get_file_position(), 13);
+        assert_eq!(
+            checkpoints.get_reader_position(resumed.generation()),
+            Some(13),
+            "another copy must not read the records again"
+        );
+
+        checkpointer.write_checkpoints().await.unwrap();
+        let mut restored = Checkpointer::new(checkpoint_directory.path());
+        restored.read_checkpoints(None).await;
+        assert_eq!(restored.view().get(file_id), Some(6));
+
+        checkpoints.finish_reader(resumed.generation(), 13);
+        checkpoints.remove_expired_before(after_expiry + chrono::Duration::seconds(61));
+        assert_eq!(
+            checkpoints.get_start(file_id, true),
+            None,
+            "no acknowledgement is left to wait for"
+        );
+    }
+
     #[tokio::test]
     async fn ignoring_checkpoints_keeps_live_progress_for_copy_handoff() {
         let directory = tempfile::tempdir().unwrap();
@@ -9045,6 +9091,7 @@ mod tests {
         let mut readers = ReaderRegistry::new();
         let start = Some(StartPosition {
             position: 5,
+            acknowledged: 5,
             durable: true,
             resume_gzip: false,
             resumed_from: None,
