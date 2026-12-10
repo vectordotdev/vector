@@ -547,11 +547,9 @@ where
                 }
             },
             Event::Metric(metric) => {
-                // The error message isn't a tag, because each distinct message would become a new
-                // tag value, so the whole object goes in the metric's metadata.
-                // Metrics can't use `%vector.dropped` like logs: `metric_to_log` copies the
-                // metadata, so the converted log would look like it uses the Vector namespace.
-                // Skip this if `%` or `%remap` isn't an object, since `insert` would overwrite it.
+                // Store error messages in metadata to avoid high-cardinality tags.
+                // Not `%vector`: a log from `metric_to_log` would then use the Vector namespace.
+                // Skip the annotation if it would overwrite a non-object `%` or `%remap`.
                 let metadata = metric.metadata_mut().value_mut();
                 if metadata.is_object() && metadata.get(path!("remap")).is_none_or(Value::is_object)
                 {
@@ -1776,7 +1774,6 @@ mod tests {
         );
     }
 
-    /// Sends `metric` through a failing program and returns what reaches `dropped`.
     fn dropped_metric(metric: Event) -> Event {
         let edit = remap(RemapConfig {
             source: Some(".tags.code = string!(.tags.missing)".to_owned()),
@@ -1792,7 +1789,6 @@ mod tests {
 
     #[test]
     fn dropped_metric_keeps_metadata_that_is_not_an_object() {
-        // Adding `%remap.dropped` would replace these values, so only the tags are added.
         for metadata in [
             serde_json::json!({"remap": "keep"}),
             serde_json::json!("keep"),
@@ -1812,8 +1808,6 @@ mod tests {
 
     #[test]
     fn dropped_metric_describes_its_latest_failure() {
-        // A metric that fails again after `dropped` gets the new error in `%remap.dropped`, so
-        // that it matches the tags.
         let abort = remap(RemapConfig {
             source: Some("abort".to_owned()),
             drop_on_abort: true,
@@ -1861,8 +1855,6 @@ mod tests {
     #[cfg(feature = "transforms-metric_to_log")]
     #[test]
     fn metric_to_log_preserves_namespace_and_dropped_metadata() {
-        // `metric_to_log` keeps the metric's metadata, and `%vector` marks a log as using the
-        // Vector namespace, so the error must neither change the namespace nor get lost.
         let dropped = dropped_metric(gauge_with_region()).into_metric();
         for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
             let log = MetricToLog::new(
