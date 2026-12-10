@@ -128,7 +128,6 @@ impl std::error::Error for Error {
 /// used. `list_semantic`, `initial_list_strategy`, and `bookmarks` are ignored: lists always read
 /// the latest state, the initial state always comes from a list, and bookmarks are always
 /// requested so quiet streams keep advancing their checkpoint.
-#[allow(clippy::too_many_lines)]
 pub(super) fn resumable_watcher(
     api: Api<KubeEvent>,
     config: watcher::Config,
@@ -149,58 +148,24 @@ pub(super) fn resumable_watcher(
 
         'restart: loop {
             if resource_version.is_none() {
-                let mut continue_token = None;
-                let mut collection_resource_version = None;
-                let mut init_emitted = false;
-
-                loop {
-                    let params = list_params(&config, continue_token.as_deref());
-                    let list = match timeout(client_timeout, api.list(&params)).await {
-                        Ok(Ok(list)) => list,
-                        Ok(Err(error)) => {
-                            yield Err(Error::InitialListFailed(error));
-                            continue 'restart;
-                        }
-                        Err(_) => {
-                            yield Err(Error::TimedOut {
-                                operation: "initial object list",
-                                timeout: client_timeout,
+                let mut init = std::pin::pin!(initial_list_stream(&api, &config, client_timeout));
+                while let Some(item) = init.next().await {
+                    match item {
+                        Ok(Event::InitDone {
+                            resource_version: version,
+                        }) => {
+                            resource_version = Some(version.clone());
+                            yield Ok(Event::InitDone {
+                                resource_version: version,
                             });
+                        }
+                        Ok(event) => yield Ok(event),
+                        Err(error) => {
+                            yield Err(error);
                             continue 'restart;
                         }
-                    };
-
-                    if let Some(version) = list.metadata.resource_version.filter(|v| !v.is_empty()) {
-                        collection_resource_version = Some(version);
-                    }
-                    continue_token = list.metadata.continue_.filter(|v| !v.is_empty());
-
-                    if continue_token.is_none() && collection_resource_version.is_none() {
-                        yield Err(Error::NoResourceVersion);
-                        continue 'restart;
-                    }
-
-                    if !init_emitted {
-                        yield Ok(Event::Init);
-                        init_emitted = true;
-                    }
-
-                    for event in list.items {
-                        yield Ok(Event::InitApply(event));
-                    }
-
-                    if continue_token.is_none() {
-                        break;
                     }
                 }
-
-                let version = collection_resource_version
-                    .expect("collection resource version verified before breaking list loop");
-
-                resource_version = Some(version.clone());
-                yield Ok(Event::InitDone {
-                    resource_version: version,
-                });
             }
 
             let version = resource_version
@@ -246,64 +211,10 @@ pub(super) fn resumable_watcher(
                     }
                 };
 
-                match result {
-                    Ok(WatchEvent::Added(event)) => {
-                        let Some(version) = event.metadata.resource_version.clone().filter(|v| !v.is_empty()) else {
-                            resource_version = None;
-                            yield Err(Error::NoResourceVersion);
-                            continue 'restart;
-                        };
-                        resource_version = Some(version);
-                        yield Ok(Event::Apply {
-                            event,
-                            kind: ApplyKind::Added,
-                        });
-                    }
-                    Ok(WatchEvent::Modified(event)) => {
-                        let Some(version) = event.metadata.resource_version.clone().filter(|v| !v.is_empty()) else {
-                            resource_version = None;
-                            yield Err(Error::NoResourceVersion);
-                            continue 'restart;
-                        };
-                        resource_version = Some(version);
-                        yield Ok(Event::Apply {
-                            event,
-                            kind: ApplyKind::Modified,
-                        });
-                    }
-                    Ok(WatchEvent::Deleted(event)) => {
-                        let Some(version) = event.metadata.resource_version.clone().filter(|v| !v.is_empty()) else {
-                            resource_version = None;
-                            yield Err(Error::NoResourceVersion);
-                            continue 'restart;
-                        };
-                        resource_version = Some(version);
-                        yield Ok(Event::Delete(event));
-                    }
-                    Ok(WatchEvent::Bookmark(bookmark)) => {
-                        let version = bookmark.metadata.resource_version;
-                        if version.is_empty() {
-                            resource_version = None;
-                            yield Err(Error::NoResourceVersion);
-                            continue 'restart;
-                        }
-                        resource_version = Some(version.clone());
-                        yield Ok(Event::Bookmark {
-                            resource_version: version,
-                        });
-                    }
-                    Ok(WatchEvent::Error(status)) => {
-                        if status.code == 410 {
-                            resource_version = None;
-                        }
-                        yield Err(Error::WatchStatus(status));
-                        continue 'restart;
-                    }
+                match handle_watch_item(result, &mut resource_version) {
+                    Ok(event) => yield Ok(event),
                     Err(error) => {
-                        if is_gone_error(&error) {
-                            resource_version = None;
-                        }
-                        yield Err(Error::WatchFailed(error));
+                        yield Err(error);
                         continue 'restart;
                     }
                 }
@@ -312,6 +223,128 @@ pub(super) fn resumable_watcher(
             // A normal watch timeout and a proxy repeatedly returning an empty response both end
             // as a clean EOF. Delay reconnecting so the latter cannot create a tight request loop.
             sleep(WATCH_EOF_RETRY_DELAY).await;
+        }
+    }
+}
+
+fn initial_list_stream<'a>(
+    api: &'a Api<KubeEvent>,
+    config: &'a watcher::Config,
+    client_timeout: Duration,
+) -> impl Stream<Item = Result<Event, Error>> + Send + 'a {
+    stream! {
+        let mut continue_token = None;
+        let mut collection_resource_version = None;
+        let mut init_emitted = false;
+
+        loop {
+            let params = list_params(config, continue_token.as_deref());
+            let list = match timeout(client_timeout, api.list(&params)).await {
+                Ok(Ok(list)) => list,
+                Ok(Err(error)) => {
+                    yield Err(Error::InitialListFailed(error));
+                    return;
+                }
+                Err(_) => {
+                    yield Err(Error::TimedOut {
+                        operation: "initial object list",
+                        timeout: client_timeout,
+                    });
+                    return;
+                }
+            };
+
+            if let Some(version) = list.metadata.resource_version.filter(|v| !v.is_empty()) {
+                collection_resource_version = Some(version);
+            }
+            continue_token = list.metadata.continue_.filter(|v| !v.is_empty());
+
+            if continue_token.is_none() && collection_resource_version.is_none() {
+                yield Err(Error::NoResourceVersion);
+                return;
+            }
+
+            if !init_emitted {
+                yield Ok(Event::Init);
+                init_emitted = true;
+            }
+
+            for event in list.items {
+                yield Ok(Event::InitApply(event));
+            }
+
+            if continue_token.is_none() {
+                break;
+            }
+        }
+
+        let version = collection_resource_version
+            .expect("collection resource version verified before breaking list loop");
+
+        yield Ok(Event::InitDone {
+            resource_version: version,
+        });
+    }
+}
+
+fn update_resource_version(
+    version: Option<&str>,
+    resource_version: &mut Option<String>,
+) -> Result<(), Error> {
+    if let Some(version) = version.filter(|v| !v.is_empty()) {
+        *resource_version = Some(version.to_owned());
+        Ok(())
+    } else {
+        *resource_version = None;
+        Err(Error::NoResourceVersion)
+    }
+}
+
+fn handle_watch_item(
+    item: Result<WatchEvent<KubeEvent>, KubeError>,
+    resource_version: &mut Option<String>,
+) -> Result<Event, Error> {
+    match item {
+        Ok(WatchEvent::Added(event)) => {
+            update_resource_version(event.metadata.resource_version.as_deref(), resource_version)?;
+            Ok(Event::Apply {
+                event,
+                kind: ApplyKind::Added,
+            })
+        }
+        Ok(WatchEvent::Modified(event)) => {
+            update_resource_version(event.metadata.resource_version.as_deref(), resource_version)?;
+            Ok(Event::Apply {
+                event,
+                kind: ApplyKind::Modified,
+            })
+        }
+        Ok(WatchEvent::Deleted(event)) => {
+            update_resource_version(event.metadata.resource_version.as_deref(), resource_version)?;
+            Ok(Event::Delete(event))
+        }
+        Ok(WatchEvent::Bookmark(bookmark)) => {
+            let version = bookmark.metadata.resource_version;
+            if version.is_empty() {
+                *resource_version = None;
+                return Err(Error::NoResourceVersion);
+            }
+            *resource_version = Some(version.clone());
+            Ok(Event::Bookmark {
+                resource_version: version,
+            })
+        }
+        Ok(WatchEvent::Error(status)) => {
+            if status.code == 410 {
+                *resource_version = None;
+            }
+            Err(Error::WatchStatus(status))
+        }
+        Err(error) => {
+            if is_gone_error(&error) {
+                *resource_version = None;
+            }
+            Err(Error::WatchFailed(error))
         }
     }
 }
