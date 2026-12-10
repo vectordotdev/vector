@@ -519,6 +519,11 @@ impl NotifyDiscovery {
         for path in wanted.keys() {
             let links = find_symlinks(path).await;
             symlink_parent_watches.extend(links.iter().map(|link| parent_directory(link)));
+            // The fallback ancestor is on the link's side, so nothing reports a dangling link's
+            // target being created.
+            for link in &links {
+                self.uncovered_roots |= fs::metadata(link).await.is_err();
+            }
         }
         self.symlink_parent_watches = symlink_parent_watches;
 
@@ -2751,6 +2756,45 @@ mod tests {
             assert!(
                 wait_for_notify_path(&mut discovery, &current).await,
                 "{include}: nothing reported the retargeted link"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_directory_symlink_leaves_coverage_incomplete() {
+        for (include, covered) in [
+            ("current/*.log", false),
+            ("nested/*.log", false),
+            // The link resolves, so its target is watched for the missing directory.
+            ("data-link/new/*.log", true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("data")).unwrap();
+            for (link, target) in [
+                ("current", "data/new"),
+                ("nested", "data/hop"),
+                ("data/hop", "new"),
+                ("data-link", "data"),
+            ] {
+                std::os::unix::fs::symlink(target, root.path().join(link)).unwrap();
+            }
+            let pattern = root.path().join(include);
+            let mut discovery = NotifyDiscovery::new(std::slice::from_ref(&pattern), &NoopEmitter)
+                .await
+                .unwrap();
+            assert_eq!(!discovery.has_uncovered_roots(), covered, "{include}");
+
+            std::fs::create_dir(root.path().join("data/new")).unwrap();
+            assert!(
+                discovery
+                    .resync_watches(std::slice::from_ref(&pattern), &NoopEmitter)
+                    .await
+            );
+            assert!(!discovery.has_uncovered_roots(), "{include}");
+            assert!(
+                discovery.is_watched_dir(pattern.parent().unwrap()),
+                "{include}"
             );
         }
     }
