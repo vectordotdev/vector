@@ -106,7 +106,7 @@ async fn metrics_pipeline() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// This test validates that the kubernetes_events source emits events from only
+/// This test validates that the `kubernetes_events` source emits events from only
 /// one replica when Lease-based leader election is enabled, and continues after
 /// the leader pod is removed.
 #[tokio::test]
