@@ -664,8 +664,8 @@ where
                     return;
                 }
 
-                // Events rerouted to `dropped` are handled there, so they aren't logged or counted
-                // (#19286). Events that go to the default output still are.
+                // Only skip the log and the counters when the event actually goes to `dropped`,
+                // not whenever `reroute_dropped` is set.
                 if !(drop && self.reroute_dropped) {
                     if reason == "abort" {
                         emit(RemapMappingAbort {
