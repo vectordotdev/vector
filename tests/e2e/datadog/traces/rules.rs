@@ -1,7 +1,5 @@
 //! The expected relay output: RFC target rules plus today's known gaps from them. A PR that
-//! fixes a gap deletes it here and updates `relayed_record` below.
-
-use std::collections::BTreeMap;
+//! fixes a gap only deletes its entry from `RULES`; nothing else in the test changes.
 
 use datadog_proto::trace::{
     AgentPayload, Span,
@@ -10,21 +8,6 @@ use datadog_proto::trace::{
 
 const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
 
-fn restore_key<V: Clone>(
-    target: &mut BTreeMap<String, V>,
-    original: &BTreeMap<String, V>,
-    key: &str,
-) {
-    match original.get(key) {
-        Some(value) => {
-            target.insert(key.to_owned(), value.clone());
-        }
-        None => {
-            target.remove(key);
-        }
-    }
-}
-
 pub(super) const DATADOG_MAPPING_RFC: &str = "https://github.com/vectordotdev/vector/blob/master/rfcs/2026-04-29-25329-trace-data-model/datadog-mapping.md";
 
 #[derive(Clone, Copy)]
@@ -32,6 +15,10 @@ pub(super) enum RuleKind {
     /// Required by the Datadog mapping RFC.
     Target,
     /// Where today's relay differs from the target, owned by the component that must fix it.
+    #[allow(
+        dead_code,
+        reason = "unused while no gaps are listed; kept for new target rules the relay doesn't meet yet and justified regressions"
+    )]
     Gap { owner: &'static str },
 }
 
@@ -42,6 +29,10 @@ pub(super) struct Rule {
     pub(super) rfc: &'static str,
     /// Maps an expected singleton record; the first argument is the record before any rule.
     pub(super) apply: fn(&AgentPayload, &mut AgentPayload),
+    /// Hand-written check, independent of `apply`, of the fields this rule writes after
+    /// `RULES` up to and including it run on `fixtures::full_record`. It lives in the entry
+    /// so deleting a rule deletes its check.
+    pub(super) check: fn(&AgentPayload),
 }
 
 /// Expected output is the input with every rule applied in order: the RFC target, then
@@ -55,6 +46,7 @@ pub(super) const RULES: &[Rule] = &[
         kind: RuleKind::Target,
         rfc: "#out-of-scope",
         apply: |_, record| record.tracer_payloads[0].container_debug = None,
+        check: |record| assert_eq!(record.tracer_payloads[0].container_debug, None),
     },
     // `_dd.p.dm` is chunk-scoped and sink-owned: a parseable mechanism from chunk tags
     // (else span meta) is emitted as `"-<n>"` on chunk tags and every span's `meta`;
@@ -90,6 +82,14 @@ pub(super) const RULES: &[Rule] = &[
                 span.meta.remove(SAMPLING_MECHANISM_TAG);
             }
         },
+        check: |record| {
+            let chunk = &record.tracer_payloads[0].chunks[0];
+            assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), Some("-4"));
+            assert_eq!(
+                first_span(record).meta.get("_dd.p.dm").map(String::as_str),
+                Some("-4")
+            );
+        },
     },
     // A key in both `meta` and `metrics` keeps only the `metrics` value.
     Rule {
@@ -100,10 +100,15 @@ pub(super) const RULES: &[Rule] = &[
             let Span { meta, metrics, .. } = &mut record.tracer_payloads[0].chunks[0].spans[0];
             meta.retain(|key, _| !metrics.contains_key(key));
         },
+        check: |record| {
+            let span = first_span(record);
+            assert!(!span.meta.contains_key("http.status_code"));
+            assert_eq!(span.metrics.get("http.status_code"), Some(&200.0));
+        },
     },
     // The legacy relay passes `_dd.p.dm` through unchanged instead of lifting it to chunk
-    // state and emitting it on every span. Runs before `tags-collapsed` so restored chunk
-    // tags mirror onto tracer tags the same way the legacy relay does.
+    // state and emitting it on every span. Runs before the tag-collapsing gap, if
+    // any, so restored chunk tags mirror onto tracer tags the same way the legacy relay does.
     Rule {
         id: "sampling-mechanism-not-propagated",
         kind: RuleKind::Gap {
@@ -111,6 +116,20 @@ pub(super) const RULES: &[Rule] = &[
         },
         rfc: "#sampling-mechanism",
         apply: |original, record| {
+            fn restore_key<V: Clone>(
+                target: &mut std::collections::BTreeMap<String, V>,
+                original: &std::collections::BTreeMap<String, V>,
+                key: &str,
+            ) {
+                match original.get(key) {
+                    Some(value) => {
+                        target.insert(key.to_owned(), value.clone());
+                    }
+                    None => {
+                        target.remove(key);
+                    }
+                }
+            }
             let original_chunk = &original.tracer_payloads[0].chunks[0];
             let chunk = &mut record.tracer_payloads[0].chunks[0];
             restore_key(
@@ -132,6 +151,11 @@ pub(super) const RULES: &[Rule] = &[
                 SAMPLING_MECHANISM_TAG,
             );
         },
+        check: |record| {
+            let chunk = &record.tracer_payloads[0].chunks[0];
+            assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), Some("-4"));
+            assert!(!first_span(record).meta.contains_key("_dd.p.dm"));
+        },
     },
     // The source discards tracer env, and the sink writes the Agent env instead.
     Rule {
@@ -139,6 +163,7 @@ pub(super) const RULES: &[Rule] = &[
         kind: RuleKind::Gap { owner: "source" },
         rfc: "#ingress-and-egress-mapping",
         apply: |_, record| record.tracer_payloads[0].env.clone_from(&record.env),
+        check: |record| assert_eq!(record.tracer_payloads[0].env, "agent-env"),
     },
     // The source drops tracer hostname, and the sink reads `hostname` rather than `host`.
     Rule {
@@ -148,6 +173,7 @@ pub(super) const RULES: &[Rule] = &[
         },
         rfc: "#ingress-and-egress-mapping",
         apply: |_, record| record.tracer_payloads[0].hostname.clear(),
+        check: |record| assert_eq!(record.tracer_payloads[0].hostname, ""),
     },
     // Tags collapse Agent > tracer > chunk onto tracer and chunk; Agent tags are lost.
     Rule {
@@ -161,6 +187,20 @@ pub(super) const RULES: &[Rule] = &[
             chunk.tags.extend(std::mem::take(&mut record.tags));
             tracer.tags.clone_from(&chunk.tags);
         },
+        check: |record| {
+            let collapsed = std::collections::BTreeMap::from([
+                ("_dd.p.dm".to_owned(), "-4".to_owned()),
+                ("agent".to_owned(), "a".to_owned()),
+                ("tracer".to_owned(), "t".to_owned()),
+                ("chunk".to_owned(), "c".to_owned()),
+                ("shared".to_owned(), "agent-wins".to_owned()),
+                ("tracer-chunk".to_owned(), "tracer-wins".to_owned()),
+            ]);
+            let tracer = &record.tracer_payloads[0];
+            assert!(record.tags.is_empty());
+            assert_eq!(tracer.tags, collapsed);
+            assert_eq!(tracer.chunks[0].tags, collapsed);
+        },
     },
     // The source stores TPS as Float, but the sink partitioner reads Integer.
     Rule {
@@ -171,12 +211,14 @@ pub(super) const RULES: &[Rule] = &[
             record.target_tps = 0.0;
             record.error_tps = 0.0;
         },
+        check: |record| assert_eq!((record.target_tps, record.error_tps), (0.0, 0.0)),
     },
     Rule {
         id: "rare-sampler-dropped",
         kind: RuleKind::Gap { owner: "sink" },
         rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
         apply: |_, record| record.rare_sampler_enabled = false,
+        check: |record| assert!(!record.rare_sampler_enabled),
     },
     // The legacy relay keeps both values of a key in `meta` and `metrics`.
     Rule {
@@ -194,19 +236,43 @@ pub(super) const RULES: &[Rule] = &[
                 }
             }
         },
+        check: |record| {
+            assert_eq!(
+                first_span(record)
+                    .meta
+                    .get("http.status_code")
+                    .map(String::as_str),
+                Some("200")
+            );
+        },
     },
 ];
 
-/// Applies `RULES` to a singleton record from `record`, except the rule named `skip`.
-pub(super) fn expected_mapping(mut record: AgentPayload, skip: Option<&str>) -> AgentPayload {
+fn apply_rules(mut record: AgentPayload, keep: impl Fn(&Rule) -> bool) -> AgentPayload {
     let original = record.clone();
-    for rule in RULES.iter().filter(|rule| Some(rule.id) != skip) {
+    for rule in RULES.iter().filter(|rule| keep(rule)) {
         (rule.apply)(&original, &mut record);
     }
     record
 }
 
-/// Hand-written records, independent of `RULES`, so the unit tests aren't circular.
+/// Applies `RULES` to a singleton record from `record`, except the rule named `skip`.
+pub(super) fn expected_mapping(record: AgentPayload, skip: Option<&str>) -> AgentPayload {
+    apply_rules(record, |rule| Some(rule.id) != skip)
+}
+
+/// Applies only the target rules, so tests of target behavior don't depend on today's gaps.
+#[cfg(test)]
+pub(super) fn target_mapping(record: AgentPayload) -> AgentPayload {
+    apply_rules(record, |rule| matches!(rule.kind, RuleKind::Target))
+}
+
+fn first_span(record: &AgentPayload) -> &Span {
+    &record.tracer_payloads[0].chunks[0].spans[0]
+}
+
+/// Hand-written records, independent of `RULES`, so the unit tests aren't circular. There is
+/// deliberately no copy of today's relay output: it would have to change with every gap.
 #[cfg(test)]
 pub(super) mod fixtures {
     use std::collections::BTreeMap;
@@ -279,29 +345,6 @@ pub(super) mod fixtures {
         let span = &mut output.tracer_payloads[0].chunks[0].spans[0];
         span.meta.remove("http.status_code");
         span.meta.insert("_dd.p.dm".into(), "-4".into());
-        output
-    }
-
-    /// Today's relay output, written independently of `RULES`. The collision is kept.
-    pub fn relayed_record() -> AgentPayload {
-        let mut output = full_record();
-        output.tags.clear();
-        output.target_tps = 0.0;
-        output.error_tps = 0.0;
-        output.rare_sampler_enabled = false;
-        let tracer = &mut output.tracer_payloads[0];
-        tracer.env = "agent-env".into();
-        tracer.hostname.clear();
-        tracer.container_debug = None;
-        tracer.tags = BTreeMap::from([
-            ("_dd.p.dm".into(), "-4".into()),
-            ("agent".into(), "a".into()),
-            ("tracer".into(), "t".into()),
-            ("chunk".into(), "c".into()),
-            ("shared".into(), "agent-wins".into()),
-            ("tracer-chunk".into(), "tracer-wins".into()),
-        ]);
-        tracer.chunks[0].tags = tracer.tags.clone();
         output
     }
 }
