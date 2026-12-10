@@ -1,5 +1,10 @@
-The `remap` transform now logs and counts runtime errors in `component_errors_total` when `reroute_dropped` is `true` and
-`drop_on_error` is `false`. Before, these errors were neither logged nor counted, even though the event went to the
-default output instead of `dropped`. Events that are rerouted to `dropped` are still not logged or counted.
+The `remap` transform now logs runtime errors and counts them in `component_errors_total` unless the event goes to the `dropped` output:
+
+| `drop_on_error` | `reroute_dropped` | The event | Before | After |
+| --- | --- | --- | --- | --- |
+| `false` | `false` | goes to the default output | logged and counted | unchanged |
+| `false` | `true` | goes to the default output | not logged or counted | logged and counted |
+| `true` | `false` | is discarded | logged and counted | unchanged |
+| `true` | `true` | goes to `dropped` | not logged or counted | unchanged |
 
 authors: JinchengCao
