@@ -547,9 +547,11 @@ where
                 }
             },
             Event::Metric(metric) => {
-                // The message has high cardinality, so it goes in `%remap.dropped`, not a tag. Logs
-                // use `%vector`, but `metric_to_log` keeps the metadata, and `%vector` marks the
-                // Vector namespace. Skip a non-object `%` or `%remap`, since `insert` replaces it.
+                // The error message isn't a tag, because each distinct message would become a new
+                // tag value, so the whole object goes in the metric's metadata.
+                // Metrics can't use `%vector.dropped` like logs: `metric_to_log` copies the
+                // metadata, so the converted log would look like it uses the Vector namespace.
+                // Skip this if `%` or `%remap` isn't an object, since `insert` would overwrite it.
                 let metadata = metric.metadata_mut().value_mut();
                 if metadata.is_object() && metadata.get(path!("remap")).is_none_or(Value::is_object)
                 {
