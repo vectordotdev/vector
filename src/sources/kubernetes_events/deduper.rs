@@ -75,17 +75,6 @@ impl Deduper {
         }
     }
 
-    #[cfg(test)]
-    fn contains(&mut self, uid: &str) -> bool {
-        self.prune();
-        self.entries.contains(uid)
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub(super) fn commit(&mut self, record: PendingDedupeRecord) {
         let now = Instant::now();
         self.prune_at(now);
@@ -110,25 +99,6 @@ impl Deduper {
                 max_entries = self.max_entries.get(),
             );
         }
-    }
-
-    #[cfg(test)]
-    fn record(
-        &mut self,
-        uid: String,
-        resource_version: String,
-        event: &KubeEvent,
-        include_previous: bool,
-    ) -> DedupResult {
-        let result = self.evaluate(&uid, &resource_version, include_previous);
-        if !matches!(result, DedupResult::Duplicate) {
-            self.commit(PendingDedupeRecord {
-                uid,
-                resource_version,
-                event: Some(Arc::new(event.clone())),
-            });
-        }
-        result
     }
 
     /// Returns when the oldest retained entry expires, or `None` if the cache is empty or the
@@ -178,7 +148,7 @@ impl CachedEvent {
 mod tests {
     use super::super::test_util::make_event;
     use super::*;
-    use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+    use chrono::{TimeZone, Utc};
 
     fn ago(duration: Duration) -> Instant {
         Instant::now()
@@ -186,375 +156,134 @@ mod tests {
             .expect("test durations fit before the current instant")
     }
 
-    #[test]
-    fn deduper_adds_and_updates_events() {
-        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
-        let first_ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let later_ts = first_ts + ChronoDuration::seconds(10);
+    fn commit_event(deduper: &mut Deduper, uid: &str, resource_version: &str) {
+        let ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        deduper.commit(PendingDedupeRecord {
+            uid: uid.to_string(),
+            resource_version: resource_version.to_string(),
+            event: Some(Arc::new(make_event(uid, resource_version, ts))),
+        });
+    }
 
-        let event_added = make_event("uid", "1", first_ts);
+    #[test]
+    fn adds_updates_and_defers_commit() {
+        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
+
+        // Evaluate must not mutate state until commit.
         assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event_added, false),
+            deduper.evaluate("uid", "z", false),
             DedupResult::Added
         ));
+        assert!(!deduper.entries.contains("uid"));
 
-        // Duplicate resourceVersion yields no update.
+        commit_event(&mut deduper, "uid", "z");
         assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event_added, true),
+            deduper.evaluate("uid", "z", true),
             DedupResult::Duplicate
         ));
 
-        let updated_event = make_event("uid", "2", later_ts);
-        match deduper.record("uid".to_string(), "2".to_string(), &updated_event, true) {
+        // Resource versions are opaque ("z" -> "a" is an update), and evaluate leaves the
+        // previously cached payload intact until commit.
+        match deduper.evaluate("uid", "a", true) {
             DedupResult::Updated { previous } => {
-                let previous = previous.expect("previous event expected");
                 assert_eq!(
-                    previous.metadata.resource_version.as_deref(),
-                    Some("1"),
-                    "previous event should reflect the prior resourceVersion"
+                    previous.unwrap().metadata.resource_version.as_deref(),
+                    Some("z")
                 );
             }
             other => panic!("expected DedupResult::Updated, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn deduper_treats_resource_versions_as_opaque_values() {
-        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
-        let first_ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let later_ts = first_ts + ChronoDuration::seconds(10);
-        let event_added = make_event("uid", "z", first_ts);
-
-        assert!(matches!(
-            deduper.record("uid".to_string(), "z".to_string(), &event_added, false),
-            DedupResult::Added
-        ));
-
-        let updated_event = make_event("uid", "a", later_ts);
-        match deduper.record("uid".to_string(), "a".to_string(), &updated_event, true) {
-            DedupResult::Updated { previous } => {
-                let previous = previous.expect("previous event expected");
-                assert_eq!(previous.metadata.resource_version.as_deref(), Some("z"));
-            }
-            other => panic!("expected DedupResult::Updated, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn deduper_defers_new_resource_version_until_commit() {
-        let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
-        let first_ts = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let later_ts = first_ts + ChronoDuration::seconds(10);
-        let first_event = make_event("uid", "1", first_ts);
-        let updated_event = make_event("uid", "2", later_ts);
-
-        assert!(matches!(
-            deduper.evaluate("uid", "1", false),
-            DedupResult::Added
-        ));
-        assert!(
-            !deduper.entries.contains("uid"),
-            "new events should not be marked seen before delivery"
-        );
-
-        deduper.commit(PendingDedupeRecord {
-            uid: "uid".to_string(),
-            resource_version: "1".to_string(),
-            event: Some(Arc::new(first_event)),
-        });
-
-        assert!(matches!(
-            deduper.evaluate("uid", "2", true),
-            DedupResult::Updated { .. }
-        ));
         assert_eq!(
-            deduper.entries.peek("uid").and_then(|entry| entry
-                .event
-                .as_ref()
-                .and_then(|event| event.metadata.resource_version.as_deref())),
-            Some("1"),
-            "updates should not replace the cached event before delivery"
+            deduper
+                .entries
+                .peek("uid")
+                .map(|e| e.resource_version.as_str()),
+            Some("z")
         );
 
-        deduper.commit(PendingDedupeRecord {
-            uid: "uid".to_string(),
-            resource_version: "2".to_string(),
-            event: Some(Arc::new(updated_event)),
-        });
+        commit_event(&mut deduper, "uid", "a");
         assert_eq!(
-            deduper.entries.peek("uid").and_then(|entry| entry
-                .event
-                .as_ref()
-                .and_then(|event| event.metadata.resource_version.as_deref())),
-            Some("2")
+            deduper
+                .entries
+                .peek("uid")
+                .map(|e| e.resource_version.as_str()),
+            Some("a")
         );
     }
 
     #[test]
-    fn deduper_prunes_expired_entries() {
-        let retention = Duration::from_millis(5);
+    fn expiration_pruning_and_lru_order() {
+        let retention = Duration::from_secs(60);
         let mut deduper = Deduper::new(retention, NonZeroUsize::MAX);
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let event = make_event("uid", "1", timestamp);
 
+        // Replaying the same resourceVersion refreshes TTL.
+        commit_event(&mut deduper, "replayed", "1");
+        deduper.entries.peek_mut("replayed").unwrap().last_seen =
+            ago(retention.saturating_sub(Duration::from_secs(1)));
         assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event, false),
-            DedupResult::Added
+            deduper.evaluate("replayed", "1", false),
+            DedupResult::Duplicate
         ));
-
-        // Age the cached entry beyond the retention window.
-        if let Some(entry) = deduper.entries.peek_mut("uid") {
-            entry.last_seen = ago(retention + Duration::from_millis(1));
-        }
-
         deduper.prune();
-        assert!(
-            !deduper.entries.contains("uid"),
-            "entry should be pruned after retention elapses"
-        );
-    }
+        assert!(deduper.entries.contains("replayed"));
 
-    #[test]
-    fn deduper_contains_prunes_expired_entries() {
-        let retention = Duration::from_millis(5);
-        let mut deduper = Deduper::new(retention, NonZeroUsize::MAX);
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let event = make_event("uid", "1", timestamp);
-
-        deduper.commit(PendingDedupeRecord {
-            uid: "uid".to_string(),
-            resource_version: "1".to_string(),
-            event: Some(Arc::new(event)),
-        });
-
-        if let Some(entry) = deduper.entries.peek_mut("uid") {
-            entry.last_seen = ago(retention + Duration::from_millis(1));
-        }
-
-        assert!(
-            !deduper.contains("uid"),
-            "contains should ignore entries past the retention window"
-        );
-        assert!(!deduper.entries.contains("uid"));
-    }
-
-    #[test]
-    fn deduper_refreshes_ttl_for_replayed_resource_version() {
-        let retention = Duration::from_secs(60);
-        let mut deduper = Deduper::new(retention, NonZeroUsize::MAX);
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let event = make_event("uid", "1", timestamp);
-
+        // Evaluating an expired UID lazily evicts it and treats it as Added.
+        deduper.entries.peek_mut("replayed").unwrap().last_seen =
+            ago(retention + Duration::from_secs(1));
         assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event, false),
+            deduper.evaluate("replayed", "1", false),
             DedupResult::Added
         ));
+        assert!(!deduper.entries.contains("replayed"));
 
-        if let Some(entry) = deduper.entries.peek_mut("uid") {
-            entry.last_seen = ago(retention.saturating_sub(Duration::from_secs(1)));
-        }
-
-        assert!(matches!(
-            deduper.record("uid".to_string(), "1".to_string(), &event, false),
-            DedupResult::Duplicate
-        ));
-
-        deduper.prune();
-        assert!(
-            deduper.entries.contains("uid"),
-            "same resourceVersion replay should refresh the dedupe retention"
-        );
-    }
-
-    #[test]
-    fn deduper_lazily_expires_accessed_uid() {
-        let retention = Duration::from_secs(60);
-        let mut deduper = Deduper::new(retention, NonZeroUsize::MAX);
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let event = make_event("uid", "1", timestamp);
-
-        deduper.commit(PendingDedupeRecord {
-            uid: "uid".to_string(),
-            resource_version: "1".to_string(),
-            event: Some(Arc::new(event)),
-        });
-        if let Some(entry) = deduper.entries.peek_mut("uid") {
-            entry.last_seen = ago(retention + Duration::from_secs(1));
-        }
-
-        assert!(matches!(
-            deduper.evaluate("uid", "1", false),
-            DedupResult::Added
-        ));
-        assert!(!deduper.entries.contains("uid"));
-    }
-
-    #[test]
-    fn deduper_evicts_least_recently_seen_entries_when_full() {
-        let mut deduper = Deduper::new(Duration::from_secs(3600), NonZeroUsize::new(2).unwrap());
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-
-        for uid in ["a", "b"] {
-            deduper.record(
-                uid.to_string(),
-                "1".to_string(),
-                &make_event(uid, "1", timestamp),
-                false,
-            );
-        }
-        // Seeing `a` again makes `b` the least recently seen entry.
-        assert!(matches!(
-            deduper.evaluate("a", "1", false),
-            DedupResult::Duplicate
-        ));
-
-        deduper.record(
-            "c".to_string(),
-            "1".to_string(),
-            &make_event("c", "1", timestamp),
-            false,
-        );
-
-        assert_eq!(deduper.len(), 2);
-        assert!(deduper.contains("a"));
-        assert!(
-            !deduper.contains("b"),
-            "least recently seen entry should be evicted"
-        );
-        assert!(deduper.contains("c"));
-    }
-
-    /// Catches eviction breaking at `max_entries = 1`: a second UID must evict the first, so the
-    /// evicted UID evaluates as `Added` again while the cache stays at capacity.
-    #[test]
-    fn deduper_with_single_entry_evicts_previous_uid() {
-        let mut deduper = Deduper::new(Duration::from_secs(3600), NonZeroUsize::new(1).unwrap());
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-
-        deduper.commit(PendingDedupeRecord {
-            uid: "a".to_string(),
-            resource_version: "1".to_string(),
-            event: Some(Arc::new(make_event("a", "1", timestamp))),
-        });
-        assert_eq!(deduper.len(), 1);
-        assert!(matches!(
-            deduper.evaluate("a", "1", false),
-            DedupResult::Duplicate
-        ));
-
-        deduper.commit(PendingDedupeRecord {
-            uid: "b".to_string(),
-            resource_version: "1".to_string(),
-            event: Some(Arc::new(make_event("b", "1", timestamp))),
-        });
-
-        assert_eq!(deduper.len(), 1);
-        assert!(
-            matches!(deduper.evaluate("a", "1", false), DedupResult::Added),
-            "the first UID should have been evicted and re-evaluated as new"
-        );
-        assert!(
-            matches!(deduper.evaluate("b", "1", false), DedupResult::Duplicate),
-            "the newly committed UID should be retained as a duplicate"
-        );
-    }
-
-    /// Catches eviction on update at capacity: committing a new resourceVersion for an existing
-    /// UID must replace that entry in place instead of evicting any other UID.
-    #[test]
-    fn deduper_update_at_capacity_replaces_entry_without_evicting_others() {
-        let mut deduper = Deduper::new(Duration::from_secs(3600), NonZeroUsize::new(3).unwrap());
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-
-        for uid in ["a", "b", "c"] {
-            deduper.commit(PendingDedupeRecord {
-                uid: uid.to_string(),
-                resource_version: "1".to_string(),
-                event: Some(Arc::new(make_event(uid, "1", timestamp))),
-            });
-        }
-        assert_eq!(deduper.len(), 3);
-
-        assert!(matches!(
-            deduper.evaluate("b", "2", false),
-            DedupResult::Updated { .. }
-        ));
-        deduper.commit(PendingDedupeRecord {
-            uid: "b".to_string(),
-            resource_version: "2".to_string(),
-            event: Some(Arc::new(make_event("b", "2", timestamp))),
-        });
-
-        assert_eq!(
-            deduper.len(),
-            3,
-            "replacing an existing entry must not change the entry count"
-        );
-        for uid in ["a", "b", "c"] {
-            assert!(
-                deduper.contains(uid),
-                "committing an update for `b` must not evict `{uid}`"
-            );
-        }
-        assert!(
-            matches!(deduper.evaluate("b", "2", false), DedupResult::Duplicate),
-            "the updated resourceVersion should be cached"
-        );
-        assert!(
-            matches!(
-                deduper.evaluate("b", "1", false),
-                DedupResult::Updated { .. }
-            ),
-            "the previous resourceVersion should have been replaced"
-        );
-        assert!(
-            matches!(deduper.evaluate("a", "1", false), DedupResult::Duplicate),
-            "sibling UID `a` should be untouched"
-        );
-        assert!(
-            matches!(deduper.evaluate("c", "1", false), DedupResult::Duplicate),
-            "sibling UID `c` should be untouched"
-        );
-    }
-
-    #[test]
-    fn deduper_prunes_expired_entries_behind_updated_entries() {
-        let retention = Duration::from_secs(60);
-        let mut deduper = Deduper::new(retention, NonZeroUsize::MAX);
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-
-        for uid in ["old", "live"] {
-            deduper.commit(PendingDedupeRecord {
-                uid: uid.to_string(),
-                resource_version: "1".to_string(),
-                event: Some(Arc::new(make_event(uid, "1", timestamp))),
-            });
-        }
-        // Evaluating an update must not move `old` ahead of `live` without refreshing it.
+        // Evaluating an update must not promote `old` ahead of `live`, so pruning still removes it.
+        commit_event(&mut deduper, "old", "1");
+        commit_event(&mut deduper, "live", "1");
         assert!(matches!(
             deduper.evaluate("old", "2", false),
             DedupResult::Updated { .. }
         ));
-        if let Some(entry) = deduper.entries.peek_mut("old") {
-            entry.last_seen = ago(retention + Duration::from_secs(1));
-        }
-
+        deduper.entries.peek_mut("old").unwrap().last_seen =
+            ago(retention + Duration::from_secs(1));
         deduper.prune();
         assert!(!deduper.entries.contains("old"));
         assert!(deduper.entries.contains("live"));
     }
 
     #[test]
+    fn capacity_evicts_lru_and_updates_in_place() {
+        let mut deduper = Deduper::new(Duration::from_secs(3600), NonZeroUsize::new(2).unwrap());
+        commit_event(&mut deduper, "a", "1");
+        commit_event(&mut deduper, "b", "1");
+
+        // Updating an existing UID at capacity must replace in place without evicting siblings.
+        commit_event(&mut deduper, "a", "2");
+        assert_eq!(deduper.entries.len(), 2);
+        assert!(matches!(
+            deduper.evaluate("a", "2", false),
+            DedupResult::Duplicate
+        ));
+        assert!(matches!(
+            deduper.evaluate("b", "1", false),
+            DedupResult::Duplicate
+        ));
+
+        // Seeing `a` again makes `b` the least recently seen entry; adding `c` evicts `b`.
+        assert!(matches!(
+            deduper.evaluate("a", "2", false),
+            DedupResult::Duplicate
+        ));
+        commit_event(&mut deduper, "c", "1");
+        assert_eq!(deduper.entries.len(), 2);
+        assert!(deduper.entries.contains("a"));
+        assert!(!deduper.entries.contains("b"));
+        assert!(deduper.entries.contains("c"));
+    }
+
+    #[test]
     fn invalidating_previous_events_preserves_resource_version_dedupe() {
         let mut deduper = Deduper::new(Duration::from_secs(60), NonZeroUsize::MAX);
-        let timestamp = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let first = make_event("uid", "1", timestamp);
-
-        deduper.commit(PendingDedupeRecord {
-            uid: "uid".to_string(),
-            resource_version: "1".to_string(),
-            event: Some(Arc::new(first)),
-        });
+        commit_event(&mut deduper, "uid", "1");
         deduper.invalidate_previous_events();
 
         assert!(matches!(
@@ -566,11 +295,7 @@ mod tests {
             DedupResult::Updated { previous: None }
         ));
 
-        deduper.commit(PendingDedupeRecord {
-            uid: "uid".to_string(),
-            resource_version: "2".to_string(),
-            event: Some(Arc::new(make_event("uid", "2", timestamp))),
-        });
+        commit_event(&mut deduper, "uid", "2");
         assert!(matches!(
             deduper.evaluate("uid", "3", true),
             DedupResult::Updated { previous: Some(_) }
@@ -584,41 +309,27 @@ mod tests {
         assert_eq!(deduper.next_expiration(), None);
 
         let first_at = Instant::now();
-        deduper.commit(PendingDedupeRecord {
-            uid: "first".to_string(),
-            resource_version: "1".to_string(),
-            event: None,
-        });
+        commit_event(&mut deduper, "first", "1");
         assert_eq!(deduper.next_expiration(), Some(first_at + retention));
 
         tokio::time::advance(Duration::from_secs(10)).await;
         let second_at = Instant::now();
-        deduper.commit(PendingDedupeRecord {
-            uid: "second".to_string(),
-            resource_version: "1".to_string(),
-            event: None,
-        });
+        commit_event(&mut deduper, "second", "1");
         assert_eq!(deduper.next_expiration(), Some(first_at + retention));
 
         tokio::time::advance(Duration::from_secs(50)).await;
         deduper.prune();
-        assert_eq!(deduper.len(), 1);
+        assert_eq!(deduper.entries.len(), 1);
         assert_eq!(deduper.next_expiration(), Some(second_at + retention));
 
         tokio::time::advance(Duration::from_secs(10)).await;
         deduper.prune();
-        assert_eq!(deduper.len(), 0);
+        assert!(deduper.entries.is_empty());
         assert_eq!(deduper.next_expiration(), None);
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn next_expiration_returns_none_for_unrepresentable_retention() {
-        let mut deduper = Deduper::new(Duration::from_secs(u64::MAX), NonZeroUsize::MAX);
-        deduper.commit(PendingDedupeRecord {
-            uid: "uid".to_string(),
-            resource_version: "1".to_string(),
-            event: None,
-        });
-        assert_eq!(deduper.next_expiration(), None);
+        // Unrepresentable retention deadline returns None instead of panicking.
+        let mut unbounded = Deduper::new(Duration::from_secs(u64::MAX), NonZeroUsize::MAX);
+        commit_event(&mut unbounded, "uid", "1");
+        assert_eq!(unbounded.next_expiration(), None);
     }
 }

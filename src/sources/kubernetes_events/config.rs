@@ -415,7 +415,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_registers_message_and_timestamp_meanings() {
+    fn schema_definition_registers_meanings_and_fields() {
         let legacy = schema_definition(LogNamespace::Legacy);
         assert_eq!(
             legacy.meaning_path(meaning::MESSAGE),
@@ -425,41 +425,6 @@ mod tests {
             legacy.meaning_path(meaning::TIMESTAMP),
             log_schema().timestamp_key_target_path()
         );
-
-        let vector = schema_definition(LogNamespace::Vector);
-        assert_eq!(
-            vector.meaning_path(meaning::MESSAGE),
-            Some(&OwnedTargetPath::metadata(owned_value_path!(
-                KubernetesEventsConfig::NAME,
-                "message"
-            )))
-        );
-        assert_eq!(
-            vector.meaning_path(meaning::TIMESTAMP),
-            Some(&OwnedTargetPath::metadata(owned_value_path!(
-                KubernetesEventsConfig::NAME,
-                "timestamp"
-            )))
-        );
-    }
-
-    #[test]
-    fn schema_validates_against_typed_message_sinks() {
-        let definition = schema_definition(LogNamespace::Vector);
-        let requirement = Requirement::empty()
-            .optional_meaning(meaning::MESSAGE, Kind::bytes())
-            .optional_meaning(meaning::TIMESTAMP, Kind::timestamp());
-
-        assert_eq!(requirement.validate(&definition, true), Ok(()));
-
-        let required_bytes = Requirement::empty().required_meaning(meaning::MESSAGE, Kind::bytes());
-        assert_eq!(required_bytes.validate(&definition, true), Ok(()));
-    }
-
-    #[test]
-    fn legacy_schema_declares_event_object_and_narrows_metadata_fields() {
-        let legacy = schema_definition(LogNamespace::Legacy);
-
         assert_eq!(
             legacy.kind_at(&OwnedTargetPath::event(owned_value_path!("event"))),
             Kind::object(Collection::any())
@@ -480,5 +445,25 @@ mod tests {
             legacy.meaning_path("event_uid"),
             Some(&OwnedTargetPath::event(owned_value_path!("event_uid")))
         );
+
+        let vector = schema_definition(LogNamespace::Vector);
+        assert_eq!(
+            vector.meaning_path(meaning::MESSAGE),
+            Some(&OwnedTargetPath::metadata(owned_value_path!(
+                KubernetesEventsConfig::NAME,
+                "message"
+            )))
+        );
+        assert_eq!(
+            vector.meaning_path(meaning::TIMESTAMP),
+            Some(&OwnedTargetPath::metadata(owned_value_path!(
+                KubernetesEventsConfig::NAME,
+                "timestamp"
+            )))
+        );
+        let requirement = Requirement::empty()
+            .required_meaning(meaning::MESSAGE, Kind::bytes())
+            .optional_meaning(meaning::TIMESTAMP, Kind::timestamp());
+        assert_eq!(requirement.validate(&vector, true), Ok(()));
     }
 }

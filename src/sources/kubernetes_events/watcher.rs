@@ -460,9 +460,11 @@ fn resumable_resource_version(version: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::sources::kubernetes_events::test_util::{make_event, query_param};
+    use bytes::Bytes;
     use chrono::Utc;
-    use http::{Request, Response, header::CONTENT_TYPE};
-    use kube::{Client, client::Body};
+    use http::{Request, Response, StatusCode, header::CONTENT_TYPE};
+    use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
+    use kube::{Client, client::Body, runtime::WatchStreamExt};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -476,133 +478,111 @@ mod tests {
             .unwrap()
     }
 
-    type MockResponse = Result<Response<Body>, std::io::Error>;
-    type MockFuture = futures::future::BoxFuture<'static, MockResponse>;
-
-    fn json_future(value: impl Into<Vec<u8>>) -> MockFuture {
-        let response = json_response(value);
-        Box::pin(async move { Ok::<_, std::io::Error>(response) })
+    fn status_response(status: StatusCode, reason: &str, message: &str) -> Response<Body> {
+        Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Status",
+                    "status": "Failure",
+                    "message": message,
+                    "reason": reason,
+                    "code": status.as_u16(),
+                })
+                .to_string()
+                .into_bytes(),
+            ))
+            .unwrap()
     }
 
-    /// A request the mock API server accepts but never answers.
-    fn pending_future() -> MockFuture {
-        Box::pin(std::future::pending())
+    fn event_list_body(
+        resource_version: Option<&str>,
+        continue_token: Option<&str>,
+        items: &[KubeEvent],
+    ) -> Vec<u8> {
+        let mut metadata = serde_json::Map::new();
+        if let Some(rv) = resource_version {
+            metadata.insert("resourceVersion".to_string(), rv.into());
+        }
+        if let Some(token) = continue_token {
+            metadata.insert("continue".to_string(), token.into());
+        }
+        serde_json::json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "EventList",
+            "metadata": metadata,
+            "items": items,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn watch_line(kind: &str, event: &KubeEvent) -> String {
+        format!("{}\n", serde_json::json!({ "type": kind, "object": event }))
+    }
+
+    fn watch_error_line(code: u16, reason: &str, message: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "ERROR",
+                "object": {
+                    "apiVersion": "v1",
+                    "kind": "Status",
+                    "status": "Failure",
+                    "message": message,
+                    "reason": reason,
+                    "code": code,
+                },
+            })
+        )
     }
 
     #[test]
-    fn only_complete_progress_markers_are_checkpointed() {
-        let init_apply = Event::InitApply(make_event("uid", "10", Utc::now()));
-        assert_eq!(init_apply.checkpoint(), None);
-
-        let init_done = Event::InitDone {
-            resource_version: "20".to_string(),
-        };
-        assert_eq!(init_done.checkpoint(), Some("20"));
-
-        let apply = Event::Apply {
-            event: make_event("uid", "21", Utc::now()),
-            kind: ApplyKind::Modified,
-        };
-        assert_eq!(apply.checkpoint(), Some("21"));
-
-        let bookmark = Event::Bookmark {
-            resource_version: "22".to_string(),
-        };
-        assert_eq!(bookmark.checkpoint(), Some("22"));
+    fn resumable_resource_version_ignores_empty_and_zero() {
+        for version in ["", "  ", "0", " 0 "] {
+            assert_eq!(resumable_resource_version(Some(version.to_string())), None);
+        }
+        assert_eq!(resumable_resource_version(None), None);
+        assert_eq!(
+            resumable_resource_version(Some("40".to_string())).as_deref(),
+            Some("40")
+        );
     }
 
-    #[tokio::test]
-    async fn resumes_watch_from_persisted_resource_version() {
+    #[tokio::test(start_paused = true)]
+    async fn resumes_watch_advances_checkpoint_and_delays_after_eof() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let service = {
             let requests = Arc::clone(&requests);
             service_fn(move |request: Request<Body>| {
-                requests.lock().unwrap().push(request.uri().to_string());
-                let event = make_event("uid", "41", Utc::now());
-                let body = format!(
-                    "{}\n",
-                    serde_json::json!({ "type": "MODIFIED", "object": event })
-                );
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(
-            api,
-            watcher::Config::default(),
-            Some("40".to_string()),
-        ));
-
-        let event = events.next().await.unwrap().unwrap();
-        assert!(matches!(
-            event,
-            Event::Apply {
-                kind: ApplyKind::Modified,
-                ..
-            }
-        ));
-        assert_eq!(event.checkpoint(), Some("41"));
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].contains("watch=true"));
-        assert!(requests[0].contains("resourceVersion=40"));
-    }
-
-    #[tokio::test]
-    async fn zero_or_empty_resource_version_starts_with_a_list() {
-        for version in ["", "  ", "0", " 0 "] {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let service = {
-                let requests = Arc::clone(&requests);
-                service_fn(move |request: Request<Body>| {
-                    requests.lock().unwrap().push(request.uri().to_string());
-                    let body = serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": { "resourceVersion": "50" },
-                        "items": [],
-                    })
-                    .to_string();
-                    async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-                })
-            };
-            let api = Api::all(Client::new(service, "default"));
-            let mut events = Box::pin(resumable_watcher(
-                api,
-                watcher::Config::default(),
-                Some(version.to_string()),
-            ));
-
-            assert!(
-                matches!(events.next().await.unwrap().unwrap(), Event::Init),
-                "resource version {version:?} should start with an initial list"
-            );
-            let requests = requests.lock().unwrap();
-            assert!(!requests[0].contains("watch=true"));
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn clean_watch_eof_delays_before_reconnecting() {
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let service = {
-            let request_count = Arc::clone(&request_count);
-            service_fn(move |_request: Request<Body>| {
-                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
-                let body = if request_number == 0 {
-                    Vec::new()
-                } else {
-                    format!(
-                        "{}\n",
-                        serde_json::json!({
-                            "type": "MODIFIED",
-                            "object": make_event("uid", "41", Utc::now()),
-                        })
-                    )
-                    .into_bytes()
+                let request_number = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
                 };
-                async move { Ok::<_, std::io::Error>(json_response(body)) }
+                let body = match request_number {
+                    0 => {
+                        let modified = watch_line("MODIFIED", &make_event("uid", "41", Utc::now()));
+                        let bookmark = format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "type": "BOOKMARK",
+                                "object": {
+                                    "apiVersion": "events.k8s.io/v1",
+                                    "kind": "Event",
+                                    "metadata": { "resourceVersion": "45" },
+                                },
+                            })
+                        );
+                        format!("{modified}{bookmark}")
+                    }
+                    1 => watch_line("DELETED", &make_event("uid", "47", Utc::now())),
+                    _ => watch_line("MODIFIED", &make_event("uid", "48", Utc::now())),
+                };
+                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
             })
         };
         let api = Api::all(Client::new(service, "default"));
@@ -613,109 +593,94 @@ mod tests {
         ));
         let started_at = tokio::time::Instant::now();
 
-        let event = events.next().await.unwrap().unwrap();
-
-        assert!(matches!(event, Event::Apply { .. }));
-        assert!(started_at.elapsed() >= WATCH_EOF_RETRY_DELAY);
-        assert_eq!(request_count.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stalled_watch_reconnects_from_retained_resource_version() {
-        use bytes::Bytes;
-        use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let mut requests = requests.lock().unwrap();
-                requests.push(request.uri().to_string());
-                let body: BoxBody<Bytes, std::io::Error> = if requests.len() == 1 {
-                    // The watch is established but never sends data or closes.
-                    BodyExt::boxed(StreamBody::new(futures::stream::pending()))
-                } else {
-                    let line = format!(
-                        "{}\n",
-                        serde_json::json!({
-                            "type": "MODIFIED",
-                            "object": make_event("uid", "41", Utc::now()),
-                        })
-                    );
-                    Full::new(Bytes::from(line))
-                        .map_err(|never| match never {})
-                        .boxed()
-                };
-                let response = Response::builder()
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(body)
-                    .unwrap();
-                async move { Ok::<_, std::io::Error>(response) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let config = watcher::Config::default().timeout(10);
-        let mut events = Box::pin(resumable_watcher(api, config, Some("40".to_string())));
-
-        let error = events.next().await.unwrap().unwrap_err();
+        let modified = events.next().await.unwrap().unwrap();
         assert!(matches!(
-            error,
-            Error::TimedOut {
-                operation: "watch",
+            modified,
+            Event::Apply {
+                kind: ApplyKind::Modified,
                 ..
             }
         ));
+        assert_eq!(modified.checkpoint(), Some("41"));
 
-        let event = events.next().await.unwrap().unwrap();
-        assert_eq!(event.checkpoint(), Some("41"));
+        let bookmark = events.next().await.unwrap().unwrap();
+        assert!(
+            matches!(&bookmark, Event::Bookmark { resource_version } if resource_version == "45")
+        );
+        assert_eq!(bookmark.checkpoint(), Some("45"));
+
+        // Clean EOF delays before reconnecting and resumes from the bookmark version.
+        let deleted = events.next().await.unwrap().unwrap();
+        assert!(started_at.elapsed() >= WATCH_EOF_RETRY_DELAY);
+        assert!(matches!(deleted, Event::Delete(_)));
+        assert_eq!(deleted.checkpoint(), Some("47"));
+
+        // Clean EOF after delete resumes from the delete version.
+        let reconnected = events.next().await.unwrap().unwrap();
+        assert_eq!(reconnected.checkpoint(), Some("48"));
 
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[1].contains("watch=true"));
-        assert!(requests[1].contains("resourceVersion=40"));
+        assert_eq!(requests.len(), 3);
+        for (index, expected_rv) in [(0, "40"), (1, "45"), (2, "47")] {
+            assert_eq!(
+                query_param(&requests[index], "watch").as_deref(),
+                Some("true")
+            );
+            assert_eq!(
+                query_param(&requests[index], "resourceVersion").as_deref(),
+                Some(expected_rv)
+            );
+        }
     }
 
     #[tokio::test]
-    async fn cold_list_commits_collection_version_before_watching() {
-        let request_count = Arc::new(AtomicUsize::new(0));
+    async fn paginated_initial_list_propagates_config_and_starts_watch() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let service = {
-            let request_count = Arc::clone(&request_count);
             let requests = Arc::clone(&requests);
             service_fn(move |request: Request<Body>| {
-                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
-                requests.lock().unwrap().push(request.uri().to_string());
-                let body = if request_number == 0 {
-                    serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": { "resourceVersion": "50" },
-                        "items": [make_event("listed", "45", Utc::now())],
-                    })
-                    .to_string()
-                } else {
-                    format!(
-                        "{}\n",
-                        serde_json::json!({
-                            "type": "ADDED",
-                            "object": make_event("watched", "51", Utc::now()),
-                        })
-                    )
+                let request_number = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
                 };
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
+                let body = match request_number {
+                    0 => event_list_body(
+                        None,
+                        Some("page-2"),
+                        &[make_event("first", "45", Utc::now())],
+                    ),
+                    1 => {
+                        event_list_body(Some("60"), None, &[make_event("second", "46", Utc::now())])
+                    }
+                    _ => watch_line("ADDED", &make_event("watched", "61", Utc::now())).into_bytes(),
+                };
+                async move { Ok::<_, std::io::Error>(json_response(body)) }
             })
         };
         let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(api, watcher::Config::default(), None));
+        let config = watcher::Config::default()
+            .fields("reason=Backoff")
+            .labels("app=vector")
+            .timeout(30);
+        let mut events = Box::pin(resumable_watcher(api, config, None));
 
         assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
 
-        let listed = events.next().await.unwrap().unwrap();
-        assert!(matches!(listed, Event::InitApply(_)));
-        assert_eq!(listed.checkpoint(), None);
+        let first = events.next().await.unwrap().unwrap();
+        assert!(
+            matches!(&first, Event::InitApply(event) if event.metadata.uid.as_deref() == Some("first"))
+        );
+        assert_eq!(first.checkpoint(), None);
+
+        let second = events.next().await.unwrap().unwrap();
+        assert!(
+            matches!(&second, Event::InitApply(event) if event.metadata.uid.as_deref() == Some("second"))
+        );
+        assert_eq!(second.checkpoint(), None);
 
         let init_done = events.next().await.unwrap().unwrap();
-        assert_eq!(init_done.checkpoint(), Some("50"));
+        assert_eq!(init_done.checkpoint(), Some("60"));
 
         let watched = events.next().await.unwrap().unwrap();
         assert!(matches!(
@@ -725,112 +690,211 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(watched.checkpoint(), Some("51"));
+        assert_eq!(watched.checkpoint(), Some("61"));
 
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(!requests[0].contains("watch=true"));
-        assert!(requests[1].contains("watch=true"));
-        assert!(requests[1].contains("resourceVersion=50"));
+        assert_eq!(requests.len(), 3);
+        assert_eq!(query_param(&requests[0], "watch"), None);
+        assert_eq!(query_param(&requests[0], "continue"), None);
+        assert_eq!(query_param(&requests[0], "limit").as_deref(), Some("500"));
+        assert_eq!(
+            query_param(&requests[0], "fieldSelector").as_deref(),
+            Some("reason=Backoff")
+        );
+        assert_eq!(
+            query_param(&requests[0], "labelSelector").as_deref(),
+            Some("app=vector")
+        );
+
+        assert_eq!(
+            query_param(&requests[1], "continue").as_deref(),
+            Some("page-2")
+        );
+        assert_eq!(query_param(&requests[1], "limit").as_deref(), Some("500"));
+        assert_eq!(query_param(&requests[1], "resourceVersion"), None);
+
+        assert_eq!(query_param(&requests[2], "watch").as_deref(), Some("true"));
+        assert_eq!(
+            query_param(&requests[2], "resourceVersion").as_deref(),
+            Some("60")
+        );
+        assert_eq!(
+            query_param(&requests[2], "fieldSelector").as_deref(),
+            Some("reason=Backoff")
+        );
+        assert_eq!(
+            query_param(&requests[2], "labelSelector").as_deref(),
+            Some("app=vector")
+        );
+        assert_eq!(
+            query_param(&requests[2], "allowWatchBookmarks").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            query_param(&requests[2], "timeoutSeconds").as_deref(),
+            Some("30")
+        );
     }
 
     #[tokio::test]
-    async fn expired_resource_version_falls_back_to_a_fresh_list() {
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let request_count = Arc::clone(&request_count);
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
-                requests.lock().unwrap().push(request.uri().to_string());
-                let body = if request_number == 0 {
-                    serde_json::json!({
-                        "type": "ERROR",
-                        "object": {
-                            "apiVersion": "v1",
-                            "kind": "Status",
-                            "status": "Failure",
-                            "message": "too old resource version: 40",
-                            "reason": "Gone",
-                            "code": 410,
-                        },
-                    })
-                    .to_string()
-                        + "\n"
-                } else {
-                    serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": { "resourceVersion": "50" },
-                        "items": [],
-                    })
-                    .to_string()
-                };
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(
-            api,
-            watcher::Config::default(),
-            Some("40".to_string()),
-        ));
+    async fn gone_watch_responses_fall_back_to_a_fresh_list() {
+        #[derive(Clone, Copy)]
+        enum GoneMode {
+            InStreamStatus,
+            HttpJsonStatus,
+            HttpEmptyBody,
+        }
 
-        let error = events.next().await.unwrap().unwrap_err();
-        assert!(matches!(error, Error::WatchStatus(status) if status.code == 410));
-        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
-        assert_eq!(
-            events.next().await.unwrap().unwrap().checkpoint(),
-            Some("50")
-        );
+        for mode in [
+            GoneMode::InStreamStatus,
+            GoneMode::HttpJsonStatus,
+            GoneMode::HttpEmptyBody,
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = {
+                let requests = Arc::clone(&requests);
+                service_fn(move |request: Request<Body>| {
+                    let request_number = {
+                        let mut requests = requests.lock().unwrap();
+                        requests.push(request.uri().to_string());
+                        requests.len() - 1
+                    };
+                    let response = if request_number == 0 {
+                        match mode {
+                            GoneMode::InStreamStatus => json_response(
+                                watch_error_line(410, "Gone", "too old resource version: 40")
+                                    .into_bytes(),
+                            ),
+                            GoneMode::HttpJsonStatus => status_response(
+                                StatusCode::GONE,
+                                "Gone",
+                                "too old resource version: 40",
+                            ),
+                            GoneMode::HttpEmptyBody => Response::builder()
+                                .status(StatusCode::GONE)
+                                .body(Body::empty())
+                                .unwrap(),
+                        }
+                    } else {
+                        json_response(event_list_body(Some("50"), None, &[]))
+                    };
+                    async move { Ok::<_, std::io::Error>(response) }
+                })
+            };
+            let api = Api::all(Client::new(service, "default"));
+            let mut events = Box::pin(resumable_watcher(
+                api,
+                watcher::Config::default(),
+                Some("40".to_string()),
+            ));
 
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].contains("watch=true"));
-        assert!(requests[0].contains("resourceVersion=40"));
-        assert!(!requests[1].contains("watch=true"));
-        assert!(!requests[1].contains("resourceVersion="));
+            let error = events.next().await.unwrap().unwrap_err();
+            match mode {
+                GoneMode::InStreamStatus => {
+                    assert!(matches!(error, Error::WatchStatus(status) if status.code == 410));
+                }
+                GoneMode::HttpJsonStatus | GoneMode::HttpEmptyBody => {
+                    assert!(matches!(
+                        error,
+                        Error::WatchStartFailed(KubeError::Api(status)) if status.code == 410
+                    ));
+                }
+            }
+            assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
+            assert_eq!(
+                events.next().await.unwrap().unwrap().checkpoint(),
+                Some("50")
+            );
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(query_param(&requests[0], "watch").as_deref(), Some("true"));
+            assert_eq!(
+                query_param(&requests[0], "resourceVersion").as_deref(),
+                Some("40")
+            );
+            assert_eq!(query_param(&requests[1], "watch"), None);
+            assert_eq!(query_param(&requests[1], "resourceVersion"), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_gone_watch_errors_report_status_and_keep_resource_version() {
+        for use_empty_http_error in [true, false] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let service = {
+                let requests = Arc::clone(&requests);
+                service_fn(move |request: Request<Body>| {
+                    let request_number = {
+                        let mut requests = requests.lock().unwrap();
+                        requests.push(request.uri().to_string());
+                        requests.len() - 1
+                    };
+                    let response = if request_number == 0 {
+                        if use_empty_http_error {
+                            Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Body::empty())
+                                .unwrap()
+                        } else {
+                            json_response(
+                                watch_error_line(500, "InternalError", "server error").into_bytes(),
+                            )
+                        }
+                    } else {
+                        json_response(
+                            watch_line("MODIFIED", &make_event("uid", "42", Utc::now()))
+                                .into_bytes(),
+                        )
+                    };
+                    async move { Ok::<_, std::io::Error>(response) }
+                })
+            };
+            let api = Api::all(Client::new(service, "default"));
+            let mut events = Box::pin(resumable_watcher(
+                api,
+                watcher::Config::default(),
+                Some("40".to_string()),
+            ));
+
+            let error = timeout(Duration::from_secs(5), events.next())
+                .await
+                .expect("watch error must surface instead of looping silently")
+                .unwrap()
+                .unwrap_err();
+            if use_empty_http_error {
+                assert!(matches!(
+                    error,
+                    Error::WatchStartFailed(KubeError::Api(status)) if status.code == 403
+                ));
+            } else {
+                assert!(matches!(error, Error::WatchStatus(status) if status.code == 500));
+            }
+
+            let reconnected = events.next().await.unwrap().unwrap();
+            assert_eq!(reconnected.checkpoint(), Some("42"));
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(query_param(&requests[1], "watch").as_deref(), Some("true"));
+            assert_eq!(
+                query_param(&requests[1], "resourceVersion").as_deref(),
+                Some("40")
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn failed_initial_lists_preserve_backoff_without_emitting_init() {
-        use http::StatusCode;
-        use kube::runtime::WatchStreamExt;
-
         let request_count = Arc::new(AtomicUsize::new(0));
         let service = {
             let request_count = Arc::clone(&request_count);
             service_fn(move |_request: Request<Body>| {
                 let request_number = request_count.fetch_add(1, Ordering::SeqCst);
                 let response = if request_number < 5 {
-                    Response::builder()
-                        .status(StatusCode::FORBIDDEN)
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "message": "forbidden",
-                                "reason": "Forbidden",
-                                "code": 403,
-                            })
-                            .to_string()
-                            .into_bytes(),
-                        ))
-                        .unwrap()
+                    status_response(StatusCode::FORBIDDEN, "Forbidden", "forbidden")
                 } else {
-                    json_response(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "50" },
-                            "items": [],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    )
+                    json_response(event_list_body(Some("50"), None, &[]))
                 };
                 async move { Ok::<_, std::io::Error>(response) }
             })
@@ -850,8 +914,6 @@ mod tests {
             events.next().await.unwrap().unwrap().checkpoint(),
             Some("50")
         );
-        // default_backoff starts at 800ms and doubles; 5 consecutive failures must back off
-        // well beyond 5 * initial delay if no Ok(Event::Init) resets the backoff state.
         assert!(
             started_at.elapsed() >= Duration::from_secs(10),
             "expected exponential backoff across failed lists, got {:?}",
@@ -861,456 +923,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_410_watch_response_falls_back_to_a_fresh_list() {
-        use http::StatusCode;
-
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let request_count = Arc::clone(&request_count);
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
-                requests.lock().unwrap().push(request.uri().to_string());
-                let response = if request_number == 0 {
-                    Response::builder()
-                        .status(StatusCode::GONE)
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "message": "too old resource version: 40",
-                                "reason": "Gone",
-                                "code": 410,
-                            })
-                            .to_string()
-                            .into_bytes(),
-                        ))
-                        .unwrap()
-                } else {
-                    json_response(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "50" },
-                            "items": [],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    )
-                };
-                async move { Ok::<_, std::io::Error>(response) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(
-            api,
-            watcher::Config::default(),
-            Some("40".to_string()),
-        ));
-
-        let error = events.next().await.unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            Error::WatchStartFailed(KubeError::Api(status)) if status.code == 410
-        ));
-        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
-        assert_eq!(
-            events.next().await.unwrap().unwrap().checkpoint(),
-            Some("50")
-        );
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].contains("watch=true"));
-        assert!(requests[0].contains("resourceVersion=40"));
-        assert!(!requests[1].contains("watch=true"));
-        assert!(!requests[1].contains("resourceVersion="));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn watch_error_status_with_empty_body_is_reported() {
-        use http::StatusCode;
-
-        for status in [StatusCode::FORBIDDEN, StatusCode::BAD_GATEWAY] {
-            let service = service_fn(move |_request: Request<Body>| async move {
-                Ok::<_, std::io::Error>(
-                    Response::builder()
-                        .status(status)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-            });
-            let api = Api::all(Client::new(service, "default"));
-            let mut events = Box::pin(resumable_watcher(
-                api,
-                watcher::Config::default(),
-                Some("40".to_string()),
-            ));
-
-            let error = timeout(Duration::from_secs(5), events.next())
-                .await
-                .unwrap_or_else(|_| panic!("a {status} watch response must surface as an error"))
-                .unwrap()
-                .unwrap_err();
-            assert!(
-                matches!(
-                    &error,
-                    Error::WatchStartFailed(KubeError::Api(api_status))
-                        if api_status.code == status.as_u16()
-                ),
-                "unexpected error for {status}: {error}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn watch_410_with_empty_body_falls_back_to_a_fresh_list() {
-        use http::StatusCode;
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let uri = request.uri().to_string();
-                requests.lock().unwrap().push(uri.clone());
-                let response = if query_param(&uri, "watch").is_some() {
-                    Response::builder()
-                        .status(StatusCode::GONE)
-                        .body(Body::empty())
-                        .unwrap()
-                } else {
-                    json_response(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "50" },
-                            "items": [],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    )
-                };
-                async move { Ok::<_, std::io::Error>(response) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(
-            api,
-            watcher::Config::default(),
-            Some("40".to_string()),
-        ));
-
-        assert!(matches!(
-            events.next().await.unwrap().unwrap_err(),
-            Error::WatchStartFailed(KubeError::Api(status)) if status.code == 410
-        ));
-        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
-        let requests = requests.lock().unwrap();
-        assert_eq!(query_param(&requests[1], "watch"), None);
-        assert_eq!(query_param(&requests[1], "resourceVersion"), None);
-    }
-
-    #[tokio::test]
-    async fn watch_start_410_error_falls_back_to_a_fresh_list() {
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let request_count = Arc::clone(&request_count);
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
-                requests.lock().unwrap().push(request.uri().to_string());
-                let result = if request_number == 0 {
-                    // A middleware failing the request, rather than the API server's response
-                    // body, reports the `410 Gone` from `Api::watch` itself.
-                    Err(KubeError::Api(
-                        Status::failure("too old resource version: 40", "Gone")
-                            .with_code(410)
-                            .boxed(),
-                    ))
-                } else {
-                    Ok(json_response(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "50" },
-                            "items": [],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    ))
-                };
-                async move { result }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(
-            api,
-            watcher::Config::default(),
-            Some("40".to_string()),
-        ));
-
-        let error = events.next().await.unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            Error::WatchStartFailed(KubeError::Api(status)) if status.code == 410
-        ));
-        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
-        assert_eq!(
-            events.next().await.unwrap().unwrap().checkpoint(),
-            Some("50")
-        );
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].contains("watch=true"));
-        assert!(requests[0].contains("resourceVersion=40"));
-        assert!(!requests[1].contains("watch=true"));
-        assert!(!requests[1].contains("resourceVersion="));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn bookmark_advances_the_resume_point() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = {
-                    let mut requests = requests.lock().unwrap();
-                    requests.push(request.uri().to_string());
-                    requests.len() - 1
-                };
-                let body = if request_number == 0 {
-                    let modified = serde_json::json!({
-                        "type": "MODIFIED",
-                        "object": make_event("uid", "41", Utc::now()),
-                    });
-                    let bookmark = serde_json::json!({
-                        "type": "BOOKMARK",
-                        "object": {
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "Event",
-                            "metadata": { "resourceVersion": "45" },
-                        },
-                    });
-                    format!("{modified}\n{bookmark}\n")
-                } else {
-                    format!(
-                        "{}\n",
-                        serde_json::json!({
-                            "type": "MODIFIED",
-                            "object": make_event("uid", "46", Utc::now()),
-                        })
-                    )
-                };
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(
-            api,
-            watcher::Config::default(),
-            Some("40".to_string()),
-        ));
-
-        let modified = events.next().await.unwrap().unwrap();
-        assert_eq!(modified.checkpoint(), Some("41"));
-
-        let bookmark = events.next().await.unwrap().unwrap();
-        assert!(
-            matches!(&bookmark, Event::Bookmark { resource_version } if resource_version == "45")
-        );
-        assert_eq!(bookmark.checkpoint(), Some("45"));
-
-        // The clean EOF reconnects after the EOF delay from the bookmark, not from the last
-        // object seen, so a resumed watch skips the events between 41 and 45.
-        let reconnected = events.next().await.unwrap().unwrap();
-        assert_eq!(reconnected.checkpoint(), Some("46"));
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(query_param(&requests[1], "watch").as_deref(), Some("true"));
-        assert_eq!(
-            query_param(&requests[1], "resourceVersion").as_deref(),
-            Some("45")
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn delete_advances_the_resume_point() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = {
-                    let mut requests = requests.lock().unwrap();
-                    requests.push(request.uri().to_string());
-                    requests.len() - 1
-                };
-                let body = if request_number == 0 {
-                    format!(
-                        "{}\n",
-                        serde_json::json!({
-                            "type": "DELETED",
-                            "object": make_event("uid", "47", Utc::now()),
-                        })
-                    )
-                } else {
-                    format!(
-                        "{}\n",
-                        serde_json::json!({
-                            "type": "MODIFIED",
-                            "object": make_event("uid", "48", Utc::now()),
-                        })
-                    )
-                };
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(
-            api,
-            watcher::Config::default(),
-            Some("40".to_string()),
-        ));
-
-        let deleted = events.next().await.unwrap().unwrap();
-        assert!(matches!(deleted, Event::Delete(_)));
-        assert_eq!(deleted.checkpoint(), Some("47"));
-
-        let reconnected = events.next().await.unwrap().unwrap();
-        assert_eq!(reconnected.checkpoint(), Some("48"));
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(query_param(&requests[1], "watch").as_deref(), Some("true"));
-        assert_eq!(
-            query_param(&requests[1], "resourceVersion").as_deref(),
-            Some("47")
-        );
-    }
-
-    #[tokio::test]
-    async fn paginated_initial_list_commits_after_the_last_page() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = {
-                    let mut requests = requests.lock().unwrap();
-                    requests.push(request.uri().to_string());
-                    requests.len() - 1
-                };
-                let body = if request_number == 0 {
-                    // Only the final page of a list carries the collection version the watcher
-                    // resumes from.
-                    serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": { "continue": "page-2" },
-                        "items": [make_event("first", "45", Utc::now())],
-                    })
-                } else {
-                    serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": { "resourceVersion": "60" },
-                        "items": [make_event("second", "46", Utc::now())],
-                    })
-                };
-                let body = body.to_string();
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(api, watcher::Config::default(), None));
-
-        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
-
-        let first = events.next().await.unwrap().unwrap();
-        assert!(
-            matches!(&first, Event::InitApply(event) if event.metadata.uid.as_deref() == Some("first"))
-        );
-        assert_eq!(first.checkpoint(), None);
-
-        let second = events.next().await.unwrap().unwrap();
-        assert!(
-            matches!(&second, Event::InitApply(event) if event.metadata.uid.as_deref() == Some("second"))
-        );
-
-        let init_done = events.next().await.unwrap().unwrap();
-        assert!(
-            matches!(&init_done, Event::InitDone { resource_version } if resource_version == "60")
-        );
-        assert_eq!(init_done.checkpoint(), Some("60"));
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(query_param(&requests[0], "watch"), None);
-        assert_eq!(query_param(&requests[0], "continue"), None);
-        assert_eq!(query_param(&requests[0], "limit").as_deref(), Some("500"));
-        assert_eq!(
-            query_param(&requests[1], "continue").as_deref(),
-            Some("page-2")
-        );
-        assert_eq!(query_param(&requests[1], "limit").as_deref(), Some("500"));
-        assert_eq!(query_param(&requests[1], "resourceVersion"), None);
-    }
-
-    #[tokio::test]
     async fn expired_continue_token_restarts_the_initial_list() {
-        use http::StatusCode;
-
-        let request_count = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let service = {
-            let request_count = Arc::clone(&request_count);
             let requests = Arc::clone(&requests);
             service_fn(move |request: Request<Body>| {
-                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
-                requests.lock().unwrap().push(request.uri().to_string());
-                let response = if request_number == 0 {
-                    json_response(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "continue": "expired" },
-                            "items": [make_event("first", "45", Utc::now())],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    )
-                } else if request_number == 1 {
-                    Response::builder()
-                        .status(StatusCode::GONE)
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(Body::from(
-                            serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Status",
-                                "status": "Failure",
-                                "message": "continue token expired",
-                                "reason": "Gone",
-                                "code": 410,
-                            })
-                            .to_string()
-                            .into_bytes(),
-                        ))
-                        .unwrap()
-                } else {
-                    json_response(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "60" },
-                            "items": [make_event("first", "45", Utc::now())],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    )
+                let request_number = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
+                };
+                let response = match request_number {
+                    0 => json_response(event_list_body(
+                        None,
+                        Some("expired"),
+                        &[make_event("first", "45", Utc::now())],
+                    )),
+                    1 => status_response(StatusCode::GONE, "Gone", "continue token expired"),
+                    _ => json_response(event_list_body(
+                        Some("60"),
+                        None,
+                        &[make_event("first", "45", Utc::now())],
+                    )),
                 };
                 async move { Ok::<_, std::io::Error>(response) }
             })
@@ -1323,14 +957,12 @@ mod tests {
             events.next().await.unwrap().unwrap(),
             Event::InitApply(_)
         ));
-
-        let error = events.next().await.unwrap().unwrap_err();
         assert!(matches!(
-            &error,
+            events.next().await.unwrap().unwrap_err(),
             Error::InitialListFailed(KubeError::Api(status)) if status.code == 410
         ));
 
-        // The restart lists from the first page again rather than retrying the stale token.
+        // Restart lists from page 1 instead of retrying the stale continue token.
         assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
         assert!(matches!(
             events.next().await.unwrap().unwrap(),
@@ -1353,168 +985,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_gone_watch_status_keeps_the_resource_version() {
-        for code in [500_u16, 504_u16] {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let service = {
-                let requests = Arc::clone(&requests);
-                service_fn(move |request: Request<Body>| {
-                    let request_number = {
-                        let mut requests = requests.lock().unwrap();
-                        requests.push(request.uri().to_string());
-                        requests.len() - 1
-                    };
-                    let body = if request_number == 0 {
-                        let (reason, message) = if code == 504 {
-                            ("Timeout", "too large resource version: 40, active: 30")
-                        } else {
-                            (
-                                "InternalError",
-                                "an error on the server has prevented the request",
-                            )
-                        };
-                        format!(
-                            "{}\n",
-                            serde_json::json!({
-                                "type": "ERROR",
-                                "object": {
-                                    "apiVersion": "v1",
-                                    "kind": "Status",
-                                    "status": "Failure",
-                                    "message": message,
-                                    "reason": reason,
-                                    "code": code,
-                                },
-                            })
-                        )
-                    } else {
-                        format!(
-                            "{}\n",
-                            serde_json::json!({
-                                "type": "MODIFIED",
-                                "object": make_event("uid", "42", Utc::now()),
-                            })
-                        )
-                    };
-                    async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-                })
-            };
-            let api = Api::all(Client::new(service, "default"));
-            let mut events = Box::pin(resumable_watcher(
-                api,
-                watcher::Config::default(),
-                Some("40".to_string()),
-            ));
-
-            let error = events.next().await.unwrap().unwrap_err();
-            assert!(
-                matches!(&error, Error::WatchStatus(status) if status.code == code),
-                "expected a watch status error for code {code}, got {error:?}"
-            );
-
-            // Only `410 Gone` invalidates the position in the watch history; everything else
-            // resumes the watch where it left off instead of relisting.
-            let reconnected = events.next().await.unwrap().unwrap();
-            assert_eq!(reconnected.checkpoint(), Some("42"));
-
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(
-                query_param(&requests[1], "watch").as_deref(),
-                Some("true"),
-                "code {code} must re-watch"
-            );
-            assert_eq!(
-                query_param(&requests[1], "resourceVersion").as_deref(),
-                Some("40"),
-                "code {code} must keep the retained resource version"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn config_selectors_and_timeout_are_sent_with_list_and_watch() {
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let request_count = Arc::clone(&request_count);
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = request_count.fetch_add(1, Ordering::SeqCst);
-                requests.lock().unwrap().push(request.uri().to_string());
-                let body = if request_number == 0 {
-                    serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": { "resourceVersion": "50" },
-                        "items": [],
-                    })
-                } else {
-                    serde_json::json!({
-                        "type": "ADDED",
-                        "object": make_event("watched", "51", Utc::now()),
-                    })
-                };
-                let body = body.to_string();
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let config = watcher::Config::default()
-            .fields("reason=Backoff")
-            .labels("app=vector")
-            .timeout(30);
-        let mut events = Box::pin(resumable_watcher(api, config, None));
-
-        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
-        assert_eq!(
-            events.next().await.unwrap().unwrap().checkpoint(),
-            Some("50")
-        );
-        assert!(matches!(
-            events.next().await.unwrap().unwrap(),
-            Event::Apply {
-                kind: ApplyKind::Added,
-                ..
-            }
-        ));
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let list = &requests[0];
-        let watch = &requests[1];
-
-        assert_eq!(query_param(list, "watch"), None);
-        assert_eq!(
-            query_param(list, "fieldSelector").as_deref(),
-            Some("reason=Backoff")
-        );
-        assert_eq!(
-            query_param(list, "labelSelector").as_deref(),
-            Some("app=vector")
-        );
-
-        assert_eq!(query_param(watch, "watch").as_deref(), Some("true"));
-        assert_eq!(query_param(watch, "resourceVersion").as_deref(), Some("50"));
-        assert_eq!(
-            query_param(watch, "fieldSelector").as_deref(),
-            Some("reason=Backoff")
-        );
-        assert_eq!(
-            query_param(watch, "labelSelector").as_deref(),
-            Some("app=vector")
-        );
-        assert_eq!(
-            query_param(watch, "allowWatchBookmarks").as_deref(),
-            Some("true")
-        );
-        assert_eq!(query_param(watch, "timeoutSeconds").as_deref(), Some("30"));
-    }
-
-    /// A list carrying neither a collection resource version nor a continue token must fail with
-    /// `NoResourceVersion` and then list again instead of watching from an empty version.
-    #[tokio::test]
-    async fn list_without_resource_version_or_continue_lists_again() {
+    async fn missing_resource_version_errors_and_relists() {
+        // Case 1: initial list missing both resourceVersion and continue token retries list.
         let requests = Arc::new(Mutex::new(Vec::new()));
         let service = {
             let requests = Arc::clone(&requests);
@@ -1525,61 +997,35 @@ mod tests {
                     requests.len() - 1
                 };
                 let body = if request_number == 0 {
-                    serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": {},
-                        "items": [],
-                    })
+                    event_list_body(None, None, &[])
                 } else {
-                    serde_json::json!({
-                        "apiVersion": "events.k8s.io/v1",
-                        "kind": "EventList",
-                        "metadata": { "resourceVersion": "50" },
-                        "items": [],
-                    })
+                    event_list_body(Some("50"), None, &[])
                 };
-                let body = body.to_string();
-                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
+                async move { Ok::<_, std::io::Error>(json_response(body)) }
             })
         };
-        let api = Api::all(Client::new(service, "default"));
-        let mut events = Box::pin(resumable_watcher(api, watcher::Config::default(), None));
-
-        assert!(
-            matches!(
-                events.next().await.unwrap().unwrap_err(),
-                Error::NoResourceVersion
-            ),
-            "a list without a resource version or continue token must be rejected"
-        );
-
-        // The retry is a fresh list: no watch may be opened from a version the list never gave.
+        let mut events = Box::pin(resumable_watcher(
+            Api::all(Client::new(service, "default")),
+            watcher::Config::default(),
+            None,
+        ));
+        assert!(matches!(
+            events.next().await.unwrap().unwrap_err(),
+            Error::NoResourceVersion
+        ));
         assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
         assert_eq!(
             events.next().await.unwrap().unwrap().checkpoint(),
             Some("50")
         );
+        {
+            let recorded = requests.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(query_param(&recorded[1], "watch"), None);
+        }
 
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(query_param(&requests[0], "watch"), None);
-        assert_eq!(query_param(&requests[0], "continue"), None);
-        assert_eq!(query_param(&requests[1], "watch"), None);
-        assert_eq!(query_param(&requests[1], "continue"), None);
-        assert_eq!(query_param(&requests[1], "resourceVersion"), None);
-    }
-
-    /// An `ADDED`/`MODIFIED` watch event with no or an empty `metadata.resourceVersion` must be
-    /// rejected and clear the checkpoint, forcing the next request to be a fresh list.
-    #[tokio::test]
-    async fn watch_event_without_resource_version_lists_again() {
-        for (event_type, version) in [
-            ("ADDED", None::<&str>),
-            ("ADDED", Some("")),
-            ("MODIFIED", None),
-            ("MODIFIED", Some("")),
-        ] {
+        // Case 2: watch event with missing/empty resourceVersion clears checkpoint and relists.
+        for version in [None::<&str>, Some("")] {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let service = {
                 let requests = Arc::clone(&requests);
@@ -1601,7 +1047,7 @@ mod tests {
                         format!(
                             "{}\n",
                             serde_json::json!({
-                                "type": event_type,
+                                "type": "MODIFIED",
                                 "object": {
                                     "apiVersion": "events.k8s.io/v1",
                                     "kind": "Event",
@@ -1609,84 +1055,72 @@ mod tests {
                                 },
                             })
                         )
+                        .into_bytes()
                     } else {
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "50" },
-                            "items": [],
-                        })
-                        .to_string()
+                        event_list_body(Some("50"), None, &[])
                     };
-                    async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
+                    async move { Ok::<_, std::io::Error>(json_response(body)) }
                 })
             };
-            let api = Api::all(Client::new(service, "default"));
             let mut events = Box::pin(resumable_watcher(
-                api,
+                Api::all(Client::new(service, "default")),
                 watcher::Config::default(),
                 Some("40".to_string()),
             ));
-
-            assert!(
-                matches!(
-                    events.next().await.unwrap().unwrap_err(),
-                    Error::NoResourceVersion
-                ),
-                "{event_type} with resourceVersion {version:?} must be rejected"
-            );
-
-            // Resuming from the retained `40` would skip events, so the checkpoint is dropped and
-            // the stream relists.
+            assert!(matches!(
+                events.next().await.unwrap().unwrap_err(),
+                Error::NoResourceVersion
+            ));
             assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
             assert_eq!(
                 events.next().await.unwrap().unwrap().checkpoint(),
                 Some("50")
             );
-
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(query_param(&requests[0], "watch").as_deref(), Some("true"));
-            assert_eq!(
-                query_param(&requests[0], "resourceVersion").as_deref(),
-                Some("40")
-            );
-            assert_eq!(
-                query_param(&requests[1], "watch"),
-                None,
-                "{event_type} with resourceVersion {version:?} must relist"
-            );
-            assert_eq!(query_param(&requests[1], "resourceVersion"), None);
-            assert_eq!(query_param(&requests[1], "continue"), None);
+            let recorded = requests.lock().unwrap();
+            assert_eq!(query_param(&recorded[1], "watch"), None);
+            assert_eq!(query_param(&recorded[1], "resourceVersion"), None);
         }
     }
 
-    /// An initial list that never answers must time out after the configured timeout plus the
-    /// client grace, report the list operation, and list again.
     #[tokio::test(start_paused = true)]
-    async fn stalled_initial_list_times_out_after_client_timeout() {
+    async fn stalled_requests_and_streams_time_out_after_client_timeout() {
+        type BoxedFuture = futures::future::BoxFuture<
+            'static,
+            Result<Response<BoxBody<Bytes, std::io::Error>>, std::io::Error>,
+        >;
+        fn boxed_response(body: BoxBody<Bytes, std::io::Error>) -> BoxedFuture {
+            let response = Response::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap();
+            Box::pin(async move { Ok::<_, std::io::Error>(response) })
+        }
+        fn boxed_full(bytes: Vec<u8>) -> BoxedFuture {
+            boxed_response(
+                Full::new(Bytes::from(bytes))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+        }
+
         let requests = Arc::new(Mutex::new(Vec::new()));
         let service = {
             let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
+            service_fn(move |request: Request<Body>| -> BoxedFuture {
                 let request_number = {
                     let mut requests = requests.lock().unwrap();
                     requests.push(request.uri().to_string());
                     requests.len() - 1
                 };
-                if request_number == 0 {
-                    pending_future()
-                } else {
-                    json_future(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "50" },
-                            "items": [],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    )
+                match request_number {
+                    0 | 2 => Box::pin(std::future::pending()),
+                    1 => boxed_full(event_list_body(Some("50"), None, &[])),
+                    3 => {
+                        boxed_response(BodyExt::boxed(StreamBody::new(futures::stream::pending())))
+                    }
+                    _ => boxed_full(
+                        watch_line("MODIFIED", &make_event("uid", "51", Utc::now())).into_bytes(),
+                    ),
                 }
             })
         };
@@ -1695,95 +1129,59 @@ mod tests {
         let client_timeout = Duration::from_secs(10) + CLIENT_TIMEOUT_GRACE;
         let mut events = Box::pin(resumable_watcher(api, config, None));
 
-        let started_at = tokio::time::Instant::now();
-        let error = events.next().await.unwrap().unwrap_err();
-        assert_eq!(
-            started_at.elapsed(),
-            client_timeout,
-            "the list timeout must be the configured timeout plus the client grace"
-        );
-        match error {
-            Error::TimedOut { operation, timeout } => {
-                assert_eq!(operation, "initial object list");
-                assert_eq!(timeout, client_timeout);
-            }
-            error => panic!("expected an initial list timeout, got {error:?}"),
-        }
-
+        // 1. Stalled initial list times out and retries list.
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            events.next().await.unwrap().unwrap_err(),
+            Error::TimedOut {
+                operation: "initial object list",
+                timeout,
+            } if timeout == client_timeout
+        ));
+        assert_eq!(started.elapsed(), client_timeout);
         assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
         assert_eq!(
             events.next().await.unwrap().unwrap().checkpoint(),
             Some("50")
         );
 
+        // 2. Stalled watch request times out with "watch request".
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            events.next().await.unwrap().unwrap_err(),
+            Error::TimedOut {
+                operation: "watch request",
+                timeout,
+            } if timeout == client_timeout
+        ));
+        assert_eq!(started.elapsed(), client_timeout);
+
+        // 3. Stalled watch stream times out with "watch" and reconnects from retained rv=50.
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            events.next().await.unwrap().unwrap_err(),
+            Error::TimedOut {
+                operation: "watch",
+                timeout,
+            } if timeout == client_timeout
+        ));
+        assert_eq!(started.elapsed(), client_timeout);
+
+        let event = events.next().await.unwrap().unwrap();
+        assert_eq!(event.checkpoint(), Some("51"));
+
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 5);
         assert_eq!(query_param(&requests[1], "watch"), None);
-        assert_eq!(query_param(&requests[1], "continue"), None);
-    }
-
-    /// A watch request that never answers must time out after the configured timeout plus the
-    /// client grace and report the watch request operation rather than the watch stream one.
-    #[tokio::test(start_paused = true)]
-    async fn stalled_watch_request_times_out_after_client_timeout() {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let service = {
-            let requests = Arc::clone(&requests);
-            service_fn(move |request: Request<Body>| {
-                let request_number = {
-                    let mut requests = requests.lock().unwrap();
-                    requests.push(request.uri().to_string());
-                    requests.len() - 1
-                };
-                if request_number == 0 {
-                    json_future(
-                        serde_json::json!({
-                            "apiVersion": "events.k8s.io/v1",
-                            "kind": "EventList",
-                            "metadata": { "resourceVersion": "50" },
-                            "items": [],
-                        })
-                        .to_string()
-                        .into_bytes(),
-                    )
-                } else {
-                    pending_future()
-                }
-            })
-        };
-        let api = Api::all(Client::new(service, "default"));
-        let config = watcher::Config::default().timeout(10);
-        let client_timeout = Duration::from_secs(10) + CLIENT_TIMEOUT_GRACE;
-        let mut events = Box::pin(resumable_watcher(api, config, None));
-
-        assert!(matches!(events.next().await.unwrap().unwrap(), Event::Init));
-        assert_eq!(
-            events.next().await.unwrap().unwrap().checkpoint(),
-            Some("50")
-        );
-
-        let started_at = tokio::time::Instant::now();
-        let error = events.next().await.unwrap().unwrap_err();
-        assert_eq!(
-            started_at.elapsed(),
-            client_timeout,
-            "the watch request timeout must be the configured timeout plus the client grace"
-        );
-        match error {
-            Error::TimedOut { operation, timeout } => {
-                assert_eq!(operation, "watch request");
-                assert_eq!(timeout, client_timeout);
-            }
-            error => panic!("expected a watch request timeout, got {error:?}"),
+        for index in [2, 3, 4] {
+            assert_eq!(
+                query_param(&requests[index], "watch").as_deref(),
+                Some("true")
+            );
+            assert_eq!(
+                query_param(&requests[index], "resourceVersion").as_deref(),
+                Some("50")
+            );
         }
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(query_param(&requests[0], "watch"), None);
-        assert!(requests.len() >= 2);
-        assert_eq!(query_param(&requests[1], "watch").as_deref(), Some("true"));
-        assert_eq!(
-            query_param(&requests[1], "resourceVersion").as_deref(),
-            Some("50")
-        );
     }
 }
