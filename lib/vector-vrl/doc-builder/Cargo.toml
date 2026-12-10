@@ -13,5 +13,5 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
-vector-vrl-functions = { path = "../functions", features = ["dnstap", "vrl-metrics"] }
+vector-vrl-functions = { path = "../functions", features = ["dnstap", "vrl-metrics", "vrl-target"] }
 vrl = { workspace = true, features = ["docs"] }

@@ -6,11 +6,14 @@
 //! - Vector-specific functions (`vector_vrl::secret_functions`)
 //! - Enrichment table functions (`enrichment::vrl_functions`)
 //! - DNS tap parsing functions (optional, with `dnstap` feature)
+//! - `event_type` (optional, with `vrl-target` feature)
 
 #![deny(warnings)]
 
 use vrl::{compiler::Function, path::OwnedTargetPath};
 
+#[cfg(feature = "vrl-target")]
+pub mod event_type;
 pub mod get_secret;
 pub mod remove_secret;
 pub mod set_secret;
@@ -61,6 +64,11 @@ fn iter_all_without_vrl_stdlib() -> impl Iterator<Item = Box<dyn Function>> {
 
     #[cfg(feature = "vrl-metrics")]
     let functions = functions.chain(vector_vrl_metrics::all());
+
+    #[cfg(feature = "vrl-target")]
+    let functions = functions.chain(std::iter::once(
+        Box::new(event_type::EventType) as Box<dyn Function>
+    ));
 
     functions
 }

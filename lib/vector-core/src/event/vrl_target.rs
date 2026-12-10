@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     borrow::Cow,
     collections::BTreeMap,
     convert::TryFrom,
@@ -636,6 +637,10 @@ impl Target for VrlTarget {
                 .value_mut()
                 .remove(&target_path.path, compact)),
         }
+    }
+
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
     }
 }
 
