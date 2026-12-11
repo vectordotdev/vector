@@ -96,7 +96,6 @@ pub mod serde;
 #[cfg(windows)]
 pub mod service;
 pub mod signal;
-pub(crate) mod sink_ext;
 pub mod sinks;
 pub mod sources;
 #[cfg(feature = "api-client")]

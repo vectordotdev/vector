@@ -664,7 +664,9 @@ where
                     return;
                 }
 
-                if !self.reroute_dropped {
+                // Only skip the log and the counters when the event actually goes to `dropped`,
+                // not whenever `reroute_dropped` is set.
+                if !(drop && self.reroute_dropped) {
                     if reason == "abort" {
                         emit(RemapMappingAbort {
                             event_dropped: drop,
@@ -937,20 +939,22 @@ mod tests {
         }
     }
 
+    /// Sums the counters with this name across all tag sets.
+    fn counter_total(metrics: &[Metric], name: &str) -> f64 {
+        metrics
+            .iter()
+            .filter(|metric| metric.name() == name)
+            .map(|metric| match metric.value() {
+                MetricValue::Counter { value } => *value,
+                value => panic!("{name} is not a counter: {value:?}"),
+            })
+            .sum()
+    }
+
     #[test]
     fn missing_original_event_is_dropped() {
         vector_lib::metrics::init_test();
         let controller = Controller::get().expect("no controller");
-        let counter = |metrics: &[Metric], name: &str| -> f64 {
-            metrics
-                .iter()
-                .filter(|metric| metric.name() == name)
-                .map(|metric| match metric.value() {
-                    MetricValue::Counter { value } => *value,
-                    value => panic!("{name} is not a counter: {value:?}"),
-                })
-                .sum()
-        };
 
         // Forward to the default output, then to `dropped`.
         for (drop_on_error, reroute_dropped) in [(false, false), (true, true)] {
@@ -974,13 +978,16 @@ mod tests {
             );
 
             let metrics = controller.capture_metrics();
-            assert_eq!(counter(&metrics, "component_errors_total"), 1.0);
+            assert_eq!(counter_total(&metrics, "component_errors_total"), 1.0);
             let discarded = metrics
                 .iter()
                 .find(|metric| metric.name() == "component_discarded_events_total")
                 .expect("dropped event is counted");
             assert_eq!(discarded.tag_value("intentional").as_deref(), Some("false"));
-            assert_eq!(counter(&metrics, "component_discarded_events_total"), 1.0);
+            assert_eq!(
+                counter_total(&metrics, "component_discarded_events_total"),
+                1.0
+            );
 
             let output = collect_outputs(
                 &transform,
@@ -2744,5 +2751,57 @@ mod tests {
     #[test]
     fn do_not_emit_metrics_when_errored() {
         assert_no_metrics("parse_key_value!(.message)".to_string());
+    }
+
+    #[test]
+    fn errors_are_reported_unless_rerouted() {
+        vector_lib::metrics::init_test();
+        let controller = Controller::get().expect("no controller");
+
+        // (drop_on_error, reroute_dropped, events on the default output, events on `dropped`,
+        // errors counted, events counted as discarded)
+        let cases = [
+            (false, false, 1, 0, 1.0, 0.0),
+            (false, true, 1, 0, 1.0, 0.0),
+            (true, false, 0, 0, 1.0, 1.0),
+            (true, true, 0, 1, 0.0, 0.0),
+        ];
+        for (drop_on_error, reroute_dropped, primary, dropped, errors, discarded) in cases {
+            controller.reset();
+            let transform = remap(RemapConfig {
+                source: Some("parse_json!(.message)".to_owned()),
+                drop_on_error,
+                reroute_dropped,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut state = transform.new_state();
+
+            let output = collect_outputs(
+                &transform,
+                &mut state,
+                Event::from(LogEvent::from("not json")),
+            );
+            let case =
+                format!("drop_on_error: {drop_on_error}, reroute_dropped: {reroute_dropped}");
+            assert_eq!(output.primary.len(), primary, "{case}");
+            assert_eq!(
+                output.named.get(DROPPED).map_or(0, OutputBuffer::len),
+                dropped,
+                "{case}"
+            );
+
+            let metrics = controller.capture_metrics();
+            assert_eq!(
+                counter_total(&metrics, "component_errors_total"),
+                errors,
+                "{case}"
+            );
+            assert_eq!(
+                counter_total(&metrics, "component_discarded_events_total"),
+                discarded,
+                "{case}"
+            );
+        }
     }
 }
