@@ -1,10 +1,20 @@
 name: "Pull Request Labeler"
+
+# Path-based labels for pull requests, configured in .github/labeler.yml.
+#
+# Replaces actions/labeler with `sync-labels: true`. Instead of replacing the PR's full label set
+# with setLabels (which drops labels added concurrently by others, actions/labeler#763), this
+# workflow only touches labels declared in .github/labeler.yml: removing stale matches by name with
+# REST removeLabel (ignoring 404) and adding missing matches with one REST addLabels call.
 on:
   pull_request_target:
 
+# Shared with the docs-review workflows that add and remove labels, so their label changes never
+# overlap with this one. `queue: max` keeps all pending runs instead of cancelling the waiting one.
 concurrency:
   group: pr-labels-${{ github.event.pull_request.number }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -17,7 +27,21 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+      # pull_request_target checks out the base branch, never the PR head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repo-token: "${{ secrets.GITHUB_TOKEN }}"
-          sync-labels: true
+          sparse-checkout: |
+            .github/labeler.yml
+            .github/actions/labeler/sync.js
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Read label config
+        run: yq -o=json '.' .github/labeler.yml > "$RUNNER_TEMP/labeler.json"
+
+      - name: Sync path labels
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { sync } = require('./.github/actions/labeler/sync.js');
+            await sync({ github, context, core });
