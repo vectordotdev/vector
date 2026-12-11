@@ -147,7 +147,7 @@ impl CountBucket {
 
 /// Emit each COUNT series at most once per processing-time second, before size-based batching.
 ///
-/// Each bucket samples UTC while retaining a monotonic timestamp watermark. Source timestamps,
+/// Each bucket samples UTC while retaining a watermark for emitted COUNTs. Source timestamps,
 /// including absent, late, or future timestamps, do not reopen emitted seconds. This is an opt-in
 /// receipt-time policy, not event-time aggregation. The watermark is process-local; forced
 /// termination and backward clock changes spanning restarts need separate durability guarantees.
@@ -159,7 +159,7 @@ pub(super) fn aggregate_counts(
     aggregate_counts_with_clock(input, limits, config, Utc::now)
 }
 
-/// Panics if subsecond nanoseconds exceed one second or elapsed time exceeds Chrono's range.
+/// Panics if subsecond nanoseconds exceed one second or timestamps exceed Chrono's range.
 fn aggregate_counts_with_clock(
     input: impl Stream<Item = Metric> + Send,
     limits: BatcherSettings,
@@ -173,27 +173,28 @@ fn aggregate_counts_with_clock(
     stream! {
         pin_mut!(input);
         let mut bucket = CountBucket { config, ..CountBucket::default() };
+        let mut last_emitted_timestamp = None;
         let mut input_done = false;
         loop {
             tokio::select! {
                 // A continuously ready source must not keep the current second open forever.
                 biased;
                 () = sleep_until(deadline) => {
+                    if !bucket.metrics.is_empty() {
+                        last_emitted_timestamp = Some(timestamp);
+                    }
                     for metric in bucket.drain() {
                         yield metric;
                     }
                     if input_done {
                         break;
                     }
-                    // Downstream backpressure may span several seconds. Close the old bucket once
-                    // and skip empty elapsed windows instead of reopening it or bursting ticks.
-                    let seconds = Instant::now().duration_since(deadline).as_secs() + 1;
-                    timestamp += TimeDelta::seconds(
-                        i64::try_from(seconds).expect("elapsed seconds fit in i64"),
-                    );
                     let now = clock();
                     let wall_timestamp = now - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
-                    timestamp = timestamp.max(wall_timestamp);
+                    // Empty windows need no protection after a clock correction.
+                    timestamp = last_emitted_timestamp.map_or(wall_timestamp, |last| {
+                        wall_timestamp.max(last + TimeDelta::seconds(1))
+                    });
                     deadline = next_second_deadline(now);
                 }
                 metric = input.next(), if !input_done && !bucket.is_full(limits) => {
@@ -720,6 +721,42 @@ mod tests {
         assert_eq!(
             output.next().await.unwrap().timestamp(),
             Some(start() + TimeDelta::seconds(3_601))
+        );
+        assert_eq!(output.next().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_buckets_do_not_pin_counts_to_a_pre_correction_second() {
+        let clock = Arc::new(Mutex::new(start() + TimeDelta::hours(1)));
+        let current = Arc::clone(&clock);
+        let (sender, input) = mpsc::unbounded();
+        let mut output = Box::pin(aggregate_counts_with_clock(
+            input,
+            limits(),
+            CountAggregationConfig::default(),
+            move || *current.lock().unwrap(),
+        ));
+        assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start();
+        advance(Duration::from_secs(5)).await;
+        assert!(output.next().now_or_never().is_none());
+
+        sender.unbounded_send(count(3.0)).unwrap();
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            output.next().await,
+            Some(count(3.0).with_timestamp(Some(start())))
+        );
+
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(1);
+        sender.unbounded_send(count(4.0)).unwrap();
+        drop(sender);
+        assert!(output.next().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            output.next().await,
+            Some(count(4.0).with_timestamp(Some(start() + TimeDelta::seconds(1))))
         );
         assert_eq!(output.next().await, None);
     }
