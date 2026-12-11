@@ -8,6 +8,10 @@ If any contribution requests no indexing, the combined COUNT requests no indexin
 
 Use aggregation only at final Datadog egress.
 
+Within each bucket, mismatched units
+reject the conflicting contribution with an error and dropped-event count; its input
+batch can be rejected. Empty and missing units are equivalent.
+
 Keep COUNTs and RATEs with different encoded intervals separate during counter collapse,
 including when `aggregate_counts` is disabled.
 
