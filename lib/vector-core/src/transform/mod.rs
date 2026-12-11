@@ -256,10 +256,6 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
     ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
         // This is an awful lot of boxes
         let stream = stream.flat_map(into_event_stream).boxed();
-        // The wrapped transform emits single events. Re-batch them so every downstream hop
-        // (fanout, buffer, utilization, metrics) pays its per-array cost once per batch instead
-        // of once per event. `ready_chunks` only takes events that are already available, so
-        // no event waits for a batch to fill.
         Box::new(self.0)
             .transform(stream)
             .ready_chunks(chunk_size_events())
