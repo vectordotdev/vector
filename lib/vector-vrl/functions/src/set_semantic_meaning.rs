@@ -168,7 +168,7 @@ impl Function for SetSemanticMeaning {
             list.insert(meaning, path);
         }
 
-        Ok(SetSemanticMeaningFn.as_expr())
+        Ok(SetSemanticMeaningFn.into())
     }
 }
 
