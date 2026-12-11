@@ -1,12 +1,12 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use futures::FutureExt;
 use snafu::Snafu;
 use vector_lib::sensitive_string::SensitiveString;
 use ydb::{
-    AccessTokenCredentials, AnonymousCredentials, ClientBuilder, Codec,
+    AccessTokenCredentials, AnonymousCredentials, ClientBuilder, Codec, Credentials,
     DescribeTopicOptionsBuilder, FromEnvCredentials, HasGrpcOptions, MetadataUrlCredentials,
-    ServiceAccountCredentials, StaticCredentials,
+    ServiceAccountCredentials, StaticCredentials, TokenInfo, YdbError, YdbResult,
 };
 
 use super::{
@@ -409,7 +409,7 @@ impl ClientFactory {
                 if let Some(ca_file) = ca_file {
                     credentials = credentials.load_certificate(ca_file)?;
                 }
-                builder.with_credentials(credentials)
+                builder.with_credentials(StaticLogin(Arc::new(credentials)))
             }
             YdbAuthConfig::ServiceAccountKey { key_file } => {
                 builder.with_credentials(ServiceAccountCredentials::from_file(key_file)?)
@@ -419,6 +419,25 @@ impl ClientFactory {
         };
 
         Ok(builder)
+    }
+}
+
+// The SDK invokes Credentials on a blocking thread. Its default static login
+// creates an independent runtime there that can outlive a cancelled writer.
+// Run the RPC on the calling client's runtime instead, including on renewal.
+struct StaticLogin(Arc<StaticCredentials>);
+
+impl Credentials for StaticLogin {
+    fn create_token(&self) -> YdbResult<TokenInfo> {
+        let credentials = Arc::clone(&self.0);
+        let runtime = tokio::runtime::Handle::current();
+        let login = runtime.spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), credentials.acquire_token())
+                .await
+                .map_err(|_| YdbError::DeadlineExceeded)?
+        });
+        let token = runtime.block_on(login)??;
+        AccessTokenCredentials::from(token).create_token()
     }
 }
 

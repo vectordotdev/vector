@@ -214,12 +214,14 @@ impl YdbTopicService {
         let factory: ClientFactory = Arc::new(factory);
         let (commands, receiver) = mpsc::unbounded_channel();
         let writer_factory = Arc::clone(&factory);
+        // Reject startup or reload if the writer cannot initialize its I/O driver.
+        let runtime = writer_runtime()?;
         let span = tracing::Span::current();
         std::thread::Builder::new()
             .name("vector-ydb".into())
             .spawn(move || {
                 let _guard = span.enter();
-                run_writer(receiver, &writer_factory, &options);
+                run_writer(runtime, receiver, &writer_factory, &options);
             })?;
         Ok(Self { commands, factory })
     }
@@ -241,26 +243,23 @@ impl YdbTopicService {
     }
 }
 
+fn writer_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 // The SDK spawns a detached reconnect task that can stay inside the
 // StreamWrite handshake after its caller is dropped. Keep all SDK writer
 // tasks on one private runtime. Only final cancellation replaces it, so a
 // stalled handshake cannot outlive the session or accumulate across batches.
 fn run_writer(
+    mut runtime: tokio::runtime::Runtime,
     mut commands: mpsc::UnboundedReceiver<Command>,
     factory: &ClientFactory,
     options: &TopicWriterOptions,
 ) {
     loop {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                error!(message = "Failed to start YDB writer runtime.", %error);
-                return;
-            }
-        };
         let task = WriterTask {
             factory: Arc::clone(factory),
             options: options.clone(),
@@ -275,6 +274,13 @@ fn run_writer(
             }
             return;
         }
+        runtime = match writer_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                error!(message = "Failed to restart YDB writer runtime.", %error);
+                return;
+            }
+        };
     }
 }
 

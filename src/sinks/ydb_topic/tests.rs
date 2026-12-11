@@ -359,3 +359,50 @@ async fn applies_backpressure_before_starting_the_next_timeout() {
         .unwrap();
     writer.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancelled_static_login_closes_the_sdk_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config(&format!(
+        r#"
+        endpoint: "grpc://{}/local"
+        topic: vector
+        encoding:
+          codec: text
+        auth:
+          strategy: static
+          user: test
+          password: test
+        "#,
+        listener.local_addr().unwrap()
+    ));
+    let mut writer = config
+        .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .unwrap();
+
+    // Do not reply to Login. The blocking credential callback must release
+    // the connection on cancellation, including after a runtime restart.
+    for _ in 0..2 {
+        let pending = writer.call(YdbTopicRequest::new(
+            vec![bytes::Bytes::from_static(b"event")],
+            EventFinalizers::default(),
+            RequestMetadata::default(),
+        ));
+        timeout(Duration::from_secs(5), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let (request, _respond) = connection.accept().await.unwrap().unwrap();
+            assert!(request.uri().path().ends_with("/Login"));
+            drop(pending);
+            // A dropped runtime can close the socket with either EOF or RST.
+            match connection.accept().await {
+                None => {}
+                Some(Err(error)) if error.is_io() => {}
+                _ => panic!("expected the login connection to close"),
+            }
+        })
+        .await
+        .expect("cancelled Login stayed open");
+    }
+    writer.shutdown().await;
+}
