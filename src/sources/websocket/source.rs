@@ -19,7 +19,7 @@ use vector_lib::{
     event::{Event, LogEvent},
     internal_event::{CountByteSize, EventsReceived, InternalEventHandle as _},
 };
-use vrl::{core::Value, prelude::VrlValueConvert};
+use vrl::core::Value;
 
 use crate::{
     SourceSender,
@@ -179,7 +179,7 @@ impl WebSocketSource {
 
         let mut persistence_tasks = tokio::task::JoinSet::new();
         let persistence_task_this = Arc::clone(&this);
-        let persistence_task = persistence_tasks.spawn(async move {
+        persistence_tasks.spawn(async move {
             while persist_interval.next().await.is_some() {
                 persistence_task_this.store_last_message_id().await;
             }
@@ -261,7 +261,7 @@ impl WebSocketSource {
             }
         }
 
-        persistence_task.abort();
+        persistence_tasks.abort_all();
         this.store_last_message_id().await;
         Ok(())
     }
