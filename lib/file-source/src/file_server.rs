@@ -303,7 +303,7 @@ where
                 let start = time::Instant::now();
                 let mut bytes_read: usize = 0;
                 while let Ok(RawLineResult {
-                    raw_line: Some(line),
+                    raw_line,
                     discarded_for_size_and_truncated,
                 }) = watcher.read_line().await
                 {
@@ -314,6 +314,10 @@ where
                             buf.len(),
                         );
                     }
+
+                    let Some(line) = raw_line else {
+                        break;
+                    };
 
                     let sz = line.bytes.len();
                     trace!(
