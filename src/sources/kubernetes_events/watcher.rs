@@ -79,6 +79,8 @@ pub(super) enum Error {
     WatchStatus { source: Box<Status> },
     #[snafu(display("watch stream failed: {source}"))]
     WatchFailed { source: KubeError },
+    #[snafu(display("skipped a watch event that could not be decoded: {source}"))]
+    InvalidWatchEvent { source: serde_json::Error },
     #[snafu(display(
         "{operation} received no data from the Kubernetes API for {}s",
         timeout.as_secs()
@@ -158,7 +160,7 @@ pub(super) fn resumable_watcher(
             {
                 Ok(Ok(watch)) => Box::pin(watch),
                 Ok(Err(source)) => {
-                    if is_gone_error(&source) {
+                    if matches!(&source, KubeError::Api(status) if status.code == 410) {
                         resource_version = None;
                     }
                     yield Err(Error::WatchStartFailed { source });
@@ -189,6 +191,10 @@ pub(super) fn resumable_watcher(
 
                 match handle_watch_item(result, &mut resource_version) {
                     Ok(event) => yield Ok(event),
+                    // The line has no usable resource version, and reconnecting from the retained
+                    // one would replay it forever. Skip it and keep reading, like
+                    // `kube::runtime::watcher`; the next event moves the checkpoint past it.
+                    Err(error @ Error::InvalidWatchEvent { .. }) => yield Err(error),
                     Err(error) => {
                         yield Err(error);
                         continue 'restart;
@@ -320,16 +326,9 @@ fn handle_watch_item(
             }
             Err(Error::WatchStatus { source })
         }
-        Err(source) => {
-            if is_gone_error(&source) {
-                *resource_version = None;
-            }
-            Err(Error::WatchFailed { source })
-        }
+        Err(KubeError::SerdeError(source)) => Err(Error::InvalidWatchEvent { source }),
+        Err(source) => Err(Error::WatchFailed { source }),
     }
-}
-fn is_gone_error(error: &KubeError) -> bool {
-    matches!(error, KubeError::Api(status) if status.code == 410)
 }
 
 /// Opens a watch on `resource_url`, failing with [`KubeError::Api`] on an unsuccessful HTTP status.
@@ -337,8 +336,7 @@ fn is_gone_error(error: &KubeError) -> bool {
 /// `Api::watch` streams the response body without checking the status. An error response with a
 /// body still surfaces as an in-stream `Status`, but one with an empty body (for example an
 /// authorization failure or a proxy error) looks exactly like a watch the server closed, so the
-/// watcher would reconnect forever without reporting anything. Otherwise this decodes the stream
-/// like kube-client's `request_events`.
+/// watcher would reconnect forever without reporting anything.
 async fn open_watch(
     client: &Client,
     resource_url: &str,
@@ -383,10 +381,7 @@ async fn open_watch(
                     Ok(event) => Ok(event),
                     // An incomplete final line carries no event.
                     Err(error) if error.is_eof() => continue,
-                    Err(error) => match serde_json::from_str::<Status>(&line) {
-                        Ok(status) => Err(KubeError::Api(status.boxed())),
-                        Err(_) => Err(KubeError::SerdeError(error)),
-                    },
+                    Err(error) => Err(KubeError::SerdeError(error)),
                 },
                 Ok(None) => return None,
                 Err(error)
@@ -588,6 +583,77 @@ mod tests {
                 Some(expected_rv)
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn undecodable_watch_events_are_skipped_without_reconnecting() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let service = {
+            let requests = Arc::clone(&requests);
+            service_fn(move |request: Request<Body>| {
+                let request_number = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
+                };
+                let body = match request_number {
+                    0 => {
+                        // Valid JSON, but not a valid Event.
+                        let invalid_event = format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "type": "MODIFIED",
+                                "object": {
+                                    "apiVersion": "events.k8s.io/v1",
+                                    "kind": "Event",
+                                    "metadata": "not-an-object-meta",
+                                },
+                            })
+                        );
+                        let modified = watch_line("MODIFIED", &make_event("uid", "42", Utc::now()));
+                        // A WatchEvent::Error still restarts the watch from the new checkpoint.
+                        let status = watch_error_line(500, "InternalError", "internal error");
+                        format!("not json\n{invalid_event}{modified}{status}")
+                    }
+                    _ => watch_line("MODIFIED", &make_event("uid", "43", Utc::now())),
+                };
+                async move { Ok::<_, std::io::Error>(json_response(body.into_bytes())) }
+            })
+        };
+        let api = Api::all(Client::new(service, "default"));
+        let mut events = Box::pin(resumable_watcher(
+            api,
+            watcher::Config::default(),
+            Some("40".to_string()),
+        ));
+
+        for _ in 0..2 {
+            assert!(matches!(
+                events.next().await.unwrap(),
+                Err(Error::InvalidWatchEvent { .. })
+            ));
+        }
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("42")
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        assert!(matches!(
+            events.next().await.unwrap(),
+            Err(Error::WatchStatus { source }) if source.code == 500
+        ));
+        assert_eq!(
+            events.next().await.unwrap().unwrap().checkpoint(),
+            Some("43")
+        );
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            query_param(&requests[1], "resourceVersion").as_deref(),
+            Some("42")
+        );
     }
 
     #[tokio::test]
