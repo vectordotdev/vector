@@ -54,7 +54,9 @@ pub(super) struct KubernetesEventsConfig {
     ///
     /// Set to `0` to disable the age filter. Without leader election, every start or reload lists
     /// the retained events again and re-emits every event younger than this age, because there is
-    /// no checkpoint and the deduplication cache starts empty.
+    /// no checkpoint and the deduplication cache starts empty. With leader election, the same happens
+    /// when `namespaces`, `selectors`, `include`, or this option change, because the stored
+    /// checkpoints are discarded.
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Maximum Event Age"))]
     pub(super) max_event_age_seconds: u64,
 
