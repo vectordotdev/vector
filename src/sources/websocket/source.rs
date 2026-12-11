@@ -429,15 +429,17 @@ impl PingManager {
 
 #[cfg(test)]
 mod tests {
+    use http::HeaderValue;
     use std::num::NonZeroU64;
     use vector_lib::codecs::decoding::JsonDeserializerConfig;
 
     use futures::{StreamExt, sink::SinkExt};
     use tokio::{net::TcpListener, time::Duration};
     use tokio_tungstenite::{
-        accept_async,
+        accept_async, accept_hdr_async,
         tungstenite::{
             Message,
+            handshake::server::{Request, Response},
             protocol::frame::{CloseFrame, coding::CloseCode},
         },
     };
@@ -717,5 +719,51 @@ mod tests {
         config.connect_timeout_secs = Duration::from_secs(1);
 
         run_and_assert_source_error(config, Duration::from_secs(5), &SOURCE_TAGS).await;
+    }
+
+    /// Starts a WebSocket server that accepts a single subprotocol, sends a single message and disconnects.
+    async fn start_subprotocol_server(subprotocol: String) -> String {
+        let (_guard, addr) = next_addr();
+        let listener = TcpListener::bind(&addr).await.expect("Failed to bind");
+        let server_addr = format!("ws://{}", listener.local_addr().unwrap());
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let protocol_callback = |_req: &Request, mut res: Response| {
+                res.headers_mut().insert(
+                    http::header::SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_str(&subprotocol).unwrap(),
+                );
+                Ok(res)
+            };
+            let mut websocket = accept_hdr_async(stream, protocol_callback)
+                .await
+                .expect("Failed to accept");
+            websocket
+                .send(Message::text("first message"))
+                .await
+                .unwrap();
+            websocket.close(None).await.unwrap();
+        });
+
+        server_addr
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_source_connects_successfully_with_multiple_protocol_headers() {
+        let server_addr = start_subprotocol_server("wamp".to_string()).await;
+
+        let mut config = make_config(&server_addr);
+        config.common.headers.insert(
+            "Sec-WebSocket-Protocol".to_string(),
+            vec!["soap".to_string(), "wamp".to_string()],
+        );
+
+        let events =
+            run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
+
+        assert!(!events.is_empty(), "No events received from source");
+        let event = events[0].as_log();
+        assert_eq!(event["message"], "first message".into());
     }
 }

@@ -1,0 +1,25 @@
+{
+  "anchor": "is_trace",
+  "name": "is_trace",
+  "category": "Event",
+  "description": "Returns `true` if the input event is a trace.\nIn `vector vrl`, which has no event, it returns `false`.",
+  "arguments": [],
+  "return": {
+    "types": [
+      "boolean"
+    ]
+  },
+  "examples": [
+    {
+      "title": "Set a field only on traces",
+      "source": "if is_trace() {\n    .env = \"prod\"\n}\n",
+      "return": "prod"
+    },
+    {
+      "title": "Return false outside of an event",
+      "source": "is_trace()",
+      "return": false
+    }
+  ],
+  "pure": true
+}

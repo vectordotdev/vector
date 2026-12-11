@@ -54,6 +54,10 @@ impl Function for SetSemanticMeaning {
         Category::Event.as_ref()
     }
 
+    fn warn_on_unused_result(&self) -> bool {
+        false
+    }
+
     fn return_kind(&self) -> u16 {
         kind::NULL
     }
@@ -168,7 +172,7 @@ impl Function for SetSemanticMeaning {
             list.insert(meaning, path);
         }
 
-        Ok(SetSemanticMeaningFn.as_expr())
+        Ok(SetSemanticMeaningFn.into())
     }
 }
 
@@ -182,5 +186,43 @@ impl FunctionExpression for SetSemanticMeaningFn {
 
     fn type_def(&self, _: &TypeState) -> TypeDef {
         TypeDef::null().infallible().impure()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vrl::{
+        compiler::{CompileConfig, compile_with_state},
+        owned_value_path,
+    };
+
+    use super::*;
+
+    #[test]
+    fn standalone_call_registers_meaning_without_unused_result_warning() {
+        let source = indoc! {r#"
+            .foo = 1
+            set_semantic_meaning(.foo, "bar")
+            .foo
+        "#};
+        let mut config = CompileConfig::default();
+        config.set_custom(MeaningList::default());
+        let result = compile_with_state(
+            source,
+            &[Box::new(SetSemanticMeaning)],
+            &TypeState::default(),
+            config,
+        )
+        .unwrap();
+
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(
+            result
+                .config
+                .get_custom::<MeaningList>()
+                .unwrap()
+                .get("bar"),
+            Some(&OwnedTargetPath::event(owned_value_path!("foo"))),
+        );
     }
 }
