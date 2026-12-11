@@ -3,7 +3,6 @@ use vector_lib::internal_event::{emit, register};
 
 use chrono::Utc;
 use futures::StreamExt;
-use listenfd::ListenFd;
 use smallvec::SmallVec;
 use tokio_util::udp::UdpFramed;
 use vector_lib::{
@@ -355,8 +354,7 @@ pub fn udp(
     mut out: SourceSender,
 ) -> super::Source {
     Box::pin(async move {
-        let listenfd = ListenFd::from_env();
-        let socket = try_bind_udp_socket(addr, listenfd).await.map_err(|error| {
+        let socket = try_bind_udp_socket(addr).await.map_err(|error| {
             emit(SocketBindError {
                 mode: SocketMode::Udp,
                 error: &error,
