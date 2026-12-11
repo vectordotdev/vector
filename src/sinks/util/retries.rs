@@ -36,6 +36,11 @@ pub trait RetryLogic: Clone + Send + Sync + 'static {
     /// implementors to specify what kinds of errors can be retried.
     fn is_retriable_error(&self, error: &Self::Error) -> bool;
 
+    /// Minimum wait requested by the downstream service for a retryable error.
+    fn retry_delay(&self, _error: &Self::Error) -> Option<Duration> {
+        None
+    }
+
     /// When the Service call times out, this function allows implementors to
     /// specify if the timeout should be retried.
     fn is_retriable_timeout(&self) -> bool {
@@ -143,9 +148,9 @@ impl<L: RetryLogic> FibonacciRetryPolicy<L> {
         self.current_jitter_duration = Self::add_full_jitter(next_duration);
     }
 
-    fn build_retry(&mut self) -> RetryPolicyFuture {
+    fn build_retry(&mut self, minimum: Option<Duration>) -> RetryPolicyFuture {
         self.advance();
-        let delay = Box::pin(sleep(self.backoff()));
+        let delay = self.backoff().max(minimum.unwrap_or_default());
 
         if self
             .retry_attempt
@@ -160,9 +165,11 @@ impl<L: RetryLogic> FibonacciRetryPolicy<L> {
         debug!(
             message = "Retrying request.",
             retry_attempt = self.retry_attempt,
-            delay_ms = %self.backoff().as_millis(),
+            delay_ms = %delay.as_millis(),
         );
-        RetryPolicyFuture { delay }
+        RetryPolicyFuture {
+            delay: Box::pin(sleep(delay)),
+        }
     }
 }
 
@@ -193,7 +200,7 @@ where
                         reason = %reason,
                         retry_attempt = self.retry_attempt.saturating_add(1),
                     );
-                    Some(self.build_retry())
+                    Some(self.build_retry(None))
                 }
                 RetryAction::RetryPartial(modify_request) => {
                     if self.remaining_attempts == 0 {
@@ -209,7 +216,7 @@ where
                         message = "OK/retrying partial after response.",
                         retry_attempt = self.retry_attempt.saturating_add(1),
                     );
-                    Some(self.build_retry())
+                    Some(self.build_retry(None))
                 }
                 RetryAction::DontRetry(reason) => {
                     error!(message = "Not retriable; dropping the request.", ?reason);
@@ -236,7 +243,7 @@ where
                             error = %expected,
                             retry_attempt = self.retry_attempt.saturating_add(1),
                         );
-                        Some(self.build_retry())
+                        Some(self.build_retry(self.logic.retry_delay(expected)))
                     } else {
                         error!(
                             message = "Non-retriable error; dropping the request.",
@@ -250,7 +257,7 @@ where
                             message = "Request timed out. If this happens often while the events are actually reaching their destination, try decreasing `batch.max_bytes` and/or using `compression` if applicable. Alternatively `request.timeout_secs` can be increased.",
                             retry_attempt = self.retry_attempt.saturating_add(1),
                         );
-                        Some(self.build_retry())
+                        Some(self.build_retry(None))
                     } else {
                         error!(
                             message =

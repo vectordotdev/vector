@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: kafka: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	auto_offset_reset: {
 		description: """
 			If offsets for consumer group do not exist, set them using this strategy.
@@ -110,9 +93,11 @@ generated: components: sources: kafka: configuration: {
 			consumer group rebalance.
 
 			When Vector shuts down or the Kafka consumer group revokes partitions from this
-			consumer, wait a maximum of `drain_timeout_ms` for the source to
-			process pending acknowledgements. Must be less than `session_timeout_ms`
-			to ensure the consumer is not excluded from the group during a rebalance.
+			consumer, wait up to `drain_timeout_ms` for the source to process pending
+			acknowledgements. Partitions that have not drained by then are stopped, and any
+			of their acknowledgements still in flight are dropped. Must be less than
+			`session_timeout_ms` to ensure the consumer is not excluded from the group
+			during a rebalance.
 
 			Default value is half of `session_timeout_ms`.
 			"""
