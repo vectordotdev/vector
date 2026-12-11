@@ -232,7 +232,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "nat
 # The crypto provider is selected by the `tls-ring` and `tls-aws-lc` features.
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 semver = { version = "1.0.28", default-features = false, features = ["serde", "std"] }
-serde = { version = "1.0.219", default-features = false, features = ["alloc", "derive", "rc"] }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["preserve_order", "raw_value", "std"] }
 serde_path_to_error = "0.1.14"
 serde_with = { version = "3.21.0", default-features = false, features = ["std", "macros", "chrono_0_4"] }
@@ -555,6 +555,8 @@ criterion = { workspace = true, features = ["html_reports", "async_tokio"] }
 warp = { version = "0.4.3", default-features = false, features = ["server", "test"] }
 # `form` and `query` build requests in tests; production code does not use them.
 reqwest = { workspace = true, features = ["form", "query"] }
+# Raw HTTP/2 client so gRPC source tests can observe GOAWAY frames.
+h2 = { version = "0.4.11", default-features = false }
 itertools.workspace = true
 libc.workspace = true
 proptest.workspace = true
