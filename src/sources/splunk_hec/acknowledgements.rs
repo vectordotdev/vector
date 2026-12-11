@@ -196,18 +196,17 @@ impl IndexerAcknowledgement {
         channel_id: String,
     ) -> Result<AckReservation<'_>, Rejection> {
         let channel = self.create_or_get_channel(channel_id).await?;
-        let total_pending_acks = self.total_pending_acks.fetch_add(1, Ordering::Relaxed) + 1;
+        let previous_pending_acks = self.total_pending_acks.fetch_add(1, Ordering::Relaxed);
         let reservation = AckReservation {
             channel,
             total_pending_acks: &self.total_pending_acks,
             committed: false,
         };
-        if total_pending_acks > self.max_pending_acks
-            && !self.drop_oldest_pending_ack_from_channels().await
-        {
+        if previous_pending_acks >= self.max_pending_acks && !self.reclaim_ack_capacity().await {
             return Err(Rejection::from(ApiError::ServiceUnavailable));
         }
 
+        reservation.channel.touch();
         Ok(reservation)
     }
 
@@ -225,14 +224,14 @@ impl IndexerAcknowledgement {
         Ok(acks_status)
     }
 
-    /// Drops the oldest ack id (if one exists) across all channels
-    async fn drop_oldest_pending_ack_from_channels(&self) -> bool {
+    /// Reclaims capacity from a ready ACK unless another request already freed a slot.
+    async fn reclaim_ack_capacity(&self) -> bool {
         let channels = self.channels.lock().await;
         let mut ordered_channels = channels.values().collect::<Vec<_>>();
-        ordered_channels.sort_by_key(|a| a.get_last_used());
-        ordered_channels
-            .iter()
-            .any(|channel| channel.drop_oldest_pending_ack())
+        ordered_channels.sort_by_cached_key(|channel| channel.get_last_used());
+        ordered_channels.iter().any(|channel| {
+            channel.reclaim_ack_capacity(&self.total_pending_acks, self.max_pending_acks)
+        }) || self.total_pending_acks.load(Ordering::Relaxed) <= self.max_pending_acks
     }
 }
 
@@ -276,10 +275,7 @@ impl Channel {
     }
 
     fn get_ack_id(&self, batch_rx: BatchStatusReceiver) -> u64 {
-        {
-            let mut last_used_timestamp = self.last_used_timestamp.write().unwrap();
-            *last_used_timestamp = Instant::now();
-        }
+        self.touch();
         let ack_id = self
             .currently_available_ack_id
             .fetch_add(1, Ordering::Relaxed);
@@ -288,10 +284,7 @@ impl Channel {
     }
 
     fn get_acks_status(&self, acks: &[u64]) -> HashMap<u64, bool> {
-        {
-            let mut last_used_timestamp = self.last_used_timestamp.write().unwrap();
-            *last_used_timestamp = Instant::now();
-        }
+        self.touch();
         let mut ack_ids_status = self.ack_ids_status.lock().unwrap();
         acks.iter()
             .map(|ack_id| (*ack_id, ack_ids_status.remove(*ack_id)))
@@ -303,12 +296,26 @@ impl Channel {
         *last_used_timestamp
     }
 
-    fn drop_oldest_pending_ack(&self) -> bool {
+    fn touch(&self) {
+        *self.last_used_timestamp.write().unwrap() = Instant::now();
+    }
+
+    fn reclaim_ack_capacity(&self, total_pending_acks: &AtomicU64, max_pending_acks: u64) -> bool {
         let mut ack_ids_status = self.ack_ids_status.lock().unwrap();
-        match ack_ids_status.min() {
-            Some(ack_id) => ack_ids_status.remove(ack_id),
-            None => false,
+        let Some(ack_id) = ack_ids_status.min() else {
+            return total_pending_acks.load(Ordering::Relaxed) <= max_pending_acks;
+        };
+        // Claim the eviction atomically with respect to reservation releases. If a
+        // rejected request already made room, preserve this client's ready ACK.
+        if total_pending_acks
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+                (pending > max_pending_acks).then(|| pending - 1)
+            })
+            .is_ok()
+        {
+            ack_ids_status.remove(ack_id);
         }
+        true
     }
 }
 
@@ -324,13 +331,153 @@ pub(super) struct HecAckStatusResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU64;
+    use std::{
+        num::NonZeroU64,
+        panic::{AssertUnwindSafe, catch_unwind},
+        time::Instant,
+    };
+
+    use futures::FutureExt as _;
 
     use tokio::{time, time::sleep};
     use vector_lib::event::{BatchNotifier, EventFinalizer, EventStatus};
 
     use super::{Channel, HecAcknowledgementsConfig, IndexerAcknowledgement};
     use crate::shutdown::ShutdownSignal;
+
+    async fn ready_ack(idx_ack: &IndexerAcknowledgement, channel_id: &str) -> u64 {
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let ack_id = idx_ack
+            .get_ack_id_from_channel(channel_id.into(), receiver)
+            .await
+            .unwrap();
+        drop(batch);
+        let channel = idx_ack
+            .create_or_get_channel(channel_id.into())
+            .await
+            .unwrap();
+        time::timeout(time::Duration::from_secs(5), async {
+            while !channel.ack_ids_status.lock().unwrap().contains(ack_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        ack_id
+    }
+
+    #[tokio::test]
+    async fn test_reservation_refreshes_eviction_order_before_commit() {
+        let idx_ack = IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig {
+                max_pending_acks: NonZeroU64::new(3).unwrap(),
+                ..Default::default()
+            },
+            ShutdownSignal::noop(),
+        );
+        let active_id = ready_ack(&idx_ack, "active").await;
+        let idle_id = ready_ack(&idx_ack, "idle").await;
+        for (id, age) in [("active", 30), ("idle", 20)] {
+            let channel = idx_ack.create_or_get_channel(id.into()).await.unwrap();
+            *channel.last_used_timestamp.write().unwrap() = Instant::now()
+                .checked_sub(time::Duration::from_secs(age))
+                .unwrap();
+        }
+        // Admission keeps this channel active even while its downstream send is blocked.
+        let active = idx_ack.reserve("active".into()).await.unwrap();
+        let incoming = idx_ack.reserve("incoming".into()).await.unwrap();
+        assert!(
+            idx_ack
+                .get_acks_status_from_channel("active".into(), &[active_id])
+                .await
+                .unwrap()[&active_id]
+        );
+        assert!(
+            !idx_ack
+                .get_acks_status_from_channel("idle".into(), &[idle_id])
+                .await
+                .unwrap()[&idle_id]
+        );
+        drop((active, incoming));
+        assert_eq!(idx_ack.pending_ack_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_released_reservation_preserves_ready_ack_during_eviction() {
+        let idx_ack = std::sync::Arc::new(IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig {
+                max_pending_acks: NonZeroU64::new(2).unwrap(),
+                ..Default::default()
+            },
+            ShutdownSignal::noop(),
+        ));
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let delivered_id = idx_ack
+            .get_ack_id_from_channel("delivered".into(), receiver)
+            .await
+            .unwrap();
+        drop(batch);
+        let delivered = idx_ack
+            .create_or_get_channel("delivered".into())
+            .await
+            .unwrap();
+        time::timeout(time::Duration::from_secs(5), async {
+            while !delivered
+                .ack_ids_status
+                .lock()
+                .unwrap()
+                .contains(delivered_id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let rejected = idx_ack.reserve("rejected".into()).await.unwrap();
+
+        // Pause eviction while it samples a channel's timestamp, after admission
+        // has observed a full tracker but before it can remove a delivered ACK.
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let blocker = std::thread::spawn(move || {
+            let _timestamp = delivered.last_used_timestamp.write().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(time::Duration::from_secs(5))
+                .unwrap();
+        });
+        locked_rx
+            .recv_timeout(time::Duration::from_secs(5))
+            .unwrap();
+        let incoming_idx = std::sync::Arc::clone(&idx_ack);
+        let (_incoming_batch, receiver) = BatchNotifier::new_with_receiver();
+        let incoming = tokio::spawn(async move {
+            incoming_idx
+                .get_ack_id_from_channel("incoming".into(), receiver)
+                .await
+        });
+        time::timeout(time::Duration::from_secs(5), async {
+            while idx_ack.pending_ack_count() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(rejected);
+        assert_eq!(idx_ack.pending_ack_count(), 2);
+        release_tx.send(()).unwrap();
+        incoming.await.unwrap().unwrap();
+        blocker.join().unwrap();
+        let statuses = idx_ack
+            .get_acks_status_from_channel("delivered".into(), &[delivered_id])
+            .await
+            .unwrap();
+        assert!(
+            statuses[&delivered_id],
+            "a released reservation made room without evicting this ACK"
+        );
+        assert_eq!(idx_ack.pending_ack_count(), 1);
+    }
 
     #[tokio::test]
     async fn test_reservation_releases_capacity_without_issuing_ack() {
@@ -352,6 +499,36 @@ mod tests {
         assert_eq!(reservation.commit(receiver), 0);
         assert_eq!(idx_ack.pending_ack_count(), 1);
         drop(batch);
+    }
+
+    #[tokio::test]
+    async fn test_reservation_releases_capacity_if_eviction_panics() {
+        let idx_ack = IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig {
+                max_pending_acks: NonZeroU64::new(2).unwrap(),
+                ack_idle_cleanup: false,
+                ..Default::default()
+            },
+            ShutdownSignal::noop(),
+        );
+        let first = idx_ack.reserve("first".to_owned()).await.unwrap();
+        let second = idx_ack.reserve("second".to_owned()).await.unwrap();
+        let timestamp = &first.channel.last_used_timestamp;
+        assert!(
+            catch_unwind(|| {
+                let _guard = timestamp.write().unwrap();
+                panic!("poison the eviction sort key");
+            })
+            .is_err()
+        );
+
+        let result = AssertUnwindSafe(idx_ack.reserve("third".to_owned()))
+            .catch_unwind()
+            .await;
+        assert!(result.is_err());
+        assert_eq!(idx_ack.pending_ack_count(), 2);
+        drop((first, second));
+        assert_eq!(idx_ack.pending_ack_count(), 0);
     }
 
     #[tokio::test]
@@ -389,6 +566,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(idx_ack.pending_ack_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped_reservation_refreshes_channel_idle_time() {
+        let idx_ack = IndexerAcknowledgement::new(
+            HecAcknowledgementsConfig {
+                ack_idle_cleanup: true,
+                max_idle_time: NonZeroU64::new(1).unwrap(),
+                ..Default::default()
+            },
+            ShutdownSignal::noop(),
+        );
+        let ack_id = ready_ack(&idx_ack, "active").await;
+        let expired_at = Instant::now()
+            .checked_sub(time::Duration::from_secs(3))
+            .unwrap();
+        for id in ["active", "idle"] {
+            let channel = idx_ack.create_or_get_channel(id.to_owned()).await.unwrap();
+            *channel.last_used_timestamp.write().unwrap() = expired_at;
+        }
+        drop(idx_ack.reserve("active".to_owned()).await.unwrap());
+        sleep(time::Duration::from_secs(2)).await;
+        assert!(!idx_ack.channels.lock().await.contains_key("idle"));
+        assert!(
+            idx_ack
+                .get_acks_status_from_channel("active".to_owned(), &[ack_id])
+                .await
+                .unwrap()[&ack_id]
+        );
     }
 
     #[tokio::test]
