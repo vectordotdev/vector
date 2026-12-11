@@ -330,7 +330,7 @@ impl ValidatedSink for YdbTopicSinkConfig {
             request_settings,
         } = validated.clone();
 
-        let writer = self.build_writer(endpoint)?;
+        let writer = self.build_writer(endpoint).await?;
         let healthcheck = healthcheck(writer.clone(), self.topic.clone()).boxed();
         let service = ServiceBuilder::new()
             .settings(request_settings, YdbTopicRetryLogic)
@@ -347,14 +347,17 @@ impl ValidatedSink for YdbTopicSinkConfig {
 }
 
 impl YdbTopicSinkConfig {
-    pub(super) fn build_writer(&self, endpoint: ParsedEndpoint) -> crate::Result<YdbTopicService> {
+    pub(super) async fn build_writer(
+        &self,
+        endpoint: ParsedEndpoint,
+    ) -> crate::Result<YdbTopicService> {
         let factory = ClientFactory {
             config: self.clone(),
             endpoint,
         };
         // Validate local credentials and certificates before starting the sink.
         factory.builder()?;
-        YdbTopicService::new(move || factory.builder(), self.writer_options())
+        YdbTopicService::new(move || factory.builder(), self.writer_options()).await
     }
 
     fn writer_options(&self) -> ydb::TopicWriterOptions {

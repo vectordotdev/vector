@@ -207,22 +207,46 @@ pub(super) struct YdbTopicService {
 }
 
 impl YdbTopicService {
-    pub(super) fn new(
+    pub(super) async fn new(
         factory: impl Fn() -> crate::Result<ClientBuilder> + Send + Sync + 'static,
         options: TopicWriterOptions,
+    ) -> crate::Result<Self> {
+        Self::new_with_spawn(factory, options, |worker| {
+            std::thread::Builder::new()
+                .name("vector-ydb".into())
+                .spawn(worker)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn new_with_spawn(
+        factory: impl Fn() -> crate::Result<ClientBuilder> + Send + Sync + 'static,
+        options: TopicWriterOptions,
+        spawn_thread: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     ) -> crate::Result<Self> {
         let factory: ClientFactory = Arc::new(factory);
         let (commands, receiver) = mpsc::unbounded_channel();
         let writer_factory = Arc::clone(&factory);
-        // Reject startup or reload if the writer cannot initialize its I/O driver.
-        let runtime = writer_runtime()?;
+        let (started, ready) = oneshot::channel();
         let span = tracing::Span::current();
-        std::thread::Builder::new()
-            .name("vector-ydb".into())
-            .spawn(move || {
-                let _guard = span.enter();
-                run_writer(runtime, receiver, &writer_factory, &options);
-            })?;
+        // On spawn failure the async caller drops the closure. Construct the
+        // runtime on the worker so it is never dropped in an async context.
+        spawn_thread(Box::new(move || {
+            let _guard = span.enter();
+            match writer_runtime() {
+                Ok(runtime) => {
+                    if started.send(Ok(())).is_ok() {
+                        run_writer(runtime, receiver, &writer_factory, &options);
+                    }
+                }
+                Err(error) => {
+                    _ = started.send(Err(error));
+                }
+            }
+        }))?;
+        // A failed I/O driver must still reject startup or configuration reload.
+        ready.await??;
         Ok(Self { commands, factory })
     }
 

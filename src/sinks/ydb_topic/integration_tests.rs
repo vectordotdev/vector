@@ -242,6 +242,7 @@ async fn retry_after_cancelled_wait_reuses_the_original_write() {
     let config = sink_config(&topic, "");
     let mut writer = config
         .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .await
         .unwrap();
 
     let first = request("first");
@@ -266,6 +267,7 @@ async fn retry_keeps_its_position_before_session_setup() {
     let config = sink_config(&topic, "");
     let mut writer = config
         .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .await
         .unwrap();
 
     // Drop the first waiter immediately, before awaiting either response.

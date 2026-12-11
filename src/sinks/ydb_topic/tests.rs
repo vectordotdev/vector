@@ -217,6 +217,7 @@ async fn cancelled_connect_does_not_block_shutdown() {
     ));
     let mut writer = config
         .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .await
         .unwrap();
     let request = YdbTopicRequest::new(
         vec![bytes::Bytes::from_static(b"first")],
@@ -290,6 +291,7 @@ async fn cancelled_stream_init_closes_the_sdk_stream() {
         },
         TopicWriterOptions::builder().topic_path("vector").build(),
     )
+    .await
     .unwrap();
     // Withhold the StreamWrite init response twice. A cancelled SDK task
     // must release the first stream before the next handshake is started.
@@ -342,6 +344,7 @@ async fn applies_backpressure_before_starting_the_next_timeout() {
     let settings = config.validate().unwrap().request_settings;
     let writer = config
         .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .await
         .unwrap();
     let mut service = ServiceBuilder::new()
         .settings(settings, YdbTopicRetryLogic)
@@ -378,6 +381,7 @@ async fn cancelled_static_login_closes_the_sdk_stream() {
     ));
     let mut writer = config
         .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .await
         .unwrap();
 
     // Do not reply to Login. The blocking credential callback must release
@@ -405,4 +409,40 @@ async fn cancelled_static_login_closes_the_sdk_stream() {
         .expect("cancelled Login stayed open");
     }
     writer.shutdown().await;
+}
+
+#[tokio::test]
+async fn writer_thread_spawn_failure_returns_an_error() {
+    // When the OS refuses to create a thread, spawn drops the closure here
+    // on the async caller. This must not drop a Tokio runtime.
+    let result = YdbTopicService::new_with_spawn(
+        || unreachable!("startup must not connect to YDB"),
+        ydb::TopicWriterOptions::builder()
+            .topic_path("vector")
+            .build(),
+        |worker| {
+            drop(worker);
+            Err(std::io::ErrorKind::WouldBlock.into())
+        },
+    )
+    .await;
+    let error = result.err().expect("thread creation should fail");
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn writer_must_signal_readiness_before_startup_succeeds() {
+    let result = YdbTopicService::new_with_spawn(
+        || unreachable!("startup must not connect to YDB"),
+        ydb::TopicWriterOptions::builder()
+            .topic_path("vector")
+            .build(),
+        // The thread was spawned but exited before signaling readiness.
+        |_worker| Ok(()),
+    )
+    .await;
+    assert!(result.is_err());
 }
