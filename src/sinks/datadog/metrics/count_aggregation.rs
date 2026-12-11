@@ -71,7 +71,8 @@ impl CountBucket {
             mut resources,
             ..
         } = split_series_tags(&metric, log_schema());
-        // Forwarding decoders use the last host/device resource, so their wire order matters.
+        // Forwarding decoders select the last host/device resource. Canonicalize earlier values
+        // without changing that selection or discarding resources.
         resources.sort_by(|left, right| {
             if left.0 == right.0 && matches!(left.0.as_str(), "host" | "device") {
                 Ordering::Equal
@@ -79,6 +80,13 @@ impl CountBucket {
                 left.cmp(right)
             }
         });
+        for group in resources.chunk_by_mut(|left, right| left.0 == right.0) {
+            if let Some((last, earlier)) = group.split_last_mut()
+                && matches!(last.0.as_str(), "host" | "device")
+            {
+                earlier.sort_unstable();
+            }
+        }
         let key = CountKey {
             api_key: metric
                 .metadata()
@@ -339,6 +347,42 @@ mod tests {
                 assert_eq!(
                     actual,
                     [("first".to_owned(), 5.0), ("second".to_owned(), 3.0)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equivalent_host_and_device_resource_prefixes_share_a_count_bucket() {
+        for kind in ["host", "device"] {
+            for reverse in [false, true] {
+                let mut input = [(["a", "b", "c"], 3.0), (["b", "a", "c"], 5.0)];
+                if reverse {
+                    input.reverse();
+                }
+                let mut bucket = CountBucket::default();
+                let mut expected_resources = None;
+                for (resources, value) in input {
+                    let mut tags = metric_tags!();
+                    for resource in resources {
+                        tags.insert(format!("resource.{kind}"), resource);
+                    }
+                    let metric = count(value).with_tags(Some(tags));
+                    expected_resources
+                        .get_or_insert_with(|| split_series_tags(&metric, log_schema()).resources);
+                    bucket.push(metric, start());
+                }
+                let output: Vec<_> = bucket.drain().collect();
+                assert_eq!(output.len(), 1, "resource kind: {kind}");
+                assert_eq!(output[0].value(), &MetricValue::Counter { value: 8.0 });
+                let resources = split_series_tags(&output[0], log_schema()).resources;
+                assert_eq!(resources, expected_resources.unwrap());
+                assert_eq!(
+                    resources
+                        .iter()
+                        .rfind(|(resource_kind, _)| resource_kind == kind)
+                        .map(|(_, name)| name.as_str()),
+                    Some("c")
                 );
             }
         }
