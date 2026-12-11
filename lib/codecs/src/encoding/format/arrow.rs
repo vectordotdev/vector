@@ -4,11 +4,16 @@
 //! This implements the streaming variant of the Arrow IPC protocol, which writes
 //! a continuous stream of record batches without a file footer.
 
+use std::{net::IpAddr, sync::Arc};
+
 use arrow::{
-    datatypes::{DataType, Field, Fields, Schema, SchemaRef},
+    array::{ArrayRef, FixedSizeBinaryBuilder},
+    datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef},
     error::ArrowError,
     ipc::writer::StreamWriter,
-    json::reader::ReaderBuilder,
+    json::reader::{
+        ArrayDecoder, DecoderContext, DecoderFactory, ReaderBuilder, Tape, TapeElement,
+    },
     record_batch::RecordBatch,
 };
 use async_trait::async_trait;
@@ -220,6 +225,72 @@ pub enum ArrowEncodingError {
     },
 }
 
+/// Field metadata key marking a `FixedSizeBinary(16)` field whose values are IP address strings.
+///
+/// The encoder parses each string and writes the address as 16 bytes in network byte order, with
+/// IPv4 addresses mapped to IPv6 (`::ffff:a.b.c.d`). This is how ClickHouse stores `IPv6`, and
+/// the form it reads back verbatim. Set the key to `"true"` on the field to enable it.
+pub const IP_ADDRESS_FIELD_METADATA_KEY: &str = "vector.ip_address";
+
+/// Width in bytes of an encoded IP address.
+const IP_ADDRESS_WIDTH: i32 = 16;
+
+/// Uses [`IpAddressDecoder`] for fields marked with [`IP_ADDRESS_FIELD_METADATA_KEY`].
+#[derive(Debug)]
+struct IpAddressDecoderFactory;
+
+impl DecoderFactory for IpAddressDecoderFactory {
+    fn make_default_decoder(
+        &self,
+        _ctx: &DecoderContext,
+        field: &FieldRef,
+        _is_nullable: bool,
+    ) -> Result<Option<Box<dyn ArrayDecoder>>, ArrowError> {
+        let marked = field
+            .metadata()
+            .get(IP_ADDRESS_FIELD_METADATA_KEY)
+            .is_some_and(|value| value == "true");
+        if !marked {
+            return Ok(None);
+        }
+        if field.data_type() != &DataType::FixedSizeBinary(IP_ADDRESS_WIDTH) {
+            return Err(ArrowError::SchemaError(format!(
+                "field '{}' is marked as an IP address but has type {}, expected FixedSizeBinary({IP_ADDRESS_WIDTH})",
+                field.name(),
+                field.data_type()
+            )));
+        }
+        Ok(Some(Box::new(IpAddressDecoder)))
+    }
+}
+
+/// Decodes IP address strings into 16-byte IPv6 addresses.
+struct IpAddressDecoder;
+
+impl ArrayDecoder for IpAddressDecoder {
+    fn decode(&mut self, tape: &Tape<'_>, pos: &[u32]) -> Result<ArrayRef, ArrowError> {
+        let mut builder = FixedSizeBinaryBuilder::with_capacity(pos.len(), IP_ADDRESS_WIDTH);
+        for &p in pos {
+            match tape.get(p) {
+                TapeElement::Null => builder.append_null(),
+                TapeElement::String(idx) => {
+                    let text = tape.get_string(idx);
+                    let address = text.parse::<IpAddr>().map_err(|_| {
+                        ArrowError::JsonError(format!("invalid IP address '{text}'"))
+                    })?;
+                    let octets = match address {
+                        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+                        IpAddr::V6(v6) => v6.octets(),
+                    };
+                    builder.append_value(octets)?;
+                }
+                _ => return Err(tape.error(p, "IP address string")),
+            }
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+}
+
 /// Encodes a batch of events into Arrow IPC streaming format
 pub fn encode_events_to_arrow_ipc_stream(
     events: &[Event],
@@ -355,6 +426,7 @@ pub(crate) fn build_record_batch(
     }
 
     let mut decoder = ReaderBuilder::new(schema)
+        .with_decoder_factory(Arc::new(IpAddressDecoderFactory))
         .build_decoder()
         .inspect_err(|e| {
             vector_common::internal_event::emit(crate::internal_events::EncoderRecordBatchError {
@@ -425,6 +497,92 @@ mod tests {
             log.insert(&vrl::path::parse_target_path(key).unwrap(), value.into());
         }
         Event::Log(log)
+    }
+
+    mod ip_address {
+        use super::*;
+        use std::collections::HashMap;
+
+        fn ip_field(name: &str, data_type: DataType) -> Field {
+            Field::new(name, data_type, true).with_metadata(HashMap::from([(
+                IP_ADDRESS_FIELD_METADATA_KEY.to_string(),
+                "true".to_string(),
+            )]))
+        }
+
+        #[test]
+        fn test_encode_ip_addresses_as_16_bytes() {
+            let schema = SchemaRef::new(Schema::new(vec![ip_field(
+                "ip",
+                DataType::FixedSizeBinary(16),
+            )]));
+            // "2001:db8:abcd::1" is exactly 16 characters long; it must still be parsed.
+            let events = vec![
+                create_event(vec![("ip", "2001:db8:abcd::1")]),
+                create_event(vec![("ip", "1.2.3.4")]),
+                Event::Log(LogEvent::default()),
+            ];
+
+            let batch = encode_and_decode(events, schema).unwrap();
+            let column = batch.column(0).as_fixed_size_binary();
+            let expected_v6: std::net::Ipv6Addr = "2001:db8:abcd::1".parse().unwrap();
+            let expected_v4: std::net::Ipv6Addr = "::ffff:1.2.3.4".parse().unwrap();
+            assert_eq!(column.value(0), expected_v6.octets());
+            assert_eq!(column.value(1), expected_v4.octets());
+            assert!(column.is_null(2));
+        }
+
+        #[test]
+        fn test_encode_ip_addresses_in_list() {
+            let item = Arc::new(ip_field("item", DataType::FixedSizeBinary(16)));
+            let schema = SchemaRef::new(Schema::new(vec![Field::new(
+                "ips",
+                DataType::List(item),
+                true,
+            )]));
+            let events = vec![create_event(vec![(
+                "ips",
+                Value::Array(vec!["::1".into(), "10.0.0.1".into()]),
+            )])];
+
+            let batch = encode_and_decode(events, schema).unwrap();
+            let list = batch.column(0).as_list::<i32>();
+            let values = list.value(0);
+            let values = values.as_fixed_size_binary();
+            let loopback: std::net::Ipv6Addr = "::1".parse().unwrap();
+            assert_eq!(values.value(0), loopback.octets());
+            assert_eq!(
+                values.value(1),
+                "10.0.0.1"
+                    .parse::<std::net::Ipv4Addr>()
+                    .unwrap()
+                    .to_ipv6_mapped()
+                    .octets()
+            );
+        }
+
+        #[test]
+        fn test_encode_invalid_ip_address_fails() {
+            let schema = SchemaRef::new(Schema::new(vec![ip_field(
+                "ip",
+                DataType::FixedSizeBinary(16),
+            )]));
+            let events = vec![create_event(vec![("ip", "not-an-ip")])];
+
+            let error = encode_events_to_arrow_ipc_stream(&events, schema).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid IP address 'not-an-ip'"),
+                "unexpected error: {error}"
+            );
+        }
+
+        #[test]
+        fn test_ip_address_marker_requires_fixed_size_binary() {
+            let schema = SchemaRef::new(Schema::new(vec![ip_field("ip", DataType::Utf8)]));
+            let events = vec![create_event(vec![("ip", "::1")])];
+
+            assert!(encode_events_to_arrow_ipc_stream(&events, schema).is_err());
+        }
     }
 
     mod comprehensive {
