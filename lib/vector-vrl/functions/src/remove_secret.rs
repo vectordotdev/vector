@@ -60,7 +60,7 @@ impl Function for RemoveSecret {
         arguments: ArgumentList,
     ) -> Compiled {
         let key = arguments.required("key");
-        Ok(RemoveSecretFn { key }.as_expr())
+        Ok(RemoveSecretFn { key }.into())
     }
 }
 
