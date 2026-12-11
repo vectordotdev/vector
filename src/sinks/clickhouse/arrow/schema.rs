@@ -32,12 +32,12 @@ impl TryFrom<ColumnInfo> for Field {
 
     fn try_from(column: ColumnInfo) -> Result<Self, Self::Error> {
         let ch_type = ClickHouseType::from_str(&column.column_type)?;
-        let (dt, nullable) = (&ch_type)
-            .try_into()
+        let field = ch_type
+            .to_field(&column.name)
             .map_err(|e| format!("Failed to convert column '{}': {e}", column.name))?;
         // DEFAULT columns have server-side defaults, so users don't need to provide them.
-        let nullable = nullable || column.default_kind == COLUMN_KIND_DEFAULT;
-        Ok(Field::new(column.name, dt, nullable))
+        let nullable = field.is_nullable() || column.default_kind == COLUMN_KIND_DEFAULT;
+        Ok(field.with_nullable(nullable))
     }
 }
 

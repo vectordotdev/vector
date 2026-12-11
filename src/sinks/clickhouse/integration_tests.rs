@@ -616,7 +616,11 @@ async fn insert_events_arrow_with_schema_fetching() {
             format!("550e8400-e29b-41d4-a716-44665544000{i}"),
         );
         event.insert(event_path!("client_ip"), format!("10.0.0.{i}"));
-        event.insert(event_path!("server_ip"), format!("2001:db8::1{i}"));
+        // 16 characters long, which ClickHouse would read as raw bytes if sent as text.
+        event.insert(
+            event_path!("server_ip"),
+            format!("2001:db8:abcd::{}", i + 1),
+        );
         events.push(event.into());
     }
 
@@ -660,7 +664,7 @@ async fn insert_events_arrow_with_schema_fetching() {
         );
         assert_eq!(
             row.get("server_ip").and_then(|v| v.as_str()),
-            Some(format!("2001:db8::1{i}").as_str())
+            Some(format!("2001:db8:abcd::{}", i + 1).as_str())
         );
     }
 }

@@ -1,6 +1,6 @@
 //! ClickHouse type parsing and conversion to Arrow types.
 
-use std::str::FromStr;
+use std::{collections::HashMap, str::FromStr};
 
 use arrow::datatypes::{DataType, Field, Fields, TimeUnit};
 use itertools::Itertools;
@@ -13,6 +13,7 @@ use nom::{
     multi::separated_list0,
     sequence::{delimited, preceded, separated_pair, terminated},
 };
+use vector_lib::codecs::encoding::IP_ADDRESS_FIELD_METADATA_KEY;
 
 const DECIMAL32_PRECISION: u8 = 9;
 const DECIMAL64_PRECISION: u8 = 18;
@@ -72,6 +73,31 @@ impl ClickHouseType {
         }
     }
 
+    /// Returns true if this type, without its Nullable/LowCardinality wrappers, is `IPv6`.
+    fn is_ipv6(&self) -> bool {
+        match self {
+            Self::Nullable(inner) | Self::LowCardinality(inner) => inner.is_ipv6(),
+            Self::IPv6 => true,
+            _ => false,
+        }
+    }
+
+    /// Converts this ClickHouse type to an Arrow `Field` with the given name.
+    ///
+    /// `IPv6` fields carry [`IP_ADDRESS_FIELD_METADATA_KEY`], so the Arrow encoder writes the
+    /// address strings as 16-byte values.
+    pub fn to_field(&self, name: impl Into<String>) -> Result<Field, String> {
+        let field = Field::new(name, self.to_data_type()?, self.is_nullable());
+        Ok(if self.is_ipv6() {
+            field.with_metadata(HashMap::from([(
+                IP_ADDRESS_FIELD_METADATA_KEY.to_string(),
+                "true".to_string(),
+            )]))
+        } else {
+            field
+        })
+    }
+
     /// Converts this ClickHouse type to an Arrow `DataType`.
     /// Recursively handles nested types including Nullable/LowCardinality wrappers.
     fn to_data_type(&self) -> Result<DataType, String> {
@@ -106,11 +132,14 @@ impl ClickHouseType {
             //    https://github.com/ClickHouse/ClickHouse/blob/master/src/Processors/Formats/Impl/CHColumnToArrowColumn.cpp
             //    https://github.com/ClickHouse/ClickHouse/blob/master/src/Processors/Formats/Impl/ArrowColumnToCHColumn.cpp
             // ClickHouse handles the String → UUID cast implicitly on insert.
-            // IPv4 and IPv6 follow the same pattern: Vector holds IP addresses as strings, and
-            // ClickHouse parses the text form into the IP column on insert.
-            Self::String | Self::FixedString(_) | Self::Uuid | Self::IPv4 | Self::IPv6 => {
-                Ok(DataType::Utf8)
-            }
+            // IPv4 follows the same pattern: Vector holds IP addresses as strings, and
+            // ClickHouse parses the text form into the IPv4 column on insert.
+            Self::String | Self::FixedString(_) | Self::Uuid | Self::IPv4 => Ok(DataType::Utf8),
+            // IPv6 cannot be sent as text: ClickHouse reads a String column whose values are all
+            // 16 bytes long (e.g. "2001:db8:abcd::1") as raw IPv6 bytes instead of parsing it.
+            // It is sent as the 16-byte address, which is how ClickHouse itself writes IPv6 to
+            // Arrow. `to_field` marks the field so the encoder converts the strings.
+            Self::IPv6 => Ok(DataType::FixedSizeBinary(16)),
 
             // Date/time types
             Self::Date => Ok(DataType::Date32),
@@ -131,20 +160,14 @@ impl ClickHouseType {
             }
 
             // Container types
-            Self::Array(inner) => {
-                let (inner_arrow, inner_nullable) = inner.as_ref().try_into()?;
-                Ok(DataType::List(
-                    Field::new("item", inner_arrow, inner_nullable).into(),
-                ))
-            }
+            Self::Array(inner) => Ok(DataType::List(inner.to_field("item")?.into())),
             Self::Tuple(elements) => {
                 let fields: Vec<Field> = elements
                     .iter()
                     .enumerate()
                     .map(|(i, (name_opt, elem))| {
-                        let (dt, nullable) = elem.try_into()?;
                         let name = name_opt.clone().unwrap_or_else(|| format!("f{i}"));
-                        Ok::<_, String>(Field::new(name, dt, nullable))
+                        elem.to_field(name)
                     })
                     .try_collect()?;
                 Ok(DataType::Struct(Fields::from(fields)))
@@ -154,10 +177,9 @@ impl ClickHouseType {
                 if !matches!(key_arrow, DataType::Utf8) {
                     return Err("Map keys must be String type.".to_string());
                 }
-                let (value_arrow, value_nullable) = value_type.as_ref().try_into()?;
                 let entries = DataType::Struct(Fields::from(vec![
                     Field::new("keys", DataType::Utf8, false),
-                    Field::new("values", value_arrow, value_nullable),
+                    value_type.to_field("values")?,
                 ]));
                 Ok(DataType::Map(
                     Field::new("entries", entries, false).into(),
@@ -497,15 +519,67 @@ mod tests {
     #[test]
     fn test_ip_type_mapping() {
         assert_eq!(convert_type("IPv4").unwrap(), (DataType::Utf8, false));
-        assert_eq!(convert_type("IPv6").unwrap(), (DataType::Utf8, false));
+        assert_eq!(
+            convert_type("IPv6").unwrap(),
+            (DataType::FixedSizeBinary(16), false)
+        );
         assert_eq!(
             convert_type("Nullable(IPv4)").unwrap(),
             (DataType::Utf8, true)
         );
         assert_eq!(
             convert_type("LowCardinality(Nullable(IPv6))").unwrap(),
-            (DataType::Utf8, true)
+            (DataType::FixedSizeBinary(16), true)
         );
+    }
+
+    #[test]
+    fn test_ipv6_fields_are_marked() {
+        let is_marked = |field: &Field| {
+            field
+                .metadata()
+                .get(IP_ADDRESS_FIELD_METADATA_KEY)
+                .is_some_and(|v| v == "true")
+        };
+        let ip_type = |s: &str| ClickHouseType::from_str(s).unwrap();
+
+        let field = ip_type("Nullable(IPv6)").to_field("addr").unwrap();
+        assert!(field.is_nullable());
+        assert!(is_marked(&field));
+        assert!(!is_marked(&ip_type("IPv4").to_field("addr").unwrap()));
+        assert!(!is_marked(&ip_type("String").to_field("s").unwrap()));
+
+        // IPv6 nested in containers is marked too.
+        match ip_type("Array(IPv6)")
+            .to_field("addrs")
+            .unwrap()
+            .data_type()
+        {
+            DataType::List(item) => assert!(is_marked(item)),
+            other => panic!("Expected List type, got {other:?}"),
+        }
+        match ip_type("Tuple(a IPv6, b String)")
+            .to_field("t")
+            .unwrap()
+            .data_type()
+        {
+            DataType::Struct(fields) => {
+                assert!(is_marked(&fields[0]));
+                assert!(!is_marked(&fields[1]));
+            }
+            other => panic!("Expected Struct type, got {other:?}"),
+        }
+        match ip_type("Map(String, IPv6)")
+            .to_field("m")
+            .unwrap()
+            .data_type()
+        {
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(fields) => assert!(is_marked(&fields[1])),
+                other => panic!("Expected Struct entries, got {other:?}"),
+            },
+            other => panic!("Expected Map type, got {other:?}"),
+        }
     }
 
     #[test]
