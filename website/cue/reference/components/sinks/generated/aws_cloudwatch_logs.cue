@@ -10,7 +10,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Configuration of the authentication strategy for interacting with AWS services."
@@ -146,7 +146,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 		required: true
 		type: string: {
 			examples: ["group-name", "group-{{ file }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	kms_key: {
@@ -158,6 +158,22 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 			"""
 		required: false
 		type: string: {}
+	}
+	log_group_class: {
+		description: """
+			The [log group class][log_group_class] of the target log group.
+
+			Only applies when Vector creates the log group, i.e. when `create_missing_group` is `true`.
+
+			Defaults to `standard` when creating the group without this optional configuration.
+
+			[log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
+			"""
+		required: false
+		type: string: enum: {
+			infrequent_access: "Infrequent Access log group class with a lower ingestion cost and a reduced feature set."
+			standard:          "Standard log group class with the full set of CloudWatch Logs features."
+		}
 	}
 	region: {
 		description: """
@@ -202,7 +218,7 @@ generated: components: sinks: aws_cloudwatch_logs: configuration: {
 		required: true
 		type: string: {
 			examples: ["stream-{{ host }}", "%Y-%m-%d", "stream-name"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tags: {

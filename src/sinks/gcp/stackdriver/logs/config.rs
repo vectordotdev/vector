@@ -41,7 +41,7 @@ enum HealthcheckError {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct StackdriverTowerRequestConfigDefaults;
+pub(super) struct StackdriverTowerRequestConfigDefaults;
 
 impl TowerRequestConfigDefaults for StackdriverTowerRequestConfigDefaults {
     const RATE_LIMIT_NUM: u64 = 1_000;
@@ -106,7 +106,7 @@ pub(super) struct StackdriverConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
@@ -355,7 +355,7 @@ impl ValidatedSink for StackdriverConfig {
 }
 
 #[derive(Clone, Debug)]
-pub struct ValidatedStackdriverLogs {
+pub(super) struct ValidatedStackdriverLogs {
     encoder: StackdriverLogsEncoder,
     batch_settings: BatcherSettings,
 }

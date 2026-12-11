@@ -9,7 +9,7 @@ use headers::{Authorization, HeaderMapExt};
 use http::{Request, Response, Version};
 use hyper::body::Incoming;
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::TokioIo,
     server::{conn::auto::Builder as ConnectionBuilder, graceful::GracefulShutdown},
     service::TowerToHyperService,
 };
@@ -21,8 +21,11 @@ use tower_http::{
     trace::TraceLayer,
 };
 use tracing::Span;
+use vector_http::CpuTimedExecutor;
 use vector_lib::{
     configurable::configurable_component,
+    cpu_time::spawn_timed_without_span,
+    internal_event::emit,
     sensitive_string::SensitiveString,
     tcp::TcpKeepaliveConfig,
     tls::{MaybeTlsIncomingStream, TlsError},
@@ -192,10 +195,10 @@ pub fn build_http_trace_layer<T, U>(
             )
         })
         .on_request(Box::new(|_request: &Request<T>, _span: &Span| {
-            emit!(HttpServerRequestReceived);
+            emit(HttpServerRequestReceived);
         }))
         .on_response(|response: &Response<U>, latency: Duration, _span: &Span| {
-            emit!(HttpServerResponseSent { response, latency });
+            emit(HttpServerResponseSent { response, latency });
         })
         .on_failure(())
         .on_body_chunk(())
@@ -404,7 +407,7 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn StdError + Send + Sync>>,
 {
-    let mut builder = ConnectionBuilder::new(TokioExecutor::new());
+    let mut builder = ConnectionBuilder::new(CpuTimedExecutor);
     builder.http1().header_read_timeout(None);
     builder
         .http2()
@@ -431,7 +434,7 @@ where
                 .serve_connection(TokioIo::new(stream), service)
                 .into_owned(),
         );
-        tokio::spawn(async move {
+        spawn_timed_without_span(async move {
             if let Err(error) = connection.await {
                 debug!(message = "HTTP connection error.", %error);
             }

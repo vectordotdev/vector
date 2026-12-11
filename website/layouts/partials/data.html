@@ -790,35 +790,31 @@
               {{ partial "heading.html" (dict "text" "Function spec" "level" 4 "id" $id "toc_hide" true) }}
             </span>
 
-            <div class="my-2 font-mono text-sm bg-dark dark:bg-black px-3.5 py-2.5 rounded text-gray-100">
-              <span class="text-primary-dark dark:text-primary font-semibold">{{ $name }}</span>(
-              {{- $lastArg := sub (len $requiredArgs) 1 -}}
-              {{- range $idx, $arg := $requiredArgs -}}
-                {{ $isLast := eq $idx $lastArg -}}
-                <span class="font-bold text-secondary dark:text-primary"> {{- .name -}} </span>:
-                <span class="text-gray-200">
-                  &lt;{{ delimit .type `<span class="text-grey-500"> | </span>` | safeHTML }}&gt; </span
-                >{{ if not $isLast }},{{ end -}}
-              {{ end -}}
-              {{- if gt (len $optionalArgs) 0 -}}
-                ,
-                [{{- $lastArg := sub (len $optionalArgs) 1 -}}
-                {{- range $idx, $arg := $optionalArgs -}}
+            <div class="chroma my-2 font-mono text-sm px-3.5 py-2.5 rounded">
+              <div class="language-vrl text-gray-300">
+                <span class="vrl-function font-semibold">{{ $name }}</span>(
+                {{- $lastArg := sub (len $requiredArgs) 1 -}}
+                {{- range $idx, $arg := $requiredArgs -}}
                   {{ $isLast := eq $idx $lastArg -}}
-                  <span class="text-indigo-500 dark:text-indigo-300"> {{- .name -}} </span>:
-                  <span class="text-gray-200">
-                    &lt;{{ delimit .type `<span class="text-grey-500"> | </span>`  | safeHTML }}&gt; </span
-                  >{{ if not $isLast }},{{ end -}}
-                {{ end -}}]
-              {{ end }})
-              {{- with $return -}}
-                <div class="ml-3">
-                  <span class="font-extrabold">::</span>
-                  <span class="text-gray-200"> &lt;{{ delimit .types " | " }}&gt; </span>{{ if not $infallible }}
-                    , &lt;error&gt;
-                  {{ end }}
-                </div>
-              {{- end -}}
+                  <span class="vrl-variable font-bold"> {{- .name -}} </span>:
+                  {{ template "vrl-function-types" .type }}{{ if not $isLast }}, {{ end -}}
+                {{ end -}}
+                {{- if gt (len $optionalArgs) 0 -}}
+                  ,
+                  [{{- $lastArg := sub (len $optionalArgs) 1 -}}
+                  {{- range $idx, $arg := $optionalArgs -}}
+                    {{ $isLast := eq $idx $lastArg -}}
+                    <span class="vrl-variable"> {{- .name -}} </span>:
+                    {{ template "vrl-function-types" .type }}{{ if not $isLast }}, {{ end -}}
+                  {{ end -}}]
+                {{ end }})
+                {{- with $return -}}
+                  <div class="ml-3">
+                    <span class="vrl-operator font-extrabold">::</span>
+                    {{ template "vrl-function-types" .types }}{{ if not $infallible }}, {{ template "vrl-function-types" (slice "error") }}{{ end }}
+                  </div>
+                {{- end -}}
+              </div>
             </div>
 
             <div class="mt-3 flex flex-row-reverse">
@@ -827,7 +823,7 @@
 
             {{/* Function arguments */}}
             {{ with $args }}
-              <div class="mt-6 prose dark:prose-invert max-w-none">
+              <div class="mt-6 prose dark:prose-invert max-w-none overflow-x-auto">
                 {{ template "vrl-function-args" . }}
               </div>
             {{ end }}
@@ -943,7 +939,7 @@
     <div class="flex flex-col divide-y dark:divide-gray-700">
       {{ range . }}
         {{ $input := dict "message" .input.log.message | jsonify (dict "indent" "  ") }}
-        {{ $vrlSourceCode := highlight .source "toml" "" }}
+        {{ $vrlSourceCode := partial "vrl-code.html" (dict "source" .source) }}
         {{ $output := .output | jsonify (dict "indent" "  ") }}
         {{ $outputCode := highlight $output "json" "" }}
         <div class="py-3 px-5">
@@ -1151,7 +1147,7 @@
                         <div>
                           <span class="tracking-tighter font-semibold text-sm"> VRL program </span>
 
-                          {{ highlight . "coffee" "" }}
+                          {{ partial "vrl-code.html" (dict "source" .) }}
                         </div>
                       {{ end }}
 
@@ -1197,7 +1193,7 @@
 
             <div class="mt-2 border rounded p-4 dark:border-gray-700">
               <div>
-                {{ highlight .source "coffee" "" }}
+                {{ partial "vrl-code.html" (dict "source" .source) }}
               </div>
 
               {{ with .definitions }}
@@ -1309,7 +1305,7 @@
                   <span> Source </span>
 
                   <div class="mt-1">
-                    {{ highlight .source "coffee" "" }}
+                    {{ partial "vrl-code.html" (dict "source" .source) }}
                   </div>
                 </div>
 
@@ -1384,7 +1380,7 @@
 
               <div class="mt-2 flex flex-col space-y-2">
                 {{ range . }}
-                  {{ highlight . "text" "" }}
+                  {{ partial "vrl-code.html" (dict "source" .) }}
                 {{ end }}
               </div>
             </div>
@@ -1418,7 +1414,7 @@
 
               <div class="mt-2 flex flex-col space-y-2 text-sm">
                 {{ range . }}
-                  {{ highlight . "coffee" "" }}
+                  {{ partial "vrl-code.html" (dict "source" .) }}
                 {{ end }}
               </div>
             </div>
@@ -1753,8 +1749,8 @@
 {{ define "config-examples" }}
   {{/* Fields whose value is source code (per their declared `syntax`) render their examples as a
        highlighted code block so multi-line programs keep their newlines; jsonify would escape them
-       to a literal \n. Every other syntax renders inline as JSON. Map: syntax -> Chroma lexer. */}}
-  {{ $codeLexers := dict "vrl_program" "coffee" "lua" "lua" "yaml" "yaml" "toml" "toml" }}
+       to a literal \n. Every other syntax renders inline as JSON. Map: syntax -> language. */}}
+  {{ $codeLexers := dict "vrl_program" "vrl" "lua" "lua" "yaml" "yaml" "toml" "toml" }}
   <div x-data="{ open: false }" class="mt-2.5 border rounded py-2 px-3 dark:border-gray-700">
     <span class="flex justify-between items-center">
       <span class="text-sm"> Examples </span>
@@ -1766,7 +1762,9 @@
       {{ $lexer := "" }}
       {{ with $.syntax }}{{ $lexer = index $codeLexers . }}{{ end }}
       {{ range .examples }}
-        {{ if $lexer }}
+        {{ if eq $lexer "vrl" }}
+          {{ partial "vrl-code.html" (dict "source" .) }}
+        {{ else if $lexer }}
           {{ highlight . $lexer "" }}
         {{ else }}
           {{ $json := . | jsonify (dict "indent" "  ") }}
@@ -1852,7 +1850,7 @@
         <span class="font-light"> Source </span>
 
         <div class="text-sm">
-          {{ template "code" .ctx.source }}
+          {{ partial "vrl-code.html" (dict "source" .ctx.source) }}
         </div>
       </div>
 
@@ -1879,6 +1877,13 @@
   </div>
 {{ end }}
 
+{{ define "vrl-function-types" -}}
+  &lt;{{- range $idx, $type := . -}}
+    {{- if $idx }} | {{ end -}}
+    <span class="vrl-type">{{ $type }}</span>
+  {{- end -}}&gt;
+{{- end }}
+
 {{ define "vrl-function-legend" }}
   {{/* Heroicon: outline/map */}}
   <div class="flex items-center space-x-2">
@@ -1897,24 +1902,25 @@
       />
     </svg>
 
-    <span class="font-mono text-xs text-secondary dark:text-primary font-semibold"> required </span>
+    <span class="font-mono text-xs font-bold"> required </span>
 
-    <span class="font-mono text-xs text-indigo-500 dark:text-indigo-300 font-semibold"> optional </span>
+    <span class="font-mono text-xs"> optional </span>
 
-    <span class="font-mono text-xs text-gray-500 dark:text-gray-300 font-semibold"> &lt;types | ...&gt; </span>
+    <span class="font-mono text-xs text-gray-500 dark:text-gray-300 font-semibold">
+      &lt;<span class="vrl-type">types</span> | ...&gt;
+    </span>
   </div>
 {{ end }}
 
 {{ define "vrl-function-arg-row" }}
-  {{ $color := cond .required "text-secondary dark:text-primary" "text-indigo-500 dark:text-indigo-300" }}
   <tr>
-    <td>
-      <span class="font-mono {{ $color }}{{ if .required }}font-bold{{ end }}">
+    <td class="whitespace-nowrap">
+      <span class="font-mono{{ if .required }} font-bold{{ end }}">
         {{ .name }}
       </span>
     </td>
     <td>
-      <span class="font-mono">
+      <span class="vrl-type font-mono">
         {{ range .type }}
           {{ . }}<br />
         {{ end }}
@@ -1923,16 +1929,16 @@
     <td class="leading-snug">
       {{ .description | markdownify }}
     </td>
-    <td class="overflow-auto">
-      {{ with .default }}
-        <code>{{ . }}</code>
-      {{ end }}
-    </td>
     <td>
       {{ if .required }}
         <span>yes</span>
       {{ else }}
         <span>no</span>
+      {{ end }}
+    </td>
+    <td class="overflow-auto">
+      {{ with .default }}
+        <code>{{ . }}</code>
       {{ end }}
     </td>
   </tr>
@@ -1941,14 +1947,14 @@
 {{ define "vrl-function-args" }}
   {{ $required := where . "required" true }}
   {{ $optional := where . "required" false }}
-  <table class="table-fixed">
+  <table class="table-auto">
     <thead>
       <tr>
-        <th class="w-1/6">Argument</th>
-        <th class="w-1/6">Type</th>
-        <th class="w-1/3">Description</th>
-        <th class="w-1/6">Default</th>
-        <th class="w-1/6">Required?</th>
+        <th>Argument</th>
+        <th>Type</th>
+        <th>Description</th>
+        <th>Required?</th>
+        <th>Default</th>
       </tr>
     </thead>
     <tbody>

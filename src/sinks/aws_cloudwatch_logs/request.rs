@@ -14,7 +14,7 @@ use aws_sdk_cloudwatchlogs::{
         put_log_events::{PutLogEventsError, PutLogEventsOutput},
         put_retention_policy::PutRetentionPolicyError,
     },
-    types::InputLogEvent,
+    types::{InputLogEvent, LogGroupClass as SdkLogGroupClass},
 };
 use aws_smithy_runtime_api::client::{orchestrator::HttpResponse, result::SdkError};
 use futures::{FutureExt, future::BoxFuture};
@@ -22,11 +22,14 @@ use http::HeaderValue;
 use tokio::sync::oneshot;
 
 use crate::sinks::{
-    aws_cloudwatch_logs::{config::Retention, service::CloudwatchError},
+    aws_cloudwatch_logs::{
+        config::{LogGroupClass, Retention},
+        service::CloudwatchError,
+    },
     util::http::OrderedHeaderName,
 };
 
-pub struct CloudwatchFuture {
+pub(super) struct CloudwatchFuture {
     client: RequestClient,
     state: State,
     create_missing_group: bool,
@@ -44,6 +47,16 @@ struct RequestClient {
     retention_days: u32,
     kms_key: Option<String>,
     tags: Option<HashMap<String, String>>,
+    log_group_class: Option<LogGroupClass>,
+}
+
+impl From<LogGroupClass> for SdkLogGroupClass {
+    fn from(class: LogGroupClass) -> Self {
+        match class {
+            LogGroupClass::Standard => Self::Standard,
+            LogGroupClass::InfrequentAccess => Self::InfrequentAccess,
+        }
+    }
 }
 
 type ClientResult<T, E> = BoxFuture<'static, Result<T, SdkError<E, HttpResponse>>>;
@@ -69,6 +82,7 @@ impl CloudwatchFuture {
         retention: &Retention,
         kms_key: Option<String>,
         tags: Option<HashMap<String, String>>,
+        log_group_class: Option<LogGroupClass>,
         mut events: Vec<Vec<InputLogEvent>>,
         token: Option<String>,
         token_tx: oneshot::Sender<Option<String>>,
@@ -82,6 +96,7 @@ impl CloudwatchFuture {
             retention_days,
             kms_key,
             tags,
+            log_group_class,
         };
 
         let state = if let Some(token) = token {
@@ -251,7 +266,7 @@ impl Future for CloudwatchFuture {
 }
 
 impl RequestClient {
-    pub fn put_logs(
+    fn put_logs(
         &self,
         sequence_token: Option<String>,
         log_events: Vec<InputLogEvent>,
@@ -280,9 +295,7 @@ impl RequestClient {
         })
     }
 
-    pub fn describe_stream(
-        &self,
-    ) -> ClientResult<DescribeLogStreamsOutput, DescribeLogStreamsError> {
+    fn describe_stream(&self) -> ClientResult<DescribeLogStreamsOutput, DescribeLogStreamsError> {
         let client = self.client.clone();
         let group_name = self.group_name.clone();
         let stream_name = self.stream_name.clone();
@@ -296,24 +309,26 @@ impl RequestClient {
         })
     }
 
-    pub fn create_log_group(&self) -> ClientResult<(), CreateLogGroupError> {
+    fn create_log_group(&self) -> ClientResult<(), CreateLogGroupError> {
         let client = self.client.clone();
         let group_name = self.group_name.clone();
         let kms_key = self.kms_key.clone();
         let tags = self.tags.clone();
+        let log_group_class = self.log_group_class.clone();
         Box::pin(async move {
             client
                 .create_log_group()
                 .log_group_name(group_name)
                 .set_kms_key_id(kms_key)
                 .set_tags(tags)
+                .set_log_group_class(log_group_class.map(Into::into))
                 .send()
                 .await?;
             Ok(())
         })
     }
 
-    pub fn create_log_stream(&self) -> ClientResult<(), CreateLogStreamError> {
+    fn create_log_stream(&self) -> ClientResult<(), CreateLogStreamError> {
         let client = self.client.clone();
         let group_name = self.group_name.clone();
         let stream_name = self.stream_name.clone();
@@ -328,7 +343,7 @@ impl RequestClient {
         })
     }
 
-    pub fn put_retention_policy(&self) -> ClientResult<(), PutRetentionPolicyError> {
+    fn put_retention_policy(&self) -> ClientResult<(), PutRetentionPolicyError> {
         let client = self.client.clone();
         let group_name = self.group_name.clone();
         let retention_days = self.retention_days;

@@ -46,11 +46,11 @@ flowchart TB
 ```
 
 The test runs twice: once with HTTP ingress and once with gRPC ingress.
-Before Rust validation, [finalize.py](data/finalize.py) allows Kafka consumers to finish,
-stops the producers and input Collector, then gracefully stops Vector while the
-output Collector still accepts traces. It waits up to 120 seconds for the expected
-span count before stopping the output Collector. An unclean Vector exit fails the
-run. Compose waits for capture finalization to finish.
+Before Rust validation, vdev runs the `lifecycle` steps in [test.yaml](config/test.yaml).
+They allow Kafka consumers to finish, stop the producers and input Collector, then
+gracefully stop Vector while the output Collector still accepts traces.
+[drain_check.py](data/drain_check.py) then waits up to 120 seconds for the expected
+span count before the output Collector stops. An unclean Vector exit fails the run.
 Rust reads the finalized files, so retries do not need a fresh environment.
 The idle `demo-ready` container keeps the environment active until harness cleanup.
 
@@ -86,8 +86,9 @@ writes `output.jsonl`.
 
 The [Rust test](../opentelemetry/multiservice_traces/mod.rs) verifies:
 
-- Completion: requires a clean Vector shutdown and finalized captures. Fails if
-  the output capture does not reach the expected span count within 120 seconds.
+- Completion: fails if the output capture does not reach the expected span count
+  within 120 seconds. vdev's lifecycle fails the run before validation on an unclean
+  Vector shutdown.
 - Service coverage: requires spans from 14 services exercised by the workload.
 - Trace shapes: requires roots, multi-span traces, children with captured
   parents, cross-service parent relationships, and error spans.
@@ -113,10 +114,11 @@ With Docker available, run both transports:
 cargo vdev e2e run opentelemetry-traces-multiservice --always-show-logs
 ```
 
-To run one transport, add `-e 0.159.0-otlphttp` (HTTP) or `-e 0.159.0-otlp` (gRPC).
+To run one transport, add `-e otlphttp` (HTTP) or `-e otlp` (gRPC).
 
 In CI, a Vector-team member can submit a PR review starting with
-`/ci-run-e2e-opentelemetry-traces-multiservice` to test the reviewed commit.
+`/ci-run-e2e-opentelemetry-traces-multiservice` to test the reviewed commit, or
+`/ci-run-e2e-trace-model` to also run the [Datadog Agent trace test](../datadog-traces/README.md).
 Comments, “run all” commands, automatic PR CI, and schedules do not trigger it.
 
 Read the results on the CI job's summary page. Download the

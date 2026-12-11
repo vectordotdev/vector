@@ -10,7 +10,7 @@ The changelog fragments are located in `changelog.d/`.
 ## Prerequisites
 
 Check whether [vdev](https://crates.io/crates/vdev) is installed, and that it is version
-0.3.15 or newer:
+0.3.47 or newer:
 
     vdev --version
 
@@ -40,12 +40,16 @@ Examples:
 
     vdev changelog new fix 42_kafka_ack_race
     vdev changelog new enhancement retry_backoff_config
+    vdev changelog new perf websocket_batch_processing
     vdev changelog new breaking env_var_interpolation
 
 ### When do I need a fragment?
 
 Add a fragment when the change is user-observable: it alters behavior, configuration, output
 format, performance, or security posture that a Vector user would notice.
+
+For a new deprecation announcement, add a notice to [`deprecation.d/`](../deprecation.d/README.md)
+instead, following the [deprecation policy](../docs/DEPRECATION_POLICY.md).
 
 Skip the fragment (and add the `no-changelog` label) for internal-only changes: refactors with
 no behavior change, CI/test tooling, documentation, or dependency bumps that don't affect behavior.
@@ -60,8 +64,8 @@ with the name of the release (e.g. '0.42.0.cue').
 
 ### Pull Requests
 
-By default, PRs are required to add at least one entry to this directory.
-This is enforced during CI.
+By default, PRs are required to add at least one entry to this directory or a new deprecation
+announcement to `deprecation.d/`. This is enforced during CI.
 
 To mark a PR as not requiring user-facing changelog notes, add the label 'no-changelog'.
 
@@ -97,6 +101,7 @@ The valid fragment types and their descriptions are defined by `vdev changelog t
     security     A change that has security implications.
     feature      A change that introduces a new feature.
     enhancement  A change that enhances existing functionality in a user perceivable way.
+    perf         A change that improves performance without changing behavior.
     fix          A change that fixes a bug.
 
 #### Fragment contents
@@ -107,13 +112,9 @@ For this reason, when creating the content in a fragment, the format must be ren
 For example, avoid separating content with markdown header syntax, as it will render
 as a heading in the main changelog rather than a list item. Instead, separate content with newlines.
 
-A good fragment answers three questions:
-
-1. How does this change affect user-visible behavior?
-2. Which components are affected?
-3. Which config fields are introduced or affected?
-
-Finally, a good fragment is concise and avoids implementation details.
+Lead with a concise description of the change to user-facing behavior, configuration, or
+usage. Name the affected components and use the terms readers see in their configuration,
+queries, or output. Omit Rust type names, module paths, and other implementation details.
 
 ### Breaking changes
 
@@ -135,7 +136,7 @@ Do not prefix usernames with `@`.
 
 ### Non-breaking
 
-`fix`, `feature`, `enhancement`, and `security` fragments are free-form markdown followed by an
+`fix`, `feature`, `enhancement`, `perf`, and `security` fragments are free-form markdown followed by an
 `authors:` line. The whole body becomes a single bullet in the release changelog list, so avoid
 markdown headings inside the body.
 

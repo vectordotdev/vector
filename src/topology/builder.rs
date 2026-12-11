@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use futures::{FutureExt, StreamExt, TryStreamExt, stream::FuturesOrdered};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::Either, stream::FuturesOrdered};
 use futures_util::stream::FuturesUnordered;
 use metrics::Counter;
 use stream_cancel::{StreamExt as StreamCancelExt, Trigger, Tripwire};
@@ -31,10 +31,12 @@ use vector_lib::{
             },
         },
     },
-    cpu_time::{self, CpuTimedExt, spawn_timed},
+    cpu_time::{self, CpuScopedFuture, CpuTimedExt, CpuTimedFuture, spawn_timed},
     enrichment::Table,
     extra_context::ExtraContext,
-    internal_event::{self, CountByteSize, EventsSent, InternalEventHandle as _, Registered},
+    internal_event::{
+        self, CountByteSize, EventsSent, InternalEventHandle as _, Registered, register,
+    },
     latency::LatencyRecorder,
     schema::Definition,
     source_sender::{DEFAULT_CHUNK_SIZE_EVENTS, SourceSenderItem},
@@ -63,9 +65,11 @@ use crate::{
     },
     event::{EventArray, EventContainer},
     internal_events::EventsReceived,
-    shutdown::SourceShutdownCoordinator,
+    shutdown::{ShutdownSignal, SourceShutdownCoordinator},
     topology::task::TaskError,
-    transforms::{SyncTransform, TaskTransform, Transform, TransformOutputs, TransformOutputsBuf},
+    transforms::{
+        ErasedSyncTransform, TaskTransform, Transform, TransformOutputs, TransformOutputsBuf,
+    },
 };
 
 static ENRICHMENT_TABLES: LazyLock<vector_lib::enrichment::TableRegistry> =
@@ -130,6 +134,7 @@ struct Builder<'a> {
     config: &'a super::Config,
     diff: &'a ConfigDiff,
     shutdown_coordinator: SourceShutdownCoordinator,
+    source_shutdown_guards: HashMap<ComponentKey, ShutdownSignal>,
     errors: Vec<String>,
     outputs: HashMap<OutputId, UnboundedSender<fanout::ControlMessage>>,
     tasks: HashMap<ComponentKey, Task>,
@@ -163,6 +168,7 @@ impl<'a> Builder<'a> {
             diff,
             buffers,
             shutdown_coordinator: SourceShutdownCoordinator::default(),
+            source_shutdown_guards: HashMap::new(),
             errors: vec![],
             outputs: HashMap::new(),
             tasks: HashMap::new(),
@@ -198,6 +204,7 @@ impl<'a> Builder<'a> {
                 source_tasks,
                 healthchecks: self.healthchecks,
                 shutdown_coordinator: self.shutdown_coordinator,
+                source_shutdown_guards: self.source_shutdown_guards,
                 detach_triggers: self.detach_triggers,
                 metrics_storage: METRICS_STORAGE.clone(),
                 utilization: self
@@ -416,6 +423,8 @@ impl<'a> Builder<'a> {
         let (shutdown_signal, force_shutdown_tripwire) = self
             .shutdown_coordinator
             .register_source(key, INTERNAL_SOURCES.contains(&typetag));
+        self.source_shutdown_guards
+            .insert(key.clone(), shutdown_signal.clone());
 
         let context = SourceContext {
             key: key.clone(),
@@ -571,29 +580,24 @@ impl<'a> Builder<'a> {
             merged_schema_definition: merged_definition.clone(),
             schema: self.config.schema,
             extra_context: self.extra_context.clone(),
-            // Resolve the per-component CPU counter inside the transform span so it
-            // picks up component_id/component_kind/component_type tags. The same
-            // handle is shared between the main transform task and any helper
-            // tokio tasks the transform spawns at construction time. On platforms
-            // without per-thread CPU time, `register_counter` returns a noop
-            // handle and the metric is silently omitted.
-            //
-            // `None` when `measure_cpu_usage` is false (the default): no counter
-            // is registered and no per-poll `ThreadTime` measurement takes place.
-            cpu_ns: if transform.measure_cpu_usage {
-                Some(cpu_time::register_counter())
-            } else {
-                None
-            },
         };
 
-        let node = TransformNode::from_parts(key.clone(), &context, transform, &input_definitions);
+        // Registered inside the component span so that the counter picks up its tags.
+        let cpu_ns = transform.measure_cpu_usage.then(cpu_time::register_counter);
 
-        let transform = match transform
-            .inner
-            .build(&context)
-            .instrument(Span::current())
-            .await
+        let node = TransformNode::from_parts(
+            key.clone(),
+            &context,
+            transform,
+            &input_definitions,
+            cpu_ns.clone(),
+        );
+
+        let transform = match cpu_scoped_if(
+            transform.inner.build(&context).instrument(Span::current()),
+            cpu_ns,
+        )
+        .await
         {
             Err(error) => {
                 self.errors.push(format!("Transform \"{key}\": {error}"));
@@ -701,6 +705,8 @@ impl<'a> Builder<'a> {
             }
         };
 
+        let (trigger, tripwire) = Tripwire::new();
+
         let cx = SinkContext {
             healthcheck,
             globals: self.config.global.clone(),
@@ -711,17 +717,19 @@ impl<'a> Builder<'a> {
             app_name: crate::get_app_name().to_string(),
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: self.extra_context.clone(),
+            input_detach: Some(tripwire.clone()),
         };
 
-        let (sink, healthcheck) = match sink.build(cx).await {
+        // Registered inside the component span so that the counter picks up its tags.
+        let cpu_ns = sink.measure_cpu_usage.then(cpu_time::register_counter);
+
+        let (sink, healthcheck) = match cpu_scoped_if(sink.build(cx), cpu_ns.clone()).await {
             Err(error) => {
                 self.errors.push(format!("Sink \"{key}\": {error}"));
                 return;
             }
             Ok(built) => built,
         };
-
-        let (trigger, tripwire) = Tripwire::new();
 
         let utilization_sender = self
             .utilization_registry
@@ -744,7 +752,7 @@ impl<'a> Builder<'a> {
 
             let mut rx = Utilization::new(utilization_sender, component_key.clone(), rx);
 
-            let events_received = register!(EventsReceived);
+            let events_received = register(EventsReceived);
             sink.run(
                 rx.by_ref()
                     .filter(|events: &EventArray| ready(filter_events_type(events, input_type)))
@@ -757,15 +765,22 @@ impl<'a> Builder<'a> {
                     .take_until_if(tripwire),
             )
             .await
-            .map(|()| {
-                debug!("Sink finished normally.");
-                TaskOutput::Sink(rx)
-            })
             .inspect_err(|error| debug!(%error, "Sink finished with an error."))
-            .map_err(Into::into)
+            .map_err(TaskError::from)?;
+
+            // Let the sink flush its final batch before waiting for acknowledgements.
+            // This is a no-op if a reload interrupted the stream before EOF.
+            rx.get_mut()
+                .finish()
+                .await
+                .map_err(|error| TaskError::wrapped(Box::new(error)))?;
+            debug!("Sink finished normally.");
+            Ok(TaskOutput::Sink(rx))
         };
 
-        let task = Task::new(key.clone(), typetag, sink);
+        // Connections opened by the healthcheck can be pooled and reused by the sink.
+        let healthcheck = cpu_scoped_if(healthcheck, cpu_ns.clone());
+        let task = Task::new(key.clone(), typetag, cpu_timed_if(sink, cpu_ns));
 
         let component_key = key.clone();
         let healthcheck_task = async move {
@@ -818,8 +833,6 @@ impl<'a> Builder<'a> {
         input_rx: BufferReceiver<EventArray>,
     ) -> (Task, HashMap<OutputId, fanout::ControlChannel>) {
         match transform {
-            // TODO: avoid the double boxing for function transforms here
-            Transform::Function(t) => self.build_sync_transform(Box::new(t), node, input_rx),
             Transform::Synchronous(t) => self.build_sync_transform(t, node, input_rx),
             Transform::Task(t) => self.build_task_transform(t, node, input_rx),
         }
@@ -827,7 +840,7 @@ impl<'a> Builder<'a> {
 
     fn build_sync_transform(
         &self,
-        t: Box<dyn SyncTransform>,
+        t: Arc<dyn ErasedSyncTransform>,
         node: TransformNode,
         input_rx: BufferReceiver<EventArray>,
     ) -> (Task, HashMap<OutputId, fanout::ControlChannel>) {
@@ -843,31 +856,14 @@ impl<'a> Builder<'a> {
             node.input_details.data_type(),
             outputs,
             LatencyRecorder::new(self.config.global.latency_ewma_alpha),
-            node.cpu_ns.clone(),
         );
 
-        // Attribute the runner task's per-poll CPU time (driver loop +,
-        // for the inline variant, the transform body) to the component. The
-        // concurrent variant additionally spawns transform invocations onto
-        // their own tasks with `spawn_timed`, which feed the same counter.
-        // When `cpu_ns` is `None` the futures are returned as-is — no
-        // `ThreadTime` sampling takes place.
+        // The concurrent variant spawns transform invocations onto their own
+        // tasks with `spawn_timed`, which inherit the counter.
         let transform = if node.enable_concurrency {
-            let fut = runner.run_concurrently();
-
-            if let Some(cpu_ns) = node.cpu_ns {
-                fut.cpu_timed(cpu_ns).boxed()
-            } else {
-                fut.boxed()
-            }
+            cpu_timed_if(runner.run_concurrently(), node.cpu_ns).boxed()
         } else {
-            let fut = runner.run_inline();
-
-            if let Some(cpu_ns) = node.cpu_ns {
-                fut.cpu_timed(cpu_ns).boxed()
-            } else {
-                fut.boxed()
-            }
+            cpu_timed_if(runner.run_inline(), node.cpu_ns).boxed()
         };
 
         let transform = async move {
@@ -923,7 +919,7 @@ impl<'a> Builder<'a> {
         let output_sender = sender.clone();
         let input_rx = Utilization::new(sender, key.clone(), input_rx.into_stream());
 
-        let events_received = register!(EventsReceived);
+        let events_received = register(EventsReceived);
         let filtered = input_rx
             .filter(move |events| ready(filter_events_type(events, input_type)))
             .inspect(move |events| {
@@ -932,7 +928,7 @@ impl<'a> Builder<'a> {
                     events.estimated_json_encoded_size_of(),
                 ));
             });
-        let events_sent = register!(EventsSent::from(internal_event::Output(None)));
+        let events_sent = register(EventsSent::from(internal_event::Output(None)));
         let output_id = Arc::new(OutputId {
             component: key.clone(),
             port: None,
@@ -950,24 +946,27 @@ impl<'a> Builder<'a> {
             .map(|(key, value)| (key, Arc::new(value)))
             .collect();
 
-        let stream = t
-            .transform(Box::pin(filtered))
-            .map(move |mut events| {
-                for event in events.iter_events_mut() {
-                    update_runtime_schema_definition(event, &output_id, &schema_definition_map);
-                }
-                let now = Instant::now();
-                latency_recorder.on_send(&mut events, now);
-                (events, now)
-            })
-            .inspect(move |(events, _): &(EventArray, Instant)| {
-                events_sent.emit(CountByteSize(
-                    events.len(),
-                    events.estimated_json_encoded_size_of(),
-                ));
-            });
-        let stream = OutputUtilization::new(output_sender, stream);
+        // The stream is built inside the task so that helper tasks spawned by
+        // `transform()` inherit the component's CPU counter.
         let transform = async move {
+            let stream = t
+                .transform(Box::pin(filtered))
+                .map(move |mut events| {
+                    for event in events.iter_events_mut() {
+                        update_runtime_schema_definition(event, &output_id, &schema_definition_map);
+                    }
+                    let now = Instant::now();
+                    latency_recorder.on_send(&mut events, now);
+                    (events, now)
+                })
+                .inspect(move |(events, _): &(EventArray, Instant)| {
+                    events_sent.emit(CountByteSize(
+                        events.len(),
+                        events.estimated_json_encoded_size_of(),
+                    ));
+                });
+            let stream = OutputUtilization::new(output_sender, stream);
+
             debug!("Task transform starting.");
 
             match fanout.send_stream(stream).await {
@@ -982,11 +981,7 @@ impl<'a> Builder<'a> {
             }
         };
 
-        let transform = if let Some(cpu_ns) = cpu_ns {
-            transform.cpu_timed(cpu_ns).boxed()
-        } else {
-            transform.boxed()
-        };
+        let transform = cpu_timed_if(transform, cpu_ns).boxed();
 
         let mut outputs = HashMap::new();
         outputs.insert(OutputId::from(&key), control);
@@ -994,6 +989,23 @@ impl<'a> Builder<'a> {
         let task = Task::new(key, typetag, transform);
 
         (task, outputs)
+    }
+}
+
+/// Times `future` with `cpu_ns` when CPU usage measurement is enabled for the component.
+fn cpu_timed_if<F: Future>(future: F, cpu_ns: Option<Counter>) -> Either<CpuTimedFuture<F>, F> {
+    match cpu_ns {
+        Some(counter) => Either::Left(future.cpu_timed(counter)),
+        None => Either::Right(future),
+    }
+}
+
+/// Makes `cpu_ns` inheritable by tasks spawned from `future` when CPU usage measurement is
+/// enabled for the component, without timing `future` itself.
+fn cpu_scoped_if<F: Future>(future: F, cpu_ns: Option<Counter>) -> Either<CpuScopedFuture<F>, F> {
+    match cpu_ns {
+        Some(counter) => Either::Left(future.cpu_scoped(counter)),
+        None => Either::Right(future),
     }
 }
 
@@ -1106,6 +1118,10 @@ pub struct TopologyPieces {
     pub(crate) source_tasks: HashMap<ComponentKey, Task>,
     pub(super) healthchecks: HashMap<ComponentKey, Task>,
     pub(crate) shutdown_coordinator: SourceShutdownCoordinator,
+    /// A copy of each source's shutdown signal, held by the topology until the source task's error
+    /// is reported. The source counts as finished only once every copy is dropped, so the error is
+    /// always observable by then.
+    pub(crate) source_shutdown_guards: HashMap<ComponentKey, ShutdownSignal>,
     pub(crate) detach_triggers: HashMap<ComponentKey, Trigger>,
     pub(crate) metrics_storage: MetricsStorage,
     pub(crate) utilization: Option<(UtilizationEmitter, UtilizationRegistry)>,
@@ -1262,6 +1278,7 @@ impl TransformNode {
         context: &TransformContext,
         transform: &TransformOuter<OutputId>,
         schema_definition: &[(OutputId, Definition)],
+        cpu_ns: Option<Counter>,
     ) -> Self {
         Self {
             key,
@@ -1270,31 +1287,29 @@ impl TransformNode {
             input_details: transform.inner.input(),
             outputs: transform.inner.outputs(context, schema_definition),
             enable_concurrency: transform.inner.enable_concurrency(),
-            cpu_ns: context.cpu_ns.clone(),
+            cpu_ns,
         }
     }
 }
 
 struct Runner {
-    transform: Box<dyn SyncTransform>,
+    transform: Arc<dyn ErasedSyncTransform>,
     input_rx: Option<BufferReceiver<EventArray>>,
     input_type: DataType,
     outputs: TransformOutputs,
     timer_tx: UtilizationComponentSender,
     latency_recorder: LatencyRecorder,
     events_received: Registered<EventsReceived>,
-    cpu_ns: Option<Counter>,
 }
 
 impl Runner {
     fn new(
-        transform: Box<dyn SyncTransform>,
+        transform: Arc<dyn ErasedSyncTransform>,
         input_rx: BufferReceiver<EventArray>,
         timer_tx: UtilizationComponentSender,
         input_type: DataType,
         outputs: TransformOutputs,
         latency_recorder: LatencyRecorder,
-        cpu_ns: Option<Counter>,
     ) -> Self {
         Self {
             transform,
@@ -1303,8 +1318,7 @@ impl Runner {
             outputs,
             timer_tx,
             latency_recorder,
-            events_received: register!(EventsReceived),
-            cpu_ns,
+            events_received: register(EventsReceived),
         }
     }
 
@@ -1329,6 +1343,7 @@ impl Runner {
         const INLINE_BATCH_SIZE: usize = 128;
 
         let mut outputs_buf = self.outputs.new_buf_with_capacity(INLINE_BATCH_SIZE);
+        let mut executor = Arc::clone(&self.transform).create_executor();
 
         let mut input_rx = self
             .input_rx
@@ -1338,12 +1353,25 @@ impl Runner {
             .filter(move |events| ready(filter_events_type(events, self.input_type)));
 
         self.timer_tx.try_send_start_wait();
-        while let Some(events) = input_rx.next().await {
-            self.on_events_received(&events);
-            self.transform.transform_all(events, &mut outputs_buf);
-            self.send_outputs(&mut outputs_buf)
-                .await
-                .map_err(TaskError::wrapped)?;
+        let mut control_channels_open = true;
+        loop {
+            tokio::select! {
+                biased;
+
+                open = self.outputs.recv_control_message(), if control_channels_open => {
+                    control_channels_open = open;
+                }
+                events = input_rx.next() => {
+                    let Some(events) = events else {
+                        break;
+                    };
+                    self.on_events_received(&events);
+                    executor.transform_all(events, &mut outputs_buf);
+                    self.send_outputs(&mut outputs_buf)
+                        .await
+                        .map_err(TaskError::wrapped)?;
+                }
+            }
         }
 
         Ok(TaskOutput::Transform)
@@ -1362,6 +1390,7 @@ impl Runner {
 
         let mut in_flight = FuturesOrdered::new();
         let mut shutting_down = false;
+        let mut control_channels_open = true;
 
         self.timer_tx.try_send_start_wait();
         loop {
@@ -1379,6 +1408,11 @@ impl Runner {
                     }
                 }
 
+                // Disabled once input ends, so that the `else` branch can end the loop.
+                open = self.outputs.recv_control_message(), if control_channels_open && !shutting_down => {
+                    control_channels_open = open;
+                }
+
                 input_arrays = input_rx.next(), if in_flight.len() < *TRANSFORM_CONCURRENCY_LIMIT && !shutting_down => {
                     if let Some(input_arrays) = input_arrays {
                         let mut len = 0;
@@ -1387,20 +1421,12 @@ impl Runner {
                             len += events.len();
                         }
 
-                        let mut t = self.transform.clone();
+                        let transform_template = Arc::clone(&self.transform);
                         let mut outputs_buf = self.outputs.new_buf_with_capacity(len);
-                        // Hook CPU-time accounting onto the spawned task at
-                        // the `Future::poll` boundary.
-                        // This is a separate task from the current one, so there is no double-counting.
-                        let task = spawn_timed(
-                            async move {
-                                for events in input_arrays {
-                                    t.transform_all(events, &mut outputs_buf);
-                                }
-                                outputs_buf
-                            },
-                            self.cpu_ns.clone(),
-                        );
+                        let task = spawn_timed(async move {
+                            transform_template.transform_batch(input_arrays, &mut outputs_buf);
+                            outputs_buf
+                        });
                         in_flight.push_back(task);
                     } else {
                         shutting_down = true;

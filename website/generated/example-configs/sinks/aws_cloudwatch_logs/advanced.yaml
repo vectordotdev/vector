@@ -11,5 +11,6 @@ sinks:
       codec: json
     endpoint: http://127.0.0.0:5000/path/to/service
     group_name: group-name
+    log_group_class: infrequent_access
     region: us-east-1
     stream_name: stream-{{ host }}

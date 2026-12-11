@@ -12,7 +12,7 @@ releases: "0.59.0": {
 		- [10 enhancements](/releases/0.59.0/#enhancements)
 		- [20 bug fixes](/releases/0.59.0/#bug-fixes)
 
-		Upgrading to 0.59? Read the [upgrade guide](/highlights/2026-10-05-0-59-0-upgrade-guide/).
+		Upgrading to 0.59? Read the [upgrade guide](/releases/0.59.0/#upgrade-guide).
 		"""#
 
 	date: "2026-10-06"
@@ -39,7 +39,7 @@ releases: "0.59.0": {
 				it writes newline-delimited JSON, rather than the one-array-per-batch framing used for block blobs.
 				Explicitly configured `framing` is always used as given.
 				"""#
-			pr_numbers: [25627]
+			pr_numbers:   [25627]
 			contributors: ["danielku15"]
 		},
 		{
@@ -47,7 +47,7 @@ releases: "0.59.0": {
 			description: #"""
 				The `prometheus_scrape` source now supports configuring HTTP request headers.
 				"""#
-			pr_numbers: [26075]
+			pr_numbers:   [26075]
 			contributors: ["arfa79"]
 		},
 		{
@@ -55,7 +55,7 @@ releases: "0.59.0": {
 			description: #"""
 				The `loki` sink now supports the `healthcheck.uri` field to customize the healthcheck endpoint.
 				"""#
-			pr_numbers: [24651]
+			pr_numbers:   [24651]
 			contributors: ["simonhammes"]
 		},
 		{
@@ -66,7 +66,7 @@ releases: "0.59.0": {
 				Systemd sockets are passed in blocking mode, but tokio expects them to be in non-blocking mode.
 				Therefore, always set sockets from systemd to non-blocking.
 				"""#
-			pr_numbers: [24308]
+			pr_numbers:   [24308]
 			contributors: ["j-c-fuchs", "aagor"]
 		},
 		{
@@ -77,7 +77,7 @@ releases: "0.59.0": {
 				sinks (such as Datadog Metrics) that overwrite earlier values for an identical
 				timestamp.
 				"""#
-			pr_numbers: [24421]
+			pr_numbers:   [24421]
 			contributors: ["kaarolch"]
 		},
 		{
@@ -87,7 +87,7 @@ releases: "0.59.0": {
 
 				When the unread-byte count is unavailable, Vector increments `files_unwatched_with_unknown_bytes_total` instead. This counter counts unwatch events with unknown unread size, including gzipped files, skipped gzip readers, and metadata failures; it does not measure lost bytes. Gzip files are not decompressed solely to calculate telemetry. Both metrics use the existing `reached_eof` label and optional `file` label, and `files_unwatched_total` continues to count all unwatch events.
 				"""#
-			pr_numbers: [24676]
+			pr_numbers:   [24676]
 			contributors: ["akashvbabu91"]
 		},
 		{
@@ -95,7 +95,7 @@ releases: "0.59.0": {
 			description: #"""
 				The NATS JetStream source now automatically recovers when the pull stream terminates due to a connection close event (e.g., during NATS rolling upgrades or lame duck mode). Previously, the source would silently stop consuming messages. It now reconnects and rebuilds the pull consumer stream with exponential backoff.
 				"""#
-			pr_numbers: [25042]
+			pr_numbers:   [25042]
 			contributors: ["benjamin-awd"]
 		},
 		{
@@ -108,7 +108,7 @@ releases: "0.59.0": {
 				specified idle time, detecting and closing connections where the remote peer has disappeared
 				without sending a FIN or RST packet (for example, due to an abrupt machine failure).
 				"""#
-			pr_numbers: [25062]
+			pr_numbers:   [25062]
 			contributors: ["erhudy"]
 		},
 		{
@@ -122,7 +122,7 @@ releases: "0.59.0": {
 
 				This replaces the previous non-`_total` metric names. The previous metric names without the `_total` suffix are still emitted but are deprecated and will be removed in a future release.
 				"""#
-			pr_numbers: [26405, 25459]
+			pr_numbers:   [26405, 25459]
 			contributors: ["nanookclaw", "thomasqueirozb"]
 		},
 		{
@@ -130,7 +130,7 @@ releases: "0.59.0": {
 			description: #"""
 				gRPC-based sources (`vector`, `opentelemetry`) now include the underlying error when a compressed request payload fails to decompress, instead of the generic `reached impossible error during decompressor finalization` message. Decompression failures (for example, a corrupt or truncated gzip stream) are now diagnosable from the returned status and the sender's logs.
 				"""#
-			pr_numbers: [25796]
+			pr_numbers:   [25796]
 			contributors: ["Stunned1"]
 		},
 		{
@@ -139,7 +139,7 @@ releases: "0.59.0": {
 				Reduced memory allocated per log line in the `kubernetes_logs` source by around
 				0.4–0.6 KB.
 				"""#
-			pr_numbers: [26490]
+			pr_numbers:   [26490]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -147,7 +147,7 @@ releases: "0.59.0": {
 			description: #"""
 				`vector test` now reports ambiguous output names as configuration errors instead of panicking.
 				"""#
-			pr_numbers: [26504]
+			pr_numbers:   [26504]
 			contributors: ["blackmore-technology-group"]
 		},
 		{
@@ -155,7 +155,7 @@ releases: "0.59.0": {
 			description: #"""
 				Renamed the aggregate transform's `aggregate_failed_updates` internal counter to `aggregate_failed_updates_total`, matching Vector's counter naming convention. The previous `aggregate_failed_updates` name is still emitted but is deprecated and will be removed in a future release.
 				"""#
-			pr_numbers: [26407]
+			pr_numbers:   [26407]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -174,7 +174,7 @@ releases: "0.59.0": {
 				  form will still parse, but the logical type is **silently ignored** and the field is treated
 				  as a plain primitive.
 				"""#
-			pr_numbers: [26146]
+			pr_numbers:   [26146]
 			contributors: ["omwbennett"]
 		},
 		{
@@ -182,7 +182,7 @@ releases: "0.59.0": {
 			description: #"""
 				The `blackhole` sink now rejects `rate: 0` during configuration validation instead of panicking when it receives events.
 				"""#
-			pr_numbers: [26048]
+			pr_numbers:   [26048]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -195,7 +195,7 @@ releases: "0.59.0": {
 				`expire_metrics_secs`, which the continuously republished values previously
 				prevented.
 				"""#
-			pr_numbers: [25994]
+			pr_numbers:   [25994]
 			contributors: ["bruceg"]
 		},
 		{
@@ -205,7 +205,7 @@ releases: "0.59.0": {
 
 				`max_length` can lower the per-message ceiling. Setting it above 128 MiB raises both the per-message ceiling and the aggregate limit to that value.
 				"""#
-			pr_numbers: [26302]
+			pr_numbers:   [26302]
 			contributors: ["pront"]
 		},
 		{
@@ -215,7 +215,7 @@ releases: "0.59.0": {
 
 				`pending_messages_limit` now defaults to 4096. It was previously unset and therefore unbounded.
 				"""#
-			pr_numbers: [26301]
+			pr_numbers:   [26301]
 			contributors: ["pront"]
 		},
 		{
@@ -223,7 +223,7 @@ releases: "0.59.0": {
 			description: #"""
 				Fixed generated configuration schemas for flattened optional internally-tagged enums. Configs that omit the flattened block now validate: the schema encodes `None` as a missing tag field rather than JSON `null`, matching `serde`.
 				"""#
-			pr_numbers: [26248]
+			pr_numbers:   [26248]
 			contributors: ["bruceg"]
 		},
 		{
@@ -234,7 +234,7 @@ releases: "0.59.0": {
 				object-store key prefix). Confinement is now selected by the field's type rather than by
 				inspecting the template content, so such templates use prefix confinement instead.
 				"""#
-			pr_numbers: [26011]
+			pr_numbers:   [26011]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -249,7 +249,7 @@ releases: "0.59.0": {
 				`component_errors_total` with `error_code` `empty_tracer_payloads`. Indexed `idxTracerPayloads`
 				entries are recognized but not converted (`error_code` `idx_tracer_payloads`).
 				"""#
-			pr_numbers: [26307]
+			pr_numbers:   [26307]
 			contributors: ["bruceg"]
 		},
 		{
@@ -261,7 +261,7 @@ releases: "0.59.0": {
 				preserved. The `datadog_traces` sink encodes those fields back into the Agent protobuf.
 				`containerDebug` and `rareSamplerEnabled` are decoded from the wire but are not copied onto events.
 				"""#
-			pr_numbers: [26307]
+			pr_numbers:   [26307]
 			contributors: ["bruceg"]
 		},
 		{
@@ -272,7 +272,7 @@ releases: "0.59.0": {
 				payloads. The batch goal is derived automatically as `max_payload_bytes - 750,000` bytes,
 				keeping the same safety headroom as the previous hardcoded defaults.
 				"""#
-			pr_numbers: [26396]
+			pr_numbers:   [26396]
 			contributors: ["dd-sebastien-lb"]
 		},
 		{
@@ -285,7 +285,7 @@ releases: "0.59.0": {
 				forwarded unchanged when they fit the payload limit, allowing the Datadog
 				intake to truncate them.
 				"""#
-			pr_numbers: [26512]
+			pr_numbers:   [26512]
 			contributors: ["bruceg"]
 		},
 		{
@@ -302,7 +302,7 @@ releases: "0.59.0": {
 				Sketch metrics (distributions and histograms) are unaffected and continue to be submitted to
 				`/api/beta/sketches`.
 				"""#
-			pr_numbers: [26285]
+			pr_numbers:   [26285]
 			contributors: ["stephenwakely"]
 		},
 		{
@@ -310,7 +310,7 @@ releases: "0.59.0": {
 			description: #"""
 				Decoding Vector's native protobuf format (`decoding.codec = "native"`) and disk-buffer records no longer panics when an event variant is missing or unrecognized, when a float field is `NaN`, or when an AgentDDSketch has mismatched bin lists. Those payloads are rejected, dropped, and reported through existing decode/buffer error telemetry. A `NaN` float in event data or metadata rejects the entire record rather than rewriting the value.
 				"""#
-			pr_numbers: [26292]
+			pr_numbers:   [26292]
 			contributors: ["bruceg"]
 		},
 		{
@@ -318,7 +318,7 @@ releases: "0.59.0": {
 			description: #"""
 				Fixed the `file` source hanging during fingerprinting when a file is smaller than `fingerprint.ignored_header_bytes`. Incomplete files are retried when more data becomes available.
 				"""#
-			pr_numbers: [26481]
+			pr_numbers:   [26481]
 			contributors: ["pront"]
 		},
 		{
@@ -328,7 +328,7 @@ releases: "0.59.0": {
 				metric on Linux, reporting the number of Out-Of-Memory kill events recorded by
 				the kernel.
 				"""#
-			pr_numbers: [25802]
+			pr_numbers:   [25802]
 			contributors: ["simonhammes"]
 		},
 		{
@@ -336,7 +336,7 @@ releases: "0.59.0": {
 			description: #"""
 				Added bearer authentication strategy to HTTP server sources. The `http_server`, `heroku_logs`, and `websocket_server` components now support `strategy = "bearer"` in their `auth` configuration, allowing token-based authentication via the `Authorization: Bearer <token>` header.
 				"""#
-			pr_numbers: [25073]
+			pr_numbers:   [25073]
 			contributors: ["steveduan-IDME"]
 		},
 		{
@@ -344,7 +344,7 @@ releases: "0.59.0": {
 			description: #"""
 				TCP source acknowledgement and TLS connection error logs now include the remote `peer_addr`.
 				"""#
-			pr_numbers: [26467]
+			pr_numbers:   [26467]
 			contributors: ["pront"]
 		},
 		{
@@ -356,7 +356,7 @@ releases: "0.59.0": {
 				The `kubernetes_logs` source now uses Kubernetes v1.32 API bindings. Kubernetes
 				1.31 reached end of life on 2025-11-11 and is no longer supported.
 				"""#
-			pr_numbers: [26506]
+			pr_numbers:   [26506]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -364,7 +364,7 @@ releases: "0.59.0": {
 			description: #"""
 				The `lua` transform no longer panics when a metric tag contains a value that cannot be converted to a string (e.g. a boolean or a nested table). Such values now produce a Lua conversion error and the event is discarded.
 				"""#
-			pr_numbers: [26319]
+			pr_numbers:   [26319]
 			contributors: ["quwin"]
 		},
 		{
@@ -375,7 +375,7 @@ releases: "0.59.0": {
 				processing time. Both are disabled by default and can be enabled to help prevent out-of-memory
 				errors in some deployments.
 				"""#
-			pr_numbers: [26457]
+			pr_numbers:   [26457]
 			contributors: ["ArunPiduguDD"]
 		},
 		{
@@ -383,7 +383,7 @@ releases: "0.59.0": {
 			description: #"""
 				Renamed the host `process_runtime` counter emitted by the `host_metrics` source to `process_runtime_total`, matching Vector's counter naming convention. The previous `process_runtime` name is still emitted but is deprecated and will be removed in a future release.
 				"""#
-			pr_numbers: [26406]
+			pr_numbers:   [26406]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -393,7 +393,7 @@ releases: "0.59.0": {
 				values and rejecting metrics whose metric names, namespaces, or label names contain carriage returns
 				or newlines.
 				"""#
-			pr_numbers: [26354]
+			pr_numbers:   [26354]
 			contributors: ["pront"]
 		},
 		{
@@ -404,7 +404,7 @@ releases: "0.59.0": {
 			description: #"""
 				The deprecated `http` source and `greptimedb` sink aliases have been removed. They were deprecated in Vector 0.26.0 and 0.41.0, respectively.
 				"""#
-			pr_numbers: [26230]
+			pr_numbers:   [26230]
 			contributors: ["pront"]
 		},
 		{
@@ -422,7 +422,7 @@ releases: "0.59.0": {
 				- Endpoints without a scheme are defaulted to `https://` (for example `endpoint: "localhost:8080"` becomes `https://localhost:8080`) and work as expected.
 				- Empty, host-less, or non-`http(s)` endpoints (for example `endpoint: ""`, `endpoint: "http:///"`, or `endpoint: "ftp://example.com"`) are rejected at configuration load with a clear error, including with `vector validate --no-environment`.
 				"""#
-			pr_numbers: [26224, 26218, 26213]
+			pr_numbers:   [26224, 26218, 26213]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -431,7 +431,7 @@ releases: "0.59.0": {
 				`vector validate --no-environment` now catches sink configurations issues that previously
 				only surfaced when Vector booted.
 				"""#
-			pr_numbers: [26048]
+			pr_numbers:   [26048]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -442,7 +442,7 @@ releases: "0.59.0": {
 				If `--no-environment` is specified then secrets aren't resolved by default. You can specify
 				the new `--resolve-secrets` flag to resolve secrets as well.
 				"""#
-			pr_numbers: [26268]
+			pr_numbers:   [26268]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -454,7 +454,7 @@ releases: "0.59.0": {
 				The deprecated boolean syntax for the `vector` sink's `compression` option has
 				been removed.
 				"""#
-			pr_numbers: [26255]
+			pr_numbers:   [26255]
 			contributors: ["pront"]
 		},
 		{
@@ -462,7 +462,7 @@ releases: "0.59.0": {
 			description: #"""
 				The `vector` sink now rejects empty, host-less, or non-`http(s)` `address` and `routing.endpoints` values at configuration load with a clear error, including with `vector validate --no-environment`.
 				"""#
-			pr_numbers: [26224]
+			pr_numbers:   [26224]
 			contributors: ["thomasqueirozb"]
 		},
 	]
@@ -472,23 +472,11 @@ releases: "0.59.0": {
 
 		#### Breaking Changes & Upgrade Guide
 
-		- Several stdlib functions now declare element-kind constraints on array parameters, enabling the compiler to detect element-type mismatches at compile time and automatically infer call-site infallibility.
+		- Several stdlib functions now declare the element type their array parameters accept. The compiler uses this to catch element-type mismatches at compile time and to determine when a call can't fail.
 
-		**Before:** passing a string-literal array required `!` because the compiler assumed it could fail:
-		```coffee
-		join!(["sources", "transforms", "sinks"], separator: ", ")
-		```
+		  See the [upgrade guide](/releases/0.59.0/#vrl-array-element-type-constraints) for affected functions and migration examples.
 
-		**After:** when the compiler can prove the elements are strings, `!` is unnecessary (and `!` now triggers a warning):
-		```coffee
-		join(["sources", "transforms", "sinks"], separator: ", ")
-		```
-
-		Passing the wrong element type (e.g. `join([1, 2, 3])`) is now a hard compile error instead of a runtime failure.
-
-		Affected functions: `join`, `contains_all`, `tally`, `encode_key_value`, `encode_logfmt`, `ip_cidr_contains`, `parse_groks`.
-
-		*Thanks to [pront](https://github.com/pront) for contributing PR [#1861](https://github.com/vectordotdev/vrl/pull/1861)!*
+		  *Thanks to [pront](https://github.com/pront) for contributing PR [#1861](https://github.com/vectordotdev/vrl/pull/1861)!*
 
 		#### New Features
 
@@ -498,18 +486,24 @@ releases: "0.59.0": {
 
 		#### Enhancements
 
-		- Optimize `md5` runtime performance with stack-buffered hex encoding and compile-time constant evaluation for literals.
-
-		*Thanks to [jimmystewpot](https://github.com/jimmystewpot) for contributing PR [#1930](https://github.com/vectordotdev/vrl/pull/1930)!*
-		- Improve `for_each` performance and reduce memory allocations by iterating over collections directly, binding only the closure parameters that are used, and reusing compiler variable slots across iterations. Benchmarks show a 23–41% throughput improvement for arrays and objects.
-
-		*Thanks to [jimmystewpot](https://github.com/jimmystewpot) for contributing PR [#1932](https://github.com/vectordotdev/vrl/pull/1932)!*
 		- Optimise `merge` runtime performance and memory usage with zero-clone ownership transfer, single-pass entry traversal, size-adaptive shallow merging, and compile-time constant evaluation for literals, while hardening against deep recursion stack overflows and resolving type definition unsoundness for deep merges. Benchmarks show up to a 120% throughput increase for asymmetric merges and 26% for large flat objects.
 
 		*Thanks to [jimmystewpot](https://github.com/jimmystewpot) for contributing PR [#1953](https://github.com/vectordotdev/vrl/pull/1953)!*
+
+		#### Performance Improvements
+
+		- Optimize `md5` runtime performance with stack-buffered hex encoding and compile-time constant evaluation for literals.
+
+		*Thanks to [jimmystewpot](https://github.com/jimmystewpot) for contributing PR [#1930](https://github.com/vectordotdev/vrl/pull/1930)!*
+
+		- Improve `for_each` performance and reduce memory allocations by iterating over collections directly, binding only the closure parameters that are used, and reusing compiler variable slots across iterations. Benchmarks show a 23–41% throughput improvement for arrays and objects.
+
+		*Thanks to [jimmystewpot](https://github.com/jimmystewpot) for contributing PR [#1932](https://github.com/vectordotdev/vrl/pull/1932)!*
+
 		- Bump `convert_case` from 0.7.1 to 0.12.0, improving string casing function performance (`camelcase`, `snakecase`, `pascalcase`, `kebabcase`, `screamingsnakecase`) by approximately 70%.
 
 		*Thanks to [jimmystewpot](https://github.com/jimmystewpot) for contributing PR [#1961](https://github.com/vectordotdev/vrl/pull/1961)!*
+
 		- Optimize `sha1`, `sha2`, and `sha3` runtime performance with stack-buffered hex encoding and compile-time constant evaluation for literals.
 
 		*Thanks to [bruceg](https://github.com/bruceg) for contributing PR [#1951](https://github.com/vectordotdev/vrl/pull/1951)!*
