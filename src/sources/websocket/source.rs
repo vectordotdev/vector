@@ -297,7 +297,8 @@ impl WebSocketSource {
                         if let Err(err) = temp.persist(path) {
                             error!(message = "Persisting last received message id failed.", %err);
                         } else {
-                            self.pending_last_received_message_id.store(Arc::new(None));
+                            self.pending_last_received_message_id
+                                .compare_and_swap(pending_last_received_message_id, Arc::new(None));
                         }
                     }
                     Err(err) => warn!(
