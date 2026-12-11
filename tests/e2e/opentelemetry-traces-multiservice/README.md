@@ -1,6 +1,6 @@
 # Multiservice OpenTelemetry trace validation
 
-This manual E2E test checks that Vector preserves multilingual, multiservice
+This E2E test checks that Vector preserves multilingual, multiservice
 traces from the
 [OpenTelemetry Demo 3.1.0](https://github.com/open-telemetry/opentelemetry-demo/tree/3.1.0)
 using the existing `vdev` Compose harness and
@@ -8,8 +8,6 @@ using the existing `vdev` Compose harness and
 
 It provides realistic trace-preservation evidence for changes such as the
 [trace model RFC](../../../rfcs/2026-04-29-25329-trace-data-model.md).
-It runs manually because the full application setup is heavier than the
-fixture-based trace tests.
 
 ## Input and destination
 
@@ -116,12 +114,9 @@ cargo vdev e2e run opentelemetry-traces-multiservice --always-show-logs
 
 To run one transport, add `-e otlphttp` (HTTP) or `-e otlp` (gRPC).
 
-In CI, a Vector-team member can submit a PR review starting with
+In CI, the test runs automatically in the Merge Queue (and scheduled coverage /
+release preparation PRs) when relevant OpenTelemetry or trace-model paths change.
+A Vector-team member can also submit a PR review starting with
 `/ci-run-e2e-opentelemetry-traces-multiservice` to test the reviewed commit, or
-`/ci-run-e2e-trace-model` to also run the [Datadog Agent trace test](../datadog-traces/README.md).
-Comments, “run all” commands, automatic PR CI, and schedules do not trigger it.
-
-Read the results on the CI job's summary page. Download the
-`otel-traces-multiservice-<commit>` artifact for input/output captures, `coverage.json`,
-`differences.txt`, configs, and runner logs. Results are separated by transport;
-failed runs may leave partial results.
+`/ci-run-e2e-trace-model` to also run the [Datadog Agent trace test](../datadog-traces/README.md),
+and download the `otel-traces-multiservice-<commit>` evidence artifact from the job summary.

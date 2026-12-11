@@ -21,3 +21,5 @@ paths:
   - "tests/e2e/opentelemetry-common/**"
   - "lib/codecs/src/**/otlp.rs"
   - "lib/opentelemetry-proto/**"
+  - "lib/vector-core/src/event/trace.rs"
+  - "lib/vector-core/src/event/typed_trace/**"

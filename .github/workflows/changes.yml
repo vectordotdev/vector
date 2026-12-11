@@ -161,6 +161,8 @@ on:
         value: ${{ jobs.e2e_tests.outputs.opentelemetry-metrics }}
       e2e-opentelemetry-traces:
         value: ${{ jobs.e2e_tests.outputs.opentelemetry-traces }}
+      e2e-opentelemetry-traces-multiservice:
+        value: ${{ jobs.e2e_tests.outputs.opentelemetry-traces-multiservice }}
       int-tests-any:
         value: ${{ jobs.int_tests.outputs.any }}
       e2e-tests-any:
@@ -525,6 +527,7 @@ jobs:
       opentelemetry-logs: ${{ steps.filter.outputs.opentelemetry-logs }}
       opentelemetry-metrics: ${{ steps.filter.outputs.opentelemetry-metrics }}
       opentelemetry-traces: ${{ steps.filter.outputs.opentelemetry-traces }}
+      opentelemetry-traces-multiservice: ${{ steps.filter.outputs.opentelemetry-traces-multiservice }}
       opentelemetry-metrics-native: ${{ steps.filter.outputs.opentelemetry-metrics-native }}
       any: ${{ steps.detect-changes.outputs.any }}
     steps:
@@ -561,6 +564,7 @@ jobs:
             "opentelemetry-logs": ${{ steps.filter.outputs.opentelemetry-logs }},
             "opentelemetry-metrics": ${{ steps.filter.outputs.opentelemetry-metrics }},
             "opentelemetry-traces": ${{ steps.filter.outputs.opentelemetry-traces }},
+            "opentelemetry-traces-multiservice": ${{ steps.filter.outputs.opentelemetry-traces-multiservice }},
             "opentelemetry-metrics-native": ${{ steps.filter.outputs.opentelemetry-metrics-native }}
           }
           EOF
