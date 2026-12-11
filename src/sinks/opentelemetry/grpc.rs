@@ -151,7 +151,10 @@ impl GrpcSinkConfig {
         let compression = match self.compression {
             Compression::None => None,
             Compression::Gzip(CompressionLevel::Default) => Some(CompressionEncoding::Gzip),
-            Compression::Zstd(CompressionLevel::Default) => Some(CompressionEncoding::Zstd),
+            Compression::Zstd {
+                level: CompressionLevel::Default,
+                window_log: None,
+            } => Some(CompressionEncoding::Zstd),
             _ => {
                 return Err(
                     "gRPC compression supports only none, gzip, or zstd at the default level"
