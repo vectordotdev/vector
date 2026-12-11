@@ -297,7 +297,9 @@ impl Channel {
     }
 
     fn touch(&self) {
-        *self.last_used_timestamp.write().unwrap() = Instant::now();
+        // Sample after locking so concurrent touches cannot store an older timestamp last.
+        let mut last_used_timestamp = self.last_used_timestamp.write().unwrap();
+        *last_used_timestamp = Instant::now();
     }
 
     fn reclaim_ack_capacity(&self, total_pending_acks: &AtomicU64, max_pending_acks: u64) -> bool {
