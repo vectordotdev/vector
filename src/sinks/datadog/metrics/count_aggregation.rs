@@ -34,6 +34,18 @@ pub(super) struct CountAggregationConfig {
     pub(super) default_api_key: Option<Arc<str>>,
 }
 
+pub(super) fn is_count(metric: &Metric) -> bool {
+    metric.kind() == MetricKind::Incremental
+        && metric.interval_ms().is_none()
+        && matches!(metric.value(), MetricValue::Counter { .. })
+}
+
+// EventFinalizers reports zero through ByteSizeOf, even while its allocations remain retained.
+pub(super) fn retained_finalizer_bytes(metric: &Metric) -> usize {
+    metric.metadata().finalizers().len()
+        * (size_of::<Arc<EventFinalizer>>() + size_of::<EventFinalizer>())
+}
+
 #[derive(Eq, Hash, PartialEq)]
 struct CountKey {
     api_key: Option<Arc<str>>,
@@ -71,10 +83,7 @@ impl CountBucket {
 
     fn push(&mut self, mut metric: Metric, timestamp: DateTime<Utc>) {
         metric.data_mut().time.timestamp = Some(timestamp);
-        // EventFinalizers deliberately reports zero through ByteSizeOf. Charge retained finalizers
-        // separately even when the data folds into an existing series.
-        let finalizer_bytes = metric.metadata().finalizers().len()
-            * (size_of::<Arc<EventFinalizer>>() + size_of::<EventFinalizer>());
+        let finalizer_bytes = retained_finalizer_bytes(&metric);
         let SeriesTags {
             tags,
             mut resources,
@@ -223,11 +232,7 @@ fn aggregate_counts_with_clock(
                 }
                 metric = input.next(), if !input_done && !bucket.is_full(limits) => {
                     match metric {
-                        Some(metric)
-                            if metric.kind() == MetricKind::Incremental
-                                && metric.interval_ms().is_none()
-                                && matches!(metric.value(), MetricValue::Counter { .. }) =>
-                        {
+                        Some(metric) if is_count(&metric) => {
                             bucket.push(metric, timestamp);
                             tokio::task::consume_budget().await;
                         }
