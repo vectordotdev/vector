@@ -34,6 +34,10 @@ pub(crate) struct RemoteWriteBatchConfig {
     pub batch_settings: BatchConfig<PrometheusRemoteWriteDefaultBatchSettings>,
 
     /// Whether or not to aggregate metrics within a batch.
+    ///
+    /// Set to `false` for Remote Write pass-through, including native histograms, to preserve
+    /// multiple timestamps for the same series. When enabled, absolute metrics for a series
+    /// replace earlier samples in the batch. Native histogram merging is not supported.
     #[serde(default = "crate::serde::default_true")]
     #[derivative(Default(value = "true"))]
     pub aggregate: bool,

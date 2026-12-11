@@ -156,6 +156,11 @@ impl IntoLua for LuaMetric {
         tbl.raw_set("kind", self.metric.data.kind)?;
 
         match self.metric.data.value {
+            MetricValue::NativeHistogram(_) => {
+                return Err(LuaError::RuntimeError(
+                    "Native histograms are not supported by Lua.".into(),
+                ));
+            }
             MetricValue::Counter { value } => {
                 let counter = lua.create_table()?;
                 counter.raw_set("value", value)?;

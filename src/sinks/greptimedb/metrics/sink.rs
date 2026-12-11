@@ -18,7 +18,10 @@ use crate::sinks::{
 pub(super) struct GreptimeDBMetricNormalize;
 
 impl MetricNormalize for GreptimeDBMetricNormalize {
-    fn normalize(&mut self, state: &mut MetricSet, metric: Metric) -> Option<Metric> {
+    fn normalize(&mut self, state: &mut MetricSet, mut metric: Metric) -> Option<Metric> {
+        if crate::sinks::util::buffer::metrics::reject_native_histogram(&mut metric) {
+            return None;
+        }
         match (metric.kind(), &metric.value()) {
             (_, MetricValue::Counter { .. } | MetricValue::Gauge { .. }) => {
                 state.make_absolute(metric)

@@ -5,8 +5,12 @@ use std::{
 
 use chrono::Utc;
 use indexmap::map::IndexMap;
+use proto::histogram::{Count, ResetHint, ZeroCount};
 use vector_lib::{
-    event::metric::{MetricSketch, MetricTags, Quantile, samples_to_buckets},
+    event::metric::{
+        MetricSketch, MetricTags, NativeHistogramBuckets, NativeHistogramCount,
+        NativeHistogramResetHint, Quantile, samples_to_buckets,
+    },
     prometheus::parser::{METRIC_NAME_LABEL, proto},
 };
 
@@ -47,6 +51,14 @@ pub(super) trait MetricCollector {
         value: f64,
         tags: Option<&MetricTags>,
         extra: Option<(&str, String)>,
+    );
+
+    fn emit_native_histogram(
+        &mut self,
+        timestamp_millis: Option<i64>,
+        name: &str,
+        tags: Option<&MetricTags>,
+        histogram: &vector_lib::event::metric::NativeHistogram,
     );
 
     fn finish(self) -> Self::Output;
@@ -249,6 +261,9 @@ pub(super) trait MetricCollector {
                         );
                     }
                 },
+                MetricValue::NativeHistogram(histogram) => {
+                    self.emit_native_histogram(timestamp, name, tags, histogram);
+                }
             }
         }
     }
@@ -260,6 +275,16 @@ pub(super) struct StringCollector {
 }
 
 impl MetricCollector for StringCollector {
+    fn emit_native_histogram(
+        &mut self,
+        _timestamp_millis: Option<i64>,
+        _name: &str,
+        _tags: Option<&MetricTags>,
+        _histogram: &vector_lib::event::metric::NativeHistogram,
+    ) {
+        // Native histograms have no representation in text exposition.
+    }
+
     type Output = String;
 
     fn new() -> Self {
@@ -272,6 +297,9 @@ impl MetricCollector for StringCollector {
     }
 
     fn emit_metadata(&mut self, name: &str, fullname: &str, value: &MetricValue) {
+        if matches!(value, MetricValue::NativeHistogram(_)) {
+            return;
+        }
         if let Entry::Vacant(entry) = self.processed.entry(fullname.into()) {
             let header = Self::encode_header(name, entry.key(), value);
             entry.insert(header);
@@ -370,8 +398,14 @@ impl StringCollector {
 
 type Labels = Vec<proto::Label>;
 
+#[derive(Default)]
+struct SeriesEntry {
+    samples: Vec<proto::Sample>,
+    histograms: Vec<proto::Histogram>,
+}
+
 pub(super) struct TimeSeries {
-    buffer: IndexMap<Labels, Vec<proto::Sample>>,
+    buffer: IndexMap<Labels, SeriesEntry>,
     metadata: IndexMap<String, proto::MetricMetadata>,
     timestamp: Option<i64>,
 }
@@ -447,14 +481,103 @@ impl MetricCollector for TimeSeries {
         self.buffer
             .entry(Self::make_labels(tags, name, suffix, extra))
             .or_default()
+            .samples
             .push(proto::Sample { value, timestamp });
+    }
+
+    fn emit_native_histogram(
+        &mut self,
+        timestamp_millis: Option<i64>,
+        name: &str,
+        tags: Option<&MetricTags>,
+        histogram: &vector_lib::event::metric::NativeHistogram,
+    ) {
+        let vector_lib::event::metric::NativeHistogram {
+            count,
+            sum,
+            schema,
+            zero_threshold,
+            zero_count,
+            positive_spans,
+            positive_buckets,
+            negative_spans,
+            negative_buckets,
+            reset_hint,
+        } = histogram;
+
+        let timestamp = timestamp_millis.unwrap_or_else(|| self.default_timestamp());
+
+        let proto_count = match count {
+            NativeHistogramCount::Integer(v) => Count::CountInt(*v),
+            NativeHistogramCount::Float(v) => Count::CountFloat(*v),
+        };
+
+        let proto_zero_count = match zero_count {
+            NativeHistogramCount::Integer(v) => ZeroCount::ZeroCountInt(*v),
+            NativeHistogramCount::Float(v) => ZeroCount::ZeroCountFloat(*v),
+        };
+
+        let proto_reset_hint = match reset_hint {
+            NativeHistogramResetHint::Unknown => ResetHint::Unknown,
+            NativeHistogramResetHint::Yes => ResetHint::Yes,
+            NativeHistogramResetHint::No => ResetHint::No,
+            NativeHistogramResetHint::Gauge => ResetHint::Gauge,
+        };
+
+        let (positive_deltas, positive_counts) = match positive_buckets {
+            NativeHistogramBuckets::IntegerDeltas(d) => (d.clone(), Vec::new()),
+            NativeHistogramBuckets::FloatCounts(c) => (Vec::new(), c.clone()),
+        };
+
+        let (negative_deltas, negative_counts) = match negative_buckets {
+            NativeHistogramBuckets::IntegerDeltas(d) => (d.clone(), Vec::new()),
+            NativeHistogramBuckets::FloatCounts(c) => (Vec::new(), c.clone()),
+        };
+
+        let histogram = proto::Histogram {
+            count: Some(proto_count),
+            sum: *sum,
+            schema: *schema,
+            zero_threshold: *zero_threshold,
+            zero_count: Some(proto_zero_count),
+            negative_spans: negative_spans
+                .iter()
+                .map(|s| proto::BucketSpan {
+                    offset: s.offset,
+                    length: s.length,
+                })
+                .collect(),
+            negative_deltas,
+            negative_counts,
+            positive_spans: positive_spans
+                .iter()
+                .map(|s| proto::BucketSpan {
+                    offset: s.offset,
+                    length: s.length,
+                })
+                .collect(),
+            positive_deltas,
+            positive_counts,
+            reset_hint: proto_reset_hint as i32,
+            timestamp,
+        };
+
+        self.buffer
+            .entry(Self::make_labels(tags, name, "", None))
+            .or_default()
+            .histograms
+            .push(histogram);
     }
 
     fn finish(self) -> proto::WriteRequest {
         let timeseries = self
             .buffer
             .into_iter()
-            .map(|(labels, samples)| proto::TimeSeries { labels, samples })
+            .map(|(labels, entry)| proto::TimeSeries {
+                labels,
+                samples: entry.samples,
+                histograms: entry.histograms,
+            })
             .collect::<Vec<_>>();
         let metadata = self
             .metadata
@@ -477,7 +600,8 @@ const fn prometheus_metric_type(metric_value: &MetricValue) -> proto::MetricType
             statistic: StatisticKind::Histogram,
             ..
         }
-        | MetricValue::AggregatedHistogram { .. } => MetricType::Histogram,
+        | MetricValue::AggregatedHistogram { .. }
+        | MetricValue::NativeHistogram(_) => MetricType::Histogram,
         MetricValue::Distribution {
             statistic: StatisticKind::Summary,
             ..
@@ -544,6 +668,7 @@ mod tests {
                                 value: $svalue,
                                 timestamp: $timestamp,
                             }],
+                            histograms: vec![],
                         },
                     )*
                 ],

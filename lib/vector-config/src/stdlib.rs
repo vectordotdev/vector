@@ -41,6 +41,33 @@ impl ToValue for () {
     }
 }
 
+// Heap allocation does not change the configuration representation.
+impl<T: Configurable> Configurable for Box<T> {
+    fn referenceable_name() -> Option<&'static str> {
+        T::referenceable_name()
+    }
+    fn is_optional() -> bool {
+        T::is_optional()
+    }
+    fn metadata() -> Metadata {
+        T::metadata()
+    }
+    fn validate_metadata(metadata: &Metadata) -> Result<(), GenerateError> {
+        T::validate_metadata(metadata)
+    }
+    fn generate_schema(
+        generator: &RefCell<SchemaGenerator>,
+    ) -> Result<SchemaObject, GenerateError> {
+        T::generate_schema(generator)
+    }
+}
+
+impl<T: ToValue> ToValue for Box<T> {
+    fn to_value(&self) -> Value {
+        self.as_ref().to_value()
+    }
+}
+
 // Null and boolean.
 impl<T> Configurable for Option<T>
 where
@@ -508,5 +535,26 @@ impl Configurable for Duration {
 impl ToValue for Duration {
     fn to_value(&self) -> Value {
         serde_json::to_value(self).expect("Could not convert duration to JSON")
+    }
+}
+
+#[cfg(test)]
+mod boxed_tests {
+    use super::*;
+    use crate::schema::generate_root_schema;
+
+    #[test]
+    fn boxed_configuration_preserves_schema_and_value() {
+        let boxed = generate_root_schema::<Box<String>>().unwrap();
+        let unboxed = generate_root_schema::<String>().unwrap();
+        assert_eq!(
+            serde_json::to_value(boxed).unwrap(),
+            serde_json::to_value(unboxed).unwrap()
+        );
+        assert_eq!(
+            Box::new(String::from("histogram")).to_value(),
+            Value::from("histogram")
+        );
+        assert!(<Box<Option<String>> as Configurable>::is_optional());
     }
 }

@@ -183,6 +183,9 @@ pub enum MetricType {
 
     /// A `sketch` metric.
     Sketch,
+
+    /// A `native_histogram` metric. Native histogram merging is not supported.
+    NativeHistogram,
 }
 
 impl MetricType {
@@ -196,6 +199,7 @@ impl MetricType {
             MetricValue::AggregatedHistogram { .. } => Self::AggregatedHistogram,
             MetricValue::AggregatedSummary { .. } => Self::AggregatedSummary,
             MetricValue::Sketch { .. } => Self::Sketch,
+            MetricValue::NativeHistogram(_) => Self::NativeHistogram,
         }
     }
 }

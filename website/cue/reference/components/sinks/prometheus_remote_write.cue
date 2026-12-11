@@ -92,6 +92,16 @@ components: sinks: prometheus_remote_write: {
 	}
 
 	how_it_works: {
+		native_histograms: {
+			title: "Native histogram pass-through"
+			body: """
+				The sink forwards Remote Write v1 native histograms received from a
+				`prometheus_remote_write` source, preserving their bucket representation.
+
+				Set `batch.aggregate: false` to retain multiple timestamps for the same series.
+				The default aggregation keeps only one absolute sample per series in a batch.
+				"""
+		}
 		duplicate_tag_names: {
 			title: "Duplicate tag names"
 			body: """

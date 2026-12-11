@@ -84,6 +84,14 @@ pub enum MetricValue {
     /// every single sample in memory. They are also, typically, able to be merged with other sketches of the same type
     /// such that client-side _and_ server-side aggregation can be accomplished without loss of accuracy in the queries.
     Sketch { sketch: MetricSketch },
+    /// A Prometheus-style native (exponential) histogram.
+    ///
+    /// Native histograms use exponential bucket boundaries determined by a `schema` parameter, allowing for high
+    /// resolution at low cost. Unlike `AggregatedHistogram` which uses fixed bucket boundaries, native histograms use
+    /// sparse buckets indexed by integer keys, where adjacent buckets grow by a factor of `2^(2^-schema)`.
+    ///
+    /// See <https://prometheus.io/docs/specs/native_histograms/> for details.
+    NativeHistogram(Box<NativeHistogram>),
 }
 
 impl MetricValue {
@@ -99,6 +107,7 @@ impl MetricValue {
             MetricValue::AggregatedSummary { count, .. }
             | MetricValue::AggregatedHistogram { count, .. } => *count == 0,
             MetricValue::Sketch { sketch } => sketch.is_empty(),
+            MetricValue::NativeHistogram(histogram) => histogram.count.as_f64() == 0.0,
         }
     }
 
@@ -114,6 +123,7 @@ impl MetricValue {
             Self::AggregatedHistogram { .. } => "aggregated histogram",
             Self::AggregatedSummary { .. } => "aggregated summary",
             Self::Sketch { sketch } => sketch.as_name(),
+            Self::NativeHistogram(_) => "native histogram",
         }
     }
 
@@ -201,6 +211,25 @@ impl MetricValue {
                     ddsketch.clear();
                 }
             },
+            Self::NativeHistogram(histogram) => {
+                let NativeHistogram {
+                    count,
+                    sum,
+                    zero_count,
+                    positive_spans,
+                    positive_buckets,
+                    negative_spans,
+                    negative_buckets,
+                    ..
+                } = histogram.as_mut();
+                count.zero();
+                *sum = 0.0;
+                zero_count.zero();
+                positive_spans.clear();
+                positive_buckets.clear();
+                negative_spans.clear();
+                negative_buckets.clear();
+            }
         }
     }
 
@@ -389,6 +418,9 @@ impl ByteSizeOf for MetricValue {
             Self::AggregatedHistogram { buckets, .. } => buckets.allocated_bytes(),
             Self::AggregatedSummary { quantiles, .. } => quantiles.allocated_bytes(),
             Self::Sketch { sketch } => sketch.allocated_bytes(),
+            Self::NativeHistogram(histogram) => {
+                std::mem::size_of::<NativeHistogram>() + histogram.allocated_bytes()
+            }
         }
     }
 }
@@ -440,6 +472,7 @@ impl PartialEq for MetricValue {
             (Self::Sketch { sketch: l_sketch }, Self::Sketch { sketch: r_sketch }) => {
                 l_sketch == r_sketch
             }
+            (Self::NativeHistogram(left), Self::NativeHistogram(right)) => left == right,
             _ => false,
         }
     }
@@ -521,6 +554,29 @@ impl fmt::Display for MetricValue {
                         })
                     }
                 }
+            }
+            MetricValue::NativeHistogram(histogram) => {
+                let NativeHistogram {
+                    count,
+                    sum,
+                    schema,
+                    zero_threshold,
+                    zero_count,
+                    positive_buckets,
+                    negative_buckets,
+                    ..
+                } = histogram.as_ref();
+                write!(
+                    fmt,
+                    "count={} sum={} schema={} zero_threshold={} zero_count={} pos_buckets={} neg_buckets={}",
+                    count.as_f64(),
+                    sum,
+                    schema,
+                    zero_threshold,
+                    zero_count.as_f64(),
+                    positive_buckets.len(),
+                    negative_buckets.len(),
+                )
             }
         }
     }
@@ -805,12 +861,279 @@ impl ByteSizeOf for Quantile {
     }
 }
 
+/// Count type for native histograms.
+///
+/// The encoding is independent of counter/gauge semantics, which are carried by the reset hint.
+#[configurable_component]
+#[derive(Clone, Copy, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeHistogramCount {
+    /// Integer count value.
+    Integer(u64),
+
+    /// Floating-point count value.
+    Float(f64),
+}
+
+impl NativeHistogramCount {
+    /// Returns this count as a floating point value.
+    #[must_use]
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            // The loss of precision here is acceptable for display/summary purposes.
+            #[allow(clippy::cast_precision_loss)]
+            Self::Integer(v) => *v as f64,
+            Self::Float(v) => *v,
+        }
+    }
+
+    /// Returns `true` if the count represents a float-type histogram.
+    #[must_use]
+    pub const fn is_float(&self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
+    /// Resets the count to zero while preserving the integer/float variant.
+    pub const fn zero(&mut self) {
+        *self = match self {
+            Self::Integer(_) => Self::Integer(0),
+            Self::Float(_) => Self::Float(0.0),
+        };
+    }
+}
+
+impl PartialEq for NativeHistogramCount {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => float_eq(*a, *b),
+            _ => false,
+        }
+    }
+}
+
+impl Default for NativeHistogramCount {
+    fn default() -> Self {
+        Self::Integer(0)
+    }
+}
+
+impl ByteSizeOf for NativeHistogramCount {
+    fn allocated_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// A span of consecutive populated buckets in a native histogram.
+///
+/// Native histograms use a sparse representation: rather than storing every bucket, only non-empty ranges ("spans") are
+/// stored. A span indicates where a run of consecutive buckets begins and how long it is.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeHistogramSpan {
+    /// Gap in bucket indices from the previous span (or from zero for the first span).
+    pub offset: i32,
+
+    /// Number of consecutive buckets in this span.
+    pub length: u32,
+}
+
+impl ByteSizeOf for NativeHistogramSpan {
+    fn allocated_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// Bucket counts for native histograms.
+///
+/// Integer histograms store bucket counts as deltas from the previous bucket (first value is absolute), enabling
+/// efficient encoding. Float histograms store absolute bucket counts directly.
+#[configurable_component]
+#[derive(Clone, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeHistogramBuckets {
+    /// Delta-encoded integer bucket counts.
+    ///
+    /// The first value is the absolute count of the first bucket; subsequent values are the delta from the previous
+    /// bucket's count.
+    IntegerDeltas(Vec<i64>),
+
+    /// Absolute floating-point bucket counts.
+    FloatCounts(Vec<f64>),
+}
+
+impl NativeHistogramBuckets {
+    /// Returns the number of buckets represented.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::IntegerDeltas(v) => v.len(),
+            Self::FloatCounts(v) => v.len(),
+        }
+    }
+
+    /// Returns `true` if there are no buckets.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Clears all bucket counts while preserving the integer/float variant.
+    pub fn clear(&mut self) {
+        match self {
+            Self::IntegerDeltas(v) => v.clear(),
+            Self::FloatCounts(v) => v.clear(),
+        }
+    }
+}
+
+impl PartialEq for NativeHistogramBuckets {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::IntegerDeltas(a), Self::IntegerDeltas(b)) => a == b,
+            (Self::FloatCounts(a), Self::FloatCounts(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| float_eq(*x, *y))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Default for NativeHistogramBuckets {
+    fn default() -> Self {
+        Self::IntegerDeltas(Vec::new())
+    }
+}
+
+impl ByteSizeOf for NativeHistogramBuckets {
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::IntegerDeltas(v) => v.allocated_bytes(),
+            Self::FloatCounts(v) => v.allocated_bytes(),
+        }
+    }
+}
+
+/// Reset hint for native histograms, indicating whether the histogram was reset.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeHistogramResetHint {
+    /// No hint; receiver should detect resets from the data.
+    #[default]
+    Unknown,
+
+    /// This histogram is the first after a reset (or the very first observation).
+    Yes,
+
+    /// This histogram is known not to be the first after a reset.
+    No,
+
+    /// This histogram is a gauge histogram (no reset semantics).
+    Gauge,
+}
+
+impl ByteSizeOf for NativeHistogramResetHint {
+    fn allocated_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// A sparse exponential histogram carried by Prometheus Remote Write v1.
+#[configurable_component]
+#[derive(Clone, Debug)]
+pub struct NativeHistogram {
+    /// The total number of observations.
+    ///
+    /// May use integer or floating-point encoding, independently of the reset hint.
+    pub count: NativeHistogramCount,
+
+    /// The sum of all observations.
+    pub sum: f64,
+
+    /// The resolution parameter.
+    ///
+    /// Valid values are from -4 to 8 for standard exponential schemas. Higher values give finer resolution.
+    /// Bucket boundaries are at `(2^(2^-schema))^n` for positive buckets.
+    pub schema: i32,
+
+    /// The width of the "zero bucket".
+    ///
+    /// Observations in `[-zero_threshold, zero_threshold]` are counted in the zero bucket rather than in positive
+    /// or negative exponential buckets.
+    pub zero_threshold: f64,
+
+    /// Count of observations in the zero bucket.
+    pub zero_count: NativeHistogramCount,
+
+    /// Spans of populated positive buckets.
+    pub positive_spans: Vec<NativeHistogramSpan>,
+
+    /// Bucket values for positive buckets.
+    ///
+    /// For integer counts, these are deltas from the previous bucket (first is absolute). For float counts, these
+    /// are absolute values. The interpretation depends on the `count` type.
+    pub positive_buckets: NativeHistogramBuckets,
+
+    /// Spans of populated negative buckets.
+    pub negative_spans: Vec<NativeHistogramSpan>,
+
+    /// Bucket values for negative buckets.
+    ///
+    /// For integer counts, these are deltas from the previous bucket (first is absolute). For float counts, these
+    /// are absolute values. The interpretation depends on the `count` type.
+    pub negative_buckets: NativeHistogramBuckets,
+
+    /// Hint about whether this represents a counter reset.
+    pub reset_hint: NativeHistogramResetHint,
+}
+
+impl ByteSizeOf for NativeHistogram {
+    fn allocated_bytes(&self) -> usize {
+        self.positive_spans.allocated_bytes()
+            + self.negative_spans.allocated_bytes()
+            + self.positive_buckets.allocated_bytes()
+            + self.negative_buckets.allocated_bytes()
+    }
+}
+
+impl PartialEq for NativeHistogram {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count
+            && float_eq(self.sum, other.sum)
+            && self.schema == other.schema
+            && float_eq(self.zero_threshold, other.zero_threshold)
+            && self.zero_count == other.zero_count
+            && self.positive_spans == other.positive_spans
+            && self.positive_buckets == other.positive_buckets
+            && self.negative_spans == other.negative_spans
+            && self.negative_buckets == other.negative_buckets
+            && self.reset_hint == other.reset_hint
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
     use vector_config::schema::generate_root_schema;
 
     use super::*;
+
+    #[test]
+    fn native_histogram_count_zero_preserves_encoding() {
+        for (mut count, expected) in [
+            (
+                NativeHistogramCount::Integer(5),
+                NativeHistogramCount::Integer(0),
+            ),
+            (
+                NativeHistogramCount::Float(0.5),
+                NativeHistogramCount::Float(0.0),
+            ),
+        ] {
+            count.zero();
+            assert_eq!(count, expected);
+        }
+    }
 
     #[test]
     fn bucket_schema_matches_supported_bounds() {

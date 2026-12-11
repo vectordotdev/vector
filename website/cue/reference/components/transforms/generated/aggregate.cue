@@ -67,6 +67,7 @@ generated: components: transforms: aggregate: configuration: {
 								counter:              "A `counter` metric."
 								distribution:         "A `distribution` metric."
 								gauge:                "A `gauge` metric."
+								native_histogram:     "A `native_histogram` metric. Native histogram merging is not supported."
 								set:                  "A `set` metric."
 								sketch:               "A `sketch` metric."
 							}

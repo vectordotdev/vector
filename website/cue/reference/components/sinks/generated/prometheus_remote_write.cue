@@ -164,8 +164,14 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 		required:    false
 		type: object: options: {
 			aggregate: {
-				description: "Whether or not to aggregate metrics within a batch."
-				required:    false
+				description: """
+					Whether or not to aggregate metrics within a batch.
+
+					Set to `false` for Remote Write pass-through, including native histograms, to preserve
+					multiple timestamps for the same series. When enabled, absolute metrics for a series
+					replace earlier samples in the batch. Native histogram merging is not supported.
+					"""
+				required: false
 				type: bool: default: true
 			}
 			max_bytes: {

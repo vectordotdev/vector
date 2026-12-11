@@ -32,6 +32,7 @@ impl GreptimeDBBatchSizer {
             +
         // value size
             match item.value() {
+                MetricValue::NativeHistogram(_) => 0,
                 MetricValue::Counter { .. } | MetricValue::Gauge { .. } | MetricValue::Set { ..} => F64_BYTE_SIZE,
                 MetricValue::Distribution { .. } | MetricValue::Sketch { .. } => F64_BYTE_SIZE * (DISTRIBUTION_QUANTILES.len() + DISTRIBUTION_STAT_FIELD_COUNT),
                 MetricValue::AggregatedHistogram { buckets, .. }  => F64_BYTE_SIZE * (buckets.len() + SUMMARY_STAT_FIELD_COUNT),
