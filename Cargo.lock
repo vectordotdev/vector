@@ -4574,6 +4574,7 @@ dependencies = [
  "glob",
  "indexmap 2.14.2",
  "quickcheck",
+ "rustix 1.1.6",
  "tempfile",
  "tokio",
  "tokio-util",

@@ -1882,6 +1882,239 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_checkpoint_past_end_is_discarded_at_startup_acknowledged() {
+        file_checkpoint_past_end_is_discarded_at_startup(Acks).await;
+    }
+
+    #[tokio::test]
+    async fn file_checkpoint_past_end_is_discarded_at_startup_no_acknowledge() {
+        file_checkpoint_past_end_is_discarded_at_startup(NoAcks).await;
+    }
+
+    /// A stored checkpoint past the end of a file belongs to an earlier file with the same
+    /// fingerprint, and resuming from it would silently skip the file's lines.
+    /// <https://github.com/vectordotdev/vector/issues/27423>
+    async fn file_checkpoint_past_end_is_discarded_at_startup(acking: AckingMode) {
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            ..test_default_file_config(&dir)
+        };
+        let path = dir.path().join("file");
+
+        // A long file leaves a checkpoint far into it.
+        {
+            let mut file = File::create(&path).unwrap();
+            writeln!(&mut file, "shared first line").unwrap();
+            for i in 0..100 {
+                writeln!(&mut file, "old line {i}").unwrap();
+            }
+            file.flush().unwrap();
+        }
+        let received = run_file_source(
+            &config,
+            acking,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(received.len(), 101);
+
+        // Replace it with a shorter file that has the same fingerprint. The test config
+        // fingerprints the first line, which stands in for a reused inode.
+        fs::remove_file(&path).unwrap();
+        let mut file = File::create(&path).unwrap();
+        writeln!(&mut file, "shared first line").unwrap();
+        writeln!(&mut file, "new line").unwrap();
+        file.flush().unwrap();
+        let received = run_file_source(
+            &config,
+            acking,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(
+            extract_messages_string(received),
+            vec!["shared first line", "new line"]
+        );
+
+        // The new file's position was saved, so a restart resumes right after "new line".
+        let received = run_file_source(&config, acking, LogNamespace::Legacy, None, async {
+            sleep_500_millis().await;
+            writeln!(&mut file, "newest line").unwrap();
+            file.flush().unwrap();
+            sleep_500_millis().await;
+        })
+        .await;
+        assert_eq!(extract_messages_string(received), vec!["newest line"]);
+    }
+
+    /// The same while Vector runs: the new file appears within the 60 s before the
+    /// deleted file's checkpoint expires.
+    #[cfg(unix)] // Deleting a file that is still open fails on Windows.
+    #[tokio::test]
+    async fn file_checkpoint_past_end_is_discarded_at_runtime() {
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            ..test_default_file_config(&dir)
+        };
+        let path = dir.path().join("file");
+
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
+            let mut file = File::create(&path).unwrap();
+            writeln!(&mut file, "shared first line").unwrap();
+            for i in 0..100 {
+                writeln!(&mut file, "old line {i}").unwrap();
+            }
+            file.flush().unwrap();
+            drop(file);
+            sleep_500_millis().await;
+
+            // Delete the file so its watcher dies, then create a shorter file with the
+            // same fingerprint.
+            fs::remove_file(&path).unwrap();
+            sleep_500_millis().await;
+            let mut file = File::create(&path).unwrap();
+            writeln!(&mut file, "shared first line").unwrap();
+            writeln!(&mut file, "new line").unwrap();
+            file.flush().unwrap();
+            sleep_500_millis().await;
+        })
+        .await;
+
+        let mut lines = extract_messages_string(received);
+        let new_file_lines = lines.split_off(101);
+        assert_eq!(lines.len(), 101);
+        assert_eq!(new_file_lines, vec!["shared first line", "new line"]);
+    }
+
+    /// Files with the same checksum fingerprint share one checkpoint, and startup keeps only
+    /// the newest of them. An older, shorter one must not reset the checkpoint the newer
+    /// file resumes from, or the newer file is read again on every restart.
+    #[tokio::test]
+    async fn file_checkpoint_kept_for_newer_file_with_same_fingerprint() {
+        let dir = tempdir().unwrap();
+        {
+            let mut older = File::create(dir.path().join("a_older")).unwrap();
+            writeln!(&mut older, "shared first line").unwrap();
+            older.flush().unwrap();
+        }
+        // Startup handles files in creation order, so create the newer file a little later.
+        sleep(Duration::from_millis(50)).await;
+        let mut newer = File::create(dir.path().join("b_newer")).unwrap();
+        writeln!(&mut newer, "shared first line").unwrap();
+        for i in 0..100 {
+            writeln!(&mut newer, "line {i}").unwrap();
+        }
+        newer.flush().unwrap();
+
+        // The first run sees only the newer file and leaves its checkpoint at the end.
+        let config = file::FileConfig {
+            include: vec![dir.path().join("b_newer")],
+            ..test_default_file_config(&dir)
+        };
+        let received = run_file_source(
+            &config,
+            NoAcks,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(received.len(), 101);
+
+        // After a restart that also sees the older file, the newer one resumes where it stopped.
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            ..test_default_file_config(&dir)
+        };
+        let received = run_file_source(&config, NoAcks, LogNamespace::Legacy, None, async {
+            sleep_500_millis().await;
+            writeln!(&mut newer, "newest line").unwrap();
+            newer.flush().unwrap();
+            sleep_500_millis().await;
+        })
+        .await;
+        assert_eq!(extract_messages_string(received), vec!["newest line"]);
+    }
+
+    /// A gzipped file can't resume from any checkpoint, so a discarded checkpoint must not be
+    /// replaced by a fresh one before the file's first acknowledgement. Otherwise a restart
+    /// skips the whole file.
+    #[cfg(unix)] // `MetadataExt` provides the device and inode numbers.
+    #[tokio::test]
+    async fn file_discarded_gzip_checkpoint_is_not_replaced_before_ack() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().unwrap();
+        let config = file::FileConfig {
+            include: vec![dir.path().join("*")],
+            fingerprint: FingerprintConfig::DevInode,
+            ..test_default_file_config(&dir)
+        };
+        let path = dir.path().join("file.gz");
+        fs::copy("tests/data/gzipped.log", &path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+
+        if vector_lib::file_source::file_server::file_created_time(&path)
+            .await
+            .is_none()
+        {
+            // Without creation times the creation-time check is skipped, so there is nothing
+            // to test.
+            return;
+        }
+
+        // A checkpoint for this device and inode, saved long before the file existed, stands
+        // in for a deleted gzipped file whose inode this one reused.
+        let stale = serde_json::json!({
+            "version": "1",
+            "checkpoints": [{
+                "fingerprint": { "dev_inode": [metadata.dev(), metadata.ino()] },
+                "position": 0,
+                "modified": "2000-01-01T00:00:00Z"
+            }]
+        });
+        let checkpoints_path = config.data_dir.as_ref().unwrap().join("checkpoints.json");
+        fs::write(checkpoints_path, stale.to_string()).unwrap();
+
+        let expected = [
+            "this is a simple file",
+            "i have been compressed",
+            "in order to make me smaller",
+            "but you can still read me",
+            "hooray",
+        ];
+
+        // The first run reads the file, but `Unfinalized` rejects every event, so no position
+        // is saved.
+        let received = run_file_source(
+            &config,
+            Unfinalized,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(extract_messages_string(received), expected);
+
+        // After a restart the whole file is read again instead of being skipped.
+        let received = run_file_source(
+            &config,
+            Acks,
+            LogNamespace::Legacy,
+            None,
+            sleep_500_millis(),
+        )
+        .await;
+        assert_eq!(extract_messages_string(received), expected);
+    }
+
+    #[tokio::test]
     async fn file_max_line_bytes() {
         let dir = tempdir().unwrap();
         let config = file::FileConfig {
