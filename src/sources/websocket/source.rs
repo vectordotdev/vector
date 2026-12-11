@@ -1,4 +1,5 @@
-use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, time::Duration};
+use arc_swap::{ArcSwap, ArcSwapAny};
+use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio_stream::wrappers::IntervalStream;
 use vector_lib::internal_event::{emit, register};
 
@@ -59,9 +60,9 @@ pub(crate) struct WebSocketSourceParams {
 pub(crate) struct WebSocketSource {
     config: WebSocketConfig,
     params: WebSocketSourceParams,
-    last_received_message_id: Option<String>,
+    last_received_message_id: ArcSwap<Option<String>>,
     /// Holds last received non-persisted message ID
-    pending_last_received_message_id: Option<String>,
+    pending_last_received_message_id: ArcSwap<Option<String>>,
 }
 
 #[derive(Debug, Snafu)]
@@ -148,22 +149,23 @@ impl WebSocketSource {
         Ok(Self {
             config,
             params,
-            last_received_message_id,
-            pending_last_received_message_id: None,
+            last_received_message_id: ArcSwap::from_pointee(last_received_message_id),
+            pending_last_received_message_id: ArcSwap::from_pointee(None),
         })
     }
 
-    pub(crate) async fn run(mut self, cx: SourceContext) -> Result<(), WebSocketSourceError> {
+    pub(crate) async fn run(self, cx: SourceContext) -> Result<(), WebSocketSourceError> {
+        let this = Arc::new(self);
         let _open_token = OpenGauge::new().open(|count| emit(ConnectionOpen { count }));
-        let mut ping_manager = PingManager::new(&self.config);
+        let mut ping_manager = PingManager::new(&this.config);
 
         let mut out = cx.out;
 
-        let (ws_sink, ws_source) = self.connect(&mut out).await?;
+        let (ws_sink, ws_source) = this.connect(&mut out).await?;
 
         pin_mut!(ws_sink, ws_source);
 
-        let mut persist_interval: Pin<Box<dyn Stream<Item = Instant> + Send>> = self
+        let mut persist_interval: Pin<Box<dyn Stream<Item = Instant> + Send>> = this
             .config
             .replay
             .clone()
@@ -175,6 +177,13 @@ impl WebSocketSource {
                 |d| Box::pin(IntervalStream::new(interval(d))),
             );
 
+        let persistence_task_this = Arc::clone(&this);
+        let persistence_task = tokio::spawn(async move {
+            while persist_interval.next().await.is_some() {
+                persistence_task_this.store_last_message_id().await;
+            }
+        });
+
         loop {
             let result = tokio::select! {
                 _ = cx.shutdown.clone() => {
@@ -182,16 +191,11 @@ impl WebSocketSource {
                     break;
                 },
 
-                Some(_) = persist_interval.next() => {
-                    self.store_last_message_id().await;
-                    continue;
-                },
-
                 res = ping_manager.tick(&mut ws_sink) => res,
 
                 Some(msg_result) = ws_source.next() => {
                     match msg_result {
-                        Ok(msg) => self.handle_message(msg, &mut ping_manager, &mut out).await,
+                        Ok(msg) => this.handle_message(msg, &mut ping_manager, &mut out).await,
                         Err(error) => {
                             emit(WebSocketReceiveError { error: &error });
                             Err(WebSocketSourceError::Tungstenite { source: error })
@@ -203,7 +207,7 @@ impl WebSocketSource {
             if let Err(error) = result {
                 // Store last_message_id early, in case reconnect takes too long, or we exit early
                 // due to some unrecoverable error
-                self.store_last_message_id().await;
+                this.store_last_message_id().await;
 
                 match error {
                     WebSocketSourceError::RemoteClosed { frame } => {
@@ -246,7 +250,7 @@ impl WebSocketSource {
                     }
                 }
 
-                if self
+                if this
                     .reconnect(&mut out, &mut ws_sink, &mut ws_source)
                     .await
                     .is_err()
@@ -256,17 +260,20 @@ impl WebSocketSource {
             }
         }
 
-        self.store_last_message_id().await;
+        persistence_task.abort();
+        this.store_last_message_id().await;
         Ok(())
     }
 
-    async fn store_last_message_id(&mut self) {
+    async fn store_last_message_id(&self) {
+        let pending_last_received_message_id =
+            ArcSwapAny::load(&self.pending_last_received_message_id);
         if let Some(path) = self
             .params
             .data_dir
             .as_ref()
             .map(|p| p.join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME))
-            && let Some(last_message_id) = &self.pending_last_received_message_id
+            && let Some(ref last_message_id) = **pending_last_received_message_id
         {
             let mut parent = path.clone();
 
@@ -289,7 +296,7 @@ impl WebSocketSource {
                         if let Err(err) = temp.persist(path) {
                             error!(message = "Persisting last received message id failed.", %err);
                         } else {
-                            self.pending_last_received_message_id = None;
+                            self.pending_last_received_message_id.store(Arc::new(None));
                         }
                     }
                     Err(err) => warn!(
@@ -301,7 +308,7 @@ impl WebSocketSource {
     }
 
     async fn handle_message(
-        &mut self,
+        &self,
         msg: Message,
         ping_manager: &mut PingManager,
         out: &mut SourceSender,
@@ -335,7 +342,7 @@ impl WebSocketSource {
         }
     }
 
-    async fn process_message<T>(&mut self, payload: &T, kind: WebSocketKind, out: &mut SourceSender)
+    async fn process_message<T>(&self, payload: &T, kind: WebSocketKind, out: &mut SourceSender)
     where
         T: AsRef<[u8]> + ?Sized,
     {
@@ -385,9 +392,10 @@ impl WebSocketSource {
                     } else {
                         // We only care about the latest message ID, because it is used to replay
                         if let Some(last_message_id) = message_ids.last() {
-                            self.last_received_message_id = Some(last_message_id.clone());
+                            self.last_received_message_id
+                                .store(Arc::new(Some(last_message_id.clone())));
                             self.pending_last_received_message_id
-                                .clone_from(&self.last_received_message_id);
+                                .store(Arc::new(Some(last_message_id.clone())));
                         }
                     }
                 }
@@ -436,7 +444,7 @@ impl WebSocketSource {
     }
 
     async fn reconnect(
-        &mut self,
+        &self,
         out: &mut SourceSender,
         ws_sink: &mut WebSocketSink,
         ws_source: &mut WebSocketStream,
@@ -454,7 +462,7 @@ impl WebSocketSource {
     }
 
     async fn connect(
-        &mut self,
+        &self,
         out: &mut SourceSender,
     ) -> Result<(WebSocketSink, WebSocketStream), WebSocketSourceError> {
         let (mut ws_sink, mut ws_source) = self.try_create_sink_and_stream().await?;
@@ -474,7 +482,9 @@ impl WebSocketSource {
         // If needed
         let last_received_message_connector =
             self.last_received_message_id
-                .as_ref()
+                .load()
+                .as_ref() // Arc<T> -> &T
+                .as_ref() // &Option<T> -> Option<&T>
                 .and_then(|last_received_message_id| {
                     let mut new_uri = url::Url::parse(&self.config.common.uri).ok()?;
                     new_uri.query_pairs_mut().append_pair(
@@ -505,7 +515,7 @@ impl WebSocketSource {
     }
 
     async fn send_initial_message(
-        &mut self,
+        &self,
         ws_sink: &mut WebSocketSink,
         ws_source: &mut WebSocketStream,
         out: &mut SourceSender,
