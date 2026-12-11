@@ -76,3 +76,48 @@ impl Partitioner for S3KeyPartitioner {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use vector_lib::{config::log_schema, event::LogEvent};
+    use vrl::event_path;
+
+    use super::*;
+    use crate::template::{ConfinementConfig, Template};
+
+    /// A `key_prefix` with strftime specifiers on both sides of a `{{ field }}`
+    /// reference must render every strftime part from the same instant, even when
+    /// the event has no timestamp and rendering falls back to the current time.
+    /// Otherwise a key rendered across an hour boundary can mix two hours, e.g.
+    /// `.../12/aws.web.log.20261026_13`.
+    #[test]
+    fn key_prefix_strftime_parts_share_fallback_time() {
+        let key_prefix = Template::try_from("logs/%H%M%S%9f/aws.{{ type }}.log.%H%M%S%9f")
+            .unwrap()
+            .confine(&ConfinementConfig::default(), "aws_s3", "key_prefix")
+            .unwrap();
+        let partitioner = S3KeyPartitioner::new(key_prefix, None, None);
+
+        let mut event = Event::Log(LogEvent::from("hello world"));
+        event
+            .as_mut_log()
+            .remove(log_schema().timestamp_key_target_path().unwrap());
+        event.as_mut_log().insert(event_path!("type"), "web");
+
+        for _ in 0..10_000 {
+            let PartitionDecision::Route(key) = partitioner.partition(&event).unwrap() else {
+                panic!("key prefix was unexpectedly discarded");
+            };
+            let (first, second) = key
+                .key_prefix
+                .strip_prefix("logs/")
+                .and_then(|rest| rest.split_once("/aws.web.log."))
+                .expect("unexpected key prefix shape");
+            assert_eq!(
+                first, second,
+                "key prefix mixed two times: {}",
+                key.key_prefix
+            );
+        }
+    }
+}
