@@ -179,7 +179,7 @@ pub fn init_instrumentation() {
 
 /// # Panics
 ///
-/// Panics if a benchmark message cannot be sent or buffer completion fails.
+/// Panics if a benchmark message cannot be sent or flushed, or buffer completion fails.
 pub async fn wtr_measurement<const N: usize>(
     mut sender: BufferSender<Message<N>>,
     mut receiver: BufferReceiver<Message<N>>,
@@ -188,6 +188,7 @@ pub async fn wtr_measurement<const N: usize>(
     for msg in messages {
         sender.send(msg, None).await.unwrap();
     }
+    sender.flush().await.unwrap();
     drop(sender);
 
     while receiver.next().await.is_some() {}
@@ -196,7 +197,7 @@ pub async fn wtr_measurement<const N: usize>(
 
 /// # Panics
 ///
-/// Panics if a benchmark message cannot be sent or received.
+/// Panics if a benchmark message cannot be sent, flushed, or received.
 pub async fn war_measurement<const N: usize>(
     mut sender: BufferSender<Message<N>>,
     mut receiver: BufferReceiver<Message<N>>,
@@ -204,6 +205,7 @@ pub async fn war_measurement<const N: usize>(
 ) {
     for msg in messages {
         sender.send(msg, None).await.unwrap();
+        sender.flush().await.unwrap();
         _ = receiver.next().await.unwrap();
     }
 }

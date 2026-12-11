@@ -45,10 +45,7 @@ use vrl::{
 
 use crate::{
     SourceSender,
-    config::{
-        DataType, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-        log_schema,
-    },
+    config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
     event::{BatchNotifier, BatchStatus, BatchStatusReceiver, LogEvent},
     internal_events::{
         EventsReceived, JournaldCheckpointFileOpenError, JournaldCheckpointSetError,
@@ -219,9 +216,6 @@ pub struct JournaldConfig {
     #[serde(default)]
     pub journal_namespace: Option<String>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     /// Enables remapping the `PRIORITY` field from an integer to string value.
     ///
     /// Has no effect unless the value of the field is already an integer.
@@ -338,7 +332,6 @@ impl Default for JournaldConfig {
             journal_directory: None,
             journal_namespace: None,
             extra_args: vec![],
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             remap_priority: false,
             log_namespace: None,
             emit_cursor: false,
@@ -411,7 +404,7 @@ impl SourceConfig for JournaldConfig {
         );
 
         let batch_size = self.batch_size;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         Ok(Box::pin(
@@ -1283,7 +1276,6 @@ mod tests {
                 exclude_matches,
                 data_dir: Some(tempdir),
                 remap_priority: true,
-                acknowledgements: false.into(),
                 emit_cursor,
                 ..Default::default()
             };
@@ -1512,10 +1504,11 @@ mod tests {
             journalctl_path: Some(TEST_JOURNALCTL.into()),
             data_dir: Some(tempdir),
             remap_priority: true,
-            acknowledgements: true.into(),
             ..Default::default()
         };
-        let (cx, _shutdown) = SourceContext::new_shutdown(&ComponentKey::from(TEST_COMPONENT), tx);
+        let (mut cx, _shutdown) =
+            SourceContext::new_shutdown(&ComponentKey::from(TEST_COMPONENT), tx);
+        cx.acknowledgements = true;
         let source = config.build(cx).await.unwrap();
         tokio::spawn(async move { source.await.unwrap() });
 

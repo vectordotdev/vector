@@ -9,10 +9,7 @@ use vector_config_common::{
 };
 use vector_config_macros::configurable_component;
 use vector_lib::{
-    config::{
-        AcknowledgementsConfig, GlobalOptions, LogNamespace, SourceAcknowledgementsConfig,
-        SourceOutput,
-    },
+    config::{GlobalOptions, LogNamespace, SourceOutput},
     source::Source,
 };
 use vector_vrl_metrics::MetricsStorage;
@@ -221,20 +218,6 @@ impl SourceContext {
             schema: Default::default(),
             extra_context: ExtraContext::default(),
         }
-    }
-
-    pub fn do_acknowledgements(&self, config: SourceAcknowledgementsConfig) -> bool {
-        let config = AcknowledgementsConfig::from(config);
-        if config.enabled() {
-            warn!(
-                message = "Enabling `acknowledgements` on sources themselves is deprecated in favor of enabling them in the sink configuration, and will be removed in a future version.",
-                component_id = self.key.id(),
-            );
-        }
-
-        config
-            .merge_default(&self.acknowledgements.into())
-            .enabled()
     }
 
     /// Gets the log namespacing to use. The passed in value is from the source itself
