@@ -136,6 +136,13 @@ where
     ///
     /// Empty records are not supported.
     EmptyRecord,
+
+    /// The reader was dropped while the writer waited for it to free space or finish a data file.
+    ///
+    /// Nothing can make that progress once the reader is gone, so the record is not written and
+    /// its finalizers are resolved as `Errored`, so that acknowledging sources can send it again.
+    #[snafu(display("buffer reader closed while the writer was waiting for it"))]
+    ReaderClosed,
 }
 
 impl<T> WriterError<T>
@@ -1120,7 +1127,7 @@ where
         let previous_writer_file_id = self.ledger.get_current_writer_file_id();
         self.reset();
         self.ledger.state().increment_writer_file_id();
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
         self.reconcile_current_data_file_with_checkpoint().await?;
         self.ledger.flush().context(IoSnafu)?;
 
@@ -1349,7 +1356,7 @@ where
             current_writer_data_file = ?self.ledger.get_current_writer_data_file_path(),
             "Validating last written record in current data file."
         );
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
 
         // If our current file is empty, there's no sense doing this check.
         if self.data_file_size == 0 {
@@ -1513,7 +1520,7 @@ where
 
         self.reset();
         self.mark_for_skip();
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
         self.ledger.flush().context(IoSnafu)?;
 
         debug!(
@@ -1541,12 +1548,25 @@ where
         self.ledger.track_dropped(event_count, byte_size);
     }
 
+    /// Waits for the reader to make progress.
+    ///
+    /// # Errors
+    ///
+    /// If the reader is gone, so that it never will, `WriterError::ReaderClosed` is returned.
+    async fn wait_for_reader(&self) -> Result<(), WriterError<T>> {
+        if self.ledger.is_reader_closed() {
+            return Err(WriterError::ReaderClosed);
+        }
+        self.ledger.wait_for_reader().await;
+        Ok(())
+    }
+
     /// Ensures this writer is ready to attempt writer the next record.
     #[instrument(skip(self), level = "debug")]
     // The inline antithesis assertion block pushes this over the line limit. Its
     // source lines count even when the feature is off, so the allow is unconditional.
     #[allow(clippy::too_many_lines)]
-    async fn ensure_ready_for_write(&mut self) -> io::Result<()> {
+    async fn ensure_ready_for_write(&mut self) -> Result<(), WriterError<T>> {
         // Check the overall size of the buffer and figure out if we can write.
         loop {
             // If we haven't yet exceeded the maximum buffer size, then we can proceed. Likewise, if
@@ -1579,7 +1599,7 @@ where
                 );
             }
 
-            self.ledger.wait_for_reader().await;
+            self.wait_for_reader().await?;
         }
 
         // If we already have an open writer, and we have no more space in the data file to write,
@@ -1676,7 +1696,7 @@ where
                         }
                     }
                     // Legitimate I/O error with the operation, bubble this up.
-                    _ => return Err(e),
+                    _ => return Err(e.into()),
                 },
             };
 
@@ -1736,7 +1756,7 @@ where
 
             // Wait until the reader signals progress and try again.
             debug!("Target data file is still present and not yet processed. Waiting for reader.");
-            self.ledger.wait_for_reader().await;
+            self.wait_for_reader().await?;
         }
     }
 
@@ -1793,7 +1813,7 @@ where
             // Make sure we have an open data file to write to, which might also be us opening the
             // next data file because our first attempt at writing had to finalize a data file that
             // was already full.
-            self.ensure_ready_for_write().await.context(IoSnafu)?;
+            self.ensure_ready_for_write().await?;
 
             let writer = self
                 .writer
@@ -1955,9 +1975,14 @@ where
         loop {
             match self.try_write_record_inner(record).await? {
                 Ok(bytes_written) => return Ok(bytes_written),
-                Err(old_record) => {
+                Err(mut old_record) => {
+                    if let Err(error) = self.wait_for_reader().await {
+                        old_record
+                            .take_finalizer_groups()
+                            .update_status(EventStatus::Errored);
+                        return Err(error);
+                    }
                     record = old_record;
-                    self.ledger.wait_for_reader().await;
                 }
             }
         }

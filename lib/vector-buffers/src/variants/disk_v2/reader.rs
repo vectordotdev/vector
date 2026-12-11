@@ -473,7 +473,23 @@ where
     pub(super) fn ledger(&self) -> &Ledger<FS> {
         self.ledger.as_ref()
     }
+}
 
+impl<T, FS> Drop for BufferReader<T, FS>
+where
+    FS: Filesystem,
+{
+    fn drop(&mut self) {
+        self.ledger.mark_reader_closed();
+    }
+}
+
+impl<T, FS> BufferReader<T, FS>
+where
+    T: Bufferable,
+    FS: Filesystem,
+    FS::File: Unpin,
+{
     fn reset(&mut self) {
         debug_assert!(
             self.pending_read_token.is_none(),

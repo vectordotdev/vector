@@ -383,6 +383,15 @@ impl<'a> SendGroup<'a> {
     }
 
     fn try_detach_send(&mut self, id: &ComponentKey) -> bool {
+        // TODO: A detached send that waits on a full disk buffer fails once the removed sink's
+        // buffer reader is dropped, which happens when a sink using that buffer is added back.
+        // Its events are then lost, unless their source waits for acknowledgements and sends
+        // them again. To keep them, the disk buffer writer could hand the record back when its
+        // reader closes, and this task could return it to the fanout, keyed by `id`, after
+        // dropping its sender so that the buffer's lock is released. When a sink with the same
+        // `id` is added back, the fanout would send that batch to it before any new batch. If
+        // the sink is not added back to this fanout, or Vector shuts down first, the batch would
+        // still be marked errored and dropped as it is now.
         if let Some(send) = self.sends.remove(id) {
             // Deliberately not instrumented with the current span: this drains a send to a sink
             // that has just been detached from the topology, so it is unrelated to the upstream
