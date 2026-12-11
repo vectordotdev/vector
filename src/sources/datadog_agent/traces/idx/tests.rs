@@ -1,23 +1,26 @@
 use std::{cell::RefCell, collections::BTreeMap};
 
 use bytes::Bytes;
-use proptest::{
-    num::f64::{NEGATIVE, NORMAL, POSITIVE, SUBNORMAL, ZERO},
-    prelude::*,
-};
 use similar_asserts::assert_eq;
+use vector_lib::event::TraceLayout;
 use vrl::value;
 
 use super::{
-    super::{super::ddtrace_proto, handler::convert_dd_tracer_payload},
-    ExpansionBudget, IdxConversionError, convert_idx_tracer_payload, format_f64, json_string_len,
-    lossy_utf8_len,
+    super::{super::TracesLayout, super::ddtrace_proto, handler::convert_dd_tracer_payload},
+    ExpansionBudget, IdxConversionError, convert_idx_tracer_payload_with_layout,
 };
 use crate::event::{ObjectMap, TraceEvent, Value};
 use ddtrace_proto::idx::{
     AnyValue, ArrayValue, KeyValue, KeyValueList, SpanKind, any_value::Value as IdxValue,
     join_trace_id,
 };
+
+fn convert_idx_tracer_payload(
+    payload: ddtrace_proto::idx::TracerPayload,
+    budget: &ExpansionBudget,
+) -> Result<Vec<TraceEvent>, IdxConversionError> {
+    convert_idx_tracer_payload_with_layout(payload, budget, TracesLayout::Legacy)
+}
 
 struct Strings(RefCell<Vec<String>>);
 
@@ -156,6 +159,35 @@ fn span_at(event: &TraceEvent, index: usize) -> &ObjectMap {
 
 fn object(value: &Value) -> &ObjectMap {
     value.as_object().unwrap()
+}
+
+fn assert_expansion_exceeded(error: &IdxConversionError) {
+    assert!(
+        matches!(error, IdxConversionError::ExpansionLimitExceeded { .. }),
+        "expected the expansion limit, got {error:?}"
+    );
+}
+
+fn assert_expansion_limit(error: &IdxConversionError, limit: usize) {
+    let IdxConversionError::ExpansionLimitExceeded { limit: actual } = error else {
+        panic!("expected the expansion limit, got {error:?}");
+    };
+    assert_eq!(*actual, limit);
+}
+
+fn one_chunk(
+    build: impl FnOnce(&Strings) -> ddtrace_proto::idx::TraceChunk,
+) -> ddtrace_proto::idx::TracerPayload {
+    let strings = Strings::new();
+    let chunk = build(&strings);
+    strings.into_payload(vec![chunk])
+}
+
+fn assert_referenced_exceeds(payload: &ddtrace_proto::idx::TracerPayload, minimum: usize) {
+    for layout in [TracesLayout::Legacy, TracesLayout::Native] {
+        let needed = super::referenced_bytes(payload, layout).unwrap();
+        assert!(needed > minimum, "layout {layout:?} counted {needed} bytes");
+    }
 }
 
 #[test]
@@ -594,10 +626,7 @@ fn empty_string_refs_still_count_against_the_budget() {
         &ExpansionBudget::new(4096),
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { .. }
-    ));
+    assert_expansion_exceeded(&error);
 }
 
 /// `strconv.FormatFloat(5e-324, 'f', -1, 64)`: `"0."`, 323 zeros, then `"5"`.
@@ -628,10 +657,7 @@ fn subnormal_chunk_attribute_doubles_count_against_the_expansion_budget() {
     let error =
         convert_idx_tracer_payload(subnormal_chunk_attributes(30), &ExpansionBudget::new(4096))
             .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { limit: 4096 }
-    ));
+    assert_expansion_limit(&error, 4096);
 
     let events = convert_idx_tracer_payload(
         subnormal_chunk_attributes(30),
@@ -663,10 +689,7 @@ fn integer_chunk_attributes_count_their_tag_strings_against_the_budget() {
         &ExpansionBudget::new(4096),
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { limit: 4096 }
-    ));
+    assert_expansion_limit(&error, 4096);
 
     let strings = Strings::new();
     let mut trace = chunk(0, 1, Vec::new());
@@ -705,10 +728,7 @@ fn scalar_array_elements_count_against_the_expansion_budget() {
         &ExpansionBudget::new(4096),
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { limit: 4096 }
-    ));
+    assert_expansion_limit(&error, 4096);
 
     let strings = Strings::new();
     let trace = nulls(&strings);
@@ -742,10 +762,7 @@ fn assert_json_span_attribute_is_budgeted(value: impl Fn(&Strings) -> AnyValue, 
         &ExpansionBudget::new(4096),
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { limit: 4096 }
-    ));
+    assert_expansion_limit(&error, 4096);
 
     let strings = Strings::new();
     let trace = span_attribute(&strings, value(&strings));
@@ -899,16 +916,13 @@ fn link_ids_count_against_the_expansion_budget() {
         &ExpansionBudget::new(1024 * 64),
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { .. }
-    ));
+    assert_expansion_exceeded(&error);
 
     let strings = Strings::new();
     let trace = links(&strings);
     let events = convert_idx_tracer_payload(
         strings.into_payload(vec![trace]),
-        &ExpansionBudget::new(1024 * 256),
+        &ExpansionBudget::new(1024 * 1024),
     )
     .unwrap();
     assert_eq!(
@@ -924,10 +938,7 @@ fn link_ids_count_against_the_expansion_budget() {
 fn repeated_string_refs_exceed_the_expansion_budget() {
     let payload = resource_fan_out_payload(1024, 64);
     let error = convert_idx_tracer_payload(payload, &ExpansionBudget::new(32 * 1024)).unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { limit: 32_768 }
-    ));
+    assert_expansion_limit(&error, 32_768);
 
     let payload = resource_fan_out_payload(1024, 64);
     let events = convert_idx_tracer_payload(payload, &ExpansionBudget::new(128 * 1024)).unwrap();
@@ -935,103 +946,166 @@ fn repeated_string_refs_exceed_the_expansion_budget() {
 }
 
 #[test]
-fn payload_tags_copied_into_each_chunk_count_against_the_budget() {
-    let strings = Strings::new();
-    let payload_tag = strings.string(&"t".repeat(1024));
-    let chunks = (1..=64).map(|low| chunk(0, low, Vec::new())).collect();
-    let mut payload = strings.into_payload(chunks);
-    let tag_key = u32::try_from(payload.strings.len()).unwrap();
-    payload.strings.push("payload-tag".to_owned());
-    payload.attributes = BTreeMap::from([(tag_key, payload_tag)]);
+fn string_attribute_values_are_counted_before_decode() {
+    let fanout = |nested: bool| {
+        one_chunk(|strings| {
+            let value_ref = strings.intern(&"v".repeat(64 * 1024));
+            let spans = (0..8)
+                .map(|_| {
+                    let mut span = base_span(strings);
+                    let item = AnyValue {
+                        value: Some(IdxValue::StringValueRef(value_ref)),
+                    };
+                    span.attributes = strings.map(vec![(
+                        "k",
+                        if nested {
+                            Strings::array(vec![item])
+                        } else {
+                            item
+                        },
+                    )]);
+                    span
+                })
+                .collect();
+            chunk(0, 1, spans)
+        })
+    };
 
-    let error = convert_idx_tracer_payload(payload, &ExpansionBudget::new(32 * 1024)).unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { .. }
-    ));
+    for payload in [fanout(false), fanout(true)] {
+        assert_referenced_exceeds(&payload, 8 * 64 * 1024);
+    }
 }
 
-proptest! {
-    #[test]
-    fn json_string_len_matches_serde_json(value: String) {
-        prop_assert_eq!(
-            json_string_len(&value),
-            serde_json::to_string(&value).unwrap().len()
-        );
-    }
+#[test]
+fn span_env_and_payload_attribute_strings_are_counted_before_decode() {
+    let payload = one_chunk(|strings| {
+        let env_ref = strings.intern(&"e".repeat(1024));
+        let spans = (0..64)
+            .map(|_| {
+                let mut span = base_span(strings);
+                span.env_ref = env_ref;
+                span
+            })
+            .collect();
+        chunk(0, 1, spans)
+    });
+    let needed = super::referenced_bytes(&payload, TracesLayout::Legacy).unwrap();
+    assert!(needed > 64 * 1024, "env refs counted {needed} bytes");
 
-    #[test]
-    fn lossy_utf8_len_matches_from_utf8_lossy(bytes: Vec<u8>) {
-        prop_assert_eq!(
-            lossy_utf8_len(&bytes),
-            String::from_utf8_lossy(&bytes).len()
-        );
-    }
+    let strings = Strings::new();
+    let attributes = strings.map(vec![("payload-tag", strings.string(&"t".repeat(1024)))]);
+    let env_ref = strings.intern(&"e".repeat(1024));
+    let hostname_ref = strings.intern(&"h".repeat(1024));
+    let mut payload = strings.into_payload((1..=64).map(|low| chunk(0, low, Vec::new())).collect());
+    payload.attributes = attributes;
+    payload.env_ref = env_ref;
+    payload.hostname_ref = hostname_ref;
+    assert_referenced_exceeds(&payload, 3 * 64 * 1024);
+}
 
-    /// Parsing the output must recover the input bits, so digit placement cannot
-    /// drift. The literal cases in `chunk_attribute_doubles_match_the_agent_as_string`
-    /// pin Go's tie-breaking, which `f64::parse` cannot observe on its own.
-    #[test]
-    fn format_f64_round_trips(value in POSITIVE | NEGATIVE | NORMAL | SUBNORMAL | ZERO) {
-        let formatted = format_f64(value);
-        prop_assert!(!formatted.contains('e'));
-        prop_assert_eq!(formatted.parse::<f64>().unwrap().to_bits(), value.to_bits());
+#[test]
+fn native_chunk_doubles_are_not_counted_as_tag_text() {
+    let payload = subnormal_chunk_attributes(30);
+    let native = super::referenced_bytes(&payload, TracesLayout::Native).unwrap();
+    let legacy = super::referenced_bytes(&payload, TracesLayout::Legacy).unwrap();
+    assert!(native < 30 * 326, "native counted {native} bytes");
+    assert!(legacy > 30 * 326, "legacy counted {legacy} bytes");
+}
+
+fn key_cost(map: &ObjectMap) -> usize {
+    map.iter()
+        .map(|(key, _)| key.len() + super::STRING_COPY_OVERHEAD_BYTES)
+        .sum()
+}
+
+#[test]
+fn fixed_key_costs_match_the_projected_maps() {
+    let native = ddtrace_proto::events::decode_tracer_payload(one_chunk(|strings| {
+        let mut span = base_span(strings);
+        span.links = vec![ddtrace_proto::idx::SpanLink::default()];
+        span.events = vec![ddtrace_proto::idx::SpanEvent::default()];
+        chunk(0, 1, vec![span])
+    }))
+    .unwrap();
+    let native_span = object(&native[0]["spans"].as_array().unwrap()[0]);
+    let native_link = object(&native_span["links"].as_array().unwrap()[0]);
+    let native_event = object(&native_span["events"].as_array().unwrap()[0]);
+    let legacy = ddtrace_proto::events::native_to_legacy(&native[0]);
+    let span = object(&legacy["spans"].as_array().unwrap()[0]);
+    let link = object(&span["span_links"].as_array().unwrap()[0]);
+    let event = object(&span["span_events"].as_array().unwrap()[0]);
+    for (map, expected) in [
+        (&native[0], super::NATIVE_CHUNK_KEY_BYTES),
+        (native_span, super::NATIVE_SPAN_KEY_BYTES),
+        (native_link, super::NATIVE_LINK_KEY_BYTES),
+        (native_event, super::NATIVE_SPAN_EVENT_KEY_BYTES),
+        (&legacy, super::LEGACY_CHUNK_KEY_BYTES),
+        (span, super::LEGACY_SPAN_KEY_BYTES),
+        (link, super::LEGACY_LINK_KEY_BYTES),
+        (event, super::LEGACY_SPAN_EVENT_KEY_BYTES),
+    ] {
+        assert_eq!(key_cost(map), expected);
     }
+}
+
+#[test]
+fn payload_tags_copied_into_each_chunk_count_against_the_budget() {
+    let strings = Strings::new();
+    let attributes = strings.map(vec![("payload-tag", strings.string(&"t".repeat(1024)))]);
+    let mut payload = strings.into_payload((1..=64).map(|low| chunk(0, low, Vec::new())).collect());
+    payload.attributes = attributes;
+
+    let error = convert_idx_tracer_payload(payload, &ExpansionBudget::new(32 * 1024)).unwrap_err();
+    assert_expansion_exceeded(&error);
 }
 
 #[test]
 fn lossy_utf8_replacement_counts_against_the_budget() {
-    let strings = Strings::new();
-    let mut trace = chunk(0, 1, Vec::new());
-    trace.attributes = strings.map(vec![("k", Strings::bytes(&[0xff; 1024]))]);
     let error = convert_idx_tracer_payload(
-        strings.into_payload(vec![trace]),
+        one_chunk(|strings| {
+            let mut trace = chunk(0, 1, Vec::new());
+            trace.attributes = strings.map(vec![("k", Strings::bytes(&[0xff; 1024]))]);
+            trace
+        }),
         &ExpansionBudget::new(2048),
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { .. }
-    ));
+    assert_expansion_exceeded(&error);
 }
 
 #[test]
 fn json_escaping_counts_against_the_budget() {
-    let strings = Strings::new();
-    let mut span = base_span(&strings);
-    span.attributes = strings.map(vec![(
-        "k",
-        Strings::array(vec![strings.string(&"\u{1}".repeat(1024))]),
-    )]);
     let error = convert_idx_tracer_payload(
-        strings.into_payload(vec![chunk(0, 1, vec![span])]),
+        one_chunk(|strings| {
+            let mut span = base_span(strings);
+            span.attributes = strings.map(vec![(
+                "k",
+                Strings::array(vec![strings.string(&"\u{1}".repeat(1024))]),
+            )]);
+            chunk(0, 1, vec![span])
+        }),
         &ExpansionBudget::new(4096),
     )
     .unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { .. }
-    ));
+    assert_expansion_exceeded(&error);
 }
 
 #[test]
 fn expansion_budget_is_shared_across_payloads() {
-    let budget = ExpansionBudget::new(96 * 1024);
+    let budget = ExpansionBudget::new(200 * 1024);
     convert_idx_tracer_payload(resource_fan_out_payload(1024, 64), &budget).unwrap();
     let error =
         convert_idx_tracer_payload(resource_fan_out_payload(1024, 64), &budget).unwrap_err();
-    assert!(matches!(
-        error,
-        IdxConversionError::ExpansionLimitExceeded { .. }
-    ));
+    assert_expansion_exceeded(&error);
 }
 
 #[test]
 fn negative_priority_is_preserved() {
-    let strings = Strings::new();
-    let mut trace = chunk(0, 1, vec![base_span(&strings)]);
-    trace.priority = -128;
-    let events = convert(strings.into_payload(vec![trace]));
+    let events = convert(one_chunk(|strings| {
+        let mut trace = chunk(0, 1, vec![base_span(strings)]);
+        trace.priority = -128;
+        trace
+    }));
     assert_eq!(
         events[0].as_map().get("priority").unwrap(),
         &Value::from(-128_i64)
@@ -1226,4 +1300,187 @@ fn representative_idx_payload() -> ddtrace_proto::idx::TracerPayload {
     });
     payload.strings = strings.0.into_inner();
     payload
+}
+
+#[test]
+fn unset_tag_is_empty_and_unset_span_attribute_is_omitted() {
+    let events = convert(one_chunk(|strings| {
+        let mut span = base_span(strings);
+        span.attributes = strings.map(vec![("gone", AnyValue { value: None })]);
+        let mut trace = chunk(0, 1, vec![span]);
+        trace.attributes = strings.map(vec![("tag", AnyValue { value: None })]);
+        trace
+    }));
+    let tags = object(events[0].as_map().get("tags").unwrap());
+    assert_eq!(tags.get("tag").unwrap(), &Value::from(""));
+    let span = span_at(&events[0], 0);
+    assert!(!object(span.get("meta").unwrap()).contains_key("gone"));
+    assert!(!object(span.get("metrics").unwrap()).contains_key("gone"));
+
+    let events = convert(one_chunk(|strings| {
+        let mut span = base_span(strings);
+        span.env_ref = strings.intern("prod");
+        span.attributes = strings.map(vec![("env", AnyValue { value: None })]);
+        chunk(0, 1, vec![span])
+    }));
+    let meta = object(span_at(&events[0], 0).get("meta").unwrap());
+    assert_eq!(meta.get("env").unwrap(), &Value::from("prod"));
+}
+
+#[test]
+fn native_layout_keeps_idx_types_and_marks_the_event() {
+    let events = convert_idx_tracer_payload_with_layout(
+        one_chunk(|strings| {
+            let mut span = base_span(strings);
+            span.error = true;
+            span.attributes = strings.map(vec![("flag", Strings::boolean(true))]);
+            chunk(0, 1, vec![span])
+        }),
+        &ExpansionBudget::new(usize::MAX),
+        TracesLayout::Native,
+    )
+    .unwrap();
+
+    assert_eq!(
+        events[0].metadata().trace_layout(),
+        Some(TraceLayout::DatadogIdx)
+    );
+    let span = span_at(&events[0], 0);
+    assert_eq!(span.get("error").unwrap(), &Value::from(true));
+    assert_eq!(span.get("kind").unwrap(), &Value::from("unknown"));
+    assert_eq!(span.get("attributes").unwrap(), &value!({ flag: true }));
+    assert_eq!(
+        events[0].as_map().get("payload_version"),
+        None,
+        "agent fields are added by the request handler"
+    );
+}
+
+#[test]
+fn scalar_array_elements_are_charged_before_decode() {
+    let bools = || Strings::array(vec![Strings::boolean(false); 1024]);
+    let payload = one_chunk(|strings| {
+        let mut span = base_span(strings);
+        span.attributes = strings.map(vec![("k", bools())]);
+        chunk(0, 1, vec![span])
+    });
+    let needed = super::referenced_bytes(&payload, TracesLayout::Native).unwrap();
+    assert!(
+        needed > 1024 * 40,
+        "native bool array counted {needed} bytes"
+    );
+    let error = convert_idx_tracer_payload_with_layout(
+        payload,
+        &ExpansionBudget::new(4096),
+        TracesLayout::Native,
+    )
+    .unwrap_err();
+    assert_expansion_exceeded(&error);
+
+    let error = convert_idx_tracer_payload(
+        one_chunk(|strings| {
+            let mut span = base_span(strings);
+            span.events = vec![ddtrace_proto::idx::SpanEvent {
+                attributes: strings.map(vec![("k", bools())]),
+                ..Default::default()
+            }];
+            chunk(0, 1, vec![span])
+        }),
+        &ExpansionBudget::new(4096),
+    )
+    .unwrap_err();
+    assert_expansion_exceeded(&error);
+}
+
+#[test]
+fn payload_attributes_without_chunks_count_before_decode() {
+    let strings = Strings::new();
+    let attributes = strings.map(vec![("payload-tag", strings.string(&"t".repeat(8 * 1024)))]);
+    let mut payload = strings.into_payload(Vec::new());
+    payload.attributes = attributes;
+    let needed = super::referenced_bytes(&payload, TracesLayout::Legacy).unwrap();
+    assert!(needed > 8 * 1024, "empty payload counted {needed} bytes");
+}
+
+#[test]
+fn payloads_without_chunks_accumulate_against_shared_budget() {
+    let strings = Strings::new();
+    let attributes = strings.map(vec![("payload-tag", strings.string(&"t".repeat(8 * 1024)))]);
+    let mut payload = strings.into_payload(Vec::new());
+    payload.attributes = attributes;
+    let budget = ExpansionBudget::new(12 * 1024);
+    assert_eq!(
+        convert_idx_tracer_payload(payload.clone(), &budget)
+            .unwrap()
+            .len(),
+        0
+    );
+    let error = convert_idx_tracer_payload(payload, &budget).unwrap_err();
+    assert_expansion_exceeded(&error);
+}
+
+#[test]
+fn charge_json_string_copies_rejects_escaped_expansion_before_projection() {
+    let chunk = ObjectMap::from([(
+        "spans".into(),
+        Value::Array(vec![Value::Object(ObjectMap::from([(
+            "attributes".into(),
+            Value::Object(ObjectMap::from([(
+                "k".into(),
+                Value::Array(vec![Value::from("\u{1}".repeat(1024))]),
+            )])),
+        )]))]),
+    )]);
+    let error = super::charge_json_string_copies(&ExpansionBudget::new(4096), &chunk).unwrap_err();
+    assert_expansion_exceeded(&error);
+}
+
+#[test]
+fn duplicate_attribute_keys_with_different_indexes_are_charged() {
+    let mut payload = one_chunk(|strings| {
+        let long = strings.string(&"x".repeat(8 * 1024));
+        let first_key = strings.intern("k");
+        let mut span = base_span(strings);
+        let attr_key = strings.intern("attr");
+        let second_key = u32::try_from(strings.0.borrow().len()).unwrap();
+        span.attributes = BTreeMap::from([(
+            attr_key,
+            AnyValue {
+                value: Some(IdxValue::KeyValueList(KeyValueList {
+                    key_values: vec![
+                        KeyValue {
+                            key: first_key,
+                            value: Some(long),
+                        },
+                        KeyValue {
+                            key: second_key,
+                            value: Some(Strings::int(1)),
+                        },
+                    ],
+                })),
+            },
+        )]);
+        chunk(0, 1, vec![span])
+    });
+    payload.strings.push("k".to_owned());
+    let budget = ExpansionBudget::new(usize::MAX);
+    convert_idx_tracer_payload(payload, &budget).unwrap();
+    // `referenced_bytes` only checks room, and the second key overwrites the first before
+    // `charge_map`, so the used total includes the dropped string only when the keys match
+    // by text.
+    assert!(
+        budget.used.get() > 16 * 1024,
+        "overwritten key-value entry charged {} bytes",
+        budget.used.get()
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn json_string_len_matches_serde_json(value: String) {
+        assert_eq!(
+            super::json_string_len(&value),
+            serde_json::to_string(&value).unwrap().len()
+        );
+    }
 }
