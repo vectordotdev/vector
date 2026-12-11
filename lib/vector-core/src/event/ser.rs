@@ -4,7 +4,7 @@ use prost::Message;
 use snafu::Snafu;
 use vector_buffers::{
     Bufferable, EventCount,
-    encoding::{AsMetadata, Encodable},
+    encoding::{AsMetadata, Encodable, EncodeFailure},
 };
 use vector_common::internal_event::{self, ComponentEventsDropped, UNINTENTIONAL};
 use vrl::value::Value;
@@ -310,6 +310,51 @@ impl Bufferable for EventArray {
     /// the eventual encode can never disagree about what is persistable.
     fn is_fully_encodable(&self) -> bool {
         check_event_array_nesting_cost(self).is_ok()
+    }
+
+    /// Prost checks the buffer size before writing anything, so on failure the protobuf array is
+    /// still whole and can be converted back.
+    fn encode_recoverable<B>(
+        self,
+        buffer: &mut B,
+    ) -> Result<(), EncodeFailure<Self, Self::EncodeError>>
+    where
+        B: BufMut,
+    {
+        check_event_array_nesting_cost(&self).map_err(EncodeFailure::Other)?;
+
+        let array = proto::EventArray::from(self);
+        let required_len = match array.encode(buffer) {
+            Ok(()) => return Ok(()),
+            Err(error) => error.required_capacity(),
+        };
+        let value =
+            Self::try_from(array).map_err(|_| EncodeFailure::Other(EncodeError::BufferTooSmall))?;
+        Err(EncodeFailure::TooLarge {
+            value,
+            required_len,
+        })
+    }
+
+    fn split_off(&mut self, at: usize) -> Option<Self> {
+        fn split<E>(events: &mut Vec<E>, at: usize) -> Option<Vec<E>> {
+            (0 < at && at < events.len()).then(|| events.split_off(at))
+        }
+
+        match self {
+            EventArray::Logs(logs) => split(logs, at).map(EventArray::Logs),
+            EventArray::Metrics(metrics) => split(metrics, at).map(EventArray::Metrics),
+            EventArray::Traces(traces) => split(traces, at).map(EventArray::Traces),
+        }
+    }
+
+    fn append(&mut self, other: Self) {
+        match (self, other) {
+            (EventArray::Logs(front), EventArray::Logs(mut back)) => front.append(&mut back),
+            (EventArray::Metrics(front), EventArray::Metrics(mut back)) => front.append(&mut back),
+            (EventArray::Traces(front), EventArray::Traces(mut back)) => front.append(&mut back),
+            _ => unreachable!("pieces of one `EventArray` always share its variant"),
+        }
     }
 
     fn filter_unencodable(self) -> Option<Self> {

@@ -326,7 +326,7 @@ impl<T: Bufferable> BufferSender<T> {
         if let Some(instrumentation) = self.custom_instrumentation.as_ref() {
             instrumentation.on_send(&mut item);
         }
-        let item_sizing = self
+        let mut item_sizing = self
             .usage_instrumentation
             .as_ref()
             .map(|_| (item.event_count(), item.size_of()));
@@ -339,7 +339,13 @@ impl<T: Bufferable> BufferSender<T> {
             },
             WhenFull::DropNewest => match self.base.try_send(item).await? {
                 TryWriteOutcome::Written => UsageAccounting::Accepted,
-                TryWriteOutcome::Full(_) => UsageAccounting::DroppedNewest,
+                TryWriteOutcome::Full(rest) => {
+                    // A disk stage may have written part of the item before filling up.
+                    if item_sizing.is_some() {
+                        item_sizing = Some((rest.event_count(), rest.size_of()));
+                    }
+                    UsageAccounting::DroppedNewest
+                }
                 TryWriteOutcome::Dropped => UsageAccounting::NotAccepted,
             },
             WhenFull::Overflow => {
