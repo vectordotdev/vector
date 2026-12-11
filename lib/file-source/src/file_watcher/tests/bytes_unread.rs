@@ -29,6 +29,7 @@ async fn test_bytes_unread_basic() {
         None,
         100_000,
         Bytes::from("\n"),
+        false,
     )
     .await
     .expect("could not create file watcher");
@@ -80,6 +81,7 @@ async fn test_bytes_unread_after_delete() {
         None,
         100_000,
         Bytes::from("\n"),
+        false,
     )
     .await
     .expect("could not create file watcher");
@@ -116,6 +118,7 @@ async fn test_bytes_unread_growing_file() {
         None,
         100_000,
         Bytes::from("\n"),
+        false,
     )
     .await
     .expect("could not create file watcher");
@@ -158,6 +161,7 @@ async fn test_bytes_unread_gzip_is_unknown_even_at_eof() {
         None,
         100_000,
         Bytes::from_static(b"\n"),
+        false,
     )
     .await
     .unwrap();
@@ -173,15 +177,17 @@ async fn test_bytes_unread_gzip_is_unknown_even_at_eof() {
     assert!(fw.reached_eof());
     assert_eq!(fw.get_unwatch_info().await.bytes_unread, None);
 
-    // Replacing the gzip reader preserves the old unknown count, while the
-    // replacement plain reader can report the bytes beyond its inherited offset.
+    // Replacing the gzip reader preserves the old unknown count. The replacement is a different
+    // file, so its reader restarts at offset 0 (the old offset belongs to the old content) and all
+    // of its bytes are unread.
     let replacement = dir.path().join("replacement.log");
     fs::write(&replacement, b"line1\nline2\nline3\n").unwrap();
     let old_info = fw.update_path(replacement).await.unwrap().unwrap();
     assert_eq!(old_info.path, path);
     assert_eq!(old_info.bytes_unread, None);
     assert!(old_info.reached_eof);
-    assert_eq!(fw.get_bytes_unread().await, Some(6));
+    assert_eq!(fw.get_file_position(), 0);
+    assert_eq!(fw.get_bytes_unread().await, Some(18));
 }
 
 #[tokio::test]
@@ -201,6 +207,7 @@ async fn test_bytes_unread_skipped_gzip_is_unknown() {
             ignore_before,
             100_000,
             Bytes::from_static(b"\n"),
+            false,
         )
         .await
         .unwrap();
