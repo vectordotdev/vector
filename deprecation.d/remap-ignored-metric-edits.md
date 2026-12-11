@@ -6,11 +6,11 @@ deprecated_since: "0.64.0"
 When a `remap` program makes an edit that a metric can't take, Vector ignores that edit and applies the rest.
 
 In a future release, `remap` will validate metric edits when the program finishes. If validation fails, none of the
-edits apply. By default, `remap` logs the error and forwards the original metric. With `drop_on_error: true`, it drops
-the metric, or sends it to the `dropped` output if `reroute_dropped` is enabled. Logs and traces aren't affected.
+edits apply. By default, `remap` logs an error and forwards the original metric. With `drop_on_error: true`, it discards
+the metric, or sends it to the `dropped` output if `reroute_dropped: true` is also set. Logs and traces aren't affected.
 
-A program is affected if it runs on metrics and finishes with a field that metrics don't have, such as `.team`, or a
-value that a metric can't hold, such as a string in `.gauge.value`.
+Check for programs that leave unsupported fields on metrics, such as `.team`, or invalid values, such as `"abc"` in
+`.gauge.value`.
 
 If a `remap` transform receives both logs and metrics, use a `route` transform to send the metrics to their own `remap`
 transform. For example, replace:
