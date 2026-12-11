@@ -83,7 +83,7 @@ fn random_topic() -> String {
     format!("vector-test-{}", random_string(10).to_lowercase())
 }
 
-/// Sink config with small batches, so that many requests are in flight at once.
+/// Small batches exercise repeated writes through the same session.
 fn sink_config(topic: &str, extra: &str) -> YdbTopicSinkConfig {
     serde_yaml::from_str(&format!(
         r#"
@@ -268,7 +268,7 @@ async fn retry_keeps_its_position_before_session_setup() {
         .build_writer(parse_endpoint(&config.endpoint).unwrap())
         .unwrap();
 
-    // No yield between call and cancellation. The worker has not run yet.
+    // Drop the first waiter immediately, before awaiting either response.
     let first = request("first");
     drop(writer.call(first.clone()));
     writer.call(request("second")).await.unwrap();

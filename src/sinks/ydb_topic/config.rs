@@ -4,7 +4,7 @@ use futures::FutureExt;
 use snafu::Snafu;
 use vector_lib::sensitive_string::SensitiveString;
 use ydb::{
-    AccessTokenCredentials, AnonymousCredentials, Client, ClientBuilder, Codec,
+    AccessTokenCredentials, AnonymousCredentials, ClientBuilder, Codec,
     DescribeTopicOptionsBuilder, FromEnvCredentials, HasGrpcOptions, MetadataUrlCredentials,
     ServiceAccountCredentials, StaticCredentials,
 };
@@ -271,7 +271,7 @@ pub(super) fn parse_endpoint(endpoint: &str) -> Result<ParsedEndpoint, YdbConfig
 pub struct ValidatedYdbTopicSink {
     endpoint: ParsedEndpoint,
     batch_settings: BatcherSettings,
-    request_settings: crate::sinks::util::TowerRequestSettings,
+    pub(super) request_settings: crate::sinks::util::TowerRequestSettings,
 }
 
 #[async_trait::async_trait]
@@ -308,10 +308,14 @@ impl ValidatedSink for YdbTopicSinkConfig {
         }
         self.encoding.validate()?;
 
+        // The SDK writer accepts one group at a time. Apply backpressure
+        // before Tower starts timing the next request, including retries.
+        let mut request_settings = self.request.into_settings();
+        request_settings.concurrency = Some(1);
         Ok(ValidatedYdbTopicSink {
             endpoint,
             batch_settings: self.batch.into_batcher_settings()?,
-            request_settings: self.request.into_settings(),
+            request_settings,
         })
     }
 
@@ -350,7 +354,7 @@ impl YdbTopicSinkConfig {
         };
         // Validate local credentials and certificates before starting the sink.
         factory.builder()?;
-        Ok(YdbTopicService::new(factory, self.writer_options()))
+        YdbTopicService::new(move || factory.builder(), self.writer_options())
     }
 
     fn writer_options(&self) -> ydb::TopicWriterOptions {
@@ -372,7 +376,7 @@ impl YdbTopicSinkConfig {
 /// The YDB SDK runs endpoint discovery when a client is created, which fails
 /// if YDB is unreachable. Clients are therefore created lazily by the service,
 /// so that Vector starts even while YDB is down.
-pub(super) struct ClientFactory {
+struct ClientFactory {
     config: YdbTopicSinkConfig,
     endpoint: ParsedEndpoint,
 }
@@ -415,11 +419,6 @@ impl ClientFactory {
         };
 
         Ok(builder)
-    }
-
-    /// Connects to YDB.
-    pub(super) async fn connect(&self) -> crate::Result<Client> {
-        Ok(self.builder()?.build().await?)
     }
 }
 

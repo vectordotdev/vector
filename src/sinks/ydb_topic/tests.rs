@@ -7,7 +7,10 @@ use ydb::YdbError;
 use super::{
     config::{ParsedEndpoint, YdbAuthConfig, YdbTopicCodec, YdbTopicSinkConfig, parse_endpoint},
     encoder::YdbTopicEncoder,
-    service::{MAX_WRITE_BYTES, YdbTopicRequest, is_retriable, split_write},
+    service::{
+        MAX_WRITE_BYTES, YdbTopicRequest, YdbTopicRetryLogic, YdbTopicService, is_retriable,
+        split_write,
+    },
 };
 use crate::{
     config::{SinkConfig, SinkContext, ValidatedSink},
@@ -271,4 +274,88 @@ fn rejects_only_the_oversized_message() {
     let request = encoder.encode_batch(vec![large, valid]).unwrap();
     assert_eq!(request.messages.as_ref(), ["valid"]);
     assert_eq!(status.try_recv().unwrap(), BatchStatus::Rejected);
+}
+
+#[tokio::test]
+async fn cancelled_stream_init_closes_the_sdk_stream() {
+    use ydb::{AnonymousCredentials, ClientBuilder, StaticDiscovery, TopicWriterOptions};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("grpc://{}", listener.local_addr().unwrap());
+    let mut writer = YdbTopicService::new(
+        move || {
+            Ok(ClientBuilder::new_from_connection_string(&endpoint)?
+                .with_database("/local")
+                .with_credentials(AnonymousCredentials::new())
+                .with_discovery(StaticDiscovery::new_from_str(endpoint.as_str())?))
+        },
+        TopicWriterOptions::builder().topic_path("vector").build(),
+    )
+    .unwrap();
+    // Withhold the StreamWrite init response twice. A cancelled SDK task
+    // must release the first stream before the next handshake is started.
+    for _ in 0..2 {
+        let pending = writer.call(YdbTopicRequest::new(
+            vec![bytes::Bytes::from_static(b"event")],
+            EventFinalizers::default(),
+            RequestMetadata::default(),
+        ));
+        timeout(Duration::from_secs(5), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let (mut request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert!(request.uri().path().ends_with("/StreamWrite"));
+            let response = http::Response::builder()
+                .header("content-type", "application/grpc")
+                .body(())
+                .unwrap();
+            let mut stream = respond.send_response(response, false).unwrap();
+            let driver = tokio::spawn(async move { connection.accept().await });
+            request.body_mut().data().await.unwrap().unwrap();
+            tokio::task::yield_now().await;
+            drop(pending);
+            // An RST_STREAM or connection shutdown both release the RPC.
+            _ = future::poll_fn(|cx| stream.poll_reset(cx)).await;
+            driver.abort();
+        })
+        .await
+        .expect("cancelled StreamWrite stayed open");
+    }
+    writer.shutdown().await;
+}
+
+#[tokio::test]
+async fn applies_backpressure_before_starting_the_next_timeout() {
+    use tower::ServiceExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config(&format!(
+        r#"
+        endpoint: "grpc://{}/local"
+        topic: "vector"
+        encoding:
+          codec: text
+        request:
+          concurrency: 2
+          retry_attempts: 0
+    "#,
+        listener.local_addr().unwrap()
+    ));
+    let settings = config.validate().unwrap().request_settings;
+    let writer = config
+        .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .unwrap();
+    let mut service = ServiceBuilder::new()
+        .settings(settings, YdbTopicRetryLogic)
+        .service(writer.clone());
+    let first = service.ready().await.unwrap().call(YdbTopicRequest::new(
+        vec![bytes::Bytes::from_static(b"first")],
+        EventFinalizers::default(),
+        RequestMetadata::default(),
+    ));
+    assert!(futures::poll!(service.ready()).is_pending());
+    drop(first);
+    timeout(Duration::from_secs(2), service.ready())
+        .await
+        .unwrap()
+        .unwrap();
+    writer.shutdown().await;
 }

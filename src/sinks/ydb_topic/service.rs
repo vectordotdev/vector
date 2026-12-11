@@ -1,16 +1,17 @@
 use std::{
+    ops::ControlFlow,
     sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use futures::future::Shared;
 use snafu::Snafu;
 use tokio::sync::{OnceCell, mpsc, oneshot};
-use tracing::Instrument;
-use ydb::{Client, TopicWriter, TopicWriterMessage, TopicWriterOptions, YdbError};
 
-use super::config::ClientFactory;
+use ydb::{Client, ClientBuilder, TopicWriter, TopicWriterMessage, TopicWriterOptions, YdbError};
+
 use crate::sinks::prelude::*;
 
 /// A batch of encoded events written to the topic as one message each.
@@ -182,22 +183,7 @@ const MAX_WRITE_MESSAGES: usize = 1000;
 type WriteResult = Result<(), YdbTopicError>;
 type SharedReply = Shared<oneshot::Receiver<WriteResult>>;
 
-/// Lazily connected YDB client, shared by the writer task and the healthcheck.
-struct LazyClient {
-    factory: ClientFactory,
-    client: OnceCell<Client>,
-}
-
-impl LazyClient {
-    async fn get(&self) -> Result<&Client, YdbTopicError> {
-        self.client
-            .get_or_try_init(|| self.factory.connect())
-            .await
-            .map_err(|error| YdbTopicError::Connect {
-                error: error.into(),
-            })
-    }
-}
+type ClientFactory = Arc<dyn Fn() -> crate::Result<ClientBuilder> + Send + Sync>;
 
 enum Command {
     Write {
@@ -217,28 +203,30 @@ enum Command {
 #[derive(Clone)]
 pub(super) struct YdbTopicService {
     commands: mpsc::UnboundedSender<Command>,
-    client: Arc<LazyClient>,
+    factory: ClientFactory,
 }
 
 impl YdbTopicService {
-    pub(super) fn new(factory: ClientFactory, options: TopicWriterOptions) -> Self {
-        let client = Arc::new(LazyClient {
-            factory,
-            client: OnceCell::new(),
-        });
+    pub(super) fn new(
+        factory: impl Fn() -> crate::Result<ClientBuilder> + Send + Sync + 'static,
+        options: TopicWriterOptions,
+    ) -> crate::Result<Self> {
+        let factory: ClientFactory = Arc::new(factory);
         let (commands, receiver) = mpsc::unbounded_channel();
-        let task = WriterTask {
-            client: Arc::clone(&client),
-            options,
-            writer: None,
-        };
-        tokio::spawn(task.run(receiver).in_current_span());
-        Self { commands, client }
+        let writer_factory = Arc::clone(&factory);
+        let span = tracing::Span::current();
+        std::thread::Builder::new()
+            .name("vector-ydb".into())
+            .spawn(move || {
+                let _guard = span.enter();
+                run_writer(receiver, &writer_factory, &options);
+            })?;
+        Ok(Self { commands, factory })
     }
 
-    /// Returns the YDB client, connecting on first use.
-    pub(super) async fn client(&self) -> Result<&Client, YdbTopicError> {
-        self.client.get().await
+    /// The healthcheck runs independently of the write session.
+    pub(super) async fn client(&self) -> crate::Result<Client> {
+        Ok((self.factory)()?.build().await?)
     }
 
     /// Gracefully closes the write session, if any.
@@ -253,14 +241,55 @@ impl YdbTopicService {
     }
 }
 
+// The SDK spawns a detached reconnect task that can stay inside the
+// StreamWrite handshake after its caller is dropped. Keep all SDK writer
+// tasks on one private runtime. Only final cancellation replaces it, so a
+// stalled handshake cannot outlive the session or accumulate across batches.
+fn run_writer(
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    factory: &ClientFactory,
+    options: &TopicWriterOptions,
+) {
+    loop {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                error!(message = "Failed to start YDB writer runtime.", %error);
+                return;
+            }
+        };
+        let task = WriterTask {
+            factory: Arc::clone(factory),
+            options: options.clone(),
+            client: OnceCell::new(),
+            writer: None,
+        };
+        let result = runtime.block_on(task.run(&mut commands));
+        runtime.shutdown_background();
+        if let ControlFlow::Break(reply) = result {
+            if let Some(reply) = reply {
+                _ = reply.send(());
+            }
+            return;
+        }
+    }
+}
+
 struct WriterTask {
-    client: Arc<LazyClient>,
+    factory: ClientFactory,
+    client: OnceCell<Client>,
     options: TopicWriterOptions,
     writer: Option<TopicWriter>,
 }
 
 impl WriterTask {
-    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+    async fn run(
+        mut self,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> ControlFlow<Option<oneshot::Sender<()>>> {
         while let Some(command) = commands.recv().await {
             match command {
                 Command::Write {
@@ -274,7 +303,7 @@ impl WriterTask {
                     // Only final cancellation discards the SDK's pending data.
                     tokio::select! {
                         biased;
-                        () = reply.closed() => self.writer = None,
+                        () = reply.closed() => return ControlFlow::Continue(()),
                         result = self.write(&messages) => {
                             if result.is_err() {
                                 self.writer = None;
@@ -285,12 +314,12 @@ impl WriterTask {
                 }
                 Command::Shutdown { reply } => {
                     self.stop().await;
-                    _ = reply.send(());
-                    return;
+                    return ControlFlow::Break(Some(reply));
                 }
             }
         }
         self.stop().await;
+        ControlFlow::Break(None)
     }
 
     async fn write(&mut self, messages: &[Bytes]) -> WriteResult {
@@ -299,8 +328,13 @@ impl WriterTask {
         } else {
             let writer = self
                 .client
-                .get()
-                .await?
+                .get_or_try_init(|| async {
+                    Ok::<_, crate::Error>((self.factory)()?.build().await?)
+                })
+                .await
+                .map_err(|error| YdbTopicError::Connect {
+                    error: error.into(),
+                })?
                 .topic_client()
                 .create_writer_with_params(self.options.clone())
                 .await
@@ -330,10 +364,14 @@ impl WriterTask {
     }
 
     async fn stop(&mut self) {
-        if let Some(writer) = self.writer.take()
-            && let Err(error) = writer.stop().await
-        {
-            warn!(message = "Failed to gracefully close YDB topic writer.", %error);
+        if let Some(writer) = self.writer.take() {
+            // All writes have already been acknowledged. A reconnect during
+            // shutdown must not keep the sink alive indefinitely.
+            match tokio::time::timeout(Duration::from_secs(5), writer.stop()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(message = "Failed to close YDB topic writer.", %error),
+                Err(_) => warn!(message = "Timed out closing YDB topic writer."),
+            }
         }
     }
 }

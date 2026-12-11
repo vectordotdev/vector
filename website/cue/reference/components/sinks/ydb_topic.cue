@@ -97,9 +97,11 @@ components: sinks: ydb_topic: {
 			title: "Partitioning and ordering"
 			body: """
 				YDB routes messages by producer ID unless you specify a `partition_id`.
-				A timeout while a batch is queued preserves its place across retries.
-				If the session fails, a later batch can reach YDB before a retried batch.
-				Set `request.concurrency` to `none` to limit Vector to one outstanding batch.
+				The sink uses one write session and limits request concurrency to one even
+				if you configure a higher value. The next batch waits outside the request
+				timeout until the previous batch succeeds or exhausts its retries.
+				A retry after a timeout keeps its original position. Redelivery after a
+				session failure can still produce duplicate messages.
 				"""
 		}
 		delivery_guarantees: {
