@@ -195,8 +195,8 @@ generated: components: sources: kubernetes_events: configuration: {
 
 			Set to `0` to disable the age filter. Without leader election, every start or reload lists
 			the retained events again and re-emits every event younger than this age, because there is
-			no checkpoint and the deduplication cache starts empty. With leader election, the same
-			happens when `namespaces`, `selectors`, `include`, or this option change, because the stored
+			no checkpoint and the deduplication cache starts empty. With leader election, the same happens
+			when `namespaces`, `selectors`, `include`, or this option change, because the stored
 			checkpoints are discarded.
 			"""
 		required: false
