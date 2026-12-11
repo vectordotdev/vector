@@ -51,6 +51,11 @@ components: sinks: ydb_topic: {
 	support: {
 		requirements: [
 			"""
+				The sink targets stable YDB Server releases starting with 25.1.4.18.
+				It uses the native Topic API v1 (`StreamWrite` and, for the healthcheck,
+				`DescribeTopic`). Configure partitioning in YDB before starting Vector.
+				""",
+			"""
 				The topic must exist before Vector writes to it. The healthcheck describes
 				the topic and requires permission to do so. Unless you require healthy
 				sinks at startup, Vector can start while YDB is unavailable.
@@ -97,6 +102,10 @@ components: sinks: ydb_topic: {
 			title: "Partitioning and ordering"
 			body: """
 				YDB routes messages by producer ID unless you specify a `partition_id`.
+				For auto-partitioned topics, leave `partition_id` unset. After a split,
+				the original partition no longer accepts writes. Producer ID routing lets
+				the SDK reconnect to an active partition.
+
 				The sink uses one write session and limits request concurrency to one even
 				if you configure a higher value. The next batch waits outside the request
 				timeout until the previous batch succeeds or exhausts its retries.
@@ -119,8 +128,9 @@ components: sinks: ydb_topic: {
 		authentication: {
 			title: "Authentication"
 			body: """
-				The `auth.strategy` option selects how Vector authenticates to YDB. The `environment`
-				strategy reads the same `YDB_*_CREDENTIALS` environment variables as the Go SDK
+				The `auth.strategy` option selects how Vector authenticates to YDB.
+				Each login attempt with `static` credentials has a 10-second timeout.
+				The `environment` strategy reads the same `YDB_*_CREDENTIALS` variables as the Go SDK
 				`ydb-go-sdk-auth-environ` package. See the [YDB authentication documentation](\(urls.ydb_auth))
 				for details.
 				"""
