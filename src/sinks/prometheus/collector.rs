@@ -19,8 +19,11 @@ pub(super) fn metric_identifiers_have_no_line_breaks(
     metric: &Metric,
     default_namespace: Option<&str>,
 ) -> bool {
-    let name = encode_namespace(metric.namespace().or(default_namespace), '_', metric.name());
-    identifiers_have_no_line_breaks(&name, metric.tags())
+    !metric
+        .namespace()
+        .or(default_namespace)
+        .is_some_and(contains_line_break)
+        && identifiers_have_no_line_breaks(metric.name(), metric.tags())
 }
 
 fn identifiers_have_no_line_breaks(name: &str, tags: Option<&MetricTags>) -> bool {
