@@ -177,8 +177,9 @@ impl WebSocketSource {
                 |d| Box::pin(IntervalStream::new(interval(d))),
             );
 
+        let mut persistence_tasks = tokio::task::JoinSet::new();
         let persistence_task_this = Arc::clone(&this);
-        let persistence_task = tokio::spawn(async move {
+        let persistence_task = persistence_tasks.spawn(async move {
             while persist_interval.next().await.is_some() {
                 persistence_task_this.store_last_message_id().await;
             }
