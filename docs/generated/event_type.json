@@ -2,7 +2,7 @@
   "anchor": "event_type",
   "name": "event_type",
   "category": "Event",
-  "description": "Returns the type of the event: `log`, `metric`, or `trace`.\nIn `vector vrl`, which has no event, it returns `null`.",
+  "description": "Returns `log`, `metric`, or `trace` for the input event.\nIn `vector vrl`, which has no event, it returns `null`.",
   "arguments": [],
   "return": {
     "types": [
@@ -13,7 +13,7 @@
   "examples": [
     {
       "title": "Set a tag on metrics and a field on logs in one remap transform",
-      "source": "if event_type() == \"metric\" {\n    .tags.env = \"prod\"\n} else {\n    .env = \"prod\"\n}\n",
+      "source": "if event_type() == \"metric\" {\n    .tags.env = \"prod\"\n} else if event_type() == \"log\" {\n    .env = \"prod\"\n}\n",
       "return": "prod"
     },
     {

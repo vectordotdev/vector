@@ -12,7 +12,7 @@ impl Function for EventType {
 
     fn description(&self) -> &'static str {
         indoc! {"
-            Returns the type of the event: `log`, `metric`, or `trace`.
+            Returns `log`, `metric`, or `trace` for the input event.
             In `vector vrl`, which has no event, it returns `null`.
         "}
     }
@@ -33,7 +33,7 @@ impl Function for EventType {
                 source: indoc! {r#"
                     if event_type() == "metric" {
                         .tags.env = "prod"
-                    } else {
+                    } else if event_type() == "log" {
                         .env = "prod"
                     }
                 "#},
