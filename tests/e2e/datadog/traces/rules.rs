@@ -106,57 +106,6 @@ pub(super) const RULES: &[Rule] = &[
             assert_eq!(span.metrics.get("http.status_code"), Some(&200.0));
         },
     },
-    // The legacy relay passes `_dd.p.dm` through unchanged instead of lifting it to chunk
-    // state and emitting it on every span. Runs before the tag-collapsing gap, if
-    // any, so restored chunk tags mirror onto tracer tags the same way the legacy relay does.
-    Rule {
-        id: "sampling-mechanism-not-propagated",
-        kind: RuleKind::Gap {
-            owner: "source and sink",
-        },
-        rfc: "#sampling-mechanism",
-        apply: |original, record| {
-            fn restore_key<V: Clone>(
-                target: &mut std::collections::BTreeMap<String, V>,
-                original: &std::collections::BTreeMap<String, V>,
-                key: &str,
-            ) {
-                match original.get(key) {
-                    Some(value) => {
-                        target.insert(key.to_owned(), value.clone());
-                    }
-                    None => {
-                        target.remove(key);
-                    }
-                }
-            }
-            let original_chunk = &original.tracer_payloads[0].chunks[0];
-            let chunk = &mut record.tracer_payloads[0].chunks[0];
-            restore_key(
-                &mut chunk.tags,
-                &original_chunk.tags,
-                SAMPLING_MECHANISM_TAG,
-            );
-            let original_span = &original_chunk.spans[0];
-            let span = &mut chunk.spans[0];
-            restore_key(&mut span.meta, &original_span.meta, SAMPLING_MECHANISM_TAG);
-            restore_key(
-                &mut span.metrics,
-                &original_span.metrics,
-                SAMPLING_MECHANISM_TAG,
-            );
-            restore_key(
-                &mut span.meta_struct,
-                &original_span.meta_struct,
-                SAMPLING_MECHANISM_TAG,
-            );
-        },
-        check: |record| {
-            let chunk = &record.tracer_payloads[0].chunks[0];
-            assert_eq!(chunk.tags.get("_dd.p.dm").map(String::as_str), Some("-4"));
-            assert!(!first_span(record).meta.contains_key("_dd.p.dm"));
-        },
-    },
     // The source discards tracer env, and the sink writes the Agent env instead.
     Rule {
         id: "tracer-env-replaced",
@@ -202,49 +151,13 @@ pub(super) const RULES: &[Rule] = &[
             assert_eq!(tracer.chunks[0].tags, collapsed);
         },
     },
-    // The source stores TPS as Float, but the sink partitioner reads Integer.
-    Rule {
-        id: "tps-zeroed",
-        kind: RuleKind::Gap { owner: "sink" },
-        rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
-        apply: |_, record| {
-            record.target_tps = 0.0;
-            record.error_tps = 0.0;
-        },
-        check: |record| assert_eq!((record.target_tps, record.error_tps), (0.0, 0.0)),
-    },
+    // The source does not yet preserve this agent envelope field.
     Rule {
         id: "rare-sampler-dropped",
-        kind: RuleKind::Gap { owner: "sink" },
+        kind: RuleKind::Gap { owner: "source" },
         rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
         apply: |_, record| record.rare_sampler_enabled = false,
         check: |record| assert!(!record.rare_sampler_enabled),
-    },
-    // The legacy relay keeps both values of a key in `meta` and `metrics`.
-    Rule {
-        id: "collision-meta-kept",
-        kind: RuleKind::Gap {
-            owner: "source and sink",
-        },
-        rfc: "#datadog-attribute-partitions-convention-versus-invariant",
-        apply: |original, record| {
-            let original_span = &original.tracer_payloads[0].chunks[0].spans[0];
-            let span = &mut record.tracer_payloads[0].chunks[0].spans[0];
-            for (key, value) in &original_span.meta {
-                if span.metrics.contains_key(key) {
-                    span.meta.insert(key.clone(), value.clone());
-                }
-            }
-        },
-        check: |record| {
-            assert_eq!(
-                first_span(record)
-                    .meta
-                    .get("http.status_code")
-                    .map(String::as_str),
-                Some("200")
-            );
-        },
     },
 ];
 

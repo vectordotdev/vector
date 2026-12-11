@@ -13,7 +13,7 @@ use super::{Attributes, SamplingPriority};
 /// The default value means no Datadog-native state is present. `agent` and `chunk`
 /// use `Option` so their wire envelopes can be absent independently of the always-present
 /// tracer projection.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct DatadogEventContext {
     /// Agent-to-intake envelope. Boxed so OTLP-originated events do not pay the
     /// inline size of an unused envelope.
@@ -22,6 +22,11 @@ pub struct DatadogEventContext {
     pub tracer: DatadogTracerContext,
     /// Chunk-scoped sampling state. Boxed for the same reason as [`Self::agent`].
     chunk: Option<Box<DatadogChunkContext>>,
+    /// Groups service partitions that came from one Datadog source chunk.
+    ///
+    /// `None` means the producer did not assign one. Grouping then joins events by
+    /// chunk context alone. The id is not a wire field.
+    source_chunk_id: Option<u64>,
 }
 
 impl DatadogEventContext {
@@ -66,7 +71,29 @@ impl DatadogEventContext {
     pub fn take_chunk(&mut self) -> Option<DatadogChunkContext> {
         self.chunk.take().map(|chunk| *chunk)
     }
+
+    /// Identity of the Datadog source chunk that produced this event.
+    #[must_use]
+    pub const fn source_chunk_id(&self) -> Option<u64> {
+        self.source_chunk_id
+    }
+
+    /// Records the Datadog source chunk that produced this event.
+    pub const fn set_source_chunk_id(&mut self, id: Option<u64>) {
+        self.source_chunk_id = id;
+    }
 }
+
+impl PartialEq for DatadogEventContext {
+    fn eq(&self, other: &Self) -> bool {
+        // The source-chunk id is a process-local grouping nonce. Equality follows
+        // the trace data, as `event_data_eq` does for unstable metadata. The chunk
+        // key still carries the id.
+        self.agent == other.agent && self.tracer == other.tracer && self.chunk == other.chunk
+    }
+}
+
+impl Eq for DatadogEventContext {}
 
 impl ByteSizeOf for DatadogEventContext {
     fn allocated_bytes(&self) -> usize {
@@ -212,6 +239,21 @@ mod tests {
             ..DatadogAgentEnvelope::default()
         }));
         assert_eq!(ctx.agent().unwrap().host_name, "h");
+    }
+
+    #[test]
+    fn source_chunk_id_is_not_part_of_equality() {
+        let mut left = DatadogEventContext::default();
+        let mut right = DatadogEventContext::default();
+        left.set_source_chunk_id(Some(1));
+        right.set_source_chunk_id(Some(2));
+        assert_eq!(left, right);
+
+        right.set_chunk(Some(DatadogChunkContext {
+            dropped: true,
+            ..DatadogChunkContext::default()
+        }));
+        assert_ne!(left, right);
     }
 
     #[test]
