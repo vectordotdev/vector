@@ -59,6 +59,7 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
         writer: &mut dyn io::Write,
     ) -> io::Result<(usize, GroupedCountByteSize)> {
         let mut encoder = self.encoder.clone();
+        encoder.defer_partial_discards();
         let mut byte_size = telemetry().create_request_count_byte_size();
         let mut body = BytesMut::new();
         let n_events = events.len();
@@ -81,13 +82,12 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             events.try_for_each(|event| encoder.encode_into(event, &mut body))
         }
         .map_err(|_| {
-            // Returning the error discards the whole batch, so every event in it is
-            // lost, not just the one that failed. The codec reports that one; report
-            // the rest here, otherwise they are counted in neither
-            // `component_sent_events_total` nor `component_discarded_events_total`.
+            // The codec reports the failed event. Count the other inputs in
+            // the abandoned batch and discard the deferred span-level counts.
             emit_dropped(n_events - 1);
             io::Error::other("unable to encode event")
         })?;
+        encoder.report_deferred_discards();
 
         match (self.encoder.serializer(), self.encoder.framer()) {
             (Json(_), NewlineDelimited(_)) if !body.is_empty() => {

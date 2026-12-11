@@ -33,6 +33,7 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::Encoder<Framer>) 
         writer: &mut dyn io::Write,
     ) -> io::Result<(usize, GroupedCountByteSize)> {
         let mut encoder = self.1.clone();
+        encoder.defer_partial_discards();
         let mut bytes_written = 0;
         let n_events = events.len();
         let mut n_events_pending = n_events;
@@ -60,17 +61,17 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::Encoder<Framer>) 
                 _ => encoder.encode(event, &mut bytes),
             };
             if let Err(error) = result {
-                // Returning the error discards the whole batch, so every event in it is
-                // lost, not just the one that failed. The codec reports that one; report
-                // the rest here, otherwise they are counted in neither
-                // `component_sent_events_total` nor `component_discarded_events_total`.
+                // The codec reports the failed event. Count the other inputs in
+                // the abandoned batch and discard the deferred span-level counts.
                 emit_dropped(n_events - 1);
                 return Err(io::Error::new(io::ErrorKind::InvalidData, error));
             }
-            write_all(writer, n_events_pending, &bytes)?;
+            write_all(writer, n_events_pending, &bytes)
+                .inspect_err(|_| encoder.report_deferred_discards())?;
             bytes_written += bytes.len();
             n_events_pending -= 1;
         }
+        encoder.report_deferred_discards();
 
         let batch_suffix = encoder.batch_suffix(is_empty);
         assert_eq!(n_events_pending, 0);
@@ -170,8 +171,9 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::EncoderKind) {
 /// Emits an `EventsDropped` event for events that are neither sent nor reported
 /// by the codec that failed.
 ///
-/// A batch encode abort drops every event in the batch, but the codec only
-/// reports the single event whose encode call returned the error.
+/// On a batch encode abort, the codec reports the event whose encode call
+/// returned the error. Partial codec discards are deferred, so the caller can
+/// report every other input in the abandoned batch here.
 pub fn emit_dropped(count: usize) {
     if count > 0 {
         emit(ComponentEventsDropped::<UNINTENTIONAL> {

@@ -157,6 +157,8 @@ impl InternalEvent for EncoderSerializeError<'_> {
 pub struct OtlpTraceConversionError<'a> {
     /// The reported issue. Its error code and drop decision are derived from it.
     pub issue: vector_core::event::typed_trace::TraceConversionIssue<'a>,
+    /// Accumulates span discards until the batch's encoding result is known.
+    pub(crate) deferred_discards: Option<&'a mut usize>,
 }
 
 #[cfg(feature = "typed-trace")]
@@ -178,11 +180,21 @@ impl InternalEvent for OtlpTraceConversionError<'_> {
         )
         .increment(1);
         if drops_span(&self.issue) {
-            emit(ComponentEventsDropped::<UNINTENTIONAL> {
-                count: 1,
-                reason: "Dropped a span while encoding an OTLP trace.",
-            });
+            match self.deferred_discards {
+                Some(count) => *count += 1,
+                None => report_otlp_trace_discards(1),
+            }
         }
+    }
+}
+
+#[cfg(feature = "typed-trace")]
+pub(crate) fn report_otlp_trace_discards(count: usize) {
+    if count > 0 {
+        emit(ComponentEventsDropped::<UNINTENTIONAL> {
+            count,
+            reason: "Dropped spans while encoding OTLP traces.",
+        });
     }
 }
 

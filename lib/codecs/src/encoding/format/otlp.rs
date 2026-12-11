@@ -75,6 +75,8 @@ pub struct OtlpSerializer {
     metrics_descriptor: ProtobufSerializer,
     traces_descriptor: ProtobufSerializer,
     options: Options,
+    #[cfg(feature = "typed-trace")]
+    pub(in crate::encoding) deferred_trace_discards: Option<usize>,
 }
 
 impl OtlpSerializer {
@@ -113,7 +115,16 @@ impl OtlpSerializer {
             metrics_descriptor,
             traces_descriptor,
             options,
+            #[cfg(feature = "typed-trace")]
+            deferred_trace_discards: None,
         })
+    }
+
+    #[cfg(feature = "typed-trace")]
+    pub(in crate::encoding) fn report_deferred_trace_discards(&mut self) {
+        if let Some(count) = self.deferred_trace_discards.take() {
+            crate::internal_events::report_otlp_trace_discards(count);
+        }
     }
 
     fn log_descriptor(&mut self, log: &LogEvent) -> Option<&mut ProtobufSerializer> {
@@ -181,7 +192,9 @@ impl Encoder<Event> for OtlpSerializer {
                 }
             }
             #[cfg(feature = "typed-trace")]
-            Event::Trace(trace) => encode_typed_trace(trace, buffer),
+            Event::Trace(trace) => {
+                encode_typed_trace(trace, buffer, self.deferred_trace_discards.as_mut())
+            }
             #[cfg(not(feature = "typed-trace"))]
             Event::Trace(trace) => {
                 if trace.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) {
@@ -209,12 +222,13 @@ impl Encoder<Event> for OtlpSerializer {
 fn encode_typed_trace(
     trace: vector_core::event::TraceEvent,
     buffer: &mut BytesMut,
+    deferred_discards: Option<&mut usize>,
 ) -> vector_common::Result<()> {
     use opentelemetry_proto::{
         proto::collector::trace::v1::ExportTraceServiceRequest, typed_trace::legacy_to_typed,
     };
 
-    let mut reporter = OtlpTraceReporter;
+    let mut reporter = OtlpTraceReporter { deferred_discards };
     let events = legacy_to_typed(trace, &mut reporter)?;
     // Sinks take finalizers before encoding, so dropping these releases nothing early.
     let (request, _finalizers) = ExportTraceServiceRequest::from_events(events, &mut reporter);
@@ -223,14 +237,19 @@ fn encode_typed_trace(
 
 /// Reports typed-trace conversion issues while encoding continues.
 #[cfg(feature = "typed-trace")]
-struct OtlpTraceReporter;
+struct OtlpTraceReporter<'a> {
+    deferred_discards: Option<&'a mut usize>,
+}
 
 #[cfg(feature = "typed-trace")]
-impl vector_core::event::typed_trace::TraceConversionReporter for OtlpTraceReporter {
+impl vector_core::event::typed_trace::TraceConversionReporter for OtlpTraceReporter<'_> {
     fn report(&mut self, issue: vector_core::event::typed_trace::TraceConversionIssue<'_>) {
         use vector_common::internal_event::emit;
 
-        emit(crate::internal_events::OtlpTraceConversionError { issue });
+        emit(crate::internal_events::OtlpTraceConversionError {
+            issue,
+            deferred_discards: self.deferred_discards.as_deref_mut(),
+        });
     }
 }
 
