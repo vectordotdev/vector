@@ -67,12 +67,12 @@ impl FunctionExpression for EventTypeFn {
             .target()
             .as_any()
             .and_then(|target| target.downcast_ref::<VrlTarget>());
-        Ok(match target {
-            Some(VrlTarget::LogEvent(..)) => "log".into(),
-            Some(VrlTarget::Metric { .. }) => "metric".into(),
-            Some(VrlTarget::Trace(..)) => "trace".into(),
-            None => Value::Null,
-        })
+		Ok(match target {
+		    Some(VrlTarget::LogEvent(..)) => Value::from_static_str("log"),
+		    Some(VrlTarget::Metric { .. }) => Value::from_static_str("metric"),
+		    Some(VrlTarget::Trace(..)) => Value::from_static_str("trace"),
+		    None => Value::Null,
+		})
     }
 
     fn type_def(&self, _: &TypeState) -> TypeDef {
