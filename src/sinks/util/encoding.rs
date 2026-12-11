@@ -33,7 +33,6 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::Encoder<Framer>) 
         writer: &mut dyn io::Write,
     ) -> io::Result<(usize, GroupedCountByteSize)> {
         let mut encoder = self.1.clone();
-        encoder.defer_partial_discards();
         let mut bytes_written = 0;
         let n_events = events.len();
         let mut n_events_pending = n_events;
@@ -61,17 +60,15 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::Encoder<Framer>) 
                 _ => encoder.encode(event, &mut bytes),
             };
             if let Err(error) = result {
-                // The codec reports the failed event. Count the other inputs in
-                // the abandoned batch and discard the deferred span-level counts.
-                emit_dropped(n_events - 1);
+                // The codec counts the failed event. Count the other inputs in the
+                // abandoned batch, including those already encoded.
+                emit_dropped(n_events.saturating_sub(1));
                 return Err(io::Error::new(io::ErrorKind::InvalidData, error));
             }
-            write_all(writer, n_events_pending, &bytes)
-                .inspect_err(|_| encoder.report_deferred_discards())?;
+            write_all(writer, n_events_pending, &bytes)?;
             bytes_written += bytes.len();
             n_events_pending -= 1;
         }
-        encoder.report_deferred_discards();
 
         let batch_suffix = encoder.batch_suffix(is_empty);
         assert_eq!(n_events_pending, 0);
@@ -171,9 +168,9 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::EncoderKind) {
 /// Emits an `EventsDropped` event for events that are neither sent nor reported
 /// by the codec that failed.
 ///
-/// On a batch encode abort, the codec reports the event whose encode call
-/// returned the error. Partial codec discards are deferred, so the caller can
-/// report every other input in the abandoned batch here.
+/// The codec reports the event whose encode call failed. In builds with
+/// `typed-trace`, OTLP may also have reported rejected spans before the batch
+/// failed, so those span drops can overlap with the batch discard count.
 pub fn emit_dropped(count: usize) {
     if count > 0 {
         emit(ComponentEventsDropped::<UNINTENTIONAL> {

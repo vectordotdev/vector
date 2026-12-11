@@ -261,23 +261,6 @@ impl Encoder<Framer> {
         Ok(())
     }
 
-    /// Hold partial codec discards until the batch's encoding result is known.
-    pub fn defer_partial_discards(&mut self) {
-        #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
-        if let Serializer::Otlp(serializer) = &mut self.serializer {
-            serializer.deferred_trace_discards = Some(0);
-        }
-    }
-
-    /// Report deferred partial discards. If encoding fails and the caller counts
-    /// the entire batch as discarded, drop the encoder without reporting these.
-    pub fn report_deferred_discards(&mut self) {
-        #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
-        if let Serializer::Otlp(serializer) = &mut self.serializer {
-            serializer.report_deferred_trace_discards();
-        }
-    }
-
     /// Get the framer.
     #[must_use]
     pub const fn framer(&self) -> &Framer {
