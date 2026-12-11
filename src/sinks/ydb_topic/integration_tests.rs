@@ -226,6 +226,14 @@ async fn ydb_topic_healthcheck_fails_for_missing_topic() {
     assert!(healthcheck.await.is_err());
 }
 
+fn request(body: &'static str) -> YdbTopicRequest {
+    YdbTopicRequest::new(
+        vec![Bytes::from_static(body.as_bytes())],
+        EventFinalizers::default(),
+        RequestMetadata::default(),
+    )
+}
+
 #[tokio::test]
 async fn retry_after_cancelled_wait_reuses_the_original_write() {
     let client = client().await;
@@ -235,13 +243,6 @@ async fn retry_after_cancelled_wait_reuses_the_original_write() {
     let mut writer = config
         .build_writer(parse_endpoint(&config.endpoint).unwrap())
         .unwrap();
-    let request = |body: &'static str| {
-        YdbTopicRequest::new(
-            vec![Bytes::from_static(body.as_bytes())],
-            EventFinalizers::default(),
-            RequestMetadata::default(),
-        )
-    };
 
     let first = request("first");
     let outstanding = writer.call(first.clone());
@@ -254,5 +255,59 @@ async fn retry_after_cancelled_wait_reuses_the_original_write() {
 
     let received = read_messages(&client, &topic, 3).await;
     assert_eq!(received, ["first", "before retry", "after retry"]);
+    client.topic_client().drop_topic(topic).await.unwrap();
+}
+
+#[tokio::test]
+async fn retry_keeps_its_position_before_session_setup() {
+    let client = client().await;
+    let topic = random_topic();
+    create_topic(&client, &topic).await;
+    let config = sink_config(&topic, "");
+    let mut writer = config
+        .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .unwrap();
+
+    // No yield between call and cancellation. The worker has not run yet.
+    let first = request("first");
+    drop(writer.call(first.clone()));
+    writer.call(request("second")).await.unwrap();
+    writer.call(first).await.unwrap();
+    writer.call(request("marker")).await.unwrap();
+    writer.shutdown().await;
+    assert_eq!(
+        read_messages(&client, &topic, 3).await,
+        ["first", "second", "marker"]
+    );
+    client.topic_client().drop_topic(topic).await.unwrap();
+}
+
+#[tokio::test]
+async fn writes_json_metric_and_confirms_delivery() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, Event, Metric, MetricKind, MetricValue};
+
+    let client = client().await;
+    let topic = random_topic();
+    create_topic(&client, &topic).await;
+    let config = YdbTopicSinkConfig {
+        encoding: serde_yaml::from_str("codec: json").unwrap(),
+        ..sink_config(&topic, "")
+    };
+    let (sink, healthcheck) = config.build(SinkContext::default()).await.unwrap();
+    healthcheck.await.unwrap();
+    let (batch, status) = BatchNotifier::new_with_receiver();
+    let event = Event::Metric(Metric::new(
+        "requests",
+        MetricKind::Incremental,
+        MetricValue::Counter { value: 42.0 },
+    ))
+    .with_batch_notifier(&batch);
+    drop(batch);
+    run_and_assert_sink_compliance(sink, futures::stream::iter([event]), &SINK_TAGS).await;
+    assert_eq!(status.await, BatchStatus::Delivered);
+    let messages = read_messages(&client, &topic, 1).await;
+    let metric: serde_json::Value = serde_json::from_str(&messages[0]).unwrap();
+    assert_eq!(metric["name"], "requests");
+    assert_eq!(metric["counter"]["value"], 42.0);
     client.topic_client().drop_topic(topic).await.unwrap();
 }

@@ -1,10 +1,13 @@
+use std::time::Duration;
+
+use tokio::{net::TcpListener, time::timeout};
 use vector_lib::codecs::TextSerializerConfig;
 use ydb::YdbError;
 
 use super::{
     config::{ParsedEndpoint, YdbAuthConfig, YdbTopicCodec, YdbTopicSinkConfig, parse_endpoint},
     encoder::YdbTopicEncoder,
-    service::is_retriable,
+    service::{MAX_WRITE_BYTES, YdbTopicRequest, is_retriable, split_write},
 };
 use crate::{
     config::{SinkConfig, SinkContext, ValidatedSink},
@@ -97,6 +100,11 @@ fn rejects_invalid_connection_strings() {
         "grpc://localhost/local",
         "grpc://localhost:2136",
         "grpc://localhost:2136/",
+        "grpc://localhost:2136/local?database=/other",
+        "grpc://localhost:2136/?database=/one&database=/two",
+        "grpc://localhost:2136/local?token_file=ignored",
+        "grpc://user:pass@localhost:2136/local",
+        "grpc://localhost:2136/local#fragment",
     ] {
         assert!(
             parse_endpoint(endpoint).is_err(),
@@ -113,6 +121,9 @@ fn validate_rejects_invalid_settings() {
         producer_id: """#,
         r#"topic: "vector"
         partition_id: -1"#,
+        r#"topic: "vector"
+        tls:
+          ca_file: ca.pem"#,
     ] {
         let config = config(&format!(
             r#"
@@ -153,7 +164,7 @@ fn encodes_one_message_per_event() {
 
     let request = encoder.encode_batch(events).expect("request");
 
-    assert_eq!(request.messages, ["first", "second", "third"]);
+    assert_eq!(request.messages.as_ref(), ["first", "second", "third"]);
     assert_eq!(request.get_metadata().event_count(), 3);
     assert_eq!(
         request.get_metadata().request_encoded_size(),
@@ -187,4 +198,77 @@ async fn builds_while_ydb_is_unreachable() {
         .await
         .expect("sink should build without connecting to YDB");
     assert!(healthcheck.await.is_err());
+}
+
+#[tokio::test]
+async fn cancelled_connect_does_not_block_shutdown() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config(&format!(
+        r#"
+        endpoint: "grpc://{}/local"
+        topic: "vector"
+        encoding:
+          codec: "text"
+        "#,
+        listener.local_addr().unwrap()
+    ));
+    let mut writer = config
+        .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .unwrap();
+    let request = YdbTopicRequest::new(
+        vec![bytes::Bytes::from_static(b"first")],
+        EventFinalizers::default(),
+        RequestMetadata::default(),
+    );
+    let pending = writer.call(request);
+    // Keep the connection open without answering the SDK's discovery request.
+    let (_socket, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("the client should connect")
+        .unwrap();
+    let queued = YdbTopicRequest::new(
+        vec![bytes::Bytes::from_static(b"second")],
+        EventFinalizers::default(),
+        RequestMetadata::default(),
+    );
+    let payload = std::sync::Arc::downgrade(&queued.messages);
+    drop(writer.call(queued));
+    assert!(
+        payload.upgrade().is_none(),
+        "cancelled batch retained in queue"
+    );
+    drop(pending);
+    timeout(Duration::from_secs(2), writer.shutdown())
+        .await
+        .expect("shutdown should not wait for a cancelled connection");
+}
+
+#[test]
+fn limits_outstanding_encoded_bytes_and_message_count() {
+    let mib = 1024 * 1024;
+    let messages = vec![bytes::Bytes::from(vec![0; mib]); MAX_WRITE_BYTES / mib + 1];
+    let (first, rest) = split_write(&messages);
+    assert_eq!(first.len() * mib, MAX_WRITE_BYTES);
+    assert_eq!(rest.len(), 1);
+    let empty = vec![bytes::Bytes::new(); 1001];
+    assert_eq!(split_write(&empty).0.len(), 1000);
+}
+
+#[test]
+fn rejects_only_the_oversized_message() {
+    use vector_lib::event::{BatchNotifier, BatchStatus};
+
+    let encoding = EncodingConfig::from(TextSerializerConfig::default());
+    let encoder = YdbTopicEncoder {
+        transformer: encoding.transformer(),
+        encoder: Encoder::<()>::new(encoding.build().unwrap()),
+    };
+    let (batch, mut status) = BatchNotifier::new_with_receiver();
+    let large =
+        Event::Log(LogEvent::from("x".repeat(MAX_WRITE_BYTES + 1))).with_batch_notifier(&batch);
+    drop(batch);
+    let valid = Event::Log(LogEvent::from("valid"));
+    let request = encoder.encode_batch(vec![large, valid]).unwrap();
+    assert_eq!(request.messages.as_ref(), ["valid"]);
+    assert_eq!(status.try_recv().unwrap(), BatchStatus::Rejected);
 }

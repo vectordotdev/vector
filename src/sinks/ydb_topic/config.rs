@@ -21,7 +21,7 @@ pub struct YdbTopicDefaultBatchSettings;
 
 impl SinkBatchSettings for YdbTopicDefaultBatchSettings {
     const MAX_EVENTS: Option<usize> = Some(1000);
-    // YDB limits a single `StreamWrite` gRPC message to 64 MiB; stay well below it.
+    // The writer separately bounds the encoded data outstanding in the SDK.
     const MAX_BYTES: Option<usize> = Some(8 * 1024 * 1024);
     const TIMEOUT_SECS: f64 = 1.0;
 }
@@ -34,9 +34,7 @@ impl SinkBatchSettings for YdbTopicDefaultBatchSettings {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum YdbTopicCodec {
-    /// Pick the codec (`raw` or `gzip`) that produces the smallest payload, among those allowed by the topic.
-    ///
-    /// Every message is compressed to compare the codecs, which costs as much CPU as `gzip`.
+    /// Let the SDK periodically sample messages to choose between `raw` and `gzip` among the codecs allowed by the topic.
     Auto,
 
     /// Write messages without compression.
@@ -133,7 +131,7 @@ pub struct YdbTopicSinkConfig {
     ///
     /// Uses the same format as the YDB Go SDK (`ydb.Open`): `grpc://` or `grpcs://` (TLS) scheme,
     /// host, explicit port, and the database either as the URL path or as the `database` query
-    /// parameter.
+    /// parameter. Set credentials in `auth` and the CA certificate in `tls.ca_file`.
     #[configurable(metadata(docs::examples = "grpc://localhost:2136/local"))]
     #[configurable(metadata(
         docs::examples = "grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/b1gxxx/etnxxx"
@@ -204,6 +202,8 @@ pub(super) enum YdbConfigError {
     EmptyProducerId,
     #[snafu(display("`partition_id` must not be negative"))]
     NegativePartitionId,
+    #[snafu(display("`tls.ca_file` requires a `grpcs://` endpoint"))]
+    InsecureCaFile,
 }
 
 /// Endpoint and database parsed from the connection string.
@@ -238,10 +238,23 @@ pub(super) fn parse_endpoint(endpoint: &str) -> Result<ParsedEndpoint, YdbConfig
         .port()
         .ok_or_else(|| invalid("missing port, for example `grpc://localhost:2136`".to_owned()))?;
 
-    let database = url
-        .query_pairs()
-        .find_map(|(key, value)| (key == "database").then(|| value.into_owned()))
-        .unwrap_or_else(|| url.path().to_owned());
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(invalid(
+            "credentials and fragments are not supported".to_owned(),
+        ));
+    }
+    let mut database = url.path().to_owned();
+    for (key, value) in url.query_pairs() {
+        if key != "database" {
+            return Err(invalid(
+                "only the `database` query parameter is supported".to_owned(),
+            ));
+        }
+        if !matches!(database.as_str(), "" | "/") || value.is_empty() || value == "/" {
+            return Err(invalid("specify one non-empty database".to_owned()));
+        }
+        database = value.into_owned();
+    }
     if database.is_empty() || database == "/" {
         return Err(invalid(
             "missing database, set it as the URL path or the `database` query parameter".to_owned(),
@@ -279,6 +292,11 @@ impl ValidatedSink for YdbTopicSinkConfig {
 
     fn validate(&self) -> crate::Result<ValidatedYdbTopicSink> {
         let endpoint = parse_endpoint(&self.endpoint)?;
+        if self.tls.as_ref().is_some_and(|tls| tls.ca_file.is_some())
+            && !endpoint.endpoint.starts_with("grpcs://")
+        {
+            return Err(Box::new(YdbConfigError::InsecureCaFile));
+        }
         if self.topic.is_empty() {
             return Err(Box::new(YdbConfigError::EmptyTopic));
         }
@@ -363,7 +381,9 @@ impl ClientFactory {
     /// Prepares a client builder. Reads local files but does not connect to YDB.
     fn builder(&self) -> crate::Result<ClientBuilder> {
         let config = &self.config;
-        let mut builder = ClientBuilder::new_from_connection_string(config.endpoint.as_str())?;
+        // Keep SDK-specific query handlers out of credential and TLS selection.
+        let mut builder = ClientBuilder::new_from_connection_string(&self.endpoint.endpoint)?
+            .with_database(&self.endpoint.database);
 
         let ca_file = config.tls.as_ref().and_then(|tls| tls.ca_file.as_ref());
         if let Some(ca_file) = ca_file {

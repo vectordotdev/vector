@@ -115,11 +115,7 @@ generated: components: sinks: ydb_topic: configuration: {
 		type: string: {
 			default: "raw"
 			enum: {
-				auto: """
-					Pick the codec (`raw` or `gzip`) that produces the smallest payload, among those allowed by the topic.
-
-					Every message is compressed to compare the codecs, which costs as much CPU as `gzip`.
-					"""
+				auto: "Let the SDK periodically sample messages to choose between `raw` and `gzip` among the codecs allowed by the topic."
 				gzip: "Compress messages with gzip."
 				raw: """
 					Write messages without compression.
@@ -145,7 +141,7 @@ generated: components: sinks: ydb_topic: configuration: {
 
 			Uses the same format as the YDB Go SDK (`ydb.Open`): `grpc://` or `grpcs://` (TLS) scheme,
 			host, explicit port, and the database either as the URL path or as the `database` query
-			parameter.
+			parameter. Set credentials in `auth` and the CA certificate in `tls.ca_file`.
 			"""
 		required: true
 		type: string: examples: [

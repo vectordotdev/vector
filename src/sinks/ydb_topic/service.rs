@@ -1,12 +1,12 @@
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
 };
 
 use bytes::Bytes;
 use futures::future::Shared;
 use snafu::Snafu;
-use tokio::sync::{Mutex, OnceCell, mpsc, oneshot};
+use tokio::sync::{OnceCell, mpsc, oneshot};
 use tracing::Instrument;
 use ydb::{Client, TopicWriter, TopicWriterMessage, TopicWriterOptions, YdbError};
 
@@ -17,8 +17,8 @@ use crate::sinks::prelude::*;
 #[derive(Clone)]
 pub(super) struct YdbTopicRequest {
     /// Shared by every attempt, including a retry after the caller times out.
-    pending: RequestAcks,
-    pub(super) messages: Vec<Bytes>,
+    pending: Arc<Mutex<Option<SharedReply>>>,
+    pub(super) messages: Arc<[Bytes]>,
     finalizers: EventFinalizers,
     metadata: RequestMetadata,
 }
@@ -30,8 +30,8 @@ impl YdbTopicRequest {
         metadata: RequestMetadata,
     ) -> Self {
         Self {
-            pending: RequestAcks::default(),
-            messages,
+            pending: Arc::default(),
+            messages: messages.into(),
             finalizers,
             metadata,
         }
@@ -73,10 +73,12 @@ impl DriverResponse for YdbTopicResponse {
     }
 }
 
-#[derive(Debug, Snafu)]
+#[derive(Clone, Debug, Snafu)]
 pub(super) enum YdbTopicError {
     #[snafu(display("Failed to connect to YDB: {error}"))]
-    Connect { error: crate::Error },
+    Connect {
+        error: Arc<dyn std::error::Error + Send + Sync>,
+    },
 
     #[snafu(display("Failed to create YDB topic writer: {source}"))]
     CreateWriter { source: YdbError },
@@ -171,12 +173,14 @@ pub(super) fn is_retriable(error: &YdbError) -> bool {
     }
 }
 
-/// Acknowledgements of all messages of one request.
-type SharedAcks = Shared<BoxFuture<'static, Result<(), YdbError>>>;
+// The SDK chunks messages by count and can combine separate writes. Limit the
+// total encoded data outstanding in the SDK, leaving room below its 64,000,000
+// byte gRPC limit for protobuf framing and worst-case gzip expansion.
+pub(super) const MAX_WRITE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WRITE_MESSAGES: usize = 1000;
 
-type EnqueueResult = Result<(u64, SharedAcks), YdbTopicError>;
-
-type RequestAcks = Arc<Mutex<Option<(u64, SharedAcks)>>>;
+type WriteResult = Result<(), YdbTopicError>;
+type SharedReply = Shared<oneshot::Receiver<WriteResult>>;
 
 /// Lazily connected YDB client, shared by the writer task and the healthcheck.
 struct LazyClient {
@@ -189,37 +193,27 @@ impl LazyClient {
         self.client
             .get_or_try_init(|| self.factory.connect())
             .await
-            .map_err(|error| YdbTopicError::Connect { error })
+            .map_err(|error| YdbTopicError::Connect {
+                error: error.into(),
+            })
     }
 }
 
 enum Command {
-    /// Enqueue the messages of a request to the writer.
-    Enqueue {
-        pending: RequestAcks,
-        messages: Vec<Bytes>,
-        reply: oneshot::Sender<EnqueueResult>,
+    Write {
+        // The driver owns the payload. A cancelled request waiting in the
+        // channel must not retain an entire batch after its retries expire.
+        messages: Weak<[Bytes]>,
+        reply: oneshot::Sender<WriteResult>,
     },
-    Invalidate {
-        generation: u64,
-    },
-    /// Close the write session gracefully.
     Shutdown {
         reply: oneshot::Sender<()>,
     },
 }
 
-/// Writes batches of messages to a YDB topic through a single long-lived
-/// write session.
-///
-/// The write session is owned by a background task. Requests are passed to it
-/// through a channel from `call`, which the driver invokes in request order, so
-/// batches are enqueued in order even with several requests in flight.
-///
-/// Requests are idempotent while the write session is alive: when a request
-/// times out, its messages stay in the writer and are still delivered, so a
-/// retry of the same request waits for their acknowledgements instead of
-/// writing the messages again.
+/// A single task owns the long-lived write session. Each logical request
+/// keeps its queue position and its result across Tower timeouts. Once the
+/// driver drops the last attempt, the worker can cancel the write.
 #[derive(Clone)]
 pub(super) struct YdbTopicService {
     commands: mpsc::UnboundedSender<Command>,
@@ -237,7 +231,6 @@ impl YdbTopicService {
             client: Arc::clone(&client),
             options,
             writer: None,
-            next_generation: 0,
         };
         tokio::spawn(task.run(receiver).in_current_span());
         Self { commands, client }
@@ -260,32 +253,36 @@ impl YdbTopicService {
     }
 }
 
-struct CurrentWriter {
-    generation: u64,
-    writer: TopicWriter,
-}
-
 struct WriterTask {
     client: Arc<LazyClient>,
     options: TopicWriterOptions,
-    writer: Option<CurrentWriter>,
-    next_generation: u64,
+    writer: Option<TopicWriter>,
 }
 
 impl WriterTask {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         while let Some(command) = commands.recv().await {
             match command {
-                Command::Enqueue {
-                    pending,
+                Command::Write {
                     messages,
-                    reply,
+                    mut reply,
                 } => {
-                    if !reply.is_closed() {
-                        _ = reply.send(self.enqueue(pending, messages).await);
+                    let Some(messages) = messages.upgrade() else {
+                        continue;
+                    };
+                    // A retry still owns the shared receiver during backoff.
+                    // Only final cancellation discards the SDK's pending data.
+                    tokio::select! {
+                        biased;
+                        () = reply.closed() => self.writer = None,
+                        result = self.write(&messages) => {
+                            if result.is_err() {
+                                self.writer = None;
+                            }
+                            _ = reply.send(result);
+                        }
                     }
                 }
-                Command::Invalidate { generation } => self.invalidate(generation),
                 Command::Shutdown { reply } => {
                     self.stop().await;
                     _ = reply.send(());
@@ -296,16 +293,9 @@ impl WriterTask {
         self.stop().await;
     }
 
-    async fn enqueue(&mut self, pending: RequestAcks, messages: Vec<Bytes>) -> EnqueueResult {
-        if let Some(current) = &self.writer
-            && let Some((generation, acks)) = pending.lock().await.as_ref()
-            && *generation == current.generation
-        {
-            return Ok((*generation, acks.clone()));
-        }
-
-        let current = if let Some(current) = &mut self.writer {
-            current
+    async fn write(&mut self, messages: &[Bytes]) -> WriteResult {
+        let writer = if let Some(writer) = &self.writer {
+            writer
         } else {
             let writer = self
                 .client
@@ -315,59 +305,52 @@ impl WriterTask {
                 .create_writer_with_params(self.options.clone())
                 .await
                 .map_err(|source| YdbTopicError::CreateWriter { source })?;
-            self.next_generation += 1;
-            self.writer.insert(CurrentWriter {
-                generation: self.next_generation,
-                writer,
-            })
+            self.writer.insert(writer)
         };
-        let generation = current.generation;
 
-        let mut acks = Vec::with_capacity(messages.len());
-        for body in messages {
-            match current
-                .writer
-                .write_with_ack_future(TopicWriterMessage::new(Vec::from(body)))
-                .await
-            {
-                Ok(ack) => acks.push(ack),
-                Err(source) => {
-                    self.invalidate(generation);
-                    return Err(YdbTopicError::Write { source });
-                }
+        // Drain each group before adding more data. The SDK can split this
+        // group but cannot pack messages from two groups into one RPC.
+        let mut remaining = messages;
+        while !remaining.is_empty() {
+            let (group, rest) = split_write(remaining);
+            let mut acks = Vec::with_capacity(group.len());
+            for body in group {
+                let ack = writer
+                    .write_with_ack_future(TopicWriterMessage::new(body.to_vec()))
+                    .await
+                    .map_err(|source| YdbTopicError::Write { source })?;
+                acks.push(ack);
             }
+            future::try_join_all(acks)
+                .await
+                .map_err(|source| YdbTopicError::Write { source })?;
+            remaining = rest;
         }
-
-        let acks = futures::future::try_join_all(acks)
-            .map(|result| result.map(|_| ()))
-            .boxed()
-            .shared();
-
-        *pending.lock().await = Some((generation, acks.clone()));
-        Ok((generation, acks))
-    }
-
-    /// Drops the writer after an error, unless it was already replaced.
-    ///
-    /// Messages of a dropped writer are never acknowledged, so the requests
-    /// that wrote them must write them again when retried.
-    fn invalidate(&mut self, generation: u64) {
-        if self
-            .writer
-            .as_ref()
-            .is_some_and(|current| current.generation == generation)
-        {
-            self.writer = None;
-        }
+        Ok(())
     }
 
     async fn stop(&mut self) {
-        if let Some(current) = self.writer.take()
-            && let Err(error) = current.writer.stop().await
+        if let Some(writer) = self.writer.take()
+            && let Err(error) = writer.stop().await
         {
             warn!(message = "Failed to gracefully close YDB topic writer.", %error);
         }
     }
+}
+
+/// The encoder has already rejected individual messages over the limit.
+pub(super) fn split_write(messages: &[Bytes]) -> (&[Bytes], &[Bytes]) {
+    let mut size = 0;
+    let count = messages
+        .iter()
+        .take(MAX_WRITE_MESSAGES)
+        .take_while(|body| {
+            size += body.len();
+            size <= MAX_WRITE_BYTES
+        })
+        .count();
+    debug_assert!(count > 0);
+    messages.split_at(count)
 }
 
 impl Service<YdbTopicRequest> for YdbTopicService {
@@ -386,31 +369,32 @@ impl Service<YdbTopicRequest> for YdbTopicService {
             metadata,
             ..
         } = request;
-        let bytes_sent = messages.iter().map(Bytes::len).sum();
-        let events_byte_size = metadata.into_events_estimated_json_encoded_byte_size();
-
-        // Sending here rather than in the returned future keeps the order in
-        // which the driver issues the requests.
-        let (reply, enqueued) = oneshot::channel();
-        let sent = self.commands.send(Command::Enqueue {
-            pending,
-            messages,
-            reply,
-        });
-        let commands = self.commands.clone();
+        // Register synchronously in driver order. Tower clones the request
+        // before calling the service, so even an unpolled attempt owns a slot.
+        let response = {
+            let mut slot = pending.lock().expect("YDB request lock poisoned");
+            slot.get_or_insert_with(|| {
+                let (reply, receiver) = oneshot::channel();
+                _ = self.commands.send(Command::Write {
+                    messages: Arc::downgrade(&messages),
+                    reply,
+                });
+                receiver.shared()
+            })
+            .clone()
+        };
 
         Box::pin(async move {
-            sent.map_err(|_| YdbTopicError::Closed)?;
-            let (generation, acks) = enqueued.await.map_err(|_| YdbTopicError::Closed)??;
-
-            if let Err(source) = acks.await {
-                _ = commands.send(Command::Invalidate { generation });
-                return Err(YdbTopicError::Write { source });
+            if let Err(error) = response.await.map_err(|_| YdbTopicError::Closed)? {
+                // A failed session needs a new attempt. A timeout only drops
+                // this waiter and leaves the shared result intact.
+                *pending.lock().expect("YDB request lock poisoned") = None;
+                return Err(error);
             }
-
             Ok(YdbTopicResponse {
-                events_byte_size,
-                bytes_sent,
+                events_byte_size: metadata.into_events_estimated_json_encoded_byte_size(),
+                // ComponentBytesSent measures the payload before compression.
+                bytes_sent: messages.iter().map(Bytes::len).sum(),
             })
         })
     }

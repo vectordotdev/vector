@@ -1,6 +1,8 @@
 use bytes::BytesMut;
+use vector_lib::internal_event::emit;
 
-use super::service::YdbTopicRequest;
+use super::service::{MAX_WRITE_BYTES, YdbTopicRequest};
+use crate::internal_events::LargeEventDroppedError;
 use crate::sinks::prelude::*;
 
 /// Encodes a batch of events into topic messages, one message per event.
@@ -32,6 +34,13 @@ impl YdbTopicEncoder {
 
             let mut body = BytesMut::new();
             match encoder.serialize(event, &mut body) {
+                Ok(()) if body.len() > MAX_WRITE_BYTES => {
+                    emit(LargeEventDroppedError {
+                        length: body.len(),
+                        max_length: MAX_WRITE_BYTES,
+                    });
+                    event_finalizers.update_status(EventStatus::Rejected);
+                }
                 Ok(()) => {
                     events_byte_size += size;
                     encoded_byte_size += body.len();

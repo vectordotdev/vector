@@ -51,9 +51,9 @@ components: sinks: ydb_topic: {
 	support: {
 		requirements: [
 			"""
-				The topic must exist before Vector starts writing to it. The healthcheck
-				fails if the topic cannot be described. Vector starts even if YDB is
-				unreachable and connects on the first write.
+				The topic must exist before Vector writes to it. The healthcheck describes
+				the topic and requires permission to do so. Unless you require healthy
+				sinks at startup, Vector can start while YDB is unavailable.
 				""",
 		]
 		warnings: []
@@ -83,11 +83,13 @@ components: sinks: ydb_topic: {
 				Each event is encoded with the configured `encoding` and written as a single topic message,
 				so it can be consumed by `ydb-go-sdk` readers (`topicreader`) as well as any other YDB SDK.
 
-				Messages are compressed with the `raw` or `gzip` topic codecs only. Both are decoded by the
-				Go SDK out of the box, without registering custom decoders.
+				The Go SDK can read both uncompressed (`raw`) and `gzip` messages without custom decoders.
+				The sink sends up to 1,000 messages or 32 MiB of encoded data to the SDK at a time
+				and waits for their acknowledgements before sending more. A single event larger
+				than 32 MiB after encoding is rejected. Other events in the batch can still be sent.
 
-				The `endpoint` option accepts the same connection string format as the Go SDK's
-				`ydb.Open`, for example `grpc://localhost:2136/local` or
+				Specify the database in the URL path or in the `database` query parameter.
+				The sink accepts endpoints such as `grpc://localhost:2136/local` or
 				`grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/...`.
 				"""
 		}
@@ -95,9 +97,9 @@ components: sinks: ydb_topic: {
 			title: "Partitioning and ordering"
 			body: """
 				YDB routes messages by producer ID unless you specify a `partition_id`.
-				The sink enqueues batches in input order within a write session. A later batch
-				can reach YDB first if an earlier batch needs to be retried in a new session.
-				Set `request.concurrency` to `none` to send one batch at a time.
+				A timeout while a batch is queued preserves its place across retries.
+				If the session fails, a later batch can reach YDB before a retried batch.
+				Set `request.concurrency` to `none` to limit Vector to one outstanding batch.
 				"""
 		}
 		delivery_guarantees: {
@@ -106,9 +108,10 @@ components: sinks: ydb_topic: {
 				Events are acknowledged only after YDB confirms that every message of the batch is
 				written.
 
-				If a request times out while the writer is still active, the retry waits for the
-				original acknowledgements. If the write session fails, the sink can resend a batch
-				that YDB has already partially accepted. Consumers should tolerate duplicate messages.
+				If a request times out, a retry waits for the same write. When the retry budget
+				is exhausted, Vector drops the request and discards any active session for that
+				write. Some messages might already have reached YDB. Retrying a failed session
+				can also resend a partially accepted batch. Consumers should tolerate duplicates.
 				"""
 		}
 		authentication: {
