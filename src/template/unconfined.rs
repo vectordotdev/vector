@@ -1,4 +1,4 @@
-use super::parsing::{parse_template, render_metric_field, render_timestamp};
+use super::parsing::{parse_template, render_metric_field, render_timestamp, resolve_timestamp};
 use super::{
     Bytes, ConfigurableString, Cow, EventRef, FixedOffset, Part, PathBuf, TemplateParseError,
     TemplateRenderingError, TryFrom, UnconfinedTemplate, Value, fmt,
@@ -118,11 +118,13 @@ impl UnconfinedTemplate {
     fn render_event(&self, event: EventRef<'_>) -> Result<String, TemplateRenderingError> {
         let mut missing_keys = Vec::new();
         let mut out = String::with_capacity(self.reserve_size);
+        let mut timestamp = None;
         for part in &self.parts {
             match part {
                 Part::Literal(lit) => out.push_str(lit),
                 Part::Strftime(items) => {
-                    out.push_str(&render_timestamp(items, event, self.tz_offset));
+                    let timestamp = *timestamp.get_or_insert_with(|| resolve_timestamp(event));
+                    out.push_str(&render_timestamp(items, timestamp, self.tz_offset));
                 }
                 Part::Reference(key) => {
                     out.push_str(
