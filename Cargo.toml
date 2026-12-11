@@ -15,7 +15,7 @@ autobenches = false # our benchmarks are not runnable on their own either way
 rust-version = "1.95"
 
 [workspace.package]
-version = "0.63.0-dev"
+version = "0.64.0-dev"
 
 [[bin]]
 name = "vector"
@@ -232,8 +232,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "nat
 # The crypto provider is selected by the `tls-ring` and `tls-aws-lc` features.
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 semver = { version = "1.0.28", default-features = false, features = ["serde", "std"] }
-serde = { version = "1.0.219", default-features = false, features = ["alloc", "derive", "rc"] }
-serde_json = { version = "1.0.150", default-features = false, features = ["preserve_order", "raw_value", "std"] }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive", "rc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["preserve_order", "raw_value", "std"] }
 serde_path_to_error = "0.1.14"
 serde_with = { version = "3.21.0", default-features = false, features = ["std", "macros", "chrono_0_4"] }
 serde_yaml = { version = "0.9.34", default-features = false }
@@ -462,7 +462,7 @@ inventory = { version = "0.3.20", default-features = false }
 ipnet = { version = "2", default-features = false, optional = true, features = ["serde", "std"] }
 itertools.workspace = true
 k8s-openapi = { version = "0.28.0", default-features = false, features = ["v1_32"], optional = true }
-kube = { version = "4.2.0", default-features = false, features = ["client", "openssl-tls", "runtime"], optional = true }
+kube = { version = "4.2.1", default-features = false, features = ["client", "openssl-tls", "runtime"], optional = true }
 listenfd = { version = "1.0.2", default-features = false, optional = true }
 libc.workspace = true
 lru = { version = "0.18.2", default-features = false }
@@ -506,6 +506,7 @@ tonic = { workspace = true, optional = true }
 tonic-prost = { workspace = true, optional = true }
 tonic-health = { workspace = true, optional = true }
 tonic-reflection = { workspace = true, optional = true }
+tonic-types = { version = "0.14.5", default-features = false, optional = true }
 thread_local = { version = "1.1.9", default-features = false, optional = true }
 typetag = { version = "0.2.20", default-features = false }
 url.workspace = true
@@ -555,6 +556,8 @@ criterion = { workspace = true, features = ["html_reports", "async_tokio"] }
 warp = { version = "0.4.3", default-features = false, features = ["server", "test"] }
 # `form` and `query` build requests in tests; production code does not use them.
 reqwest = { workspace = true, features = ["form", "query"] }
+# Raw HTTP/2 client so gRPC source tests can observe GOAWAY frames.
+h2 = { version = "0.4.11", default-features = false }
 itertools.workspace = true
 libc.workspace = true
 proptest.workspace = true
@@ -1027,7 +1030,7 @@ sinks-nats = ["dep:async-nats", "dep:nkeys"]
 sinks-new_relic_logs = ["sinks-http"]
 sinks-new_relic = []
 sinks-opensearch = ["sinks-elasticsearch"]
-sinks-opentelemetry = ["sinks-http", "codecs-opentelemetry"]
+sinks-opentelemetry = ["sinks-http", "codecs-opentelemetry", "dep:tonic", "dep:tonic-health", "dep:tonic-types", "dep:prost"]
 sinks-papertrail = ["dep:syslog"]
 sinks-prometheus = ["dep:base64", "dep:prost", "vector-lib/prometheus"]
 sinks-postgres = ["dep:sqlx"]
@@ -1150,7 +1153,7 @@ mongodb_metrics-integration-tests = ["sources-mongodb_metrics"]
 mqtt-integration-tests = ["sinks-mqtt", "sources-mqtt"]
 nats-integration-tests = ["sinks-nats", "sources-nats"]
 nginx-integration-tests = ["sources-nginx_metrics"]
-opentelemetry-integration-tests = ["sources-opentelemetry", "dep:prost"]
+opentelemetry-integration-tests = ["sources-opentelemetry", "sinks-opentelemetry", "dep:prost"]
 postgresql_metrics-integration-tests = ["sources-postgresql_metrics"]
 postgres_sink-integration-tests = ["sinks-postgres"]
 prometheus-integration-tests = ["sinks-prometheus", "sources-prometheus", "sinks-influxdb"]

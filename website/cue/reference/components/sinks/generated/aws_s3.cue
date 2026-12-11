@@ -10,7 +10,7 @@ generated: components: sinks: aws_s3: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	acl: {
 		description: """
@@ -136,7 +136,7 @@ generated: components: sinks: aws_s3: configuration: {
 					}
 					level: {
 						description:   "Compression level (1–21). This is the range Vector supports; higher values compress more but are slower."
-						relevant_when: "algorithm = \"zstd\" or algorithm = \"gzip\""
+						relevant_when: #"algorithm = "zstd" or algorithm = "gzip""#
 						required:      true
 						type: uint: {}
 					}
@@ -337,7 +337,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	grant_read: {
 		description: """
@@ -348,7 +352,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	grant_read_acp: {
 		description: """
@@ -359,7 +367,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	grant_write_acp: {
 		description: """
@@ -370,7 +382,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	key_prefix: {
 		description: """
@@ -382,9 +398,9 @@ generated: components: sinks: aws_s3: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "date=%F"
+			default:  "date=%F"
 			examples: ["date=%F/hour=%H", "year=%Y/month=%m/day=%d", "application_id={{ application_id }}/date=%F"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	region: {
@@ -418,7 +434,7 @@ generated: components: sinks: aws_s3: configuration: {
 		type: object: options: {
 			status_codes: {
 				description:   "Retry on these specific HTTP status codes"
-				relevant_when: "type = \"custom\""
+				relevant_when: #"type = "custom""#
 				required:      true
 				type: array: items: type: uint: {}
 			}
@@ -431,19 +447,19 @@ generated: components: sinks: aws_s3: configuration: {
 						all:    "Retry on *all* errors"
 						custom: "Custom retry strategy"
 						default: """
-															Default strategy. The following error types will be retried:
-															- `TimeoutError`
-															- `DispatchFailure`
-															- `ResponseError` or `ServiceError` when:
-															  - HTTP status is 5xx
-															  - Status is 429 (Too Many Requests)
-															  - `x-amz-retry-after` header is present
-															  - HTTP status is 4xx and response body contains one of:
-															    - `"RequestTimeout"`
-															    - `"RequestExpired"`
-															    - `"ThrottlingException"`
-															- Fallback: Any unknown error variant
-															"""
+							Default strategy. The following error types will be retried:
+							- `TimeoutError`
+							- `DispatchFailure`
+							- `ResponseError` or `ServiceError` when:
+							  - HTTP status is 5xx
+							  - Status is 429 (Too Many Requests)
+							  - `x-amz-retry-after` header is present
+							  - HTTP status is 4xx and response body contains one of:
+							    - `"RequestTimeout"`
+							    - `"RequestExpired"`
+							    - `"ThrottlingException"`
+							- Fallback: Any unknown error variant
+							"""
 						none: "Don't retry any errors"
 					}
 				}
@@ -484,7 +500,7 @@ generated: components: sinks: aws_s3: configuration: {
 		required: false
 		type: string: {
 			examples: ["abcd1234"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	storage_class: {

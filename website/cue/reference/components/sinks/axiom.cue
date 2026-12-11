@@ -4,11 +4,11 @@ components: sinks: axiom: {
 	title: "Axiom"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Axiom"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -23,10 +23,10 @@ components: sinks: axiom: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "zstd"
+				enabled:    true
+				default:    "zstd"
 				algorithms: ["zstd"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
@@ -55,7 +55,7 @@ components: sinks: axiom: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -64,7 +64,7 @@ components: sinks: axiom: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.axiom.configuration
@@ -85,7 +85,7 @@ components: sinks: axiom: {
 	how_it_works: {
 		setup: {
 			title: "Setup"
-			body:  """
+			body: """
 				1. Register for a free account at [cloud.axiom.co](\(urls.axiom_cloud))
 
 				2. Once registered, create a new dataset and create an API token for it

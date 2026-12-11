@@ -11,7 +11,7 @@ use tokio::fs;
 use vrl::event_path;
 
 use super::*;
-use crate::config::{SourceAcknowledgementsConfig, SourceConfig, SourceContext};
+use crate::config::{SourceConfig, SourceContext};
 use crate::test_util::components::run_and_assert_source_compliance;
 use vector_lib::event::EventStatus;
 
@@ -1084,11 +1084,11 @@ async fn test_acknowledgements_checkpoint_after_delivery() {
             read_existing_events: true,
             batch_size: 100,
             event_timeout_ms: 2000,
-            acknowledgements: SourceAcknowledgementsConfig::from(true),
             ..Default::default()
         };
 
-        let cx = SourceContext::new_test(tx, None);
+        let mut cx = SourceContext::new_test(tx, None);
+        cx.acknowledgements = true;
         let source = config.build(cx).await.expect("source should build");
 
         let handle = tokio::spawn(source);
@@ -1230,11 +1230,11 @@ async fn test_rejected_ack_does_not_advance_checkpoint() {
             read_existing_events: true,
             batch_size: 100,
             event_timeout_ms: 2000,
-            acknowledgements: SourceAcknowledgementsConfig::from(true),
             ..Default::default()
         };
 
-        let cx = SourceContext::new_test(tx, None);
+        let mut cx = SourceContext::new_test(tx, None);
+        cx.acknowledgements = true;
         let source = config.build(cx).await.expect("source should build");
         let handle = tokio::spawn(source);
 
@@ -1456,11 +1456,11 @@ async fn test_resubscribe_after_log_clear() {
         read_existing_events: true,
         batch_size: 100,
         event_timeout_ms: 1000,
-        acknowledgements: SourceAcknowledgementsConfig::from(true),
         ..Default::default()
     };
 
-    let cx = SourceContext::new_test(tx, None);
+    let mut cx = SourceContext::new_test(tx, None);
+    cx.acknowledgements = true;
     let source = config.build(cx).await.expect("source should build");
     let handle = tokio::spawn(source);
 

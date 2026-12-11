@@ -2,6 +2,7 @@ use std::{collections::HashMap, convert::TryFrom};
 
 use aws_config::Region;
 use aws_sdk_cloudwatchlogs::Client as CloudwatchLogsClient;
+use aws_sdk_cloudwatchlogs::types::LogGroupClass;
 use aws_sdk_kms::Client as KMSClient;
 use chrono::Duration;
 use futures::{StreamExt, stream};
@@ -73,6 +74,7 @@ async fn cloudwatch_insert_log_event() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -127,6 +129,7 @@ async fn cloudwatch_insert_log_events_sorted() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -206,6 +209,7 @@ async fn cloudwatch_insert_out_of_range_timestamp() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -286,6 +290,7 @@ async fn cloudwatch_dynamic_group_and_stream_creation() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -375,6 +380,7 @@ async fn cloudwatch_dynamic_group_and_stream_creation_with_kms_key_and_tags() {
             "value".to_string(),
         )])),
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -423,6 +429,104 @@ async fn cloudwatch_dynamic_group_and_stream_creation_with_kms_key_and_tags() {
 }
 
 #[tokio::test]
+async fn cloudwatch_dynamic_group_with_log_group_class_default() {
+    trace_init();
+
+    let stream_name = gen_name();
+    let group_name = gen_name();
+
+    let config = CloudwatchLogsSinkConfig {
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
+        group_name: Template::try_from(group_name.as_str()).unwrap(),
+        region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
+        encoding: TextSerializerConfig::default().into(),
+        create_missing_group: true,
+        create_missing_stream: true,
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
+        assume_role: None,
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        kms_key: None,
+        tags: None,
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
+    };
+
+    let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+    let (_, events) = random_lines_with_stream(1, 1, None);
+    run_and_assert_sink_compliance(sink, events, &AWS_SINK_TAGS).await;
+
+    let log_group = create_client_test()
+        .await
+        .describe_log_groups()
+        .log_group_name_prefix(group_name.clone())
+        .limit(1)
+        .send()
+        .await
+        .unwrap()
+        .log_groups()
+        .first()
+        .unwrap()
+        .clone();
+
+    let log_class = log_group.log_group_class().unwrap();
+    assert_eq!(log_class, &LogGroupClass::Standard);
+}
+
+#[tokio::test]
+async fn cloudwatch_dynamic_group_with_log_group_class_set() {
+    trace_init();
+
+    let stream_name = gen_name();
+    let group_name = gen_name();
+
+    let config = CloudwatchLogsSinkConfig {
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
+        group_name: Template::try_from(group_name.as_str()).unwrap(),
+        region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
+        encoding: TextSerializerConfig::default().into(),
+        create_missing_group: true,
+        create_missing_stream: true,
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
+        assume_role: None,
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        kms_key: None,
+        tags: None,
+        confinement: ConfinementConfig::default(),
+        log_group_class: Some(super::config::LogGroupClass::InfrequentAccess),
+    };
+
+    let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+    let (_, events) = random_lines_with_stream(1, 1, None);
+    run_and_assert_sink_compliance(sink, events, &AWS_SINK_TAGS).await;
+
+    let log_group = create_client_test()
+        .await
+        .describe_log_groups()
+        .log_group_name_prefix(group_name.clone())
+        .limit(1)
+        .send()
+        .await
+        .unwrap()
+        .log_groups()
+        .first()
+        .unwrap()
+        .clone();
+
+    let log_class = log_group.log_group_class().unwrap();
+    assert_eq!(log_class, &LogGroupClass::InfrequentAccess);
+}
+
+#[tokio::test]
 async fn cloudwatch_insert_log_event_batched() {
     trace_init();
 
@@ -452,6 +556,7 @@ async fn cloudwatch_insert_log_event_batched() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -506,6 +611,7 @@ async fn cloudwatch_insert_log_event_partitioned() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -601,6 +707,7 @@ async fn cloudwatch_healthcheck() {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let client = config.create_client(&ProxyConfig::default()).await.unwrap();

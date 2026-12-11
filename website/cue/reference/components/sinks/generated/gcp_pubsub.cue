@@ -10,7 +10,7 @@ generated: components: sinks: gcp_pubsub: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	api_key: {
 		description: """
@@ -107,7 +107,7 @@ generated: components: sinks: gcp_pubsub: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "https://pubsub.googleapis.com/"
+			default:  "https://pubsub.googleapis.com/"
 			examples: ["https://us-central1-pubsub.googleapis.com"]
 		}
 	}

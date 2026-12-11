@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: logstash: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	address: {
 		description: """
 			The socket address to listen for connections on, or `systemd{#N}` to use the Nth socket passed by
@@ -41,7 +24,12 @@ generated: components: sources: logstash: configuration: {
 	permit_origin: {
 		description: "List of allowed origin IP networks. IP addresses must be in CIDR notation."
 		required:    false
-		type: array: items: type: string: examples: ["192.168.0.0/16", "127.0.0.1/32", "::1/128", "9876:9ca3:99ab::23/128"]
+		type: array: items: type: string: examples: [
+			"192.168.0.0/16",
+			"127.0.0.1/32",
+			"::1/128",
+			"9876:9ca3:99ab::23/128",
+		]
 	}
 	receive_buffer_bytes: {
 		description: "The size of the receive buffer used for each connection."

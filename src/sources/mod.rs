@@ -27,6 +27,8 @@ pub mod eventstoredb_metrics;
 pub mod exec;
 #[cfg(feature = "sources-file")]
 pub mod file;
+#[cfg(all(unix, feature = "sources-file_descriptor"))]
+pub mod file_descriptor;
 #[cfg(any(
     feature = "sources-stdin",
     all(unix, feature = "sources-file_descriptor")
@@ -90,6 +92,8 @@ pub mod splunk_hec;
 pub mod static_metrics;
 #[cfg(feature = "sources-statsd")]
 pub mod statsd;
+#[cfg(feature = "sources-stdin")]
+pub mod stdin;
 #[cfg(feature = "sources-syslog")]
 pub mod syslog;
 #[cfg(feature = "sources-vector")]
