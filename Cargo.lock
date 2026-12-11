@@ -13832,7 +13832,6 @@ dependencies = [
  "dnstap-parser",
  "enrichment",
  "indoc",
- "vector-core",
  "vector-vrl-category",
  "vector-vrl-metrics",
  "vrl",

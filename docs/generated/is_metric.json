@@ -1,0 +1,25 @@
+{
+  "anchor": "is_metric",
+  "name": "is_metric",
+  "category": "Event",
+  "description": "Returns `true` if the input event is a metric.\nIn `vector vrl`, which has no event, it returns `false`.",
+  "arguments": [],
+  "return": {
+    "types": [
+      "boolean"
+    ]
+  },
+  "examples": [
+    {
+      "title": "Set a tag only on metrics",
+      "source": "if is_metric() {\n    .tags.env = \"prod\"\n}\n",
+      "return": "prod"
+    },
+    {
+      "title": "Return false outside of an event",
+      "source": "is_metric()",
+      "return": false
+    }
+  ],
+  "pure": true
+}

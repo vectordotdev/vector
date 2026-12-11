@@ -15,12 +15,10 @@ vrl.workspace = true
 enrichment = { path = "../enrichment" }
 vector-vrl-metrics = { path = "../metrics", optional = true }
 vector-vrl-category.workspace = true
-vector-core = { path = "../../vector-core", default-features = false, optional = true }
 
 dnstap-parser = { path = "../dnstap-parser", optional = true }
 
 [features]
-default = ["dnstap", "vrl-metrics", "vrl-target"]
+default = ["dnstap", "vrl-metrics"]
 dnstap = ["dep:dnstap-parser"]
 vrl-metrics = ["dep:vector-vrl-metrics"]
-vrl-target = ["dep:vector-core"]

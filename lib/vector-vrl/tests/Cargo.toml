@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 chrono-tz.workspace = true
-vector-vrl-functions = { workspace = true, features = ["dnstap", "vrl-metrics", "vrl-target"] }
+vector-vrl-functions = { workspace = true, features = ["dnstap", "vrl-metrics"] }
 enrichment = { path = "../enrichment" }
 vector-vrl-metrics = { path = "../metrics" }
 vector-core = { path = "../../vector-core", default-features = false }
