@@ -121,6 +121,12 @@ components: sources: kubernetes_events: {
 				changes hands, the new leader resumes each watch from that API-server checkpoint instead
 				of replaying all retained Event objects.
 
+				The checkpoints are only valid for the configuration that produced them. When `namespaces`,
+				`selectors`, `include`, or `max_event_age_seconds` change, the new leader discards the stored
+				checkpoints, lists the retained events again, and re-emits every event younger than
+				`max_event_age_seconds`. During a rolling configuration update, replicas with the old and new
+				configuration can discard each other's checkpoints while they take turns as leader.
+
 				On a graceful shutdown the leader writes its final checkpoints and releases the Lease, so
 				another replica takes over immediately instead of waiting for the lease to expire.
 
