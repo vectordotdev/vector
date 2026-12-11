@@ -56,6 +56,7 @@ mod eventstoredb_metrics;
 mod exec;
 #[cfg(any(
     feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
     feature = "sources-kubernetes_logs",
     feature = "sinks-file",
 ))]
@@ -85,6 +86,8 @@ mod internal_logs;
 mod journald;
 #[cfg(any(feature = "sources-kafka", feature = "sinks-kafka"))]
 mod kafka;
+#[cfg(feature = "sources-kubernetes_audit_logs")]
+mod kubernetes_audit_logs;
 #[cfg(feature = "sources-kubernetes_logs")]
 mod kubernetes_logs;
 #[cfg(feature = "transforms-log_to_metric")]
@@ -214,12 +217,14 @@ pub(crate) use self::exec::*;
 pub use self::expansion::*;
 #[cfg(any(
     feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
     feature = "sources-kubernetes_logs",
     feature = "sinks-file",
 ))]
 pub use self::file::FileInternalMetricsConfig;
 #[cfg(any(
     feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
     feature = "sources-kubernetes_logs",
     feature = "sinks-file",
 ))]
@@ -246,6 +251,8 @@ pub(crate) use self::internal_logs::*;
 pub(crate) use self::journald::*;
 #[cfg(any(feature = "sources-kafka", feature = "sinks-kafka"))]
 pub(crate) use self::kafka::*;
+#[cfg(feature = "sources-kubernetes_audit_logs")]
+pub(crate) use self::kubernetes_audit_logs::*;
 #[cfg(feature = "sources-kubernetes_logs")]
 pub(crate) use self::kubernetes_logs::*;
 #[cfg(feature = "transforms-log_to_metric")]
