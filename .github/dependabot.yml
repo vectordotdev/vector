@@ -13,8 +13,7 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     open-pull-requests-limit: 100
-    # goauth 0.17 switches token fetching to blocking I/O and changes proxy behavior.
-    # Keep upgrades manual until those compatibility concerns are addressed: #24761.
+    # https://github.com/vectordotdev/vector/issues/27505
     ignore:
       - dependency-name: "goauth"
     groups:
