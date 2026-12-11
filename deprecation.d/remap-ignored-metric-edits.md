@@ -6,7 +6,7 @@ deprecated_since: "0.64.0"
 When a `remap` program makes an edit that a metric can't take, Vector ignores that edit and applies the rest.
 This behavior is deprecated.
 
-In a future release, `remap` will validate metric edits when the program finishes. If validation fails, none of the
+In v0.66.0 or later, `remap` will validate metric edits when the program finishes. If validation fails, none of the
 edits apply. By default, `remap` logs an error and forwards the original metric. Logs and traces aren't affected.
 
 Some metric edits that Vector ignores today will apply. For example, `. = merge(., {"tags": {"env": "prod"}})` will
