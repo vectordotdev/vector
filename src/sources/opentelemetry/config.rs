@@ -16,7 +16,7 @@ use crate::{
         },
         util::{
             decompression::max_decompressed_size_bytes,
-            grpc::{GrpcKeepaliveConfig, run_grpc_server_with_routes},
+            grpc::{GrpcKeepaliveConfig, health_routes, run_grpc_server_with_routes},
         },
     },
 };
@@ -24,7 +24,7 @@ use futures::FutureExt;
 use futures_util::{TryFutureExt, future::join};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use tokio::sync::Semaphore;
-use tonic::service::RoutesBuilder;
+use tonic::server::NamedService;
 use vector_config::indexmap::IndexSet;
 use vector_lib::{
     codecs::decoding::{OtlpDeserializer, OtlpDeserializerConfig, OtlpSignalType},
@@ -370,12 +370,12 @@ impl OpentelemetryConfig {
 }
 
 impl OpentelemetryConfig {
+    /// Build the source serving runtime-swappable TLS acceptors for the gRPC and/or HTTP listeners.
     ///
     /// # Errors
     ///
     /// Returns an error if TLS, decoding, request limits, or header matching cannot be configured.
-    /// Build the source serving runtime-swappable TLS acceptors for the gRPC and/or HTTP listeners.
-    pub fn build_with_tls_reloaders(
+    pub async fn build_with_tls_reloaders(
         &self,
         cx: SourceContext,
         grpc_tls_reloader: Option<TlsAcceptorReloader>,
@@ -444,7 +444,12 @@ impl OpentelemetryConfig {
         })
         .max_decoding_message_size(max_decompressed_size_bytes());
 
-        let mut builder = RoutesBuilder::default();
+        // These steps can fail, so they come before `health_routes` starts its shutdown task.
+        let http_tls_settings = MaybeTlsSettings::from_config(self.http.tls.as_ref(), true)?;
+        let headers =
+            build_param_matcher(&remove_duplicates(self.http.headers.clone(), "headers"))?;
+
+        let mut builder = health_routes(&OTLP_SERVICES, cx.shutdown.clone()).await;
         builder
             .add_service(log_service)
             .add_service(metrics_service)
@@ -463,11 +468,8 @@ impl OpentelemetryConfig {
             error!(message = "OpenTelemetry source gRPC server failed.", %error);
         });
 
-        let http_tls_settings = MaybeTlsSettings::from_config(self.http.tls.as_ref(), true)?;
         let protocol = http_tls_settings.http_protocol_name();
         let bytes_received = register(BytesReceived::from(Protocol::from(protocol)));
-        let headers =
-            build_param_matcher(&remove_duplicates(self.http.headers.clone(), "headers"))?;
 
         let filters = build_warp_filter(
             acknowledgements,
@@ -498,11 +500,20 @@ impl OpentelemetryConfig {
     }
 }
 
+// The health service reports each OTLP service by name, so a probe can target a single signal. The
+// names come from the generated `NamedService` implementations because a hand-written string could
+// drift from the routes the source registers.
+const OTLP_SERVICES: [&str; 3] = [
+    <LogsServiceServer<Service> as NamedService>::NAME,
+    <MetricsServiceServer<Service> as NamedService>::NAME,
+    <TraceServiceServer<Service> as NamedService>::NAME,
+];
+
 #[async_trait::async_trait]
 #[typetag::serde(name = "opentelemetry")]
 impl SourceConfig for OpentelemetryConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<Source> {
-        self.build_with_tls_reloaders(cx, None, None)
+        self.build_with_tls_reloaders(cx, None, None).await
     }
 
     // TODO: appropriately handle "severity" meaning across both "severity_text" and "severity_number",
