@@ -54,7 +54,7 @@ directories = "6.0.0"
 glob.workspace = true
 handlebars = { version = "6.4.4", default-features = false }
 hex = "0.4.3"
-html-escape = "0.2.13"
+html-escape = "0.3.1"
 syntect = { version = "5.3.0", default-features = false, features = ["html", "yaml-load", "regex-fancy"] }
 indexmap.workspace = true
 indicatif = { version = "0.18.4", features = ["improved_unicode"] }
@@ -87,4 +87,4 @@ quote.workspace = true
 pkg-url = "https://install.datadoghq.com/vector/vdev/{ version }/{ name }-{ target }-v{ version }.tgz"
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = "0.3"
+signal-hook = "0.4"
