@@ -3666,9 +3666,9 @@ dependencies = [
 
 [[package]]
 name = "databricks-zerobus-ingest-sdk"
-version = "3.1.1"
+version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f04ec9f3607646b70c70fad9c99bd55910dadd141826dfdf41666d5c191ce079"
+checksum = "ca495cfbc66511645597aa9ff3b57effbfd08563b2441f7c5b9b7ada4b4cb3d6"
 dependencies = [
  "arrow-array 60.2.0",
  "arrow-flight 60.1.0",
