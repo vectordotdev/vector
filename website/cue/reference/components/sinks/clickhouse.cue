@@ -135,14 +135,8 @@ components: sinks: clickhouse: {
 				When using the `arrow_stream` format, Vector automatically converts ClickHouse types to Arrow types.
 				The sink fetches the table schema from ClickHouse and maps each column type accordingly.
 
-				#### Unsupported ClickHouse Types
-
-				The following ClickHouse column types are **not yet supported** by Vector's
-				ArrowStream implementation:
-				- `IPv4`
-				- `IPv6`
-
-				If your table contains these types, you should use one of the JSON formats instead.
+				`UUID`, `IPv4` and `IPv6` columns are sent as Arrow `Utf8` strings, and ClickHouse converts
+				them to the column type on insert.
 
 				#### Unsupported Arrow Types
 

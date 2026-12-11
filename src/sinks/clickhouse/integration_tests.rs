@@ -579,7 +579,7 @@ async fn insert_events_arrow_with_schema_fetching() {
     client
         .create_table(
             &table,
-            "host String, timestamp DateTime64(3), message String, id Int64, name String, score Float64, active Bool, request_id UUID",
+            "host String, timestamp DateTime64(3), message String, id Int64, name String, score Float64, active Bool, request_id UUID, client_ip IPv4, server_ip Nullable(IPv6)",
         )
         .await;
 
@@ -615,6 +615,8 @@ async fn insert_events_arrow_with_schema_fetching() {
             event_path!("request_id"),
             format!("550e8400-e29b-41d4-a716-44665544000{i}"),
         );
+        event.insert(event_path!("client_ip"), format!("10.0.0.{i}"));
+        event.insert(event_path!("server_ip"), format!("2001:db8::1{i}"));
         events.push(event.into());
     }
 
@@ -649,6 +651,16 @@ async fn insert_events_arrow_with_schema_fetching() {
         assert_eq!(
             request_id,
             format!("550e8400-e29b-41d4-a716-44665544000{i}")
+        );
+
+        // Check IP fields
+        assert_eq!(
+            row.get("client_ip").and_then(|v| v.as_str()),
+            Some(format!("10.0.0.{i}").as_str())
+        );
+        assert_eq!(
+            row.get("server_ip").and_then(|v| v.as_str()),
+            Some(format!("2001:db8::1{i}").as_str())
         );
     }
 }

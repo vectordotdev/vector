@@ -45,6 +45,10 @@ pub enum ClickHouseType {
     // UUID type
     Uuid,
 
+    // IP address types
+    IPv4,
+    IPv6,
+
     // Date/time types
     Date,
     DateTime,
@@ -102,7 +106,11 @@ impl ClickHouseType {
             //    https://github.com/ClickHouse/ClickHouse/blob/master/src/Processors/Formats/Impl/CHColumnToArrowColumn.cpp
             //    https://github.com/ClickHouse/ClickHouse/blob/master/src/Processors/Formats/Impl/ArrowColumnToCHColumn.cpp
             // ClickHouse handles the String → UUID cast implicitly on insert.
-            Self::String | Self::FixedString(_) | Self::Uuid => Ok(DataType::Utf8),
+            // IPv4 and IPv6 follow the same pattern: Vector holds IP addresses as strings, and
+            // ClickHouse parses the text form into the IP column on insert.
+            Self::String | Self::FixedString(_) | Self::Uuid | Self::IPv4 | Self::IPv6 => {
+                Ok(DataType::Utf8)
+            }
 
             // Date/time types
             Self::Date => Ok(DataType::Date32),
@@ -236,6 +244,8 @@ fn ch_type(input: &str) -> IResult<&str, ClickHouseType> {
         // String types
         "String" => Ok((rest, ClickHouseType::String)),
         "UUID" => Ok((rest, ClickHouseType::Uuid)),
+        "IPv4" => Ok((rest, ClickHouseType::IPv4)),
+        "IPv6" => Ok((rest, ClickHouseType::IPv6)),
         "FixedString" => parens(parse_u32)
             .map(ClickHouseType::FixedString)
             .parse(rest),
@@ -480,6 +490,20 @@ mod tests {
         );
         assert_eq!(
             convert_type("LowCardinality(Nullable(UUID))").unwrap(),
+            (DataType::Utf8, true)
+        );
+    }
+
+    #[test]
+    fn test_ip_type_mapping() {
+        assert_eq!(convert_type("IPv4").unwrap(), (DataType::Utf8, false));
+        assert_eq!(convert_type("IPv6").unwrap(), (DataType::Utf8, false));
+        assert_eq!(
+            convert_type("Nullable(IPv4)").unwrap(),
+            (DataType::Utf8, true)
+        );
+        assert_eq!(
+            convert_type("LowCardinality(Nullable(IPv6))").unwrap(),
             (DataType::Utf8, true)
         );
     }
