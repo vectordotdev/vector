@@ -11,7 +11,12 @@ use futures::stream::{Fuse, Stream, StreamExt};
 use pin_project::pin_project;
 use tokio_util::time::{DelayQueue, delay_queue::Key};
 use twox_hash::XxHash64;
-use vector_common::byte_size_of::ByteSizeOf;
+use vector_common::{
+    byte_size_of::ByteSizeOf,
+    internal_event::{
+        BatchFlushReason, BatchFlushed, InternalEventHandle as _, Registered, register,
+    },
+};
 use vector_core::{
     event::Finalizable,
     partition::{PartitionDecision, Partitioner},
@@ -211,6 +216,7 @@ where
     #[pin]
     /// The stream this `Batcher` wraps
     stream: Fuse<St>,
+    flushed: Registered<BatchFlushed>,
 }
 
 impl<St, Prt, C, F, B> PartitionedBatcher<St, Prt, ExpirationQueue<Prt::Key>, C, F, B>
@@ -229,6 +235,7 @@ where
             timer: ExpirationQueue::new(timeout),
             partitioner,
             stream: stream.fuse(),
+            flushed: register(BatchFlushed),
         }
     }
 }
@@ -250,6 +257,7 @@ where
             timer,
             partitioner,
             stream: stream.fuse(),
+            flushed: register(BatchFlushed),
         }
     }
 }
@@ -285,6 +293,7 @@ where
                 .batches
                 .remove(&item_key)
                 .expect("batch should exist if it is set to expire");
+            this.flushed.emit(BatchFlushReason::Timeout);
             return Poll::Ready(Some(Ok((item_key, batch.take_batch()))));
         }
         loop {
@@ -301,6 +310,7 @@ where
                             .batches
                             .remove(&item_key)
                             .expect("batch should exist if it is set to expire");
+                        this.flushed.emit(BatchFlushReason::Timeout);
                         this.closed_batches.push((item_key, batch.take_batch()));
                     }
                 },
@@ -312,11 +322,12 @@ where
                     // we finish.
                     if !this.batches.is_empty() {
                         this.timer.clear();
-                        this.closed_batches.extend(
-                            this.batches
-                                .drain()
-                                .map(|(key, mut batch)| (key, batch.take_batch())),
-                        );
+                        let flushed = &*this.flushed;
+                        this.closed_batches
+                            .extend(this.batches.drain().map(|(key, mut batch)| {
+                                flushed.emit(BatchFlushReason::Shutdown);
+                                (key, batch.take_batch())
+                            }));
                         continue;
                     }
                     return Poll::Ready(None);
@@ -353,6 +364,7 @@ where
 
                     let (fits, metadata) = batch.item_fits_in_batch(&item);
                     if !fits {
+                        this.flushed.emit(BatchFlushReason::Size);
                         // This batch is too full to accept a new item, so we move the contents of
                         // the batch into `closed_batches` to be push out of this stream on the
                         // next iteration.
@@ -368,6 +380,7 @@ where
                     // Insert the item into the batch.
                     batch.push(item, metadata);
                     if batch.is_batch_full() {
+                        this.flushed.emit(BatchFlushReason::Size);
                         // If the insertion means the batch is now full, we clear out the batch and
                         // remove it from the list.
                         this.closed_batches
@@ -487,6 +500,7 @@ mod test {
         key_space: NonZeroU8,
     }
 
+    #[derive(Debug, Eq, PartialEq)]
     struct TestItem(u64);
 
     impl ByteSizeOf for TestItem {
@@ -798,6 +812,90 @@ mod test {
         advance(timeout).await;
         let (key, batch) = batcher.next().await.unwrap().unwrap();
         assert_eq!((key, batch.len()), (1, 1));
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn flush_count(reason: &str) -> u64 {
+        vector_core::metrics::Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .into_iter()
+            .find(|metric| {
+                metric.name() == "component_batch_flushes_total"
+                    && metric.tag_value("reason").as_deref() == Some(reason)
+            })
+            .map_or(0, |metric| match metric.value() {
+                vector_core::event::MetricValue::Counter { value } => *value as u64,
+                value => panic!("expected a counter, got {value:?}"),
+            })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counts_flush_reasons() {
+        vector_core::metrics::init_test();
+
+        let timeout = Duration::from_secs(1);
+        let settings = BatcherSettings::new(
+            timeout,
+            NonZeroUsize::new(5).unwrap(),
+            NonZeroUsize::new(10).unwrap(),
+        );
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let partitioner = TestPartitioner {
+            key_space: NonZeroU8::new(2).unwrap(),
+        };
+        let mut batcher = PartitionedBatcher::new(rx, partitioner, timeout, move |_: &u8| {
+            settings.as_item_size_config(|item: &TestItem| usize::try_from(item.0).unwrap())
+        });
+
+        // Overflow (!fits) flushes [2], and pushing 6 fills the new batch (is_batch_full).
+        tx.unbounded_send(TestItem(2)).unwrap();
+        tx.unbounded_send(TestItem(6)).unwrap();
+        let mut got = vec![
+            batcher.next().await.unwrap().unwrap(),
+            batcher.next().await.unwrap().unwrap(),
+        ];
+        got.sort_by_key(|(_, b)| b[0].0);
+        assert_eq!(got, vec![(0, vec![TestItem(2)]), (0, vec![TestItem(6)])]);
+        assert_eq!(flush_count("size"), 2);
+
+        // Early timeout path: key 1 expires while new input for key 0 is ready.
+        tx.unbounded_send(TestItem(1)).unwrap();
+        assert!(futures::poll!(batcher.next()).is_pending());
+        advance(timeout).await;
+        tx.unbounded_send(TestItem(2)).unwrap();
+        assert_eq!(
+            batcher.next().await.unwrap().unwrap(),
+            (1, vec![TestItem(1)])
+        );
+        assert_eq!(flush_count("timeout"), 1);
+
+        // Shutdown path: remaining batch (key 0) flushes when input ends.
+        drop(tx);
+        assert_eq!(
+            batcher.next().await.unwrap().unwrap(),
+            (0, vec![TestItem(2)])
+        );
+        assert!(batcher.next().await.is_none());
+        assert_eq!(flush_count("shutdown"), 1);
+
+        // Poll::Pending timeout path: TestTimer pops from the end, so the top-of-poll_next
+        // check returns None and the input-Pending check expires key 0.
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(TestItem(2)).unwrap();
+        let partitioner = TestPartitioner {
+            key_space: NonZeroU8::new(2).unwrap(),
+        };
+        let timer = TestTimer::new(vec![Poll::Ready(Some(0)), Poll::Ready(None)]);
+        let mut batcher = PartitionedBatcher::with_timer(rx, partitioner, timer, move |_: &u8| {
+            settings.as_item_size_config(|item: &TestItem| usize::try_from(item.0).unwrap())
+        });
+        assert_eq!(
+            futures::poll!(batcher.next()),
+            Poll::Ready(Some(Ok((0, vec![TestItem(2)]))))
+        );
+        assert_eq!(flush_count("timeout"), 2);
+        drop(tx);
     }
 
     #[tokio::test(start_paused = true)]
