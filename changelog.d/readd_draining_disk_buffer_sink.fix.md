@@ -5,7 +5,9 @@ them in the buffer, and then starts the new sink on the same buffer, so it resum
 sink left off. This wait is bounded by the graceful shutdown limit (`--graceful-shutdown-limit-secs`).
 If the old sink does not stop in time, it is stopped forcefully and its unacknowledged events are
 sent again by the new sink. With `--no-graceful-shutdown-limit`, the reload waits for the old sink
-without a time limit. This applies only to buffers whose stages are all disk buffers. Buffers with
-a memory stage, and other reloads, are not affected.
+without a time limit. A failed reload that removed such a sink now also stops it before rolling
+back, so the restored sink resumes from its buffer instead of the restore failing and Vector
+shutting down. This applies only to buffers whose stages are all disk buffers. Buffers with a
+memory stage, and other reloads, are not affected.
 
 authors: bruceg

@@ -36,7 +36,7 @@ use crate::{
     sinks::Healthcheck,
     test_util::{
         mock::{
-            basic_sink, basic_source,
+            basic_sink, basic_sink_failing_healthcheck, basic_source,
             transforms::{NoopTransformConfig, TransformType},
         },
         start_topology,
@@ -188,18 +188,19 @@ const DISK_STAGE: BufferType = BufferType::DiskV2 {
 };
 
 fn disk_buffered_sink(input: &str, sink: ShutdownSink) -> SinkOuter<String> {
+    let sink = Arc::new(Mutex::new(Some(sink)));
     buffered_sink(input, sink, BufferConfig::Single(DISK_STAGE))
 }
 
-fn buffered_sink(input: &str, sink: ShutdownSink, buffer: BufferConfig) -> SinkOuter<String> {
-    let mut sink = SinkOuter::new(
-        vec![String::from(input)],
-        ShutdownSinkConfig {
-            sink: Arc::new(Mutex::new(Some(sink))),
-        },
-    );
-    sink.buffer = buffer;
-    sink
+/// Returns a sink built from `sink`, which building it takes.
+fn buffered_sink(
+    input: &str,
+    sink: Arc<Mutex<Option<ShutdownSink>>>,
+    buffer: BufferConfig,
+) -> SinkOuter<String> {
+    let mut out = SinkOuter::new(vec![String::from(input)], ShutdownSinkConfig { sink });
+    out.buffer = buffer;
+    out
 }
 
 #[tokio::test]
@@ -546,6 +547,8 @@ struct RemovedDrainingSink {
     old_permits: Arc<Semaphore>,
     old_events: mpsc::UnboundedReceiver<Event>,
     in_flight: Vec<Event>,
+    // Building `out` from its original configuration takes the sink from here.
+    old_config_sink: Arc<Mutex<Option<ShutdownSink>>>,
     // These keep the source open and the buffer directory present.
     _input: SourceSender,
     _dir: TempDir,
@@ -553,6 +556,20 @@ struct RemovedDrainingSink {
 
 impl RemovedDrainingSink {
     async fn start(transform: Option<NoopTransformConfig>, buffer: BufferConfig) -> Self {
+        let mut test = Self::start_with_out(transform, buffer).await;
+        test.topology
+            .reload_config_and_respawn(
+                test.without_out.clone().build().unwrap(),
+                ExtraContext::default(),
+            )
+            .await
+            .unwrap();
+        test
+    }
+
+    /// Starts the topology before `out` is removed, once its instance has read [`OLD_READS`]
+    /// events.
+    async fn start_with_out(transform: Option<NoopTransformConfig>, buffer: BufferConfig) -> Self {
         crate::test_util::trace_init();
         let dir = tempfile::tempdir().unwrap();
         let (mut input, source) = basic_source();
@@ -572,16 +589,17 @@ impl RemovedDrainingSink {
 
         let old_permits = Arc::new(Semaphore::new(OLD_READS));
         let (old_output, mut old_events) = mpsc::unbounded_channel();
+        let old_config_sink = Arc::new(Mutex::new(Some(ShutdownSink::Permits {
+            permits: Arc::clone(&old_permits),
+            output: old_output,
+        })));
         let old_config = with_out(
             &without_out,
             upstream,
             &buffer,
-            ShutdownSink::Permits {
-                permits: Arc::clone(&old_permits),
-                output: old_output,
-            },
+            Arc::clone(&old_config_sink),
         );
-        let (mut topology, _) = start_topology(old_config, false).await;
+        let (topology, _) = start_topology(old_config, false).await;
         let messages = (0..5).map(|n| format!("event{n}")).collect::<Vec<_>>();
         send_before_barrier(
             &mut input,
@@ -599,13 +617,6 @@ impl RemovedDrainingSink {
             );
         }
 
-        topology
-            .reload_config_and_respawn(
-                without_out.clone().build().unwrap(),
-                ExtraContext::default(),
-            )
-            .await
-            .unwrap();
         Self {
             topology,
             without_out,
@@ -615,6 +626,7 @@ impl RemovedDrainingSink {
             old_permits,
             old_events,
             in_flight,
+            old_config_sink,
             _input: input,
             _dir: dir,
         }
@@ -622,6 +634,7 @@ impl RemovedDrainingSink {
 
     /// Returns the configuration that adds `out` back, with `sink` as its new instance.
     fn readd(&self, sink: ShutdownSink) -> Config {
+        let sink = Arc::new(Mutex::new(Some(sink)));
         with_out(&self.without_out, self.upstream, &self.buffer, sink)
     }
 }
@@ -630,7 +643,7 @@ fn with_out(
     without_out: &ConfigBuilder,
     upstream: &str,
     buffer: &BufferConfig,
-    sink: ShutdownSink,
+    sink: Arc<Mutex<Option<ShutdownSink>>>,
 ) -> Config {
     let mut config = without_out.clone();
     config.add_sink_outer("out", buffered_sink(upstream, sink, buffer.clone()));
@@ -681,6 +694,55 @@ async fn topology_keeps_draining_removed_sink_with_memory_stage_when_readded() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn topology_rollback_restores_removed_draining_disk_buffer_sink() {
+    let mut test = Box::pin(RemovedDrainingSink::start_with_out(
+        None,
+        BufferConfig::Single(DISK_STAGE),
+    ))
+    .await;
+
+    // The reload removes `out` while it drains, then rolls back because a new sink is unhealthy.
+    let mut failing = test.without_out.clone();
+    failing.add_sink(
+        "unhealthy",
+        &[test.upstream],
+        basic_sink_failing_healthcheck(1).1,
+    );
+    let mut failing = failing.build().unwrap();
+    failing.healthchecks.require_healthy = true;
+    let (restored_sink, mut restored_events) = unlimited_permits_sink();
+    *test.old_config_sink.lock().unwrap() = Some(restored_sink);
+    let restored_messages = tokio::spawn(async move {
+        let mut messages = Vec::new();
+        while let Some(event) = restored_events.recv().await {
+            messages.push(into_message(event));
+        }
+        messages
+    });
+    let reload = test
+        .topology
+        .reload_config_and_respawn(failing, ExtraContext::default());
+    assert!(matches!(
+        timeout(Duration::from_secs(5), reload).await.unwrap(),
+        Err(ReloadError::TopologyBuildFailed)
+    ));
+
+    drop(test.in_flight);
+    assert!(
+        timeout(Duration::from_secs(5), test.topology.stop())
+            .await
+            .unwrap()
+    );
+    // The restored instance reads the whole buffer again, including the events still in flight.
+    let mut received = restored_messages.await.unwrap();
+    // The barrier reaches the disk buffer only if the fanout sent it before the sink was removed.
+    if received.last().map(String::as_str) == Some(BARRIER) {
+        received.pop();
+    }
+    assert_eq!(received, test.messages);
 }
 
 /// Re-adds a removed disk-buffered sink while its old instance is still draining the buffer.

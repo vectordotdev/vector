@@ -459,7 +459,8 @@ impl RunningTopology {
         let components_to_reload = self.pending_reload.take().unwrap_or_default();
         let diff = ConfigDiff::new(&self.config, &new_config, components_to_reload);
         // This runs before anything is paused or detached so that intake keeps flowing meanwhile.
-        self.stop_draining_sinks(&diff, &new_config).await;
+        self.stop_draining_sinks(&needed_disk_buffer_directories(&diff, &new_config))
+            .await;
         // Added sinks' buffers are not closed by `shutdown_diff`, so this waits for them before
         // it pauses any inputs.
         let added = diff.sinks.to_add.iter();
@@ -508,6 +509,9 @@ impl RunningTopology {
         warn!("Failed to completely load new configuration. Restoring old configuration.");
 
         let diff = diff.flip();
+        // A sink this reload removed may still be draining its buffer, which the rollback needs.
+        let needed_dirs = needed_disk_buffer_directories(&diff, &self.config);
+        self.stop_draining_sinks(&needed_dirs).await;
         let rebuilt = diff.sinks.changed_and_added();
         let rebuilt = rebuilt.chain(diff.enrichment_tables.sinks.changed_and_added());
         let not_reused = rebuilt.filter(|key| !buffers.contains_key(*key));
@@ -588,13 +592,7 @@ impl RunningTopology {
     /// Each waits up to the graceful shutdown limit before its sink is stopped forcefully. If the
     /// reload is then rolled back, the buffer's remaining events stay on disk until a sink using
     /// the buffer is added again.
-    async fn stop_draining_sinks(&mut self, diff: &ConfigDiff, new_config: &Config) {
-        let needed_dirs = diff
-            .sinks
-            .changed_and_added()
-            .chain(diff.enrichment_tables.sinks.changed_and_added())
-            .flat_map(|key| disk_buffer_directories(new_config, key))
-            .collect::<HashSet<_>>();
+    async fn stop_draining_sinks(&mut self, needed_dirs: &HashSet<PathBuf>) {
         let (stopping, draining): (Vec<_>, _) = mem::take(&mut self.draining_sinks)
             .into_iter()
             .filter(|sink| !sink.is_finished())
@@ -1745,6 +1743,15 @@ fn sink_buffer(config: &Config, sink_key: &ComponentKey) -> Option<BufferConfig>
         .sink(sink_key)
         .map(|sink| sink.buffer.clone())
         .or_else(|| enrichment_table_sink_buffer(config, sink_key))
+}
+
+/// Returns the disk buffer directories of the sinks that building `diff` opens or reuses.
+fn needed_disk_buffer_directories(diff: &ConfigDiff, config: &Config) -> HashSet<PathBuf> {
+    diff.sinks
+        .changed_and_added()
+        .chain(diff.enrichment_tables.sinks.changed_and_added())
+        .flat_map(|key| disk_buffer_directories(config, key))
+        .collect()
 }
 
 fn disk_buffer_directories(config: &Config, sink_key: &ComponentKey) -> Vec<PathBuf> {
