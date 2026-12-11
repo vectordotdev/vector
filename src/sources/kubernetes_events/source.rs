@@ -1711,7 +1711,7 @@ mod tests {
                 enabled: true,
                 lease_name: Some("events".to_string()),
                 lease_namespace: Some("default".to_string()),
-                identity: "vector-0".to_string(),
+                identity: Some("vector-0".to_string()),
                 ..Default::default()
             },
             ..KubernetesEventsConfig::default()

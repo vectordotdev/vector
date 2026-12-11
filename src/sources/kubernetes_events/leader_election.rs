@@ -24,8 +24,7 @@ use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use vector_lib::internal_event::emit;
 
 use super::config::{
-    self, DEFAULT_IDENTITY_ENV_VAR, DEFAULT_IDENTITY_TEMPLATE, FALLBACK_IDENTITY_ENV_VAR,
-    KubernetesEventsLeaderElectionConfig,
+    self, DEFAULT_IDENTITY_ENV_VAR, FALLBACK_IDENTITY_ENV_VAR, KubernetesEventsLeaderElectionConfig,
 };
 use super::kube_timestamp;
 #[cfg(test)]
@@ -177,7 +176,7 @@ impl LeaderElectionSettings {
         Ok(Some(Self {
             lease_name,
             lease_namespace: resolve_lease_namespace(config.lease_namespace.as_deref()),
-            identity: resolve_identity(&config.identity)?,
+            identity: resolve_identity(config.identity.as_deref())?,
             lease_duration: Duration::from_secs(config.lease_duration_seconds),
             renew_deadline: Duration::from_secs(config.renew_deadline_seconds),
             retry_period: Duration::from_secs(config.retry_period_seconds),
@@ -579,16 +578,16 @@ impl<'a> LeadershipRenewer<'a> {
     }
 }
 
-fn resolve_identity(configured: &str) -> crate::Result<String> {
+fn resolve_identity(configured: Option<&str>) -> crate::Result<String> {
     resolve_identity_from(configured, |name| env::var(name).ok()).map_err(Into::into)
 }
 
 fn resolve_identity_from(
-    configured: &str,
+    configured: Option<&str>,
     mut get_env: impl FnMut(&str) -> Option<String>,
 ) -> Result<String, String> {
-    non_empty_trimmed(configured)
-        .filter(|identity| identity != DEFAULT_IDENTITY_TEMPLATE)
+    configured
+        .and_then(non_empty_trimmed)
         .or_else(|| get_env(DEFAULT_IDENTITY_ENV_VAR).and_then(non_empty_trimmed))
         .or_else(|| get_env(FALLBACK_IDENTITY_ENV_VAR).and_then(non_empty_trimmed))
         .ok_or_else(|| {
@@ -966,11 +965,11 @@ mod tests {
     #[test]
     fn resolves_identity_with_precedence() {
         assert_eq!(
-            resolve_identity_from(" vector-0 ", |_| None).unwrap(),
+            resolve_identity_from(Some(" vector-0 "), |_| None).unwrap(),
             "vector-0"
         );
 
-        for configured in ["", "  ", DEFAULT_IDENTITY_TEMPLATE] {
+        for configured in [None, Some(""), Some("  ")] {
             let identity = resolve_identity_from(configured, |name| match name {
                 DEFAULT_IDENTITY_ENV_VAR => Some("vector-pod".to_string()),
                 FALLBACK_IDENTITY_ENV_VAR => Some("vector-host".to_string()),
@@ -980,13 +979,13 @@ mod tests {
             assert_eq!(identity, "vector-pod");
         }
 
-        let fallback = resolve_identity_from(DEFAULT_IDENTITY_TEMPLATE, |name| {
+        let fallback = resolve_identity_from(None, |name| {
             (name == FALLBACK_IDENTITY_ENV_VAR).then(|| "vector-host".to_string())
         })
         .unwrap();
         assert_eq!(fallback, "vector-host");
 
-        let error = resolve_identity_from(DEFAULT_IDENTITY_TEMPLATE, |_| None).unwrap_err();
+        let error = resolve_identity_from(None, |_| None).unwrap_err();
         assert!(error.contains(DEFAULT_IDENTITY_ENV_VAR));
         assert!(error.contains(FALLBACK_IDENTITY_ENV_VAR));
     }
@@ -1644,10 +1643,8 @@ mod tests {
         assert_eq!(spec.lease_duration_seconds, Some(1));
         assert_eq!(spec.lease_transitions, Some(3));
         assert_eq!(
-            spec.acquire_time
-                .as_ref()
-                .and_then(|t| kube_timestamp_to_chrono(t.0)),
-            Some(acquire_time)
+            spec.acquire_time,
+            Some(MicroTime(kube_timestamp(acquire_time)))
         );
         assert_eq!(released.metadata.resource_version.as_deref(), Some("1"));
         assert_eq!(
@@ -1668,6 +1665,10 @@ mod tests {
         let taken_spec = taken.spec.unwrap();
         assert_eq!(taken_spec.holder_identity.as_deref(), Some("vector-1"));
         assert_eq!(taken_spec.lease_transitions, Some(4));
+        assert_eq!(
+            taken_spec.acquire_time,
+            Some(MicroTime(kube_timestamp(takes_over_at)))
+        );
     }
 
     #[tokio::test(start_paused = true)]

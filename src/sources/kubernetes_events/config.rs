@@ -17,7 +17,6 @@ pub(super) const DEFAULT_DEDUPE_MAX_ENTRIES: NonZeroUsize = NonZeroUsize::new(10
 pub(super) const DEFAULT_WATCH_TIMEOUT_SECS: u32 = 290;
 pub(super) const MAX_WATCH_TIMEOUT_SECS: u32 = 294;
 pub(super) const DEFAULT_IDENTITY_ENV_VAR: &str = "VECTOR_SELF_POD_NAME";
-pub(super) const DEFAULT_IDENTITY_TEMPLATE: &str = "${VECTOR_SELF_POD_NAME}";
 pub(super) const FALLBACK_IDENTITY_ENV_VAR: &str = "HOSTNAME";
 pub(super) const POD_NAMESPACE_ENV_VAR: &str = "VECTOR_SELF_POD_NAMESPACE";
 pub(super) const SERVICE_ACCOUNT_NAMESPACE_PATH: &str =
@@ -78,13 +77,14 @@ pub(super) struct KubernetesEventsConfig {
 
     /// Lease-based leader election settings for running multiple replicas safely.
     ///
-    /// The elected leader stores the last safely handled Kubernetes `resourceVersion` for each
-    /// watch stream as an annotation on the Lease object. When another replica takes over, it
-    /// resumes each watch from that checkpoint. Duplicates can still occur during the failover
-    /// window, so downstream consumers that require exactly-once behavior should deduplicate on
-    /// the emitted `event_uid` and the event's `resourceVersion`. If the checkpoint data would
-    /// exceed Kubernetes' total annotation size limit, Vector keeps renewing the Lease without a
-    /// checkpoint and the next leader starts with a fresh list.
+    /// The elected leader saves the last handled Kubernetes `resourceVersion` for each watch stream
+    /// as an annotation on the Lease object so that another replica taking over can resume watch
+    /// progress from that checkpoint. Failover is best-effort: events can age out under
+    /// `max_event_age_seconds`, buffered logs may be lost if a leader stops before delivery, and
+    /// duplicates can occur during failover or after watch history expires. Downstream consumers
+    /// can suppress duplicates using the event's `event_uid` and `resourceVersion`. If the
+    /// checkpoint data would exceed Kubernetes' total annotation size limit, Vector keeps renewing
+    /// the Lease without a checkpoint and the next leader starts with a fresh list.
     pub(super) leader_election: KubernetesEventsLeaderElectionConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -197,16 +197,16 @@ pub(super) struct KubernetesEventsLeaderElectionConfig {
 
     /// Identity of this replica for leader election.
     ///
-    /// Defaults to the `VECTOR_SELF_POD_NAME` environment variable. If the value is empty or is
-    /// still the default `${VECTOR_SELF_POD_NAME}` template, Vector reads the
+    /// When leader election is enabled and this option is omitted or empty, Vector reads the
     /// `VECTOR_SELF_POD_NAME` environment variable and falls back to `HOSTNAME` when it is unset
     /// or empty.
     ///
     /// The resolved value must be unique per replica; if two replicas share an identity, both
     /// treat the Lease as self-held and stream events simultaneously. Set an explicit value when
     /// multiple Vector processes run on the same host.
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[configurable(metadata(docs::examples = "vector-0"))]
-    pub(super) identity: String,
+    pub(super) identity: Option<String>,
 
     /// Lease duration.
     ///
@@ -233,7 +233,7 @@ impl Default for KubernetesEventsLeaderElectionConfig {
             enabled: false,
             lease_name: None,
             lease_namespace: None,
-            identity: DEFAULT_IDENTITY_TEMPLATE.to_string(),
+            identity: None,
             lease_duration_seconds: DEFAULT_LEASE_DURATION_SECS,
             renew_deadline_seconds: DEFAULT_RENEW_DEADLINE_SECS,
             retry_period_seconds: DEFAULT_RETRY_PERIOD_SECS,
@@ -336,9 +336,25 @@ pub(super) fn schema_definition(log_namespace: LogNamespace) -> Definition {
 
 #[cfg(test)]
 mod tests {
-    use vector_lib::{lookup::OwnedTargetPath, schema::Requirement};
+    use vector_lib::{
+        configurable::component::GenerateConfig, lookup::OwnedTargetPath, schema::Requirement,
+    };
 
     use super::*;
+
+    #[test]
+    fn generate_config_omits_leader_election_identity() {
+        let generated = KubernetesEventsConfig::generate_config();
+        let leader_election = generated
+            .get("leader_election")
+            .and_then(serde_json::Value::as_object)
+            .expect("leader_election object should be present");
+
+        assert!(
+            !leader_election.contains_key("identity"),
+            "generated config must not emit an identity placeholder: {leader_election:?}"
+        );
+    }
 
     #[test]
     fn schema_definition_registers_meanings_and_fields() {
