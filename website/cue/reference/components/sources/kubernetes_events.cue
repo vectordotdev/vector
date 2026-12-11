@@ -80,16 +80,34 @@ components: sources: kubernetes_events: {
 				  - apiGroups: ["events.k8s.io"]
 				    resources: ["events"]
 				    verbs: ["list", "watch"]
-				  - apiGroups: ["coordination.k8s.io"]
-				    resources: ["leases"]
-				    verbs: ["get", "create", "update"]
 				```
 
-				The `coordination.k8s.io` `leases` rule is only needed when `leader_election.enabled`
-				is `true`, and is only used in the lease namespace.
-
-				When `namespaces` is set, grant the same rules with a `Role` and `RoleBinding` in each
+				When `namespaces` is set, grant the same rule with a `Role` and `RoleBinding` in each
 				configured namespace instead.
+
+				When `leader_election.enabled` is `true`, also grant access to the Lease with a `Role` and
+				`RoleBinding` in the lease namespace (`leader_election.lease_namespace`, which defaults to
+				the namespace Vector runs in). This namespace does not have to be one of the watched
+				namespaces. Do not grant Lease access in a `ClusterRole`: that lets Vector modify every
+				Lease in the cluster, including the control-plane leader election Leases in `kube-system`
+				and the node heartbeat Leases in `kube-node-lease`.
+
+				```yaml
+				apiVersion: rbac.authorization.k8s.io/v1
+				kind: Role
+				metadata:
+				  name: vector-kubernetes-events-lease
+				  namespace: observability # The lease namespace.
+				rules:
+				  # Kubernetes cannot restrict `create` by object name.
+				  - apiGroups: ["coordination.k8s.io"]
+				    resources: ["leases"]
+				    verbs: ["create"]
+				  - apiGroups: ["coordination.k8s.io"]
+				    resources: ["leases"]
+				    resourceNames: ["vector-kubernetes-events"] # The value of `leader_election.lease_name`.
+				    verbs: ["get", "update"]
+				```
 				"""
 		}
 		leader_election: {
