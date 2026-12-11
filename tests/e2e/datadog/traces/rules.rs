@@ -151,6 +151,14 @@ pub(super) const RULES: &[Rule] = &[
             assert_eq!(tracer.chunks[0].tags, collapsed);
         },
     },
+    // The source does not yet preserve this agent envelope field.
+    Rule {
+        id: "rare-sampler-dropped",
+        kind: RuleKind::Gap { owner: "source" },
+        rfc: "#envelope-reconstruction-and-chunk-re-coalescence",
+        apply: |_, record| record.rare_sampler_enabled = false,
+        check: |record| assert!(!record.rare_sampler_enabled),
+    },
 ];
 
 fn apply_rules(mut record: AgentPayload, keep: impl Fn(&Rule) -> bool) -> AgentPayload {
