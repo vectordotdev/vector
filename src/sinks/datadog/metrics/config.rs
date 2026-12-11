@@ -169,6 +169,12 @@ pub struct DatadogMetricsConfig {
     /// This includes an absent source type. If any contribution requests no indexing, the entire
     /// sum is no-index.
     ///
+    /// Contributions in a bucket must have matching units; empty units count as absent.
+    /// Mismatches, including absent-versus-present units, are dropped with an error and a
+    /// dropped-event count. Their delivery finalizers are permanently rejected, which can reject
+    /// the input batch. Accepted contributions retain the first unit. Callers must preserve
+    /// compatible unit semantics across seconds.
+    ///
     /// Pending counts use the series batch byte and event limits. Reaching a limit applies
     /// backpressure until the second closes instead of flushing partial counts. Graceful shutdown
     /// also waits for the open second to close, adding at most one second before the normal drain.

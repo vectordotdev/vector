@@ -12,7 +12,10 @@ use tokio::time::{Instant, sleep_until};
 use vector_lib::{
     ByteSizeOf,
     config::log_schema,
-    event::{DatadogMetricOriginMetadata, EventFinalizer, Metric, MetricKind, MetricValue},
+    event::{
+        DatadogMetricOriginMetadata, EventFinalizer, EventStatus, Metric, MetricKind, MetricValue,
+    },
+    internal_event::emit,
     stream::BatcherSettings,
 };
 
@@ -20,7 +23,10 @@ use super::encoder::{
     ORIGIN_PRODUCT_VALUE, SeriesTags, generate_origin_metadata, get_namespaced_name,
     split_series_tags,
 };
-use crate::common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX;
+use crate::{
+    common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX,
+    internal_events::DatadogMetricsEncodingError,
+};
 
 #[derive(Default)]
 pub(super) struct CountAggregationConfig {
@@ -65,10 +71,9 @@ impl CountBucket {
 
     fn push(&mut self, mut metric: Metric, timestamp: DateTime<Utc>) {
         metric.data_mut().time.timestamp = Some(timestamp);
-        self.events += 1;
         // EventFinalizers deliberately reports zero through ByteSizeOf. Charge retained finalizers
         // separately even when the data folds into an existing series.
-        self.bytes += metric.metadata().finalizers().len()
+        let finalizer_bytes = metric.metadata().finalizers().len()
             * (size_of::<Arc<EventFinalizer>>() + size_of::<EventFinalizer>());
         let SeriesTags {
             tags,
@@ -109,6 +114,23 @@ impl CountBucket {
             }
             Entry::Occupied(mut entry) => {
                 let aggregate = entry.get_mut();
+                if aggregate
+                    .metadata()
+                    .datadog_metric_unit()
+                    .filter(|unit| !unit.is_empty())
+                    != metric
+                        .metadata()
+                        .datadog_metric_unit()
+                        .filter(|unit| !unit.is_empty())
+                {
+                    metric.metadata().update_status(EventStatus::Rejected);
+                    emit(DatadogMetricsEncodingError {
+                        reason: "COUNT unit does not match the current aggregation bucket.",
+                        error_code: "conflicting_units",
+                        dropped_events: 1,
+                    });
+                    return;
+                }
                 if let (MetricValue::Counter { value: total }, MetricValue::Counter { value }) =
                     (aggregate.value_mut(), metric.value())
                 {
@@ -136,6 +158,8 @@ impl CountBucket {
                     .merge_finalizers(metric.metadata_mut().take_finalizers());
             }
         }
+        self.events += 1;
+        self.bytes += finalizer_bytes;
     }
 
     fn drain(&mut self) -> impl Iterator<Item = Metric> + use<'_> {
@@ -472,6 +496,8 @@ mod tests {
         assert_eq!(series.points.len(), 1);
         assert_eq!(series.points[0].value, 8.0);
         assert_eq!(series.source_type_name, source_type_name);
+        let unit = metric.metadata().datadog_metric_unit().unwrap_or_default();
+        assert_eq!(series.unit, unit);
         assert_eq!(wire_origin(metric), origin);
         assert_eq!(
             series
@@ -518,6 +544,124 @@ mod tests {
             expected_source.extend_from_slice(source_type_name.as_bytes());
         }
         assert_eq!(data.dict_source_type_name, expected_source);
+        let mut expected_unit = Vec::new();
+        if !unit.is_empty() {
+            expected_unit.push(u8::try_from(unit.len()).unwrap());
+            expected_unit.extend_from_slice(unit.as_bytes());
+        }
+        assert_eq!(data.types[0] & 0x200 != 0, !unit.is_empty());
+        assert_eq!(data.dict_unit_str, expected_unit);
+    }
+
+    #[test]
+    fn matching_count_units_share_a_bucket_including_missing_and_empty() {
+        for (first_unit, second_unit) in [
+            (None, None),
+            (Some(""), None),
+            (None, Some("")),
+            (Some("byte"), Some("byte")),
+        ] {
+            let mut bucket = CountBucket {
+                config: CountAggregationConfig {
+                    default_namespace: Some(Arc::from("app")),
+                    ..CountAggregationConfig::default()
+                },
+                ..CountBucket::default()
+            };
+            for (value, unit, namespace) in
+                [(3.0, first_unit, Some("app")), (5.0, second_unit, None)]
+            {
+                let mut metric = count(value).with_namespace(namespace);
+                if let Some(unit) = unit {
+                    metric.metadata_mut().set_datadog_metric_unit(unit);
+                }
+                bucket.push(metric, start());
+            }
+            let output: Vec<_> = bucket.drain().collect();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].metadata().datadog_metric_unit(), first_unit);
+            assert_wire_count_metadata(&output[0], false, "", [0; 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_count_units_reject_only_the_incoming_contribution() {
+        for (first_unit, conflicting_unit) in [
+            (Some("byte"), Some("millisecond")),
+            (Some("millisecond"), Some("byte")),
+            (None, Some("byte")),
+            (Some("byte"), None),
+        ] {
+            let (accepted_batch, mut accepted_receiver) = BatchNotifier::new_with_receiver();
+            let (rejected_batch, rejected_receiver) = BatchNotifier::new_with_receiver();
+            let mut first = count(3.0)
+                .with_namespace(Some("app"))
+                .with_batch_notifier(&accepted_batch);
+            let mut third = count(5.0)
+                .with_namespace(Some("app"))
+                .with_batch_notifier(&accepted_batch);
+            if let Some(unit) = first_unit {
+                first.metadata_mut().set_datadog_metric_unit(unit);
+                third.metadata_mut().set_datadog_metric_unit(unit);
+            }
+            let mut conflicting = count(10.0).with_batch_notifier(&rejected_batch);
+            if let Some(unit) = conflicting_unit {
+                conflicting.metadata_mut().set_datadog_metric_unit(unit);
+            }
+            *conflicting.metadata_mut() = std::mem::take(conflicting.metadata_mut())
+                .with_origin_metadata(
+                    DatadogMetricOriginMetadata::new(Some(90), Some(91), Some(92))
+                        .with_metric_type(Some(DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX)),
+                );
+            conflicting.replace_tag("source_type_name".to_owned(), "rejected".to_owned());
+            drop(accepted_batch);
+            drop(rejected_batch);
+            let mut bucket = CountBucket {
+                config: CountAggregationConfig {
+                    default_namespace: Some(Arc::from("app")),
+                    ..CountAggregationConfig::default()
+                },
+                ..CountBucket::default()
+            };
+            bucket.push(first, start());
+            let retained = (bucket.events, bucket.bytes);
+            bucket.push(conflicting, start());
+            assert_eq!((bucket.events, bucket.bytes), retained);
+            bucket.push(third, start());
+            let output: Vec<_> = bucket.drain().collect();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].metadata().datadog_metric_unit(), first_unit);
+            assert_eq!(output[0].metadata().finalizers().len(), 2);
+            assert_wire_count_metadata(&output[0], false, "", [0; 3]);
+            assert_eq!(rejected_receiver.await, BatchStatus::Rejected);
+            assert!((&mut accepted_receiver).now_or_never().is_none());
+            output[0].metadata().update_status(EventStatus::Delivered);
+            drop(output);
+            assert_eq!(accepted_receiver.await, BatchStatus::Delivered);
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_count_units_reject_the_shared_input_batch() {
+        let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+        let mut first = count(3.0).with_batch_notifier(&batch);
+        first.metadata_mut().set_datadog_metric_unit("byte");
+        let mut conflicting = count(5.0).with_batch_notifier(&batch);
+        conflicting
+            .metadata_mut()
+            .set_datadog_metric_unit("millisecond");
+        drop(batch);
+        let mut bucket = CountBucket::default();
+        bucket.push(first, start());
+        bucket.push(conflicting, start());
+        let output: Vec<_> = bucket.drain().collect();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].value(), &MetricValue::Counter { value: 3.0 });
+        assert_eq!(output[0].metadata().finalizers().len(), 1);
+        assert!((&mut receiver).now_or_never().is_none());
+        output[0].metadata().update_status(EventStatus::Delivered);
+        drop(output);
+        assert_eq!(receiver.await, BatchStatus::Rejected);
     }
 
     #[test]
