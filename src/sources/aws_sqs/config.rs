@@ -12,7 +12,7 @@ use crate::{
     aws::{auth::AwsAuthentication, create_client, region::RegionOrEndpoint},
     codecs::DecodingConfig,
     common::sqs::SqsClientBuilder,
-    config::{SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{SourceConfig, SourceContext, SourceOutput},
     serde::{default_decoding, default_framing_message_based},
     sources::aws_sqs::source::SqsSource,
     tls::TlsConfig,
@@ -90,9 +90,6 @@ pub struct AwsSqsConfig {
     #[derivative(Default(value = "default_decoding()"))]
     pub decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub acknowledgements: SourceAcknowledgementsConfig,
-
     pub tls: Option<TlsConfig>,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -111,7 +108,7 @@ impl SourceConfig for AwsSqsConfig {
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         Ok(crate::sources::opaque_source(
             SqsSource {
