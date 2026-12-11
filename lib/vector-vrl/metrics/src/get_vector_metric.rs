@@ -107,7 +107,7 @@ impl Function for GetVectorMetric {
         let tags = arguments.optional_object("tags")?.unwrap_or_default();
         validate_tags(state, &tags)?;
 
-        Ok(GetVectorMetricFn { metrics, key, tags }.as_expr())
+        Ok(GetVectorMetricFn { metrics, key, tags }.into())
     }
 }
 

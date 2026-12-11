@@ -237,3 +237,51 @@ impl<E: std::fmt::Display> InternalEvent for SocketSendError<E> {
         emit(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
     }
 }
+
+/// A send failure on a stream socket whose events are kept and retried on a new connection.
+///
+/// Unlike [`SocketSendError`], no events are reported as discarded: the events are only
+/// discarded if the sink stops before they are delivered, which is reported separately.
+#[derive(Debug, NamedInternalEvent)]
+pub struct SocketStreamSendError<E> {
+    pub mode: SocketMode,
+    pub error: E,
+}
+
+impl<E: std::fmt::Display> InternalEvent for SocketStreamSendError<E> {
+    fn emit(self) {
+        let mode = self.mode.as_str();
+        error!(
+            message = "Error sending data.",
+            error = %self.error,
+            error_code = "socket_send",
+            error_type = error_type::WRITER_FAILED,
+            stage = error_stage::SENDING,
+            %mode,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "socket_send",
+            "error_type" => error_type::WRITER_FAILED,
+            "stage" => error_stage::SENDING,
+            "mode" => mode,
+        )
+        .increment(1);
+    }
+}
+
+/// Events still queued for a stream socket when the sink stopped, for example because its
+/// input was detached during a reload while the destination was failing.
+#[derive(Debug, NamedInternalEvent)]
+pub struct SocketStreamEventsDiscarded {
+    pub count: usize,
+}
+
+impl InternalEvent for SocketStreamEventsDiscarded {
+    fn emit(self) {
+        emit(ComponentEventsDropped::<UNINTENTIONAL> {
+            count: self.count,
+            reason: "Socket sink stopped before queued events were delivered.",
+        });
+    }
+}
