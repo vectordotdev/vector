@@ -223,6 +223,9 @@ components: transforms: "remap": {
 				output can be accessed by specifying `foo.dropped` as the input to another
 				component. Events sent to this output will be in their original form,
 				omitting any partial modification that took place before the error or abort.
+
+				A downstream `remap` transform can read `%remap.dropped.message` to see why
+				a metric was dropped.
 				"""
 		},
 	]

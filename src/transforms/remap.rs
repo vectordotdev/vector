@@ -547,6 +547,14 @@ where
                 }
             },
             Event::Metric(metric) => {
+                // Store error messages in metadata to avoid high-cardinality tags.
+                // Not `%vector`: a log from `metric_to_log` would then use the Vector namespace.
+                // Skip the annotation if it would overwrite a non-object `%` or `%remap`.
+                let metadata = metric.metadata_mut().value_mut();
+                if metadata.is_object() && metadata.get(path!("remap")).is_none_or(Value::is_object)
+                {
+                    metadata.insert(path!("remap", "dropped"), self.dropped_data(reason, error));
+                }
                 if let Some(metadata_key) = log_schema().metadata_key() {
                     metric.replace_tag(format!("{metadata_key}.dropped.reason"), reason.into());
                     metric.replace_tag(
@@ -729,6 +737,8 @@ mod tests {
     use vrl::{event_path, objectmap, value::kind::Collection};
 
     use super::*;
+    #[cfg(feature = "transforms-metric_to_log")]
+    use crate::transforms::metric_to_log::MetricToLog;
     use crate::{
         config::{ConfigBuilder, build_unit_tests},
         event::{
@@ -1771,6 +1781,106 @@ mod tests {
         );
     }
 
+    fn dropped_metric(metric: Event) -> Event {
+        let edit = remap(RemapConfig {
+            source: Some(".tags.code = string!(.tags.missing)".to_owned()),
+            drop_on_error: true,
+            reroute_dropped: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut edit_state = edit.new_state();
+        transform_one_fallible(&edit, &mut edit_state, metric)
+            .expect_err("the metric should go to the dropped output")
+    }
+
+    #[test]
+    fn dropped_metric_keeps_metadata_that_is_not_an_object() {
+        for metadata in [
+            serde_json::json!({"remap": "keep"}),
+            serde_json::json!("keep"),
+        ] {
+            let metadata = Value::from(metadata);
+            let mut metric = gauge_with_region();
+            *metric.metadata_mut().value_mut() = metadata.clone();
+            let dropped = dropped_metric(metric).into_metric();
+            assert_eq!(dropped.metadata().value(), &metadata);
+            assert_eq!(
+                dropped.tag_value("metadata.dropped.reason").as_deref(),
+                Some("error"),
+                "{metadata}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_metric_describes_its_latest_failure() {
+        let abort = remap(RemapConfig {
+            source: Some("abort".to_owned()),
+            drop_on_abort: true,
+            reroute_dropped: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut abort_state = abort.new_state();
+        let dropped = transform_one_fallible(
+            &abort,
+            &mut abort_state,
+            dropped_metric(gauge_with_region()),
+        )
+        .expect_err("the metric should go to the dropped output")
+        .into_metric();
+        assert_eq!(
+            dropped
+                .metadata()
+                .value()
+                .get(path!("remap", "dropped", "reason")),
+            Some(&Value::from("abort"))
+        );
+        assert_eq!(
+            dropped.tag_value("metadata.dropped.reason").as_deref(),
+            Some("abort")
+        );
+    }
+
+    #[test]
+    fn dropped_metric_error_can_be_read_downstream() {
+        let read = remap(RemapConfig {
+            source: Some(".tags.error = %remap.dropped.message".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut read_state = read.new_state();
+        let output =
+            transform_one(&read, &mut read_state, dropped_metric(gauge_with_region())).unwrap();
+        assert_eq!(
+            output.as_metric().tag_value("error").as_deref(),
+            Some("function call error for \"string\" at (13:35): expected string, got null")
+        );
+    }
+
+    #[cfg(feature = "transforms-metric_to_log")]
+    #[test]
+    fn metric_to_log_preserves_namespace_and_dropped_metadata() {
+        let dropped = dropped_metric(gauge_with_region()).into_metric();
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            let log = MetricToLog::new(
+                None,
+                TimeZone::default(),
+                namespace,
+                MetricTagValues::Single,
+            )
+            .transform_one(dropped.clone())
+            .expect("the metric should convert to a log");
+            assert_eq!(log.namespace(), namespace);
+            assert_eq!(
+                log.get(metadata_path!("remap", "dropped", "reason")),
+                Some(&Value::from("error")),
+                "{namespace:?}"
+            );
+        }
+    }
+
     #[test]
     fn remap_timezone_fallback() {
         let error = Event::from_json_value(
@@ -2013,8 +2123,21 @@ mod tests {
                     MetricValue::Counter { value: 1.0 },
                     // The schema definition is set in the topology, which isn't used in this test. Setting the definition
                     // to the actual value to skip the assertion here
-                    EventMetadata::default()
-                        .with_schema_definition(output.metadata().schema_definition()),
+                    EventMetadata::default_with_value(
+                        serde_json::json!({
+                            "remap": {
+                                "dropped": {
+                                    "reason": "abort",
+                                    "message": "aborted",
+                                    "component_id": "remapper",
+                                    "component_type": "remap",
+                                    "component_kind": "transform",
+                                }
+                            }
+                        })
+                        .into(),
+                    )
+                    .with_schema_definition(output.metadata().schema_definition()),
                 )
                 .with_tags(Some(metric_tags! {
                     "hello" => "goodbye",
@@ -2036,8 +2159,21 @@ mod tests {
                     MetricValue::Counter { value: 1.0 },
                     // The schema definition is set in the topology, which isn't used in this test. Setting the definition
                     // to the actual value to skip the assertion here
-                    EventMetadata::default()
-                        .with_schema_definition(output.metadata().schema_definition()),
+                    EventMetadata::default_with_value(
+                        serde_json::json!({
+                            "remap": {
+                                "dropped": {
+                                    "reason": "error",
+                                    "message": "function call error for \"string\" at (62:82): expected string, got null",
+                                    "component_id": "remapper",
+                                    "component_type": "remap",
+                                    "component_kind": "transform",
+                                }
+                            }
+                        })
+                        .into(),
+                    )
+                    .with_schema_definition(output.metadata().schema_definition()),
                 )
                 .with_tags(Some(metric_tags! {
                     "not_hello" => "oops",
