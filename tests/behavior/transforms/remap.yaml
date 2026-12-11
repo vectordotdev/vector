@@ -1145,7 +1145,7 @@ tests:
       - extract_from: remap_function_event_type
         conditions:
           - type: vrl
-            source: ".env == \"prod\""
+            source: '.env == "prod"'
   - name: remap_function_event_type_metric
     input:
       insert_at: remap_function_event_type
@@ -1159,7 +1159,7 @@ tests:
       - extract_from: remap_function_event_type
         conditions:
           - type: vrl
-            source: ".tags.env == \"prod\""
+            source: '.tags.env == "prod"'
   - name: remap_function_encode_json
     input:
       insert_at: remap_function_encode_json

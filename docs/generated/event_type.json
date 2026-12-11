@@ -2,7 +2,7 @@
   "anchor": "event_type",
   "name": "event_type",
   "category": "Event",
-  "description": "Returns the type of the event: `log`, `metric`, or `trace`.\nReturns `null` when there's no event, such as in `vector vrl`.",
+  "description": "Returns the type of the event: `log`, `metric`, or `trace`.\nIn `vector vrl`, which has no event, it returns `null`.",
   "arguments": [],
   "return": {
     "types": [

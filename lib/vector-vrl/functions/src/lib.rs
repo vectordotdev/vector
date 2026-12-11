@@ -6,7 +6,6 @@
 //! - Vector-specific functions (`vector_vrl::secret_functions`)
 //! - Enrichment table functions (`enrichment::vrl_functions`)
 //! - DNS tap parsing functions (optional, with `dnstap` feature)
-//! - `event_type` (optional, with `vrl-target` feature)
 
 #![deny(warnings)]
 
