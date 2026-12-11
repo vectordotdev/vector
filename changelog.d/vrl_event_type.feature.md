@@ -1,4 +1,3 @@
-Added the `event_type()` VRL function, so that one `remap` transform can make different edits to logs, metrics,
-and traces.
+Added `event_type()` so a VRL program can tell whether its input is a log, metric, or trace.
 
 authors: JinchengCao
