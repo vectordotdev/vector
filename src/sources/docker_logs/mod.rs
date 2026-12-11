@@ -643,7 +643,11 @@ impl DockerLogsSource {
                             match action.as_str() {
                                 "die" | "pause" => {
                                     if let Some(state) = self.containers.get_mut(&id) {
-                                        state.stopped();
+                                        if action == "die" {
+                                            state.exited(event.time_nano);
+                                        } else {
+                                            state.stopped();
+                                        }
                                     }
                                 }
                                 "start" | "unpause" => {
@@ -805,12 +809,10 @@ impl EventStreamBuilder {
             container_id: info.id.as_str(),
         });
 
-        // Create event streamer
-        let mut partial_event_merge_state = None;
-
         let core = Arc::clone(&self.core);
 
         let bytes_received = register(BytesReceived::from(Protocol::HTTP));
+        let mut stream_state = LogStreamState::new(&info);
 
         let mut error = None;
         let events_stream = stream
@@ -820,7 +822,7 @@ impl EventStreamBuilder {
                         message,
                         core.config.partial_event_marker_field.clone(),
                         core.config.auto_partial_merge,
-                        &mut partial_event_merge_state,
+                        &mut stream_state,
                         &bytes_received,
                         self.log_namespace,
                     )),
@@ -953,6 +955,8 @@ struct ContainerState {
     running: bool,
     /// Of running
     generation: u64,
+    /// Docker's exit time, not the time main happened to process the event.
+    last_exit: Option<DateTime<FixedOffset>>,
 }
 
 impl ContainerState {
@@ -962,6 +966,7 @@ impl ContainerState {
             info: None,
             running: true,
             generation: 0,
+            last_exit: None,
         }
     }
 
@@ -972,6 +977,14 @@ impl ContainerState {
 
     const fn stopped(&mut self) {
         self.running = false;
+    }
+
+    fn exited(&mut self, time_nano: Option<i64>) {
+        self.stopped();
+        if let Some(time_nano) = time_nano {
+            let timestamp = DateTime::<Utc>::from_timestamp_nanos(time_nano).fixed_offset();
+            self.last_exit = Some(self.last_exit.map_or(timestamp, |last| last.max(timestamp)));
+        }
     }
 
     const fn is_running(&self) -> bool {
@@ -991,6 +1004,14 @@ impl ContainerState {
 
     fn take_info(&mut self) -> Option<ContainerLogInfo> {
         self.info.take().map(|mut info| {
+            if let (Some(read), Some(exit)) = (info.last_read, self.last_exit) {
+                // Only discard unfinished data both read by the returned task
+                // and known to precede an actual die. Delayed events must not
+                // discard a new run's partial already read by that task.
+                let floor = read.min(exit);
+                info.discard_before =
+                    Some(info.discard_before.map_or(floor, |last| last.max(floor)));
+            }
             // Update info
             info.generation = self.generation;
             info
@@ -1004,11 +1025,36 @@ struct ContainerLogInfo {
     id: ContainerId,
     /// Timestamp of event which created this struct
     created: DateTime<Utc>,
-    /// Timestamp of last log message with it's generation
-    last_log: Option<(DateTime<FixedOffset>, u64)>,
+    /// Last completed message's timestamp and consumed frame count at that timestamp.
+    last_log: Option<(DateTime<FixedOffset>, usize)>,
+    /// Highest frame timestamp read, including unfinished messages to replay.
+    last_read: Option<DateTime<FixedOffset>>,
+    /// Discard older exited-run output, but keep this timestamp for reconstruction.
+    discard_before: Option<DateTime<FixedOffset>>,
     /// generation of `ContainerState` at `event_stream` creation
     generation: u64,
     metadata: ContainerMetadata,
+}
+
+/// Unfinished messages belong to an attachment, not to the parked container.
+struct LogStreamState {
+    last_log: Option<(DateTime<FixedOffset>, usize)>,
+    replay_boundary: Option<DateTime<FixedOffset>>,
+    replay_remaining: usize,
+    replay_partial_until: Option<DateTime<FixedOffset>>,
+    partial_event_merge_state: Option<LogEventMergeState>,
+}
+
+impl LogStreamState {
+    fn new(info: &ContainerLogInfo) -> Self {
+        Self {
+            last_log: info.last_log,
+            replay_boundary: info.last_log.map(|(timestamp, _)| timestamp),
+            replay_remaining: info.last_log.map_or(0, |(_, count)| count),
+            replay_partial_until: info.last_read,
+            partial_event_merge_state: None,
+        }
+    }
 }
 
 impl ContainerLogInfo {
@@ -1019,6 +1065,8 @@ impl ContainerLogInfo {
             id,
             created,
             last_log: None,
+            last_read: None,
+            discard_before: None,
             generation: 0,
             metadata,
         }
@@ -1026,9 +1074,12 @@ impl ContainerLogInfo {
 
     /// Only logs after or equal to this point need to be fetched
     fn log_since(&self) -> i64 {
-        self.last_log
+        let completed = self
+            .last_log
             .as_ref()
-            .map_or_else(|| self.created.timestamp(), |(d, _)| d.timestamp())
+            .map_or_else(|| self.created.timestamp(), |(d, _)| d.timestamp());
+        self.discard_before
+            .map_or(completed, |floor| completed.max(floor.timestamp()))
             - 1
     }
 
@@ -1043,7 +1094,7 @@ impl ContainerLogInfo {
         log_output: LogOutput,
         partial_event_marker_field: Option<String>,
         auto_partial_merge: bool,
-        partial_event_merge_state: &mut Option<LogEventMergeState>,
+        stream_state: &mut LogStreamState,
         bytes_received: &Registered<BytesReceived>,
         log_namespace: LogNamespace,
     ) -> Option<LogEvent> {
@@ -1061,13 +1112,28 @@ impl ContainerLogInfo {
         let timestamp_str = splitter.next()?;
         let timestamp = match DateTime::parse_from_rfc3339(timestamp_str) {
             Ok(timestamp) => {
+                // A read timestamp does not mean every frame at that timestamp
+                // was read. Keep the boundary eligible for an unseen terminator.
+                if self.discard_before.is_some_and(|floor| timestamp < floor) {
+                    return None;
+                }
+                // Skip only frames belonging to messages already completed by
+                // the previous attachment, not an unread equal-timestamp suffix.
+                if let Some(boundary) = stream_state.replay_boundary {
+                    if timestamp < boundary {
+                        return None;
+                    }
+                    if timestamp == boundary && stream_state.replay_remaining > 0 {
+                        stream_state.replay_remaining -= 1;
+                        return None;
+                    }
+                }
                 // Timestamp check. This is included to avoid processing the same log multiple times, which can
                 // occur when a container changes generations, and to avoid processing logs with timestamps before
                 // the created timestamp.
-                match self.last_log.as_ref() {
-                    Some(&(last, generation)) => {
-                        if last < timestamp || (last == timestamp && generation == self.generation)
-                        {
+                match stream_state.last_log.as_ref() {
+                    Some(&(last, _)) => {
+                        if last <= timestamp {
                             // Noop - log received in order.
                         } else {
                             // Docker returns logs in order.
@@ -1097,7 +1163,23 @@ impl ContainerLogInfo {
                     }
                 }
 
-                self.last_log = Some((timestamp, self.generation));
+                // Rebuild an unfinished message only from its own timestamp:
+                // Docker split-line chunks share a timestamp. A replayed prefix
+                // must not be joined to a new run's line after a delayed die.
+                // Do not change normal, non-replayed partial merging.
+                if stream_state.replay_partial_until.is_some_and(|until| {
+                    stream_state
+                        .last_log
+                        .is_some_and(|(last, _)| last <= until && timestamp != last)
+                }) {
+                    stream_state.partial_event_merge_state = None;
+                }
+                let count = stream_state
+                    .last_log
+                    .filter(|(last, _)| *last == timestamp)
+                    .map_or(1, |(_, count)| count + 1);
+                stream_state.last_log = Some((timestamp, count));
+                self.last_read = Some(self.last_read.map_or(timestamp, |last| last.max(timestamp)));
 
                 let log_len = splitter.next().map_or(0, str::len);
                 let remove_len = message.len() - log_len;
@@ -1230,7 +1312,8 @@ impl ContainerLogInfo {
                 // message has to be merged into that existing state.
                 // Otherwise, create a new partial event merge state with the
                 // current message being the initial one.
-                if let Some(partial_event_merge_state) = partial_event_merge_state {
+                if let Some(partial_event_merge_state) = &mut stream_state.partial_event_merge_state
+                {
                     // Depending on the log namespace the actual contents of the log "message" will be
                     // found in either the root of the event ("."), or at the globally configured "message_key".
                     match log_namespace {
@@ -1248,7 +1331,7 @@ impl ContainerLogInfo {
                         }
                     }
                 } else {
-                    *partial_event_merge_state = Some(LogEventMergeState::new(log));
+                    stream_state.partial_event_merge_state = Some(LogEventMergeState::new(log));
                 }
                 return None;
             }
@@ -1257,7 +1340,7 @@ impl ContainerLogInfo {
             // state from before, the current event must be a final event, that
             // would give us a merged event we can return.
             // Otherwise it's just a regular event that we return as-is.
-            match partial_event_merge_state.take() {
+            match stream_state.partial_event_merge_state.take() {
                 // Depending on the log namespace the actual contents of the log "message" will be
                 // found in either the root of the event ("."), or at the globally configured "message_key".
                 Some(partial_event_merge_state) => match log_namespace {
@@ -1294,6 +1377,11 @@ impl ContainerLogInfo {
             log
         };
 
+        // Only completed messages advance the cursor shared with the next
+        // attachment. Unfinished chunks are fetched again and rebuilt locally.
+        self.last_log = stream_state.last_log;
+        self.last_read = None;
+        stream_state.replay_partial_until = None;
         // Partial or not partial - we return the event we got here, because all
         // other cases were handled earlier.
         emit(DockerLogsEventsReceived {
