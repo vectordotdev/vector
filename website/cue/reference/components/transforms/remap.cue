@@ -121,9 +121,8 @@ components: transforms: "remap": {
 				`aggregated_summary` | Read | `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus `.aggregated_summary.count` and `.aggregated_summary.sum`.
 				`sketch` | Read | Summary statistics only: `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`.
 
-				It's important to note that if you try to perform a disallowed action, such as deleting the `type`
-				field using `del(.type)`, Vector doesn't abort the VRL program or throw an error. Instead, it ignores
-				the disallowed action.
+				Vector currently ignores metric edits that it can't apply. This behavior is deprecated. See the
+				[migration guide](/deprecations/#remap-ignored-metric-edits).
 				"""
 		}
 		metric_values: {
