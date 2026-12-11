@@ -51,7 +51,7 @@ impl Function for IsMetric {
         _ctx: &mut FunctionCompileContext,
         _arguments: ArgumentList,
     ) -> Compiled {
-        Ok(IsMetricFn.as_expr())
+        Ok(IsMetricFn.into())
     }
 }
 

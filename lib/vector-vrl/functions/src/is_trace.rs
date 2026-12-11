@@ -51,7 +51,7 @@ impl Function for IsTrace {
         _ctx: &mut FunctionCompileContext,
         _arguments: ArgumentList,
     ) -> Compiled {
-        Ok(IsTraceFn.as_expr())
+        Ok(IsTraceFn.into())
     }
 }
 

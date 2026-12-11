@@ -53,7 +53,7 @@ impl Function for EventType {
         _ctx: &mut FunctionCompileContext,
         _arguments: ArgumentList,
     ) -> Compiled {
-        Ok(EventTypeFn.as_expr())
+        Ok(EventTypeFn.into())
     }
 }
 

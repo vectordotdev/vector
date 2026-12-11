@@ -51,7 +51,7 @@ impl Function for IsLog {
         _ctx: &mut FunctionCompileContext,
         _arguments: ArgumentList,
     ) -> Compiled {
-        Ok(IsLogFn.as_expr())
+        Ok(IsLogFn.into())
     }
 }
 
