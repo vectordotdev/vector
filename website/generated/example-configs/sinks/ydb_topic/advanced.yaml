@@ -1,0 +1,11 @@
+sinks:
+  my_sink_id:
+    type: ydb_topic
+    inputs:
+      - my-source-or-transform-id
+    codec: raw
+    encoding:
+      codec: json
+    endpoint: grpc://localhost:2136/local
+    producer_id: vector-node-1
+    topic: vector/logs
