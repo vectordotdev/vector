@@ -47,11 +47,12 @@ use crate::{
 /// Sketches API.
 struct DatadogMetricsTypePartitioner {
     series_api_version: SeriesApiVersion,
+    aggregate_counts_enabled: bool,
 }
 
 impl Partitioner for DatadogMetricsTypePartitioner {
     type Item = Metric;
-    type Key = (Option<Arc<str>>, DatadogMetricsEndpoint);
+    type Key = (Option<Arc<str>>, DatadogMetricsEndpoint, bool);
     type Error = std::convert::Infallible;
 
     fn partition(
@@ -72,6 +73,8 @@ impl Partitioner for DatadogMetricsTypePartitioner {
         Ok(PartitionDecision::Route((
             item.metadata().datadog_api_key(),
             endpoint,
+            // COUNT finalizer pressure must not split collapsible RATE batches.
+            self.aggregate_counts_enabled && is_count(item),
         )))
     }
 }
@@ -140,6 +143,7 @@ where
         let aggregate_counts_enabled = self.count_aggregation.is_some();
         let partitioner = DatadogMetricsTypePartitioner {
             series_api_version: self.series_api_version,
+            aggregate_counts_enabled,
         };
 
         let metrics = input
@@ -166,7 +170,7 @@ where
             .batched_partitioned(
                 partitioner,
                 series_batch_settings.timeout,
-                move |(_api_key, endpoint)| {
+                move |(_api_key, endpoint, _count)| {
                     let settings = match endpoint {
                         DatadogMetricsEndpoint::Series(_) => series_batch_settings,
                         DatadogMetricsEndpoint::Sketches => sketches_batch_settings,
@@ -182,7 +186,7 @@ where
             // This also sorts metrics by name, which significantly improves HTTP compression.
             .concurrent_map(
                 default_request_builder_concurrency_limit(),
-                move |((api_key, endpoint), metrics)| {
+                move |((api_key, endpoint, _count), metrics)| {
                     // `concurrent_map` spawns this future on a detached task. The closure itself
                     // runs within `run_inner`'s span, so `in_current_span` captures the sink span
                     // here and re-enters it on the spawned task to preserve the sink's automatic
@@ -374,6 +378,7 @@ mod tests {
                 .batched_partitioned(
                     DatadogMetricsTypePartitioner {
                         series_api_version: SeriesApiVersion::V2,
+                        aggregate_counts_enabled,
                     },
                     settings.timeout,
                     move |_| metric_batch_config(settings, aggregate_counts_enabled),
@@ -436,6 +441,7 @@ mod tests {
                 .batched_partitioned(
                     DatadogMetricsTypePartitioner {
                         series_api_version: SeriesApiVersion::V2,
+                        aggregate_counts_enabled: true,
                     },
                     settings.timeout,
                     move |_| metric_batch_config(settings, true),
@@ -448,6 +454,75 @@ mod tests {
             assert!((&mut receiver).now_or_never().is_none());
             batch[0].metadata().update_status(EventStatus::Delivered);
             drop(batch);
+            assert_eq!(receiver.await, BatchStatus::Delivered);
+        }
+    }
+
+    #[tokio::test]
+    async fn count_finalizer_pressure_keeps_matching_rates_in_one_batch() {
+        for aggregate_counts_enabled in [true, false] {
+            let settings = BatcherSettings {
+                timeout: Duration::from_secs(60),
+                size_limit: 5_242_880,
+                item_limit: 100_000,
+            };
+            let (notifier, receiver) = BatchNotifier::new_with_receiver();
+            let mut counts = aggregate_counts(
+                stream::iter(
+                    (0..64).map(|_| create_counter("count", 1.0).with_batch_notifier(&notifier)),
+                ),
+                settings,
+                CountAggregationConfig::default(),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            drop(notifier);
+            let count = counts.pop().unwrap();
+            let timestamp = Utc::now();
+            let rate = create_counter("rate", 3.0)
+                .with_interval_ms(NonZeroU32::new(1_000))
+                .with_timestamp(Some(timestamp));
+            let settings = BatcherSettings {
+                size_limit: count.size_of() + 2 * rate.size_of() + 1,
+                ..settings
+            };
+            let batches = stream::iter([rate.clone(), count, rate])
+                .batched_partitioned(
+                    DatadogMetricsTypePartitioner {
+                        series_api_version: SeriesApiVersion::V2,
+                        aggregate_counts_enabled,
+                    },
+                    settings.timeout,
+                    move |_| metric_batch_config(settings, aggregate_counts_enabled),
+                )
+                .unwrap_infallible()
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(batches.len(), if aggregate_counts_enabled { 2 } else { 1 });
+            let metrics = batches
+                .into_iter()
+                .flat_map(|(_, batch)| {
+                    sort_and_collapse_counters_by_series_and_timestamp(
+                        batch,
+                        aggregate_counts_enabled,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let rates = metrics
+                .iter()
+                .filter(|metric| metric.interval_ms().is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rates.len(),
+                1,
+                "COUNT pressure must not split matching RATEs"
+            );
+            assert_eq!(rates[0].value(), &MetricValue::Counter { value: 6.0 });
+            assert_eq!(metrics.len(), 2);
+            for metric in &metrics {
+                metric.metadata().update_status(EventStatus::Delivered);
+            }
+            drop(metrics);
             assert_eq!(receiver.await, BatchStatus::Delivered);
         }
     }
