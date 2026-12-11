@@ -796,57 +796,73 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
         let mut batch = Vec::new();
         let mut eof = false;
 
-        let mut pending = Vec::new();
+        let mut chunk = Vec::with_capacity(MAX_BATCH_EVENTS);
+        let flush_chunk = |chunk: &mut Vec<Metric>, last_flush: &mut Instant| {
+            if chunk.is_empty() {
+                return;
+            }
+            let mut metrics = self.metrics.write().expect(LOCK_FAILED);
+            let now = Instant::now();
+
+            // If we've exceeded our flush interval, go through all of the metrics we're
+            // currently tracking and remove any which have exceeded the flush interval in
+            // terms of not having been updated within that long of a time.
+            //
+            // A zero flush period means expiration is disabled, so we skip sweeping entirely.
+            if !flush_period.is_zero() && now.saturating_duration_since(*last_flush) > flush_period
+            {
+                *last_flush = now;
+                metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(now));
+            }
+
+            for metric in chunk.drain(..) {
+                self.record_metric(&mut metrics, metric, now);
+            }
+        };
+
         while !eof && next_batch(&mut input, &mut batch, &mut eof).await {
             for array in batch.drain(..) {
                 match array {
-                    EventArray::Metrics(metric_array) => pending.extend(metric_array),
-                    other => pending.extend(
-                        other
-                            .into_events()
-                            .map(vector_lib::event::Event::into_metric),
-                    ),
-                }
-            }
-            if self.config.distributions_as_summaries {
-                for metric in &mut pending {
-                    if matches!(metric.value(), MetricValue::Distribution { .. }) {
-                        let placeholder = Metric::new(
-                            "",
-                            MetricKind::Absolute,
-                            MetricValue::Counter { value: 0.0 },
-                        );
-                        let owned = std::mem::replace(metric, placeholder);
-                        *metric = self.convert_distribution(owned);
+                    EventArray::Metrics(metric_array) => {
+                        for mut metric in metric_array {
+                            if self.config.distributions_as_summaries
+                                && matches!(metric.value(), MetricValue::Distribution { .. })
+                                && metric_identifiers_have_no_line_breaks(
+                                    &metric,
+                                    self.config.default_namespace.as_deref(),
+                                )
+                            {
+                                flush_chunk(&mut chunk, &mut last_flush);
+                                metric = self.convert_distribution(metric);
+                            }
+                            chunk.push(metric);
+                            if chunk.len() >= MAX_BATCH_EVENTS {
+                                flush_chunk(&mut chunk, &mut last_flush);
+                            }
+                        }
+                    }
+                    other => {
+                        for event in other.into_events() {
+                            let mut metric = event.into_metric();
+                            if self.config.distributions_as_summaries
+                                && matches!(metric.value(), MetricValue::Distribution { .. })
+                                && metric_identifiers_have_no_line_breaks(
+                                    &metric,
+                                    self.config.default_namespace.as_deref(),
+                                )
+                            {
+                                flush_chunk(&mut chunk, &mut last_flush);
+                                metric = self.convert_distribution(metric);
+                            }
+                            chunk.push(metric);
+                            if chunk.len() >= MAX_BATCH_EVENTS {
+                                flush_chunk(&mut chunk, &mut last_flush);
+                            }
+                        }
                     }
                 }
             }
-
-            let mut drained = pending.drain(..);
-            loop {
-                let mut chunk = (&mut drained).take(MAX_BATCH_EVENTS).peekable();
-                if chunk.peek().is_none() {
-                    break;
-                }
-                let mut metrics = self.metrics.write().expect(LOCK_FAILED);
-                let now = Instant::now();
-
-                // If we've exceeded our flush interval, go through all of the metrics we're
-                // currently tracking and remove any which have exceeded the flush interval in
-                // terms of not having been updated within that long of a time.
-                //
-                // A zero flush period means expiration is disabled, so we skip sweeping entirely.
-                if !flush_period.is_zero()
-                    && now.saturating_duration_since(last_flush) > flush_period
-                {
-                    last_flush = now;
-                    metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(now));
-                }
-
-                for metric in chunk {
-                    self.record_metric(&mut metrics, metric, now);
-                }
-            }
+            flush_chunk(&mut chunk, &mut last_flush);
         }
 
         // Wait for the server to close its listener before the sink finishes, because a reload
@@ -2149,8 +2165,10 @@ mod tests {
             MetricKind::Incremental,
             MetricValue::Counter { value: 1.0 },
         );
-        tx.send(EventArray::Metrics(vec![stale.clone(), fresh.clone()]))
-            .unwrap();
+        let mut init_array = EventArray::Metrics(vec![stale.clone(), fresh.clone()]);
+        let init_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut init_array));
+        tx.send(init_array).unwrap();
+        assert_eq!(init_rx.await, BatchStatus::Delivered);
 
         time::sleep(std::time::Duration::from_millis(80)).await;
 
