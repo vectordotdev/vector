@@ -10,16 +10,22 @@ use futures_util::{
 use tower::Service;
 use tracing::Instrument;
 use vector_lib::{
+    ByteSizeOf,
     event::{Event, Metric, MetricValue},
     internal_event::emit,
     partition::{PartitionDecision, Partitioner},
     sink::{PreparationError, StreamSink},
-    stream::{BatcherSettings, DriverResponse},
+    stream::{
+        BatcherSettings, DriverResponse,
+        batcher::{config::BatchConfigParts, limiter::SizeLimit},
+    },
 };
 
 use super::{
     config::{DatadogMetricsEndpoint, SeriesApiVersion},
-    count_aggregation::{CountAggregationConfig, aggregate_counts},
+    count_aggregation::{
+        CountAggregationConfig, aggregate_counts, is_count, retained_finalizer_bytes,
+    },
     encoder::encode_interval,
     normalizer::DatadogMetricsNormalizer,
     request_builder::DatadogMetricsRequestBuilder,
@@ -68,6 +74,20 @@ impl Partitioner for DatadogMetricsTypePartitioner {
             endpoint,
         )))
     }
+}
+
+fn metric_batch_config(
+    settings: BatcherSettings,
+    aggregate_counts_enabled: bool,
+) -> BatchConfigParts<SizeLimit<impl Fn(&Metric) -> usize>, Vec<Metric>> {
+    settings.as_item_size_config(move |metric: &Metric| {
+        let finalizer_bytes = if aggregate_counts_enabled && is_count(metric) {
+            retained_finalizer_bytes(metric)
+        } else {
+            0
+        };
+        metric.size_of() + finalizer_bytes
+    })
 }
 
 pub(crate) struct DatadogMetricsSink<S> {
@@ -146,13 +166,12 @@ where
             .batched_partitioned(
                 partitioner,
                 series_batch_settings.timeout,
-                |(_api_key, endpoint)| match endpoint {
-                    DatadogMetricsEndpoint::Series(_) => {
-                        series_batch_settings.as_byte_size_config()
-                    }
-                    DatadogMetricsEndpoint::Sketches => {
-                        sketches_batch_settings.as_byte_size_config()
-                    }
+                move |(_api_key, endpoint)| {
+                    let settings = match endpoint {
+                        DatadogMetricsEndpoint::Series(_) => series_batch_settings,
+                        DatadogMetricsEndpoint::Sketches => sketches_batch_settings,
+                    };
+                    metric_batch_config(settings, aggregate_counts_enabled)
                 },
             )
             .unwrap_infallible()
@@ -305,18 +324,133 @@ mod tests {
     use std::{collections::HashSet, num::NonZeroU32, time::Duration};
 
     use chrono::{DateTime, Utc};
-    use futures_util::{StreamExt as _, stream};
+    use futures_util::{FutureExt as _, StreamExt as _, stream};
     use proptest::prelude::*;
     use vector_lib::metric_tags;
     use vector_lib::{
-        event::{Metric, MetricKind, MetricValue},
+        ByteSizeOf,
+        event::{
+            BatchNotifier, BatchStatus, EventStatus, Metric, MetricKind, MetricValue,
+            metric::MetricSketch,
+        },
+        metrics::AgentDDSketch,
         stream::BatcherSettings,
     };
 
-    use super::sort_and_collapse_counters_by_series_and_timestamp;
+    use super::{
+        DatadogMetricsTypePartitioner, metric_batch_config,
+        sort_and_collapse_counters_by_series_and_timestamp,
+    };
     use crate::sinks::datadog::metrics::count_aggregation::{
         CountAggregationConfig, aggregate_counts,
     };
+    use crate::sinks::{datadog::metrics::config::SeriesApiVersion, util::SinkBuilderExt};
+
+    #[tokio::test(start_paused = true)]
+    async fn request_batching_accounts_for_aggregated_count_finalizers() {
+        for aggregate_counts_enabled in [true, false] {
+            let settings = BatcherSettings {
+                timeout: Duration::from_secs(60),
+                size_limit: 5_242_880,
+                item_limit: 100_000,
+            };
+            let (notifier, mut receiver) = BatchNotifier::new_with_receiver();
+            let input = stream::iter(
+                (0..64).map(|_| create_counter("requests", 1.0).with_batch_notifier(&notifier)),
+            );
+            let mut metrics = aggregate_counts(input, settings, CountAggregationConfig::default())
+                .collect::<Vec<_>>()
+                .await;
+            drop(notifier);
+            assert_eq!(metrics.len(), 1);
+            let metric = metrics.pop().unwrap();
+            assert_eq!(metric.metadata().finalizers().len(), 64);
+            let settings = BatcherSettings {
+                size_limit: metric.size_of() + 1,
+                ..settings
+            };
+            let input = stream::iter([metric]).chain(stream::pending());
+            let mut batches = input
+                .batched_partitioned(
+                    DatadogMetricsTypePartitioner {
+                        series_api_version: SeriesApiVersion::V2,
+                    },
+                    settings.timeout,
+                    move |_| metric_batch_config(settings, aggregate_counts_enabled),
+                )
+                .unwrap_infallible();
+            let before = tokio::time::Instant::now();
+            let immediate = batches.next().now_or_never();
+            let (_, batch) = if aggregate_counts_enabled {
+                immediate
+                    .expect("retained finalizers must flush before the long timeout")
+                    .unwrap()
+            } else {
+                assert!(immediate.is_none());
+                tokio::time::advance(settings.timeout).await;
+                batches.next().await.unwrap()
+            };
+            assert_eq!(
+                tokio::time::Instant::now() - before,
+                if aggregate_counts_enabled {
+                    Duration::ZERO
+                } else {
+                    settings.timeout
+                }
+            );
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].value(), &MetricValue::Counter { value: 64.0 });
+            assert_eq!(batch[0].metadata().finalizers().len(), 64);
+            assert!((&mut receiver).now_or_never().is_none());
+            batch[0].metadata().update_status(EventStatus::Delivered);
+            drop(batch);
+            assert_eq!(receiver.await, BatchStatus::Delivered);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_batching_keeps_other_metrics_legacy_sizing() {
+        let metrics = [
+            create_gauge("gauge", 1.0),
+            create_counter("rate", 1.0).with_interval_ms(NonZeroU32::new(1_000)),
+            Metric::new(
+                "sketch",
+                MetricKind::Incremental,
+                MetricValue::Sketch {
+                    sketch: MetricSketch::AgentDDSketch(AgentDDSketch::with_agent_defaults()),
+                },
+            ),
+        ];
+        for metric in metrics {
+            let (notifier, mut receiver) = BatchNotifier::new_with_receiver();
+            let metric = metric.with_batch_notifier(&notifier);
+            drop(notifier);
+            assert_eq!(metric.metadata().finalizers().len(), 1);
+            let settings = BatcherSettings {
+                timeout: Duration::from_secs(60),
+                size_limit: metric.size_of() + 1,
+                item_limit: 100_000,
+            };
+            let mut batches = stream::iter([metric])
+                .chain(stream::pending())
+                .batched_partitioned(
+                    DatadogMetricsTypePartitioner {
+                        series_api_version: SeriesApiVersion::V2,
+                    },
+                    settings.timeout,
+                    move |_| metric_batch_config(settings, true),
+                )
+                .unwrap_infallible();
+            assert!(batches.next().now_or_never().is_none());
+            tokio::time::advance(settings.timeout).await;
+            let (_, batch) = batches.next().await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert!((&mut receiver).now_or_never().is_none());
+            batch[0].metadata().update_status(EventStatus::Delivered);
+            drop(batch);
+            assert_eq!(receiver.await, BatchStatus::Delivered);
+        }
+    }
 
     fn arb_collapsible_metrics() -> impl Strategy<Value = Vec<Metric>> {
         let ts = Utc::now();
