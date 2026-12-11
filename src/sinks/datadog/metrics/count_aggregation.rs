@@ -229,6 +229,7 @@ fn aggregate_counts_with_clock(
                                 && matches!(metric.value(), MetricValue::Counter { .. }) =>
                         {
                             bucket.push(metric, timestamp);
+                            tokio::task::consume_budget().await;
                         }
                         Some(metric) => yield metric,
                         None if bucket.metrics.is_empty() => break,
@@ -582,6 +583,36 @@ mod tests {
             assert_eq!(output[0].metadata().datadog_metric_unit(), first_unit);
             assert_wire_count_metadata(&output[0], false, "", [0; 3]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conflicting_unit_backlog_yields_before_it_is_drained() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const BACKLOG: usize = 1_024;
+        let processed = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&processed);
+        let input = stream::iter((0..BACKLOG).map(|index| {
+            let mut metric = count(1.0);
+            metric
+                .metadata_mut()
+                .set_datadog_metric_unit(if index == 0 { "byte" } else { "millisecond" });
+            metric
+        }))
+        .inspect(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut limits = limits();
+        limits.item_limit = 2;
+        let mut output = Box::pin(aggregate_counts_at(input, limits, start()));
+
+        assert!(output.next().now_or_never().is_none());
+        let processed = processed.load(Ordering::Relaxed);
+        assert!(processed > 0);
+        assert!(
+            processed < BACKLOG,
+            "one poll processed all {processed} inputs"
+        );
     }
 
     #[tokio::test]
