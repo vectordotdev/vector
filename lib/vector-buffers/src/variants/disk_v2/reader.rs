@@ -625,8 +625,8 @@ where
 
         // Drive record acknowledgement first.
         //
-        // We only do this if we actually consume any acknowledgements, and immediately update the
-        // buffer and ledger to more quickly get those metrics into good shape.  We defer notifying
+        // We immediately update the buffer and ledger to more quickly get those metrics into good
+        // shape.  We defer notifying
         // writers until after, though, in case we also complete any data files, so that we can
         // coalesce the notifications together at the very end of the method.
         let mut had_eligible_records = false;
@@ -638,62 +638,65 @@ where
         let consumed_acks = self.ledger.consume_pending_acks();
         if consumed_acks > 0 {
             self.record_acks.add_acknowledgements(consumed_acks);
+        }
 
-            while let Some(EligibleMarker { len, data, .. }) =
-                self.record_acks.get_next_eligible_marker()
-            {
-                had_eligible_records = true;
+        // A gap marker for a dropped record is eligible without any acknowledgement, so this
+        // runs even when no acknowledgements arrived. Otherwise a gap right behind the last
+        // returned record would hold back the checkpoint until a later acknowledgement.
+        while let Some(EligibleMarker { len, data, .. }) =
+            self.record_acks.get_next_eligible_marker()
+        {
+            had_eligible_records = true;
 
-                match len {
-                    // Any marker with an assumed length implies a gap marker, which gets added
-                    // automatically and represents a portion of the record ID range that was
-                    // expected but missing. This is a long way of saying: we're missing records.
-                    //
-                    // We tally this up so that we can emit a single log event/set of metrics, as
-                    // there may be many gap markers and emitting for each of them could be very noisy.
-                    EligibleMarkerLength::Assumed(count) => {
-                        events_skipped = events_skipped
-                            .checked_add(count)
-                            .expect("skipping more than 2^64 events at a time is obviously a bug");
-                    }
-                    // We got a valid marker representing a known number of events.
-                    EligibleMarkerLength::Known(len) => {
-                        // We specifically pass the size of the record, in bytes, as the marker data.
-                        let record_bytes = data.expect("record bytes should always be known");
+            match len {
+                // Any marker with an assumed length implies a gap marker, which gets added
+                // automatically and represents a portion of the record ID range that was
+                // expected but missing. This is a long way of saying: we're missing records.
+                //
+                // We tally this up so that we can emit a single log event/set of metrics, as
+                // there may be many gap markers and emitting for each of them could be very noisy.
+                EligibleMarkerLength::Assumed(count) => {
+                    events_skipped = events_skipped
+                        .checked_add(count)
+                        .expect("skipping more than 2^64 events at a time is obviously a bug");
+                }
+                // We got a valid marker representing a known number of events.
+                EligibleMarkerLength::Known(len) => {
+                    // We specifically pass the size of the record, in bytes, as the marker data.
+                    let record_bytes = data.expect("record bytes should always be known");
 
-                        records_acknowledged = records_acknowledged.checked_add(1).expect(
-                            "acknowledging more than 2^64 records at a time is obviously a bug",
-                        );
-                        events_acknowledged = events_acknowledged.checked_add(len).expect(
-                            "acknowledging more than 2^64 events at a time is obviously a bug",
-                        );
-                        bytes_acknowledged = bytes_acknowledged.checked_add(record_bytes).expect(
-                            "acknowledging more than 2^64 bytes at a time is obviously a bug",
-                        );
-                    }
+                    records_acknowledged = records_acknowledged.checked_add(1).expect(
+                        "acknowledging more than 2^64 records at a time is obviously a bug",
+                    );
+                    events_acknowledged = events_acknowledged
+                        .checked_add(len)
+                        .expect("acknowledging more than 2^64 events at a time is obviously a bug");
+                    bytes_acknowledged = bytes_acknowledged
+                        .checked_add(record_bytes)
+                        .expect("acknowledging more than 2^64 bytes at a time is obviously a bug");
                 }
             }
+        }
 
-            // We successfully processed at least one record, so update our buffer and ledger accounting.
-            if had_eligible_records {
-                self.ledger
-                    .track_reads(events_acknowledged, bytes_acknowledged);
+        // We successfully processed at least one record, so update our buffer and ledger accounting.
+        if had_eligible_records {
+            self.ledger
+                .track_reads(events_acknowledged, bytes_acknowledged);
 
-                // We need to account for skipped events, too, so that our "last reader record ID"
-                // value stays correct as we process these gap markers.
-                let last_increment_amount = events_acknowledged + events_skipped;
-                self.ledger
-                    .state()
-                    .increment_last_reader_record_id(last_increment_amount);
+            // We need to account for skipped events, too, so that our "last reader record ID"
+            // value stays correct as we process these gap markers.
+            let last_increment_amount = events_acknowledged + events_skipped;
+            self.ledger
+                .state()
+                .increment_last_reader_record_id(last_increment_amount);
 
-                self.data_file_acks
-                    .add_acknowledgements(records_acknowledged);
-            }
+            self.data_file_acks
+                .add_acknowledgements(records_acknowledged);
+        }
 
-            // If any events were skipped, do our logging/metrics for that.
-            if events_skipped > 0 {
-                self.ledger.track_dropped_events(events_skipped);
-            }
+        // If any events were skipped, do our logging/metrics for that.
+        if events_skipped > 0 {
+            self.ledger.track_dropped_events(events_skipped);
         }
 
         // If we processed any eligible records, we may now also have eligible data files.
@@ -1299,9 +1302,41 @@ where
             ));
         }
 
+        self.persist_checkpoint_when(|ledger| ledger.get_total_buffer_size() == 0)
+            .await
+    }
+
+    /// Waits for acknowledgements of the records already read and persists the reader checkpoint.
+    ///
+    /// Unlike [`Self::finish`], this does not require EOF, so a consumer that stops reading early
+    /// can persist its progress before the buffer is dropped. Acknowledgements only advance the
+    /// checkpoint while the reader is polled, so dropping it right after its last read would
+    /// replay records acknowledged since then.
+    ///
+    /// `unreturned_events` counts events at the end of the records already read that never reached
+    /// a consumer. Their acknowledgements are not awaited, and they are replayed when the buffer
+    /// is reopened as long as they are dropped after this reader. Do not read after closing.
+    /// Cancellation is safe; acknowledgements applied before cancellation remain applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if checkpoint persistence fails.
+    pub async fn close(&mut self, unreturned_events: u64) -> io::Result<()> {
+        let last_returned_record_id = self.last_reader_record_id.saturating_sub(unreturned_events);
+        self.persist_checkpoint_when(|ledger| {
+            ledger.state().get_last_reader_record_id() >= last_returned_record_id
+        })
+        .await
+    }
+
+    /// Applies acknowledgements as they arrive until `done` holds, then persists the checkpoint.
+    async fn persist_checkpoint_when(
+        &mut self,
+        done: impl Fn(&Ledger<FS>) -> bool,
+    ) -> io::Result<()> {
         loop {
             self.handle_pending_acknowledgements(true)?;
-            if self.ledger.get_total_buffer_size() == 0 {
+            if done(&self.ledger) {
                 return self.ledger.flush_reader_file_checkpoint();
             }
             self.ledger.wait_for_writer().await;

@@ -1,21 +1,23 @@
 use std::{
     cell::RefCell,
     convert::Infallible,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     path::Path,
+    pin::pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use futures::{StreamExt as _, stream::BoxStream};
+use futures::{Stream, StreamExt as _, stream::BoxStream};
+use tempfile::TempDir;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     time::timeout,
 };
 use tokio_test::{assert_pending, task::spawn};
 use vector_lib::{
-    buffers::{BufferConfig, BufferType, WhenFull},
+    buffers::{BufferConfig, BufferType, MemoryBufferSize, WhenFull},
     config::{AcknowledgementsConfig, Input},
     configurable::configurable_component,
     event::{Event, LogEvent},
@@ -27,19 +29,19 @@ use vector_lib::{
     stream::{BatcherSettings, PartitionedBatcher},
 };
 
-use super::into_message;
+use super::{into_message, into_message_stream};
 use crate::{
     SourceSender,
-    config::{Config, SinkConfig, SinkContext, SinkOuter, ValidatedSink},
+    config::{Config, ConfigBuilder, SinkConfig, SinkContext, SinkOuter, ValidatedSink},
     sinks::Healthcheck,
     test_util::{
         mock::{
-            basic_sink, basic_source,
+            basic_sink, basic_sink_failing_healthcheck, basic_source,
             transforms::{NoopTransformConfig, TransformType},
         },
         start_topology,
     },
-    topology::RunningTopology,
+    topology::{ReloadError, RunningTopology},
 };
 
 /// Sink that batches events or holds their finalizers for shutdown tests.
@@ -95,6 +97,11 @@ enum ShutdownSink {
         finalizers: mpsc::UnboundedSender<EventFinalizers>,
         eof: oneshot::Sender<()>,
     },
+    /// Reads one event per permit and forwards it, unacknowledged, to the test.
+    Permits {
+        permits: Arc<Semaphore>,
+        output: mpsc::UnboundedSender<Event>,
+    },
 }
 
 struct TestPartitioner;
@@ -149,6 +156,15 @@ impl StreamSink<Event> for ShutdownSink {
                 }
                 eof.send(()).unwrap();
             }
+            Self::Permits { permits, output } => {
+                while let Ok(permit) = permits.acquire().await {
+                    permit.forget();
+                    let Some(event) = input.next().await else {
+                        break;
+                    };
+                    output.send(event).unwrap();
+                }
+            }
         }
         Ok(())
     }
@@ -166,18 +182,25 @@ async fn start_disk_topology(dir: &Path, sink: ShutdownSink) -> (SourceSender, R
     (input, topology)
 }
 
+const DISK_STAGE: BufferType = BufferType::DiskV2 {
+    max_size: NonZeroU64::new(268_435_488).unwrap(),
+    when_full: WhenFull::Block,
+};
+
 fn disk_buffered_sink(input: &str, sink: ShutdownSink) -> SinkOuter<String> {
-    let mut sink = SinkOuter::new(
-        vec![String::from(input)],
-        ShutdownSinkConfig {
-            sink: Arc::new(Mutex::new(Some(sink))),
-        },
-    );
-    sink.buffer = BufferConfig::Single(BufferType::DiskV2 {
-        max_size: NonZeroU64::new(268_435_488).unwrap(),
-        when_full: WhenFull::Block,
-    });
-    sink
+    let sink = Arc::new(Mutex::new(Some(sink)));
+    buffered_sink(input, sink, BufferConfig::Single(DISK_STAGE))
+}
+
+/// Returns a sink built from `sink`, which building it takes.
+fn buffered_sink(
+    input: &str,
+    sink: Arc<Mutex<Option<ShutdownSink>>>,
+    buffer: BufferConfig,
+) -> SinkOuter<String> {
+    let mut out = SinkOuter::new(vec![String::from(input)], ShutdownSinkConfig { sink });
+    out.buffer = buffer;
+    out
 }
 
 #[tokio::test]
@@ -450,4 +473,334 @@ async fn assert_removed_sink_behind_idle_transform_ends(transform: NoopTransform
         .unwrap();
     timeout(Duration::from_secs(5), eof).await.unwrap().unwrap();
     topology.stop().await;
+}
+
+#[tokio::test]
+async fn topology_readds_disk_buffer_sink_after_stopping_drain() {
+    assert_readded_disk_buffer_sink_resumes(None, true).await;
+}
+
+#[tokio::test]
+async fn topology_readds_disk_buffer_sink_after_aborting_drain() {
+    assert_readded_disk_buffer_sink_resumes(None, false).await;
+}
+
+#[tokio::test]
+async fn topology_readds_disk_buffer_sink_behind_idle_function_transform_after_stopping_drain() {
+    assert_readded_disk_buffer_sink_resumes(Some(TransformType::Function.into()), true).await;
+}
+
+#[tokio::test]
+async fn topology_readds_disk_buffer_sink_behind_idle_function_transform_after_aborting_drain() {
+    assert_readded_disk_buffer_sink_resumes(Some(TransformType::Function.into()), false).await;
+}
+
+#[tokio::test]
+async fn topology_readds_disk_buffer_sink_behind_idle_task_transform_after_stopping_drain() {
+    assert_readded_disk_buffer_sink_resumes(Some(TransformType::Task.into()), true).await;
+}
+
+#[tokio::test]
+async fn topology_readds_disk_buffer_sink_behind_idle_task_transform_after_aborting_drain() {
+    assert_readded_disk_buffer_sink_resumes(Some(TransformType::Task.into()), false).await;
+}
+
+const BARRIER: &str = "barrier";
+
+/// Sends `messages` followed by [`BARRIER`], and waits until another sink of the same upstream
+/// receives the barrier.
+///
+/// The fanout sends each event only after every sink accepted the previous one, so by then all of
+/// `messages` have reached every sink's buffer.
+async fn send_before_barrier(
+    input: &mut SourceSender,
+    messages: &[String],
+    other_sink_messages: impl Stream<Item = String>,
+) {
+    for message in messages.iter().map(String::as_str).chain([BARRIER]) {
+        input
+            .send_event(Event::Log(LogEvent::from(message)))
+            .await
+            .unwrap();
+    }
+    let mut other_sink_messages = pin!(other_sink_messages);
+    timeout(Duration::from_secs(5), async {
+        while other_sink_messages.next().await.unwrap() != BARRIER {}
+    })
+    .await
+    .unwrap();
+}
+
+const OLD_READS: usize = 2;
+
+/// A topology whose sink `out` was removed while its old instance was still draining the buffer.
+///
+/// The sink reads from the source directly, or from a transform, which receives no events after
+/// the sink is removed. The old instance read [`OLD_READS`] events, which it holds in `in_flight`
+/// unacknowledged, and then waits for permission to read more.
+struct RemovedDrainingSink {
+    topology: RunningTopology,
+    without_out: ConfigBuilder,
+    upstream: &'static str,
+    buffer: BufferConfig,
+    messages: Vec<String>,
+    old_permits: Arc<Semaphore>,
+    old_events: mpsc::UnboundedReceiver<Event>,
+    in_flight: Vec<Event>,
+    // Building `out` from its original configuration takes the sink from here.
+    old_config_sink: Arc<Mutex<Option<ShutdownSink>>>,
+    // These keep the source open and the buffer directory present.
+    _input: SourceSender,
+    _dir: TempDir,
+}
+
+impl RemovedDrainingSink {
+    async fn start(transform: Option<NoopTransformConfig>, buffer: BufferConfig) -> Self {
+        let mut test = Self::start_with_out(transform, buffer).await;
+        test.topology
+            .reload_config_and_respawn(
+                test.without_out.clone().build().unwrap(),
+                ExtraContext::default(),
+            )
+            .await
+            .unwrap();
+        test
+    }
+
+    /// Starts the topology before `out` is removed, once its instance has read [`OLD_READS`]
+    /// events.
+    async fn start_with_out(transform: Option<NoopTransformConfig>, buffer: BufferConfig) -> Self {
+        crate::test_util::trace_init();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut input, source) = basic_source();
+        let (kept_events, kept_sink) = basic_sink(16);
+        let mut without_out = Config::builder();
+        without_out.set_data_dir(dir.path());
+        without_out.graceful_shutdown_duration = Some(Duration::from_secs(1));
+        without_out.add_source("in", source);
+        let upstream = match transform {
+            Some(transform) => {
+                without_out.add_transform("transform", &["in"], transform);
+                "transform"
+            }
+            None => "in",
+        };
+        without_out.add_sink("kept", &[upstream], kept_sink);
+
+        let old_permits = Arc::new(Semaphore::new(OLD_READS));
+        let (old_output, mut old_events) = mpsc::unbounded_channel();
+        let old_config_sink = Arc::new(Mutex::new(Some(ShutdownSink::Permits {
+            permits: Arc::clone(&old_permits),
+            output: old_output,
+        })));
+        let old_config = with_out(
+            &without_out,
+            upstream,
+            &buffer,
+            Arc::clone(&old_config_sink),
+        );
+        let (topology, _) = start_topology(old_config, false).await;
+        let messages = (0..5).map(|n| format!("event{n}")).collect::<Vec<_>>();
+        send_before_barrier(
+            &mut input,
+            &messages,
+            kept_events.flat_map(into_message_stream),
+        )
+        .await;
+        let mut in_flight = Vec::new();
+        for _ in 0..OLD_READS {
+            in_flight.push(
+                timeout(Duration::from_secs(5), old_events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+
+        Self {
+            topology,
+            without_out,
+            upstream,
+            buffer,
+            messages,
+            old_permits,
+            old_events,
+            in_flight,
+            old_config_sink,
+            _input: input,
+            _dir: dir,
+        }
+    }
+
+    /// Returns the configuration that adds `out` back, with `sink` as its new instance.
+    fn readd(&self, sink: ShutdownSink) -> Config {
+        let sink = Arc::new(Mutex::new(Some(sink)));
+        with_out(&self.without_out, self.upstream, &self.buffer, sink)
+    }
+}
+
+fn with_out(
+    without_out: &ConfigBuilder,
+    upstream: &str,
+    buffer: &BufferConfig,
+    sink: Arc<Mutex<Option<ShutdownSink>>>,
+) -> Config {
+    let mut config = without_out.clone();
+    config.add_sink_outer("out", buffered_sink(upstream, sink, buffer.clone()));
+    config.build().unwrap()
+}
+
+fn unlimited_permits_sink() -> (ShutdownSink, mpsc::UnboundedReceiver<Event>) {
+    let (output, events) = mpsc::unbounded_channel();
+    let sink = ShutdownSink::Permits {
+        permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+        output,
+    };
+    (sink, events)
+}
+
+#[tokio::test]
+async fn topology_keeps_draining_removed_sink_with_memory_stage_when_readded() {
+    let buffer = BufferConfig::Chained(vec![
+        BufferType::Memory {
+            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
+            when_full: WhenFull::Overflow,
+        },
+        DISK_STAGE,
+    ]);
+    let mut test = Box::pin(RemovedDrainingSink::start(None, buffer)).await;
+    let (new_sink, _new_events) = unlimited_permits_sink();
+
+    // The old instance still holds the buffer, so building the new one fails once the reload's
+    // wait for the buffer's lock to be released runs out.
+    let reload = test
+        .topology
+        .reload_config_and_respawn(test.readd(new_sink), ExtraContext::default());
+    assert!(matches!(
+        timeout(Duration::from_secs(15), reload).await.unwrap(),
+        Err(ReloadError::TopologyBuildFailed)
+    ));
+
+    // The reload did not stop the old instance, so it keeps draining the buffer.
+    test.old_permits.add_permits(1);
+    let event = timeout(Duration::from_secs(5), test.old_events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(test.messages.contains(&into_message(event)));
+    drop(test.in_flight);
+    assert!(
+        timeout(Duration::from_secs(5), test.topology.stop())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn topology_rollback_restores_removed_draining_disk_buffer_sink() {
+    let mut test = Box::pin(RemovedDrainingSink::start_with_out(
+        None,
+        BufferConfig::Single(DISK_STAGE),
+    ))
+    .await;
+
+    // The reload removes `out` while it drains, then rolls back because a new sink is unhealthy.
+    let mut failing = test.without_out.clone();
+    failing.add_sink(
+        "unhealthy",
+        &[test.upstream],
+        basic_sink_failing_healthcheck(1).1,
+    );
+    let mut failing = failing.build().unwrap();
+    failing.healthchecks.require_healthy = true;
+    let (restored_sink, mut restored_events) = unlimited_permits_sink();
+    *test.old_config_sink.lock().unwrap() = Some(restored_sink);
+    let restored_messages = tokio::spawn(async move {
+        let mut messages = Vec::new();
+        while let Some(event) = restored_events.recv().await {
+            messages.push(into_message(event));
+        }
+        messages
+    });
+    let reload = test
+        .topology
+        .reload_config_and_respawn(failing, ExtraContext::default());
+    assert!(matches!(
+        timeout(Duration::from_secs(5), reload).await.unwrap(),
+        Err(ReloadError::TopologyBuildFailed)
+    ));
+
+    drop(test.in_flight);
+    assert!(
+        timeout(Duration::from_secs(5), test.topology.stop())
+            .await
+            .unwrap()
+    );
+    // The restored instance reads the whole buffer again, including the events still in flight.
+    let mut received = restored_messages.await.unwrap();
+    // The barrier reaches the disk buffer only if the fanout sent it before the sink was removed.
+    if received.last().map(String::as_str) == Some(BARRIER) {
+        received.pop();
+    }
+    assert_eq!(received, test.messages);
+}
+
+/// Re-adds a removed disk-buffered sink while its old instance is still draining the buffer.
+///
+/// If `release_old_sink`, the old instance's events are acknowledged after its last read, and it
+/// is allowed one more read, which ends its input. Otherwise it holds them and never reads again,
+/// so it is aborted.
+async fn assert_readded_disk_buffer_sink_resumes(
+    transform: Option<NoopTransformConfig>,
+    release_old_sink: bool,
+) {
+    let mut test = Box::pin(RemovedDrainingSink::start(
+        transform,
+        BufferConfig::Single(DISK_STAGE),
+    ))
+    .await;
+    if release_old_sink {
+        for mut event in test.in_flight.drain(..) {
+            event
+                .take_finalizers()
+                .update_status(EventStatus::Delivered);
+        }
+    }
+
+    let (new_sink, mut new_events) = unlimited_permits_sink();
+    let new_config = test.readd(new_sink);
+    let new_messages = tokio::spawn(async move {
+        let mut messages = Vec::new();
+        while let Some(event) = new_events.recv().await {
+            messages.push(into_message(event));
+        }
+        messages
+    });
+    let mut reload = spawn(
+        test.topology
+            .reload_config_and_respawn(new_config, ExtraContext::default()),
+    );
+    assert_pending!(reload.poll());
+    if release_old_sink {
+        test.old_permits.add_permits(1);
+    }
+    timeout(Duration::from_secs(5), reload)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Only the events still in flight at the old instance are delivered again.
+    let first_redelivered = if release_old_sink { OLD_READS } else { 0 };
+    drop(test.in_flight);
+    assert!(
+        timeout(Duration::from_secs(5), test.topology.stop())
+            .await
+            .unwrap()
+    );
+    let mut received = new_messages.await.unwrap();
+    // The barrier reaches the disk buffer only if the fanout sent it before the sink was removed.
+    if received.last().map(String::as_str) == Some(BARRIER) {
+        received.pop();
+    }
+    assert_eq!(received, test.messages[first_redelivered..]);
 }

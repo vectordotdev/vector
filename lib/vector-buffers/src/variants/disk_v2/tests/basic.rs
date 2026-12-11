@@ -8,13 +8,16 @@ use vector_common::finalization::Finalizable;
 
 use super::{
     create_buffer_v2_with_max_data_file_size, create_default_buffer_v2,
-    create_default_buffer_v2_with_usage, read_next, read_next_some,
+    create_default_buffer_v2_with_usage, read_next, read_next_some, reopen_and_drain,
 };
 use crate::{
     EventCount, assert_buffer_is_empty,
     buffer_usage_data::BufferUsageHandle,
     test::{MultiEventRecord, SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
-    variants::disk_v2::{BufferWriter, DiskBufferConfigBuilder, Ledger, writer::RecordWriter},
+    variants::disk_v2::{
+        BufferWriter, DiskBufferConfigBuilder, Ledger, wait_for_disk_buffer_lock_release,
+        writer::RecordWriter,
+    },
 };
 
 #[tokio::test]
@@ -40,6 +43,30 @@ async fn dropping_buffer_releases_lock_without_yielding() {
         }
     })
     .await;
+}
+
+/// Waits for the lock of an open buffer, which is dropped first when `release` is set.
+async fn assert_lock_release_wait(release: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let buffer = create_default_buffer_v2::<_, SizedRecord>(dir.path()).await;
+    let mut wait = spawn(wait_for_disk_buffer_lock_release(
+        dir.path(),
+        Duration::from_millis(200),
+    ));
+    assert_pending!(wait.poll());
+    let held = (!release).then_some(buffer);
+    assert_eq!(wait.await, release);
+    drop(held);
+}
+
+#[tokio::test]
+async fn wait_for_lock_release_returns_once_buffer_is_dropped() {
+    assert_lock_release_wait(true).await;
+}
+
+#[tokio::test]
+async fn wait_for_lock_release_gives_up_while_buffer_is_open() {
+    assert_lock_release_wait(false).await;
 }
 
 #[tokio::test]
@@ -173,31 +200,51 @@ async fn reader_replays_unfinished_records_after_eof() {
             drop(records);
         }
         drop(writer);
-        // The finalizer task owns the ledger until its queued notifications have drained.
-        timeout(Duration::from_secs(1), async {
-            while Arc::strong_count(&ledger) != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        drop(ledger);
-
-        let (mut writer, mut reader, _) =
-            create_default_buffer_v2::<_, SizedRecord>(dir.path()).await;
-        writer.close();
-        let mut replayed = Vec::new();
-        while let Some(mut record) = read_next(&mut reader).await {
-            acknowledge(record.take_finalizers()).await;
-            replayed.push(record);
-        }
-        reader.finish().await.unwrap();
         let expected = if complete {
             vec![]
         } else {
             sizes.into_iter().map(SizedRecord::new).collect()
         };
-        assert_eq!(replayed, expected);
+        assert_eq!(reopen_and_drain(dir.path(), ledger).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn reader_close_persists_acknowledgements_received_after_last_read() {
+    for hold_last in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, mut reader, ledger) = create_default_buffer_v2(dir.path()).await;
+        let mut records = Vec::new();
+        for size in [128, 129, 130] {
+            writer.write_record(SizedRecord::new(size)).await.unwrap();
+            writer.flush().await.unwrap();
+            records.push(read_next_some(&mut reader).await);
+        }
+        let (held, unreturned_events) = if hold_last {
+            (records.pop(), 1)
+        } else {
+            (None, 0)
+        };
+
+        // Closing waits for the returned records, which are acknowledged only after it starts.
+        let mut close = spawn(reader.close(unreturned_events));
+        assert_pending!(close.poll());
+        for record in records {
+            acknowledge(record).await;
+        }
+        timeout(Duration::from_secs(1), close)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(reader);
+        drop(held);
+        drop(writer);
+        let expected = if hold_last {
+            vec![SizedRecord::new(130)]
+        } else {
+            vec![]
+        };
+        assert_eq!(reopen_and_drain(dir.path(), ledger).await, expected);
     }
 }
 
