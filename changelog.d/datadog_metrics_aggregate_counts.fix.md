@@ -6,6 +6,8 @@ metric types retain their existing behavior.
 Merged COUNTs retain the first contribution's `source_type_name` and origin attribution.
 If any contribution requests no indexing, the combined COUNT requests no indexing.
 
+Use aggregation only at final Datadog egress.
+
 Keep COUNTs and RATEs with different encoded intervals separate during counter collapse,
 including when `aggregate_counts` is disabled.
 

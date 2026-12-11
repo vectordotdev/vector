@@ -16,6 +16,9 @@ generated: components: sinks: datadog_metrics: configuration: {
 		description: """
 			Aggregate interval-less counters into processing-time seconds before request batching.
 
+			Enable only on the final sink exporting to Datadog intake, after forwarding and
+			identity-changing processing. Leave disabled on intermediary Vector forwarding sinks.
+
 			Disabled by default. When enabled, API COUNT timestamps represent receipt at the sink,
 			not source event time: late or buffered increments join the current open second. Values
 			with an interval (API RATE), gauges, and sketches keep their existing behavior.
