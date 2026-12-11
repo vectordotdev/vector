@@ -104,28 +104,30 @@ links to its section of the
 expected = apply(gaps, apply(target_rules, input))
 ```
 
-For example, a span with `targetTPS: 10` and `http.status_code` in both `meta` and
-`metrics`:
+For example, take a span with `targetTPS: 10` and `http.status_code` in both `meta` and
+`metrics`, a target rule that keeps only the `metrics` value, and a gap where the relay
+still zeroes TPS:
 
 | Step | `targetTPS` | `meta["http.status_code"]` |
 | --- | --- | --- |
 | Input | 10 | `"200"` |
-| After target rule `meta-metrics-collision` | 10 | removed |
-| After gaps `tps-zeroed` and `collision-meta-kept` (expected today) | 0 | `"200"` |
+| After the target rule | 10 | removed |
+| After the gap (expected today) | 0 | removed |
+
+Once a PR fixes that gap, deleting it makes the last row match the target row.
 
 Each run prints a status for every rule in the test log and `summary.md`. Target rules
 are Applied, since the comparison itself checks them. Gaps are Observed while the output
 still shows them and Stale once it doesn't. Rules no input record triggers are Not
-exercised, for example `rareSamplerEnabled` and tracer `hostname`, which native tracers
-here never set.
+exercised, for example rules for fields the native tracers here never set.
 
 ### When the run fails
 
-- ``Known gap `<id>` ... is no longer observed``: your PR fixed that gap. Differing
-  records are also reported until you:
-  1. delete the gap from `RULES`;
-  2. update `relayed_record` in the same file, the unit tests' hand-written copy of
-     today's output.
+- ``Known gap `<id>` ... is no longer observed``: your PR fixed that gap. Delete its
+  entry from `RULES`. Differing records are also reported until you do. That's the whole
+  change: each rule's hand-written `check` lives in its entry, and no other test code
+  depends on a specific gap. If anything else in the test has to change, that's a test
+  bug for a separate PR.
 - `<n> differing span identities` with no stale gap: check the printed diffs against the
   RFC.
   - A new loss is a regression: fix it, or add a gap with a justification.
