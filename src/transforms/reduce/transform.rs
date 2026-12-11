@@ -372,8 +372,14 @@ const MAX_BATCH_DELAY: Duration = Duration::from_millis(5);
 
 /// Below this `expire_after_ms` or `end_every_period_ms`, the router sends the ready events right
 /// away instead of batching them: waiting up to `MAX_BATCH_DELAY` in a partial batch could split a
-/// group whose events arrive just within the window.
-const MIN_BATCHED_WINDOW: Duration = Duration::from_millis(100);
+/// group whose events arrive just within the window. For example, with a 5 ms `MAX_BATCH_DELAY`
+/// and `expire_after_ms: 5`, a group's first event can reach its shard at once in a full batch,
+/// and its next event, 4 ms later, wait 5 ms in a partial batch: the shard sees them 9 ms apart
+/// and expires the group in between.
+///
+/// It is 20 × `MAX_BATCH_DELAY`, so that in any batched window the wait in a partial batch is at
+/// most 5% of the window.
+const MIN_BATCHED_WINDOW: Duration = MAX_BATCH_DELAY.saturating_mul(20);
 
 #[derive(Debug)]
 pub struct ShardedReduce {
@@ -455,7 +461,6 @@ async fn run_shard(
     }
 }
 
-/// Sends each shard its events in batches that fill across input arrays.
 async fn route_batched(
     partitioner: ShardPartitioner,
     shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
@@ -477,7 +482,6 @@ async fn route_batched(
     }
 }
 
-/// Sends the ready events as soon as the input pauses, split by shard, without waiting for more.
 async fn route_unbatched(
     partitioner: ShardPartitioner,
     shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
