@@ -16,7 +16,7 @@ use crate::{
     event::Event,
     sinks::{
         prelude::*,
-        util::encoding::{Encoder as SinkEncoder, emit_dropped, write_all},
+        util::encoding::{Encoder as SinkEncoder, write_all},
     },
 };
 
@@ -75,17 +75,15 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             byte_size.add_event(&event, event.estimated_json_encoded_size_of());
             event
         });
-        if self.group_native_otlp_logs {
-            encoder.encode_batch_into(events, &mut body)
-        } else {
-            events.try_for_each(|event| encoder.encode_into(event, &mut body))
-        }
-        .map_err(|_| {
-            // The codec counts the failed event. Count the other inputs in the
-            // abandoned batch, including those already encoded.
-            emit_dropped(n_events.saturating_sub(1));
-            io::Error::other("unable to encode event")
-        })?;
+        encoder
+            .encode_batch_with(n_events, |encoder| {
+                if self.group_native_otlp_logs {
+                    encoder.encode_batch_into(events, &mut body)
+                } else {
+                    events.try_for_each(|event| encoder.encode_into(event, &mut body))
+                }
+            })
+            .map_err(|_| io::Error::other("unable to encode event"))?;
 
         match (self.encoder.serializer(), self.encoder.framer()) {
             (Json(_), NewlineDelimited(_)) if !body.is_empty() => {

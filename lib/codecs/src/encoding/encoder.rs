@@ -1,6 +1,6 @@
 use bytes::{Bytes, BytesMut};
 use tokio_util::codec::Encoder as _;
-use vector_common::internal_event::emit;
+use vector_common::internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit};
 use vector_core::event::Event;
 
 #[cfg(feature = "arrow")]
@@ -231,6 +231,41 @@ impl Encoder<Framer> {
     #[must_use]
     pub const fn new(framer: Framer, serializer: Serializer) -> Self {
         Self { framer, serializer }
+    }
+
+    /// Run a sink's batch encoding operation and account for any discarded inputs.
+    ///
+    /// OTLP conversion can discard spans before a later encode error. Report
+    /// those span drops on success, or count the abandoned inputs on failure.
+    /// The codec already reports one discard for the encode error itself.
+    ///
+    /// # Errors
+    /// Propagates serialization or framing errors from `encode`.
+    pub fn encode_batch_with<T>(
+        &mut self,
+        event_count: usize,
+        encode: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
+        if let Serializer::Otlp(serializer) = &mut self.serializer {
+            serializer.defer_span_discards();
+        }
+
+        let result = encode(self);
+
+        #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
+        if let Serializer::Otlp(serializer) = &mut self.serializer {
+            serializer.finish_span_discards(result.is_ok());
+        }
+
+        let count = event_count.saturating_sub(1);
+        if result.is_err() && count > 0 {
+            emit(ComponentEventsDropped::<UNINTENTIONAL> {
+                count,
+                reason: "Failed to encode events in batch.",
+            });
+        }
+        result
     }
 
     /// Encode all events into one payload. Unframed OTLP encoding groups adjacent native logs.

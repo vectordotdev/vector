@@ -1,4 +1,3 @@
-use crate::encoding::ProtobufSerializer;
 use bytes::BytesMut;
 use opentelemetry_proto::logs::log_event_to_export_request;
 use opentelemetry_proto::metrics::metric_event_to_export_request;
@@ -9,6 +8,8 @@ use opentelemetry_proto::proto::{
 };
 use prost::Message;
 use tokio_util::codec::Encoder;
+#[cfg(feature = "typed-trace")]
+use vector_common::internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit};
 use vector_config_macros::configurable_component;
 use vector_core::{
     config::DataType,
@@ -16,6 +17,10 @@ use vector_core::{
     schema,
 };
 use vrl::{event_path, protobuf::encode::Options};
+
+use crate::encoding::ProtobufSerializer;
+#[cfg(feature = "typed-trace")]
+use crate::internal_events::{OtlpTraceConversionError, drops_span};
 
 /// Config used to build an `OtlpSerializer`.
 #[configurable_component]
@@ -75,6 +80,8 @@ pub struct OtlpSerializer {
     metrics_descriptor: ProtobufSerializer,
     traces_descriptor: ProtobufSerializer,
     options: Options,
+    #[cfg(feature = "typed-trace")]
+    trace_reporter: OtlpTraceReporter,
 }
 
 impl OtlpSerializer {
@@ -113,7 +120,22 @@ impl OtlpSerializer {
             metrics_descriptor,
             traces_descriptor,
             options,
+            #[cfg(feature = "typed-trace")]
+            trace_reporter: OtlpTraceReporter::default(),
         })
+    }
+
+    #[cfg(feature = "typed-trace")]
+    pub(in crate::encoding) fn defer_span_discards(&mut self) {
+        self.trace_reporter.deferred_discards = Some(0);
+    }
+
+    #[cfg(feature = "typed-trace")]
+    pub(in crate::encoding) fn finish_span_discards(&mut self, encoded: bool) {
+        let count = self.trace_reporter.deferred_discards.take().unwrap_or(0);
+        if encoded && count > 0 {
+            emit_span_discards(count);
+        }
     }
 
     fn log_descriptor(&mut self, log: &LogEvent) -> Option<&mut ProtobufSerializer> {
@@ -181,7 +203,7 @@ impl Encoder<Event> for OtlpSerializer {
                 }
             }
             #[cfg(feature = "typed-trace")]
-            Event::Trace(trace) => encode_typed_trace(trace, buffer),
+            Event::Trace(trace) => encode_typed_trace(trace, buffer, &mut self.trace_reporter),
             #[cfg(not(feature = "typed-trace"))]
             Event::Trace(trace) => {
                 if trace.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) {
@@ -209,29 +231,45 @@ impl Encoder<Event> for OtlpSerializer {
 fn encode_typed_trace(
     trace: vector_core::event::TraceEvent,
     buffer: &mut BytesMut,
+    reporter: &mut OtlpTraceReporter,
 ) -> vector_common::Result<()> {
     use opentelemetry_proto::{
         proto::collector::trace::v1::ExportTraceServiceRequest, typed_trace::legacy_to_typed,
     };
 
-    let mut reporter = OtlpTraceReporter;
-    let events = legacy_to_typed(trace, &mut reporter)?;
+    let events = legacy_to_typed(trace, reporter)?;
     // Sinks take finalizers before encoding, so dropping these releases nothing early.
-    let (request, _finalizers) = ExportTraceServiceRequest::from_events(events, &mut reporter);
+    let (request, _finalizers) = ExportTraceServiceRequest::from_events(events, reporter);
     request.encode(buffer).map_err(Into::into)
 }
 
 /// Reports typed-trace conversion issues while encoding continues.
 #[cfg(feature = "typed-trace")]
-struct OtlpTraceReporter;
+#[derive(Clone, Debug, Default)]
+struct OtlpTraceReporter {
+    deferred_discards: Option<usize>,
+}
 
 #[cfg(feature = "typed-trace")]
 impl vector_core::event::typed_trace::TraceConversionReporter for OtlpTraceReporter {
     fn report(&mut self, issue: vector_core::event::typed_trace::TraceConversionIssue<'_>) {
-        use vector_common::internal_event::emit;
-
-        emit(crate::internal_events::OtlpTraceConversionError { issue });
+        let discarded = drops_span(&issue);
+        emit(OtlpTraceConversionError { issue });
+        if discarded {
+            match &mut self.deferred_discards {
+                Some(count) => *count += 1,
+                None => emit_span_discards(1),
+            }
+        }
     }
+}
+
+#[cfg(feature = "typed-trace")]
+fn emit_span_discards(count: usize) {
+    emit(ComponentEventsDropped::<UNINTENTIONAL> {
+        count,
+        reason: "Dropped a span while encoding an OTLP trace.",
+    });
 }
 
 #[cfg(test)]

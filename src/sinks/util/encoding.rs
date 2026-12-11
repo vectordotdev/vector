@@ -7,7 +7,7 @@ use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     codecs::{Transformer, encoding::Framer, internal_events::EncoderWriteError},
     config::telemetry,
-    internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit},
+    internal_event::emit,
     request_metadata::GroupedCountByteSize,
 };
 
@@ -43,32 +43,34 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::Encoder<Framer>) 
 
         let mut byte_size = telemetry().create_request_count_byte_size();
 
-        for (position, mut event) in events.into_iter().with_position() {
-            self.0.transform(&mut event);
+        encoder
+            .encode_batch_with(n_events, |encoder| {
+                for (position, mut event) in events.into_iter().with_position() {
+                    self.0.transform(&mut event);
 
-            // Ensure the json size is calculated after any fields have been removed
-            // by the transformer.
-            byte_size.add_event(&event, event.estimated_json_encoded_size_of());
+                    // Measure the event after the transformer has removed any fields.
+                    byte_size.add_event(&event, event.estimated_json_encoded_size_of());
 
-            let mut bytes = BytesMut::new();
-            let result = match (position, encoder.framer()) {
-                (position, Framer::CharacterDelimited(_) | Framer::NewlineDelimited(_))
-                    if position.is_last() =>
-                {
-                    encoder.serialize(event, &mut bytes)
+                    let mut bytes = BytesMut::new();
+                    match (position, encoder.framer()) {
+                        (position, Framer::CharacterDelimited(_) | Framer::NewlineDelimited(_))
+                            if position.is_last() =>
+                        {
+                            encoder.serialize(event, &mut bytes)
+                        }
+                        _ => encoder.encode(event, &mut bytes),
+                    }?;
+                    // write_all already accounts for I/O failures. Keep its result
+                    // separate from codec errors that abort the whole batch.
+                    if let Err(error) = write_all(writer, n_events_pending, &bytes) {
+                        return Ok(Err(error));
+                    }
+                    bytes_written += bytes.len();
+                    n_events_pending -= 1;
                 }
-                _ => encoder.encode(event, &mut bytes),
-            };
-            if let Err(error) = result {
-                // The codec counts the failed event. Count the other inputs in the
-                // abandoned batch, including those already encoded.
-                emit_dropped(n_events.saturating_sub(1));
-                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
-            }
-            write_all(writer, n_events_pending, &bytes)?;
-            bytes_written += bytes.len();
-            n_events_pending -= 1;
-        }
+                Ok(Ok(()))
+            })
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))??;
 
         let batch_suffix = encoder.batch_suffix(is_empty);
         assert_eq!(n_events_pending, 0);
@@ -162,21 +164,6 @@ impl Encoder<Vec<Event>> for (Transformer, vector_lib::codecs::EncoderKind) {
                 (self.0.clone(), encoder.clone()).encode_input(events, writer)
             }
         }
-    }
-}
-
-/// Emits an `EventsDropped` event for events that are neither sent nor reported
-/// by the codec that failed.
-///
-/// The codec reports the event whose encode call failed. In builds with
-/// `typed-trace`, OTLP may also have reported rejected spans before the batch
-/// failed, so those span drops can overlap with the batch discard count.
-pub fn emit_dropped(count: usize) {
-    if count > 0 {
-        emit(ComponentEventsDropped::<UNINTENTIONAL> {
-            count,
-            reason: "Failed to encode events in batch.",
-        });
     }
 }
 
