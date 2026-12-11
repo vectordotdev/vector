@@ -3,6 +3,9 @@ interval-less counters before request batching and avoid colliding COUNT points
 across batches. COUNT timestamps use receipt-time seconds when enabled; other
 metric types retain their existing behavior.
 
+Merged COUNTs retain the first contribution's `source_type_name` and origin attribution.
+If any contribution requests no indexing, the combined COUNT requests no indexing.
+
 Keep COUNTs and RATEs with different encoded intervals separate during counter collapse,
 including when `aggregate_counts` is disabled.
 

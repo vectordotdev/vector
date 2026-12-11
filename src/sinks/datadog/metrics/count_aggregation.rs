@@ -12,11 +12,15 @@ use tokio::time::{Instant, sleep_until};
 use vector_lib::{
     ByteSizeOf,
     config::log_schema,
-    event::{EventFinalizer, Metric, MetricKind, MetricValue},
+    event::{DatadogMetricOriginMetadata, EventFinalizer, Metric, MetricKind, MetricValue},
     stream::BatcherSettings,
 };
 
-use super::encoder::{SeriesTags, get_namespaced_name, split_series_tags};
+use super::encoder::{
+    ORIGIN_PRODUCT_VALUE, SeriesTags, generate_origin_metadata, get_namespaced_name,
+    split_series_tags,
+};
+use crate::common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX;
 
 #[derive(Default)]
 pub(super) struct CountAggregationConfig {
@@ -104,13 +108,30 @@ impl CountBucket {
                 entry.insert(metric);
             }
             Entry::Occupied(mut entry) => {
+                let aggregate = entry.get_mut();
                 if let (MetricValue::Counter { value: total }, MetricValue::Counter { value }) =
-                    (entry.get_mut().value_mut(), metric.value())
+                    (aggregate.value_mut(), metric.value())
                 {
                     *total += value;
                 }
-                entry
-                    .get_mut()
+                if metric
+                    .metadata()
+                    .datadog_origin_metadata()
+                    .and_then(DatadogMetricOriginMetadata::metric_type)
+                    == Some(DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX)
+                {
+                    let origin = generate_origin_metadata(
+                        aggregate.metadata().datadog_origin_metadata(),
+                        aggregate.metadata().source_type(),
+                        *ORIGIN_PRODUCT_VALUE,
+                    )
+                    // Preserve unknown attribution instead of introducing a Vector origin.
+                    .unwrap_or_else(|| DatadogMetricOriginMetadata::new(Some(0), Some(0), Some(0)))
+                    .with_metric_type(Some(DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX));
+                    let metadata = aggregate.metadata_mut();
+                    *metadata = std::mem::take(metadata).with_origin_metadata(origin);
+                }
+                aggregate
                     .metadata_mut()
                     .merge_finalizers(metric.metadata_mut().take_finalizers());
             }
@@ -213,13 +234,16 @@ mod tests {
     };
 
     use chrono::{DateTime, TimeDelta, Utc};
+    use datadog_proto::{agentpayload as ddmetric_proto, metrics_v3};
     use futures::{FutureExt as _, Stream, StreamExt as _, channel::mpsc, stream};
+    use prost::Message;
     use tokio::time::{Instant, advance};
+    use vector_common::decompression::CappedDecoder;
     use vector_lib::{
         config::log_schema,
         event::{
-            BatchNotifier, BatchStatus, EventStatus, Metric, MetricKind, MetricValue,
-            metric::MetricSketch,
+            BatchNotifier, BatchStatus, DatadogMetricOriginMetadata, EventMetadata, EventStatus,
+            Metric, MetricKind, MetricValue, metric::MetricSketch,
         },
         metric_tags,
         metrics::AgentDDSketch,
@@ -227,7 +251,14 @@ mod tests {
     };
 
     use super::{CountAggregationConfig, CountBucket, aggregate_counts_with_clock};
-    use crate::sinks::datadog::metrics::encoder::split_series_tags;
+    use crate::{
+        common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX,
+        sinks::datadog::metrics::{
+            config::{DatadogMetricsEndpoint, SeriesApiVersion},
+            encoder::{DatadogMetricsEncoder, split_series_tags},
+            encoder_v3::DatadogMetricsV3Encoder,
+        },
+    };
 
     fn aggregate_counts_at(
         input: impl Stream<Item = Metric> + Send,
@@ -401,6 +432,203 @@ mod tests {
         let output: Vec<_> = bucket.drain().collect();
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].value(), &MetricValue::Counter { value: 8.0 });
+    }
+
+    fn encoded_v2_series(metric: &Metric) -> ddmetric_proto::metric_payload::MetricSeries {
+        let mut encoder =
+            DatadogMetricsEncoder::new(DatadogMetricsEndpoint::Series(SeriesApiVersion::V2), None);
+        assert!(encoder.try_encode(metric.clone()).unwrap().is_none());
+        let (result, processed) = encoder.finish().unwrap();
+        assert_eq!(processed.len(), 1);
+        let payload = CappedDecoder::zstd(result.into_payload().as_ref())
+            .and_then(CappedDecoder::decompress)
+            .unwrap();
+        let mut payload = ddmetric_proto::MetricPayload::decode(payload.as_slice()).unwrap();
+        assert_eq!(payload.series.len(), 1);
+        payload.series.pop().unwrap()
+    }
+
+    fn wire_origin(metric: &Metric) -> [u32; 3] {
+        let origin = encoded_v2_series(metric)
+            .metadata
+            .unwrap_or_default()
+            .origin
+            .unwrap_or_default();
+        [
+            origin.origin_product,
+            origin.origin_category,
+            origin.origin_service,
+        ]
+    }
+
+    fn assert_wire_count_metadata(
+        metric: &Metric,
+        no_index: bool,
+        source_type_name: &str,
+        origin: [u32; 3],
+    ) {
+        let series = encoded_v2_series(metric);
+        assert_eq!(series.points.len(), 1);
+        assert_eq!(series.points[0].value, 8.0);
+        assert_eq!(series.source_type_name, source_type_name);
+        assert_eq!(wire_origin(metric), origin);
+        assert_eq!(
+            series
+                .metadata
+                .unwrap_or_default()
+                .origin
+                .unwrap_or_default()
+                .metric_type,
+            if no_index {
+                DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX
+            } else {
+                0
+            }
+        );
+
+        let mut encoder = DatadogMetricsV3Encoder::new(
+            DatadogMetricsEndpoint::Series(SeriesApiVersion::V3),
+            None,
+        );
+        assert!(encoder.try_encode(metric.clone()).unwrap().is_none());
+        let (result, processed) = encoder.finish().unwrap();
+        assert_eq!(processed.len(), 1);
+        let payload = CappedDecoder::zstd(result.into_payload().as_ref())
+            .and_then(CappedDecoder::decompress)
+            .unwrap();
+        let data = metrics_v3::Payload::decode(payload.as_slice())
+            .unwrap()
+            .metric_data
+            .unwrap();
+        assert_eq!(data.types.len(), 1);
+        assert_eq!(data.types[0] & 0x3f, 0x11);
+        assert_eq!(data.types[0] & 0x100 != 0, no_index);
+        assert_eq!(data.num_points, [1]);
+        assert_eq!(data.vals_sint64, [8]);
+        let expected_origin: Vec<_> = if origin == [0; 3] {
+            Vec::new()
+        } else {
+            origin.map(|value| i32::try_from(value).unwrap()).to_vec()
+        };
+        assert_eq!(data.dict_origin_info, expected_origin);
+        let mut expected_source = Vec::new();
+        if !source_type_name.is_empty() {
+            expected_source.push(u8::try_from(source_type_name.len()).unwrap());
+            expected_source.extend_from_slice(source_type_name.as_bytes());
+        }
+        assert_eq!(data.dict_source_type_name, expected_source);
+    }
+
+    #[test]
+    fn no_index_wins_for_count_aliases_in_both_arrival_orders() {
+        for first_hidden in [false, true] {
+            for second_hidden in [false, true] {
+                let mut bucket = CountBucket {
+                    config: CountAggregationConfig {
+                        default_namespace: Some(Arc::from("app")),
+                        ..CountAggregationConfig::default()
+                    },
+                    ..CountBucket::default()
+                };
+                for (value, hidden, namespace) in
+                    [(3.0, first_hidden, None), (5.0, second_hidden, Some("app"))]
+                {
+                    let mut metric = count(value).with_namespace(namespace);
+                    *metric.metadata_mut() = EventMetadata::default().with_origin_metadata(
+                        DatadogMetricOriginMetadata::new(Some(10), Some(11), Some(42))
+                            .with_metric_type(
+                                hidden.then_some(DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX),
+                            ),
+                    );
+                    bucket.push(metric, start());
+                }
+                let output: Vec<_> = bucket.drain().collect();
+                assert_eq!(output.len(), 1);
+                assert_wire_count_metadata(
+                    &output[0],
+                    first_hidden || second_hidden,
+                    "",
+                    [10, 11, 42],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_index_promotion_preserves_the_first_effective_origin() {
+        for metadata in [
+            EventMetadata::default(),
+            EventMetadata::default().with_source_type("datadog_agent"),
+            EventMetadata::default().with_source_type("statsd"),
+            EventMetadata::default().with_source_type("host_metrics"),
+            EventMetadata::default().with_origin_metadata(DatadogMetricOriginMetadata::new(
+                None,
+                Some(31),
+                Some(42),
+            )),
+        ] {
+            let mut first = count(3.0);
+            *first.metadata_mut() = metadata;
+            let origin = wire_origin(&first);
+            let mut second = count(5.0);
+            *second.metadata_mut() = EventMetadata::default().with_origin_metadata(
+                DatadogMetricOriginMetadata::new(Some(90), Some(91), Some(92))
+                    .with_metric_type(Some(DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX)),
+            );
+            let mut bucket = CountBucket::default();
+            bucket.push(first, start());
+            bucket.push(second, start());
+            let output: Vec<_> = bucket.drain().collect();
+            assert_eq!(output.len(), 1);
+            assert_wire_count_metadata(&output[0], true, "", origin);
+        }
+    }
+
+    #[test]
+    fn first_source_type_name_is_retained_including_when_absent() {
+        for (first_name, second_name) in [
+            (Some("foo"), Some("bar")),
+            (Some("bar"), Some("foo")),
+            (None, Some("foo")),
+            (Some("foo"), None),
+        ] {
+            let mut bucket = CountBucket::default();
+            for (value, name) in [(3.0, first_name), (5.0, second_name)] {
+                let mut metric = count(value);
+                if let Some(name) = name {
+                    metric.replace_tag("source_type_name".to_owned(), name.to_owned());
+                }
+                bucket.push(metric, start());
+            }
+            let output: Vec<_> = bucket.drain().collect();
+            assert_eq!(output.len(), 1);
+            assert_wire_count_metadata(&output[0], false, first_name.unwrap_or_default(), [0; 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_index_promotion_preserves_all_finalizers() {
+        let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+        let mut first = count(3.0).with_batch_notifier(&batch);
+        first.metadata_mut().set_source_type("statsd");
+        let origin = wire_origin(&first);
+        let mut second = count(5.0).with_batch_notifier(&batch);
+        *second.metadata_mut() = std::mem::take(second.metadata_mut()).with_origin_metadata(
+            DatadogMetricOriginMetadata::default()
+                .with_metric_type(Some(DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX)),
+        );
+        drop(batch);
+        let mut bucket = CountBucket::default();
+        bucket.push(first, start());
+        bucket.push(second, start());
+        let output: Vec<_> = bucket.drain().collect();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].metadata().finalizers().len(), 2);
+        assert_wire_count_metadata(&output[0], true, "", origin);
+        assert!((&mut receiver).now_or_never().is_none());
+        output[0].metadata().update_status(EventStatus::Delivered);
+        drop(output);
+        assert_eq!(receiver.await, BatchStatus::Delivered);
     }
 
     #[test]

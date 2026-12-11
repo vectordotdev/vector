@@ -162,6 +162,10 @@ pub struct DatadogMetricsConfig {
     /// not source event time: late or buffered increments join the current open second. Values
     /// with an interval (API RATE), gauges, and sketches keep their existing behavior.
     ///
+    /// Merged COUNTs retain the first contribution's `source_type_name` and origin attribution.
+    /// This includes an absent source type. If any contribution requests no indexing, the entire
+    /// sum is no-index.
+    ///
     /// Pending counts use the series batch byte and event limits. Reaching a limit applies
     /// backpressure until the second closes instead of flushing partial counts. Graceful shutdown
     /// also waits for the open second to close, adding at most one second before the normal drain.
