@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     convert::{TryFrom, TryInto},
     fmt::Debug,
@@ -22,7 +23,7 @@ use vector_common::{
 };
 use vrl::{
     event_path, owned_value_path,
-    path::{OwnedTargetPath, PathParseError, parse_target_path},
+    path::{BorrowedSegment, OwnedTargetPath, PathParseError, ValuePath, parse_target_path},
 };
 
 use super::{
@@ -393,7 +394,33 @@ impl LogEvent {
         value: impl Into<Value>,
     ) -> Option<Value> {
         match path.prefix() {
-            PathPrefix::Event => self.value_mut().insert(path.value_path(), value.into()),
+            PathPrefix::Event => {
+                let value = value.into();
+                // Every component output sizes its events, so keep a cached JSON size valid
+                // across a top-level insert: it changes by the size of that one entry.
+                let cached = self.inner.json_encoded_size_cache.load().and_then(|size| {
+                    let key = top_level_field(&path.value_path())?;
+                    let len = self.inner.fields.as_object()?.len();
+                    Some((
+                        JsonSize::from(size).get(),
+                        key.estimated_json_encoded_size_of().get(),
+                        len,
+                        value.estimated_json_encoded_size_of().get(),
+                    ))
+                });
+                let old = self.value_mut().insert(path.value_path(), value);
+                if let Some((size, key_size, len, new_size)) = cached {
+                    // A new entry is `"key":value`, plus a comma if the object wasn't empty.
+                    let size = match &old {
+                        Some(old) => size + new_size - old.estimated_json_encoded_size_of().get(),
+                        None => size + key_size + 1 + new_size + usize::from(len > 0),
+                    };
+                    self.inner
+                        .json_encoded_size_cache
+                        .store(NonZeroJsonSize::new(JsonSize::new(size)));
+                }
+                old
+            }
             PathPrefix::Metadata => self
                 .metadata
                 .value_mut()
@@ -430,7 +457,28 @@ impl LogEvent {
     #[allow(clippy::needless_pass_by_value)] // TargetPath is always a reference
     pub fn remove_prune<'a>(&mut self, path: impl TargetPath<'a>, prune: bool) -> Option<Value> {
         match path.prefix() {
-            PathPrefix::Event => self.value_mut().remove(path.value_path(), prune),
+            PathPrefix::Event => {
+                // Same as `insert`: removing a top-level field shrinks the size by its entry.
+                let cached = self.inner.json_encoded_size_cache.load().and_then(|size| {
+                    self.inner.fields.as_object()?;
+                    let key = top_level_field(&path.value_path()).filter(|_| !prune)?;
+                    Some((
+                        JsonSize::from(size).get(),
+                        key.estimated_json_encoded_size_of().get(),
+                    ))
+                });
+                let old = self.value_mut().remove(path.value_path(), prune);
+                if let (Some((size, key_size)), Some(old)) = (cached, &old) {
+                    // `"key":value`, plus a comma if other fields remain.
+                    let len = self.inner.fields.as_object().map_or(0, ObjectMap::len);
+                    let entry = key_size + 1 + old.estimated_json_encoded_size_of().get();
+                    let size = size - entry - usize::from(len > 0);
+                    self.inner
+                        .json_encoded_size_cache
+                        .store(NonZeroJsonSize::new(JsonSize::new(size)));
+                }
+                old
+            }
             PathPrefix::Metadata => self.metadata.value_mut().remove(path.value_path(), prune),
         }
     }
@@ -841,6 +889,15 @@ impl tracing::field::Visit for LogEvent {
     }
 }
 
+/// The field name of a path made of exactly one field segment (`.foo`), if it is one.
+fn top_level_field<'a>(path: &impl ValuePath<'a>) -> Option<Cow<'a, str>> {
+    let mut segments = path.segment_iter();
+    match (segments.next(), segments.next()) {
+        (Some(BorrowedSegment::Field(key)), None) => Some(key),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use lookup::event_path;
@@ -849,6 +906,32 @@ mod test {
 
     use super::*;
     use crate::test_util::open_fixture;
+
+    // A cached JSON size kept across top-level inserts and removals must match a fresh walk.
+    #[test]
+    fn json_size_cache_follows_top_level_changes() {
+        let fresh = |log: &LogEvent| log.value().estimated_json_encoded_size_of();
+        for start in [value!({}), value!({ one: 1, nested: { two: "2" } })] {
+            let mut log = LogEvent::from_parts(start, EventMetadata::default());
+            log.estimated_json_encoded_size_of(); // fill the cache
+            log.insert(event_path!("source_type"), "http_server");
+            log.try_insert(event_path!("source_type"), "ignored");
+            log.insert(event_path!("timestamp"), Utc::now());
+            log.insert(event_path!("source_type"), "a longer source type");
+            log.rename_key(event_path!("source_type"), event_path!("renamed"));
+            assert!(log.inner.json_encoded_size_cache.load().is_some());
+            log.insert(event_path!("nested", "three"), 3.5); // nested: cache cleared
+            assert_eq!(log.estimated_json_encoded_size_of(), fresh(&log));
+            log.insert(event_path!("list"), value!([1, "two", { three: 3 }]));
+            log.remove(event_path!("missing"));
+            log.remove(event_path!("renamed"));
+            assert_eq!(log.estimated_json_encoded_size_of(), fresh(&log));
+            for key in ["one", "nested", "timestamp", "list"] {
+                log.remove(event_path!(key));
+                assert_eq!(log.estimated_json_encoded_size_of(), fresh(&log));
+            }
+        }
+    }
 
     // The following two tests assert that renaming a key has no effect if the
     // keys are equivalent, whether the key exists in the log or not.
