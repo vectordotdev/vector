@@ -175,7 +175,7 @@ pub(super) fn is_retriable(error: &YdbError) -> bool {
 // total encoded data outstanding in the SDK, leaving room below its 64,000,000
 // byte gRPC limit for protobuf framing and worst-case gzip expansion.
 pub(super) const MAX_WRITE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_WRITE_MESSAGES: usize = 1000;
+pub(super) const MAX_WRITE_MESSAGES: usize = 1000;
 
 type WriteResult = Result<(), YdbTopicError>;
 
@@ -185,7 +185,7 @@ pub(super) fn confirms_write<S>(status: &S) -> bool
 where
     S: From<Option<MessageWriteStatus>> + std::fmt::Debug,
 {
-    // ydb 0.18 exposes the ACK only as a return type. Its public protobuf
+    // ydb 0.19 exposes the ACK only as a return type. Its public protobuf
     // conversion lets us compare the Written variant without inspecting its
     // offset, depending on enum layout, or allocating on the normal path.
     let written = S::from(Some(MessageWriteStatus::Written(Written::default())));

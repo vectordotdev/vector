@@ -4207,12 +4207,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
-name = "downcast"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1435fa1053d8b2fbbe9be7e97eca7f33d37b28409959813daefc1446a14247f1"
-
-[[package]]
 name = "duct"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4860,15 +4854,6 @@ checksum = "b486ab61634f05b11b591c38c71fb25139cb55e22be4fb6ecf649cc3736c074a"
 dependencies = [
  "lazy_static",
  "num",
-]
-
-[[package]]
-name = "fragile"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8878864ba14bb86e818a412bfd6f18f9eabd4ec0f008a28e8f7eb61db532fcf9"
-dependencies = [
- "futures-core",
 ]
 
 [[package]]
@@ -7676,32 +7661,6 @@ name = "mock_instant"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bb517913cfcfb9eeda59f36020269075a152701a01606c612f547e4890be399"
-
-[[package]]
-name = "mockall"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f58d964098a5f9c6b63d0798e5372fd04708193510a7af313c22e9f29b7b620b"
-dependencies = [
- "cfg-if",
- "downcast",
- "fragile",
- "mockall_derive",
- "predicates",
- "predicates-tree",
-]
-
-[[package]]
-name = "mockall_derive"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca41ce716dda6a9be188b385aa78ee5260fc25cd3802cb2a8afdc6afbe6b6dbf"
-dependencies = [
- "cfg-if",
- "proc-macro2 1.0.107",
- "quote 1.0.47",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "moka"
@@ -15536,9 +15495,9 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "ydb"
-version = "0.18.2"
+version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c60f3dc2ca2def7f84a40f2c49a65969f69874cc4328c3a6176daf5740e23d"
+checksum = "87c04a3d6daf8a415a19ea8ecc6a07521dab1e3b9b11d23d8fa5537205519ea8"
 dependencies = [
  "async-trait",
  "bon",
@@ -15551,12 +15510,10 @@ dependencies = [
  "http 1.5.0",
  "itertools 0.10.5",
  "jsonwebtoken",
- "mockall",
- "num",
+ "metrics",
  "once_cell",
  "pbjson-types",
  "prost 0.14.3",
- "prost-types 0.14.3",
  "rand 0.8.6",
  "rayon",
  "reqwest 0.11.27",
@@ -15564,7 +15521,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.21.0",
- "time",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -15572,7 +15528,6 @@ dependencies = [
  "tower 0.4.13",
  "tracing 0.1.44",
  "tracing-subscriber",
- "tracing-test",
  "url",
  "uuid",
  "ydb-grpc",

@@ -414,6 +414,50 @@ async fn applies_backpressure_before_starting_the_next_timeout() {
 }
 
 #[tokio::test]
+async fn custom_ca_preserves_the_discovery_hostname() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = config(&format!(
+        r#"
+        endpoint: "grpcs://localhost:{port}/local"
+        topic: vector
+        encoding: {{ codec: text }}
+        tls: {{ ca_file: "{}" }}
+        "#,
+        crate::tls::TEST_PEM_CA_PATH
+    ));
+    let writer = config
+        .build_writer(parse_endpoint(&config.endpoint).unwrap())
+        .await
+        .unwrap();
+
+    // IP addresses have no SNI. Read the actual ClientHello to make sure
+    // the SDK still uses the configured name after resolving localhost.
+    let check_sni = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        let mut buf = [0; 4096];
+        loop {
+            let count = socket.read(&mut buf).await.unwrap();
+            assert_ne!(count, 0, "discovery closed before the TLS handshake");
+            acceptor.read_tls(&mut &buf[..count]).unwrap();
+            if let Some(hello) = acceptor.accept().unwrap() {
+                assert_eq!(hello.client_hello().server_name(), Some("localhost"));
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = check_sni => {}
+        _ = writer.client() => panic!("discovery finished before ClientHello"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing ClientHello"),
+    }
+    writer.shutdown().await;
+}
+
+#[tokio::test]
 async fn cancelled_static_login_closes_the_sdk_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = config(&format!(

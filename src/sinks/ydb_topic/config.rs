@@ -10,7 +10,7 @@ use ydb::{
 };
 
 use super::{
-    service::{YdbTopicRetryLogic, YdbTopicService},
+    service::{MAX_WRITE_BYTES, MAX_WRITE_MESSAGES, YdbTopicRetryLogic, YdbTopicService},
     sink::YdbTopicSink,
 };
 use crate::{config::ValidatedSink, sinks::prelude::*};
@@ -132,7 +132,8 @@ impl Default for YdbAuthConfig {
 pub struct YdbTlsConfig {
     /// Path to a PEM-encoded CA certificate used to verify the YDB server certificate.
     ///
-    /// When not set, the system root certificates are used.
+    /// The SDK verifies each server against its own hostname. When omitted,
+    /// the SDK uses the system root certificates.
     #[configurable(metadata(docs::examples = "/etc/ssl/certs/ydb-ca.pem"))]
     pub ca_file: Option<PathBuf>,
 }
@@ -420,6 +421,9 @@ impl YdbTopicSinkConfig {
             .maybe_producer_id(self.producer_id.clone())
             .partitioning(partitioning)
             .codec_selector(self.codec.selection())
+            // A whole group must fit before we start polling its ACKs.
+            .max_inflight_messages(MAX_WRITE_MESSAGES)
+            .max_inflight_bytes(MAX_WRITE_BYTES)
             .build()
     }
 }

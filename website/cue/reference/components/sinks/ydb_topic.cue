@@ -134,6 +134,19 @@ components: sinks: ydb_topic: {
 				tolerate duplicates.
 				"""
 		}
+		transport_security: {
+			title: "TLS and endpoint discovery"
+			body: """
+				Use `grpcs://` to connect over TLS. YDB returns TLS endpoints when it
+				receives a TLS discovery request. The SDK trusts the transport advertised
+				for each node. A proxy that terminates TLS and forwards discovery over
+				plaintext can cause subsequent connections to send credentials and events
+				over plaintext. Configure the proxy to preserve TLS through to YDB.
+
+				With `tls.ca_file`, the certificate for each endpoint must match its
+				hostname, including the names returned by discovery.
+				"""
+		}
 		authentication: {
 			title: "Authentication"
 			body: """

@@ -190,7 +190,8 @@ generated: components: sinks: ydb_topic: configuration: {
 			description: """
 				Path to a PEM-encoded CA certificate used to verify the YDB server certificate.
 
-				When not set, the system root certificates are used.
+				The SDK verifies each server against its own hostname. When omitted,
+				the SDK uses the system root certificates.
 				"""
 			required: false
 			type: string: examples: ["/etc/ssl/certs/ydb-ca.pem"]
