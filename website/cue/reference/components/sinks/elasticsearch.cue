@@ -117,7 +117,10 @@ components: sinks: elasticsearch: {
 				If multiple endpoints are specified in `endpoints` option, events will be distributed among them
 				according to their estimated load with failover.
 
-				Rate limit is applied to the sink as a whole, while concurrency settings manage each endpoint individually.
+				The rate limit and fixed `request.concurrency` limits apply to the sink as a whole. The fixed
+				limit counts both in-flight requests and requests waiting to retry. For example, with two
+				endpoints and `request.concurrency: 2`, at most two requests are outstanding across both endpoints.
+				Adaptive concurrency adjusts each endpoint's concurrency independently.
 
 				Health of endpoints is actively monitored and if an endpoint is deemed unhealthy, Vector will stop sending events to it
 				until it is healthy again. This is managed by a circuit breaker that monitors responses and triggers after a sufficient
