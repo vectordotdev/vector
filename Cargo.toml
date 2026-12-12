@@ -314,6 +314,7 @@ console-subscriber = { version = "0.5.0", default-features = false, optional = t
 tracing.workspace = true
 tracing-core = { version = "0.1.26", default-features = false }
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "json", "registry", "tracing-log"] }
+tracing-log = { version = "0.2.0", default-features = false }
 tracing-tower = { git = "https://github.com/tokio-rs/tracing", default-features = false, rev = "e0642d949891546a3bb7e47080365ee7274f05cd" }
 
 # Metrics
