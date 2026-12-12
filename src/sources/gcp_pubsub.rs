@@ -41,7 +41,7 @@ use vrl::{
 use crate::{
     SourceSender,
     codecs::{Decoder, DecodingConfig},
-    config::{DataType, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{DataType, SourceConfig, SourceContext, SourceOutput},
     event::{BatchNotifier, BatchStatus, Event, MaybeAsLogMut, Value},
     gcp::{GcpAuthConfig, GcpAuthenticator, PUBSUB_URL, Scope},
     internal_events::{
@@ -210,9 +210,6 @@ pub struct PubsubConfig {
     #[serde(default = "default_decoding")]
     #[derivative(Default(value = "default_decoding()"))]
     pub decoding: DeserializerConfig,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub acknowledgements: SourceAcknowledgementsConfig,
 }
 
 fn default_endpoint() -> String {
@@ -308,7 +305,7 @@ impl SourceConfig for PubsubConfig {
                 log_namespace,
             )
             .build()?,
-            acknowledgements: cx.do_acknowledgements(self.acknowledgements),
+            acknowledgements: cx.acknowledgements,
             shutdown: cx.shutdown,
             out: cx.out,
             ack_deadline_secs,

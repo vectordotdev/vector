@@ -1,0 +1,25 @@
+{
+  "anchor": "is_log",
+  "name": "is_log",
+  "category": "Event",
+  "description": "Returns `true` if the input event is a log.\nIn `vector vrl`, which has no event, it returns `false`.",
+  "arguments": [],
+  "return": {
+    "types": [
+      "boolean"
+    ]
+  },
+  "examples": [
+    {
+      "title": "Set a field only on logs",
+      "source": "if is_log() {\n    .env = \"prod\"\n}\n",
+      "return": "prod"
+    },
+    {
+      "title": "Return false outside of an event",
+      "source": "is_log()",
+      "return": false
+    }
+  ],
+  "pure": true
+}

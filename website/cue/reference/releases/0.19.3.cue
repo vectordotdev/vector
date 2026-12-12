@@ -16,7 +16,7 @@ releases: "0.19.3": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				`encoding.only_fields` YAML and JSON configuration now correctly deserializes again for sinks that used

@@ -8,7 +8,7 @@ remap: {
 		description: string
 	}
 
-	principles: [Name=string]: #Principle & {
+	principles: [string]~(Name,_): #Principle & {
 		name: Name
 	}
 }

@@ -434,6 +434,7 @@ where
     data_file_record_count: u64,
     data_file_marked_record_count: u64,
     ready_to_read: bool,
+    input_exhausted: bool,
     record_acks: OrderedAcknowledgements<u64, u64>,
     data_file_acks: OrderedAcknowledgements<u64, ()>,
     finalizer: OrderedFinalizer<u64>,
@@ -461,6 +462,7 @@ where
             data_file_record_count: 0,
             data_file_marked_record_count: 0,
             ready_to_read: false,
+            input_exhausted: false,
             record_acks: OrderedAcknowledgements::from_acked(next_expected_record_id),
             data_file_acks: OrderedAcknowledgements::from_acked(0),
             finalizer,
@@ -480,6 +482,12 @@ where
         self.reader = None;
         self.bytes_read = 0;
         self.data_file_start_record_id = None;
+    }
+
+    /// Returns whether the writer has published the record, which adds its events and bytes to the
+    /// ledger before any reader is notified of it.
+    fn writer_published(&self, token: &ReadToken) -> bool {
+        token.record_id() < self.ledger.state().get_next_writer_record_id()
     }
 
     fn track_read(&mut self, record_id: u64, record_bytes: u64, event_count: NonZeroU64) {
@@ -996,8 +1004,9 @@ where
 
     /// Reads a record.
     ///
-    /// If the writer is closed and there is no more data in the buffer, `None` is returned.
+    /// If the writer is closed and all readable records have been returned, `None` is returned.
     /// Otherwise, reads the next record or waits until the next record is available.
+    /// After EOF, call [`Self::finish`] to wait for acknowledgements and persist the reader checkpoint.
     ///
     /// # Errors
     ///
@@ -1008,6 +1017,10 @@ where
     // source lines count even when the feature is off, so the allow is unconditional.
     #[allow(clippy::too_many_lines)]
     pub async fn next(&mut self) -> Result<Option<T>, ReaderError<T>> {
+        if self.input_exhausted {
+            return Ok(None);
+        }
+
         let mut force_check_pending_data_files = false;
 
         let token = loop {
@@ -1020,8 +1033,27 @@ where
             // its ID to bound a preceding corrupt frame. The underlying file cursor has already
             // advanced, but the frame itself remains in `RecordReader::aligned_buf`, so retain its
             // token and deliver it through the normal read path once initialization is complete.
+            //
+            // A record read before the writer has published it is retained the same way, until
+            // the writer publishes it.
             if let Some(token) = self.pending_read_token.take() {
-                break token;
+                // Read the closure flag before the writer's progress, so that everything the
+                // writer published before closing is seen.
+                let writer_done = self.ledger.is_writer_done();
+                if !self.ready_to_read || self.writer_published(&token) {
+                    break token;
+                }
+                self.pending_read_token = Some(token);
+
+                // A closed writer publishes nothing more in this session, so the record is read
+                // again once the buffer is reopened.
+                if writer_done {
+                    self.input_exhausted = true;
+                    return Ok(None);
+                }
+
+                self.ledger.wait_for_writer().await;
+                continue;
             }
 
             // If the writer has marked themselves as done, and the buffer has been emptied, then
@@ -1034,9 +1066,13 @@ where
             // corrupted records, but hadn't yet had a "good" record that we could read, since the
             // "we skipped records due to corruption" logic requires performing valid read to
             // detect, and calculate a valid delta from.
-            if self.ledger.is_writer_done() {
+            // Read the closure flag before the file IDs so a concurrent final write or rollover
+            // cannot be mistaken for EOF. If closure happens later, its notification wakes us.
+            let writer_done = self.ledger.is_writer_done();
+            if writer_done {
                 let total_buffer_size = self.ledger.get_total_buffer_size();
                 if total_buffer_size == 0 {
+                    self.input_exhausted = self.ready_to_read;
                     return Ok(None);
                 }
             }
@@ -1076,6 +1112,14 @@ where
                 {
                     self.pending_read_token = Some(token);
                     return Ok(None);
+                }
+                // The bytes of a record can reach the data file before the writer publishes the
+                // record, as `tokio::fs::File` completes a queued write before the writer resumes
+                // from waiting on it. Returning the record then would let its acknowledgement
+                // subtract bytes the ledger has not yet counted, so wait for the writer.
+                Ok(Some(token)) if self.ready_to_read && !self.writer_published(&token) => {
+                    self.pending_read_token = Some(token);
+                    continue;
                 }
                 // We got a valid record within the startup replay window, or a normal runtime
                 // record, so keep the token.
@@ -1133,10 +1177,8 @@ where
             // make progress now.  If the wake-up was valid, due to writer progress, then, well...
             // we'd actually be able to read data.
             //
-            // The case of "the writer has closed/dropped/finished/etc" is handled at the top of the
-            // loop, because otherwise we could get stuck waiting for the writer after an empty
-            // `try_read_record` attempt when the writer is done and we're at the end of the file,
-            // etc.
+            // Once the writer is closed, EOF in its final file ends input even if records are
+            // awaiting acknowledgements. Downstream batchers need EOF to flush those records.
             if self.ready_to_read {
                 if reader_file_id != writer_file_id {
                     debug!(
@@ -1147,6 +1189,11 @@ where
                     self.roll_to_next_data_file();
                     force_check_pending_data_files = true;
                     continue;
+                }
+
+                if writer_done {
+                    self.input_exhausted = true;
+                    return Ok(None);
                 }
 
                 self.ledger.wait_for_writer().await;
@@ -1234,6 +1281,31 @@ where
         }
 
         Ok(Some(record))
+    }
+
+    /// Waits for outstanding acknowledgements and persists the reader checkpoint after EOF.
+    ///
+    /// Drain [`Self::next`] first. Downstream consumers must finalize the returned records.
+    /// Cancellation leaves uncheckpointed records available for replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if input has not reached EOF or checkpoint persistence fails.
+    pub async fn finish(&mut self) -> io::Result<()> {
+        if !self.input_exhausted {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cannot finish a disk buffer before input EOF",
+            ));
+        }
+
+        loop {
+            self.handle_pending_acknowledgements(true)?;
+            if self.ledger.get_total_buffer_size() == 0 {
+                return self.ledger.flush_reader_file_checkpoint();
+            }
+            self.ledger.wait_for_writer().await;
+        }
     }
 }
 

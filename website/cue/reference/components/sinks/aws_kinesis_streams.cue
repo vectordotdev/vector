@@ -4,11 +4,11 @@ components: sinks: aws_kinesis_streams: components._aws & {
 	title: "AWS Kinesis Data Streams"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AWS"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -23,16 +23,16 @@ components: sinks: aws_kinesis_streams: components._aws & {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -58,7 +58,7 @@ components: sinks: aws_kinesis_streams: components._aws & {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -67,7 +67,7 @@ components: sinks: aws_kinesis_streams: components._aws & {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.aws_kinesis_streams.configuration & {
@@ -83,7 +83,7 @@ components: sinks: aws_kinesis_streams: components._aws & {
 	how_it_works: {
 		partitioning: {
 			title: "Partitioning"
-			body:  """
+			body: """
 				By default, Vector issues random 16 byte values for each
 				[Kinesis record's partition key](\(urls.aws_kinesis_partition_key)), evenly
 				distributing records across your Kinesis partitions. Depending on your use case
@@ -97,7 +97,7 @@ components: sinks: aws_kinesis_streams: components._aws & {
 			sub_sections: [
 				{
 					title: "Missing partition keys"
-					body:  """
+					body: """
 						Kinesis requires a value for the partition key. If the key is missing or the
 						value is blank, the event is dropped and a
 						[`warning`-level log event](\(urls.vector_monitoring)) is logged. The field
@@ -129,7 +129,7 @@ components: sinks: aws_kinesis_streams: components._aws & {
 
 			policies: [
 				{
-					_action: "DescribeStream"
+					_action:      "DescribeStream"
 					required_for: ["healthcheck"]
 				},
 				{

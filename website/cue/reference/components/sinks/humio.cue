@@ -4,16 +4,16 @@ components: sinks: _humio: {
 	_humio_encoding: enabled: false
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Humio"]
-		stateful: false
+		stateful:          false
 	}
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	features: {
@@ -27,10 +27,10 @@ components: sinks: _humio: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: _humio_encoding
 			proxy: enabled: true
@@ -61,7 +61,7 @@ components: sinks: _humio: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "disabled"
+						ssl:       "disabled"
 					}
 				}
 			}
@@ -73,7 +73,7 @@ components: sinks: _humio: {
 			description: "The base URL of the Humio instance."
 			required:    false
 			type: string: {
-				default: "https://cloud.humio.com"
+				default:  "https://cloud.humio.com"
 				examples: ["http://127.0.0.1", "http://example.com"]
 			}
 		}
@@ -86,9 +86,9 @@ components: sinks: _humio: {
 				"""
 			required: false
 			type: string: {
-				default: null
+				default:  null
 				examples: ["json", "none"]
-				syntax: "template"
+				syntax:   "template"
 			}
 		}
 		host_key: {
@@ -96,9 +96,9 @@ components: sinks: _humio: {
 				The name of the log field to be used as the hostname sent to Humio. This overrides the
 				[global `host_key` option](\(urls.vector_configuration)/global-options#log_schema.host_key).
 				"""
-			required:    false
+			required: false
 			type: string: {
-				default: null
+				default:  null
 				examples: ["hostname"]
 			}
 		}
@@ -106,9 +106,9 @@ components: sinks: _humio: {
 			description: "Optional name of the repository to ingest into. In public-facing APIs this must - if present - be equal to the repository used to create the ingest token used for authentication. In private cluster setups, humio can be configured to allow these to be different. For more information, see [Humio's Format of Data](\(urls.humio_hec_format_of_data))."
 			required:    false
 			type: string: {
-				default: null
+				default:  null
 				examples: ["{{ host }}", "custom_index"]
-				syntax: "template"
+				syntax:   "template"
 			}
 		}
 		indexed_fields: {
@@ -128,9 +128,9 @@ components: sinks: _humio: {
 				"""
 			required: false
 			type: string: {
-				default: null
+				default:  null
 				examples: ["{{file}}", "/var/log/syslog", "UDP:514"]
-				syntax: "template"
+				syntax:   "template"
 			}
 		}
 		token: {

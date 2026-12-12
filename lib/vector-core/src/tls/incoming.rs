@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use futures::{FutureExt, Stream, future::BoxFuture, stream};
 use ipnet::IpNet;
 use openssl::{
-    ssl::{Ssl, SslAcceptor, SslMethod},
+    ssl::{Ssl, SslAcceptor, SslMethod, SslOptions},
     x509::X509,
 };
 use snafu::ResultExt;
@@ -36,6 +36,8 @@ impl TlsSettings {
         } else {
             let mut acceptor =
                 SslAcceptor::mozilla_intermediate(SslMethod::tls()).context(CreateAcceptorSnafu)?;
+            // The v4 preset disables TLS 1.3. Enable it without changing the legacy TLS policy.
+            acceptor.clear_options(SslOptions::NO_TLSV1_3);
             self.apply_context_base(&mut acceptor, true)?;
             Ok(acceptor.build())
         }
@@ -552,14 +554,91 @@ impl Connected for MaybeTlsIncomingStream<TcpStream> {
 
 #[cfg(test)]
 mod test {
+    use std::time::Duration;
+
     use openssl::{
         hash::MessageDigest,
         pkey::PKey,
         rsa::Rsa,
+        ssl::{SslConnector, SslVersion},
         x509::{X509NameBuilder, extension::SubjectAlternativeName},
     };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+    use crate::tls::{TlsConfig, test_util::self_signed_ca};
+
+    async fn negotiate_tls(version: SslVersion) {
+        let (certificate, key) = self_signed_ca("localhost");
+        let certificate_pem = String::from_utf8(certificate.to_pem().unwrap()).unwrap();
+        let settings = TlsSettings::from_options(Some(&TlsConfig {
+            ca_file: Some(certificate_pem.clone().into()),
+            crt_file: Some(certificate_pem.into()),
+            key_file: Some(
+                String::from_utf8(key.private_key_to_pem_pkcs8().unwrap())
+                    .unwrap()
+                    .into(),
+            ),
+            verify_certificate: Some(true),
+            alpn_protocols: Some(vec!["h2".into()]),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        settings.apply_context(&mut connector).unwrap();
+        connector.set_min_proto_version(Some(version)).unwrap();
+        connector.set_max_proto_version(Some(version)).unwrap();
+        let settings = MaybeTlsSettings::Tls(settings);
+        let mut listener = settings
+            .bind(&"127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = async {
+            let mut stream = listener.accept().await.unwrap();
+            stream.handshake().await.unwrap();
+            let ssl = stream.ssl_stream().unwrap().ssl();
+            assert_eq!(ssl.version2(), Some(version));
+            assert_eq!(ssl.selected_alpn_protocol(), Some(b"h2".as_slice()));
+            assert!(ssl.peer_certificate().is_some());
+            stream.write_all(b"ok").await.unwrap();
+        };
+        let client = async {
+            let tcp = TcpStream::connect(address).await.unwrap();
+            let ssl = connector
+                .build()
+                .configure()
+                .unwrap()
+                .into_ssl("localhost")
+                .unwrap();
+            let mut stream = SslStream::new(ssl, tcp).unwrap();
+            Pin::new(&mut stream).connect().await.unwrap();
+            assert_eq!(stream.ssl().version2(), Some(version));
+            assert_eq!(
+                stream.ssl().selected_alpn_protocol(),
+                Some(b"h2".as_slice())
+            );
+            let mut response = [0; 2];
+            stream.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"ok");
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("TLS handshake and application data should complete");
+    }
+
+    #[tokio::test]
+    async fn negotiate_tls12() {
+        negotiate_tls(SslVersion::TLS1_2).await;
+    }
+
+    #[tokio::test]
+    async fn negotiate_tls13() {
+        negotiate_tls(SslVersion::TLS1_3).await;
+    }
 
     #[test]
     fn certificate_metadata_full() {

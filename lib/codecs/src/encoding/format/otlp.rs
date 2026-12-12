@@ -1,17 +1,26 @@
-use crate::encoding::ProtobufSerializer;
 use bytes::BytesMut;
+use opentelemetry_proto::logs::{LogsRequestBuilder, ResourceLog, log_event_to_export_request};
 use opentelemetry_proto::metrics::metric_event_to_export_request;
-#[cfg(not(feature = "typed-trace"))]
-use opentelemetry_proto::proto::RESOURCE_SPANS_JSON_FIELD;
 use opentelemetry_proto::proto::{
     DESCRIPTOR_BYTES, LOGS_REQUEST_MESSAGE_TYPE, METRICS_REQUEST_MESSAGE_TYPE,
-    RESOURCE_LOGS_JSON_FIELD, RESOURCE_METRICS_JSON_FIELD, TRACES_REQUEST_MESSAGE_TYPE,
+    RESOURCE_LOGS_JSON_FIELD, RESOURCE_METRICS_JSON_FIELD, RESOURCE_SPANS_JSON_FIELD,
+    TRACES_REQUEST_MESSAGE_TYPE,
 };
 use prost::Message;
 use tokio_util::codec::Encoder;
+#[cfg(feature = "typed-trace")]
+use vector_common::internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit};
 use vector_config_macros::configurable_component;
-use vector_core::{config::DataType, event::Event, schema};
+use vector_core::{
+    config::DataType,
+    event::{Event, LogEvent},
+    schema,
+};
 use vrl::{event_path, protobuf::encode::Options};
+
+use crate::encoding::ProtobufSerializer;
+#[cfg(feature = "typed-trace")]
+use crate::internal_events::{OtlpTraceConversionError, drops_span};
 
 /// Config used to build an `OtlpSerializer`.
 #[configurable_component]
@@ -52,22 +61,27 @@ impl OtlpSerializerConfig {
 ///
 /// # Implementation approach
 ///
-/// This serializer converts Vector's internal event representation to the appropriate OTLP message type
-/// based on the top-level field in the event:
+/// This serializer converts Vector's internal event representation to the appropriate OTLP message type.
+/// Events that already have the OTLP structure are encoded as they are, based on the top-level field:
 /// - `resourceLogs` → `ExportLogsServiceRequest`
 /// - `resourceMetrics` → `ExportMetricsServiceRequest`
 /// - `resourceSpans` → `ExportTraceServiceRequest`
 ///
-/// The implementation is the inverse of what the `opentelemetry` source does when decoding,
-/// ensuring round-trip compatibility.
+/// The first field in this list that the event has is used, and all other event fields are
+/// not encoded.
+///
+/// Native Vector logs and metrics are converted to `ExportLogsServiceRequest` and
+/// `ExportMetricsServiceRequest`. The conversions are the inverse of what the `opentelemetry`
+/// source does when decoding, ensuring round-trip compatibility.
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // Fields will be used once encoding is implemented
 pub struct OtlpSerializer {
     logs_descriptor: ProtobufSerializer,
     metrics_descriptor: ProtobufSerializer,
-    #[cfg_attr(feature = "typed-trace", expect(dead_code))]
     traces_descriptor: ProtobufSerializer,
     options: Options,
+    #[cfg(feature = "typed-trace")]
+    trace_reporter: OtlpTraceReporter,
 }
 
 impl OtlpSerializer {
@@ -106,7 +120,62 @@ impl OtlpSerializer {
             metrics_descriptor,
             traces_descriptor,
             options,
+            #[cfg(feature = "typed-trace")]
+            trace_reporter: OtlpTraceReporter::default(),
         })
+    }
+
+    #[cfg(feature = "typed-trace")]
+    pub(in crate::encoding) fn defer_span_discards(&mut self) {
+        self.trace_reporter.deferred_discards = Some(0);
+    }
+
+    #[cfg(feature = "typed-trace")]
+    pub(in crate::encoding) fn finish_span_discards(&mut self, encoded: bool) {
+        let count = self.trace_reporter.deferred_discards.take().unwrap_or(0);
+        if encoded && count > 0 {
+            emit_span_discards(count);
+        }
+    }
+
+    fn log_descriptor(&mut self, log: &LogEvent) -> Option<&mut ProtobufSerializer> {
+        if log.contains(event_path!(RESOURCE_LOGS_JSON_FIELD)) {
+            Some(&mut self.logs_descriptor)
+        } else if log.contains(event_path!(RESOURCE_METRICS_JSON_FIELD)) {
+            // Preformatted OTLP metrics are stored in a Vector log event.
+            Some(&mut self.metrics_descriptor)
+        } else if log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) {
+            // Logs can contain preformatted OTLP traces, for example when read as JSON.
+            Some(&mut self.traces_descriptor)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn encode_batch(
+        &mut self,
+        events: impl IntoIterator<Item = Event>,
+        buffer: &mut BytesMut,
+    ) -> vector_common::Result<()> {
+        let mut pending = LogsRequestBuilder::default();
+        for event in events {
+            match event {
+                Event::Log(log) => {
+                    if let Some(descriptor) = self.log_descriptor(&log) {
+                        pending.encode_and_clear(buffer)?;
+                        descriptor.encode(Event::Log(log), buffer)?;
+                    } else {
+                        pending.push_log(ResourceLog::from_log_event(log));
+                    }
+                }
+                event => {
+                    pending.encode_and_clear(buffer)?;
+                    self.encode(event, buffer)?;
+                }
+            }
+        }
+        pending.encode_and_clear(buffer)?;
+        Ok(())
     }
 }
 
@@ -116,20 +185,15 @@ impl Encoder<Event> for OtlpSerializer {
     fn encode(&mut self, event: Event, buffer: &mut BytesMut) -> Result<(), Self::Error> {
         match event {
             Event::Log(log) => {
-                if log.contains(event_path!(RESOURCE_LOGS_JSON_FIELD)) {
-                    self.logs_descriptor.encode(Event::Log(log), buffer)
-                } else if log.contains(event_path!(RESOURCE_METRICS_JSON_FIELD)) {
-                    // Currently the OTLP metrics are Vector logs (not metrics).
-                    self.metrics_descriptor.encode(Event::Log(log), buffer)
+                if let Some(descriptor) = self.log_descriptor(&log) {
+                    descriptor.encode(Event::Log(log), buffer)
                 } else {
-                    Err(format!(
-                        "Log event does not contain OTLP top-level fields ({RESOURCE_LOGS_JSON_FIELD} or {RESOURCE_METRICS_JSON_FIELD})",
-                    )
-                        .into())
+                    let request = log_event_to_export_request(log);
+                    request.encode(buffer).map_err(Into::into)
                 }
             }
             #[cfg(feature = "typed-trace")]
-            Event::Trace(trace) => encode_typed_trace(trace, buffer),
+            Event::Trace(trace) => encode_typed_trace(trace, buffer, &mut self.trace_reporter),
             #[cfg(not(feature = "typed-trace"))]
             Event::Trace(trace) => {
                 if trace.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) {
@@ -157,29 +221,45 @@ impl Encoder<Event> for OtlpSerializer {
 fn encode_typed_trace(
     trace: vector_core::event::TraceEvent,
     buffer: &mut BytesMut,
+    reporter: &mut OtlpTraceReporter,
 ) -> vector_common::Result<()> {
     use opentelemetry_proto::{
         proto::collector::trace::v1::ExportTraceServiceRequest, typed_trace::legacy_to_typed,
     };
 
-    let mut reporter = OtlpTraceReporter;
-    let events = legacy_to_typed(trace, &mut reporter)?;
+    let events = legacy_to_typed(trace, reporter)?;
     // Sinks take finalizers before encoding, so dropping these releases nothing early.
-    let (request, _finalizers) = ExportTraceServiceRequest::from_events(events, &mut reporter);
+    let (request, _finalizers) = ExportTraceServiceRequest::from_events(events, reporter);
     request.encode(buffer).map_err(Into::into)
 }
 
 /// Reports typed-trace conversion issues while encoding continues.
 #[cfg(feature = "typed-trace")]
-struct OtlpTraceReporter;
+#[derive(Clone, Debug, Default)]
+struct OtlpTraceReporter {
+    deferred_discards: Option<usize>,
+}
 
 #[cfg(feature = "typed-trace")]
 impl vector_core::event::typed_trace::TraceConversionReporter for OtlpTraceReporter {
     fn report(&mut self, issue: vector_core::event::typed_trace::TraceConversionIssue<'_>) {
-        use vector_common::internal_event::emit;
-
-        emit(crate::internal_events::OtlpTraceConversionError { issue });
+        let discarded = drops_span(&issue);
+        emit(OtlpTraceConversionError { issue });
+        if discarded {
+            match &mut self.deferred_discards {
+                Some(count) => *count += 1,
+                None => emit_span_discards(1),
+            }
+        }
     }
+}
+
+#[cfg(feature = "typed-trace")]
+fn emit_span_discards(count: usize) {
+    emit(ComponentEventsDropped::<UNINTENTIONAL> {
+        count,
+        reason: "Dropped a span while encoding an OTLP trace.",
+    });
 }
 
 #[cfg(test)]
@@ -230,6 +310,37 @@ mod tests {
         );
 
         assert_eq!(metric.clone(), round_trip_metric(metric));
+    }
+
+    #[test]
+    fn native_log_round_trips_through_otlp_source_decoding() {
+        use opentelemetry_proto::proto::collector::logs::v1::ExportLogsServiceRequest;
+        use vector_core::{config::LogNamespace, event::LogEvent};
+
+        let mut log = LogEvent::from("disk full");
+        log.insert(event_path!("host"), "web-1");
+        log.insert(event_path!("timestamp"), Utc.timestamp_nanos(1_000_000_000));
+
+        let mut buffer = BytesMut::new();
+        OtlpSerializer::new()
+            .unwrap()
+            .encode(Event::Log(log), &mut buffer)
+            .expect("native log must be converted, not rejected");
+
+        let request = ExportLogsServiceRequest::decode(buffer.freeze()).unwrap();
+        let mut events: Vec<Event> = request
+            .resource_logs
+            .into_iter()
+            .flat_map(|logs| logs.into_event_iter(LogNamespace::Legacy))
+            .collect();
+        assert_eq!(events.len(), 1);
+        let decoded = events.remove(0).into_log();
+        assert_eq!(decoded["message"], "disk full".into());
+        assert_eq!(decoded["attributes.host"], "web-1".into());
+        assert_eq!(
+            decoded["timestamp"],
+            Utc.timestamp_nanos(1_000_000_000).into()
+        );
     }
 
     #[test]
