@@ -5,7 +5,10 @@ use vector_lib::codecs::TextSerializerConfig;
 use ydb::YdbError;
 
 use super::{
-    config::{ParsedEndpoint, YdbAuthConfig, YdbTopicCodec, YdbTopicSinkConfig, parse_endpoint},
+    config::{
+        ParsedEndpoint, YdbAuthConfig, YdbTopicCodec, YdbTopicSinkConfig,
+        has_environment_credentials, parse_endpoint,
+    },
     encoder::YdbTopicEncoder,
     service::{
         MAX_WRITE_BYTES, YdbTopicRequest, YdbTopicRetryLogic, YdbTopicService, is_retriable,
@@ -85,6 +88,25 @@ fn rejects_unknown_or_misplaced_credentials() {
         assert!(
             serde_yaml::from_str::<YdbAuthConfig>(yaml).is_err(),
             "{yaml}"
+        );
+    }
+}
+
+#[test]
+fn environment_auth_requires_an_explicit_provider() {
+    assert!(!has_environment_credentials(|_| None));
+    for (name, value, enabled) in [
+        ("YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS", "key.json", true),
+        ("YDB_ANONYMOUS_CREDENTIALS", "1", true),
+        ("YDB_METADATA_CREDENTIALS", "1", true),
+        ("YDB_METADATA_CREDENTIALS", "0", false),
+        ("YDB_ANONYMOUS_CREDENTIALS", "false", false),
+        ("YDB_ACCESS_TOKEN_CREDENTIALS", "token", true),
+    ] {
+        assert_eq!(
+            has_environment_credentials(|key| (key == name).then(|| value.to_owned())),
+            enabled,
+            "{name}"
         );
     }
 }

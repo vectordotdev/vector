@@ -152,9 +152,10 @@ components: sinks: ydb_topic: {
 			body: """
 				The `auth.strategy` option selects how Vector authenticates to YDB.
 				Each login attempt with `static` credentials has a 10-second timeout.
-				The `environment` strategy reads the same `YDB_*_CREDENTIALS` variables as the Go SDK
-				`ydb-go-sdk-auth-environ` package. See the [YDB authentication documentation](\(urls.ydb_auth))
-				for details.
+				The `environment` strategy uses anonymous access if no supported environment
+				variable selects credentials. To use the VM metadata service, explicitly
+				set `YDB_METADATA_CREDENTIALS=1` or choose the `metadata` strategy.
+				See the [YDB authentication documentation](\(urls.ydb_auth)) for details.
 				"""
 		}
 	}

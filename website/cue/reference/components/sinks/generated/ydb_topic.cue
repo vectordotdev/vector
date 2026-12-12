@@ -43,11 +43,11 @@ generated: components: sinks: ydb_topic: configuration: {
 						access_token: "A static access token, such as an IAM token."
 						anonymous:    "Anonymous access (no credentials)."
 						environment: """
-							Credentials selected from environment variables, the same way the YDB Go SDK
-							(`ydb-go-sdk-auth-environ`) does.
+							Credentials selected from environment variables.
 
-							The following variables are checked in order: `YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS`,
-							`YDB_ANONYMOUS_CREDENTIALS`, `YDB_METADATA_CREDENTIALS`, `YDB_ACCESS_TOKEN_CREDENTIALS`.
+							Vector checks `YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS`, `YDB_ANONYMOUS_CREDENTIALS=1`,
+							`YDB_METADATA_CREDENTIALS=1`, then `YDB_ACCESS_TOKEN_CREDENTIALS`.
+							If none apply, Vector uses anonymous access.
 							"""
 						metadata:            "Token from the Yandex Cloud virtual machine metadata service."
 						service_account_key: "Authorized key file of a Yandex Cloud service account."

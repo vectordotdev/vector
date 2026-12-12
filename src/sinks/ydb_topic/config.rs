@@ -109,12 +109,21 @@ pub enum YdbAuthConfig {
     /// Token from the Yandex Cloud virtual machine metadata service.
     Metadata {},
 
-    /// Credentials selected from environment variables, the same way the YDB Go SDK
-    /// (`ydb-go-sdk-auth-environ`) does.
+    /// Credentials selected from environment variables.
     ///
-    /// The following variables are checked in order: `YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS`,
-    /// `YDB_ANONYMOUS_CREDENTIALS`, `YDB_METADATA_CREDENTIALS`, `YDB_ACCESS_TOKEN_CREDENTIALS`.
+    /// Vector checks `YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS`, `YDB_ANONYMOUS_CREDENTIALS=1`,
+    /// `YDB_METADATA_CREDENTIALS=1`, then `YDB_ACCESS_TOKEN_CREDENTIALS`.
+    /// If none apply, Vector uses anonymous access.
     Environment {},
+}
+
+// The Rust SDK falls back to the VM metadata service. Only delegate to it
+// when an environment variable actually selects a credential provider.
+pub(super) fn has_environment_credentials(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS").is_some()
+        || get("YDB_ANONYMOUS_CREDENTIALS").as_deref() == Some("1")
+        || get("YDB_METADATA_CREDENTIALS").as_deref() == Some("1")
+        || get("YDB_ACCESS_TOKEN_CREDENTIALS").is_some()
 }
 
 impl Default for YdbAuthConfig {
@@ -472,7 +481,13 @@ impl ClientFactory {
                 builder.with_credentials(ServiceAccountCredentials::from_file(key_file)?)
             }
             YdbAuthConfig::Metadata {} => builder.with_credentials(MetadataUrlCredentials::new()),
-            YdbAuthConfig::Environment {} => builder.with_credentials(FromEnvCredentials::new()?),
+            YdbAuthConfig::Environment {} => {
+                if has_environment_credentials(|name| std::env::var(name).ok()) {
+                    builder.with_credentials(FromEnvCredentials::new()?)
+                } else {
+                    builder.with_credentials(AnonymousCredentials::new())
+                }
+            }
         };
 
         Ok(builder)
