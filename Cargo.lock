@@ -13959,6 +13959,7 @@ dependencies = [
  "winresource",
  "wiremock",
  "ydb",
+ "ydb-grpc",
  "zstd 0.14.5",
 ]
 

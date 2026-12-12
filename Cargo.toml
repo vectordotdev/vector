@@ -511,6 +511,7 @@ typetag = { version = "0.2.20", default-features = false }
 url.workspace = true
 warp = { version = "0.4.3", default-features = false }
 ydb = { version = "0.18.2", default-features = false, optional = true }
+ydb-grpc = { version = "0.2.2", default-features = false, optional = true }
 zstd.workspace = true
 arr_macro = { version = "0.2.1" }
 
@@ -1044,7 +1045,7 @@ sinks-utils-udp = []
 sinks-vector = ["sinks-utils-udp", "dep:tonic", "dep:tonic-prost", "protobuf-build", "dep:prost"]
 sinks-websocket = ["dep:tokio-tungstenite"]
 sinks-websocket_server = ["dep:tokio-tungstenite", "sources-utils-http-auth", "sources-utils-http-error", "sources-utils-http-prelude"]
-sinks-ydb_topic = ["dep:ydb"]
+sinks-ydb_topic = ["dep:tonic", "dep:ydb", "dep:ydb-grpc"]
 sinks-webhdfs = ["dep:opendal", "dep:opendal-http-transport-reqwest"]
 
 # Identifies that the build is a nightly build

@@ -7,5 +7,4 @@ sinks:
     encoding:
       codec: json
     endpoint: grpc://localhost:2136/local
-    producer_id: vector-node-1
     topic: vector/logs

@@ -140,8 +140,8 @@ generated: components: sinks: ydb_topic: configuration: {
 			The YDB connection string.
 
 			Uses the same format as the YDB Go SDK (`ydb.Open`): `grpc://` or `grpcs://` (TLS) scheme,
-			host, explicit port, and the database either as the URL path or as the `database` query
-			parameter. Set credentials in `auth` and the CA certificate in `tls.ca_file`.
+			host, explicit port, and an absolute database path. Set the path in the URL or in
+			the `database` query parameter. Set credentials in `auth` and the CA certificate in `tls.ca_file`.
 			"""
 		required: true
 		type: string: examples: [
@@ -161,11 +161,12 @@ generated: components: sinks: ydb_topic: configuration: {
 			The producer ID of the write session.
 
 			By default the producer ID is also the message group ID for partition routing.
-			Use a different ID for each concurrently active producer. When omitted, the SDK
-			generates a UUID each time it opens a writer.
+			Omit this setting when multiple Vector instances share a configuration. The SDK
+			generates a UUID each time it opens a writer. If set, the ID must be unique
+			among concurrently active writers to the topic.
 			"""
 		required: false
-		type: string: examples: ["vector-node-1"]
+		type: string: {}
 	}
 	request: {
 		description: """

@@ -56,12 +56,22 @@ impl YdbTopicCodec {
             Self::Gzip => ydb::CodecSelection::Fixed(Codec::GZIP),
         }
     }
+
+    fn supported_by(self, codecs: &[Codec]) -> bool {
+        // An empty server list imposes no restrictions.
+        codecs.is_empty()
+            || match self {
+                Self::Raw => codecs.contains(&Codec::RAW),
+                Self::Gzip => codecs.contains(&Codec::GZIP),
+                Self::Auto => codecs.contains(&Codec::RAW) || codecs.contains(&Codec::GZIP),
+            }
+    }
 }
 
 /// Authentication settings for YDB.
 #[configurable_component]
-#[derive(Clone, Debug, Default)]
-#[serde(rename_all = "snake_case", tag = "strategy")]
+#[derive(Clone, Debug)]
+#[serde(deny_unknown_fields, rename_all = "snake_case", tag = "strategy")]
 #[configurable(metadata(
     docs::enum_tag_description = "The authentication strategy used to connect to YDB.
 
@@ -71,8 +81,7 @@ See the YDB [authentication documentation][ydb_auth_docs] for details about each
 ))]
 pub enum YdbAuthConfig {
     /// Anonymous access (no credentials).
-    #[default]
-    Anonymous,
+    Anonymous {},
 
     /// A static access token, such as an IAM token.
     AccessToken {
@@ -98,14 +107,20 @@ pub enum YdbAuthConfig {
     },
 
     /// Token from the Yandex Cloud virtual machine metadata service.
-    Metadata,
+    Metadata {},
 
     /// Credentials selected from environment variables, the same way the YDB Go SDK
     /// (`ydb-go-sdk-auth-environ`) does.
     ///
     /// The following variables are checked in order: `YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS`,
     /// `YDB_ANONYMOUS_CREDENTIALS`, `YDB_METADATA_CREDENTIALS`, `YDB_ACCESS_TOKEN_CREDENTIALS`.
-    Environment,
+    Environment {},
+}
+
+impl Default for YdbAuthConfig {
+    fn default() -> Self {
+        Self::Anonymous {}
+    }
 }
 
 /// TLS settings for the connection to YDB.
@@ -130,8 +145,8 @@ pub struct YdbTopicSinkConfig {
     /// The YDB connection string.
     ///
     /// Uses the same format as the YDB Go SDK (`ydb.Open`): `grpc://` or `grpcs://` (TLS) scheme,
-    /// host, explicit port, and the database either as the URL path or as the `database` query
-    /// parameter. Set credentials in `auth` and the CA certificate in `tls.ca_file`.
+    /// host, explicit port, and an absolute database path. Set the path in the URL or in
+    /// the `database` query parameter. Set credentials in `auth` and the CA certificate in `tls.ca_file`.
     #[configurable(metadata(docs::examples = "grpc://localhost:2136/local"))]
     #[configurable(metadata(
         docs::examples = "grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/b1gxxx/etnxxx"
@@ -147,9 +162,9 @@ pub struct YdbTopicSinkConfig {
     /// The producer ID of the write session.
     ///
     /// By default the producer ID is also the message group ID for partition routing.
-    /// Use a different ID for each concurrently active producer. When omitted, the SDK
-    /// generates a UUID each time it opens a writer.
-    #[configurable(metadata(docs::examples = "vector-node-1"))]
+    /// Omit this setting when multiple Vector instances share a configuration. The SDK
+    /// generates a UUID each time it opens a writer. If set, the ID must be unique
+    /// among concurrently active writers to the topic.
     pub producer_id: Option<String>,
 
     /// Write all messages to the given partition instead of routing them by producer ID.
@@ -202,6 +217,14 @@ pub(super) enum YdbConfigError {
     EmptyProducerId,
     #[snafu(display("`partition_id` must not be negative"))]
     NegativePartitionId,
+    #[snafu(display("`auth.token` must not be empty"))]
+    EmptyAccessToken,
+    #[snafu(display("`auth.user` must not be empty"))]
+    EmptyUser,
+    #[snafu(display("YDB topic `{topic}` does not support codec `{codec:?}`"))]
+    UnsupportedCodec { topic: String, codec: YdbTopicCodec },
+    #[snafu(display("YDB topic `{topic}` has no active partition {partition_id}"))]
+    InactivePartition { topic: String, partition_id: i64 },
     #[snafu(display("`tls.ca_file` requires a `grpcs://` endpoint"))]
     InsecureCaFile,
 }
@@ -234,9 +257,9 @@ pub(super) fn parse_endpoint(endpoint: &str) -> Result<ParsedEndpoint, YdbConfig
         .host_str()
         .filter(|host| !host.is_empty())
         .ok_or_else(|| invalid("missing host".to_owned()))?;
-    let port = url
-        .port()
-        .ok_or_else(|| invalid("missing port, for example `grpc://localhost:2136`".to_owned()))?;
+    let port = url.port().filter(|port| *port != 0).ok_or_else(|| {
+        invalid("expected a non-zero port, for example `grpc://localhost:2136`".to_owned())
+    })?;
 
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(invalid(
@@ -259,6 +282,9 @@ pub(super) fn parse_endpoint(endpoint: &str) -> Result<ParsedEndpoint, YdbConfig
         return Err(invalid(
             "missing database, set it as the URL path or the `database` query parameter".to_owned(),
         ));
+    }
+    if !database.starts_with('/') {
+        return Err(invalid("the database path must start with `/`".to_owned()));
     }
 
     Ok(ParsedEndpoint {
@@ -297,14 +323,27 @@ impl ValidatedSink for YdbTopicSinkConfig {
         {
             return Err(Box::new(YdbConfigError::InsecureCaFile));
         }
-        if self.topic.is_empty() {
+        if self.topic.trim().is_empty() {
             return Err(Box::new(YdbConfigError::EmptyTopic));
         }
-        if self.producer_id.as_deref() == Some("") {
+        if self
+            .producer_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
             return Err(Box::new(YdbConfigError::EmptyProducerId));
         }
         if self.partition_id.is_some_and(|id| id < 0) {
             return Err(Box::new(YdbConfigError::NegativePartitionId));
+        }
+        match &self.auth {
+            YdbAuthConfig::AccessToken { token } if token.inner().trim().is_empty() => {
+                return Err(Box::new(YdbConfigError::EmptyAccessToken));
+            }
+            YdbAuthConfig::Static { user, .. } if user.trim().is_empty() => {
+                return Err(Box::new(YdbConfigError::EmptyUser));
+            }
+            _ => {}
         }
         self.encoding.validate()?;
 
@@ -331,7 +370,13 @@ impl ValidatedSink for YdbTopicSinkConfig {
         } = validated.clone();
 
         let writer = self.build_writer(endpoint).await?;
-        let healthcheck = healthcheck(writer.clone(), self.topic.clone()).boxed();
+        let healthcheck = healthcheck(
+            writer.clone(),
+            self.topic.clone(),
+            self.codec,
+            self.partition_id,
+        )
+        .boxed();
         let service = ServiceBuilder::new()
             .settings(request_settings, YdbTopicRetryLogic)
             .service(writer.clone());
@@ -357,7 +402,12 @@ impl YdbTopicSinkConfig {
         };
         // Validate local credentials and certificates before starting the sink.
         factory.builder()?;
-        YdbTopicService::new(move || factory.builder(), self.writer_options()).await
+        YdbTopicService::new(
+            move || factory.builder(),
+            self.writer_options(),
+            Duration::from_secs(self.request.timeout_secs),
+        )
+        .await
     }
 
     fn writer_options(&self) -> ydb::TopicWriterOptions {
@@ -398,7 +448,7 @@ impl ClientFactory {
         }
 
         builder = match &config.auth {
-            YdbAuthConfig::Anonymous => builder.with_credentials(AnonymousCredentials::new()),
+            YdbAuthConfig::Anonymous {} => builder.with_credentials(AnonymousCredentials::new()),
             YdbAuthConfig::AccessToken { token } => {
                 builder.with_credentials(AccessTokenCredentials::from(token.inner()))
             }
@@ -417,8 +467,8 @@ impl ClientFactory {
             YdbAuthConfig::ServiceAccountKey { key_file } => {
                 builder.with_credentials(ServiceAccountCredentials::from_file(key_file)?)
             }
-            YdbAuthConfig::Metadata => builder.with_credentials(MetadataUrlCredentials::new()),
-            YdbAuthConfig::Environment => builder.with_credentials(FromEnvCredentials::new()?),
+            YdbAuthConfig::Metadata {} => builder.with_credentials(MetadataUrlCredentials::new()),
+            YdbAuthConfig::Environment {} => builder.with_credentials(FromEnvCredentials::new()?),
         };
 
         Ok(builder)
@@ -444,9 +494,31 @@ impl Credentials for StaticLogin {
     }
 }
 
-async fn healthcheck(service: YdbTopicService, topic: String) -> crate::Result<()> {
+async fn healthcheck(
+    service: YdbTopicService,
+    topic: String,
+    codec: YdbTopicCodec,
+    partition_id: Option<i64>,
+) -> crate::Result<()> {
     let client = service.client().await?;
     let options = DescribeTopicOptionsBuilder::default().build()?;
-    client.topic_client().describe_topic(topic, options).await?;
+    let description = client
+        .topic_client()
+        .describe_topic(topic.clone(), options)
+        .await?;
+    if !codec.supported_by(&description.supported_codecs) {
+        return Err(Box::new(YdbConfigError::UnsupportedCodec { topic, codec }));
+    }
+    if let Some(partition_id) = partition_id
+        && !description
+            .partitions
+            .iter()
+            .any(|partition| partition.partition_id == partition_id && partition.active)
+    {
+        return Err(Box::new(YdbConfigError::InactivePartition {
+            topic,
+            partition_id,
+        }));
+    }
     Ok(())
 }

@@ -56,9 +56,10 @@ components: sinks: ydb_topic: {
 				`DescribeTopic`). Configure partitioning in YDB before starting Vector.
 				""",
 			"""
-				The topic must exist before Vector writes to it. The healthcheck describes
-				the topic and requires permission to do so. Unless you require healthy
-				sinks at startup, Vector can start while YDB is unavailable.
+				The topic must exist before Vector writes to it. The healthcheck requires
+				permission to describe the topic. It checks the supported codecs and
+				verifies that an explicitly selected partition is active. It does not write
+				a test message or check write permissions.
 				""",
 		]
 		warnings: []
@@ -116,13 +117,21 @@ components: sinks: ydb_topic: {
 		delivery_guarantees: {
 			title: "Delivery guarantees"
 			body: """
-				Events are acknowledged only after YDB confirms that every message of the batch is
-				written.
+				Vector acknowledges a batch only after YDB confirms each message. If a
+				request times out, Vector keeps the original write alive during the retry
+				backoff. A confirmation that arrives during this interval still counts.
+				If the session makes no progress for a full request timeout, the next
+				attempt opens a new session and resends the batch.
 
-				If a request times out, a retry waits for the same write. When the retry budget
-				is exhausted, Vector drops the request and discards any active session for that
-				write. Some messages might already have reached YDB. Retrying a failed session
-				can also resend a partially accepted batch. Consumers should tolerate duplicates.
+				Enable end-to-end acknowledgements on a source that supports retries.
+				After a transient failure exhausts the sink's retries, the source can
+				redeliver the batch. Permanent errors such as denied access reject it.
+
+				YDB can confirm that a message with the same producer ID and sequence
+				number was already written. Vector accepts that confirmation. It retries
+				the batch if an acknowledgement is missing or ambiguous. Some messages
+				may already have reached YDB when a session fails. Consumers should
+				tolerate duplicates.
 				"""
 		}
 		authentication: {

@@ -37,7 +37,7 @@ fn parses_minimal_config() {
         "#,
     );
     assert_eq!(config.codec, YdbTopicCodec::Raw);
-    assert!(matches!(config.auth, YdbAuthConfig::Anonymous));
+    assert!(matches!(config.auth, YdbAuthConfig::Anonymous {}));
     assert!(config.validate().is_ok());
 }
 
@@ -75,6 +75,21 @@ fn parses_auth_strategies() {
 }
 
 #[test]
+fn rejects_unknown_or_misplaced_credentials() {
+    for yaml in [
+        "strategy: anonymous\ntoken: ignored",
+        "strategy: metadata\nuser: ignored",
+        "strategy: environment\npassword: ignored",
+        "strategy: access_token\ntoken: token\ntypo: value",
+    ] {
+        assert!(
+            serde_yaml::from_str::<YdbAuthConfig>(yaml).is_err(),
+            "{yaml}"
+        );
+    }
+}
+
+#[test]
 fn parses_go_sdk_connection_strings() {
     assert_eq!(
         parse_endpoint("grpc://localhost:2136/local").unwrap(),
@@ -101,6 +116,8 @@ fn rejects_invalid_connection_strings() {
         "localhost:2136",
         "http://localhost:2136/local",
         "grpc://localhost/local",
+        "grpc://localhost:0/local",
+        "grpc://localhost:2136/?database=relative",
         "grpc://localhost:2136",
         "grpc://localhost:2136/",
         "grpc://localhost:2136/local?database=/other",
@@ -125,6 +142,10 @@ fn validate_rejects_invalid_settings() {
         r#"topic: "vector"
         partition_id: -1"#,
         r#"topic: "vector"
+        auth: {strategy: access_token, token: ""}"#,
+        r#"topic: "vector"
+        auth: {strategy: static, user: " ", password: "value"}"#,
+        r#"topic: "vector"
         tls:
           ca_file: ca.pem"#,
     ] {
@@ -138,6 +159,34 @@ fn validate_rejects_invalid_settings() {
         ));
         assert!(config.validate().is_err(), "`{extra}` should be rejected");
     }
+}
+
+#[test]
+fn confirms_only_written_or_deduplicated_messages() {
+    use ydb::{TopicWriter, TopicWriterMessage, YdbResult};
+    use ydb_grpc::ydb_proto::topic::stream_write_message::write_response::write_ack::{
+        MessageWriteStatus, Skipped, Written, WrittenInTx, skipped::Reason,
+    };
+
+    // Infer the actual SDK return type, which ydb does not re-export.
+    fn check<S>(_: impl AsyncFnOnce(&TopicWriter, TopicWriterMessage) -> YdbResult<S>)
+    where
+        S: From<Option<MessageWriteStatus>> + std::fmt::Debug,
+    {
+        let confirmed = |status| super::service::confirms_write(&S::from(status));
+        let skipped = |reason| Some(MessageWriteStatus::Skipped(Skipped { reason }));
+        assert!(confirmed(Some(MessageWriteStatus::Written(Written {
+            offset: 75
+        }))));
+        assert!(confirmed(skipped(Reason::AlreadyWritten as i32)));
+        assert!(!confirmed(skipped(Reason::Unspecified as i32)));
+        assert!(!confirmed(skipped(42)));
+        assert!(!confirmed(None));
+        assert!(!confirmed(Some(MessageWriteStatus::WrittenInTx(
+            WrittenInTx {}
+        ))));
+    }
+    check(TopicWriter::write_with_ack);
 }
 
 #[test]
@@ -290,6 +339,7 @@ async fn cancelled_stream_init_closes_the_sdk_stream() {
                 .with_discovery(StaticDiscovery::new_from_str(endpoint.as_str())?))
         },
         TopicWriterOptions::builder().topic_path("vector").build(),
+        Duration::from_secs(60),
     )
     .await
     .unwrap();
@@ -420,6 +470,7 @@ async fn writer_thread_spawn_failure_returns_an_error() {
         ydb::TopicWriterOptions::builder()
             .topic_path("vector")
             .build(),
+        Duration::from_secs(60),
         |worker| {
             drop(worker);
             Err(std::io::ErrorKind::WouldBlock.into())
@@ -440,9 +491,86 @@ async fn writer_must_signal_readiness_before_startup_succeeds() {
         ydb::TopicWriterOptions::builder()
             .topic_path("vector")
             .build(),
+        Duration::from_secs(60),
         // The thread was spawned but exited before signaling readiness.
         |_worker| Ok(()),
     )
     .await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn timeout_allows_upstream_redelivery() {
+    use vector_lib::event::{BatchNotifier, BatchStatus};
+
+    // Accept a TCP connection but never complete YDB discovery.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config(&format!(
+        r#"
+        endpoint: "grpc://{}/local"
+        topic: "vector"
+        encoding:
+          codec: text
+        acknowledgements:
+          enabled: true
+        request:
+          timeout_secs: 1
+          retry_attempts: 0
+        "#,
+        listener.local_addr().unwrap()
+    ));
+    let (sink, _healthcheck) = SinkConfig::build(&config, SinkContext::default())
+        .await
+        .unwrap();
+    let (batch, status) = BatchNotifier::new_with_receiver();
+    let event = Event::Log(LogEvent::from("retry me")).with_batch_notifier(&batch);
+    drop(batch);
+    let input = futures::stream::iter([event.into()]);
+    timeout(Duration::from_secs(5), sink.run(input))
+        .await
+        .expect("the sink should close after the request times out")
+        .unwrap();
+    assert_eq!(status.await, BatchStatus::Errored);
+}
+
+#[tokio::test]
+async fn retry_replaces_an_unresponsive_session() {
+    use ydb::{AnonymousCredentials, ClientBuilder, StaticDiscovery, TopicWriterOptions};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("grpc://{}", listener.local_addr().unwrap());
+    let mut writer = YdbTopicService::new(
+        move || {
+            Ok(ClientBuilder::new_from_connection_string(&endpoint)?
+                .with_database("/local")
+                .with_credentials(AnonymousCredentials::new())
+                .with_discovery(StaticDiscovery::new_from_str(endpoint.as_str())?))
+        },
+        TopicWriterOptions::builder().topic_path("vector").build(),
+        Duration::from_millis(100),
+    )
+    .await
+    .unwrap();
+    let request = YdbTopicRequest::new(
+        vec![bytes::Bytes::from_static(b"first")],
+        EventFinalizers::default(),
+        RequestMetadata::default(),
+    );
+    // Keep ownership through backoff, as Tower does. The first HTTP/2
+    // handshake never completes even though its TCP socket is still open.
+    let first = writer.call(request.clone());
+    let (_socket, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(timeout(Duration::from_millis(100), first).await.is_err());
+    let second = writer.call(request);
+    let (_next, _) = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("retry should open a new connection")
+        .unwrap();
+    drop(second);
+    timeout(Duration::from_secs(2), writer.shutdown())
+        .await
+        .unwrap();
 }

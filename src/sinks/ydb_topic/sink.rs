@@ -48,6 +48,9 @@ impl YdbTopicSink {
             })
             .filter_map(future::ready)
             .into_driver(self.service)
+            // A timeout or exhausted transient failure can be retried by the
+            // source. Permanent failures have an explicit Rejected response.
+            .with_request_error_status(EventStatus::Errored)
             .protocol("grpc")
             .run()
             .await;

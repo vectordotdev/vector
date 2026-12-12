@@ -1,4 +1,5 @@
 use std::{
+    mem::discriminant,
     ops::ControlFlow,
     sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
@@ -6,11 +7,17 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::future::Shared;
 use snafu::Snafu;
-use tokio::sync::{OnceCell, mpsc, oneshot};
+use tokio::{
+    sync::{OnceCell, mpsc, oneshot, watch},
+    time::Instant,
+};
 
 use ydb::{Client, ClientBuilder, TopicWriter, TopicWriterMessage, TopicWriterOptions, YdbError};
+use ydb_grpc::ydb_proto::{
+    status_ids::StatusCode,
+    topic::stream_write_message::write_response::write_ack::{MessageWriteStatus, Written},
+};
 
 use crate::sinks::prelude::*;
 
@@ -18,7 +25,7 @@ use crate::sinks::prelude::*;
 #[derive(Clone)]
 pub(super) struct YdbTopicRequest {
     /// Shared by every attempt, including a retry after the caller times out.
-    pending: Arc<Mutex<Option<SharedReply>>>,
+    pending: Arc<Mutex<Option<watch::Receiver<WriteState>>>>,
     pub(super) messages: Arc<[Bytes]>,
     finalizers: EventFinalizers,
     metadata: RequestMetadata,
@@ -56,13 +63,14 @@ impl MetaDescriptive for YdbTopicRequest {
 }
 
 pub(super) struct YdbTopicResponse {
+    status: EventStatus,
     events_byte_size: GroupedCountByteSize,
     bytes_sent: usize,
 }
 
 impl DriverResponse for YdbTopicResponse {
     fn event_status(&self) -> EventStatus {
-        EventStatus::Delivered
+        self.status
     }
 
     fn events_sent(&self) -> &GroupedCountByteSize {
@@ -87,6 +95,9 @@ pub(super) enum YdbTopicError {
     #[snafu(display("Failed to write message to YDB topic: {source}"))]
     Write { source: YdbError },
 
+    #[snafu(display("YDB did not confirm a non-transactional write"))]
+    Unconfirmed,
+
     #[snafu(display("The YDB topic writer task has stopped"))]
     Closed,
 }
@@ -107,29 +118,11 @@ impl RetryLogic for YdbTopicRetryLogic {
             YdbTopicError::CreateWriter { source } | YdbTopicError::Write { source } => {
                 is_retriable(source)
             }
+            YdbTopicError::Unconfirmed => true,
             YdbTopicError::Closed => false,
         }
     }
 }
-
-// YDB operation status codes (`Ydb.StatusIds.StatusCode`) that indicate a transient failure.
-const YDB_STATUS_ABORTED: i32 = 400_040;
-const YDB_STATUS_UNAVAILABLE: i32 = 400_050;
-const YDB_STATUS_OVERLOADED: i32 = 400_060;
-const YDB_STATUS_TIMEOUT: i32 = 400_090;
-const YDB_STATUS_BAD_SESSION: i32 = 400_100;
-const YDB_STATUS_SESSION_EXPIRED: i32 = 400_150;
-const YDB_STATUS_UNDETERMINED: i32 = 400_170;
-const YDB_STATUS_SESSION_BUSY: i32 = 400_190;
-
-// gRPC status codes that indicate a transient failure.
-const GRPC_CANCELLED: i32 = 1;
-const GRPC_UNKNOWN: i32 = 2;
-const GRPC_DEADLINE_EXCEEDED: i32 = 4;
-const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
-const GRPC_ABORTED: i32 = 10;
-const GRPC_INTERNAL: i32 = 13;
-const GRPC_UNAVAILABLE: i32 = 14;
 
 /// Connecting fails with a generic error when YDB is unreachable, so only
 /// errors explicitly reported by the server are treated as permanent.
@@ -145,28 +138,32 @@ fn is_retriable_connect_error(error: &YdbError) -> bool {
 /// Transient transport and server errors are retried; errors caused by the
 /// request itself (bad topic, permissions, unsupported codec) are not.
 pub(super) fn is_retriable(error: &YdbError) -> bool {
+    use tonic::Code;
+
     match error {
         YdbError::TransportDial(_) | YdbError::Transport(_) | YdbError::DeadlineExceeded => true,
         YdbError::TransportGRPCStatus(status) => matches!(
-            status.code() as i32,
-            GRPC_CANCELLED
-                | GRPC_UNKNOWN
-                | GRPC_DEADLINE_EXCEEDED
-                | GRPC_RESOURCE_EXHAUSTED
-                | GRPC_ABORTED
-                | GRPC_INTERNAL
-                | GRPC_UNAVAILABLE
+            status.code(),
+            Code::Cancelled
+                | Code::Unknown
+                | Code::DeadlineExceeded
+                | Code::ResourceExhausted
+                | Code::Aborted
+                | Code::Internal
+                | Code::Unavailable
         ),
         YdbError::YdbStatusError(status) => matches!(
-            status.operation_status,
-            YDB_STATUS_ABORTED
-                | YDB_STATUS_UNAVAILABLE
-                | YDB_STATUS_OVERLOADED
-                | YDB_STATUS_TIMEOUT
-                | YDB_STATUS_BAD_SESSION
-                | YDB_STATUS_SESSION_EXPIRED
-                | YDB_STATUS_UNDETERMINED
-                | YDB_STATUS_SESSION_BUSY
+            status.operation_status(),
+            Ok(StatusCode::Aborted
+                | StatusCode::Unavailable
+                | StatusCode::Overloaded
+                | StatusCode::Timeout
+                | StatusCode::BadSession
+                | StatusCode::SessionExpired
+                | StatusCode::Undetermined
+                | StatusCode::SessionBusy
+                | StatusCode::InternalError
+                | StatusCode::Cancelled)
         ),
         // The writer reports a closed or broken write session this way.
         YdbError::Custom(message) => message.contains("writer was closed"),
@@ -181,7 +178,33 @@ pub(super) const MAX_WRITE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WRITE_MESSAGES: usize = 1000;
 
 type WriteResult = Result<(), YdbTopicError>;
-type SharedReply = Shared<oneshot::Receiver<WriteResult>>;
+
+/// The SDK checks the sequence number against the outstanding message, but
+/// returns Ok even for a missing status or an unrecognized skip reason.
+pub(super) fn confirms_write<S>(status: &S) -> bool
+where
+    S: From<Option<MessageWriteStatus>> + std::fmt::Debug,
+{
+    // ydb 0.18 exposes the ACK only as a return type. Its public protobuf
+    // conversion lets us compare the Written variant without inspecting its
+    // offset, depending on enum layout, or allocating on the normal path.
+    let written = S::from(Some(MessageWriteStatus::Written(Written::default())));
+    if discriminant(status) == discriminant(&written) {
+        return true;
+    }
+
+    // There is no public accessor for the nested skip reason. Only accept
+    // this exact duplicate acknowledgement. If its representation changes,
+    // fail closed and retry. The SDK conversion test guards upgrades.
+    format!("{status:?}") == "Skipped(AlreadyWritten)"
+}
+
+// Keep the most recent progress (or the final result) while Tower backs off.
+// Dropping the last receiver also cancels a stale session on the writer thread.
+enum WriteState {
+    Pending(Instant),
+    Finished(WriteResult),
+}
 
 type ClientFactory = Arc<dyn Fn() -> crate::Result<ClientBuilder> + Send + Sync>;
 
@@ -190,7 +213,7 @@ enum Command {
         // The driver owns the payload. A cancelled request waiting in the
         // channel must not retain an entire batch after its retries expire.
         messages: Weak<[Bytes]>,
-        reply: oneshot::Sender<WriteResult>,
+        reply: watch::Sender<WriteState>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -204,14 +227,16 @@ enum Command {
 pub(super) struct YdbTopicService {
     commands: mpsc::UnboundedSender<Command>,
     factory: ClientFactory,
+    timeout: Duration,
 }
 
 impl YdbTopicService {
     pub(super) async fn new(
         factory: impl Fn() -> crate::Result<ClientBuilder> + Send + Sync + 'static,
         options: TopicWriterOptions,
+        timeout: Duration,
     ) -> crate::Result<Self> {
-        Self::new_with_spawn(factory, options, |worker| {
+        Self::new_with_spawn(factory, options, timeout, |worker| {
             std::thread::Builder::new()
                 .name("vector-ydb".into())
                 .spawn(worker)?;
@@ -223,6 +248,7 @@ impl YdbTopicService {
     pub(super) async fn new_with_spawn(
         factory: impl Fn() -> crate::Result<ClientBuilder> + Send + Sync + 'static,
         options: TopicWriterOptions,
+        timeout: Duration,
         spawn_thread: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     ) -> crate::Result<Self> {
         let factory: ClientFactory = Arc::new(factory);
@@ -247,7 +273,11 @@ impl YdbTopicService {
         }))?;
         // A failed I/O driver must still reject startup or configuration reload.
         ready.await??;
-        Ok(Self { commands, factory })
+        Ok(Self {
+            commands,
+            factory,
+            timeout,
+        })
     }
 
     /// The healthcheck runs independently of the write session.
@@ -275,8 +305,8 @@ fn writer_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 // The SDK spawns a detached reconnect task that can stay inside the
 // StreamWrite handshake after its caller is dropped. Keep all SDK writer
-// tasks on one private runtime. Only final cancellation replaces it, so a
-// stalled handshake cannot outlive the session or accumulate across batches.
+// tasks on one private runtime. Restart it on cancellation or timeout so a
+// stalled handshake or a failed token refresh cannot poison the next attempt.
 fn run_writer(
     mut runtime: tokio::runtime::Runtime,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -322,25 +352,22 @@ impl WriterTask {
     ) -> ControlFlow<Option<oneshot::Sender<()>>> {
         while let Some(command) = commands.recv().await {
             match command {
-                Command::Write {
-                    messages,
-                    mut reply,
-                } => {
+                Command::Write { messages, reply } => {
                     let Some(messages) = messages.upgrade() else {
                         continue;
                     };
-                    // A retry still owns the shared receiver during backoff.
-                    // Only final cancellation discards the SDK's pending data.
-                    tokio::select! {
+                    let result = tokio::select! {
                         biased;
                         () = reply.closed() => return ControlFlow::Continue(()),
-                        result = self.write(&messages) => {
-                            if result.is_err() {
-                                self.writer = None;
-                            }
-                            _ = reply.send(result);
-                        }
+                        result = self.write(&messages, &reply) => result,
+                    };
+                    if result.is_err() {
+                        // A rejected write invalidates the writer, but should
+                        // not restart discovery and authentication. A stalled
+                        // retry cancels the entire runtime via reply.closed().
+                        self.writer = None;
                     }
+                    _ = reply.send(WriteState::Finished(result));
                 }
                 Command::Shutdown { reply } => {
                     self.stop().await;
@@ -352,7 +379,11 @@ impl WriterTask {
         ControlFlow::Break(None)
     }
 
-    async fn write(&mut self, messages: &[Bytes]) -> WriteResult {
+    async fn write(
+        &mut self,
+        messages: &[Bytes],
+        reply: &watch::Sender<WriteState>,
+    ) -> WriteResult {
         let writer = if let Some(writer) = &self.writer {
             writer
         } else {
@@ -385,10 +416,18 @@ impl WriterTask {
                     .map_err(|source| YdbTopicError::Write { source })?;
                 acks.push(ack);
             }
-            future::try_join_all(acks)
+            let statuses = future::try_join_all(acks)
                 .await
                 .map_err(|source| YdbTopicError::Write { source })?;
+            if !statuses.iter().all(confirms_write) {
+                return Err(YdbTopicError::Unconfirmed);
+            }
             remaining = rest;
+            if !remaining.is_empty() {
+                // A large batch can span several writes. Don't restart a
+                // healthy session just because the whole batch took longer.
+                reply.send_replace(WriteState::Pending(Instant::now()));
+            }
         }
         Ok(())
     }
@@ -439,27 +478,50 @@ impl Service<YdbTopicRequest> for YdbTopicService {
         } = request;
         // Register synchronously in driver order. Tower clones the request
         // before calling the service, so even an unpolled attempt owns a slot.
-        let response = {
+        let mut response = {
             let mut slot = pending.lock().expect("YDB request lock poisoned");
+            // Only retry a stalled write after Tower's timeout and backoff.
+            // Reuse a late ACK, even if it arrived after the timeout.
+            if slot.as_ref().is_some_and(|rx| {
+                matches!(&*rx.borrow(), WriteState::Pending(since) if since.elapsed() >= self.timeout)
+            }) {
+                *slot = None;
+            }
             slot.get_or_insert_with(|| {
-                let (reply, receiver) = oneshot::channel();
+                let (reply, receiver) = watch::channel(WriteState::Pending(Instant::now()));
                 _ = self.commands.send(Command::Write {
                     messages: Arc::downgrade(&messages),
                     reply,
                 });
-                receiver.shared()
+                receiver
             })
             .clone()
         };
 
         Box::pin(async move {
-            if let Err(error) = response.await.map_err(|_| YdbTopicError::Closed)? {
-                // A failed session needs a new attempt. A timeout only drops
-                // this waiter and leaves the shared result intact.
+            let result = loop {
+                if let WriteState::Finished(result) = &*response.borrow_and_update() {
+                    break result.clone();
+                }
+                response
+                    .changed()
+                    .await
+                    .map_err(|_| YdbTopicError::Closed)?;
+            };
+            let status = if let Err(error) = result {
                 *pending.lock().expect("YDB request lock poisoned") = None;
-                return Err(error);
-            }
+                if YdbTopicRetryLogic.is_retriable_error(&error) {
+                    return Err(error);
+                }
+                // Report a permanent rejection through the driver response. Only
+                // transient errors should be eligible for upstream redelivery.
+                error!(message = "YDB rejected the write request.", %error, internal_log_rate_limit = true);
+                EventStatus::Rejected
+            } else {
+                EventStatus::Delivered
+            };
             Ok(YdbTopicResponse {
+                status,
                 events_byte_size: metadata.into_events_estimated_json_encoded_byte_size(),
                 // ComponentBytesSent measures the payload before compression.
                 bytes_sent: messages.iter().map(Bytes::len).sum(),
