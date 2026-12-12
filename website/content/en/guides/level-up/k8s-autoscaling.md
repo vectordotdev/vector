@@ -1,0 +1,562 @@
+---
+date: "2026-07-01"
+title: Scaling Vector on Kubernetes by load balancing
+short: K8s autoscaling
+description: Learn how to take a CPU-bound Vector deployment beyond one pod on Kubernetes by measuring capacity, distributing HTTP traffic, and configuring autoscaling.
+authors: ["thomasqueirozb"]
+domain: platforms
+weight: 7
+tags: ["level up", "guides", "guide", "kubernetes", "load balancing", "nginx"]
+---
+
+{{< requirement >}}
+This guide assumes you understand Vector sources, transforms, and sinks, and
+are comfortable with Kubernetes Deployments, Services, CPU requests and
+limits, and Helm releases. You do not need prior experience configuring an HPA.
+
+If you are new to Vector or Kubernetes, start with the
+[Vector quickstart](/docs/setup/quickstart/) and the
+[Kubernetes installation guide](/docs/setup/installation/platforms/kubernetes/).
+This guide builds on a working deployment rather than teaching those basics.
+{{< /requirement >}}
+
+This guide shows how to scale a CPU-bound Vector deployment on Kubernetes
+beyond one pod. By the end, you should be able to:
+
+1. **Measure a single pod's CPU-bound capacity** and use that baseline to
+   estimate replica requirements ([Manual scaling](#metric-gathering-and-manual-scaling)).
+2. **Load balance HTTP requests to new replicas**, then verify that manual
+   scaling improves throughput ([Manual scaling](#metric-gathering-and-manual-scaling)).
+3. **Replace a fixed replica count with CPU-based autoscaling** using the
+   Kubernetes [Horizontal Pod Autoscaler (HPA)](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/),
+   which settles at a stable count with CPU headroom and no over-provisioning
+   ([Automatic scaling with HPA](#automatic-scaling-with-hpa)).
+4. **Recognize when autoscaling cannot protect against event loss** and choose
+   how to handle load while pods start ([Handling sudden bursts](#handling-sudden-bursts)).
+
+If you already operate autoscaled Vector deployments, you can skip the basic
+setup and scaling sections. The sections on
+[burst handling](#handling-sudden-bursts) and
+[HPA rounding and stabilization](#deep-dive-why-the-hpa-can-stabilize-at-six-pods)
+are useful when diagnosing slow scale-up or an unexpected steady-state replica
+count.
+
+All steps in this guide are reproducible. See [Replicating the experiments](#replicating-the-experiments)
+for the manifests and Helm values used.
+
+## Background
+
+To simulate a CPU-bound workload, this guide uses Vector's `parse_regex!` VRL
+function inside a `remap` transform. For every incoming log line, it executes a
+compiled Rust regex, allocates capture-group values, and writes a structured
+event downstream. Under sustained parallel HTTP load, a single Vector pod
+limited to 1 vCPU saturates that core due to regex parsing.
+
+When CPU saturation occurs, Vector applies **backpressure instead of dropping
+events**. Vector's `http_server` source keeps accepting connections but stalls
+on responses until it can process the backlog, so the NGINX Ingress
+Controller and the load generator experience stalled connections. If a request
+fails before Vector accepts its events and the producer does not retry, those
+events are lost. A timeout while waiting for the response does not, by itself,
+establish loss.
+
+## Architecture
+
+The experiments compare one, three, and eight fixed Vector replicas with an
+HPA-managed deployment. All runs use a [K3s](https://k3s.io/) single-node
+cluster on an [Amazon EC2](https://aws.amazon.com/ec2/) `c5.4xlarge` instance
+(16 vCPU, 32 GiB RAM), which reduces latency and network variance in the
+measurements. A local Kubernetes cluster with enough capacity also works,
+although the results may be less consistent.
+
+{{< svg "/img/guides/k8s-autoscaling-architecture.svg" >}}
+
+Every run uses the same load and pod settings. [lading](https://github.com/DataDog/lading)
+sends [Apache Common Log Format](https://httpd.apache.org/docs/current/logs.html#common)
+lines (`apache_common`) at 60 MiB/s over 100 persistent connections.
+Each Vector pod has 1 vCPU and 2 GiB of memory, with `requests == limits` for
+Guaranteed QoS.
+
+The test pipeline has three parts, described here in the order that events flow:
+
+1. Lading: the producer. Lading is used to send `apache_common` log lines at a target rate of
+   60 MiB/s over 100 persistent HTTP connections to the NGINX Ingress Controller, which
+   then routes requests to `Ready` Vector pods.
+2. Vector. We're using the `http_server` source to receive the log lines, a `remap` transform using
+   `parse_regex!` to process them and the `socket` sink to forward them to a drain.
+3. Consumer. A `socat` process effectively voids incoming data by forwarding the TCP stream to
+   `/dev/null`. We do that so there is little to no sink backpressure or latency on Vector's side,
+   allowing us to analyze only ingestion and processing; minimizing external factors.
+
+
+### Load balancing with NGINX Ingress Controller
+
+To distribute traffic across available pods as replicas are created and
+removed, this architecture uses the NGINX Ingress Controller as an HTTP
+layer 7 (L7) load balancer. It routes each request independently, so new pods
+can receive traffic as soon as they become Ready.
+
+Layer 7 routing is necessary because a TCP connection has no request boundary.
+A Kubernetes ClusterIP Service load-balances at layer 4 (L4), so after a client
+connects to a pod, the Service cannot redistribute that connection to a new
+replica. HAProxy in TCP mode has the same limitation: a producer's connection
+remains pinned to one consumer for its lifetime and can leave other consumers
+without traffic.
+
+For this reason, the experiments place the NGINX Ingress Controller in front
+of Vector instead of exposing Vector directly through a ClusterIP Service.
+
+## Setup
+
+In this section we will deploy all necessary components and a single Vector pod.
+
+Deploy the components in the reverse order of the event flow: start with the socket consumer,
+then deploy Vector, and finally start the lading producer and NGINX.
+
+### Consumer
+
+{{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/consumer-chart/templates/consumer.yaml" dir=true collapsed=true >}}
+
+{{< collapsible title="Setup commands" open="false" >}}
+
+```bash
+helm repo add vectordotdev https://helm.vector.dev
+helm repo update
+
+helm upgrade --install consumer manifests/consumer-chart \
+  -n vector-perf --create-namespace --wait --timeout=3m
+```
+
+{{< /collapsible >}}
+
+### Vector
+
+Expand the following code block to see the helm Vector configuration, which includes the actual
+Vector configuration within.
+
+{{< code-file file="content/en/guides/level-up/k8s-autoscaling/values.yaml" dir=true collapsed=true >}}
+
+{{< collapsible title="Setup commands" open="false" >}}
+
+```bash
+helm upgrade --install vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
+  -f values.yaml --set replicas=1 --set autoscaling.enabled=false --wait --timeout=3m
+```
+
+{{< /collapsible >}}
+
+### Producer and NGINX
+
+The following Ingress routes HTTP POST requests to the Vector Service at the request level (L7),
+so every pod receives a share of traffic as soon as it's Ready, independent of how or why the replica count changes:
+
+{{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/ingress-chart/templates/ingress.yaml" dir=true collapsed=true >}}
+
+The Ingress uses the default 60-second `proxy-read-timeout` and `proxy-send-timeout`.
+See [Handling sudden bursts](#handling-sudden-bursts) for how these timeouts affect delivery.
+
+The producer is [lading](https://github.com/DataDog/lading), configured to
+generate `apache_common` log lines at 60 MiB/s across 100 parallel connections:
+
+{{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/producer-chart/templates/producer.yaml" dir=true collapsed=true >}}
+
+{{< collapsible title="Setup commands" open="false" >}}
+
+```bash
+helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+helm repo update
+
+helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+  -n ingress-nginx --create-namespace \
+  --version 4.15.1 \
+  --set controller.service.type=ClusterIP \
+  --set controller.replicaCount=1 \
+  --wait --timeout=3m
+
+helm upgrade --install vector-ingress manifests/ingress-chart \
+  -n vector-perf --wait --timeout=3m
+
+helm upgrade --install producer manifests/producer-chart \
+  -n vector-perf --wait --timeout=3m
+```
+
+{{< /collapsible >}}
+
+## Metric gathering and manual scaling
+
+After the environment is running, collect two samples of Vector's per-component
+counters 30 seconds apart. Calculate throughput from the change in
+`receivedBytesTotal` for the `in` source. This input byte rate is a proxy for
+pipeline throughput, not a measure of successful delivery to the downstream
+consumer. Read per-pod CPU through `kubectl top pods` and average the value
+across all Vector pods.
+
+The scripts in [Replicating the experiments](#replicating-the-experiments) automate
+these measurements.
+
+At 60 MiB/s, the workload is expected to overwhelm a single pod's regex-parsing capacity.
+When the pod reaches CPU saturation, Vector applies backpressure, reducing the rate at which lading can send data.
+
+The pod is pinned near its 1000m CPU limit at 99%, and throughput tops out at
+18.72 MiB/s, confirming the expected CPU ceiling. This per-pod throughput is the
+baseline for the three- and eight-pod measurements.
+
+After collecting the single-pod metrics, scale to three replicas, then eight.
+Collect metrics after each upgrade before continuing to the next replica count:
+
+
+```bash
+# Three pods.
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
+  -f values.yaml --set replicas=3 --set autoscaling.enabled=false --wait --timeout=3m
+
+# Collect metrics...
+
+# Eight pods.
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
+  -f values.yaml --set replicas=8 --set autoscaling.enabled=false --wait --timeout=3m
+```
+
+### Results
+
+<!-- RESULTS-COMPARE-START -->
+
+All three runs use a **60 MiB/s lading workload** (100 parallel connections through the L7 NGINX Ingress Controller),
+with Vector pods limited to **1 vCPU and 2 GiB of memory**.
+
+| | 1 pod | 3 pods | 8 pods |
+| - | ----------------- | ------------------ | ------------------ |
+| Throughput | 18.72 MiB/s | 54.13 MiB/s | **59.63 MiB/s** |
+| Events/s | 147,231 | 425,653 | 468,880 |
+| CPU per pod | ~990m (99%) | ~960m (96%) | ~440m (44%) |
+| Bottleneck | Vector CPU | Vector CPU | **None** |
+| Scaling vs. single pod | 1× | 2.89× | **3.19×** |
+
+<!-- RESULTS-COMPARE-END -->
+
+Three pods remain CPU-bound: based on the single pod results, their combined
+throughput ceiling should be approximately 3 × 18.72 MiB/s = 56.16 MiB/s, below
+the 60 MiB/s workload. The measured 54.13 MiB/s is 2.89× the single-pod
+baseline, confirming that L7 routing makes the added replicas useful.
+
+Eight pods remove the CPU bottleneck, but leave over half of each pod's capacity
+unused at 44% average CPU utilization. Each pod handles approximately 7.5 MiB/s,
+with load distributed evenly across all eight pods. Three pods are too few;
+eight provide more capacity than this workload needs.
+
+## Automatic scaling with HPA
+
+Manual scaling confirmed that additional pods increase throughput, but choosing
+a fixed replica count means trading spare capacity for the risk of CPU saturation.
+As traffic changes, we would need to keep monitoring utilization and adjusting
+that count ourselves. For CPU-bound workloads like this one, the HPA automates
+those adjustments, adding pods when CPU utilization rises and removing them
+when demand falls. This makes it a better fit for most deployments with varying
+traffic than a fixed, manually managed replica count.
+
+We can now configure the HPA to keep average CPU utilization around a 70%
+target, leaving headroom without keeping all eight pods running.
+
+We'll do this by first scaling down back to one pod and then setting up HPA.
+
+{{< collapsible title="Scale down and HPA setup" open="false" >}}
+
+```bash
+# Reset to 1 pod and keep autoscaling disabled until the scale-down completes.
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
+  -f values.yaml --set replicas=1 --set autoscaling.enabled=false --wait --timeout=3m
+
+# Create HPA (70% CPU target, 1–8 replicas) through the Vector release.
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
+  -f values.yaml --set replicas=1 \
+  --set autoscaling.enabled=true \
+  --set autoscaling.minReplicas=1 \
+  --set autoscaling.maxReplicas=8 \
+  --set autoscaling.targetCPUUtilizationPercentage=70 \
+  --set autoscaling.behavior.scaleDown.stabilizationWindowSeconds=60 \
+  --wait --timeout=3m
+```
+
+{{< /collapsible >}}
+
+Based on the single-pod results, we can estimate how many pods we would need
+to spin up to stay under CPU saturation while keeping some headroom. The
+saturation crossover is 60 / 18.72 ≈ **3.21 pods** at 100% CPU. At a 70%
+utilization target, the expected equilibrium is ⌈3.21 / 0.70⌉ = ⌈4.58⌉ = **5 pods**.
+
+The following timeline shows how the HPA scales the deployment from one replica to five replicas:
+<!-- RESULTS-HPA-START -->
+
+| Time | Replicas | Avg CPU | Event |
+| ---- | -------- | ------- | ----- |
+| t=0 s | **1** | — | HPA starts |
+| t=15 s | **2** | — | HPA scales 1→2 |
+| t=45 s | **3** | — | HPA scales 2→3 |
+| t=90 s | **5** | — | HPA scales 3→5 |
+| t=173 s | **5** | **67%** | **Stable, equilibrium** |
+
+Time to equilibrium: **173 seconds (approximately 3 minutes)**, 3 scale events, no manual scaling.
+
+**Throughput at equilibrium: 59.60 MiB/s, 468,613 ev/s, 5 pods, 67% average CPU.**
+
+The HPA settles at five pods: CPU settles at 67%, within the ±10% tolerance band (63–77%) set by the
+[`--horizontal-pod-autoscaler-tolerance`](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
+flag's `0.1` default, and holds stable for four consecutive 15-second intervals (60 seconds).
+
+<!-- RESULTS-HPA-END -->
+
+Repeated runs can settle at a different replica count because the HPA rounds
+its recommendation up to a whole pod. This variation does not change the result:
+the HPA still reaches a stable replica count for the workload. If you are curious
+about why it can settle at six pods instead of five, expand the optional deep dive below.
+
+{{< collapsible title="Deep dive: Why the HPA can stabilize at six pods" open="false" >}}
+All the calculations and empirical evidence suggest that 5 is the correct
+number of pods for the HPA to find the equilibrium. However, repeating the HPA
+experiment a few times might yield different results.
+
+The following timeline shows a test run in which the HPA stabilized at six pods
+instead of the expected five:
+
+| Time | Replicas | Avg CPU | Event |
+| ---- | -------- | ------- | ----- |
+| t=0 s | **1** | — | HPA starts |
+| t=35 s | **2** | 100% | HPA scales 1→2 |
+| t=65 s | **3** | 98% | HPA scales 2→3 |
+| t=110 s | **5** | 99% | HPA scales 3→5 |
+| t=155 s | **6** | 76% | HPA scales 5→6 |
+| t=185 s | **6** | 67% | — |
+| t=216 s | **6** | **61%** | **Stable, equilibrium** |
+
+But ... why did the HPA settle at six pods? We are using the 70% CPU threshold
+and didn't alter the HPA's default 10% tolerance band. Yet the observed CPU
+utilization of 61% is clearly outside the resulting 63–77% target range. This
+happened because the HPA overshot the pod count as the pods parsed data more
+slowly than the benchmark predicted.
+
+However, according to the HPA algorithm, both five pods and six pods are valid
+stable replica counts. When the HPA determines that the current CPU utilization
+falls outside the target range, it calculates the desired number of pods
+according to the following formula
+([source](https://github.com/kubernetes/kubernetes/blob/v1.36.2/pkg/controller/podautoscaler/replica_calculator.go#L117-L118)):
+
+```text
+desired = ⌈ currentReplicas × (currentAvgCPU / 70%) ⌉
+```
+
+This calculation can produce unexpected but valid outcomes, such as the
+six-pod stabilization observed in the repeated HPA run, even when the
+average CPU utilization falls outside the configured target range. When the
+HPA recalculates the desired replica count using the observed 61% CPU
+utilization, it still selects six pods:
+
+```text
+desired = ⌈ 6 × (61% / 70%) ⌉ = ⌈ 5.2285714286 ⌉ = 6
+```
+
+Once the deployment passes the saturation point, the workload is no longer
+CPU-bound. The *total* CPU demand becomes fixed, and the HPA spreads that
+demand across the available pods. Slower pods change this number: A pod that
+parses 10% slower needs approximately 10% more CPU for the same 60 MiB/s
+workload, increasing the total CPU demand. Faster pods reduce the total CPU demand.
+
+Based on the single-pod results, the total workload demand is:
+
+```text
+total CPU demand = (60 / 18.72) × 100% = 320.5 pod-percent
+```
+
+Using the total CPU demand, we can calculate theoretical stabilization pod
+counts. The following table shows the theoretical stabilization points for
+per-pod speeds ranging from 10% faster than the benchmark to 15% slower. A ✅
+indicates a stable resting point.
+
+| Per-pod speed vs. benchmark | +10% faster | Benchmark   | 10% slower  | 15% slower  |
+| --------------------------- | ----------- | ----------- | ----------- | ----------- |
+| Per-pod throughput          | 20.59 MiB/s | 18.72 MiB/s | 16.85 MiB/s | 15.91 MiB/s |
+| Total CPU demand            | 291%        | 321%        | 356%        | 377%        |
+| **4 pods**                  | 73% ✅      | 80%         | 89%         | 94%         |
+| **5 pods**                  | 58% ✅      | 64% ✅      | 71% ✅      | 75% ✅      |
+| **6 pods**                  | 49%         | 53%         | 59% ✅      | 63% ✅      |
+| **7 pods**                  | 42%         | 46%         | 51%         | 54%         |
+
+These values are theoretical because they're based on the single-pod results. Even
+when the HPA stabilized at the expected five pods, the observed CPU utilization
+was around 67% instead of the projected 64%. Real-world scenarios will likely
+fall somewhere in between the benchmark and the 10% slower band, which can lead
+to the results we observed.
+
+Comparing the observed CPU utilization (67%) with the theoretical prediction
+(64.10%) shows a difference of 4.52%:
+
+```text
+((67% - 64.10%) / 64.10%) × 100 = 4.52%
+```
+
+This suggests that the pods in the original HPA run parsed data about
+4.52% more slowly than the benchmark predicted.
+{{< /collapsible >}}
+
+## Results comparison
+
+| | 1 pod | 3 pods | 8 pods | HPA |
+| - | ----------------- | ------------------ | ------------------ | ------------------ |
+| Throughput | 18.72 MiB/s | 54.13 MiB/s | 59.63 MiB/s | **59.60 MiB/s** |
+| Events/s | 147,231 | 425,653 | 468,880 | **468,613** |
+| CPU per pod | ~990m (99%) | ~960m (96%) | ~440m (44%) | **~670m (67%)** |
+| Bottleneck | Vector CPU | Vector CPU | None | None |
+| Scaling vs. single pod | 1× | 2.89× | 3.19× | **3.18×** |
+| Pod count | manual (1) | manual (3) | manual (8) | **auto (5)** |
+
+The HPA delivers throughput comparable to eight manually scaled pods with three fewer pods and no manual scaling.
+The HPA scales to five pods, matching the prediction
+and keeping CPU at 67% instead of
+leaving each pod with roughly 56% of unused CPU capacity.
+
+## Handling sudden bursts
+
+A sudden burst puts logs at risk before the HPA can add capacity. If requests
+time out before Vector accepts their events, those events are lost: the producer
+in this setup does not retry. Even with a constant log stream of 60 MiB/s,
+the CPU was saturated on the single pod before scaling. The HPA scaled from
+1 to 2 to 3 to 5 pods, reaching five at 90 seconds.
+
+Consider a sudden burst that requires nine pods when only two are `Ready`.
+The HPA scales on CPU usage, not on how much traffic is waiting, and checks
+metrics every [15 seconds by default](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/).
+Even if you manually request all nine pods as soon as the burst begins,
+each new pod still needs to start and pass its readiness probe before it can receive traffic.
+
+The ready pods could still process requests during scale-up. NGINX's
+[proxy read and send timeouts](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/configmap/)
+apply to individual requests, not to the time it takes to add capacity. By
+default, NGINX times out if it cannot make progress for 60 seconds while
+sending a request to Vector or reading the response.
+
+This experiment disables [request buffering](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering).
+Once NGINX starts streaming a request body to Vector, it cannot replay the
+body to another pod. With buffering enabled, NGINX would store each request
+body in memory or a temporary file before forwarding it. The same upstream
+timeouts would still apply, and temporary files could exhaust the proxy's
+storage under sustained load.
+
+If a connection fails before NGINX sends the `POST`, it can try another pod.
+By default, NGINX does not retry a `POST` it has already sent upstream. The
+[Lading HTTP generator](https://github.com/DataDog/lading/blob/v0.32.0/lading/src/generator/http.rs#L256-L283)
+does not retry failed requests. If Vector accepted the events but only the response timed out, the
+timeout does not imply event loss. The experiment did not establish whether
+any events were lost during scale-up.
+
+To handle bursts:
+
+- **Put a durable queue before Vector:** Send events to [Kafka](/docs/reference/configuration/sources/kafka/),
+  [Google Cloud Pub/Sub](/docs/reference/configuration/sources/gcp_pubsub/), or
+  another durable broker, then let Vector consume the backlog. Queue depth or
+  consumer lag is also a better scaling signal than CPU for burst demand.
+- **Pre-provision capacity:** Set `minReplicas` high enough to absorb the burst,
+  or scale up on a schedule before a predictable burst.
+- **Scale from backlog:** Use external metrics to scale on queue depth or
+  consumer lag. The queue provides durability while the new pods start; the
+  autoscaler reduces the time needed to drain it.
+- **Make producers retry safely:** Producers can retain unacknowledged events
+  and retry failed requests. Account for possible duplicates when retrying.
+- **Tune proxy timeouts:** If requests stall under load, a longer timeout can
+  give Vector time to resume. It does not preserve events if the request fails.
+- **Do not rely on proxy buffering for durability:** Buffering decouples the
+  producer from Vector, but it does not retain failed requests for later delivery.
+
+## Key takeaways
+
+1. **Avoid the connection-pinning trap.** With long-lived connections behind
+   L4 load balancing, adding pods does not move existing traffic from overloaded
+   pods. Use L7 per-request routing so new replicas receive load immediately.
+
+2. **Measure one pod before sizing the deployment.** Saturate one pod, record
+   its throughput and CPU utilization, and use that baseline to calculate how
+   many replicas the workload requires.
+
+3. **Configure the HPA for headroom, not saturation.** Set CPU requests, then
+   choose a target below 100%. For this workload, a 70% target reduced the
+   required deployment from eight manually provisioned pods to five
+   automatically managed pods.
+
+4. **Do not rely on the HPA alone for sudden bursts.** Requests can arrive
+   faster than the ready pods can process them while new pods start. Keep
+   enough pods ready for a predictable burst or put a durable queue before
+   Vector to hold events until it can process them.
+
+The experiments send Vector's output to a consumer that discards it, so the
+`socket` sink does not limit throughput. In production, a slow sink can apply
+backpressure that bubbles up to the source, causing fewer events to be
+processed, CPU usage to drop, and events to be lost. Because this HPA
+configuration scales on CPU, it can then keep too few replicas.
+
+For your own deployment, the next step is to repeat the single-pod measurement
+with representative traffic in a test environment, then verify traffic reaches
+added replicas before enabling the HPA. Test burst behavior as well as steady-state
+throughput. A stable replica count alone does not establish reliable delivery.
+
+## Replicating the experiments
+
+The Helm values, charts, and scripts used throughout this guide live in
+[`k8s-autoscaling/`](https://github.com/vectordotdev/vector/tree/master/website/content/en/guides/level-up/k8s-autoscaling).
+
+### Tools and cluster requirements
+
+- Kubernetes 1.28 or later (required by the Vector Helm chart)
+- [`helm`](https://helm.sh/) version 3.0 or later, configured for the target cluster
+- [`kubectl`](https://kubernetes.io/docs/reference/kubectl/) for cluster inspection and port-forwarding
+- Python 3.12 or later and [Ansible Core](https://docs.ansible.com/ansible/latest/index.html) 2.20.5
+- The `kubernetes.core` Ansible collection
+- [`grpcurl`](https://github.com/fullstorydev/grpcurl) for metric collection
+- The [Kubernetes Metrics API](https://github.com/kubernetes-sigs/metrics-server);
+  run `kubectl top nodes` to verify that it is available
+- At least 9 allocatable CPUs: 8 for Vector at maximum scale, 0.5 for the
+  consumer, and 0.2 for the producer
+- At least 18 GiB of allocatable memory: 16 GiB for Vector at maximum scale
+  (8 × 2 GiB), 512 MiB for the producer, 64 MiB for the consumer, plus headroom
+  for ingress-nginx and cluster system workloads
+
+You can use any Kubernetes 1.28+ cluster with enough capacity, including a local
+cluster. The [`terraform/`](https://github.com/vectordotdev/vector/tree/master/website/content/en/guides/level-up/k8s-autoscaling/terraform)
+directory provisions the K3s single-node EC2 environment used for the published
+measurements if you want to reduce infrastructure variance.
+
+After deploying the components in [Manual scaling](#metric-gathering-and-manual-scaling), the
+`run-experiment.yaml` Ansible playbook can run all four experiments or one
+selected experiment. It updates the Vector release, waits for the deployment
+to become ready, measures throughput, and manages the chart-provided HPA for
+the autoscaling experiment.
+
+The playbook first scales Vector to 0 replicas with autoscaling disabled and
+waits for its pods to terminate, so every invocation starts from the same clean
+state instead of measuring a transition from the replica count left by a
+previous run. It then installs the producer once with a unique `runId` so the
+lading workload restarts, waits 20 seconds for lading to initialize, and runs
+each experiment in sequence.
+
+Install the collection once from the `k8s-autoscaling/` directory:
+
+```bash
+ansible-galaxy collection install -r scripts/requirements.yaml
+```
+
+The playbook deploys the workloads and runs each experiment in sequence; the
+probe helper (`scripts/probe.py`) waits for the pods to stabilize, measures
+throughput over a 30-second window, and watches the HPA until it reaches
+equilibrium. Helm remains the sole owner of the Deployment and HPA
+configuration. The probe inherits the same `KUBECONFIG` as the playbook and
+prints one JSON result per experiment; the playbook aggregates those results
+and prints the summary.
+
+{{< code-file file="content/en/guides/level-up/k8s-autoscaling/scripts/run-experiment.yaml" collapsed=true >}}
+
+{{< code-file file="content/en/guides/level-up/k8s-autoscaling/scripts/experiment.yaml" collapsed=true >}}
+
+```bash
+# Run all experiments.
+KUBECONFIG=/path/to/kubeconfig ansible-playbook -i localhost, scripts/run-experiment.yaml
+
+# Run one experiment (1, 3, or 8 pods, or hpa).
+KUBECONFIG=/path/to/kubeconfig ansible-playbook -i localhost, scripts/run-experiment.yaml -e experiment=hpa
+```

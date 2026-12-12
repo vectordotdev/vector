@@ -1,0 +1,78 @@
+# Base Helm values shared across all k8s-autoscaling experiments.
+# Each run overrides only replica count and autoscaling settings via `helm upgrade`.
+# Measured against chart 0.63.0 (default image tag 0.63.0-distroless-libc).
+
+# Deployment mode and per-pod resources (requests == limits for Guaranteed QoS).
+role: Stateless-Aggregator
+
+resources:
+  requests:
+    cpu: "1000m"
+    memory: "2Gi"
+  limits:
+    cpu: "1000m"
+    memory: "2Gi"
+
+# Vector pipeline configuration.
+customConfig:
+  data_dir: /vector-data-dir
+
+  api: # Vector's observality API used for readinessProbe and metric snapshots.
+    enabled: true
+    address: "0.0.0.0:8686"
+
+  # HTTP source receiving newline-delimited log lines from NGINX Ingress.
+  sources:
+    in:
+      type: http_server
+      address: "0.0.0.0:9000"
+      framing:
+        method: newline_delimited
+      decoding:
+        codec: bytes
+
+  # CPU-bound regex transform parsing Apache Common Log Format lines.
+  transforms:
+    apache_parser:
+      inputs: ["in"]
+      type: remap
+      source: |
+        . = parse_regex!(.message, r'^(?P<host>[\w\.]+) - (?P<user>[\w\-]+) \[(?P<timestamp>[^\]]*)\] "(?P<method>[\w]+) (?P<path>[^"]*)" (?P<status>[\d]+) (?P<bytes_out>[\d]+)$')
+
+  # TCP sink forwarding parsed JSON events to the consumer drain.
+  sinks:
+    out:
+      inputs: ["apache_parser"]
+      type: socket
+      mode: tcp
+      address: "consumer:9000"
+      encoding:
+        codec: json
+
+readinessProbe:
+  grpc:
+    port: 8686
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  failureThreshold: 3
+
+containerPorts:
+  - name: http-in
+    containerPort: 9000
+    protocol: TCP
+  - name: api
+    containerPort: 8686
+    protocol: TCP
+
+service:
+  enabled: true
+  type: ClusterIP
+  ports:
+    - port: 9000
+      protocol: TCP
+      targetPort: 9000
+      name: http-in
+    - port: 8686
+      protocol: TCP
+      targetPort: 8686
+      name: api

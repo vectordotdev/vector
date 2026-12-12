@@ -1,0 +1,69 @@
+---
+# Lading load generator — POSTs apache_common log lines to NGINX Ingress.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lading-config
+  namespace: {{ .Release.Namespace }}
+data:
+  lading.yaml: |
+    generator:
+      - http:
+          seed: [2, 3, 5, 7, 11, 13, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59,
+                 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137]
+          # NGINX Ingress round-robins each HTTP request to a Ready Vector pod (L7).
+          target_uri: "http://ingress-nginx-controller.ingress-nginx:80/"
+          # Above 1–3 pod capacity so those runs saturate; below 8-pod capacity so HPA settles.
+          bytes_per_second: "60 MiB"
+          # Keeps concurrent requests in flight across all Vector pods.
+          parallel_connections: 100
+          method:
+            post:
+              variant: "apache_common"
+              maximum_prebuild_cache_size_bytes: "256 MiB"
+          headers: {}
+---
+# Single producer pod running Lading continuously with the mounted config.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: producer
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: producer
+  template:
+    metadata:
+      # Updated per experiment run to force a pod restart between runs.
+      annotations:
+        vector.dev/experiment-run: {{ .Values.runId | quote }}
+      labels:
+        app: producer
+    spec:
+      containers:
+        - name: producer
+          image: ghcr.io/datadog/lading:0.32.0
+          args:
+            - "--config-path"
+            - "/config/lading.yaml"
+            - "--no-target"
+            - "--capture-path"
+            - "/tmp/captures"
+            - "--experiment-duration-infinite"
+          # Sized so Lading is not throttled while generating 60 MiB/s.
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: config
+              mountPath: /config
+      volumes:
+        - name: config
+          configMap:
+            name: lading-config

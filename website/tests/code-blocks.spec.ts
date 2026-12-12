@@ -21,33 +21,34 @@ for (const { name, viewport, colorScheme } of [
       .first();
     await expect(server.locator(".code-block-controls .code-sample-filename")).toHaveText("http-server.py");
     const serverCode = server.locator("pre");
-    const serverToggle = server.getByRole("button", { name: "Expand", exact: true });
+    const serverToggle = server.getByRole("button", { name: /^http-server\.py · \d+ lines$/ });
     await expect(serverCode).toBeHidden();
     await expect(serverToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(serverToggle).toHaveAttribute("title", "Expand");
     await serverToggle.focus();
     await page.keyboard.press("Enter");
     await expect(serverCode).toBeVisible();
-    await expect(server.getByRole("button", { name: "Collapse", exact: true })).toHaveAttribute(
-      "aria-expanded",
-      "true"
-    );
+    await expect(serverToggle).toHaveAttribute("aria-expanded", "true");
+    await expect(serverToggle).toHaveAttribute("title", "Collapse");
 
     const config = page
       .locator("#page-content .highlight")
       .filter({ has: page.locator('code[data-lang="yaml"]') })
       .first();
     const code = config.locator("pre");
-    const toggle = config.getByRole("button", { name: "Collapse", exact: true });
+    const toggle = config.getByRole("button", { name: /^vector-start\.yaml · \d+ lines$/ });
+    const content = config.locator(".disclosure-content");
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect(toggle).toHaveAttribute("title", "Collapse");
     await expect(code).toBeVisible();
-    await expect(toggle).toHaveAttribute("aria-controls", (await code.getAttribute("id"))!);
+    await expect(toggle).toHaveAttribute("aria-controls", (await content.getAttribute("id"))!);
     const expandedHeight = (await config.boundingBox())!.height;
 
     await toggle.focus();
     await page.keyboard.press("Enter");
-    const expand = config.getByRole("button", { name: "Expand", exact: true });
-    await expect(expand).toHaveAttribute("aria-expanded", "false");
-    await expect(expand).toBeFocused();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(toggle).toHaveAttribute("title", "Expand");
+    await expect(toggle).toBeFocused();
     await expect(code).toBeHidden();
     expect((await config.boundingBox())!.height).toBeLessThan(expandedHeight / 2);
     const controls = await config.locator(".code-block-controls").boundingBox();
@@ -57,22 +58,21 @@ for (const { name, viewport, colorScheme } of [
     await page.keyboard.press("Space");
     await expect(code).toBeVisible();
     await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect(toggle).toHaveAttribute("title", "Collapse");
     await expect(toggle).toBeFocused();
 
     const shortCommand = page.locator("#page-content .highlight").filter({
       hasText: "vector tap --outputs-of source_0,transform_0"
     });
     await expect(shortCommand.locator("pre")).toBeVisible();
-    await expect(shortCommand.getByRole("button", { name: /^(Collapse|Expand)$/ })).toHaveCount(0);
+    await expect(shortCommand.locator("button[aria-expanded]")).toHaveCount(0);
 
     await toggle.click();
     await page.reload();
     await expect(serverCode).toBeHidden();
     await expect(serverToggle).toHaveAttribute("aria-expanded", "false");
-    await expect(config.getByRole("button", { name: "Collapse", exact: true })).toHaveAttribute(
-      "aria-expanded",
-      "true"
-    );
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect(toggle).toHaveAttribute("title", "Collapse");
     await expect(code).toBeVisible();
   });
 }
@@ -104,7 +104,7 @@ test("copying collapsed snippets includes their entire contents", async ({ conte
     .filter({ has: page.locator('code[data-lang="yaml"]') })
     .first();
   const original = (await config.locator("pre").textContent())!.replace(/\n$/, "");
-  await config.getByRole("button", { name: "Collapse", exact: true }).click();
+  await config.getByRole("button", { name: /^vector-start\.yaml · \d+ lines$/ }).click();
   await config.getByRole("button", { name: "Copy code to clipboard" }).click();
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("copied-code"))).toBe(original);
   await expect(config.locator("pre")).toBeHidden();
@@ -120,9 +120,10 @@ test("long snippets still toggle when the Clipboard API is unavailable", async (
     .filter({ has: page.locator('code[data-lang="yaml"]') })
     .first();
   await expect(page.getByRole("button", { name: "Copy code to clipboard" })).toHaveCount(0);
-  await config.getByRole("button", { name: "Collapse", exact: true }).click();
+  const toggle = config.getByRole("button", { name: /^vector-start\.yaml · \d+ lines$/ });
+  await toggle.click();
   await expect(config.locator("pre")).toBeHidden();
-  await config.getByRole("button", { name: "Expand", exact: true }).click();
+  await toggle.click();
   await expect(config.locator("pre")).toBeVisible();
 });
 
@@ -150,7 +151,7 @@ for (const width of [1280, 390]) {
       const snippet = page.locator('#page-content .highlight[title="vector.yaml"]').first();
       const header = snippet.locator(".code-block-controls");
       await expect(header.locator(".code-sample-filename")).toHaveText("vector.yaml");
-      await expect(snippet.getByRole("button", { name: /^(Collapse|Expand)$/ })).toHaveCount(0);
+      await expect(snippet.locator("button[aria-expanded]")).toHaveCount(0);
       const blockBox = (await snippet.boundingBox())!;
       const headerBox = (await header.boundingBox())!;
       const codeBox = (await snippet.locator("pre").boundingBox())!;
