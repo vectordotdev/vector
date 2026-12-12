@@ -39,6 +39,7 @@ use vector_lib::{
                 metrics::v1::{
                     ExportMetricsServiceRequest, metrics_service_client::MetricsServiceClient,
                 },
+                trace::v1::{ExportTraceServiceRequest, trace_service_client::TraceServiceClient},
             },
         },
     },
@@ -80,7 +81,7 @@ impl SinkBatchSettings for GrpcBatchSettings {
     const TIMEOUT_SECS: f64 = 1.0;
 }
 
-/// Settings for OTLP/gRPC log and metric exports.
+/// Settings for OTLP/gRPC log, metric, and trace exports.
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -547,6 +548,17 @@ impl Service<OtlpGrpcRequest> for OtlpGrpcService {
                         })
                     })
                 }
+                OtlpSignal::Traces(payload) => {
+                    let mut client = TraceServiceClient::with_origin(transport, req.uri);
+                    if let Some(encoding) = compression {
+                        client = client.send_compressed(encoding).accept_compressed(encoding);
+                    }
+                    client.export(rpc.map(|()| payload)).await.map(|response| {
+                        response.into_inner().partial_success.is_some_and(|ps| {
+                            report_partial_success(ps.rejected_spans, &ps.error_message, "traces")
+                        })
+                    })
+                }
             }
             .map_err(|source| OtlpGrpcError::Request { source })?;
 
@@ -618,6 +630,7 @@ impl PreparedEvent {
 enum OtlpSignal<Logs> {
     Logs(Logs),
     Metrics(ExportMetricsServiceRequest),
+    Traces(ExportTraceServiceRequest),
 }
 
 type PreparedSignal = OtlpSignal<PreparedLog>;
@@ -637,6 +650,7 @@ impl PreparedSignal {
             Self::Logs(PreparedLog::Native(log)) => log.export_encoded_len(),
             Self::Logs(PreparedLog::Envelope(request)) => request.encoded_len(),
             Self::Metrics(request) => request.encoded_len(),
+            Self::Traces(request) => request.encoded_len(),
         }
     }
 }
@@ -645,6 +659,7 @@ impl PreparedSignal {
 struct GrpcBatch {
     logs: LogsRequestBuilder,
     metrics: Option<ExportMetricsServiceRequest>,
+    traces: Option<ExportTraceServiceRequest>,
     finalizers: EventFinalizers,
     metadata: Option<RequestMetadata>,
     grouped: bool,
@@ -662,6 +677,13 @@ impl GrpcBatch {
                     self.metrics = Some(request);
                 }
             }
+            OtlpSignal::Traces(request) => {
+                if let Some(traces) = &mut self.traces {
+                    traces.resource_spans.extend(request.resource_spans);
+                } else {
+                    self.traces = Some(request);
+                }
+            }
         }
         self.metadata = Some(match self.metadata.take() {
             Some(metadata) => metadata + &event.metadata,
@@ -674,6 +696,8 @@ impl GrpcBatch {
         let mut metadata = self.metadata?;
         let signal = if let Some(metrics) = self.metrics {
             OtlpSignal::Metrics(metrics)
+        } else if let Some(traces) = self.traces {
+            OtlpSignal::Traces(traces)
         } else {
             let logs = self.logs.finish();
             if self.grouped {
@@ -809,19 +833,32 @@ fn encode_event(
             Ok(OtlpSignal::Logs(PreparedLog::Envelope(request)))
         }
         Event::Log(log) if log.contains(event_path!(RESOURCE_METRICS_JSON_FIELD)) => {
-            serializer.encode(Event::Log(log), &mut buf)?;
-            Ok(OtlpSignal::Metrics(ExportMetricsServiceRequest::decode(
-                buf,
-            )?))
+            serialize_request(serializer, Event::Log(log)).map(OtlpSignal::Metrics)
         }
-        Event::Log(log) if !log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) => Ok(
-            OtlpSignal::Logs(PreparedLog::Native(ResourceLog::from_log_event(log))),
-        ),
-        Event::Log(_) | Event::Trace(_) => {
-            Err("OTLP/gRPC export supports only logs and metrics".into())
+        Event::Log(log) if log.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) => {
+            serialize_request(serializer, Event::Log(log)).map(OtlpSignal::Traces)
+        }
+        Event::Log(log) => Ok(OtlpSignal::Logs(PreparedLog::Native(
+            ResourceLog::from_log_event(log),
+        ))),
+        Event::Trace(trace) => {
+            serialize_request(serializer, Event::Trace(trace)).map(OtlpSignal::Traces)
         }
         Event::Metric(metric) => metric_event_to_export_request(metric).map(OtlpSignal::Metrics),
     }
+}
+
+/// Encode one OTLP-shaped event into its export request.
+fn serialize_request<Request>(
+    serializer: &mut OtlpSerializer,
+    event: Event,
+) -> Result<Request, vector_common::Error>
+where
+    Request: Message + Default,
+{
+    let mut buf = BytesMut::new();
+    serializer.encode(event, &mut buf)?;
+    Ok(Request::decode(buf)?)
 }
 
 /// Drop an event that could not be prepared for export.
@@ -850,6 +887,7 @@ fn reject_event(
 mod tests {
     use super::*;
 
+    use bytes::Bytes;
     use serde_json::json;
     use tokio::{net::TcpListener, sync::mpsc};
     use tokio_stream::wrappers::TcpListenerStream;
@@ -857,13 +895,18 @@ mod tests {
     use tonic_types::ErrorDetails;
     use tracing::instrument::WithSubscriber as _;
     use vector_lib::{
-        codecs::encoding::{Encoder as EventEncoder, Framer, FramingConfig, SerializerConfig},
-        event::{
-            BatchNotifier, BatchStatus, LogEvent, Metric, MetricKind, MetricValue, TraceEvent,
+        codecs::{
+            decoding::format::{Deserializer as _, OtlpDeserializer},
+            encoding::{Encoder as EventEncoder, Framer, FramingConfig, SerializerConfig},
         },
-        opentelemetry::proto::collector::logs::v1::{
-            ExportLogsPartialSuccess, ExportLogsServiceResponse,
-            logs_service_server::{LogsService, LogsServiceServer},
+        config::LogNamespace,
+        event::{BatchNotifier, BatchStatus, LogEvent, Metric, MetricKind, MetricValue},
+        opentelemetry::proto::{
+            collector::logs::v1::{
+                ExportLogsPartialSuccess, ExportLogsServiceResponse,
+                logs_service_server::{LogsService, LogsServiceServer},
+            },
+            trace::v1::{ResourceSpans, ScopeSpans, Span},
         },
     };
 
@@ -1211,6 +1254,7 @@ mod tests {
                     (true, request.encoded_len())
                 }
                 OtlpSignal::Metrics(request) => (false, request.encoded_len()),
+                OtlpSignal::Traces(request) => (false, request.encoded_len()),
             };
             assert!(size <= max_bytes);
             assert_eq!(req.metadata.request_encoded_size(), size);
@@ -1360,16 +1404,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_traces_in_both_event_representations() {
+    fn encodes_native_trace() {
+        let request = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        trace_id: vec![1; 16],
+                        span_id: vec![2; 8],
+                        name: "checkout".to_owned(),
+                        ..Span::default()
+                    }],
+                    ..ScopeSpans::default()
+                }],
+                ..ResourceSpans::default()
+            }],
+        };
+        let event = OtlpDeserializer::default()
+            .parse(Bytes::from(request.encode_to_vec()), LogNamespace::Legacy)
+            .expect("OTLP trace should decode")
+            .remove(0);
+
         let mut serializer = OtlpSerializer::new().unwrap();
-        let mut structured = LogEvent::default();
-        structured.insert(
-            event_path!(RESOURCE_SPANS_JSON_FIELD),
-            Vec::<vrl::value::Value>::new(),
-        );
-        for event in [Event::Trace(TraceEvent::default()), Event::Log(structured)] {
-            assert!(encode_event(&mut serializer, event).is_err());
-        }
+        let OtlpSignal::Traces(encoded) = encode_event(&mut serializer, event).unwrap() else {
+            panic!("expected a traces export request");
+        };
+        let span = &encoded.resource_spans[0].scope_spans[0].spans[0];
+        assert_eq!(span.name, "checkout");
+        assert_eq!(span.trace_id, vec![1; 16]);
+        assert_eq!(span.span_id, vec![2; 8]);
     }
 
     #[test]

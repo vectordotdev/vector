@@ -39,10 +39,10 @@ components: sinks: opentelemetry: {
 			"""]
 		warnings: [
 			"""
-				The gRPC transport accepts logs and metrics. Each request defaults to a maximum
-				of 1,000 events or 4 MiB of uncompressed Protobuf. Set `compression` to `none`,
-				`gzip`, or `zstd` and use `request.headers.authorization` for credentials.
-				gRPC uses the default compression level. Use the HTTP transport for traces.
+				The gRPC transport accepts logs, metrics, and traces. Each request defaults to a
+				maximum of 1,000 events or 4 MiB of uncompressed Protobuf. Set `compression` to
+				`none`, `gzip`, or `zstd` and use `request.headers.authorization` for credentials.
+				gRPC uses the default compression level.
 				""",
 			"""
 				The nested `protocol` block for OTLP/HTTP is deprecated. Use `protocol: http` and move
