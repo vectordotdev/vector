@@ -115,6 +115,18 @@ generated: components: sinks: file: configuration: {
 			"Rendered paths are confined to `base_dir` (derived from the literal prefix of `path` when unset). See the `base_dir` option."
 		]
 	}
+	sync_on_idle_close: {
+		description: """
+			Synchronize file data and metadata to storage when closing an idle file.
+
+			If disabled, Vector still flushes the file and finalizes any compression
+			frame, but relies on filesystem writeback. Recent events can be lost
+			after a system crash or power loss. Shutdown and truncation closes
+			still synchronize open files.
+			"""
+		required: false
+		type: bool: default: true
+	}
 	timezone: {
 		description: """
 			Timezone to use for any date specifiers in template strings.
