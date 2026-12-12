@@ -119,9 +119,9 @@ components: sinks: ydb_topic: {
 			body: """
 				Vector acknowledges a batch only after YDB confirms each message. If a
 				request times out, Vector keeps the original write alive during the retry
-				backoff. A confirmation that arrives during this interval still counts.
-				If the session makes no progress for a full request timeout, the next
-				attempt opens a new session and resends the batch.
+				backoff. Each confirmed message counts as progress, even while the rest
+				of its group is pending. If no confirmation arrives for a full request
+				timeout, the next attempt opens a new session and resends the batch.
 
 				Enable end-to-end acknowledgements on a source that supports retries.
 				After a transient failure exhausts the sink's retries, the source can

@@ -206,6 +206,32 @@ enum WriteState {
     Finished(WriteResult),
 }
 
+// The SDK matches acknowledgements against the front of its send queue.
+// Enqueue the whole group first, then observe each result in sequence.
+async fn wait_for_acks<S>(
+    acks: impl IntoIterator<Item = impl Future<Output = ydb::YdbResult<S>>>,
+    reply: &watch::Sender<WriteState>,
+) -> WriteResult
+where
+    S: From<Option<MessageWriteStatus>> + std::fmt::Debug,
+{
+    for ack in acks {
+        let status = ack
+            .await
+            .map_err(|source| YdbTopicError::Write { source })?;
+        if !confirms_write(&status) {
+            return Err(YdbTopicError::Unconfirmed);
+        }
+        // Only a retry reads the timestamp. Wake the waiting request once,
+        // when the entire batch finishes, even for large groups.
+        reply.send_if_modified(|state| {
+            *state = WriteState::Pending(Instant::now());
+            false
+        });
+    }
+    Ok(())
+}
+
 type ClientFactory = Arc<dyn Fn() -> crate::Result<ClientBuilder> + Send + Sync>;
 
 enum Command {
@@ -416,18 +442,8 @@ impl WriterTask {
                     .map_err(|source| YdbTopicError::Write { source })?;
                 acks.push(ack);
             }
-            let statuses = future::try_join_all(acks)
-                .await
-                .map_err(|source| YdbTopicError::Write { source })?;
-            if !statuses.iter().all(confirms_write) {
-                return Err(YdbTopicError::Unconfirmed);
-            }
+            wait_for_acks(acks, reply).await?;
             remaining = rest;
-            if !remaining.is_empty() {
-                // A large batch can span several writes. Don't restart a
-                // healthy session just because the whole batch took longer.
-                reply.send_replace(WriteState::Pending(Instant::now()));
-            }
         }
         Ok(())
     }
@@ -527,5 +543,31 @@ impl Service<YdbTopicRequest> for YdbTopicService {
                 bytes_sent: messages.iter().map(Bytes::len).sum(),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_refreshes_progress_before_the_group_finishes() {
+        let start = Instant::now();
+        let (reply, progress) = watch::channel(WriteState::Pending(start));
+        let (first, first_rx) = oneshot::channel();
+        let (last, last_rx) = oneshot::channel();
+        let acks = [first_rx, last_rx].map(|ack| async move { ack.await.unwrap() });
+        let mut group = std::pin::pin!(wait_for_acks(acks, &reply));
+        assert!(futures::poll!(&mut group).is_pending());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let written = Some(MessageWriteStatus::Written(Written::default()));
+        first.send(Ok(written)).unwrap();
+        assert!(futures::poll!(&mut group).is_pending());
+        assert!(matches!(*progress.borrow(), WriteState::Pending(t) if t > start));
+        assert!(!progress.has_changed().unwrap());
+
+        last.send(Err(YdbError::DeadlineExceeded)).unwrap();
+        assert!(matches!(group.await, Err(YdbTopicError::Write { .. })));
     }
 }
