@@ -165,8 +165,12 @@ pub(super) fn is_retriable(error: &YdbError) -> bool {
                 | StatusCode::InternalError
                 | StatusCode::Cancelled)
         ),
-        // The writer reports a closed or broken write session this way.
-        YdbError::Custom(message) => message.contains("writer was closed"),
+        // A write racing with session shutdown can see a closed queue
+        // instead of the underlying error. Retry on a fresh writer.
+        YdbError::Custom(message) => matches!(
+            message.as_str(),
+            "message writer was closed" | "message queue is closed for new messages"
+        ),
         _ => false,
     }
 }

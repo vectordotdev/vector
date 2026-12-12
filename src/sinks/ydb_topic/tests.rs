@@ -218,6 +218,12 @@ fn retriable_errors() {
     assert!(is_retriable(&YdbError::Custom(
         "message writer was closed".to_owned()
     )));
+    assert!(is_retriable(&YdbError::Custom(
+        "message queue is closed for new messages".to_owned()
+    )));
+    assert!(!is_retriable(&YdbError::TransportGRPCStatus(
+        tonic::Status::permission_denied("write denied").into()
+    )));
     assert!(!is_retriable(&YdbError::Convert("bad value".to_owned())));
     assert!(!is_retriable(&YdbError::Custom(
         "codec is not supported".to_owned()
