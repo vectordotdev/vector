@@ -1,11 +1,15 @@
 use std::{collections::HashMap, pin::Pin, sync::Arc};
 
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream};
 
 use crate::{
     config::OutputId,
-    event::{Event, EventArray, EventContainer, EventMutRef, into_event_stream},
+    event::{
+        Event, EventArray, EventContainer, EventMutRef, array::events_into_arrays,
+        into_event_stream,
+    },
     schema::Definition,
+    source_sender::chunk_size_events,
 };
 
 mod outputs;
@@ -252,7 +256,11 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
     ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
         // This is an awful lot of boxes
         let stream = stream.flat_map(into_event_stream).boxed();
-        Box::new(self.0).transform(stream).map(Into::into).boxed()
+        Box::new(self.0)
+            .transform(stream)
+            .ready_chunks(chunk_size_events())
+            .flat_map(|events| stream::iter(events_into_arrays(events, None)))
+            .boxed()
     }
 }
 
