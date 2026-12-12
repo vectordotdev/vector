@@ -300,6 +300,7 @@ impl PostgresqlClient {
         let client = if let Some(tls_config) = &self.tls_config {
             let mut builder =
                 SslConnector::builder(SslMethod::tls_client()).context(TlsFailedSnafu)?;
+            vector_lib::tls::apply_cipher_policy(&mut builder).context(TlsFailedSnafu)?;
             builder
                 .set_ca_file(tls_config.ca_file.clone())
                 .context(TlsFailedSnafu)?;
