@@ -91,6 +91,8 @@ pub struct SummaryMetric {
     pub quantiles: Vec<SummaryQuantile>,
     pub sum: f64,
     pub count: u64,
+    /// Whether the `_count` sample was NaN. Only set by [`parse_request_with_nan_counts`].
+    pub has_nan_count: bool,
 }
 
 #[derive(Debug, Default, PartialEq, PartialOrd)]
@@ -114,6 +116,9 @@ pub struct HistogramMetric {
     /// [otel-compat]: https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/compatibility/prometheus_and_openmetrics.md#summaries
     pub sum: Option<f64>,
     pub count: u64,
+    /// Whether the `_count` sample or any `_bucket` sample was NaN. Only set by
+    /// [`parse_request_with_nan_counts`].
+    pub has_nan_count: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -166,6 +171,7 @@ impl GroupKind {
         &mut self,
         prefix_len: usize,
         metric: Metric,
+        allow_nan_counts: bool,
     ) -> Result<Option<Metric>, ParserError> {
         #[expect(
             clippy::string_slice,
@@ -196,18 +202,24 @@ impl GroupKind {
                     let (_, bucket) = line::Metric::parse_value(&bucket)
                         .map_err(Into::into)
                         .context(ParseLabelValueSnafu)?;
-                    let count = try_f64_to_u64(metric.value)?;
-                    matching_group(metrics, key)
-                        .buckets
-                        .push(HistogramBucket { bucket, count });
+                    let count = try_count(metric.value, allow_nan_counts)?;
+                    let series = matching_group(metrics, key);
+                    match count {
+                        Some(count) => series.buckets.push(HistogramBucket { bucket, count }),
+                        None => series.has_nan_count = true,
+                    }
                 }
                 "_sum" => {
                     let sum = metric.value;
                     matching_group(metrics, key).sum = Some(sum);
                 }
                 "_count" => {
-                    let count = try_f64_to_u64(metric.value)?;
-                    matching_group(metrics, key).count = count;
+                    let count = try_count(metric.value, allow_nan_counts)?;
+                    let series = matching_group(metrics, key);
+                    match count {
+                        Some(count) => series.count = count,
+                        None => series.has_nan_count = true,
+                    }
                 }
                 _ => {
                     return Ok(Some(Metric {
@@ -237,8 +249,12 @@ impl GroupKind {
                     matching_group(metrics, key).sum = sum;
                 }
                 "_count" => {
-                    let count = try_f64_to_u64(metric.value)?;
-                    matching_group(metrics, key).count = count;
+                    let count = try_count(metric.value, allow_nan_counts)?;
+                    let series = matching_group(metrics, key);
+                    match count {
+                        Some(count) => series.count = count,
+                        None => series.has_nan_count = true,
+                    }
                 }
                 _ => {
                     return Ok(Some(Metric {
@@ -278,6 +294,15 @@ fn try_f64_to_u64(f: f64) -> Result<u64, ParserError> {
     }
 }
 
+/// Converts a count sample. A NaN is `Ok(None)` when `allow_nan` is set.
+fn try_count(value: f64, allow_nan: bool) -> Result<Option<u64>, ParserError> {
+    if allow_nan && value.is_nan() {
+        Ok(None)
+    } else {
+        try_f64_to_u64(value).map(Some)
+    }
+}
+
 impl MetricGroup {
     fn new(name: String, kind: MetricKind) -> Self {
         let metrics = GroupKind::new(kind);
@@ -306,7 +331,7 @@ impl MetricGroup {
         if !metric.name.starts_with(&self.name) {
             return Ok(Some(metric));
         }
-        self.metrics.try_push(self.name.len(), metric)
+        self.metrics.try_push(self.name.len(), metric, false)
     }
 }
 
@@ -406,6 +431,7 @@ impl MetricGroupSet {
         name: &str,
         labels: &BTreeMap<String, String>,
         sample: &proto::Sample,
+        allow_nan_counts: bool,
     ) -> Result<(), ParserError> {
         let (_, basename, group) = self.get_group(name);
         if let Some(metric) = group.try_push(
@@ -416,6 +442,7 @@ impl MetricGroupSet {
                 value: sample.value,
                 timestamp: Some(sample.timestamp),
             },
+            allow_nan_counts,
         )? {
             let key = GroupKey {
                 timestamp: metric.timestamp,
@@ -456,6 +483,30 @@ pub fn parse_request(
     request: proto::WriteRequest,
     metadata_conflict_strategy: MetadataConflictStrategy,
 ) -> Result<Vec<MetricGroup>, ParserError> {
+    parse_request_inner(request, metadata_conflict_strategy, false)
+}
+
+/// Like [`parse_request`], but a NaN histogram or summary count does not fail the request.
+///
+/// The series is parsed without that count and has `has_nan_count` set so the caller can
+/// decide what to do with it. Other out-of-range counts are still errors.
+///
+/// # Errors
+///
+/// Returns an error for rejected metadata conflicts, missing metric names, or
+/// invalid metric labels or counts other than NaN.
+pub fn parse_request_with_nan_counts(
+    request: proto::WriteRequest,
+    metadata_conflict_strategy: MetadataConflictStrategy,
+) -> Result<Vec<MetricGroup>, ParserError> {
+    parse_request_inner(request, metadata_conflict_strategy, true)
+}
+
+fn parse_request_inner(
+    request: proto::WriteRequest,
+    metadata_conflict_strategy: MetadataConflictStrategy,
+    allow_nan_counts: bool,
+) -> Result<Vec<MetricGroup>, ParserError> {
     let mut groups = MetricGroupSet::default();
 
     for metadata in request.metadata {
@@ -477,7 +528,7 @@ pub fn parse_request(
         };
 
         for sample in timeseries.samples {
-            groups.insert_sample(&name, &labels, &sample)?;
+            groups.insert_sample(&name, &labels, &sample, allow_nan_counts)?;
         }
     }
 
@@ -635,6 +686,7 @@ mod test {
                     ],
                     count: 144_320,
                     sum: Some(53423.0),
+                    has_nan_count: false,
                 },
             ));
         });
@@ -651,6 +703,7 @@ mod test {
                     ],
                     count: 10,
                     sum: Some(5.0),
+                    has_nan_count: false,
                 },
             ));
         });
@@ -671,6 +724,7 @@ mod test {
                     ],
                     count: 4_588_206_224,
                     sum: 1.756_047_3e+07,
+                    has_nan_count: false,
                 },
             ));
         });
@@ -994,6 +1048,7 @@ mod test {
                         ],
                         count: 19,
                         sum: Some(12.0),
+                        has_nan_count: false,
                     })
             );
         });
@@ -1067,6 +1122,7 @@ mod test {
                     quantiles: vec![SummaryQuantile { quantile: 0.5, value: 4.0 }],
                     sum: 0.0,
                     count: 19,
+                    has_nan_count: false,
                 }
             );
         });
@@ -1105,6 +1161,7 @@ mod test {
                         ],
                         count: 21,
                         sum: 12.0,
+                        has_nan_count: false,
                     })
             );
         });
@@ -1160,5 +1217,121 @@ mod test {
             err,
             ParserError::MultipleMetricKinds { name } if name == "go_memstats_alloc_bytes"
         ));
+    }
+
+    // The stale marker from the remote write spec, a NaN with a special bit pattern.
+    const STALE_NAN: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
+
+    fn histogram_request() -> proto::WriteRequest {
+        write_request!(
+            ["one" = Histogram],
+            [
+                [__name__ => "one_bucket", le => "1"] => [ 15 @ 1_395_066_367_700 ],
+                [__name__ => "one_bucket", le => "+Inf"] => [ 19 @ 1_395_066_367_700 ],
+                [__name__ => "one_count"] => [ 19 @ 1_395_066_367_700 ],
+                [__name__ => "one_sum"] => [ 12 @ 1_395_066_367_700 ]
+            ]
+        )
+    }
+
+    #[test]
+    fn parse_request_histogram_nan_count() {
+        for nan in [f64::NAN, STALE_NAN] {
+            let mut request = histogram_request();
+            request.timeseries[2].samples[0].value = nan;
+
+            let error =
+                parse_request(request.clone(), MetadataConflictStrategy::Ignore).unwrap_err();
+            assert!(matches!(error, ParserError::ValueOutOfRange { value, .. } if value.is_nan()));
+
+            let parsed =
+                parse_request_with_nan_counts(request, MetadataConflictStrategy::Ignore).unwrap();
+            assert_eq!(parsed.len(), 1);
+            match_group!(parsed[0], "one", Histogram => |metrics: &MetricMap<HistogramMetric>| {
+                assert_eq!(metrics.len(), 1);
+                let (_, series) = metrics.get_index(0).unwrap();
+                assert!(series.has_nan_count);
+                assert_eq!(series.buckets.len(), 2);
+                assert_eq!(series.sum, Some(12.0));
+            });
+        }
+    }
+
+    #[test]
+    fn parse_request_histogram_nan_bucket_count() {
+        let mut request = histogram_request();
+        request.timeseries[0].samples[0].value = STALE_NAN;
+
+        let error = parse_request(request.clone(), MetadataConflictStrategy::Ignore).unwrap_err();
+        assert!(matches!(error, ParserError::ValueOutOfRange { value, .. } if value.is_nan()));
+
+        let parsed =
+            parse_request_with_nan_counts(request, MetadataConflictStrategy::Ignore).unwrap();
+        match_group!(parsed[0], "one", Histogram => |metrics: &MetricMap<HistogramMetric>| {
+            let (_, series) = metrics.get_index(0).unwrap();
+            assert!(series.has_nan_count);
+            assert_eq!(
+                series.buckets,
+                vec![HistogramBucket { bucket: f64::INFINITY, count: 19 }]
+            );
+            assert_eq!(series.count, 19);
+        });
+    }
+
+    #[test]
+    fn parse_request_summary_nan_count() {
+        for nan in [f64::NAN, STALE_NAN] {
+            let mut request = write_request!(
+                ["one" = Summary],
+                [
+                    [__name__ => "one", quantile => "0.5"] => [ 4 @ 1_395_066_367_700 ],
+                    [__name__ => "one_count"] => [ 21 @ 1_395_066_367_700 ],
+                    [__name__ => "one_sum"] => [ 12 @ 1_395_066_367_700 ]
+                ]
+            );
+            request.timeseries[1].samples[0].value = nan;
+
+            let error =
+                parse_request(request.clone(), MetadataConflictStrategy::Ignore).unwrap_err();
+            assert!(matches!(error, ParserError::ValueOutOfRange { value, .. } if value.is_nan()));
+
+            let parsed =
+                parse_request_with_nan_counts(request, MetadataConflictStrategy::Ignore).unwrap();
+            assert_eq!(parsed.len(), 1);
+            match_group!(parsed[0], "one", Summary => |metrics: &MetricMap<SummaryMetric>| {
+                assert_eq!(metrics.len(), 1);
+                let (_, series) = metrics.get_index(0).unwrap();
+                assert!(series.has_nan_count);
+                assert_eq!(series.quantiles.len(), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn parse_request_with_nan_counts_still_rejects_other_counts() {
+        let mut request = histogram_request();
+        request.timeseries[2].samples[0].value = -1.0;
+
+        let error =
+            parse_request_with_nan_counts(request, MetadataConflictStrategy::Ignore).unwrap_err();
+        assert_eq!(
+            error,
+            ParserError::ValueOutOfRange {
+                value: -1.0,
+                max: u64::MAX
+            }
+        );
+    }
+
+    #[test]
+    fn parse_request_with_nan_counts_keeps_valid_series() {
+        let parsed =
+            parse_request_with_nan_counts(histogram_request(), MetadataConflictStrategy::Ignore)
+                .unwrap();
+        match_group!(parsed[0], "one", Histogram => |metrics: &MetricMap<HistogramMetric>| {
+            let (_, series) = metrics.get_index(0).unwrap();
+            assert!(!series.has_nan_count);
+            assert_eq!(series.count, 19);
+        });
     }
 }
