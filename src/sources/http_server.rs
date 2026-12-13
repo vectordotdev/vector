@@ -1195,6 +1195,37 @@ mod tests {
         }
     }
 
+    /// The program runs in the global timezone, not in the timezone of the host.
+    #[tokio::test]
+    async fn response_source_uses_the_global_timezone() {
+        let (sender, rx) = SourceSender::new_test_finalize(EventStatus::Delivered);
+        let (_guard, address) = next_addr();
+        let mut context = SourceContext::new_test(sender, None);
+        context.globals.timezone = Some(vector_lib::TimeZone::Named(chrono_tz::Asia::Tokyo));
+        let program = r#"
+            to_string(to_unix_timestamp(parse_timestamp!("2024-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")))
+        "#;
+        let config = SimpleHttpConfig {
+            address,
+            response_source: Some(program.to_owned()),
+            ..SimpleHttpConfig::default()
+        };
+        tokio::spawn(async move { config.build(context).await.unwrap().await.unwrap() });
+        wait_for_tcp(address).await;
+
+        spawn_collect_n(
+            async move {
+                let resp = post_raw(address, "hello\n").await;
+                assert_eq!(resp.status().as_u16(), 200);
+                // Midnight in Tokyo is 15:00 UTC on the day before.
+                assert_eq!(resp.text().await.unwrap(), "1704034800");
+            },
+            rx,
+            1,
+        )
+        .await;
+    }
+
     /// A program that unconditionally `abort`s has a `never` return type and must still build,
     /// so the return-type check does not reject valid reject-only programs.
     #[tokio::test]

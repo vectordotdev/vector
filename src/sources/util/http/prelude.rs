@@ -194,6 +194,7 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
             .transpose()?;
         let path = path.to_owned();
         let acknowledgements = cx.acknowledgements;
+        let timezone = cx.globals.timezone();
         let enable_source_ip = self.enable_source_ip();
 
         Ok(Box::pin(async move {
@@ -298,6 +299,7 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                             response_code,
                             reject_code,
                             response_source,
+                            timezone,
                             cx.out.clone(),
                         )
                     },
@@ -387,13 +389,14 @@ async fn handle_request(
     response_code: StatusCode,
     reject_code: StatusCode,
     response_source: Option<Arc<Program>>,
+    timezone: TimeZone,
     mut out: SourceSender,
 ) -> Result<warp::reply::Response, Rejection> {
     match events {
         Ok(mut events) => {
             let decision = match response_source {
                 Some(ref program) => {
-                    build_vrl_response(&events, program, response_code, reject_code)
+                    build_vrl_response(&events, program, response_code, reject_code, timezone)
                         .inspect_err(|_| {
                             emit(ComponentEventsDropped::<UNINTENTIONAL> {
                                 count: events.len(),
@@ -464,6 +467,7 @@ fn build_vrl_response(
     program: &Program,
     default_status: StatusCode,
     reject_code: StatusCode,
+    timezone: TimeZone,
 ) -> Result<VrlResponseDecision, Rejection> {
     let event_values: Vec<Value> = events
         .iter()
@@ -474,7 +478,7 @@ fn build_vrl_response(
     let target_value = Value::Array(event_values);
     let mut target = VrlTarget::LogEvent(target_value, EventMetadata::default());
 
-    match Runtime::default().resolve(&mut target, program, &TimeZone::default()) {
+    match Runtime::default().resolve(&mut target, program, &timezone) {
         // The program called `abort`. Suppress event forwarding and respond immediately.
         //
         // The abort message can be either:
