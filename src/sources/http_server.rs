@@ -1110,6 +1110,34 @@ mod tests {
         .await;
     }
 
+    /// Hyper sets the framing headers from the body, so the program cannot override them.
+    #[tokio::test]
+    async fn response_source_framing_headers_are_skipped() {
+        assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
+            let program = r#"
+                {
+                    "body": "ok",
+                    "headers": { "content-length": "100", "x-test": "kept" }
+                }
+            "#;
+            let (rx, addr) = source_with_program(program, None).await;
+
+            spawn_collect_n(
+                async move {
+                    let resp = post_raw(addr, "hello\n").await;
+                    assert_eq!(resp.status().as_u16(), 200);
+                    assert_eq!(resp.headers()["content-length"], "2");
+                    assert_eq!(resp.headers()["x-test"], "kept");
+                    assert_eq!(resp.text().await.unwrap(), "ok");
+                },
+                rx,
+                1,
+            )
+            .await;
+        })
+        .await;
+    }
+
     /// A program that unconditionally `abort`s has a `never` return type and must still build,
     /// so the return-type check does not reject valid reject-only programs.
     #[tokio::test]

@@ -26,7 +26,10 @@ use warp::{
         BoxedFilter,
         path::{FullPath, Tail},
     },
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+        header::{CONTENT_LENGTH, TRANSFER_ENCODING},
+    },
     reject::Rejection,
     reply::Reply,
 };
@@ -594,6 +597,12 @@ fn insert_validated_header(builder: &mut warp::http::response::Builder, name: &s
             return;
         }
     };
+    // Hyper sets these from the body. A value that disagrees with the body breaks the framing of
+    // the response.
+    if header_name == CONTENT_LENGTH || header_name == TRANSFER_ENCODING {
+        warn!(message = "Skipping response framing header.", header = %name);
+        return;
+    }
     let header_value = match HeaderValue::from_bytes(value) {
         Ok(value) => value,
         Err(error) => {
