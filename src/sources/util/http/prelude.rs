@@ -10,7 +10,7 @@ use vector_lib::{
     EstimatedJsonEncodedSizeOf, TimeZone,
     config::LogNamespace,
     event::{BatchNotifier, BatchStatus, BatchStatusReceiver, Event, EventMetadata, VrlTarget},
-    internal_event::emit,
+    internal_event::{ComponentEventsDropped, INTENTIONAL, UNINTENTIONAL, emit},
 };
 use vrl::{
     compiler::{
@@ -393,7 +393,13 @@ async fn handle_request(
         Ok(mut events) => {
             let decision = match response_source {
                 Some(ref program) => {
-                    build_vrl_response(&events, program, response_code, reject_code)?
+                    build_vrl_response(&events, program, response_code, reject_code)
+                        .inspect_err(|_| {
+                            emit(ComponentEventsDropped::<UNINTENTIONAL> {
+                                count: events.len(),
+                                reason: "Response program failed.",
+                            });
+                        })?
                 }
                 None => VrlResponseDecision::Forward(response_code.into_response()),
             };
@@ -401,7 +407,13 @@ async fn handle_request(
             match decision {
                 // The VRL program called `abort`, so drop events and respond immediately.
                 // Acknowledgements are not involved, so the response is never overridden.
-                VrlResponseDecision::Reject(response) => Ok(response),
+                VrlResponseDecision::Reject(response) => {
+                    emit(ComponentEventsDropped::<INTENTIONAL> {
+                        count: events.len(),
+                        reason: "Response program called abort.",
+                    });
+                    Ok(response)
+                }
 
                 // The VRL program returned normally, so forward events to the sink and wait
                 // for the acknowledgement before responding to the HTTP client.

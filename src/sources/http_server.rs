@@ -1138,6 +1138,63 @@ mod tests {
         .await;
     }
 
+    /// Events that the program drops count in `component_discarded_events_total`. An `abort` is
+    /// an intentional drop and a failed program is an unintentional drop.
+    #[tokio::test]
+    async fn response_source_dropped_events_are_counted() {
+        use tracing::Instrument;
+
+        crate::test_util::trace_init();
+
+        for (component_id, program, intentional) in [
+            ("response_source_abort", r#"abort "rejected""#, "true"),
+            (
+                "response_source_failure",
+                "to_string(to_int!(.[0].message))",
+                "false",
+            ),
+        ] {
+            let (_guard, address) = next_addr();
+            let context = SourceContext::new_test(
+                SourceSender::new_test_finalize(EventStatus::Delivered).0,
+                None,
+            );
+            let config = SimpleHttpConfig {
+                address,
+                response_source: Some(program.to_owned()),
+                ..SimpleHttpConfig::default()
+            };
+            // The span tags the metrics of this source, because other tests also count drops.
+            let span = tracing::info_span!("source", component_id);
+            tokio::spawn(
+                async move { config.build(context).await.unwrap().await.unwrap() }.instrument(span),
+            );
+            wait_for_tcp(address).await;
+
+            let resp = post_raw(address, "abc\ndef\n").await;
+            assert!(
+                !resp.status().is_success(),
+                "{component_id} must not succeed"
+            );
+
+            let dropped: f64 = crate::metrics::Controller::get()
+                .unwrap()
+                .capture_metrics()
+                .iter()
+                .filter(|metric| {
+                    metric.name() == "component_discarded_events_total"
+                        && metric.tag_value("component_id").as_deref() == Some(component_id)
+                        && metric.tag_value("intentional").as_deref() == Some(intentional)
+                })
+                .map(|metric| match metric.value() {
+                    crate::event::MetricValue::Counter { value } => *value,
+                    value => panic!("expected a counter, got {value:?}"),
+                })
+                .sum();
+            assert_eq!(dropped, 2.0, "{component_id} must count both events");
+        }
+    }
+
     /// A program that unconditionally `abort`s has a `never` return type and must still build,
     /// so the return-type check does not reject valid reject-only programs.
     #[tokio::test]
