@@ -174,11 +174,12 @@ impl ClickHouseType {
             }
             Self::Map(key_type, value_type) => {
                 let (key_arrow, _): (DataType, bool) = key_type.as_ref().try_into()?;
-                if !matches!(key_arrow, DataType::Utf8) {
-                    return Err("Map keys must be String type.".to_string());
+                if !matches!(key_arrow, DataType::Utf8) && !key_type.is_ipv6() {
+                    return Err("Map keys must be String or IPv6 type.".to_string());
                 }
+                // `to_field` marks IPv6 keys, so the encoder writes them as 16-byte values.
                 let entries = DataType::Struct(Fields::from(vec![
-                    Field::new("keys", DataType::Utf8, false),
+                    key_type.to_field("keys")?.with_nullable(false),
                     value_type.to_field("values")?,
                 ]));
                 Ok(DataType::Map(
@@ -580,6 +581,22 @@ mod tests {
             },
             other => panic!("Expected Map type, got {other:?}"),
         }
+        match ip_type("Map(IPv6, String)")
+            .to_field("m")
+            .unwrap()
+            .data_type()
+        {
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(fields) => {
+                    assert_eq!(fields[0].data_type(), &DataType::FixedSizeBinary(16));
+                    assert!(!fields[0].is_nullable());
+                    assert!(is_marked(&fields[0]));
+                    assert!(!is_marked(&fields[1]));
+                }
+                other => panic!("Expected Struct entries, got {other:?}"),
+            },
+            other => panic!("Expected Map type, got {other:?}"),
+        }
     }
 
     #[test]
@@ -702,7 +719,11 @@ mod tests {
         // Non-string key should error
         let result = convert_type("Map(Int32, String)");
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Map keys must be String"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("Map keys must be String or IPv6")
+        );
     }
 
     #[test]

@@ -562,6 +562,33 @@ mod tests {
         }
 
         #[test]
+        fn test_encode_ip_address_map_keys() {
+            let entries = Field::new(
+                "entries",
+                DataType::Struct(Fields::from(vec![
+                    ip_field("keys", DataType::FixedSizeBinary(16)).with_nullable(false),
+                    Field::new("values", DataType::Utf8, true),
+                ])),
+                false,
+            );
+            let schema = SchemaRef::new(Schema::new(vec![Field::new(
+                "m",
+                DataType::Map(Arc::new(entries), false),
+                true,
+            )]));
+            let mut log = LogEvent::default();
+            log.insert(event_path!("m", "::1"), "loopback");
+            let events = vec![Event::Log(log)];
+
+            let batch = encode_and_decode(events, schema).unwrap();
+            let map = batch.column(0).as_map();
+            let keys = map.keys().as_fixed_size_binary();
+            let loopback: std::net::Ipv6Addr = "::1".parse().unwrap();
+            assert_eq!(keys.value(0), loopback.octets());
+            assert_eq!(map.values().as_string::<i32>().value(0), "loopback");
+        }
+
+        #[test]
         fn test_encode_invalid_ip_address_fails() {
             let schema = SchemaRef::new(Schema::new(vec![ip_field(
                 "ip",
