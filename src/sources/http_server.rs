@@ -14,7 +14,10 @@ use vector_lib::{
     schema::Definition,
 };
 use vrl::{
-    compiler::{CompilationResult, CompileConfig, Program, TypeState},
+    compiler::{
+        CompilationResult, CompileConfig, Program, TypeState,
+        state::{ExternalEnv, LocalEnv},
+    },
     value::{Kind, kind::Collection},
 };
 use warp::http::HeaderMap;
@@ -342,7 +345,14 @@ fn compile_response_source(
     metrics_storage: &vector_vrl_metrics::MetricsStorage,
 ) -> crate::Result<Arc<Program>> {
     let functions = vector_vrl_functions::all();
-    let state = TypeState::default();
+    // At request time `.` holds the array of decoded log events, so compile against that shape.
+    let state = TypeState {
+        local: LocalEnv::default(),
+        external: ExternalEnv::new_with_kind(
+            Kind::array(Collection::any()),
+            Kind::object(Collection::any()),
+        ),
+    };
     let mut config = CompileConfig::default();
     config.set_custom(enrichment_tables.clone());
     config.set_custom(metrics_storage.clone());
@@ -364,10 +374,10 @@ fn compile_response_source(
     // kinds, not merely to contain one of them, so a mixed union such as `if cond { "ok" } else
     // { 1 }` is rejected rather than dropping the batch on the unsupported branch. A program that
     // always `abort`s has a `never` result, which is a subset of any kind and so is allowed.
+    // VRL tracks the kind of an explicit `return` apart from the final expression, so check both.
     let allowed = Kind::bytes().or_object(Collection::any());
-    if allowed
-        .is_superset(&program.final_type_info().result)
-        .is_err()
+    let result = program.final_type_info().result;
+    if allowed.is_superset(result.kind()).is_err() || allowed.is_superset(result.returns()).is_err()
     {
         return Err("`response_source` must return a string or object.".into());
     }
@@ -918,7 +928,7 @@ mod tests {
             let program = r#"
                 {
                     "body": encode_json({ "id": .[0].id }),
-                    "headers": { "X-Event-Id": to_string(.[0].id) }
+                    "headers": { "X-Event-Id": to_string!(.[0].id) }
                 }
             "#;
             let (rx, addr) =
@@ -1052,6 +1062,52 @@ mod tests {
             result.is_err(),
             "a union with an unsupported return kind should fail at build time"
         );
+    }
+
+    /// An explicit `return` of an unsupported kind fails at build time, as the final expression
+    /// does. Otherwise the request gets a 500 and the batch drops.
+    #[tokio::test]
+    async fn response_source_unsupported_explicit_return_fails_at_build() {
+        let result = SimpleHttpConfig {
+            address: "0.0.0.0:0".parse().unwrap(),
+            response_source: Some("if exists(.[0].ok) { return 1 }\n\"ok\"".to_owned()),
+            ..SimpleHttpConfig::default()
+        }
+        .build(SourceContext::new_test(
+            SourceSender::new_test_finalize(EventStatus::Delivered).0,
+            None,
+        ))
+        .await;
+
+        assert!(
+            result.is_err(),
+            "an explicit return of an unsupported kind should fail at build time"
+        );
+    }
+
+    /// The program compiles against `.` as the array of events, so functions that only accept an
+    /// array work.
+    #[tokio::test]
+    async fn response_source_compiles_against_the_event_array() {
+        assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
+            let program = "encode_json(slice!(., 0, 1))";
+            let (rx, addr) =
+                source_with_program(program, Some(JsonDeserializerConfig::default().into())).await;
+
+            spawn_collect_n(
+                async move {
+                    let resp = post_raw(addr, "{\"id\":1}\n{\"id\":2}\n").await;
+                    assert_eq!(resp.status().as_u16(), 200);
+                    let body: serde_json::Value =
+                        serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+                    assert_eq!(body.as_array().map(Vec::len), Some(1));
+                },
+                rx,
+                2,
+            )
+            .await;
+        })
+        .await;
     }
 
     /// A program that unconditionally `abort`s has a `never` return type and must still build,
