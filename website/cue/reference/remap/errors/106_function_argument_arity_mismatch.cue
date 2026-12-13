@@ -1,7 +1,7 @@
 package metadata
 
 remap: errors: "106": {
-	title:       "Function argument arity mismatch"
+	title: "Function argument arity mismatch"
 	description: """
 		A [function call expression](\(urls.vrl_expressions)#regular-expression) invokes a
 		function with too many arguments.

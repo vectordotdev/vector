@@ -12,7 +12,7 @@ components: _amqp: {
 					}
 					direction: "outgoing"
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 		}
@@ -35,7 +35,7 @@ components: _amqp: {
 			"x86_64-unknown-linux-musl":      true
 		}
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: {
@@ -48,7 +48,7 @@ components: _amqp: {
 			warnings: []
 			type: string: {
 				examples: ["amqp://user:password@127.0.0.1:5672/%2f?timeout=10"]
-				syntax: "literal"
+				syntax:   "literal"
 			}
 		}
 	}
@@ -56,7 +56,7 @@ components: _amqp: {
 	how_it_works: {
 		lapin: {
 			title: "Lapin"
-			body:  """
+			body: """
 				The `amqp` source and sink uses [`lapin`](\(urls.lapin)) under the hood. This
 				is a reliable pure rust library that facilitates communication with AMQP servers
 				such as RabbitMQ.

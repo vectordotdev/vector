@@ -67,7 +67,9 @@ use crate::{
     internal_events::EventsReceived,
     shutdown::{ShutdownSignal, SourceShutdownCoordinator},
     topology::task::TaskError,
-    transforms::{SyncTransform, TaskTransform, Transform, TransformOutputs, TransformOutputsBuf},
+    transforms::{
+        ErasedSyncTransform, TaskTransform, Transform, TransformOutputs, TransformOutputsBuf,
+    },
 };
 
 static ENRICHMENT_TABLES: LazyLock<vector_lib::enrichment::TableRegistry> =
@@ -703,6 +705,8 @@ impl<'a> Builder<'a> {
             }
         };
 
+        let (trigger, tripwire) = Tripwire::new();
+
         let cx = SinkContext {
             healthcheck,
             globals: self.config.global.clone(),
@@ -713,6 +717,7 @@ impl<'a> Builder<'a> {
             app_name: crate::get_app_name().to_string(),
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: self.extra_context.clone(),
+            input_detach: Some(tripwire.clone()),
         };
 
         // Registered inside the component span so that the counter picks up its tags.
@@ -725,8 +730,6 @@ impl<'a> Builder<'a> {
             }
             Ok(built) => built,
         };
-
-        let (trigger, tripwire) = Tripwire::new();
 
         let utilization_sender = self
             .utilization_registry
@@ -762,12 +765,17 @@ impl<'a> Builder<'a> {
                     .take_until_if(tripwire),
             )
             .await
-            .map(|()| {
-                debug!("Sink finished normally.");
-                TaskOutput::Sink(rx)
-            })
             .inspect_err(|error| debug!(%error, "Sink finished with an error."))
-            .map_err(Into::into)
+            .map_err(TaskError::from)?;
+
+            // Let the sink flush its final batch before waiting for acknowledgements.
+            // This is a no-op if a reload interrupted the stream before EOF.
+            rx.get_mut()
+                .finish()
+                .await
+                .map_err(|error| TaskError::wrapped(Box::new(error)))?;
+            debug!("Sink finished normally.");
+            Ok(TaskOutput::Sink(rx))
         };
 
         // Connections opened by the healthcheck can be pooled and reused by the sink.
@@ -825,8 +833,6 @@ impl<'a> Builder<'a> {
         input_rx: BufferReceiver<EventArray>,
     ) -> (Task, HashMap<OutputId, fanout::ControlChannel>) {
         match transform {
-            // TODO: avoid the double boxing for function transforms here
-            Transform::Function(t) => self.build_sync_transform(Box::new(t), node, input_rx),
             Transform::Synchronous(t) => self.build_sync_transform(t, node, input_rx),
             Transform::Task(t) => self.build_task_transform(t, node, input_rx),
         }
@@ -834,7 +840,7 @@ impl<'a> Builder<'a> {
 
     fn build_sync_transform(
         &self,
-        t: Box<dyn SyncTransform>,
+        t: Arc<dyn ErasedSyncTransform>,
         node: TransformNode,
         input_rx: BufferReceiver<EventArray>,
     ) -> (Task, HashMap<OutputId, fanout::ControlChannel>) {
@@ -1287,7 +1293,7 @@ impl TransformNode {
 }
 
 struct Runner {
-    transform: Box<dyn SyncTransform>,
+    transform: Arc<dyn ErasedSyncTransform>,
     input_rx: Option<BufferReceiver<EventArray>>,
     input_type: DataType,
     outputs: TransformOutputs,
@@ -1298,7 +1304,7 @@ struct Runner {
 
 impl Runner {
     fn new(
-        transform: Box<dyn SyncTransform>,
+        transform: Arc<dyn ErasedSyncTransform>,
         input_rx: BufferReceiver<EventArray>,
         timer_tx: UtilizationComponentSender,
         input_type: DataType,
@@ -1337,6 +1343,7 @@ impl Runner {
         const INLINE_BATCH_SIZE: usize = 128;
 
         let mut outputs_buf = self.outputs.new_buf_with_capacity(INLINE_BATCH_SIZE);
+        let mut executor = Arc::clone(&self.transform).create_executor();
 
         let mut input_rx = self
             .input_rx
@@ -1346,12 +1353,25 @@ impl Runner {
             .filter(move |events| ready(filter_events_type(events, self.input_type)));
 
         self.timer_tx.try_send_start_wait();
-        while let Some(events) = input_rx.next().await {
-            self.on_events_received(&events);
-            self.transform.transform_all(events, &mut outputs_buf);
-            self.send_outputs(&mut outputs_buf)
-                .await
-                .map_err(TaskError::wrapped)?;
+        let mut control_channels_open = true;
+        loop {
+            tokio::select! {
+                biased;
+
+                open = self.outputs.recv_control_message(), if control_channels_open => {
+                    control_channels_open = open;
+                }
+                events = input_rx.next() => {
+                    let Some(events) = events else {
+                        break;
+                    };
+                    self.on_events_received(&events);
+                    executor.transform_all(events, &mut outputs_buf);
+                    self.send_outputs(&mut outputs_buf)
+                        .await
+                        .map_err(TaskError::wrapped)?;
+                }
+            }
         }
 
         Ok(TaskOutput::Transform)
@@ -1370,6 +1390,7 @@ impl Runner {
 
         let mut in_flight = FuturesOrdered::new();
         let mut shutting_down = false;
+        let mut control_channels_open = true;
 
         self.timer_tx.try_send_start_wait();
         loop {
@@ -1387,6 +1408,11 @@ impl Runner {
                     }
                 }
 
+                // Disabled once input ends, so that the `else` branch can end the loop.
+                open = self.outputs.recv_control_message(), if control_channels_open && !shutting_down => {
+                    control_channels_open = open;
+                }
+
                 input_arrays = input_rx.next(), if in_flight.len() < *TRANSFORM_CONCURRENCY_LIMIT && !shutting_down => {
                     if let Some(input_arrays) = input_arrays {
                         let mut len = 0;
@@ -1395,12 +1421,10 @@ impl Runner {
                             len += events.len();
                         }
 
-                        let mut t = self.transform.clone();
+                        let transform_template = Arc::clone(&self.transform);
                         let mut outputs_buf = self.outputs.new_buf_with_capacity(len);
                         let task = spawn_timed(async move {
-                            for events in input_arrays {
-                                t.transform_all(events, &mut outputs_buf);
-                            }
+                            transform_template.transform_batch(input_arrays, &mut outputs_buf);
                             outputs_buf
                         });
                         in_flight.push_back(task);

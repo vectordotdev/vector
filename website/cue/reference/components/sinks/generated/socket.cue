@@ -10,7 +10,7 @@ generated: components: sinks: socket: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	address: {
 		description: """
@@ -20,7 +20,7 @@ generated: components: sinks: socket: configuration: {
 
 			The address _must_ include a port.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      true
 		type: string: examples: ["92.12.333.224:5000", "https://somehost:5000"]
 	}
@@ -35,13 +35,13 @@ generated: components: sinks: socket: configuration: {
 	}
 	framing: {
 		description:   "Framing configuration."
-		relevant_when: "mode = \"tcp\" or mode = \"unix_stream\" or mode = \"unix_datagram\""
+		relevant_when: #"mode = "tcp" or mode = "unix_stream" or mode = "unix_datagram""#
 		required:      false
 		type:          _schemaDefinitions["codecs::encoding::framing::framer::FramingConfig"]
 	}
 	keepalive: {
 		description:   "TCP keepalive settings for socket-based components."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tcp::TcpKeepaliveConfig>"]
 	}
@@ -65,7 +65,7 @@ generated: components: sinks: socket: configuration: {
 
 			This should be an absolute path.
 			"""
-		relevant_when: "mode = \"unix_stream\" or mode = \"unix_datagram\""
+		relevant_when: #"mode = "unix_stream" or mode = "unix_datagram""#
 		required:      true
 		type: string: examples: ["/path/to/socket"]
 	}
@@ -75,7 +75,7 @@ generated: components: sinks: socket: configuration: {
 
 			If set, the value of the setting is passed via the `SO_SNDBUF` option.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      false
 		type: uint: {
 			examples: [
@@ -86,7 +86,7 @@ generated: components: sinks: socket: configuration: {
 	}
 	tls: {
 		description:   "Configures the TLS options for incoming/outgoing connections."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsEnableableConfig>"]
 	}

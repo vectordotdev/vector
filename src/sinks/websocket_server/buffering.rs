@@ -10,7 +10,7 @@ use vector_lib::{
     event::{Event, MaybeAsLogMut},
     lookup::lookup_v2::ConfigValuePath,
 };
-use vrl::{prelude::VrlValueConvert, value::Value};
+use vrl::value::Value;
 
 use crate::{config::LogNamespace, serde::default_decoding};
 

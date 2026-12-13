@@ -18,8 +18,8 @@ use tokio_util::codec::Decoder;
 use tracing::Instrument;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
-    codecs::{ReadyFrames, StreamDecodingError, internal_events::DecoderFramingError},
-    config::{LegacyKey, LogNamespace, SourceAcknowledgementsConfig},
+    codecs::{ReadyFrames, StreamDecodingError},
+    config::{LegacyKey, LogNamespace},
     event::{BatchNotifier, BatchStatus, Event},
     finalization::AddBatchNotifier,
     internal_event::emit,
@@ -42,6 +42,7 @@ use crate::{
         ConnectionOpen, OpenGauge, SocketBindError, SocketEventsReceived, SocketMode,
         SocketReceiveError, StreamClosedError, TcpBytesReceived, TcpSendAckError,
         TcpSocketTlsConnectionError, TcpSocketTlsHandshakeTimeout, TcpSourceConnectionClosed,
+        TcpSourceFramingError,
     },
     net::is_graceful_tls_shutdown,
     sources::SourceError,
@@ -140,15 +141,13 @@ where
         receive_buffer_bytes: Option<usize>,
         max_connection_duration_secs: Option<u64>,
         tls_handshake_timeout_secs: Option<NonZeroU64>,
+        acknowledgements: bool,
         cx: SourceContext,
-        acknowledgements: SourceAcknowledgementsConfig,
         max_connections: Option<u32>,
         allowlist: Option<Vec<IpNet>>,
         source_name: &'static str,
         log_namespace: LogNamespace,
     ) -> crate::Result<crate::sources::Source> {
-        let acknowledgements = cx.do_acknowledgements(acknowledgements);
-
         Ok(Box::pin(async move {
             let listenfd = ListenFd::from_env();
             let listener = try_bind_tcp_listener(addr, listenfd, &tls, tls_reloader, allowlist)
@@ -474,7 +473,7 @@ async fn handle_stream<T>(
                     }
                     Some(Err(error)) => {
                         if !<<T as TcpSource>::Error as StreamDecodingError>::can_continue(&error) {
-                            emit(DecoderFramingError { error });
+                            emit(TcpSourceFramingError { error, peer_addr });
                             break;
                         }
                     }
@@ -496,9 +495,12 @@ fn close_socket(socket: &MaybeTlsIncomingStream<TcpStream>) -> bool {
     // Close our write part of TCP socket to signal the other side
     // that it should stop writing and close the channel.
     if let Some(stream) = socket.get_ref() {
-        let socket = SockRef::from(stream);
-        if let Err(error) = socket.shutdown(std::net::Shutdown::Write) {
-            warn!(message = "Failed in signalling to the other side to close the TCP channel.", %error);
+        if let Err(error) = SockRef::from(stream).shutdown(std::net::Shutdown::Write) {
+            warn!(
+                message = "Failed in signalling to the other side to close the TCP channel.",
+                %error,
+                peer_addr = %socket.peer_addr(),
+            );
         }
         false
     } else {

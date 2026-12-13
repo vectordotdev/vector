@@ -435,6 +435,17 @@ impl From<super::MetricValue> for MetricValue {
 impl From<super::Metric> for WithMetadata<Metric> {
     fn from(metric: super::Metric) -> Self {
         let (series, data, metadata) = metric.into_parts();
+        let data = Metric::from_event_parts::<true>(series, data, metadata.clone());
+        Self { data, metadata }
+    }
+}
+
+impl Metric {
+    fn from_event_parts<const INCLUDE_DEPRECATED_FIELDS: bool>(
+        series: super::metric::MetricSeries,
+        data: super::metric::MetricData,
+        metadata: EventMetadata,
+    ) -> Self {
         let name = series.name.name;
         let namespace = series.name.namespace.unwrap_or_default();
 
@@ -458,15 +469,18 @@ impl From<super::Metric> for WithMetadata<Metric> {
 
         // Include the "single" value of the tags in order to be forward-compatible with older
         // versions of Vector.
-        let tags_v1 = tags
-            .0
-            .iter()
-            .filter_map(|(tag, values)| {
-                values
-                    .as_single()
-                    .map(|value| (tag.clone(), value.to_string()))
-            })
-            .collect();
+        let tags_v1 = if INCLUDE_DEPRECATED_FIELDS {
+            tags.0
+                .iter()
+                .filter_map(|(tag, values)| {
+                    values
+                        .as_single()
+                        .map(|value| (tag.clone(), value.to_string()))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         // These are the full tag values.
         let tags_v2 = tags
             .0
@@ -483,7 +497,7 @@ impl From<super::Metric> for WithMetadata<Metric> {
             .collect();
 
         #[allow(deprecated)]
-        let data = Metric {
+        Self {
             name,
             namespace,
             namespace_v2: None,
@@ -493,11 +507,9 @@ impl From<super::Metric> for WithMetadata<Metric> {
             kind,
             interval_ms,
             value: Some(metric),
-            metadata: Some(encode_value(metadata.value().clone())),
-            metadata_full: Some(metadata.clone().into()),
-        };
-
-        Self { data, metadata }
+            metadata: INCLUDE_DEPRECATED_FIELDS.then(|| encode_value(metadata.value().clone())),
+            metadata_full: Some(metadata.into()),
+        }
     }
 }
 
@@ -530,7 +542,7 @@ impl From<super::Event> for WithMetadata<EventWrapper> {
 }
 
 impl EventWrapper {
-    /// Converts an event using only the current log value representation.
+    /// Converts an event without constructing deprecated Protobuf fields.
     ///
     /// Binary native encoding continues to use the standard `From` conversion so older
     /// receivers and its wider object-root nesting boundary remain compatible. Native JSON uses
@@ -543,20 +555,30 @@ impl EventWrapper {
                 let log = Log {
                     fields: BTreeMap::new(),
                     value: Some(encode_value(value)),
-                    metadata: Some(encode_value(metadata.value().clone())),
+                    metadata: None,
                     metadata_full: Some(metadata.into()),
                 };
                 Event::Log(log)
             }
             super::Event::Metric(metric) => {
                 let has_namespace = metric.namespace().is_some();
-                let mut metric: Metric = metric.into();
+                let (series, data, metadata) = metric.into_parts();
+                let mut metric = Metric::from_event_parts::<false>(series, data, metadata);
                 if has_namespace {
                     metric.namespace_v2 = Some(std::mem::take(&mut metric.namespace));
                 }
                 Event::Metric(metric)
             }
-            super::Event::Trace(trace) => Event::Trace(trace.into()),
+            super::Event::Trace(trace) => {
+                let (fields, metadata) = trace.into_parts();
+                #[allow(deprecated)]
+                let trace = Trace {
+                    fields: encode_map(fields).fields,
+                    metadata: None,
+                    metadata_full: Some(metadata.into()),
+                };
+                Event::Trace(trace)
+            }
         };
 
         Self { event: Some(event) }
@@ -1128,9 +1150,10 @@ mod tests {
     #[test]
     #[allow(deprecated)]
     fn native_json_log_encoding_does_not_change_native_protobuf_encoding() {
-        let event = crate::event::Event::Log(crate::event::LogEvent::from(vrl::objectmap! {
+        let mut event = crate::event::Event::Log(crate::event::LogEvent::from(vrl::objectmap! {
             "message" => VrlValue::from("hello")
         }));
+        *event.metadata_mut().value_mut() = VrlValue::from("transport metadata");
 
         let native = EventWrapper::from(event.clone()).event.unwrap();
         let native_json = EventWrapper::from_event_for_native_json(event)
@@ -1144,9 +1167,13 @@ mod tests {
         assert!(native.value.is_none());
         assert!(native_json.fields.is_empty());
         assert!(native_json.value.is_some());
+        assert!(native.metadata.is_some());
+        assert!(native_json.metadata.is_none());
+        assert_eq!(native.metadata_full, native_json.metadata_full);
     }
 
     #[test]
+    #[allow(deprecated)]
     fn native_json_metric_encoding_preserves_namespace_presence() {
         for namespace in [None, Some(""), Some("production")] {
             let event = crate::event::Event::Metric(
@@ -1155,7 +1182,8 @@ mod tests {
                     crate::event::MetricKind::Absolute,
                     EventMetricValue::Counter { value: 1.0 },
                 )
-                .with_namespace(namespace.map(str::to_owned)),
+                .with_namespace(namespace.map(str::to_owned))
+                .with_tags(Some(crate::metric_tags!("service" => "api"))),
             );
 
             let native = EventWrapper::from(event.clone()).event.unwrap();
@@ -1171,12 +1199,43 @@ mod tests {
             assert_eq!(native_json.namespace, "");
             assert_eq!(native_json.namespace_v2.as_deref(), namespace);
             assert_eq!(
+                native.tags_v1.get("service").map(String::as_str),
+                Some("api")
+            );
+            assert!(native_json.tags_v1.is_empty());
+            assert_eq!(native.tags_v2, native_json.tags_v2);
+            assert!(native.metadata.is_some());
+            assert!(native_json.metadata.is_none());
+            assert_eq!(native.metadata_full, native_json.metadata_full);
+            assert_eq!(
                 crate::event::Metric::try_from(native_json)
                     .expect("native JSON metric should decode")
                     .namespace(),
                 namespace
             );
         }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn native_json_trace_encoding_omits_legacy_metadata() {
+        let event = crate::event::Event::Trace(crate::event::TraceEvent::from_parts(
+            vrl::objectmap! { "message" => VrlValue::from("hello") },
+            EventMetadata::default_with_value(VrlValue::from("transport metadata")),
+        ));
+
+        let native = EventWrapper::from(event.clone()).event.unwrap();
+        let native_json = EventWrapper::from_event_for_native_json(event)
+            .event
+            .unwrap();
+        let (Event::Trace(native), Event::Trace(native_json)) = (native, native_json) else {
+            panic!("event wrappers did not contain traces");
+        };
+
+        assert_eq!(native.fields, native_json.fields);
+        assert!(native.metadata.is_some());
+        assert!(native_json.metadata.is_none());
+        assert_eq!(native.metadata_full, native_json.metadata_full);
     }
 
     #[test]

@@ -3,12 +3,12 @@ what: "APT/YUM repository configuration that trusts only Datadog signing keys"
 deprecated_since: "0.62.0"
 ---
 
-On **November 30, 2026**, Vector's APT and YUM repositories switch to a new
+On **December 8, 2026**, Vector's APT and YUM repositories switch to a new
 signing key. To continue installing or updating packages after that date, add
 the new key.
 
 On each host that you configured with `setup.vector.dev`, run the following
-commands before November 30, 2026. The script adds the new key and keeps your
+commands before December 8, 2026. The script adds the new key and keeps your
 repository URL, channel, and existing trusted keys:
 
 ```sh

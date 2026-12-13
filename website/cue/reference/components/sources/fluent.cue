@@ -6,11 +6,11 @@ components: sources: fluent: {
 	title: "Fluent"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["sidecar", "aggregator"]
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -28,7 +28,7 @@ components: sources: fluent: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: {
@@ -42,7 +42,7 @@ components: sources: fluent: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -86,7 +86,7 @@ components: sources: fluent: {
 
 	examples: [
 		{
-			title: "Dummy message from fluentd"
+			title:         "Dummy message from fluentd"
 			configuration: {}
 			input: """
 				2021-05-20 16:23:03.021497000 -0400 dummy: {"message":"dummy"}
@@ -99,7 +99,7 @@ components: sources: fluent: {
 			}
 		},
 		{
-			title: "Dummy message from fluent-bit"
+			title:         "Dummy message from fluent-bit"
 			configuration: {}
 			input: """
 				dummy.0: [1621541848.161827000, {"message"=>"dummy"}]
@@ -160,7 +160,7 @@ components: sources: fluent: {
 
 		secure_mode: {
 			title: "Secure forward mode support"
-			body:  """
+			body: """
 				The `fluent` source currently supports using TLS, but does not support the authentication part of the
 				Fluent protocol including:
 

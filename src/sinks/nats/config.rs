@@ -64,15 +64,6 @@ pub(super) struct JetStreamConfig {
     pub(super) headers: Option<NatsHeaderConfig>,
 }
 
-impl From<bool> for JetStreamConfig {
-    fn from(enabled: bool) -> Self {
-        Self {
-            enabled,
-            ..Default::default()
-        }
-    }
-}
-
 /// Configuration for the `nats` sink.
 #[configurable_component(sink(
     "nats",
@@ -85,7 +76,7 @@ pub struct NatsSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -138,7 +129,7 @@ pub struct NatsSinkConfig {
     /// [jetstream]: https://docs.nats.io/nats-concepts/jetstream
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub(super) jetstream: JetStreamConfig,
