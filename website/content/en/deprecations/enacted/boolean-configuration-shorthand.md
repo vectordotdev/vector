@@ -1,13 +1,11 @@
 ---
 what: "Boolean shorthand for object-valued configuration options"
 deprecated_since: "0.60.0"
+removed_in: "0.64.0"
 ---
 
-Boolean shorthand for object-valued configuration options is deprecated. Use the object form instead
-so that each setting has one consistent representation and the options being configured are explicit.
-
-Existing boolean values continue to work. Removal is not yet scheduled. We will give users at least
-one month to migrate before removing this shorthand.
+Vector 0.64.0 removed Boolean shorthand for the object-valued configuration options listed below.
+Use the object form to set their `enabled` field.
 
 This applies to `healthcheck` on sinks, global and sink `acknowledgements`, `jetstream` on the NATS sink,
 and `acknowledgements` on the Splunk HEC source.

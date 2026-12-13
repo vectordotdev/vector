@@ -128,7 +128,7 @@ install_protoc() {
     exit 1
   fi
 
-  unzip -qq "${download_path}" -d "${TMP_DIR}"
+  extract_zip "${download_path}" "${TMP_DIR}"
   mv -f -v "${TMP_DIR}/bin/$(get_bin_name)" "${install_path}"
 }
 

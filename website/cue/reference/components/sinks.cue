@@ -9,13 +9,8 @@ components: sinks: [string]~(Name,_): {
 		inputs: generated.components.sinks.configuration.inputs
 		buffer: generated.components.sinks.configuration.buffer
 		healthcheck: {
-			description: """
-				\(generated.components.sinks.configuration.healthcheck.description)
-
-				A boolean value sets `enabled`; other healthcheck options retain their defaults.
-				"""
-			required: generated.components.sinks.configuration.healthcheck.required
-			type: bool: generated.components.sinks.configuration.healthcheck.type.bool
+			description: generated.components.sinks.configuration.healthcheck.description
+			required:    generated.components.sinks.configuration.healthcheck.required
 			type: object: options: {
 				enabled: generated.components.sinks.configuration.healthcheck.type.object.options.enabled
 

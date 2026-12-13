@@ -10,7 +10,6 @@ sources:
 
   http_source:
     type: "http_server"
-    acknowledgements: true
     address: "0.0.0.0:8282"
 
 ##
@@ -26,6 +25,8 @@ sinks:
   http_sink:
     type: "http"
     inputs: ["http_source"]
+    acknowledgements:
+      enabled: true
     uri: "http://localhost:8080"
     encoding:
       codec: "text"
