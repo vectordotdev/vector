@@ -37,9 +37,9 @@ use crate::{
 use vector_lib::configurable::configurable_component;
 
 mod decompression;
-mod health;
+pub(crate) mod health;
 pub use self::decompression::{DecompressionAndMetrics, DecompressionAndMetricsLayer};
-pub(crate) use self::health::{health_routes, is_health_check};
+pub(crate) use self::health::health_routes;
 
 /// Configuration of gRPC server keepalive parameters.
 #[configurable_component]

@@ -17,7 +17,7 @@ use vector_lib::{
     internal_event::{CounterName, GaugeName},
 };
 
-use crate::sources::util::grpc::is_health_check;
+use crate::sources::util::grpc::health::is_health_check;
 
 /// Request served by the Warp HTTP listener.
 pub(crate) type HttpRequest<B = Incoming> = http::Request<B>;
