@@ -19,8 +19,8 @@
 {{ $groupedChanges = $groupedChanges | append . }}
 {{ end }}
 {{ end }}
-{{ $groups := dict "enhancement" "enhancements" "feat" "new features" "fix" "bug fixes" "security" "security changes" "deprecation" "deprecations" "chore" "chore"}}
-{{ $orderedGroups := slice "security" "feat" "enhancement" "fix" "deprecation" "chore" }}
+{{ $groups := dict "enhancement" "enhancements" "feat" "new features" "perf" "performance improvements" "fix" "bug fixes" "security" "security changes" "deprecation" "deprecations" "chore" "chore"}}
+{{ $orderedGroups := slice "security" "feat" "enhancement" "perf" "fix" "deprecation" "chore" }}
 
 <div class="relative max-w-3xl lg:max-w-5xl mx-auto px-6 lg:px-8 lg:grid lg:grid-cols-5 lg:gap-8 mt-16">
   <main{{ if not $noindex }} id="page-content" data-pagefind-body{{ end }} aria-label="Release notes" class="lg:col-span-4 md:px-0 pb-32">

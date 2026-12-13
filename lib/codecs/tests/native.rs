@@ -6,21 +6,22 @@ use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use codecs::{
     NativeDeserializerConfig, NativeJsonDeserializerConfig, NativeJsonSerializerConfig,
-    NativeSerializerConfig, decoding::format::Deserializer,
+    NativeSerializerConfig, decoding::format::Deserializer as _,
 };
 use proptest::{
     collection::{btree_map, btree_set},
     prelude::*,
     test_runner::Config as ProptestConfig,
 };
+use rstest::rstest;
 use similar_asserts::assert_eq;
-use tokio_util::codec::Encoder;
+use tokio_util::codec::Encoder as _;
 use uuid::Uuid;
 use vector_core::{
     config::{ComponentKey, LogNamespace, OutputId},
     event::{
         DatadogMetricOriginMetadata, Event, EventMetadata, LogEvent, Metric, MetricKind,
-        MetricTags, MetricValue, ObjectMap, TraceEvent, Value,
+        MetricTags, MetricValue, ObjectMap, TraceEvent, TraceLayout, Value,
         metric::{Bucket, Quantile, TagValue},
     },
 };
@@ -180,11 +181,22 @@ fn event_metadata(value: BoxedStrategy<Value>) -> BoxedStrategy<EventMetadata> {
             proptest::option::of(any::<u32>()),
             proptest::option::of(any::<u32>()),
             proptest::option::of(any::<u32>()),
+            proptest::option::of(any::<i32>()),
         )),
         proptest::option::of(any::<[u8; 16]>().prop_map(Uuid::from_bytes)),
+        proptest::option::of(bounded_string()),
     )
         .prop_map(
-            |(value, source_id, source_type, upstream_id, secrets, origin, source_event_id)| {
+            |(
+                value,
+                source_id,
+                source_type,
+                upstream_id,
+                secrets,
+                origin,
+                source_event_id,
+                metric_unit,
+            )| {
                 let mut metadata =
                     EventMetadata::default_with_value(value).with_source_event_id(source_event_id);
                 if let Some(source_id) = source_id {
@@ -199,10 +211,14 @@ fn event_metadata(value: BoxedStrategy<Value>) -> BoxedStrategy<EventMetadata> {
                 for (key, value) in secrets {
                     metadata.secrets_mut().insert(key, value);
                 }
-                if let Some((product, category, service)) = origin {
-                    metadata = metadata.with_origin_metadata(DatadogMetricOriginMetadata::new(
-                        product, category, service,
-                    ));
+                if let Some((product, category, service, metric_type)) = origin {
+                    metadata = metadata.with_origin_metadata(
+                        DatadogMetricOriginMetadata::new(product, category, service)
+                            .with_metric_type(metric_type),
+                    );
+                }
+                if let Some(unit) = metric_unit {
+                    metadata.set_datadog_metric_unit(unit);
                 }
                 metadata
             },
@@ -226,8 +242,22 @@ fn event_strategy(
     let metadata = event_metadata(value.clone());
     let log = (value.clone(), metadata.clone())
         .prop_map(|(value, metadata)| Event::Log(LogEvent::from_parts(value, metadata)));
-    let trace = (object_map(value), metadata.clone())
-        .prop_map(|(fields, metadata)| Event::Trace(TraceEvent::from_parts(fields, metadata)));
+    let trace_layout = proptest::option::of(prop_oneof![
+        Just(TraceLayout::Datadog),
+        Just(TraceLayout::OtelFlattened),
+        Just(TraceLayout::OtlpResourceSpans),
+        any::<i32>()
+            .prop_filter("unrecognized trace layout", |value| !matches!(value, 1..=3))
+            .prop_map(TraceLayout::Unrecognized),
+    ]);
+    let trace = (object_map(value), metadata.clone(), trace_layout).prop_map(
+        |(fields, mut metadata, layout)| {
+            if let Some(layout) = layout {
+                metadata.set_trace_layout(layout);
+            }
+            Event::Trace(TraceEvent::from_parts(fields, metadata))
+        },
+    );
     let metric = (
         bounded_string(),
         prop_oneof![Just(MetricKind::Absolute), Just(MetricKind::Incremental)],
@@ -426,4 +456,36 @@ fn native_json_decodes_legacy_trace() {
 
     assert_eq!(trace.get(event_path!("span_id")), Some(&Value::from("abc")));
     assert_eq!(trace.get(event_path!("sampled")), Some(&Value::from(true)));
+}
+
+#[rstest]
+#[case::absent(None)]
+#[case::datadog(Some(TraceLayout::Datadog))]
+#[case::otel_flattened(Some(TraceLayout::OtelFlattened))]
+#[case::otlp_resource_spans(Some(TraceLayout::OtlpResourceSpans))]
+#[case::unspecified(Some(TraceLayout::Unrecognized(0)))]
+#[case::future(Some(TraceLayout::Unrecognized(99)))]
+#[case::negative(Some(TraceLayout::Unrecognized(-1)))]
+fn native_json_preserves_trace_layout(#[case] layout: Option<TraceLayout>) {
+    let mut metadata = EventMetadata::default();
+    if let Some(layout) = layout {
+        metadata.set_trace_layout(layout);
+    }
+    let expected = Event::Trace(TraceEvent::from_parts(ObjectMap::new(), metadata));
+    let mut serializer = NativeJsonSerializerConfig.build();
+    let mut encoded = BytesMut::new();
+    serializer.encode(expected.clone(), &mut encoded).unwrap();
+
+    let mut events = NativeJsonDeserializerConfig::default()
+        .build()
+        .parse(encoded.clone().freeze(), LogNamespace::Legacy)
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    let decoded = events.pop().unwrap();
+    assert_eq!(decoded.metadata().trace_layout(), layout);
+    assert_eq!(decoded, expected);
+
+    let mut reencoded = BytesMut::new();
+    serializer.encode(decoded, &mut reencoded).unwrap();
+    assert_eq!(encoded, reencoded);
 }

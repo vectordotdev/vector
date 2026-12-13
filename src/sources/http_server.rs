@@ -22,7 +22,7 @@ use warp::http::HeaderMap;
 use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
-    config::{Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{Resource, SourceConfig, SourceContext, SourceOutput},
     event::Event,
     format_vrl_diagnostics,
     http::KeepaliveConfig,
@@ -207,9 +207,6 @@ pub struct SimpleHttpConfig {
 
     decoding: Option<DeserializerConfig>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
     #[serde(default)]
@@ -307,7 +304,6 @@ impl Default for SimpleHttpConfig {
             strict_path: true,
             framing: None,
             decoding: Some(default_decoding()),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             keepalive: KeepaliveConfig::default(),
         }
@@ -480,7 +476,6 @@ impl SimpleHttpConfig {
             tls_reloader,
             self.auth.as_ref(),
             cx,
-            self.acknowledgements,
             self.keepalive.clone(),
         )
     }
@@ -714,7 +709,8 @@ mod tests {
         let path = path.to_owned();
         let host_key = OptionalValuePath::from(owned_value_path!(host_key));
         let path_key = OptionalValuePath::from(owned_value_path!(path_key));
-        let context = SourceContext::new_test(sender, None);
+        let mut context = SourceContext::new_test(sender, None);
+        context.acknowledgements = acknowledgements;
         let method = match Method::from_str(method).unwrap() {
             Method::GET => HttpMethod::Get,
             _ => HttpMethod::Post,
@@ -737,7 +733,6 @@ mod tests {
                 method,
                 framing,
                 decoding,
-                acknowledgements: acknowledgements.into(),
                 log_namespace: None,
                 keepalive: KeepaliveConfig::default(),
             }
@@ -1086,13 +1081,13 @@ mod tests {
     ) -> (impl Stream<Item = Event>, SocketAddr) {
         let (sender, recv) = SourceSender::new_test_finalize(status);
         let (_guard, address) = next_addr();
-        let context = SourceContext::new_test(sender, None);
+        let mut context = SourceContext::new_test(sender, None);
+        context.acknowledgements = true;
         let program = response_source.to_owned();
         tokio::spawn(async move {
             SimpleHttpConfig {
                 address,
                 response_source: Some(program),
-                acknowledgements: true.into(),
                 ..SimpleHttpConfig::default()
             }
             .build(context)
@@ -1275,13 +1270,13 @@ mod tests {
         // cannot override the abort response, because we never reach handle_batch_status.
         let (sender, recv) = SourceSender::new_test_finalize(EventStatus::Errored);
         let (_guard, address) = next_addr();
-        let context = SourceContext::new_test(sender, None);
+        let mut context = SourceContext::new_test(sender, None);
+        context.acknowledgements = true;
         let prog = program.to_owned();
         tokio::spawn(async move {
             SimpleHttpConfig {
                 address,
                 response_source: Some(prog),
-                acknowledgements: true.into(),
                 reject_code: StatusCode::BAD_REQUEST,
                 ..SimpleHttpConfig::default()
             }

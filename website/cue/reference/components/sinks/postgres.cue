@@ -33,7 +33,7 @@ components: sinks: postgres: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp", "unix"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -44,21 +44,21 @@ components: sinks: postgres: {
 		requirements: []
 		warnings: [
 			"""
-			[PostgreSQL's default values](\(urls.postgresql_default_values)) defined in the destination table
-			are not supported. If the ingested event is missing a field which is present as a table column,
-			a `null` value will be inserted for that record even if that column has a default value defined.
-			This is a limitation of the `jsonb_populate_recordset` function of PostgreSQL.
+				[PostgreSQL's default values](\(urls.postgresql_default_values)) defined in the destination table
+				are not supported. If the ingested event is missing a field which is present as a table column,
+				a `null` value will be inserted for that record even if that column has a default value defined.
+				This is a limitation of the `jsonb_populate_recordset` function of PostgreSQL.
 
-			As a workaround, you can add a `NOT NULL` constraint to the column, so when inserting an event which is missing that field
-			a `NOT NULL` constraint violation would be raised, and define a [constraint trigger](\(urls.postgresql_constraint_trigger))
-			to catch the exception and set the desired default value.
-			""",
+				As a workaround, you can add a `NOT NULL` constraint to the column, so when inserting an event which is missing that field
+				a `NOT NULL` constraint violation would be raised, and define a [constraint trigger](\(urls.postgresql_constraint_trigger))
+				to catch the exception and set the desired default value.
+				""",
 		]
 	}
 
 	configuration: generated.components.sinks.postgres.configuration & {
 		endpoint: type: string: examples: ["postgres://localhost:5432"]
-		table: type: string: examples: ["my_table"]
+		table: type: string: examples:    ["my_table"]
 	}
 
 	input: {
@@ -77,7 +77,7 @@ components: sinks: postgres: {
 	how_it_works: {
 		inserting_events_into_postgres: {
 			title: "Inserting events into PostgreSQL"
-			body:  """
+			body: """
 
 				In order to insert data into a PostgreSQL table, you must first create a table that matches
 				the json serialization of your event data. Note that this sink accepts `log`, `metric`, and `trace` events

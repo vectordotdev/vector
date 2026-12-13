@@ -16,7 +16,7 @@ remap: features: compilation: {
 
 	characteristics: {
 		fail_safety_checks: {
-			title:       "Fail safety checks"
+			title: "Fail safety checks"
 			description: """
 				At compile time, Vector performs [fail safety](#fail-safety) checks to ensure that
 				all errors thrown by fallible functions are [handled](\(urls.vrl_error_handling)). Fail safety means that

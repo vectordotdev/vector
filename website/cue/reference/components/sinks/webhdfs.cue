@@ -20,10 +20,10 @@ components: sinks: webhdfs: {
 	classes: {
 		delivery: "at_least_once"
 
-		development:   "beta"
-		egress_method: "stream"
+		development:       "beta"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -32,17 +32,17 @@ components: sinks: webhdfs: {
 		healthcheck: enabled: true
 		send: {
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip", "zstd"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			request: {
@@ -56,7 +56,7 @@ components: sinks: webhdfs: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.webhdfs.configuration

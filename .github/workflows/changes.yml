@@ -303,7 +303,7 @@ jobs:
               - "src/sources/kubernetes_logs/**"
               - "lib/k8s-e2e-tests/**"
               - "lib/k8s-test-framework/**"
-              - "scripts/test-e2e-kubernetes.sh"
+              - "vdev/src/commands/e2e/kubernetes.rs"
               - "scripts/build-docker.sh"
               - "scripts/deploy-chart-test.sh"
               - ".github/workflows/k8s_e2e.yml"
@@ -351,6 +351,11 @@ jobs:
               - ".github/actions/setup/**"
             cross-yml:
               - ".github/workflows/cross.yml"
+              - "Cross.toml"
+              - "Makefile"
+              - "scripts/cross/**"
+              - "scripts/environment/download.sh"
+              - "scripts/environment/install-protoc.sh"
               - ".github/workflows/changes.yml"
             unit_mac-yml:
               - ".github/workflows/unit_mac.yml"

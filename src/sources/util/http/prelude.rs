@@ -8,7 +8,7 @@ use tower::ServiceBuilder;
 use tracing::Span;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf, TimeZone,
-    config::{LogNamespace, SourceAcknowledgementsConfig},
+    config::LogNamespace,
     event::{BatchNotifier, BatchStatus, BatchStatusReceiver, Event, EventMetadata, VrlTarget},
     internal_event::emit,
 };
@@ -178,7 +178,6 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
         tls_reloader: Option<TlsAcceptorReloader>,
         auth: Option<&HttpServerAuthConfig>,
         cx: SourceContext,
-        acknowledgements: SourceAcknowledgementsConfig,
         keepalive_settings: KeepaliveConfig,
     ) -> crate::Result<crate::sources::Source> {
         let tls = MaybeTlsSettings::from_config(tls, true)?;
@@ -191,7 +190,7 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
             .map(|a| a.build(&cx.enrichment_tables, &cx.metrics_storage))
             .transpose()?;
         let path = path.to_owned();
-        let acknowledgements = cx.do_acknowledgements(acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let enable_source_ip = self.enable_source_ip();
 
         Ok(Box::pin(async move {

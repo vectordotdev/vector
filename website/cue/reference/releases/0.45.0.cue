@@ -82,7 +82,7 @@ releases: "0.45.0": {
 			contributors: ["esensar", "Quad9DNS"]
 		},
 		{
-			type:        "feat"
+			type: "feat"
 			description: """
 				A new sink for [Keep](\(urls.keep)) was added.
 				"""

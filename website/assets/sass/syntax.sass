@@ -713,6 +713,13 @@ $dark-default-text-color: $gray-200
     // TextWhitespace
     .w
 
+// Reference tables and legends use a darker purple on light backgrounds.
+.vrl-type
+  color: #6D28D9
+
+.dark .vrl-type
+  color: $purple-300
+
 // Build-time Syntect highlighting uses semantic VRL classes in both themes.
 // Code blocks have the same dark background in light and dark mode.
 .chroma .language-vrl
@@ -728,7 +735,7 @@ $dark-default-text-color: $gray-200
   .vrl-variable, .vrl-variable-parameter
     color: $gray-200
 
-  .vrl-variable-builtin, .vrl-constant, .vrl-boolean, .vrl-number
+  .vrl-variable-builtin, .vrl-constant, .vrl-boolean, .vrl-number, .vrl-type
     color: $purple-300
 
   .vrl-string
