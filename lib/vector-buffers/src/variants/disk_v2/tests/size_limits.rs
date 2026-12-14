@@ -472,7 +472,7 @@ async fn writer_try_write_returns_when_buffer_is_full() {
 }
 
 #[tokio::test]
-async fn blocked_write_fails_when_reader_is_dropped() {
+async fn blocked_write_is_dropped_when_reader_is_dropped() {
     with_temp_dir(|dir| {
         let data_dir = dir.to_path_buf();
 
@@ -497,12 +497,14 @@ async fn blocked_write_fails_when_reader_is_dropped() {
             let mut blocked = spawn(sender.send(second_record));
             assert_pending!(blocked.poll());
 
-            // Nothing can free space once the reader is gone, so the write fails instead.
+            // Nothing can free space once the reader is gone, so the write gives up. It is
+            // reported as dropped rather than as an error, which would abort its upstream.
             drop(reader);
-            let result = timeout(Duration::from_secs(1), blocked)
+            let outcome = timeout(Duration::from_secs(1), blocked)
                 .await
-                .expect("blocked write should end once the reader is dropped");
-            assert!(result.is_err());
+                .expect("blocked write should end once the reader is dropped")
+                .expect("a write to a closed reader should not error");
+            assert!(matches!(outcome, TryWriteOutcome::Dropped));
 
             // The record is lost, and acknowledging sources are told so they can send it again.
             tokio::task::yield_now().await;

@@ -70,7 +70,7 @@ where
                 writer
                     .write_record_outcome(item)
                     .await
-                    .map_err(|e| disk_write_error(&writer, e, event_count, byte_size))
+                    .or_else(|e| disk_write_failed(&writer, e, event_count, byte_size))
             }
         }
     }
@@ -98,7 +98,7 @@ where
                 writer
                     .try_write_record(item)
                     .await
-                    .map_err(|e| disk_write_error(&writer, e, event_count, byte_size))
+                    .or_else(|e| disk_write_failed(&writer, e, event_count, byte_size))
             }
         }
     }
@@ -165,19 +165,20 @@ fn filter_disk_item<T: Bufferable>(
     Some((item, event_count, byte_size))
 }
 
-/// Reports a failed disk buffer write and converts its error.
+/// Handles a failed disk buffer write.
 ///
 /// Record-level failures that can never succeed (a record too large to encode within the max
 /// record size) are handled inside the writer and surfaced as a dropped outcome. A write that
-/// waited for a reader that is now gone loses its record, which is counted as dropped here. Any
-/// other failure -- I/O errors, serialization failures, an inconsistent writer state -- is
-/// genuinely unrecoverable.
-fn disk_write_error<T: Bufferable>(
+/// waited for a reader that is now gone loses its record, which is counted as dropped here and
+/// also reported as a dropped outcome rather than an error. The sender may be held by a component
+/// that is being removed, whose errors would still abort the topology. Any other failure -- I/O
+/// errors, serialization failures, an inconsistent writer state -- is genuinely unrecoverable.
+fn disk_write_failed<T: Bufferable>(
     writer: &disk_v2::BufferWriter<T, ProductionFilesystem>,
     error: disk_v2::WriterError<T>,
     event_count: u64,
     byte_size: u64,
-) -> vector_common::Error {
+) -> crate::Result<TryWriteOutcome<T>> {
     if matches!(error, disk_v2::WriterError::ReaderClosed) {
         writer.track_dropped(event_count, byte_size);
         warn!(
@@ -185,10 +186,11 @@ fn disk_write_error<T: Bufferable>(
                 "Disk buffer reader closed while a write was waiting for it. Dropping events.",
             count = event_count,
         );
+        Ok(TryWriteOutcome::Dropped)
     } else {
         error!("Disk buffer writer has encountered an unrecoverable error.");
+        Err(error.into())
     }
-    error.into()
 }
 
 enum UsageAccounting {

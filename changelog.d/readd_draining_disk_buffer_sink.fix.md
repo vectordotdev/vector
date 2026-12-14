@@ -8,7 +8,7 @@ sent again by the new sink. With `--no-graceful-shutdown-limit`, the reload wait
 without a time limit. A failed reload that removed such a sink now also stops it before rolling
 back, so the restored sink resumes from its buffer instead of the restore failing and Vector
 shutting down. If a write to such a buffer was waiting for free space when its sink was removed,
-it now fails once the old sink stops instead of keeping the buffer locked until Vector restarts.
+it now gives up once the old sink stops instead of keeping the buffer locked until Vector restarts.
 Its events are dropped, reported in `buffer_discarded_events_total` and as errored to sources
 that wait for acknowledgements, so those sources can send them again. This applies only to buffers
 whose stages are all disk buffers. Buffers with a memory stage, and other reloads, are not

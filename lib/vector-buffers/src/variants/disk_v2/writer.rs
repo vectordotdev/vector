@@ -259,6 +259,10 @@ pub enum TryWriteOutcome<T> {
     /// Its finalizers have already been resolved as [`EventStatus::Dropped`] (equivalent to
     /// `BatchStatus::Delivered`), so acking sources ack/checkpoint rather than redelivering
     /// a record that can never be written.
+    ///
+    /// The buffer's sender also reports a write that failed with [`WriterError::ReaderClosed`]
+    /// as dropped. Those finalizers are resolved as [`EventStatus::Errored`] instead, so acking
+    /// sources can send the record again.
     Dropped,
 }
 
