@@ -196,6 +196,7 @@ impl SourceConfig for WebSocketConfig {
         let tls =
             MaybeTlsSettings::from_config(self.common.tls.as_ref(), false).context(ConnectSnafu)?;
         let uri = WebSocketConnector::parse_uri(&self.common.uri)?;
+        let headers = WebSocketConnector::parse_headers(&self.common.headers)?;
         if self.replay.is_some()
             && let Some(query) = uri.path_and_query().and_then(|pq| pq.query())
             && url::form_urlencoded::parse(query.as_bytes())
@@ -205,7 +206,8 @@ impl SourceConfig for WebSocketConfig {
                 "Found forbidden query param '{LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME}' found in connection URI. This query param is used for replay option."
             ).into());
         }
-        let connector = WebSocketConnector::from_validated(uri, tls, self.common.auth.clone());
+        let connector =
+            WebSocketConnector::from_validated(uri, tls, self.common.auth.clone(), headers);
 
         let log_namespace = cx.log_namespace(self.log_namespace);
         let decoder =
