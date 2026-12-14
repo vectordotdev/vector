@@ -64,6 +64,9 @@ fn to_openssl_cipher_name(name: &str) -> String {
     let Ok(c_name) = CString::new(name) else {
         return name.to_owned();
     };
+    // Like rust-openssl's own wrappers, make sure OpenSSL has finished initializing (which sorts
+    // the cipher tables) before reading them.
+    openssl::init();
     // SAFETY: `c_name` is a valid NUL-terminated string. `OPENSSL_cipher_name` returns a pointer
     // to a static string: the OpenSSL name, or "(NONE)" if `stdname` isn't a known IANA name.
     let openssl_name = unsafe { CStr::from_ptr(OPENSSL_cipher_name(c_name.as_ptr())) };
@@ -258,13 +261,17 @@ impl StoredCipherPolicy {
         // so overriding TLS 1.3 first prevents a TLS 1.2 suite from `system_default`'s
         // `Ciphersuites` from lingering once `set_cipher_list` rebuilds the combined list.
         if let Some(ciphersuites) = &self.policy.ciphersuites {
-            // Disabling TLS 1.3 would leave no usable protocol, for example when OpenSSL's
-            // `system_default` sets `MinProtocol = TLSv1.3`.
-            if ciphersuites.is_empty() && context.min_proto_version() == Some(SslVersion::TLS1_3) {
+            // Disabling TLS 1.3 would leave no usable protocol when TLS 1.2 is already ruled out,
+            // for example by `MinProtocol = TLSv1.3` or `Protocol = -ALL, TLSv1.3` in OpenSSL's
+            // `system_default`.
+            if ciphersuites.is_empty()
+                && (context.min_proto_version() == Some(SslVersion::TLS1_3)
+                    || context.options().contains(SslOptions::NO_TLSV1_2))
+            {
                 return MalformedCipherPolicySnafu {
                     field: "ciphersuites",
-                    reason: "is empty, which disables TLS 1.3, but the minimum protocol version \
-                             is TLS 1.3",
+                    reason: "is empty, which disables TLS 1.3, but TLS 1.3 is the only enabled \
+                             protocol version",
                 }
                 .fail();
             }
@@ -381,8 +388,8 @@ mod tests {
     };
 
     use openssl::ssl::{
-        SslAcceptor, SslConnector, SslContextBuilder, SslFiletype, SslMethod, SslVerifyMode,
-        SslVersion,
+        SslAcceptor, SslConnector, SslContextBuilder, SslFiletype, SslMethod, SslOptions,
+        SslVerifyMode, SslVersion,
     };
 
     use super::{
@@ -963,6 +970,34 @@ mod tests {
         // Confirm `OPENSSL_CONF` raised the minimum protocol version on fresh contexts.
         let mut fresh = SslContextBuilder::new(SslMethod::tls()).unwrap();
         assert_eq!(fresh.min_proto_version(), Some(SslVersion::TLS1_3));
+
+        assert!(matches!(
+            set_cipher_policy(CipherPolicy {
+                cipher_list: Some(TLS12_ALLOWED.into()),
+                ciphersuites: Some(String::new()),
+            }),
+            Err(TlsError::MalformedCipherPolicy {
+                field: "ciphersuites",
+                ..
+            })
+        ));
+        assert!(cipher_policy().is_none());
+    }
+
+    #[test]
+    fn rejects_empty_ciphersuites_when_only_tls13_is_enabled() {
+        if run_with_openssl_conf(
+            "tls::cipher_policy::tests::rejects_empty_ciphersuites_when_only_tls13_is_enabled",
+            "protocol-tls13",
+            "Protocol = -ALL, TLSv1.3",
+        ) {
+            return;
+        }
+
+        // Confirm `OPENSSL_CONF` disabled TLS 1.2 through protocol flags, not the minimum version.
+        let mut fresh = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        assert!(fresh.options().contains(SslOptions::NO_TLSV1_2));
+        assert_ne!(fresh.min_proto_version(), Some(SslVersion::TLS1_3));
 
         assert!(matches!(
             set_cipher_policy(CipherPolicy {
