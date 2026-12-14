@@ -131,46 +131,6 @@ generated: components: sources: websocket: configuration: {
 			"""
 		required: false
 		type: object: options: {
-			ack: {
-				description: """
-					Configuration for ACK support for message replay.
-
-					Enabling ACK support removes the need for client to keep track of latest received message.
-					It moves the burden of tracking latest received messages from this component to the server.
-					This will only work if the server has it enabled. This will make the client respond to received
-					messages with an ACK.
-					"""
-				required: false
-				type: object: options: {
-					encoding: {
-						description: """
-																Encoding configuration.
-																Configures how events are encoded into raw bytes.
-																The selected encoding also determines which input types (logs, metrics, traces) are supported.
-																"""
-						required: true
-						type:     _schemaDefinitions["codecs::encoding::config::EncodingConfig"]
-					}
-					message_id_path: {
-						description: """
-																Name of the field that should contain the ACKed message ID.
-
-																Use "." if message ID is the root of the message.
-																"""
-						required: true
-						type: string: {}
-					}
-					timeout: {
-						description: "Number of seconds before timing out while sending ACK."
-						required:    false
-						type: uint: {
-							default: 10
-							examples: [10]
-							unit: "seconds"
-						}
-					}
-				}
-			}
 			data_dir: {
 				description: """
 					The directory used to persist latest received message ID.
@@ -180,7 +140,7 @@ generated: components: sources: websocket: configuration: {
 
 					If this directory is specified, then Vector will attempt to create it.
 
-					This is only in effect if [`Self::stateful`] is enabled.
+					This is only in effect if [`Self::persist_interval`] is defined.
 
 					[global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
 					"""
@@ -197,10 +157,10 @@ generated: components: sources: websocket: configuration: {
 				required: true
 				type: string: {}
 			}
-			stateful: {
-				description: "Whether the latest received message ID should be kept across Vector restarts."
+			persist_interval_secs: {
+				description: "The interval for persisting latest received message ID, in seconds."
 				required:    false
-				type: bool: default: false
+				type: uint: {}
 			}
 		}
 	}
