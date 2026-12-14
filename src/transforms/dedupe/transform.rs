@@ -52,9 +52,12 @@ pub(crate) enum CacheEntry {
     Ignore(Vec<(FieldKey, TypeId, Bytes)>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FieldId(usize);
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FieldKey {
-    Id(usize),
+    Id(FieldId),
     Path(OwnedTargetPath),
 }
 
@@ -137,8 +140,8 @@ const MAX_FIELD_NAMES: usize = 4096;
 #[derive(Clone)]
 pub(crate) struct FieldIds {
     max_names: usize,
-    by_name: HashMap<KeyString, Option<usize>>,
-    by_path: HashMap<OwnedTargetPath, usize>,
+    by_name: HashMap<KeyString, Option<FieldId>>,
+    by_path: HashMap<OwnedTargetPath, FieldId>,
 }
 
 impl Default for FieldIds {
@@ -171,7 +174,7 @@ impl FieldIds {
             });
         }
         let id = path.map(|path| {
-            let next_id = self.by_path.len();
+            let next_id = FieldId(self.by_path.len());
             *self.by_path.entry(path).or_insert(next_id)
         });
         self.by_name.insert(field_name, id);
@@ -235,17 +238,23 @@ mod tests {
     fn keys_new_paths_by_path_past_the_limit() {
         let mut field_ids = FieldIds::new(1);
         let b = ConfigTargetPath::from("b").0;
-        assert_eq!(field_ids.get("x.y".into(), &[]), Some(FieldKey::Id(0)));
+        assert_eq!(
+            field_ids.get("x.y".into(), &[]),
+            Some(FieldKey::Id(FieldId(0)))
+        );
         assert_eq!(
             field_ids.get("\"x\".\"y\"".into(), &[]),
-            Some(FieldKey::Id(0))
+            Some(FieldKey::Id(FieldId(0)))
         );
         assert_eq!(
             field_ids.get("b".into(), &[]),
             Some(FieldKey::Path(b.clone()))
         );
         assert_eq!(field_ids.get("b".into(), &[]), Some(FieldKey::Path(b)));
-        assert_eq!(field_ids.get("x.y".into(), &[]), Some(FieldKey::Id(0)));
+        assert_eq!(
+            field_ids.get("x.y".into(), &[]),
+            Some(FieldKey::Id(FieldId(0)))
+        );
         assert_eq!(
             field_ids.get("c".into(), &[ConfigTargetPath::from("c")]),
             None
