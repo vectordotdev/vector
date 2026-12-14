@@ -10,6 +10,7 @@ use hickory_proto::{
     op::{Message as TrustDnsMessage, Query},
     rr::{
         Name, RData, Record, RecordType,
+        domain::Label,
         rdata::{
             A, AAAA, NULL, OPT, SVCB,
             opt::{EdnsCode, EdnsOption},
@@ -54,12 +55,54 @@ trait DnsParserOptionsTarget {
 
 impl DnsParserOptionsTarget for Name {
     fn to_string_with_options(&self, options: &DnsParserOptions) -> String {
+        if let Some(name) = name_to_string(self, options.lowercase_hostnames) {
+            return name;
+        }
         if options.lowercase_hostnames {
             self.to_lowercase().to_string()
         } else {
             self.to_string()
         }
     }
+}
+
+/// Formats a name like `Name`'s `Display`, but copies labels that need no
+/// escaping and no IDNA conversion directly. Other labels use `Label`'s
+/// `Display`, as `Name`'s `Display` does.
+fn name_to_string(name: &Name, lowercase: bool) -> Option<String> {
+    let mut out = String::with_capacity(name.len() + 1);
+    for (index, label) in name.iter().enumerate() {
+        if index > 0 {
+            out.push('.');
+        }
+        let plain = !(label.len() >= 4 && label[..4].eq_ignore_ascii_case(b"xn--"))
+            && label.iter().enumerate().all(|(position, &byte)| {
+                byte.is_ascii_alphanumeric()
+                    || byte == b'_'
+                    || (byte == b'-' && position > 0)
+                    || (byte == b'*' && position == 0)
+            });
+        if plain {
+            out.extend(label.iter().map(|&byte| {
+                char::from(if lowercase {
+                    byte.to_ascii_lowercase()
+                } else {
+                    byte
+                })
+            }));
+        } else {
+            let label = if lowercase {
+                Label::from_raw_bytes(&label.to_ascii_lowercase())
+            } else {
+                Label::from_raw_bytes(label)
+            };
+            write!(out, "{}", label.ok()?).expect("can always write to String");
+        }
+    }
+    if name.is_root() || name.is_fqdn() {
+        out.push('.');
+    }
+    Some(out)
 }
 
 /// A DNS message parser
@@ -536,8 +579,16 @@ impl DnsMessageParser {
     )]
     fn format_rdata(&self, rdata: &RData) -> DnsParserResult<(Option<String>, Option<Vec<u8>>)> {
         match rdata {
-            RData::A(ip) => Ok((Some(ip.to_string()), None)),
-            RData::AAAA(ip) => Ok((Some(ip.to_string()), None)),
+            RData::A(ip) => {
+                let mut text = String::with_capacity(15);
+                write!(text, "{ip}").expect("can always write to String");
+                Ok((Some(text), None))
+            }
+            RData::AAAA(ip) => {
+                let mut text = String::with_capacity(39);
+                write!(text, "{ip}").expect("can always write to String");
+                Ok((Some(text), None))
+            }
             RData::ANAME(name) => Ok((Some(name.to_string_with_options(&self.options)), None)),
             RData::CNAME(name) => Ok((Some(name.to_string_with_options(&self.options)), None)),
             RData::CERT(cert) => {
@@ -1655,6 +1706,46 @@ mod tests {
         if let Ok((parsed, raw_rdata)) = rdata_text {
             assert!(raw_rdata.is_none());
             assert_eq!("www.example.com.", parsed.unwrap());
+        }
+    }
+
+    #[test]
+    fn test_format_rdata_for_cname_type_matches_name_display() {
+        let mut names: Vec<Name> = [
+            "www.example.com.",
+            "WWW.Example.Com",
+            "*.example.com.",
+            "_sip._tcp.example.com.",
+            "xn--bcher-kva.example.",
+            "xn--invalid-.example.",
+        ]
+        .iter()
+        .map(|name| Name::from_str(name).unwrap())
+        .collect();
+        names.push(Name::root());
+        names.push(Name::from_labels(vec![b"www".to_vec(), b"XN--bcher-kva".to_vec()]).unwrap());
+        names.push(
+            Name::from_labels(vec![
+                b"a b".to_vec(),
+                b"-x".to_vec(),
+                b"y*".to_vec(),
+                b"dot.ted".to_vec(),
+                vec![0, 0x7f, 0xc3, 0xa9],
+            ])
+            .unwrap(),
+        );
+        for name in names {
+            let rdata = RData::CNAME(hickory_proto::rr::rdata::CNAME(name.clone()));
+            let (parsed, _) = format_rdata(&rdata).unwrap();
+            assert_eq!(Some(name.to_string()), parsed);
+            let (parsed, _) = format_rdata_with_options(
+                &rdata,
+                DnsParserOptions {
+                    lowercase_hostnames: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(Some(name.to_lowercase().to_string()), parsed);
         }
     }
 
