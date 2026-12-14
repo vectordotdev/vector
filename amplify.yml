@@ -11,6 +11,12 @@ applications:
         build:
           commands:
             - |
+              set -e
+              # Use the repository's pinned CUE installer in user-local mode.
+              export PATH="${HOME}/.local/bin:${PATH}"
+              (cd .. && CI=false ./scripts/environment/prepare.sh --modules=cue)
+              cue version
+
               if [[ "${AWS_BRANCH}" == "website" ]]; then
                 make ci-production-build
               else
