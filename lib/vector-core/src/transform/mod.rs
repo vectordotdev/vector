@@ -4,9 +4,12 @@ use futures::{Stream, StreamExt};
 
 use crate::{
     config::OutputId,
-    event::{Event, EventArray, EventContainer, EventMutRef, into_event_stream},
+    event::{
+        Event, EventArray, EventContainer, EventMutRef, array::events_into_arrays,
+        into_event_stream,
+    },
     schema::Definition,
-    source_sender::DEFAULT_CHUNK_SIZE_EVENTS,
+    source_sender::chunk_size_events,
 };
 
 mod outputs;
@@ -257,8 +260,8 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
         // `ready_chunks` never waits for more events, so this adds no latency.
         Box::new(self.0)
             .transform(stream)
-            .ready_chunks(DEFAULT_CHUNK_SIZE_EVENTS)
-            .flat_map(|events| futures::stream::iter(OutputBuffer::from(events).0))
+            .ready_chunks(chunk_size_events())
+            .flat_map(|events| futures::stream::iter(events_into_arrays(events, None)))
             .boxed()
     }
 }
@@ -529,7 +532,7 @@ mod test {
 
     #[test]
     fn event_task_caps_output_array_size() {
-        let events: Vec<_> = (0..=2 * DEFAULT_CHUNK_SIZE_EVENTS)
+        let events: Vec<_> = (0..=2 * chunk_size_events())
             .map(|i| log(&i.to_string()))
             .collect();
         let input = OutputBuffer::from(events).0;
@@ -537,10 +540,7 @@ mod test {
             .iter()
             .map(EventContainer::len)
             .collect();
-        assert_eq!(
-            lens,
-            [DEFAULT_CHUNK_SIZE_EVENTS, DEFAULT_CHUNK_SIZE_EVENTS, 1]
-        );
+        assert_eq!(lens, [chunk_size_events(), chunk_size_events(), 1]);
     }
 
     #[tokio::test]
