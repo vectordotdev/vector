@@ -136,24 +136,29 @@ pub(crate) fn build_cache_entry(
 }
 
 const MAX_FIELD_NAMES: usize = 4096;
+const MAX_FIELD_NAME_BYTES: usize = 1 << 20;
 
 #[derive(Clone)]
 pub(crate) struct FieldIds {
     max_names: usize,
+    max_name_bytes: usize,
+    name_bytes: usize,
     by_name: HashMap<KeyString, Option<FieldId>>,
     by_path: HashMap<OwnedTargetPath, FieldId>,
 }
 
 impl Default for FieldIds {
     fn default() -> Self {
-        Self::new(MAX_FIELD_NAMES)
+        Self::new(MAX_FIELD_NAMES, MAX_FIELD_NAME_BYTES)
     }
 }
 
 impl FieldIds {
-    fn new(max_names: usize) -> Self {
+    fn new(max_names: usize, max_name_bytes: usize) -> Self {
         Self {
             max_names,
+            max_name_bytes,
+            name_bytes: 0,
             by_name: HashMap::new(),
             by_path: HashMap::new(),
         }
@@ -163,11 +168,11 @@ impl FieldIds {
         if let Some(&id) = self.by_name.get(&field_name) {
             return id.map(FieldKey::Id);
         }
-        let path = match ConfigTargetPath::try_from(field_name.clone()) {
+        let path = match field_name.parse::<OwnedTargetPath>().map(ConfigTargetPath) {
             Ok(path) if !ignore.contains(&path) => Some(path.0),
             _ => None,
         };
-        if self.by_name.len() >= self.max_names {
+        if self.is_full() {
             return path.map(|path| match self.by_path.get(&path) {
                 Some(&id) => FieldKey::Id(id),
                 None => FieldKey::Path(path),
@@ -177,8 +182,13 @@ impl FieldIds {
             let next_id = FieldId(self.by_path.len());
             *self.by_path.entry(path).or_insert(next_id)
         });
+        self.name_bytes += field_name.len();
         self.by_name.insert(field_name, id);
         id.map(FieldKey::Id)
+    }
+
+    fn is_full(&self) -> bool {
+        self.by_name.len() >= self.max_names || self.name_bytes >= self.max_name_bytes
     }
 }
 
@@ -236,7 +246,7 @@ mod tests {
 
     #[test]
     fn keys_new_paths_by_path_past_the_limit() {
-        let mut field_ids = FieldIds::new(1);
+        let mut field_ids = FieldIds::new(1, MAX_FIELD_NAME_BYTES);
         let b = ConfigTargetPath::from("b").0;
         assert_eq!(
             field_ids.get("x.y".into(), &[]),
@@ -260,6 +270,31 @@ mod tests {
             None
         );
         assert_eq!(field_ids.get("\"x y".into(), &[]), None);
+    }
+
+    #[test]
+    fn keys_new_paths_by_path_past_the_byte_limit() {
+        let mut field_ids = FieldIds::new(MAX_FIELD_NAMES, 3);
+        let b = ConfigTargetPath::from("b").0;
+        assert_eq!(
+            field_ids.get("x.y".into(), &[]),
+            Some(FieldKey::Id(FieldId(0)))
+        );
+        assert_eq!(
+            field_ids.get("\"x\".\"y\"".into(), &[]),
+            Some(FieldKey::Id(FieldId(0)))
+        );
+        assert_eq!(
+            field_ids.get("b".into(), &[]),
+            Some(FieldKey::Path(b.clone()))
+        );
+        assert_eq!(field_ids.get("b".into(), &[]), Some(FieldKey::Path(b)));
+        assert_eq!(
+            field_ids.get("x.y".into(), &[]),
+            Some(FieldKey::Id(FieldId(0)))
+        );
+        assert_eq!(field_ids.by_name.len(), 1);
+        assert_eq!(field_ids.name_bytes, 3);
     }
 
     fn reference_ignore_entry(
@@ -331,11 +366,12 @@ mod tests {
         fn ignore_entries_match_reference(
             events in prop::collection::vec(event_strategy(), 1..12),
             max_names in 0usize..6,
+            max_name_bytes in prop_oneof![Just(0usize), 1usize..24, Just(usize::MAX)],
         ) {
             let ignore: Vec<ConfigTargetPath> =
                 IGNORE.iter().map(|p| ConfigTargetPath::from(*p)).collect();
             let fields = FieldMatchConfig::IgnoreFields(ignore.clone());
-            let mut field_ids = FieldIds::new(max_names);
+            let mut field_ids = FieldIds::new(max_names, max_name_bytes);
             let events: Vec<&Event> = events.iter().chain(&events).collect();
             let entries: Vec<CacheEntry> = events
                 .iter()
