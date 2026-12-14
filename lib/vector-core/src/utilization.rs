@@ -89,7 +89,11 @@ where
         // even if already waiting: another instance with the same component
         // key, e.g. one retiring during a reload, may have ended the wait.
         let this = self.project();
-        let tick = this.intervals.poll_next_unpin(cx).is_ready();
+        // Poll until pending so that the next tick is armed and wakes this task.
+        let mut tick = false;
+        while this.intervals.poll_next_unpin(cx).is_ready() {
+            tick = true;
+        }
         let result = this.inner.poll_next_unpin(cx);
         if result.is_pending() {
             if tick {
@@ -248,11 +252,11 @@ impl UtilizationComponentSender {
         }
     }
 
-    /// Sends `StartWait` even if already waiting, to correct the emitter's state.
+    /// Sends `StartWait` even if already waiting, to correct the emitter's state. A dropped
+    /// message leaves the state unchanged.
     fn resend_start_wait(&self) {
-        self.waiting.store(true, Ordering::Relaxed);
-        if !self.try_send_start_wait() {
-            self.waiting.store(false, Ordering::Relaxed);
+        if self.try_send_start_wait() {
+            self.waiting.store(true, Ordering::Relaxed);
         }
     }
 
@@ -692,39 +696,69 @@ mod tests {
         assert!(emitter.timer_rx.try_recv().is_err());
     }
 
-    /// An idle input resends `StartWait` on its interval tick, so a late
-    /// `StopWait` from another instance with the same key, e.g. one retiring
-    /// during a reload, does not leave the component marked busy.
+    /// An idle input is woken by its interval and resends `StartWait`, so a
+    /// late `StopWait` from another instance with the same key, e.g. one
+    /// retiring during a reload, does not leave the component marked busy.
     #[tokio::test(start_paused = true)]
     #[serial]
     async fn test_idle_input_reasserts_wait_on_tick() {
-        use futures::{SinkExt, channel::mpsc as futures_mpsc};
+        use futures::channel::mpsc as futures_mpsc;
+        use tokio_test::{assert_pending, task::spawn};
 
         let (mut emitter, registry) = UtilizationEmitter::new();
         let key = ComponentKey::from("test_sink");
         let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
         let retiring = sender.clone();
 
+        let (_input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
+        let mut input = spawn(Utilization::new(sender, key.clone(), input_rx));
+
+        assert_pending!(input.poll_next());
+        assert!(is_waiting(&mut emitter, &key));
+
+        for _ in 0..2 {
+            retiring.try_send_stop_wait();
+            assert!(!is_waiting(&mut emitter, &key));
+
+            tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
+            assert!(input.is_woken());
+            assert_pending!(input.poll_next());
+            assert!(is_waiting(&mut emitter, &key));
+        }
+    }
+
+    /// A resent `StartWait` dropped because the channel is full keeps the
+    /// component waiting, so the next ready input still sends `StopWait`.
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn test_dropped_resend_keeps_wait_state() {
+        use futures::{SinkExt, channel::mpsc as futures_mpsc};
+        use tokio_test::{assert_pending, assert_ready, task::spawn};
+
+        let (mut emitter, registry) = UtilizationEmitter::new();
+        let key = ComponentKey::from("test_sink");
+        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
+        let filler = sender.clone();
+
         let (mut input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
-        let mut input = Utilization::new(sender, key.clone(), input_rx);
-        let waker = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        let is_waiting = |emitter: &mut UtilizationEmitter| {
-            drain_emitter_messages(emitter);
-            emitter.timers.lock().expect("mutex poisoned")[&key].waiting
-        };
+        let mut input = spawn(Utilization::new(sender, key.clone(), input_rx));
+
+        assert_pending!(input.poll_next());
+        assert!(is_waiting(&mut emitter, &key));
+
+        while filler.try_send_start_wait() {}
+        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
+        assert_pending!(input.poll_next());
+        drain_emitter_messages(&mut emitter);
 
         input_tx.send(LogEvent::default().into()).await.unwrap();
-        assert!(Pin::new(&mut input).poll_next(&mut cx).is_ready());
-        assert!(Pin::new(&mut input).poll_next(&mut cx).is_pending());
-        assert!(is_waiting(&mut emitter));
+        assert_ready!(input.poll_next());
+        assert!(!is_waiting(&mut emitter, &key));
+    }
 
-        retiring.try_send_stop_wait();
-        assert!(!is_waiting(&mut emitter));
-
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert!(Pin::new(&mut input).poll_next(&mut cx).is_pending());
-        assert!(is_waiting(&mut emitter));
+    fn is_waiting(emitter: &mut UtilizationEmitter, key: &ComponentKey) -> bool {
+        drain_emitter_messages(emitter);
+        emitter.timers.lock().expect("mutex poisoned")[key].waiting
     }
 
     /// Work a task transform does on its own, e.g. on a timer while its input
