@@ -21,7 +21,7 @@ use metrics::Gauge;
 use pin_project::pin_project;
 use tokio::{
     sync::mpsc::{Receiver, Sender, channel},
-    time::interval,
+    time::{self, interval, interval_at},
 };
 use tokio_stream::wrappers::IntervalStream;
 use vector_common::{id::ComponentKey, shutdown::ShutdownSignal, stats};
@@ -53,7 +53,10 @@ impl<S> Utilization<S> {
         inner: S,
     ) -> Self {
         Self {
-            intervals: IntervalStream::new(interval(Duration::from_secs(5))),
+            intervals: IntervalStream::new(interval_at(
+                time::Instant::now() + UTILIZATION_EMITTER_DURATION,
+                UTILIZATION_EMITTER_DURATION,
+            )),
             timer_tx,
             component_key,
             inner,
@@ -85,9 +88,10 @@ where
         // Measures the time the inner stream spends pending. Nothing is sent
         // when it is ready right away.
         //
-        // The interval wakes an idle component so that it resends `StartWait`
-        // even if already waiting: another instance with the same component
-        // key, e.g. one retiring during a reload, may have ended the wait.
+        // On each interval tick the current state is resent even if unchanged:
+        // another instance with the same component key, e.g. one retiring
+        // during a reload, may have sent a late message that contradicts it.
+        // The interval also wakes an idle component for this.
         let this = self.project();
         // Poll until pending so that the next tick is armed and wakes this task.
         let mut tick = false;
@@ -95,14 +99,11 @@ where
             tick = true;
         }
         let result = this.inner.poll_next_unpin(cx);
-        if result.is_pending() {
-            if tick {
-                this.timer_tx.resend_start_wait();
-            } else {
-                this.timer_tx.start_wait();
-            }
-        } else {
-            this.timer_tx.stop_wait();
+        match (result.is_pending(), tick) {
+            (true, true) => this.timer_tx.resend_start_wait(),
+            (true, false) => this.timer_tx.start_wait(),
+            (false, true) => this.timer_tx.resend_stop_wait(),
+            (false, false) => this.timer_tx.stop_wait(),
         }
         result
     }
@@ -260,6 +261,14 @@ impl UtilizationComponentSender {
         }
     }
 
+    /// Sends `StopWait` even if not waiting, to correct the emitter's state. A dropped message
+    /// leaves the state unchanged.
+    fn resend_stop_wait(&self) {
+        if self.try_send_stop_wait() {
+            self.waiting.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Like [`Self::try_send_stop_wait`], but only sends when waiting. A dropped message is
     /// retried on the next call.
     pub fn stop_wait(&self) {
@@ -347,6 +356,23 @@ impl UtilizationEmitter {
         )
     }
 
+    fn handle_message(&self, message: UtilizationTimerMessage) {
+        let mut timers = self.timers.lock().expect("mutex poisoned");
+        // Timer could be removed in the registry while message is still in the queue
+        match message {
+            UtilizationTimerMessage::StartWait(key, at) => {
+                if let Some(timer) = timers.get_mut(&key) {
+                    timer.start_wait(at);
+                }
+            }
+            UtilizationTimerMessage::StopWait(key, at) => {
+                if let Some(timer) = timers.get_mut(&key) {
+                    timer.stop_wait(at);
+                }
+            }
+        }
+    }
+
     /// Drives utilization updates until `shutdown` resolves or the timer channel closes.
     ///
     /// # Panics
@@ -358,18 +384,7 @@ impl UtilizationEmitter {
             tokio::select! {
                 message = self.timer_rx.recv() => {
                     match message {
-                        Some(UtilizationTimerMessage::StartWait(key, start_time)) => {
-                            // Timer could be removed in the registry while message is still in the queue
-                            if let Some(timer) = self.timers.lock().expect("mutex poisoned").get_mut(&key) {
-                                timer.start_wait(start_time);
-                            }
-                        }
-                        Some(UtilizationTimerMessage::StopWait(key, stop_time)) => {
-                            // Timer could be removed in the registry while message is still in the queue
-                            if let Some(timer) = self.timers.lock().expect("mutex poisoned").get_mut(&key) {
-                                timer.stop_wait(stop_time);
-                            }
-                        }
+                        Some(message) => self.handle_message(message),
                         None => break,
                     }
                 },
@@ -396,10 +411,7 @@ mod tests {
     use vector_common::{gauge, internal_event::GaugeName};
 
     use super::*;
-    use crate::{
-        event::{EventArray, LogEvent},
-        transform::TaskTransform,
-    };
+    use crate::event::{EventArray, LogEvent};
 
     /// Helper function to reset mock clock and create a timer at T=100
     fn setup_timer() -> Timer {
@@ -527,31 +539,11 @@ mod tests {
         assert_approx_eq(avg, 1.0, "near 1.0 (never waiting)");
     }
 
-    /// Mock task transform that passes events through unchanged, simulating
-    /// a configurable processing delay by advancing `MockClock` per item.
-    struct MockTaskTransform {
-        processing_time: Duration,
-    }
-
-    impl TaskTransform<EventArray> for MockTaskTransform {
-        fn transform(
-            self: Box<Self>,
-            task: Pin<Box<dyn Stream<Item = EventArray> + Send>>,
-        ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
-            let processing_time = self.processing_time;
-            task.map(move |events| {
-                MockClock::advance(processing_time);
-                events
-            })
-            .boxed()
-        }
-    }
-
     /// End-to-end test exercising the `Utilization` (input) wrapper and the
-    /// fanout send wait with a mock `TaskTransform`, wired up the same way
+    /// fanout send wait with a mock task transform, wired up the same way
     /// `build_task_transform` does in the builder.
     ///
-    /// Pipeline: channel → Utilization(input) → `TaskTransform` → Fanout → 1-event buffer
+    /// Pipeline: channel → Utilization(input) → transform → Fanout → 1-event buffer
     ///
     /// Timeline:
     ///   T=100..103  waiting for input       (3s wait)
@@ -591,11 +583,12 @@ mod tests {
         fanout.add(ComponentKey::from("downstream"), buffer_tx);
 
         let input_wrapped = Utilization::new(sender, key.clone(), input_rx);
-        let transform = Box::new(MockTaskTransform {
-            processing_time: Duration::from_secs(2),
-        });
-        let transform_output = transform
-            .transform(Box::pin(input_wrapped))
+        // Mock transform: passes events through, taking 2s for each.
+        let transform_output = input_wrapped
+            .map(|events| {
+                MockClock::advance(Duration::from_secs(2));
+                events
+            })
             .map(|events| (events, std::time::Instant::now()));
         let mut task = spawn(fanout.send_stream(transform_output, output_sender));
 
@@ -636,7 +629,7 @@ mod tests {
 
     /// Input that is always ready sends no utilization messages, a pending
     /// input sends one `StartWait` and one `StopWait` once ready.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     #[serial]
     async fn test_input_utilization_messages() {
         use futures::{SinkExt, channel::mpsc as futures_mpsc};
@@ -728,29 +721,52 @@ mod tests {
     }
 
     /// A resent `StartWait` dropped because the channel is full keeps the
-    /// component waiting, so the next ready input still sends `StopWait`.
+    /// component waiting, so a later `stop_wait` still sends `StopWait`.
+    #[test]
+    fn test_dropped_resend_keeps_wait_state() {
+        let (mut emitter, registry) = UtilizationEmitter::new();
+        let sender = registry.add_component(
+            ComponentKey::from("test_component"),
+            gauge!(GaugeName::Utilization),
+        );
+
+        sender.start_wait();
+        while sender.try_send_start_wait() {}
+        sender.resend_start_wait();
+
+        while emitter.timer_rx.try_recv().is_ok() {}
+        sender.stop_wait();
+        assert!(matches!(
+            emitter.timer_rx.try_recv(),
+            Ok(UtilizationTimerMessage::StopWait(..))
+        ));
+    }
+
+    /// A busy input resends `StopWait` on its interval tick, so a late
+    /// `StartWait` from another instance with the same key does not leave the
+    /// component marked idle.
     #[tokio::test(start_paused = true)]
     #[serial]
-    async fn test_dropped_resend_keeps_wait_state() {
+    async fn test_busy_input_reasserts_stop_on_tick() {
         use futures::{SinkExt, channel::mpsc as futures_mpsc};
-        use tokio_test::{assert_pending, assert_ready, task::spawn};
+        use tokio_test::{assert_ready, task::spawn};
 
         let (mut emitter, registry) = UtilizationEmitter::new();
         let key = ComponentKey::from("test_sink");
         let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
-        let filler = sender.clone();
+        let retiring = sender.clone();
 
         let (mut input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
         let mut input = spawn(Utilization::new(sender, key.clone(), input_rx));
 
-        assert_pending!(input.poll_next());
+        retiring.try_send_start_wait();
         assert!(is_waiting(&mut emitter, &key));
 
-        while filler.try_send_start_wait() {}
-        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
-        assert_pending!(input.poll_next());
-        drain_emitter_messages(&mut emitter);
+        input_tx.send(LogEvent::default().into()).await.unwrap();
+        assert_ready!(input.poll_next());
+        assert!(is_waiting(&mut emitter, &key));
 
+        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
         input_tx.send(LogEvent::default().into()).await.unwrap();
         assert_ready!(input.poll_next());
         assert!(!is_waiting(&mut emitter, &key));
@@ -838,19 +854,7 @@ mod tests {
     /// simulating what `run_utilization` does in a loop.
     fn drain_emitter_messages(emitter: &mut UtilizationEmitter) {
         while let Ok(message) = emitter.timer_rx.try_recv() {
-            let mut timers = emitter.timers.lock().expect("mutex poisoned");
-            match message {
-                UtilizationTimerMessage::StartWait(key, at) => {
-                    if let Some(timer) = timers.get_mut(&key) {
-                        timer.start_wait(at);
-                    }
-                }
-                UtilizationTimerMessage::StopWait(key, at) => {
-                    if let Some(timer) = timers.get_mut(&key) {
-                        timer.stop_wait(at);
-                    }
-                }
-            }
+            emitter.handle_message(message);
         }
     }
 }
