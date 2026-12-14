@@ -32,22 +32,22 @@ pub(super) const DEFAULT_RETRY_PERIOD_SECS: u64 = 2;
 ))]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
-pub(super) struct KubernetesEventsConfig {
+pub struct KubernetesEventsConfig {
     /// Path to a kubeconfig file. If omitted, in-cluster configuration or the local kubeconfig is used.
     #[configurable(metadata(docs::examples = "/path/to/kubeconfig"))]
-    pub(super) kube_config_file: Option<PathBuf>,
+    pub kube_config_file: Option<PathBuf>,
 
     /// Limits the collection to the specified namespaces. If empty, all namespaces are watched.
     #[configurable(metadata(docs::examples = "kube-system"))]
-    pub(super) namespaces: Vec<String>,
+    pub namespaces: Vec<String>,
 
     /// Kubernetes selectors applied to the events list and watch requests.
-    pub(super) selectors: KubernetesEventsSelectorsConfig,
+    pub selectors: KubernetesEventsSelectorsConfig,
 
     /// Client-side filters applied to received events.
     ///
     /// An event is forwarded only if it matches every non-empty list.
-    pub(super) include: KubernetesEventsIncludeConfig,
+    pub include: KubernetesEventsIncludeConfig,
 
     /// Maximum age of an event to forward.
     ///
@@ -57,23 +57,23 @@ pub(super) struct KubernetesEventsConfig {
     /// when `namespaces`, `selectors`, `include`, or this option change, because the stored
     /// checkpoints are discarded.
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Maximum Event Age"))]
-    pub(super) max_event_age_seconds: u64,
+    pub max_event_age_seconds: u64,
 
     /// Keep `metadata.managedFields` in emitted events.
     ///
     /// Kubernetes uses this field to record which client manages which fields of the Event for
     /// server-side apply. It is rarely useful for analyzing events and makes each payload larger,
     /// so it is removed by default, including from `old_event` and the deduplication cache.
-    pub(super) include_managed_fields: bool,
+    pub include_managed_fields: bool,
 
     /// Deduplication settings.
-    pub(super) deduplication: KubernetesEventsDeduplicationConfig,
+    pub deduplication: KubernetesEventsDeduplicationConfig,
 
     /// Timeout applied to the Kubernetes watch call.
     ///
     /// Must be between 1 and 294 seconds.
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Watch Timeout"))]
-    pub(super) watch_timeout_seconds: u32,
+    pub watch_timeout_seconds: u32,
 
     /// Lease-based leader election settings for running multiple replicas safely.
     ///
@@ -85,23 +85,23 @@ pub(super) struct KubernetesEventsConfig {
     /// can suppress duplicates using the event's `event_uid` and `resourceVersion`. If the
     /// checkpoint data would exceed Kubernetes' total annotation size limit, Vector keeps renewing
     /// the Lease without a checkpoint and the next leader starts with a fresh list.
-    pub(super) leader_election: KubernetesEventsLeaderElectionConfig,
+    pub leader_election: KubernetesEventsLeaderElectionConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
-    pub(super) log_namespace: Option<bool>,
+    pub log_namespace: Option<bool>,
 }
 
 /// Kubernetes selectors applied to the events list and watch requests.
 #[configurable_component]
 #[derive(Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
-pub(super) struct KubernetesEventsSelectorsConfig {
+pub struct KubernetesEventsSelectorsConfig {
     /// [Field selector][field_selector] applied to the events list and watch requests.
     ///
     /// [field_selector]: https://kubernetes.io/docs/concepts/overview/working-with-objects/field-selectors/
     #[configurable(metadata(docs::examples = "regarding.kind=Pod"))]
-    pub(super) field: Option<String>,
+    pub field: Option<String>,
 
     /// [Label selector][label_selector] applied to the events list and watch requests.
     ///
@@ -110,32 +110,32 @@ pub(super) struct KubernetesEventsSelectorsConfig {
     ///
     /// [label_selector]: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors
     #[configurable(metadata(docs::examples = "app.kubernetes.io/managed-by=helm"))]
-    pub(super) label: Option<String>,
+    pub label: Option<String>,
 }
 
 /// Client-side filters applied to received events.
 #[configurable_component]
 #[derive(Clone, Debug, Default)]
 #[serde(deny_unknown_fields, default)]
-pub(super) struct KubernetesEventsIncludeConfig {
+pub struct KubernetesEventsIncludeConfig {
     /// Restricts the source to the specified event types (for example, `Warning`). Empty means all types.
     #[configurable(metadata(docs::examples = "Warning"))]
-    pub(super) types: Vec<String>,
+    pub types: Vec<String>,
 
     /// Restricts the source to the specified reasons. Empty means all reasons.
     #[configurable(metadata(docs::examples = "FailedScheduling"))]
-    pub(super) reasons: Vec<String>,
+    pub reasons: Vec<String>,
 
     /// Restricts the source to the specified involved object kinds. Empty means all kinds.
     #[configurable(metadata(docs::examples = "Pod"))]
-    pub(super) involved_object_kinds: Vec<String>,
+    pub involved_object_kinds: Vec<String>,
 }
 
 /// Deduplication settings.
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
-pub(super) struct KubernetesEventsDeduplicationConfig {
+pub struct KubernetesEventsDeduplicationConfig {
     /// Retention window for deduplication state.
     ///
     /// Must be greater than zero. This should be at least as large as `max_event_age_seconds`;
@@ -145,7 +145,7 @@ pub(super) struct KubernetesEventsDeduplicationConfig {
         docs::type_unit = "seconds",
         docs::human_name = "Deduplication Retention"
     ))]
-    pub(super) retention_seconds: u64,
+    pub retention_seconds: u64,
 
     /// Maximum number of events tracked in the deduplication cache.
     ///
@@ -153,13 +153,13 @@ pub(super) struct KubernetesEventsDeduplicationConfig {
     /// emitted again if the watch restarts and lists it, and an update to it is emitted without
     /// `old_event`.
     #[configurable(metadata(docs::type_unit = "events"))]
-    pub(super) max_entries: NonZeroUsize,
+    pub max_entries: NonZeroUsize,
 
     /// When enabled, the previous version of the event is included in the emitted payload on updates.
     ///
     /// This keeps a full copy of each tracked event in the deduplication cache, which increases
     /// memory usage.
-    pub(super) include_previous_event: bool,
+    pub include_previous_event: bool,
 }
 
 impl Default for KubernetesEventsDeduplicationConfig {
@@ -176,9 +176,9 @@ impl Default for KubernetesEventsDeduplicationConfig {
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
-pub(super) struct KubernetesEventsLeaderElectionConfig {
+pub struct KubernetesEventsLeaderElectionConfig {
     /// Enables Lease-based leader election.
-    pub(super) enabled: bool,
+    pub enabled: bool,
 
     /// Name of the Kubernetes Lease object used for coordination.
     ///
@@ -186,14 +186,14 @@ pub(super) struct KubernetesEventsLeaderElectionConfig {
     /// must use the same name, and separate sources in the same Lease namespace must use different
     /// names.
     #[configurable(metadata(docs::examples = "vector-kubernetes-events"))]
-    pub(super) lease_name: Option<String>,
+    pub lease_name: Option<String>,
 
     /// Namespace containing the Kubernetes Lease object.
     ///
     /// If omitted, Vector uses `VECTOR_SELF_POD_NAMESPACE`, then the in-cluster service account
     /// namespace file, then `default`.
     #[configurable(metadata(docs::examples = "observability"))]
-    pub(super) lease_namespace: Option<String>,
+    pub lease_namespace: Option<String>,
 
     /// Identity of this replica for leader election.
     ///
@@ -206,25 +206,25 @@ pub(super) struct KubernetesEventsLeaderElectionConfig {
     /// multiple Vector processes run on the same host.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[configurable(metadata(docs::examples = "vector-0"))]
-    pub(super) identity: Option<String>,
+    pub identity: Option<String>,
 
     /// Lease duration.
     ///
     /// Must be greater than `renew_deadline_seconds`.
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Lease Duration"))]
-    pub(super) lease_duration_seconds: u64,
+    pub lease_duration_seconds: u64,
 
     /// Maximum time this replica will continue as leader without a successful renewal.
     ///
     /// Must be greater than `retry_period_seconds` and less than `lease_duration_seconds`.
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Renew Deadline"))]
-    pub(super) renew_deadline_seconds: u64,
+    pub renew_deadline_seconds: u64,
 
     /// Time between leader election acquire and renew attempts.
     ///
     /// Must be greater than zero and less than `renew_deadline_seconds`.
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Retry Period"))]
-    pub(super) retry_period_seconds: u64,
+    pub retry_period_seconds: u64,
 }
 
 impl Default for KubernetesEventsLeaderElectionConfig {
