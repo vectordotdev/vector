@@ -10,11 +10,7 @@
 //! a dependency manages itself, for example the Kubernetes client (`kube`), librdkafka, or a
 //! `reqwest` client with its own TLS backend. Those need their own configuration.
 
-use std::{
-    collections::HashSet,
-    ffi::{CStr, CString, c_char, c_void},
-    sync::OnceLock,
-};
+use std::{collections::HashSet, ffi::c_void, sync::OnceLock};
 
 use foreign_types::ForeignTypeRef;
 use openssl::{
@@ -30,7 +26,6 @@ use super::{
 
 unsafe extern "C" {
     fn SSL_CTX_get_ciphers(ctx: *const c_void) -> *mut c_void;
-    fn OPENSSL_cipher_name(stdname: *const c_char) -> *const c_char;
 }
 
 struct StoredCipherPolicy {
@@ -60,19 +55,13 @@ fn context_ciphers(context: &SslContextBuilder) -> Option<&StackRef<SslCipher>> 
 ///
 /// OpenSSL accepts IANA names in cipher strings only since 3.2, and an application can build
 /// against an older system OpenSSL with `OPENSSL_NO_VENDOR`.
+///
+/// `name` must not contain a NUL byte (`openssl::ssl::cipher_name` panics on one);
+/// [`CipherPolicy::validate`] rejects those first.
 fn to_openssl_cipher_name(name: &str) -> String {
-    let Ok(c_name) = CString::new(name) else {
-        return name.to_owned();
-    };
-    // Like rust-openssl's own wrappers, make sure OpenSSL has finished initializing (which sorts
-    // the cipher tables) before reading them.
-    openssl::init();
-    // SAFETY: `c_name` is a valid NUL-terminated string. `OPENSSL_cipher_name` returns a pointer
-    // to a static string: the OpenSSL name, or "(NONE)" if `stdname` isn't a known IANA name.
-    let openssl_name = unsafe { CStr::from_ptr(OPENSSL_cipher_name(c_name.as_ptr())) };
-    match openssl_name.to_str() {
-        Ok("(NONE)") | Err(_) => name.to_owned(),
-        Ok(openssl_name) => openssl_name.to_owned(),
+    match openssl::ssl::cipher_name(name) {
+        "(NONE)" => name.to_owned(),
+        openssl_name => openssl_name.to_owned(),
     }
 }
 
