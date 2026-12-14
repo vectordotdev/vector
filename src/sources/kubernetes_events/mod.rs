@@ -17,6 +17,8 @@ mod config;
 mod deduper;
 mod leader_election;
 mod source;
+#[cfg(test)]
+mod tests;
 mod watcher;
 
 pub(crate) use self::{
