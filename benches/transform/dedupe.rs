@@ -73,15 +73,6 @@ fn dedupe(c: &mut Criterion) {
                 time_settings: None,
             },
         },
-        Param {
-            slug: "field_ignore_message_wide",
-            input: wide_stream,
-            dedupe_config: DedupeConfig {
-                fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
-                cache: cache.clone(),
-                time_settings: None,
-            },
-        },
         // Modification of previous where field "message" is matched.
         Param {
             slug: "field_match_message",
@@ -140,7 +131,7 @@ fn dedupe(c: &mut Criterion) {
             slug: "field_match_done",
             input: fixed_stream,
             dedupe_config: DedupeConfig {
-                cache,
+                cache: cache.clone(),
                 fields: Some(FieldMatchConfig::MatchFields(vec![
                     "abcde".into(),
                     "eabcd".into(),
@@ -148,6 +139,15 @@ fn dedupe(c: &mut Criterion) {
                     "cdeab".into(),
                     "bcdea".into(),
                 ])),
+                time_settings: None,
+            },
+        },
+        Param {
+            slug: "field_ignore_message_wide",
+            input: wide_stream,
+            dedupe_config: DedupeConfig {
+                fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
+                cache,
                 time_settings: None,
             },
         },

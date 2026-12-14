@@ -274,7 +274,7 @@ mod tests {
     }
 
     const KEYS: &[&str] = &[
-        "message", "host", "a.b", "a\"b", "a\".\"b", "[0]", "é", "", "x y", "n", "%m",
+        "message", "host", "a", "a.b", "a\"b", "a\".\"b", "[0]", "é", "", "x y", "n", "%m",
     ];
     const IGNORE: &[&str] = &["host", "\"a.b\"", "n.c", "%n"];
 
