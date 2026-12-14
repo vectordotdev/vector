@@ -38,9 +38,9 @@ type TypeId = u8;
 ///
 /// When ignoring fields, a `CacheEntry` contains a vector of 3-tuples. Each
 /// element in the vector represents one field in the corresponding `LogEvent`.
-/// The tuples will each contain the field id, `TypeId`, and data as Bytes for
+/// The tuples will each contain the field name, `TypeId`, and data as Bytes for
 /// the corresponding field (in that order). Since the set of fields that might
-/// go into `CacheEntries` is not known at startup, we must store the field ids
+/// go into `CacheEntries` is not known at startup, we must store the field names
 /// as part of `CacheEntries`. Since Event objects store their field in alphabetic
 /// order (as they are backed by a `BTreeMap`), and we build `CacheEntries` by
 /// iterating over the fields of the incoming Events, we know that the
@@ -49,7 +49,13 @@ type TypeId = u8;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CacheEntry {
     Match(Vec<Option<(TypeId, Bytes)>>),
-    Ignore(Vec<(usize, TypeId, Bytes)>),
+    Ignore(Vec<(FieldKey, TypeId, Bytes)>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FieldKey {
+    Id(usize),
+    Path(OwnedTargetPath),
 }
 
 /// Assigns a unique number to each logical value type, treating strings as bytes.
@@ -115,8 +121,8 @@ pub(crate) fn build_cache_entry(
                 && let Some(metadata_fields) = event.as_log().all_metadata_fields()
             {
                 for (field_name, value) in event_fields.chain(metadata_fields) {
-                    if let Some(id) = field_ids.get(field_name, fields) {
-                        entry.push((id, type_id_for_value(value), value.coerce_to_bytes()));
+                    if let Some(key) = field_ids.get(field_name, fields) {
+                        entry.push((key, type_id_for_value(value), value.coerce_to_bytes()));
                     }
                 }
             }
@@ -126,32 +132,50 @@ pub(crate) fn build_cache_entry(
     }
 }
 
-/// Ids of the field names seen in ignore mode, so that each field name is parsed into a path and
-/// checked against the ignore list once, instead of on every event.
-#[derive(Clone, Default)]
+const MAX_FIELD_NAMES: usize = 4096;
+
+#[derive(Clone)]
 pub(crate) struct FieldIds {
-    /// Shortcut from each field name to its id, or `None` if the field is ignored or its name
-    /// does not parse.
+    max_names: usize,
     by_name: HashMap<KeyString, Option<usize>>,
-    /// Ids are assigned per path, not per name: a top-level key named `x"."y` and the nested
-    /// field `x.y` both parse to the path `[x, y]`, so they must share one id.
     by_path: HashMap<OwnedTargetPath, usize>,
 }
 
+impl Default for FieldIds {
+    fn default() -> Self {
+        Self::new(MAX_FIELD_NAMES)
+    }
+}
+
 impl FieldIds {
-    fn get(&mut self, field_name: KeyString, ignore: &[ConfigTargetPath]) -> Option<usize> {
-        if let Some(&id) = self.by_name.get(&field_name) {
-            return id;
+    fn new(max_names: usize) -> Self {
+        Self {
+            max_names,
+            by_name: HashMap::new(),
+            by_path: HashMap::new(),
         }
-        let id = ConfigTargetPath::try_from(field_name.clone())
-            .ok()
-            .filter(|path| !ignore.contains(path))
-            .map(|path| {
-                let next_id = self.by_path.len();
-                *self.by_path.entry(path.0).or_insert(next_id)
+    }
+
+    fn get(&mut self, field_name: KeyString, ignore: &[ConfigTargetPath]) -> Option<FieldKey> {
+        if let Some(&id) = self.by_name.get(&field_name) {
+            return id.map(FieldKey::Id);
+        }
+        let path = match ConfigTargetPath::try_from(field_name.clone()) {
+            Ok(path) if !ignore.contains(&path) => Some(path.0),
+            _ => None,
+        };
+        if self.by_name.len() >= self.max_names {
+            return path.map(|path| match self.by_path.get(&path) {
+                Some(&id) => FieldKey::Id(id),
+                None => FieldKey::Path(path),
             });
+        }
+        let id = path.map(|path| {
+            let next_id = self.by_path.len();
+            *self.by_path.entry(path).or_insert(next_id)
+        });
         self.by_name.insert(field_name, id);
-        id
+        id.map(FieldKey::Id)
     }
 }
 
@@ -195,7 +219,6 @@ mod tests {
 
     #[test]
     fn dedupes_field_names_with_the_same_path() {
-        // The key `x"."y` is rendered as `"x"."y"`, which parses to the same path as `x.y`.
         let mut transform = Dedupe::new(
             NonZeroUsize::new(2).unwrap(),
             FieldMatchConfig::IgnoreFields(vec![]),
@@ -208,7 +231,28 @@ mod tests {
         assert!(transform.transform_one(nested.into()).is_none());
     }
 
-    /// Ignore mode cache entry as built before field ids, used as the reference.
+    #[test]
+    fn keys_new_paths_by_path_past_the_limit() {
+        let mut field_ids = FieldIds::new(1);
+        let b = ConfigTargetPath::from("b").0;
+        assert_eq!(field_ids.get("x.y".into(), &[]), Some(FieldKey::Id(0)));
+        assert_eq!(
+            field_ids.get("\"x\".\"y\"".into(), &[]),
+            Some(FieldKey::Id(0))
+        );
+        assert_eq!(
+            field_ids.get("b".into(), &[]),
+            Some(FieldKey::Path(b.clone()))
+        );
+        assert_eq!(field_ids.get("b".into(), &[]), Some(FieldKey::Path(b)));
+        assert_eq!(field_ids.get("x.y".into(), &[]), Some(FieldKey::Id(0)));
+        assert_eq!(
+            field_ids.get("c".into(), &[ConfigTargetPath::from("c")]),
+            None
+        );
+        assert_eq!(field_ids.get("\"x y".into(), &[]), None);
+    }
+
     fn reference_ignore_entry(
         event: &Event,
         ignore: &[ConfigTargetPath],
@@ -229,8 +273,6 @@ mod tests {
         entry
     }
 
-    // Plain, dotted, quoted, bracketed, unicode, empty and spaced names, so that the rendered
-    // field names take every quoting branch, some fail to parse, and some collide.
     const KEYS: &[&str] = &[
         "message", "host", "a.b", "a\"b", "a\".\"b", "[0]", "é", "", "x y", "n", "%m",
     ];
@@ -276,15 +318,15 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
-        // Two events get equal ignore mode cache entries if and only if their reference entries
-        // are equal, and both keep the same fields.
         #[test]
-        fn ignore_entries_match_reference(events in prop::collection::vec(event_strategy(), 1..12)) {
+        fn ignore_entries_match_reference(
+            events in prop::collection::vec(event_strategy(), 1..12),
+            max_names in 0usize..6,
+        ) {
             let ignore: Vec<ConfigTargetPath> =
                 IGNORE.iter().map(|p| ConfigTargetPath::from(*p)).collect();
             let fields = FieldMatchConfig::IgnoreFields(ignore.clone());
-            let mut field_ids = FieldIds::default();
-            // Build every entry twice, so that later entries come from known field names.
+            let mut field_ids = FieldIds::new(max_names);
             let events: Vec<&Event> = events.iter().chain(&events).collect();
             let entries: Vec<CacheEntry> = events
                 .iter()

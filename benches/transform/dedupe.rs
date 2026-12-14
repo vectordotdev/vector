@@ -45,7 +45,6 @@ fn dedupe(c: &mut Criterion) {
     let cache = CacheConfig {
         num_events: NonZeroUsize::new(4).unwrap(),
     };
-    // 128 events cycling over 2 shapes, each with 50 fields besides "message".
     let wide_stream = FixedLogStream::new_from_vec(
         (0..128)
             .map(|i| {
@@ -74,7 +73,6 @@ fn dedupe(c: &mut Criterion) {
                 time_settings: None,
             },
         },
-        // Modification of previous on events with many fields.
         Param {
             slug: "field_ignore_message_wide",
             input: wide_stream,
