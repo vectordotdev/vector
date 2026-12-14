@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use dyn_clone::DynClone;
 use serde::Serialize;
 use serde_with::serde_as;
+use stream_cancel::Tripwire;
 use vector_lib::{
     buffers::{BufferConfig, BufferType},
     config::{AcknowledgementsConfig, GlobalOptions, Input},
@@ -344,6 +345,16 @@ pub struct SinkContext {
     /// Extra context data provided by the running app and shared across all components. This can be
     /// used to pass shared settings or other data from outside the components.
     pub extra_context: ExtraContext,
+
+    /// Resolves to `true` when the topology detaches this sink's input to replace the sink, for
+    /// example when a configuration reload reuses the sink's buffer.
+    ///
+    /// The detached input also ends, but a sink cannot tell that apart from a normal end of input
+    /// (for example during shutdown), and it cannot see the end at all while it still holds a
+    /// prefetched event. Sinks that retry failed sends indefinitely can watch this to stop
+    /// retrying against a destination that is being reconfigured. `None` when the sink is not
+    /// run by a topology.
+    pub input_detach: Option<Tripwire>,
 }
 
 impl Default for SinkContext {
@@ -363,6 +374,7 @@ impl Default for SinkContext {
             app_name: crate::get_app_name().to_string(),
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: ExtraContext::default(),
+            input_detach: None,
         }
     }
 }

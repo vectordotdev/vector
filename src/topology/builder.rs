@@ -705,6 +705,8 @@ impl<'a> Builder<'a> {
             }
         };
 
+        let (trigger, tripwire) = Tripwire::new();
+
         let cx = SinkContext {
             healthcheck,
             globals: self.config.global.clone(),
@@ -715,6 +717,7 @@ impl<'a> Builder<'a> {
             app_name: crate::get_app_name().to_string(),
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: self.extra_context.clone(),
+            input_detach: Some(tripwire.clone()),
         };
 
         // Registered inside the component span so that the counter picks up its tags.
@@ -727,8 +730,6 @@ impl<'a> Builder<'a> {
             }
             Ok(built) => built,
         };
-
-        let (trigger, tripwire) = Tripwire::new();
 
         let utilization_sender = self
             .utilization_registry
