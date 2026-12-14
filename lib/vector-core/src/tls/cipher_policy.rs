@@ -14,7 +14,7 @@ use std::{collections::HashSet, ffi::c_void, sync::OnceLock};
 
 use foreign_types::ForeignTypeRef;
 use openssl::{
-    ssl::{SslCipher, SslCipherRef, SslContextBuilder, SslMethod},
+    ssl::{SslCipher, SslCipherRef, SslContextBuilder, SslMethod, SslOptions},
     stack::StackRef,
 };
 use snafu::ResultExt;
@@ -172,24 +172,32 @@ impl StoredCipherPolicy {
         self.verify_no_extra_ciphers(context)
     }
 
-    /// Checks that every cipher named in the policy is in `context`'s effective cipher list.
+    /// Checks that every cipher named in the policy is in `context`'s effective cipher list, for
+    /// that field's protocol version.
     ///
     /// OpenSSL skips names it doesn't recognize as long as at least one entry matches, so a typo
     /// would otherwise silently drop a cipher the application meant to allow. An alias such as
-    /// `HIGH` also fails here, because no cipher has that name. A real cipher can also be missing
-    /// because the OpenSSL build, provider (for example FIPS), or `system_default` configuration
-    /// doesn't make it available.
+    /// `HIGH` also fails here, because no cipher has that name. So does a TLS 1.3 suite in
+    /// `cipher_list`, which `set_cipher_list` ignores and which would otherwise match the default
+    /// TLS 1.3 ciphers. A real cipher can also be missing because the OpenSSL build, provider (for
+    /// example FIPS), or `system_default` configuration doesn't make it available.
     fn verify_named_ciphers_present(&self, context: &SslContextBuilder) -> Result<()> {
-        let mut effective = HashSet::new();
+        let mut effective_tls12 = HashSet::new();
+        let mut effective_tls13 = HashSet::new();
         if let Some(ciphers) = context_ciphers(context) {
             for cipher in ciphers {
+                let effective = if cipher.version() == "TLSv1.3" {
+                    &mut effective_tls13
+                } else {
+                    &mut effective_tls12
+                };
                 effective.insert(cipher.name());
                 effective.extend(cipher.standard_name());
             }
         }
-        for (field, listed) in [
-            ("cipher_list", &self.policy.cipher_list),
-            ("ciphersuites", &self.policy.ciphersuites),
+        for (field, listed, effective) in [
+            ("cipher_list", &self.policy.cipher_list, &effective_tls12),
+            ("ciphersuites", &self.policy.ciphersuites, &effective_tls13),
         ] {
             // An empty `ciphersuites` (TLS 1.3 disabled) names nothing.
             for entry in listed
@@ -222,6 +230,11 @@ impl StoredCipherPolicy {
             context
                 .set_ciphersuites(ciphersuites)
                 .context(InvalidCipherPolicySnafu)?;
+            // With no TLS 1.3 suites but TLS 1.3 still enabled, OpenSSL fails the handshake ("no
+            // ciphers available") instead of falling back to TLS 1.2.
+            if ciphersuites.is_empty() {
+                context.set_options(SslOptions::NO_TLSV1_3);
+            }
         }
         if let Some(cipher_list) = &self.policy.cipher_list {
             context
@@ -819,6 +832,55 @@ mod tests {
                 field: "ciphersuites",
                 ref cipher,
             }) if cipher == TLS13_OTHER
+        ));
+        assert!(cipher_policy().is_none());
+    }
+
+    #[test]
+    fn empty_ciphersuites_disables_tls13() {
+        if run_in_subprocess("tls::cipher_policy::tests::empty_ciphersuites_disables_tls13") {
+            return;
+        }
+
+        set_cipher_policy(CipherPolicy {
+            cipher_list: Some(TLS12_ALLOWED.into()),
+            ciphersuites: Some(String::new()),
+        })
+        .unwrap();
+
+        // A peer that also supports TLS 1.3 negotiates TLS 1.2 with the policy's cipher instead
+        // of failing with no TLS 1.3 ciphers available.
+        let tls12_name = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256";
+        let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
+        connector.set_verify(SslVerifyMode::NONE);
+        assert_eq!(
+            handshake(server_settings().acceptor().unwrap(), &connector.build()).as_deref(),
+            Some(tls12_name),
+        );
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor
+            .set_private_key_file(TEST_PEM_KEY_PATH, SslFiletype::PEM)
+            .unwrap();
+        acceptor
+            .set_certificate_chain_file(TEST_PEM_CRT_PATH)
+            .unwrap();
+        assert_eq!(
+            handshake(acceptor.build(), &policy_connector()).as_deref(),
+            Some(tls12_name),
+        );
+    }
+
+    #[test]
+    fn rejects_tls13_suite_in_cipher_list() {
+        // OpenSSL's `set_cipher_list` ignores a TLS 1.3 name next to a valid TLS 1.2 one, and the
+        // suite is also among the default TLS 1.3 ciphers, so it has to be checked per protocol.
+        assert!(matches!(
+            set_cipher_policy(CipherPolicy {
+                cipher_list: Some(format!("{TLS12_ALLOWED}:{TLS13_ALLOWED}")),
+                ciphersuites: None,
+            }),
+            Err(TlsError::MalformedCipherPolicy { field: "cipher_list", ref reason })
+                if reason.contains(TLS13_ALLOWED)
         ));
         assert!(cipher_policy().is_none());
     }
