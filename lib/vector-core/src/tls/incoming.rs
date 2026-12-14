@@ -39,7 +39,7 @@ impl TlsSettings {
                 SslAcceptor::mozilla_intermediate(SslMethod::tls()).context(CreateAcceptorSnafu)?;
             // The v4 preset disables TLS 1.3. Enable it without changing the legacy TLS policy.
             acceptor.clear_options(SslOptions::NO_TLSV1_3);
-            apply_cipher_policy(&mut acceptor).context(CreateAcceptorSnafu)?;
+            apply_cipher_policy(&mut acceptor)?;
             self.apply_context_base(&mut acceptor, true)?;
             Ok(acceptor.build())
         }

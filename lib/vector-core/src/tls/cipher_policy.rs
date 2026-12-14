@@ -10,36 +10,85 @@
 //! a dependency manages itself, for example the Kubernetes client (`kube`), librdkafka, or a
 //! `reqwest` client with its own TLS backend. Those need their own configuration.
 
-use std::sync::OnceLock;
+use std::{collections::HashSet, ffi::c_void, sync::OnceLock};
 
+use foreign_types::ForeignTypeRef;
 use openssl::{
-    error::ErrorStack,
-    ssl::{SslContextBuilder, SslMethod},
+    ssl::{SslCipher, SslCipherRef, SslContextBuilder, SslMethod},
+    stack::StackRef,
 };
 use snafu::ResultExt;
 
 use super::{
-    CipherPolicyAlreadySetSnafu, InvalidCipherPolicySnafu, MalformedCipherPolicySnafu, Result,
+    CipherPolicyAlreadySetSnafu, CipherPolicyNotEnforcedSnafu, InvalidCipherPolicySnafu,
+    MalformedCipherPolicySnafu, Result,
 };
 
-static CIPHER_POLICY: OnceLock<CipherPolicy> = OnceLock::new();
+unsafe extern "C" {
+    fn SSL_CTX_get_ciphers(ctx: *const c_void) -> *mut c_void;
+}
+
+struct StoredCipherPolicy {
+    policy: CipherPolicy,
+    allowed_cipher_list: Option<HashSet<String>>,
+    allowed_ciphersuites: Option<HashSet<String>>,
+}
+
+static CIPHER_POLICY: OnceLock<StoredCipherPolicy> = OnceLock::new();
+
+fn context_ciphers(context: &SslContextBuilder) -> Option<&StackRef<SslCipher>> {
+    // SAFETY: `context` owns a valid `SSL_CTX`. `SSL_CTX_get_ciphers` returns a non-owning
+    // pointer to `ctx->cipher_list` (or NULL) that stays valid for the shared borrow of `context`.
+    unsafe {
+        let ptr = SSL_CTX_get_ciphers(context.as_ptr().cast());
+        if ptr.is_null() {
+            None
+        } else {
+            Some(StackRef::<SslCipher>::from_ptr(ptr.cast()))
+        }
+    }
+}
+
+fn cipher_display_name(cipher: &SslCipherRef) -> &'static str {
+    cipher.standard_name().unwrap_or_else(|| cipher.name())
+}
+
+fn cipher_is_allowed(cipher: &SslCipherRef, allowed: &HashSet<String>) -> bool {
+    allowed.contains(cipher.name())
+        || cipher
+            .standard_name()
+            .is_some_and(|name| allowed.contains(name))
+}
+
+fn is_explicit_cipher_name(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with('-')
+        && entry
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
 
 /// The ciphers offered and accepted by the TLS contexts Vector builds. See
 /// [`set_cipher_policy`] for which contexts those are.
 ///
-/// A `None` field keeps that context's default.
+/// A `None` field keeps that context's default. When `cipher_list` is `None` and only
+/// `ciphersuites` is set, the context keeps its default TLS 1.2 ciphers (including any configured
+/// by OpenSSL's `system_default`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CipherPolicy {
-    /// The TLS 1.2 and earlier cipher list, in OpenSSL cipher list format, for example
-    /// `ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384`.
+    /// Explicit TLS 1.2 and earlier cipher names, colon separated (OpenSSL or IANA names), for
+    /// example `ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384`.
+    ///
+    /// OpenSSL cipher-string aliases, operators (`!`, `-`, `+`), and directives (`@SECLEVEL`,
+    /// `@STRENGTH`) are not supported; list each allowed cipher explicitly.
     pub cipher_list: Option<String>,
-    /// The TLS 1.3 ciphersuites, colon separated, for example
-    /// `TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256`.
+    /// Explicit TLS 1.3 ciphersuites, colon separated, for example
+    /// `TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256`. An empty string disables TLS 1.3.
     pub ciphersuites: Option<String>,
 }
 
 impl CipherPolicy {
-    /// Rejects what OpenSSL would panic on or silently accept.
+    /// Rejects what OpenSSL would panic on, silently accept, or expand as cipher-string syntax.
     fn validate(&self) -> Result<()> {
         for (field, value) in [
             ("cipher_list", &self.cipher_list),
@@ -53,30 +102,168 @@ impl CipherPolicy {
                 .fail();
             }
         }
+        if let Some(list) = &self.cipher_list {
+            for entry in list.split(':') {
+                if !is_explicit_cipher_name(entry) {
+                    return MalformedCipherPolicySnafu {
+                        field: "cipher_list",
+                        reason: format!(
+                            "entry `{entry}` is not an explicit cipher name; operators, \
+                             directives, and empty entries are not supported"
+                        ),
+                    }
+                    .fail();
+                }
+            }
+        }
         // `set_ciphersuites` also accepts the IANA name of a TLS 1.2 suite, for example
         // `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA`, and adds it to the context's TLS 1.2 ciphers, where
         // `cipher_list` no longer controls it. IANA names of TLS 1.2 and earlier suites contain
         // `_WITH_`; TLS 1.3 names don't.
-        if let Some(suite) = self
-            .ciphersuites
-            .as_deref()
-            .and_then(|suites| suites.split(':').find(|suite| suite.contains("_WITH_")))
-        {
-            return MalformedCipherPolicySnafu {
-                field: "ciphersuites",
-                reason: format!("names the TLS 1.2 suite `{suite}`; list it in `cipher_list`"),
+        if let Some(suites) = self.ciphersuites.as_deref().filter(|s| !s.is_empty()) {
+            for suite in suites.split(':') {
+                if !is_explicit_cipher_name(suite) {
+                    return MalformedCipherPolicySnafu {
+                        field: "ciphersuites",
+                        reason: format!("entry `{suite}` is not an explicit ciphersuite name"),
+                    }
+                    .fail();
+                }
+                if suite.contains("_WITH_") {
+                    return MalformedCipherPolicySnafu {
+                        field: "ciphersuites",
+                        reason: format!(
+                            "names the TLS 1.2 suite `{suite}`; list it in `cipher_list`"
+                        ),
+                    }
+                    .fail();
+                }
             }
-            .fail();
+        }
+        Ok(())
+    }
+}
+
+impl StoredCipherPolicy {
+    fn new(policy: CipherPolicy) -> Result<Self> {
+        policy.validate()?;
+        let allowed_cipher_list = policy
+            .cipher_list
+            .as_deref()
+            .map(|list| list.split(':').map(str::to_owned).collect());
+        let allowed_ciphersuites = policy.ciphersuites.as_deref().map(|suites| {
+            if suites.is_empty() {
+                HashSet::new()
+            } else {
+                suites.split(':').map(str::to_owned).collect()
+            }
+        });
+        Ok(Self {
+            policy,
+            allowed_cipher_list,
+            allowed_ciphersuites,
+        })
+    }
+
+    /// Applies the policy to `context` and verifies that its effective cipher list stays within
+    /// the policy.
+    fn apply(&self, context: &mut SslContextBuilder) -> Result<()> {
+        self.set_ciphers(context)?;
+        self.verify_no_extra_ciphers(context)
+    }
+
+    /// Checks that every cipher named in the policy is in `context`'s effective cipher list.
+    ///
+    /// OpenSSL skips names it doesn't recognize as long as at least one entry matches, so a typo
+    /// would otherwise silently drop a cipher the application meant to allow. An alias such as
+    /// `HIGH` also fails here, because no cipher has that name. A real cipher can also be missing
+    /// because the OpenSSL build, provider (for example FIPS), or `system_default` configuration
+    /// doesn't make it available.
+    fn verify_named_ciphers_present(&self, context: &SslContextBuilder) -> Result<()> {
+        let mut effective = HashSet::new();
+        if let Some(ciphers) = context_ciphers(context) {
+            for cipher in ciphers {
+                effective.insert(cipher.name());
+                effective.extend(cipher.standard_name());
+            }
+        }
+        for (field, listed) in [
+            ("cipher_list", &self.policy.cipher_list),
+            ("ciphersuites", &self.policy.ciphersuites),
+        ] {
+            // An empty `ciphersuites` (TLS 1.3 disabled) names nothing.
+            for entry in listed
+                .iter()
+                .flat_map(|list| list.split(':'))
+                .filter(|entry| !entry.is_empty())
+            {
+                if !effective.contains(entry) {
+                    return MalformedCipherPolicySnafu {
+                        field,
+                        reason: format!(
+                            "names `{entry}`, which isn't an available cipher: check for a typo \
+                             or an alias such as `HIGH`, or the cipher may be unavailable in this \
+                             OpenSSL build or configuration"
+                        ),
+                    }
+                    .fail();
+                }
+            }
         }
         Ok(())
     }
 
-    fn apply(&self, context: &mut SslContextBuilder) -> std::result::Result<(), ErrorStack> {
-        if let Some(cipher_list) = &self.cipher_list {
-            context.set_cipher_list(cipher_list)?;
+    fn set_ciphers(&self, context: &mut SslContextBuilder) -> Result<()> {
+        // Apply `ciphersuites` before `cipher_list`: OpenSSL's `set_ciphersuites` only strips
+        // leading TLS 1.3 entries from the combined cipher list and stops at the first older entry,
+        // so overriding TLS 1.3 first prevents a TLS 1.2 suite from `system_default`'s
+        // `Ciphersuites` from lingering once `set_cipher_list` rebuilds the combined list.
+        if let Some(ciphersuites) = &self.policy.ciphersuites {
+            context
+                .set_ciphersuites(ciphersuites)
+                .context(InvalidCipherPolicySnafu)?;
         }
-        if let Some(ciphersuites) = &self.ciphersuites {
-            context.set_ciphersuites(ciphersuites)?;
+        if let Some(cipher_list) = &self.policy.cipher_list {
+            context
+                .set_cipher_list(cipher_list)
+                .context(InvalidCipherPolicySnafu)?;
+        }
+        Ok(())
+    }
+
+    fn verify_no_extra_ciphers(&self, context: &SslContextBuilder) -> Result<()> {
+        if self.allowed_cipher_list.is_some() || self.allowed_ciphersuites.is_some() {
+            let Some(ciphers) = context_ciphers(context) else {
+                if self.allowed_cipher_list.is_some() {
+                    return CipherPolicyNotEnforcedSnafu {
+                        field: "cipher_list",
+                        cipher: "<empty cipher list>".to_owned(),
+                    }
+                    .fail();
+                }
+                return Ok(());
+            };
+            for cipher in ciphers {
+                if cipher.version() == "TLSv1.3" {
+                    if let Some(allowed) = &self.allowed_ciphersuites
+                        && !cipher_is_allowed(cipher, allowed)
+                    {
+                        return CipherPolicyNotEnforcedSnafu {
+                            field: "ciphersuites",
+                            cipher: cipher_display_name(cipher).to_owned(),
+                        }
+                        .fail();
+                    }
+                } else if let Some(allowed) = &self.allowed_cipher_list
+                    && !cipher_is_allowed(cipher, allowed)
+                {
+                    return CipherPolicyNotEnforcedSnafu {
+                        field: "cipher_list",
+                        cipher: cipher_display_name(cipher).to_owned(),
+                    }
+                    .fail();
+                }
+            }
         }
         Ok(())
     }
@@ -93,20 +280,25 @@ impl CipherPolicy {
 /// # Errors
 ///
 /// Returns an error if OpenSSL rejects the cipher list or the ciphersuites, for example because
-/// none of the named ciphers is available, if either contains a NUL byte, if the ciphersuites
-/// name a TLS 1.2 suite, or if a policy is already set.
+/// none of the named ciphers is available, if either contains a NUL byte or unsupported
+/// cipher-string syntax, if the ciphersuites name a TLS 1.2 suite, if a named cipher isn't
+/// available (a typo, an alias such as `HIGH`, or a cipher this OpenSSL build or configuration
+/// doesn't offer), if the effective cipher list still contains a suite outside the policy (for
+/// example because of OpenSSL's `system_default` configuration), or if a policy is already set.
 pub fn set_cipher_policy(policy: CipherPolicy) -> Result<()> {
-    policy.validate()?;
+    let stored = StoredCipherPolicy::new(policy)?;
     let mut probe = SslContextBuilder::new(SslMethod::tls()).context(InvalidCipherPolicySnafu)?;
-    policy.apply(&mut probe).context(InvalidCipherPolicySnafu)?;
+    stored.set_ciphers(&mut probe)?;
+    stored.verify_named_ciphers_present(&probe)?;
+    stored.verify_no_extra_ciphers(&probe)?;
     CIPHER_POLICY
-        .set(policy)
+        .set(stored)
         .map_err(|_| CipherPolicyAlreadySetSnafu.build())
 }
 
 /// Returns the cipher policy set with [`set_cipher_policy`], if any.
 pub fn cipher_policy() -> Option<&'static CipherPolicy> {
-    CIPHER_POLICY.get()
+    CIPHER_POLICY.get().map(|stored| &stored.policy)
 }
 
 /// Applies the cipher policy set with [`set_cipher_policy`] to `context`. Does nothing if no
@@ -118,10 +310,11 @@ pub fn cipher_policy() -> Option<&'static CipherPolicy> {
 ///
 /// # Errors
 ///
-/// Returns an error if OpenSSL rejects the policy for this context.
-pub fn apply_cipher_policy(context: &mut SslContextBuilder) -> std::result::Result<(), ErrorStack> {
-    match cipher_policy() {
-        Some(policy) => policy.apply(context),
+/// Returns an error if OpenSSL rejects the policy for this context or if the effective cipher list
+/// still contains a suite outside the policy.
+pub fn apply_cipher_policy(context: &mut SslContextBuilder) -> Result<()> {
+    match CIPHER_POLICY.get() {
+        Some(stored) => stored.apply(context),
         None => Ok(()),
     }
 }
@@ -138,10 +331,14 @@ mod tests {
         SslVersion,
     };
 
-    use super::{CipherPolicy, apply_cipher_policy, cipher_policy, set_cipher_policy};
+    use super::{
+        CipherPolicy, apply_cipher_policy, cipher_policy, context_ciphers, set_cipher_policy,
+    };
     use crate::tls::{
         MaybeTlsSettings, TEST_PEM_CRT_PATH, TEST_PEM_KEY_PATH, TlsEnableableConfig, TlsError,
-        TlsSettings, test_util::run_in_subprocess, tls_connector_builder,
+        TlsSettings,
+        test_util::{run_in_subprocess, run_in_subprocess_with_env},
+        tls_connector_builder,
     };
 
     const TLS12_ALLOWED: &str = "ECDHE-RSA-AES128-GCM-SHA256";
@@ -257,6 +454,27 @@ mod tests {
             ),
             (
                 CipherPolicy {
+                    cipher_list: Some("HIGH:!aNULL".into()),
+                    ciphersuites: None,
+                },
+                "cipher_list",
+            ),
+            (
+                CipherPolicy {
+                    cipher_list: Some("ECDHE-RSA-AES128-GCM-SHA256:@SECLEVEL=2".into()),
+                    ciphersuites: None,
+                },
+                "cipher_list",
+            ),
+            (
+                CipherPolicy {
+                    cipher_list: Some(String::new()),
+                    ciphersuites: None,
+                },
+                "cipher_list",
+            ),
+            (
+                CipherPolicy {
                     cipher_list: None,
                     ciphersuites: Some("TLS_AES_128_GCM_SHA256\0".into()),
                 },
@@ -276,6 +494,54 @@ mod tests {
             assert!(matches!(
                 set_cipher_policy(policy),
                 Err(TlsError::MalformedCipherPolicy { field, .. }) if field == bad_field
+            ));
+        }
+        assert!(cipher_policy().is_none());
+    }
+
+    #[test]
+    fn rejects_unavailable_cipher_names() {
+        // Checked before the policy is stored, so no subprocess is needed.
+        // An alias (such as `HIGH`) looks like a cipher name but no cipher has that name. A typo
+        // next to a valid name would be silently skipped by OpenSSL.
+        for (policy, bad_field, bad_entry) in [
+            (
+                CipherPolicy {
+                    cipher_list: Some("HIGH".into()),
+                    ciphersuites: None,
+                },
+                "cipher_list",
+                "HIGH",
+            ),
+            (
+                CipherPolicy {
+                    cipher_list: Some("DEFAULT".into()),
+                    ciphersuites: None,
+                },
+                "cipher_list",
+                "DEFAULT",
+            ),
+            (
+                CipherPolicy {
+                    cipher_list: Some(format!("{TLS12_ALLOWED}:ECDHE-RSA-AES128-GCM-SHA265")),
+                    ciphersuites: None,
+                },
+                "cipher_list",
+                "ECDHE-RSA-AES128-GCM-SHA265",
+            ),
+            (
+                CipherPolicy {
+                    cipher_list: None,
+                    ciphersuites: Some(format!("{TLS13_ALLOWED}:TLS_AES_128_GCM_SHA265")),
+                },
+                "ciphersuites",
+                "TLS_AES_128_GCM_SHA265",
+            ),
+        ] {
+            assert!(matches!(
+                set_cipher_policy(policy),
+                Err(TlsError::MalformedCipherPolicy { field, ref reason })
+                    if field == bad_field && reason.contains(bad_entry)
             ));
         }
         assert!(cipher_policy().is_none());
@@ -362,5 +628,198 @@ mod tests {
                 None
             );
         }
+    }
+
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn run_with_openssl_conf(test_name: &str, name: &str, system_default_body: &str) -> bool {
+        if std::env::var("__VECTOR_CORE_TLS_SUBPROCESS_TEST").is_ok() {
+            return false;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "vector-cipher-policy-test-{}-{name}.cnf",
+            std::process::id()
+        ));
+        let contents = format!(
+            "openssl_conf = openssl_init\n\
+             [openssl_init]\n\
+             ssl_conf = ssl_sect\n\
+             [ssl_sect]\n\
+             system_default = system_default_sect\n\
+             [system_default_sect]\n\
+             {system_default_body}\n"
+        );
+        std::fs::write(&path, contents).unwrap();
+        // Removes the file even if the subprocess assertion panics.
+        let path = RemoveOnDrop(path);
+        let path_str = path.0.to_str().unwrap();
+        run_in_subprocess_with_env(test_name, &[("OPENSSL_CONF", path_str)])
+    }
+
+    fn effective_cipher_names(context: &SslContextBuilder) -> Vec<&'static str> {
+        context_ciphers(context)
+            .unwrap()
+            .iter()
+            .map(|cipher| cipher.standard_name().unwrap_or_else(|| cipher.name()))
+            .collect()
+    }
+
+    #[test]
+    fn rejects_suiteb_system_default() {
+        if run_with_openssl_conf(
+            "tls::cipher_policy::tests::rejects_suiteb_system_default",
+            "suiteb",
+            "CipherString = SUITEB128",
+        ) {
+            return;
+        }
+
+        // Confirm `OPENSSL_CONF` activated Suite B mode on fresh contexts.
+        let fresh = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        let names = effective_cipher_names(&fresh);
+        assert!(names.contains(&"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"));
+        assert!(names.contains(&"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"));
+
+        // Requesting only AES-256-GCM would still leave AES-128-GCM active under Suite B.
+        assert!(matches!(
+            set_cipher_policy(CipherPolicy {
+                cipher_list: Some("ECDHE-ECDSA-AES256-GCM-SHA384".into()),
+                ciphersuites: None,
+            }),
+            Err(TlsError::CipherPolicyNotEnforced {
+                field: "cipher_list",
+                ..
+            })
+        ));
+        assert!(cipher_policy().is_none());
+    }
+
+    #[test]
+    fn rejects_suiteb_on_receiving_context() {
+        if run_in_subprocess("tls::cipher_policy::tests::rejects_suiteb_on_receiving_context") {
+            return;
+        }
+
+        set_cipher_policy(CipherPolicy {
+            cipher_list: Some("ECDHE-ECDSA-AES256-GCM-SHA384".into()),
+            ciphersuites: None,
+        })
+        .unwrap();
+
+        let mut context = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        context.set_cipher_list("SUITEB128").unwrap();
+        assert!(matches!(
+            apply_cipher_policy(&mut context),
+            Err(TlsError::CipherPolicyNotEnforced {
+                field: "cipher_list",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn system_default_tls12_in_ciphersuites() {
+        const LEAKED_TLS12: &str = "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA";
+
+        if run_with_openssl_conf(
+            "tls::cipher_policy::tests::system_default_tls12_in_ciphersuites",
+            "ciphersuites",
+            &format!("Ciphersuites = {TLS13_ALLOWED}:{LEAKED_TLS12}"),
+        ) {
+            return;
+        }
+
+        // Confirm `OPENSSL_CONF` placed the TLS 1.2 suite into `system_default`'s `Ciphersuites`.
+        let mut check = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        check.set_cipher_list(TLS12_ALLOWED).unwrap();
+        assert!(effective_cipher_names(&check).contains(&LEAKED_TLS12));
+
+        // Without a TLS 1.3 override, the leaked TLS 1.2 suite remains and registration fails.
+        assert!(matches!(
+            set_cipher_policy(CipherPolicy {
+                cipher_list: Some(TLS12_ALLOWED.into()),
+                ciphersuites: None,
+            }),
+            Err(TlsError::CipherPolicyNotEnforced {
+                field: "cipher_list",
+                ..
+            })
+        ));
+        assert!(cipher_policy().is_none());
+
+        // With both fields set, applying `ciphersuites` first clears the leaked suite before
+        // `set_cipher_list` rebuilds the combined list.
+        set_cipher_policy(policy()).unwrap();
+        let mut context = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        apply_cipher_policy(&mut context).unwrap();
+        let names = effective_cipher_names(&context);
+        assert!(!names.contains(&LEAKED_TLS12));
+        assert!(names.contains(&"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"));
+        assert!(names.contains(&TLS13_ALLOWED));
+    }
+
+    #[test]
+    fn rejects_tls12_in_ciphersuites_on_receiving_context() {
+        if run_in_subprocess(
+            "tls::cipher_policy::tests::rejects_tls12_in_ciphersuites_on_receiving_context",
+        ) {
+            return;
+        }
+
+        set_cipher_policy(CipherPolicy {
+            cipher_list: Some(TLS12_ALLOWED.into()),
+            ciphersuites: None,
+        })
+        .unwrap();
+
+        let mut context = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        context
+            .set_ciphersuites("TLS_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA")
+            .unwrap();
+        assert!(matches!(
+            apply_cipher_policy(&mut context),
+            Err(TlsError::CipherPolicyNotEnforced {
+                field: "cipher_list",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_leaked_tls13_suite_when_only_ciphersuites_set() {
+        const LEAKED_TLS12: &str = "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA";
+
+        if run_with_openssl_conf(
+            "tls::cipher_policy::tests::rejects_leaked_tls13_suite_when_only_ciphersuites_set",
+            "ciphersuites-tls13",
+            &format!("Ciphersuites = {LEAKED_TLS12}:{TLS13_OTHER}"),
+        ) {
+            return;
+        }
+
+        // Confirm `OPENSSL_CONF` placed the TLS 1.2 suite ahead of `TLS13_OTHER`, which stops
+        // `set_ciphersuites` from stripping `TLS13_OTHER` when `cipher_list` is not also set.
+        let fresh = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        let names = effective_cipher_names(&fresh);
+        assert!(names.contains(&LEAKED_TLS12));
+        assert!(names.contains(&TLS13_OTHER));
+
+        assert!(matches!(
+            set_cipher_policy(CipherPolicy {
+                cipher_list: None,
+                ciphersuites: Some(TLS13_ALLOWED.into()),
+            }),
+            Err(TlsError::CipherPolicyNotEnforced {
+                field: "ciphersuites",
+                ref cipher,
+            }) if cipher == TLS13_OTHER
+        ));
+        assert!(cipher_policy().is_none());
     }
 }

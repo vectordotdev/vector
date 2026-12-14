@@ -197,6 +197,12 @@ pub enum TlsError {
     InvalidCipherPolicy { source: ErrorStack },
     #[snafu(display("Invalid TLS cipher policy: `{}` {}", field, reason))]
     MalformedCipherPolicy { field: &'static str, reason: String },
+    #[snafu(display(
+        "TLS cipher policy was not enforced: effective cipher list includes `{}` outside `{}`",
+        cipher,
+        field
+    ))]
+    CipherPolicyNotEnforced { field: &'static str, cipher: String },
     #[snafu(display("A TLS cipher policy is already set"))]
     CipherPolicyAlreadySet,
 }
@@ -271,7 +277,7 @@ fn shared_system_root_store() -> Option<X509Store> {
 
 pub fn tls_connector_builder(settings: &MaybeTlsSettings) -> Result<SslConnectorBuilder> {
     let mut builder = SslConnector::builder(SslMethod::tls()).context(TlsBuildConnectorSnafu)?;
-    apply_cipher_policy(&mut builder).context(TlsBuildConnectorSnafu)?;
+    apply_cipher_policy(&mut builder)?;
     if let Some(store) = shared_system_root_store() {
         builder.set_cert_store(store);
     }
