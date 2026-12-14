@@ -70,7 +70,7 @@ impl Function for GetSecret {
         arguments: ArgumentList,
     ) -> Compiled {
         let key = arguments.required("key");
-        Ok(GetSecretFn { key }.as_expr())
+        Ok(GetSecretFn { key }.into())
     }
 }
 

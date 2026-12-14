@@ -5,10 +5,10 @@ components: sinks: http: {
 
 	classes: {
 		service_providers: []
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
+		stateful:          false
 	}
 
 	features: {
@@ -25,17 +25,17 @@ components: sinks: http: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -62,7 +62,7 @@ components: sinks: http: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -71,7 +71,7 @@ components: sinks: http: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.http.configuration

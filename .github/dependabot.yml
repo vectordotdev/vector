@@ -13,6 +13,15 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     open-pull-requests-limit: 100
+    ignore:
+      # goauth 0.17 replaces its async reqwest client with blocking attohttpc, which
+      # changes proxy handling for GCP service-account token fetches:
+      # https://github.com/vectordotdev/vector/issues/27505
+      - dependency-name: "goauth"
+        versions: [">= 0.17.0, < 0.18.0"]
+      # goauth 0.17 requires smpl_jwt 0.9, while goauth 0.16 requires smpl_jwt 0.8.
+      - dependency-name: "smpl_jwt"
+        versions: [">= 0.9.0, < 0.10.0"]
     groups:
       # These dependencies share archive validation APIs and must be updated
       # together, including consideration of disk buffer format compatibility.
@@ -78,6 +87,14 @@ updates:
         update-types:
           - "patch"
           - "minor"
+      # goauth::get_token takes a smpl_jwt::Jwt, so both must be updated together.
+      # goauth 0.17 and smpl_jwt 0.9 are ignored above.
+      goauth-major:
+        patterns:
+          - "goauth"
+          - "smpl_jwt"
+        update-types:
+          - "major"
       # These dependencies share metrics-util layer traits and must be updated
       # together to avoid incompatible trait implementations across versions.
       metrics:
@@ -110,6 +127,12 @@ updates:
         update-types:
           - "patch"
           - "minor"
+      prost-major:
+        patterns:
+          - "prost"
+          - "prost-*"
+        update-types:
+          - "major"
       serde:
         patterns:
           - "serde"
@@ -173,10 +196,14 @@ updates:
           - "*"
         exclude-patterns:
           - "bytecheck"
+          - "goauth"
           - "metrics"
           - "metrics-tracing-context"
           - "metrics-util"
+          - "prost"
+          - "prost-*"
           - "rkyv"
+          - "smpl_jwt"
         update-types:
           - "major"
       cargo-security:

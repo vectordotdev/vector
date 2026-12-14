@@ -16,7 +16,6 @@ use std::{
 };
 use toml_edit::DocumentMut;
 
-const KUBECLT_CUE_FILE: &str = "website/cue/reference/administration/interfaces/kubectl.cue";
 const INSTALL_SCRIPT: &str = "distribution/install.sh";
 
 /// Release preparations CLI options.
@@ -117,7 +116,6 @@ impl Prepare {
 
         self.generate_release_cue()?;
 
-        self.update_vector_version(&self.repo_root.join(KUBECLT_CUE_FILE))?;
         self.update_vector_version(&self.repo_root.join(INSTALL_SCRIPT))?;
 
         self.publish_release_preparation()?;

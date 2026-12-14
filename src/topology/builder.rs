@@ -705,6 +705,8 @@ impl<'a> Builder<'a> {
             }
         };
 
+        let (trigger, tripwire) = Tripwire::new();
+
         let cx = SinkContext {
             healthcheck,
             globals: self.config.global.clone(),
@@ -715,6 +717,7 @@ impl<'a> Builder<'a> {
             app_name: crate::get_app_name().to_string(),
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: self.extra_context.clone(),
+            input_detach: Some(tripwire.clone()),
         };
 
         // Registered inside the component span so that the counter picks up its tags.
@@ -727,8 +730,6 @@ impl<'a> Builder<'a> {
             }
             Ok(built) => built,
         };
-
-        let (trigger, tripwire) = Tripwire::new();
 
         let utilization_sender = self
             .utilization_registry
@@ -764,12 +765,17 @@ impl<'a> Builder<'a> {
                     .take_until_if(tripwire),
             )
             .await
-            .map(|()| {
-                debug!("Sink finished normally.");
-                TaskOutput::Sink(rx)
-            })
             .inspect_err(|error| debug!(%error, "Sink finished with an error."))
-            .map_err(Into::into)
+            .map_err(TaskError::from)?;
+
+            // Let the sink flush its final batch before waiting for acknowledgements.
+            // This is a no-op if a reload interrupted the stream before EOF.
+            rx.get_mut()
+                .finish()
+                .await
+                .map_err(|error| TaskError::wrapped(Box::new(error)))?;
+            debug!("Sink finished normally.");
+            Ok(TaskOutput::Sink(rx))
         };
 
         // Connections opened by the healthcheck can be pooled and reused by the sink.
@@ -1347,12 +1353,25 @@ impl Runner {
             .filter(move |events| ready(filter_events_type(events, self.input_type)));
 
         self.timer_tx.try_send_start_wait();
-        while let Some(events) = input_rx.next().await {
-            self.on_events_received(&events);
-            executor.transform_all(events, &mut outputs_buf);
-            self.send_outputs(&mut outputs_buf)
-                .await
-                .map_err(TaskError::wrapped)?;
+        let mut control_channels_open = true;
+        loop {
+            tokio::select! {
+                biased;
+
+                open = self.outputs.recv_control_message(), if control_channels_open => {
+                    control_channels_open = open;
+                }
+                events = input_rx.next() => {
+                    let Some(events) = events else {
+                        break;
+                    };
+                    self.on_events_received(&events);
+                    executor.transform_all(events, &mut outputs_buf);
+                    self.send_outputs(&mut outputs_buf)
+                        .await
+                        .map_err(TaskError::wrapped)?;
+                }
+            }
         }
 
         Ok(TaskOutput::Transform)
@@ -1371,6 +1390,7 @@ impl Runner {
 
         let mut in_flight = FuturesOrdered::new();
         let mut shutting_down = false;
+        let mut control_channels_open = true;
 
         self.timer_tx.try_send_start_wait();
         loop {
@@ -1386,6 +1406,11 @@ impl Runner {
                         Some(Err(error)) => return Err(TaskError::from(error)),
                         None => unreachable!("bad poll"),
                     }
+                }
+
+                // Disabled once input ends, so that the `else` branch can end the loop.
+                open = self.outputs.recv_control_message(), if control_channels_open && !shutting_down => {
+                    control_channels_open = open;
                 }
 
                 input_arrays = input_rx.next(), if in_flight.len() < *TRANSFORM_CONCURRENCY_LIMIT && !shutting_down => {

@@ -19,11 +19,11 @@ components: transforms: throttle: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.throttle.configuration & {
-		threshold: type: uint: examples: [100]
+		threshold: type: uint: examples:    [100]
 		window_secs: type: float: examples: [1.0]
 	}
 
@@ -83,7 +83,7 @@ components: transforms: throttle: {
 	how_it_works: {
 		rate_limiting: {
 			title: "Rate Limiting"
-			body:  """
+			body: """
 				With a fixed threshold, the `throttle` transform limits each bucket's average
 				throughput to `threshold` per `window_secs`. It utilizes a [Generic Cell Rate Algorithm](\(urls.gcra)) to
 				rate limit the event stream.
