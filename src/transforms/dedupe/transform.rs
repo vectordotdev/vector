@@ -141,8 +141,7 @@ const MAX_FIELD_NAME_BYTES: usize = 1 << 20;
 #[derive(Clone)]
 pub(crate) struct FieldIds {
     max_names: usize,
-    max_name_bytes: usize,
-    name_bytes: usize,
+    remaining_name_bytes: usize,
     by_name: HashMap<KeyString, Option<FieldId>>,
     by_path: HashMap<OwnedTargetPath, FieldId>,
 }
@@ -157,8 +156,7 @@ impl FieldIds {
     fn new(max_names: usize, max_name_bytes: usize) -> Self {
         Self {
             max_names,
-            max_name_bytes,
-            name_bytes: 0,
+            remaining_name_bytes: max_name_bytes,
             by_name: HashMap::new(),
             by_path: HashMap::new(),
         }
@@ -172,7 +170,7 @@ impl FieldIds {
             Ok(path) if !ignore.contains(&path) => Some(path.0),
             _ => None,
         };
-        if self.is_full() {
+        if !self.reserve_name(field_name.len()) {
             return path.map(|path| match self.by_path.get(&path) {
                 Some(&id) => FieldKey::Id(id),
                 None => FieldKey::Path(path),
@@ -182,13 +180,20 @@ impl FieldIds {
             let next_id = FieldId(self.by_path.len());
             *self.by_path.entry(path).or_insert(next_id)
         });
-        self.name_bytes += field_name.len();
         self.by_name.insert(field_name, id);
         id.map(FieldKey::Id)
     }
 
-    fn is_full(&self) -> bool {
-        self.by_name.len() >= self.max_names || self.name_bytes >= self.max_name_bytes
+    fn reserve_name(&mut self, name_len: usize) -> bool {
+        if self.by_name.len() >= self.max_names
+            || self.remaining_name_bytes == 0
+            || name_len > self.remaining_name_bytes
+        {
+            self.remaining_name_bytes = 0;
+            return false;
+        }
+        self.remaining_name_bytes -= name_len;
+        true
     }
 }
 
@@ -211,6 +216,7 @@ mod tests {
     use crate::event::{LogEvent, ObjectMap};
     use proptest::prelude::*;
     use vrl::event_path;
+    use vrl::path::OwnedSegment;
 
     #[test]
     fn dedupes_strings_and_bytes() {
@@ -273,28 +279,49 @@ mod tests {
     }
 
     #[test]
-    fn keys_new_paths_by_path_past_the_byte_limit() {
-        let mut field_ids = FieldIds::new(MAX_FIELD_NAMES, 3);
-        let b = ConfigTargetPath::from("b").0;
+    fn refuses_names_past_the_byte_limit_and_stays_closed() {
+        let mut field_ids = FieldIds::new(MAX_FIELD_NAMES, 4);
+        let path = |name: &str| ConfigTargetPath::from(name).0;
         assert_eq!(
             field_ids.get("x.y".into(), &[]),
             Some(FieldKey::Id(FieldId(0)))
         );
+        assert_eq!(
+            field_ids.get("bb".into(), &[]),
+            Some(FieldKey::Path(path("bb")))
+        );
+        assert_eq!(
+            field_ids.get("c".into(), &[]),
+            Some(FieldKey::Path(path("c")))
+        );
+        assert_eq!(field_ids.get("".into(), &[]), None);
         assert_eq!(
             field_ids.get("\"x\".\"y\"".into(), &[]),
             Some(FieldKey::Id(FieldId(0)))
         );
         assert_eq!(
-            field_ids.get("b".into(), &[]),
-            Some(FieldKey::Path(b.clone()))
-        );
-        assert_eq!(field_ids.get("b".into(), &[]), Some(FieldKey::Path(b)));
-        assert_eq!(
             field_ids.get("x.y".into(), &[]),
             Some(FieldKey::Id(FieldId(0)))
         );
         assert_eq!(field_ids.by_name.len(), 1);
-        assert_eq!(field_ids.name_bytes, 3);
+        assert!(field_ids.by_name.contains_key("x.y"));
+        assert_eq!(field_ids.remaining_name_bytes, 0);
+    }
+
+    fn retained_name_bytes(field_ids: &FieldIds) -> usize {
+        field_ids.by_name.keys().map(KeyString::len).sum()
+    }
+
+    fn retained_path_bytes(field_ids: &FieldIds) -> usize {
+        field_ids
+            .by_path
+            .keys()
+            .flat_map(|path| &path.path.segments)
+            .map(|segment| match segment {
+                OwnedSegment::Field(field) => field.len(),
+                OwnedSegment::Index(_) => 0,
+            })
+            .sum()
     }
 
     fn reference_ignore_entry(
@@ -388,6 +415,10 @@ mod tests {
                 let CacheEntry::Ignore(entry) = entry else { unreachable!() };
                 prop_assert_eq!(entry.len(), expected.len());
             }
+            prop_assert!(field_ids.by_name.len() <= max_names);
+            prop_assert!(field_ids.by_path.len() <= field_ids.by_name.len());
+            prop_assert!(retained_name_bytes(&field_ids) <= max_name_bytes);
+            prop_assert!(retained_path_bytes(&field_ids) <= retained_name_bytes(&field_ids));
         }
     }
 }
