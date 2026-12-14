@@ -352,9 +352,9 @@ async fn handle_stream<T>(
 
     tokio::pin!(connection_close_timeout);
 
-    // Without TLS, nothing is buffered before the first read. With TLS, the first read does not
-    // wait, in case the TLS layer kept data from the handshake.
-    let mut before_first_read = reader.get_ref().get_ref().get_ref().ssl_stream().is_none();
+    // The first read also waits for data, so that new connections that send nothing do not hold
+    // permits. With TLS, the wait returns at once if the TLS layer kept data from the handshake.
+    let mut before_first_read = true;
 
     loop {
         // If the last read found no more data, wait until the connection has data before taking a
@@ -655,7 +655,7 @@ mod tests {
     };
 
     use bytes::BytesMut;
-    use futures::StreamExt;
+    use futures::{StreamExt, future::join_all};
     use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
     use smallvec::SmallVec;
     use tokio::{
@@ -804,23 +804,15 @@ mod tests {
         )
         .await;
 
-        // These connections were just opened and send nothing.
-        let mut idle = Vec::with_capacity(IDLE_CONNECTIONS);
-        for _ in 0..IDLE_CONNECTIONS {
-            idle.push(connect(addr, tls).await);
-        }
+        // These connections are opened together and send nothing. With TLS, they all finish the
+        // handshake at about the same time.
+        let _idle = join_all((0..IDLE_CONNECTIONS).map(|_| connect(addr, tls))).await;
 
-        // Without TLS, new connections wait for data before they take a permit, so they must not
-        // delay the first line. With TLS, the first read takes a permit, in case the handshake left
-        // data buffered.
-        let first_line_timeout = if tls {
-            Duration::from_secs(10)
-        } else {
-            Duration::from_millis(150)
-        };
+        // New connections wait for data before they take a permit, so they must not delay the
+        // first line.
         let mut busy = connect(addr, tls).await;
         busy.write_all(b"first\n").await.unwrap();
-        timeout(first_line_timeout, rx.next())
+        timeout(Duration::from_millis(150), rx.next())
             .await
             .expect("new idle connections delayed the busy connection")
             .unwrap();
