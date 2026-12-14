@@ -84,6 +84,8 @@ enum BuildError {
     CreateError { source: rdkafka::error::KafkaError },
     #[snafu(display("Could not subscribe to Kafka topics: {}", source))]
     SubscribeError { source: rdkafka::error::KafkaError },
+    #[snafu(display("The SASL/OAUTHBEARER token provider cannot be used: {}", reason))]
+    InvalidOAuthTokenProviderConfig { reason: &'static str },
 }
 
 /// Metrics configuration.
@@ -328,10 +330,31 @@ fn example_librdkafka_options() -> HashMap<String, String> {
 
 impl_generate_config_from_default!(KafkaSourceConfig);
 
-#[async_trait::async_trait]
-#[typetag::serde(name = "kafka")]
-impl SourceConfig for KafkaSourceConfig {
-    async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+impl KafkaSourceConfig {
+    /// Builds the source like [`SourceConfig::build`], and answers the consumer's SASL/OAUTHBEARER
+    /// token requests with `oauth_token_provider`. With `None`, this is the same as
+    /// [`SourceConfig::build`].
+    ///
+    /// This lets an application that embeds Vector supply the tokens. The source first calls the
+    /// provider when it runs, not during this call. See [`kafka::OAuthTokenProvider`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is not valid or the consumer cannot be created. With
+    /// a provider, it also returns an error if librdkafka would not get every token from the
+    /// provider: `security.protocol` must be `sasl_ssl` or `sasl_plaintext`, the SASL mechanism
+    /// must be `OAUTHBEARER`, `sasl.oauthbearer.method` must not be `oidc`, and
+    /// `enable.sasl.oauthbearer.unsecure.jwt` must not be on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it is not called inside a Tokio runtime, because creating the consumer spawns a
+    /// task.
+    pub fn build_with_oauth_token_provider(
+        &self,
+        cx: SourceContext,
+        oauth_token_provider: Option<Arc<dyn kafka::OAuthTokenProvider>>,
+    ) -> crate::Result<super::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         let decoder =
@@ -354,7 +377,8 @@ impl SourceConfig for KafkaSourceConfig {
             );
         }
 
-        let (consumer, callback_rx) = create_consumer(self, acknowledgements)?;
+        let (consumer, callback_rx) =
+            create_consumer(self, acknowledgements, oauth_token_provider)?;
 
         Ok(Box::pin(kafka_source(
             self.clone(),
@@ -367,6 +391,14 @@ impl SourceConfig for KafkaSourceConfig {
             false,
             log_namespace,
         )))
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "kafka")]
+impl SourceConfig for KafkaSourceConfig {
+    async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+        self.build_with_oauth_token_provider(cx, None)
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -1343,6 +1375,7 @@ impl<'a> From<BorrowedMessage<'a>> for FinalizerEntry {
 fn create_consumer(
     config: &KafkaSourceConfig,
     acknowledgements: bool,
+    oauth_token_provider: Option<Arc<dyn kafka::OAuthTokenProvider>>,
 ) -> crate::Result<(
     StreamConsumer<KafkaSourceContext>,
     UnboundedReceiver<KafkaCallback>,
@@ -1382,6 +1415,10 @@ fn create_consumer(
         }
     }
 
+    if oauth_token_provider.is_some() {
+        check_oauth_token_provider_config(&client_config)?;
+    }
+
     let (callbacks, callback_rx) = mpsc::unbounded_channel();
     let consumer = client_config
         .create_with_context::<_, StreamConsumer<_>>(KafkaSourceContext::new(
@@ -1389,10 +1426,57 @@ fn create_consumer(
             acknowledgements,
             callbacks,
             Span::current(),
+            oauth_token_provider,
         ))
         .context(CreateSnafu)?;
 
     Ok((consumer, callback_rx))
+}
+
+/// Checks that librdkafka gets every SASL/OAUTHBEARER token of a client with `client_config` from
+/// the token provider, instead of making a token itself or not using SASL/OAUTHBEARER.
+fn check_oauth_token_provider_config(client_config: &ClientConfig) -> Result<(), BuildError> {
+    // librdkafka ignores leading white space and case in enum values.
+    let is_one_of = |key: &str, values: &[&str]| {
+        let option = client_config.get(key).unwrap_or_default().trim_start();
+        values
+            .iter()
+            .any(|value| option.eq_ignore_ascii_case(value))
+    };
+    snafu::ensure!(
+        is_one_of("security.protocol", &["sasl_ssl", "sasl_plaintext"]),
+        InvalidOAuthTokenProviderConfigSnafu {
+            reason: "`security.protocol` must be `sasl_ssl` or `sasl_plaintext`"
+        }
+    );
+    // librdkafka matches the mechanism name exactly. `sasl.mechanism` is an alias of
+    // `sasl.mechanisms`, and librdkafka gets the options in no fixed order, so check both.
+    let mechanisms = ["sasl.mechanism", "sasl.mechanisms"].map(|key| client_config.get(key));
+    snafu::ensure!(
+        mechanisms.iter().any(Option::is_some)
+            && mechanisms
+                .iter()
+                .flatten()
+                .all(|mechanism| *mechanism == "OAUTHBEARER"),
+        InvalidOAuthTokenProviderConfigSnafu {
+            reason: "the SASL mechanism must be `OAUTHBEARER`"
+        }
+    );
+    snafu::ensure!(
+        !is_one_of("sasl.oauthbearer.method", &["oidc"]),
+        InvalidOAuthTokenProviderConfigSnafu {
+            reason: "with `sasl.oauthbearer.method=oidc`, librdkafka gets its own tokens"
+        }
+    );
+    // librdkafka reads `true`, `t`, and `1` as true.
+    snafu::ensure!(
+        !is_one_of("enable.sasl.oauthbearer.unsecure.jwt", &["true", "t", "1"]),
+        InvalidOAuthTokenProviderConfigSnafu {
+            reason: "with `enable.sasl.oauthbearer.unsecure.jwt`, librdkafka makes the first \
+                     token itself, without a signature"
+        }
+    );
+    Ok(())
 }
 
 type TopicPartition = (String, i32);
@@ -1440,11 +1524,13 @@ impl KafkaSourceContext {
         acknowledgements: bool,
         callbacks: UnboundedSender<KafkaCallback>,
         span: Span,
+        oauth_token_provider: Option<Arc<dyn kafka::OAuthTokenProvider>>,
     ) -> Self {
         Self {
             stats: kafka::KafkaStatisticsContext {
                 expose_lag_metrics,
                 span,
+                oauth_token_provider,
             },
             acknowledgements,
             #[cfg(all(test, feature = "kafka-integration-tests"))]
@@ -1543,8 +1629,24 @@ impl KafkaSourceContext {
 }
 
 impl ClientContext for KafkaSourceContext {
+    // librdkafka sends SASL/OAUTHBEARER token requests to the context only when it does not use its
+    // built-in OIDC support. With `sasl.oauthbearer.method=oidc`, `rd_kafka_sasl_oauthbearer_init`
+    // marks the refresh as internal (`RD_KAFKA_OP_F_FORCE_CB`), so librdkafka refreshes tokens on
+    // its own background thread and never calls `generate_oauth_token`. With
+    // `enable.sasl.oauthbearer.unsecure.jwt`, librdkafka makes the first token itself, and its
+    // refresh requests get an error without a provider (with the constant off, rust-rdkafka drops
+    // them). The sink context keeps the default `false`.
+    const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
+
     fn stats(&self, statistics: Statistics) {
         self.stats.stats(statistics);
+    }
+
+    fn generate_oauth_token(
+        &self,
+        oauthbearer_config: Option<&str>,
+    ) -> Result<kafka::OAuthToken, Box<dyn std::error::Error>> {
+        self.stats.generate_oauth_token(oauthbearer_config)
     }
 }
 
@@ -1567,6 +1669,8 @@ impl ConsumerContext for KafkaSourceContext {
 
 #[cfg(test)]
 mod test {
+    use std::{sync::Mutex, time::Instant};
+
     use vector_lib::{lookup::OwnedTargetPath, schema::Definition};
 
     use super::*;
@@ -1740,7 +1844,7 @@ mod test {
     #[tokio::test]
     async fn consumer_create_ok() {
         let config = make_config("topic", "group", LogNamespace::Legacy, None);
-        assert!(create_consumer(&config, true).is_ok());
+        assert!(create_consumer(&config, true, None).is_ok());
     }
 
     #[tokio::test]
@@ -1749,7 +1853,319 @@ mod test {
             auto_offset_reset: "incorrect-auto-offset-reset".to_string(),
             ..make_config("topic", "group", LogNamespace::Legacy, None)
         };
-        assert!(create_consumer(&config, true).is_err());
+        assert!(create_consumer(&config, true, None).is_err());
+    }
+
+    fn librdkafka_options(options: &[(&str, &str)]) -> HashMap<String, String> {
+        options
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// Returns a token that expires in one hour.
+    fn test_token() -> kafka::OAuthToken {
+        kafka::OAuthToken {
+            token: "test-token".to_owned(),
+            principal_name: "test-principal".to_owned(),
+            lifetime_ms: Utc::now().timestamp_millis() + 3_600_000,
+        }
+    }
+
+    /// A token provider that records whether each token request got a token.
+    #[derive(Default)]
+    struct RecordingTokenProvider {
+        has_token: bool,
+        answers: Mutex<Vec<bool>>,
+    }
+
+    impl RecordingTokenProvider {
+        fn with_token() -> Arc<Self> {
+            Arc::new(Self {
+                has_token: true,
+                ..Default::default()
+            })
+        }
+
+        fn without_token() -> Arc<Self> {
+            Arc::default()
+        }
+
+        fn answers(&self) -> Vec<bool> {
+            self.answers.lock().unwrap().clone()
+        }
+    }
+
+    impl kafka::OAuthTokenProvider for RecordingTokenProvider {
+        fn token(
+            &self,
+            _oauthbearer_config: Option<&str>,
+        ) -> Result<kafka::OAuthToken, vector_lib::Error> {
+            self.answers.lock().unwrap().push(self.has_token);
+            if self.has_token {
+                Ok(test_token())
+            } else {
+                Err("no token yet".into())
+            }
+        }
+    }
+
+    fn source_context(
+        oauth_token_provider: Option<Arc<dyn kafka::OAuthTokenProvider>>,
+    ) -> KafkaSourceContext {
+        let (callbacks, _callback_rx) = mpsc::unbounded_channel();
+        KafkaSourceContext::new(false, false, callbacks, Span::none(), oauth_token_provider)
+    }
+
+    #[test]
+    fn only_the_source_context_receives_oauth_token_requests() {
+        const {
+            assert!(<KafkaSourceContext as ClientContext>::ENABLE_REFRESH_OAUTH_TOKEN);
+            assert!(!<kafka::KafkaStatisticsContext as ClientContext>::ENABLE_REFRESH_OAUTH_TOKEN);
+        };
+    }
+
+    #[test]
+    fn source_context_answers_token_requests_with_the_provider() {
+        type Answer = Result<kafka::OAuthToken, vector_lib::Error>;
+        let answer = |provider: Option<Arc<dyn kafka::OAuthTokenProvider>>| {
+            source_context(provider)
+                .generate_oauth_token(Some("principal=test"))
+                .map_err(|error| error.to_string())
+        };
+
+        let provider = |oauthbearer_config: Option<&str>| -> Answer {
+            assert_eq!(oauthbearer_config, Some("principal=test"));
+            Ok(test_token())
+        };
+        let token = answer(Some(Arc::new(provider))).unwrap();
+        assert_eq!(token.token, "test-token");
+
+        // librdkafka reports each of these errors as an authentication error and asks again.
+        let panics = |_: Option<&str>| -> Answer { panic!("secret") };
+        let fails_without_a_message = |_: Option<&str>| -> Answer { Err(String::new().into()) };
+        // librdkafka would copy these tokens into its error message.
+        let returns = |token: &'static str| -> Option<Arc<dyn kafka::OAuthTokenProvider>> {
+            Some(Arc::new(move |_: Option<&str>| -> Answer {
+                Ok(kafka::OAuthToken {
+                    token: token.to_owned(),
+                    ..test_token()
+                })
+            }))
+        };
+        let cases: [(Option<Arc<dyn kafka::OAuthTokenProvider>>, &str); 5] = [
+            (None, "method=oidc` in `librdkafka_options`"),
+            (Some(Arc::new(panics)), "panicked"),
+            (
+                Some(Arc::new(fails_without_a_message)),
+                "without an error message",
+            ),
+            (returns("secret\u{7f}"), "at byte 6"),
+            (returns("secret\u{e9}"), "at byte 6"),
+        ];
+        for (provider, expected) in cases {
+            let error = answer(provider).err().expect("an error");
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    fn librdkafka_has_feature(feature: &str) -> bool {
+        ClientConfig::new()
+            .create_native_config()
+            .and_then(|config| config.get("builtin.features"))
+            .is_ok_and(|features| features.split(',').any(|name| name == feature))
+    }
+
+    /// Creates a consumer that uses SASL/OAUTHBEARER with `options`, and whose source context
+    /// answers token requests with `oauth_token_provider`. Nothing listens on its bootstrap server.
+    fn oauth_consumer(
+        options: &[(&str, &str)],
+        oauth_token_provider: Option<Arc<dyn kafka::OAuthTokenProvider>>,
+    ) -> BaseConsumer<KafkaSourceContext> {
+        let mut client_config = ClientConfig::new();
+        client_config
+            .set("bootstrap.servers", "127.0.0.1:1")
+            .set("group.id", "oauth-test")
+            .set("security.protocol", "sasl_plaintext")
+            .set("sasl.mechanism", "OAUTHBEARER");
+        for (key, value) in options {
+            client_config.set(*key, *value);
+        }
+        client_config
+            .create_with_context(source_context(oauth_token_provider))
+            .unwrap()
+    }
+
+    /// Polls `consumer` until `done` returns `true` or `timeout` passes, and returns the errors
+    /// that the polls returned.
+    fn poll_until(
+        consumer: &BaseConsumer<KafkaSourceContext>,
+        timeout: Duration,
+        done: impl Fn(&[KafkaError]) -> bool,
+    ) -> Vec<KafkaError> {
+        let mut errors = Vec::new();
+        let deadline = Instant::now() + timeout;
+        while !done(&errors) && Instant::now() < deadline {
+            if let Some(Err(error)) = consumer.poll(Duration::from_millis(100)) {
+                errors.push(error);
+            }
+        }
+        errors
+    }
+
+    #[test]
+    fn token_request_errors_are_authentication_errors() {
+        // Without built-in OIDC, librdkafka asks the source context for the first token at the
+        // first poll. Before the source context received token requests, a client without a token
+        // waited and reported no error.
+        let is_authentication_error = |errors: &[KafkaError]| {
+            errors
+                .iter()
+                .any(|error| error.rdkafka_error_code() == Some(RDKafkaErrorCode::Authentication))
+        };
+        let provider = RecordingTokenProvider::without_token();
+        let consumer = oauth_consumer(&[], Some(Arc::clone(&provider) as _));
+        let errors = poll_until(&consumer, Duration::from_secs(10), is_authentication_error);
+        assert!(is_authentication_error(&errors), "{errors:?}");
+        assert_eq!(provider.answers(), [false]);
+    }
+
+    // With `sasl.oauthbearer.method=oidc`, librdkafka gets and refreshes tokens on its own thread
+    // and never asks the client context, so the source context does not change how it works. The
+    // test above is the control. This test catches a librdkafka update that changes that.
+    #[test]
+    fn builtin_oidc_never_asks_the_source_context_for_a_token() {
+        if !librdkafka_has_feature("oidc") {
+            #[expect(clippy::print_stderr, reason = "Report why the test is skipped.")]
+            {
+                eprintln!("skipped: librdkafka was built without its built-in OIDC support");
+            }
+            return;
+        }
+
+        let provider = RecordingTokenProvider::without_token();
+        let consumer = oauth_consumer(
+            &[
+                ("sasl.oauthbearer.method", "oidc"),
+                ("sasl.oauthbearer.client.id", "vector"),
+                ("sasl.oauthbearer.client.secret", "unused"),
+                (
+                    "sasl.oauthbearer.token.endpoint.url",
+                    "http://127.0.0.1:1/token",
+                ),
+            ],
+            Some(Arc::clone(&provider) as _),
+        );
+        // Without built-in OIDC, the request arrives at the first poll.
+        poll_until(&consumer, Duration::from_secs(2), |_| false);
+        assert_eq!(provider.answers(), Vec::<bool>::new());
+    }
+
+    #[tokio::test]
+    async fn source_asks_the_token_provider_when_it_runs() {
+        let provider = RecordingTokenProvider::with_token();
+        let config = KafkaSourceConfig {
+            bootstrap_servers: "127.0.0.1:1".to_owned(),
+            ..make_config(
+                "topic",
+                "group",
+                LogNamespace::Legacy,
+                Some(librdkafka_options(&[
+                    ("security.protocol", "sasl_plaintext"),
+                    ("sasl.mechanism", "OAUTHBEARER"),
+                ])),
+            )
+        };
+        let (trigger_shutdown, shutdown, shutdown_done) = ShutdownSignal::new_wired();
+        let mut cx = SourceContext::new_test(SourceSender::new_test().0, None);
+        cx.shutdown = shutdown;
+
+        // Building the source creates the consumer but does not poll it, so librdkafka does not
+        // ask for a token yet.
+        let source = config
+            .build_with_oauth_token_provider(cx, Some(Arc::clone(&provider) as _))
+            .unwrap();
+        assert_eq!(provider.answers(), Vec::<bool>::new());
+
+        // The running source polls the consumer, and librdkafka asks for the first token.
+        let source = tokio::spawn(source);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while provider.answers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the running source should ask for a token");
+        assert_eq!(provider.answers(), [true]);
+
+        drop(trigger_shutdown);
+        tokio::time::timeout(Duration::from_secs(10), source)
+            .await
+            .expect("the source should shut down")
+            .unwrap()
+            .unwrap();
+        shutdown_done.await;
+    }
+
+    #[tokio::test]
+    async fn token_provider_requires_a_config_that_asks_it_for_tokens() {
+        const SASL: (&str, &str) = ("security.protocol", "sasl_plaintext");
+        const OAUTHBEARER: (&str, &str) = ("sasl.mechanism", "OAUTHBEARER");
+        const MECHANISM: Option<&str> = Some("`OAUTHBEARER`");
+
+        for (options, rejected_for) in [
+            // Without `sasl` or `tls`, `security.protocol` is `plaintext`.
+            (vec![OAUTHBEARER], Some("`security.protocol`")),
+            // Without a mechanism, librdkafka uses `GSSAPI`.
+            (vec![SASL], MECHANISM),
+            // librdkafka matches the mechanism name exactly.
+            (vec![SASL, ("sasl.mechanisms", "oauthbearer")], MECHANISM),
+            // `sasl.mechanism` is an alias of `sasl.mechanisms`.
+            (
+                vec![SASL, OAUTHBEARER, ("sasl.mechanisms", "PLAIN")],
+                MECHANISM,
+            ),
+            // librdkafka ignores leading white space and case in enum values.
+            (
+                vec![SASL, OAUTHBEARER, ("sasl.oauthbearer.method", " OIDC")],
+                Some("librdkafka gets its own tokens"),
+            ),
+            (
+                vec![
+                    SASL,
+                    OAUTHBEARER,
+                    ("enable.sasl.oauthbearer.unsecure.jwt", "true"),
+                ],
+                Some("`enable.sasl.oauthbearer.unsecure.jwt`"),
+            ),
+            // Accepted. librdkafka matches `security.protocol` without case. This leaves
+            // `sasl.oauthbearer.method` unset, because a librdkafka build without OIDC support
+            // rejects the option with any value.
+            (
+                vec![
+                    ("security.protocol", "SASL_PLAINTEXT"),
+                    ("sasl.mechanisms", "OAUTHBEARER"),
+                    ("enable.sasl.oauthbearer.unsecure.jwt", "false"),
+                ],
+                None,
+            ),
+        ] {
+            let config = make_config(
+                "topic",
+                "group",
+                LogNamespace::Legacy,
+                Some(librdkafka_options(&options)),
+            );
+            let error = create_consumer(&config, false, Some(RecordingTokenProvider::with_token()))
+                .err()
+                .map(|error| error.to_string());
+            match (error, rejected_for) {
+                (None, None) => {}
+                (Some(error), Some(reason)) if error.contains(reason) => {}
+                (error, _) => panic!("{options:?}: {error:?}"),
+            }
+        }
     }
 }
 
@@ -2221,7 +2637,7 @@ mod integration_test {
             .transpose()
             .unwrap();
 
-        let (consumer, callback_rx) = create_consumer(&config, acknowledgements).unwrap();
+        let (consumer, callback_rx) = create_consumer(&config, acknowledgements, None).unwrap();
         let progress = consumer.context().test_progress.subscribe();
 
         tokio::spawn(kafka_source(
