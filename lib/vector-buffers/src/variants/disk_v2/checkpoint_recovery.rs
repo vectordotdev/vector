@@ -30,9 +30,12 @@
 //! - A complete corrupt frame is excluded from the recovered size when the surrounding IDs instead
 //!   prove that the reader had already acknowledged it.
 //!
-//! This code does not guess a new checkpoint or move the writer. It only trims data that is provably
-//! beyond the durable writer checkpoint and calculates the unread byte count used to initialize
-//! buffer occupancy.
+//! This code does not guess a new checkpoint or move the writer. When the persisted reader file
+//! checkpoint is exactly one file ahead of the writer while unread records remain in the writer's
+//! current file, recovery validates that the durable record checkpoint is an exact record boundary
+//! in that file and rewinds the durable reader file checkpoint to it. Otherwise it only trims data
+//! that is provably beyond the durable writer checkpoint and calculates the unread byte count used
+//! to initialize buffer occupancy; an unlocatable or ambiguous record checkpoint fails explicitly.
 
 use std::{
     io::{self, ErrorKind},
@@ -292,6 +295,24 @@ where
             .iter()
             .position(|&data_file_id| data_file_id == effective_reader_file_id)
             .expect("effective reader file ID must be in the checkpoint window");
+        let is_reader_ahead_recovery = reader_file_id == self.ledger().get_next_writer_file_id()
+            && effective_reader_file_id == writer_file_id;
+        let writer_data_file_path = self.ledger().get_data_file_path(writer_file_id);
+
+        // Do not let the normal missing-boundary handling silently treat required bytes as lost
+        // when the reader is one file ahead and the durable record checkpoint proves unread records
+        // should exist in the writer's current file. A missing file cannot be recovered by guessing.
+        if is_reader_ahead_recovery
+            && reader_last_record_id.saturating_add(1) < writer_next_record_id
+            && self.data_file_size(&writer_data_file_path).await?.is_none()
+        {
+            return Err(self.unrecoverable_checkpoint_error(
+                writer_file_id,
+                &writer_data_file_path,
+                reader_last_record_id,
+                "required writer data file is missing",
+            ));
+        }
 
         for &data_file_id in &checkpoint_data_file_ids[effective_reader_position..] {
             let data_file_path = self.ledger().get_data_file_path(data_file_id);
@@ -329,7 +350,211 @@ where
             };
         }
 
+        // A reader file checkpoint one file ahead of the writer is only valid when the writer's
+        // current file has no unread records left (the empty reader-ahead case handled by the
+        // writer alignment). When unread records remain, the durable record checkpoint is the
+        // source of truth: verify it is an exact record boundary in the writer's current file,
+        // then persist the rewound reader file checkpoint before the normal seek resumes at that
+        // record. This preserves every unread record instead of waiting for a file the initialized
+        // writer will not create until rollover.
+        if is_reader_ahead_recovery && unread_buffer_size > 0 {
+            self.validate_reader_checkpoint_boundary(
+                writer_file_id,
+                &writer_data_file_path,
+                reader_last_record_id,
+            )
+            .await?;
+            self.ledger()
+                .rewind_reader_file_checkpoint(effective_reader_file_id)
+                .map_err(|source| ReaderError::Io { source })?;
+            debug!(
+                reader_file_id,
+                writer_file_id,
+                reader_last_record_id,
+                unread_buffer_size,
+                "Rewound reader file checkpoint to the file containing the durable record checkpoint."
+            );
+        }
+
         Ok(unread_buffer_size)
+    }
+
+    fn unrecoverable_checkpoint_error(
+        &self,
+        data_file_id: u16,
+        data_file_path: &Path,
+        reader_last_record_id: u64,
+        reason: impl Into<String>,
+    ) -> ReaderError<T> {
+        ReaderError::UnrecoverableReaderCheckpoint {
+            reader_file_id: self.ledger().get_current_reader_file_id(),
+            writer_file_id: self.ledger().get_current_writer_file_id(),
+            reader_last_record_id,
+            writer_next_record_id: self.ledger().state().get_next_writer_record_id(),
+            data_file_id,
+            data_file_path: data_file_path.display().to_string(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Validates a zero record checkpoint against the first retained record.
+    async fn validate_zero_checkpoint_boundary(
+        &self,
+        data_file_id: u16,
+        data_file_path: &Path,
+        reader_last_record_id: u64,
+    ) -> Result<(), ReaderError<T>> {
+        let boundary_file = CheckpointBoundaryFile {
+            id: data_file_id,
+            path: data_file_path,
+        };
+        let Some(data_file) = self
+            .open_checkpoint_boundary_data_file(boundary_file)
+            .await?
+        else {
+            return Err(self.unrecoverable_checkpoint_error(
+                data_file_id,
+                data_file_path,
+                reader_last_record_id,
+                "required data file is missing",
+            ));
+        };
+        let mut record_reader = RecordReader::<FS::File, T>::new(data_file);
+        match record_reader.try_next_record(true).await {
+            Ok(Some(token)) if token.record_id() == 1 => Ok(()),
+            Ok(Some(token)) => {
+                let first_record_id = token.record_id();
+                Err(self.unrecoverable_checkpoint_error(
+                    data_file_id,
+                    data_file_path,
+                    reader_last_record_id,
+                    format!(
+                        "first retained record is {first_record_id}, but a zero record checkpoint requires record 1"
+                    ),
+                ))
+            }
+            Ok(None) => Err(self.unrecoverable_checkpoint_error(
+                data_file_id,
+                data_file_path,
+                reader_last_record_id,
+                "retained data file contains no records",
+            )),
+            Err(error) => Err(self.unrecoverable_checkpoint_error(
+                data_file_id,
+                data_file_path,
+                reader_last_record_id,
+                format!("could not scan the retained data file for its first record: {error}"),
+            )),
+        }
+    }
+
+    /// Verifies that the durable reader record checkpoint is an exact boundary in `data_file_id`.
+    async fn validate_reader_checkpoint_boundary(
+        &self,
+        data_file_id: u16,
+        data_file_path: &Path,
+        reader_last_record_id: u64,
+    ) -> Result<(), ReaderError<T>> {
+        if reader_last_record_id == 0 {
+            return self
+                .validate_zero_checkpoint_boundary(
+                    data_file_id,
+                    data_file_path,
+                    reader_last_record_id,
+                )
+                .await;
+        }
+
+        let boundary_file = CheckpointBoundaryFile {
+            id: data_file_id,
+            path: data_file_path,
+        };
+        let Some(data_file) = self
+            .open_checkpoint_boundary_data_file(boundary_file)
+            .await?
+        else {
+            return Err(self.unrecoverable_checkpoint_error(
+                data_file_id,
+                data_file_path,
+                reader_last_record_id,
+                "required data file is missing",
+            ));
+        };
+        let mut record_reader = RecordReader::<FS::File, T>::new(data_file);
+
+        loop {
+            let token = match record_reader.try_next_record(true).await {
+                Ok(Some(token)) => token,
+                Ok(None) => {
+                    return Err(self.unrecoverable_checkpoint_error(
+                        data_file_id,
+                        data_file_path,
+                        reader_last_record_id,
+                        "reader record checkpoint is not present before the end of the retained data file",
+                    ));
+                }
+                Err(error) => {
+                    return Err(self.unrecoverable_checkpoint_error(
+                        data_file_id,
+                        data_file_path,
+                        reader_last_record_id,
+                        format!("could not scan the retained data file for the record checkpoint: {error}"),
+                    ));
+                }
+            };
+
+            let record_id = token.record_id();
+            let record = match record_reader.read_record(token) {
+                Ok(record) => record,
+                Err(error) => {
+                    return Err(self.unrecoverable_checkpoint_error(
+                        data_file_id,
+                        data_file_path,
+                        reader_last_record_id,
+                        format!(
+                            "record checkpoint payload at record {record_id} could not be decoded: {error}"
+                        ),
+                    ));
+                }
+            };
+            let record_events =
+                u64::try_from(record.event_count()).expect("event count should never exceed u64");
+            if record_events == 0 {
+                return Err(self.unrecoverable_checkpoint_error(
+                    data_file_id,
+                    data_file_path,
+                    reader_last_record_id,
+                    format!("record {record_id} has zero events"),
+                ));
+            }
+            let last_record_id_in_record = record_id + record_events - 1;
+
+            if last_record_id_in_record == reader_last_record_id {
+                return Ok(());
+            }
+            if record_id <= reader_last_record_id
+                && reader_last_record_id < last_record_id_in_record
+            {
+                return Err(self.unrecoverable_checkpoint_error(
+                    data_file_id,
+                    data_file_path,
+                    reader_last_record_id,
+                    format!(
+                        "reader record checkpoint falls inside record {record_id}..={last_record_id_in_record}"
+                    ),
+                ));
+            }
+            if record_id > reader_last_record_id {
+                return Err(self.unrecoverable_checkpoint_error(
+                    data_file_id,
+                    data_file_path,
+                    reader_last_record_id,
+                    format!(
+                        "reader record checkpoint precedes the first record ({record_id}) in the retained data file; the required earlier data file is missing or not checkpointed"
+                    ),
+                ));
+            }
+        }
     }
 
     /// Lists the checkpoint-window files in reader-to-writer order.
@@ -500,7 +725,7 @@ where
             return Ok(scan);
         };
 
-        let mut record_reader = RecordReader::new(data_file);
+        let mut record_reader = RecordReader::<FS::File, T>::new(data_file);
 
         let truncate_at = loop {
             let token = match self
