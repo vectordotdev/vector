@@ -271,7 +271,10 @@ where
 {
     /// Reconciles the checkpointed data-file window and returns its authoritative unread byte
     /// count.
-    pub(super) async fn reconcile_checkpoint_window(&self) -> Result<u64, ReaderError<T>> {
+    pub(super) async fn reconcile_checkpoint_window(
+        &self,
+        writer_file_size_before_validation: Option<u64>,
+    ) -> Result<u64, ReaderError<T>> {
         let reader_file_id = self.ledger().get_current_reader_file_id();
         let writer_file_id = self.ledger().get_current_writer_file_id();
         let reader_last_record_id = self.ledger().state().get_last_reader_record_id();
@@ -298,13 +301,16 @@ where
         let is_reader_ahead_recovery = reader_file_id == self.ledger().get_next_writer_file_id()
             && effective_reader_file_id == writer_file_id;
         let writer_data_file_path = self.ledger().get_data_file_path(writer_file_id);
+        let writer_file_had_data_before_validation =
+            writer_file_size_before_validation.is_some_and(|size| size > 0);
 
         // Do not let the normal missing-boundary handling silently treat required bytes as lost
         // when the reader is one file ahead and the durable record checkpoint proves unread records
-        // should exist in the writer's current file. A missing file cannot be recovered by guessing.
+        // should exist in the writer's current file. Writer validation may create a missing current
+        // file, so use the size captured before validation rather than the post-validation file.
         if is_reader_ahead_recovery
             && reader_last_record_id.saturating_add(1) < writer_next_record_id
-            && self.data_file_size(&writer_data_file_path).await?.is_none()
+            && !writer_file_had_data_before_validation
         {
             return Err(self.unrecoverable_checkpoint_error(
                 writer_file_id,
@@ -358,10 +364,12 @@ where
         // record. This preserves every unread record instead of waiting for a file the initialized
         // writer will not create until rollover.
         if is_reader_ahead_recovery && unread_buffer_size > 0 {
-            self.validate_reader_checkpoint_boundary(
+            self.validate_reader_ahead_checkpoint(
                 writer_file_id,
                 &writer_data_file_path,
                 reader_last_record_id,
+                &checkpoint_data_file_ids,
+                effective_reader_position,
             )
             .await?;
             self.ledger()
@@ -448,12 +456,50 @@ where
         }
     }
 
-    /// Verifies that the durable reader record checkpoint is an exact boundary in `data_file_id`.
+    /// Validates the reader-ahead boundary, including a full wrapped window whose checkpoint is
+    /// exactly at the end of the immediately preceding file.
+    async fn validate_reader_ahead_checkpoint(
+        &self,
+        writer_file_id: u16,
+        writer_data_file_path: &Path,
+        reader_last_record_id: u64,
+        checkpoint_data_file_ids: &[u16],
+        effective_reader_position: usize,
+    ) -> Result<(), ReaderError<T>> {
+        // A gap in file IDs must not be hidden by an older file: only the immediately preceding
+        // file can be a wrapped-window checkpoint boundary.
+        let expected_previous_file_id = if writer_file_id == 0 {
+            MAX_FILE_ID - 1
+        } else {
+            writer_file_id - 1
+        };
+        let previous_file_id = effective_reader_position
+            .checked_sub(1)
+            .map(|position| checkpoint_data_file_ids[position])
+            .filter(|&data_file_id| data_file_id == expected_previous_file_id);
+        let previous_data_file_path =
+            previous_file_id.map(|data_file_id| self.ledger().get_data_file_path(data_file_id));
+        let previous_boundary = previous_file_id
+            .zip(previous_data_file_path.as_ref())
+            .map(|(id, path)| CheckpointBoundaryFile { id, path });
+
+        self.validate_reader_checkpoint_boundary(
+            writer_file_id,
+            writer_data_file_path,
+            reader_last_record_id,
+            previous_boundary,
+        )
+        .await
+    }
+
+    /// Verifies that the durable reader record checkpoint is an exact boundary in the writer file
+    /// or, for a wrapped checkpoint window, exactly at the end of the immediately preceding file.
     async fn validate_reader_checkpoint_boundary(
         &self,
         data_file_id: u16,
         data_file_path: &Path,
         reader_last_record_id: u64,
+        previous_file: Option<CheckpointBoundaryFile<'_>>,
     ) -> Result<(), ReaderError<T>> {
         if reader_last_record_id == 0 {
             return self
@@ -465,6 +511,64 @@ where
                 .await;
         }
 
+        if let Some(previous_file) = previous_file
+            && self
+                .scan_reader_checkpoint_boundary(
+                    previous_file.id,
+                    previous_file.path,
+                    reader_last_record_id,
+                    true,
+                )
+                .await?
+        {
+            return Ok(());
+        }
+
+        if self
+            .scan_reader_checkpoint_boundary(
+                data_file_id,
+                data_file_path,
+                reader_last_record_id,
+                false,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+
+        if let Some(previous_file) = previous_file {
+            return Err(self.unrecoverable_checkpoint_error(
+                previous_file.id,
+                previous_file.path,
+                reader_last_record_id,
+                "reader record checkpoint is not at the end of the preceding retained data file and was not found in the writer data file",
+            ));
+        }
+
+        Err(self.unrecoverable_checkpoint_error(
+            data_file_id,
+            data_file_path,
+            reader_last_record_id,
+            "reader record checkpoint is not present before the end of the retained data file",
+        ))
+    }
+
+    /// Scans one file for the exact reader record boundary.
+    ///
+    /// When `require_eof` is true, the checkpoint must be the final record and no complete or
+    /// partial frame may follow it. Complete corrupt frames before the checkpoint are traversed
+    /// using their known consumed span; torn frames or errors without a known span remain fatal.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "A single-pass scanner must handle each frame state and checkpoint error explicitly."
+    )]
+    async fn scan_reader_checkpoint_boundary(
+        &self,
+        data_file_id: u16,
+        data_file_path: &Path,
+        reader_last_record_id: u64,
+        require_eof: bool,
+    ) -> Result<bool, ReaderError<T>> {
         let boundary_file = CheckpointBoundaryFile {
             id: data_file_id,
             path: data_file_path,
@@ -481,17 +585,29 @@ where
             ));
         };
         let mut record_reader = RecordReader::<FS::File, T>::new(data_file);
+        let mut checkpoint_found = false;
 
         loop {
             let token = match record_reader.try_next_record(true).await {
                 Ok(Some(token)) => token,
-                Ok(None) => {
-                    return Err(self.unrecoverable_checkpoint_error(
+                Ok(None) => return Ok(checkpoint_found),
+                Err(error) if error.consumed_record_bytes().is_some() => {
+                    if checkpoint_found {
+                        return Err(self.unrecoverable_checkpoint_error(
+                            data_file_id,
+                            data_file_path,
+                            reader_last_record_id,
+                            format!(
+                                "complete corrupt frame follows the reader record checkpoint: {error}"
+                            ),
+                        ));
+                    }
+                    warn!(
                         data_file_id,
-                        data_file_path,
-                        reader_last_record_id,
-                        "reader record checkpoint is not present before the end of the retained data file",
-                    ));
+                        error = %error,
+                        "Traversing complete corrupt frame before the reader record checkpoint."
+                    );
+                    continue;
                 }
                 Err(error) => {
                     return Err(self.unrecoverable_checkpoint_error(
@@ -502,6 +618,15 @@ where
                     ));
                 }
             };
+
+            if checkpoint_found {
+                return Err(self.unrecoverable_checkpoint_error(
+                    data_file_id,
+                    data_file_path,
+                    reader_last_record_id,
+                    "records follow the reader record checkpoint in the retained data file",
+                ));
+            }
 
             let record_id = token.record_id();
             let record = match record_reader.read_record(token) {
@@ -530,9 +655,11 @@ where
             let last_record_id_in_record = record_id + record_events - 1;
 
             if last_record_id_in_record == reader_last_record_id {
-                return Ok(());
-            }
-            if record_id <= reader_last_record_id
+                checkpoint_found = true;
+                if !require_eof {
+                    return Ok(true);
+                }
+            } else if record_id <= reader_last_record_id
                 && reader_last_record_id < last_record_id_in_record
             {
                 return Err(self.unrecoverable_checkpoint_error(
@@ -543,8 +670,7 @@ where
                         "reader record checkpoint falls inside record {record_id}..={last_record_id_in_record}"
                     ),
                 ));
-            }
-            if record_id > reader_last_record_id {
+            } else if record_id > reader_last_record_id {
                 return Err(self.unrecoverable_checkpoint_error(
                     data_file_id,
                     data_file_path,
@@ -933,6 +1059,12 @@ where
         Some(truncate_at)
     }
 
+    /// Returns the current writer file size before writer validation can create it.
+    pub(super) async fn writer_data_file_size(&self) -> Result<Option<u64>, ReaderError<T>> {
+        let data_file_path = self.ledger().get_current_writer_data_file_path();
+        self.data_file_size(&data_file_path).await
+    }
+
     /// Returns the physical file size, or `None` when the checkpointed file is missing.
     async fn data_file_size(&self, data_file_path: &Path) -> Result<Option<u64>, ReaderError<T>> {
         match self
@@ -1006,8 +1138,13 @@ mod tests {
         }
 
         async fn recover_unread_bytes(&self) -> u64 {
+            let writer_file_size = self
+                .reader
+                .writer_data_file_size()
+                .await
+                .expect("writer file size should be readable");
             self.reader
-                .reconcile_checkpoint_window()
+                .reconcile_checkpoint_window(writer_file_size)
                 .await
                 .expect("recovery should not fail")
         }

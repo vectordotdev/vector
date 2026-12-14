@@ -1,6 +1,11 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
-use tokio::time::timeout;
+use memmap2::MmapMut;
+use tokio::{fs::OpenOptions, time::timeout};
 use tracing::Instrument;
 
 use crate::{
@@ -9,11 +14,39 @@ use crate::{
     variants::disk_v2::{
         Buffer, BufferError, BufferReader, BufferWriter, DiskBufferConfigBuilder, Ledger,
         ProductionFilesystem,
+        backed_archive::BackedArchive,
+        record::Record,
         tests::{
             create_buffer_v2_with_max_data_file_size, create_default_buffer_v2, set_file_length,
         },
     },
 };
+
+async fn corrupt_record_checksum(data_file_path: &Path, record_start: usize, record_end: usize) {
+    let data_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data_file_path)
+        .await
+        .expect("open should not fail");
+    let std_data_file = data_file.into_std().await;
+    // SAFETY: The test exclusively owns the file and mapping.
+    let mut data_file_mmap =
+        unsafe { MmapMut::map_mut(&std_data_file).expect("mmap should not fail") };
+    drop(std_data_file);
+
+    {
+        let mut backed_record =
+            BackedArchive::<_, Record>::from_backing(&mut data_file_mmap[record_start..record_end])
+                .expect("archive should not fail");
+        let record = backed_record.get_archive_mut();
+        // SAFETY: Only the pinned checksum field is projected.
+        let projected_checksum = unsafe { record.map_unchecked_mut(|record| &mut record.checksum) };
+        *projected_checksum.get_mut() ^= 1 << 15;
+    }
+
+    data_file_mmap.flush().expect("flush should not fail");
+}
 
 #[tokio::test]
 async fn reader_doesnt_block_from_partial_write_on_last_record() {
@@ -440,6 +473,56 @@ async fn prepare_corrupt_exact_state(
     (writer_path, reader_path, writer_len_before)
 }
 
+async fn prepare_missing_writer_exact_state(
+    data_dir: PathBuf,
+) -> (Arc<Ledger<ProductionFilesystem>>, PathBuf, PathBuf) {
+    let config = DiskBufferConfigBuilder::from_path(data_dir)
+        .max_data_file_size(EXACT_MAX_DATA_FILE_SIZE)
+        .max_record_size(
+            usize::try_from(EXACT_MAX_DATA_FILE_SIZE).expect("size should fit in usize"),
+        )
+        .build()
+        .expect("creating exact test buffer config should not fail");
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("ledger should load"),
+    );
+    for _ in 0..EXACT_WRITER_FILE_ID {
+        ledger.state().increment_writer_file_id();
+    }
+    for _ in 0..EXACT_WRITER_FILE_ID {
+        ledger.increment_acked_reader_file_id();
+    }
+    // SAFETY: This test exclusively mutates the checkpoint to construct the missing-file
+    // recovery state.
+    unsafe {
+        ledger
+            .state()
+            .unsafe_set_writer_next_record_id(EXACT_WRITER_NEXT_RECORD_ID);
+    }
+    ledger
+        .state()
+        .increment_last_reader_record_id(EXACT_READER_LAST_RECORD_ID);
+    ledger.increment_acked_reader_file_id();
+    ledger.flush().expect("ledger flush should succeed");
+
+    let writer_path = ledger.get_current_writer_data_file_path();
+    let reader_path = ledger.get_current_reader_data_file_path();
+    assert!(
+        !tokio::fs::try_exists(&writer_path)
+            .await
+            .expect("checking writer data file should not fail")
+    );
+    assert!(
+        !tokio::fs::try_exists(&reader_path)
+            .await
+            .expect("checking reader data file should not fail")
+    );
+
+    (ledger, writer_path, reader_path)
+}
+
 async fn try_create_exact_buffer(
     data_dir: PathBuf,
 ) -> Result<
@@ -810,49 +893,8 @@ async fn reader_ahead_with_missing_writer_data_file_fails_explicitly() {
         let data_dir = dir.to_path_buf();
 
         async move {
-            let config = DiskBufferConfigBuilder::from_path(data_dir)
-                .max_data_file_size(EXACT_MAX_DATA_FILE_SIZE)
-                .max_record_size(
-                    usize::try_from(EXACT_MAX_DATA_FILE_SIZE).expect("size should fit in usize"),
-                )
-                .build()
-                .expect("creating exact test buffer config should not fail");
-            let ledger = Arc::new(
-                Ledger::load_or_create(config, BufferUsageHandle::noop())
-                    .await
-                    .expect("ledger should load"),
-            );
-            for _ in 0..EXACT_WRITER_FILE_ID {
-                ledger.state().increment_writer_file_id();
-            }
-            for _ in 0..EXACT_WRITER_FILE_ID {
-                ledger.increment_acked_reader_file_id();
-            }
-            // SAFETY: This test exclusively mutates the checkpoint to construct the missing-file
-            // recovery state.
-            unsafe {
-                ledger
-                    .state()
-                    .unsafe_set_writer_next_record_id(EXACT_WRITER_NEXT_RECORD_ID);
-            }
-            ledger
-                .state()
-                .increment_last_reader_record_id(EXACT_READER_LAST_RECORD_ID);
-            ledger.increment_acked_reader_file_id();
-            ledger.flush().expect("ledger flush should succeed");
-
-            let writer_path = ledger.get_current_writer_data_file_path();
-            let reader_path = ledger.get_current_reader_data_file_path();
-            assert!(
-                !tokio::fs::try_exists(&writer_path)
-                    .await
-                    .expect("checking writer data file should not fail")
-            );
-            assert!(
-                !tokio::fs::try_exists(&reader_path)
-                    .await
-                    .expect("checking reader data file should not fail")
-            );
+            let (ledger, _writer_path, _reader_path) =
+                prepare_missing_writer_exact_state(data_dir).await;
 
             let finalizer = Arc::clone(&ledger).spawn_finalizer();
             let reader = BufferReader::<MultiEventRecord, ProductionFilesystem>::new(
@@ -860,7 +902,7 @@ async fn reader_ahead_with_missing_writer_data_file_fails_explicitly() {
                 finalizer,
             );
             let error = reader
-                .reconcile_checkpoint_window()
+                .reconcile_checkpoint_window(None)
                 .await
                 .expect_err("missing writer data file must fail explicitly");
             let message = error.to_string();
@@ -1309,6 +1351,210 @@ async fn reader_behind_writer_restart_preserves_normal_reads() {
                 acknowledge(record).await;
             }
             ledger.flush().expect("ledger flush should succeed");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reader_ahead_with_missing_writer_data_file_fails_in_production_startup() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (ledger, writer_path, _reader_path) =
+                prepare_missing_writer_exact_state(data_dir.clone()).await;
+            drop(ledger);
+
+            assert!(
+                !tokio::fs::try_exists(&writer_path)
+                    .await
+                    .expect("checking writer data file should not fail")
+            );
+
+            let Err(error) = timeout(Duration::from_secs(5), try_create_exact_buffer(data_dir))
+                .await
+                .expect("production startup must not hang")
+            else {
+                panic!("missing writer data file must fail production startup explicitly");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("required writer data file is missing"),
+                "{message}"
+            );
+            assert!(message.contains("reader file 2"), "{message}");
+            assert!(message.contains("writer file 1"), "{message}");
+            assert!(
+                message.contains("reader record checkpoint 944257192911"),
+                "{message}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wrapped_reader_ahead_accepts_checkpoint_at_end_of_preceding_file() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, reader, ledger) =
+                create_buffer_v2_with_max_data_file_size::<_, SizedRecord>(data_dir.clone(), 172)
+                    .await;
+
+            let mut written = 0u64;
+            while ledger.get_current_writer_file_id() != 5 {
+                writer
+                    .write_record(SizedRecord::new(32))
+                    .await
+                    .expect("record should write while filling the wrapped window");
+                writer.flush().await.expect("writer flush should succeed");
+                written += 1;
+                assert!(written < 200, "fixture failed to reach the wrapped window");
+            }
+            assert_eq!(
+                ledger.state().get_next_writer_record_id(),
+                written + 1,
+                "fixture record IDs should be contiguous"
+            );
+
+            // Model a durable checkpoint at the last record of the preceding retained file,
+            // with the persisted reader file ID still at the beginning of the retained window.
+            ledger.state().increment_last_reader_record_id(written - 1);
+            ledger.flush().expect("ledger flush should succeed");
+            assert_eq!(ledger.get_current_reader_file_id(), 0);
+            assert_eq!(ledger.get_current_writer_file_id(), 5);
+
+            let writer_path = ledger.get_current_writer_data_file_path();
+            let reader_path = ledger.get_current_reader_data_file_path();
+            drop(reader);
+            drop(writer);
+            drop(ledger);
+
+            let (_writer, mut reader, ledger) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir, 172),
+            )
+            .await
+            .expect("wrapped reader-ahead recovery must not hang")
+            .expect("checkpoint at the preceding file boundary must be recoverable");
+
+            assert_eq!(
+                ledger.get_current_reader_file_id(),
+                5,
+                "recovery should position the reader at the writer file"
+            );
+            assert_eq!(
+                ledger.state().get_last_reader_record_id(),
+                written - 1,
+                "the durable record checkpoint must be preserved"
+            );
+            assert!(
+                tokio::fs::try_exists(&writer_path)
+                    .await
+                    .expect("checking writer data file should not fail")
+            );
+            assert!(
+                tokio::fs::try_exists(&reader_path)
+                    .await
+                    .expect("checking reader data file should not fail")
+            );
+
+            let record = reader
+                .next()
+                .await
+                .expect("reading the first unread record should not fail")
+                .expect("the record in the writer's current file should be present");
+            assert_eq!(SizedRecord::new(32), record);
+            assert_eq!(
+                ledger.state().get_last_reader_record_id(),
+                written - 1,
+                "startup replay must not acknowledge the unread record"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reader_ahead_traverses_complete_corrupt_frame_before_checkpoint() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, reader, ledger) =
+                create_buffer_v2_with_max_data_file_size::<_, SizedRecord>(data_dir.clone(), 1024)
+                    .await;
+
+            let first_bytes = writer
+                .write_record(SizedRecord::new(32))
+                .await
+                .expect("first record should write");
+            writer
+                .write_record(SizedRecord::new(33))
+                .await
+                .expect("second record should write");
+            writer
+                .write_record(SizedRecord::new(34))
+                .await
+                .expect("third record should write");
+            writer
+                .write_record(SizedRecord::new(35))
+                .await
+                .expect("fourth record should write");
+            writer.flush().await.expect("writer flush should succeed");
+
+            let data_file_path = ledger.get_current_writer_data_file_path();
+            assert_eq!(ledger.get_current_writer_file_id(), 0);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 5);
+
+            // Records 1 and 2 are acknowledged; record 1 is the complete corrupt frame that
+            // recovery must traverse without losing record 2's checkpoint or records 3 and 4.
+            ledger.state().increment_last_reader_record_id(2);
+            ledger.increment_acked_reader_file_id();
+            ledger.flush().expect("ledger flush should succeed");
+            assert_eq!(ledger.get_current_reader_file_id(), 1);
+            assert_eq!(ledger.get_current_writer_file_id(), 0);
+
+            drop(reader);
+            drop(writer);
+            drop(ledger);
+
+            corrupt_record_checksum(&data_file_path, 0, first_bytes).await;
+
+            let (_writer, mut reader, ledger) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir, 1024),
+            )
+            .await
+            .expect("corrupt-prefix recovery must not hang")
+            .expect("a complete corrupt acknowledged frame must not block recovery");
+
+            let third = reader
+                .next()
+                .await
+                .expect("reading record 3 should not fail")
+                .expect("record 3 should be present");
+            assert_eq!(SizedRecord::new(34), third);
+            let fourth = reader
+                .next()
+                .await
+                .expect("reading record 4 should not fail")
+                .expect("record 4 should be present");
+            assert_eq!(SizedRecord::new(35), fourth);
+            assert_eq!(
+                ledger.state().get_last_reader_record_id(),
+                2,
+                "startup replay must not acknowledge unread records"
+            );
         }
     })
     .await;
