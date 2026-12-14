@@ -60,9 +60,86 @@ jobs:
           freeze-ruleset-id: ${{ vars.RELEASE_FREEZE_RULESET_ID }}
           bot-bypass-ruleset-ids: ${{ vars.RELEASE_FREEZE_BOT_BYPASS }}
 
+  website:
+    name: Verify the release website build
+    needs: validate
+    if: needs.validate.outputs.tag_required == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: us-east-1
+      AMPLIFY_WEBSITE_READ_ROLE_ARN: ${{ vars.AMPLIFY_WEBSITE_READ_ROLE_ARN }}
+    steps:
+      - name: Check Amplify reader role
+        run: |
+          : "${AMPLIFY_WEBSITE_READ_ROLE_ARN:?Set AMPLIFY_WEBSITE_READ_ROLE_ARN to the read-only role for websites-vector}"
+
+      - name: Get read-only Amplify credentials
+        id: amplify-credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ env.AMPLIFY_WEBSITE_READ_ROLE_ARN }}
+          output-credentials: true
+          output-env-credentials: false
+
+      - name: Read the production build image
+        id: amplify-image
+        env:
+          AMPLIFY_APP_ID: d1a7j77663uxsc
+          AWS_ACCESS_KEY_ID: ${{ steps.amplify-credentials.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.amplify-credentials.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.amplify-credentials.outputs.aws-session-token }}
+        run: |
+          set -euo pipefail
+          image=$(aws amplify get-branch --app-id "$AMPLIFY_APP_ID" --branch-name website \
+            --query 'branch.environmentVariables._CUSTOM_IMAGE' --output text)
+          if [[ "$image" == None ]]; then
+            image=$(aws amplify get-app --app-id "$AMPLIFY_APP_ID" \
+              --query 'app.environmentVariables._CUSTOM_IMAGE' --output text)
+          fi
+
+          if [[ ! "$image" =~ ^public\.ecr\.aws/[a-z0-9-]+/vector-website-build(:sha-[0-9a-f]{40}|@sha256:[0-9a-f]{64})$ ]]; then
+            echo "::error::The Amplify website branch must use a pinned vector-website-build image."
+            exit 1
+          fi
+          echo "Using Amplify production image $image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout validated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build and verify the release page
+        env:
+          IMAGE: ${{ steps.amplify-image.outputs.image }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker run --rm --pull=always \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/checkout,readonly" \
+            --env "RELEASE_VERSION=${TAG#v}" \
+            "$IMAGE" bash -euc '
+              build_dir=$(mktemp -d)
+              cp -R /checkout/. "$build_dir"
+              cd "$build_dir"
+              make -C website ci-production-build
+
+              page="website/public/releases/$RELEASE_VERSION/index.html"
+              if [[ ! -s "$page" ]]; then
+                echo "::error::Website build did not generate $page."
+                exit 1
+              fi
+            '
+
   tag:
     name: Create release tag and branch
-    needs: validate
+    needs: [validate, website]
     if: needs.validate.outputs.tag_required == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
