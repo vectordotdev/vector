@@ -112,10 +112,8 @@ pub struct UdpConfig {
 
     /// Number of concurrent socket readers.
     ///
-    /// A single reader caps throughput at one CPU core per socket; multiple readers
-    /// parallelize datagram decoding. With more than one reader, events from different
-    /// datagrams can arrive out of order. Every reader wakes up for each datagram, so a
-    /// few readers are usually enough.
+    /// With more than one reader, events from different datagrams can arrive out of order.
+    /// Every reader wakes up for each datagram, so a few are usually enough.
     #[serde(default = "default_receive_concurrency")]
     #[configurable(validation(range(min = 1)))]
     receive_concurrency: usize,
@@ -259,8 +257,7 @@ pub(super) fn udp(
 
         info!(message = "Listening.", address = %config.address);
 
-        // Spawn concurrent readers: each owns its buffer; decoder clones share the
-        // chunked GELF reassembly state by design.
+        // Decoder clones share the chunked GELF reassembly state by design.
         let socket = Arc::new(socket);
         let host_key = config.host_key.clone().unwrap_or(default_host_key());
         let port_key = config.port_key.clone();

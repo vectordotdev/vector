@@ -1430,8 +1430,7 @@ mod test {
         );
     }
 
-    // `assert_source_compliance` relies on a thread-local recorder, which cannot see events
-    // emitted by reader tasks on other runtime threads, so the multi-thread tests skip it.
+    // `assert_source_compliance` has a thread-local recorder; multi-thread reader tests skip it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn udp_receive_concurrency_delivers_all_datagrams() {
         let (tx, rx) = SourceSender::new_test();
