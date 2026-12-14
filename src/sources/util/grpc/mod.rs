@@ -152,7 +152,13 @@ impl AsyncWrite for CloseAfterIo {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        // Also checked on shutdown: the TLS `close_notify` write can stall on a peer that stopped
+        // reading if the send buffer is full. Giving up drops the stream, which closes the socket.
+        let this = self.get_mut();
+        if this.is_expired(cx) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
