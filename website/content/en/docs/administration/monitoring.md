@@ -84,7 +84,27 @@ command-line flags or the `VECTOR_LOG` environment variable. The table below det
 | `-q` flag | Raises the log level to `warn` |
 | `-qq` flag | Raises the log level to `error` |
 | `-qqq` flag | Disables logging |
-| `VECTOR_LOG=<level>` environment variable | Set the log level. Must be one of `trace`, `debug`, `info`, `warn`, `error`, `off`. |
+| `VECTOR_LOG=<filter>` environment variable | Set the log level, or a [filter](#filtering-by-target) with different levels per target. A plain level must be one of `trace`, `debug`, `info`, `warn`, `error`, `off`. |
+
+#### Filtering by target
+
+`VECTOR_LOG` accepts more than a single level. You can pass a comma-separated list of `target=level`
+directives to turn logging up or down for specific parts of Vector while the rest stays at a lower level. A
+target is usually the Rust module path that emitted the log, and a directive matches logs whose target starts
+with it. A bare level in the list sets the default for targets with no directive of their own. When several
+directives match, the longest target wins.
+
+For example, this keeps Vector at `info` and turns on `debug` logging for the HTTP sink:
+
+```shell
+VECTOR_LOG=info,vector::sinks::http=debug vector --config /etc/vector/vector.yaml
+```
+
+The same form works for broader areas, such as all sinks (`vector::sinks=debug`), and for silencing a noisy
+module (`vector::sinks::util::retries=off`). If you leave out the bare level, targets with no matching
+directive are not logged at all, so `VECTOR_LOG=vector::sinks=debug` only shows sink logs. When `VECTOR_LOG`
+is set, it takes precedence over the `-v` and `-q` flags. An invalid level in a directive prevents Vector
+from starting.
 
 #### Stack traces
 
