@@ -92,7 +92,11 @@ fn name_to_string(name: &Name, lowercase: bool) -> Option<String> {
             }));
         } else {
             let label = if lowercase {
-                Label::from_raw_bytes(&label.to_ascii_lowercase())
+                let mut buffer = [0; 63]; // Maximum DNS label length.
+                let bytes = buffer.get_mut(..label.len())?;
+                bytes.copy_from_slice(label);
+                bytes.make_ascii_lowercase();
+                Label::from_raw_bytes(bytes)
             } else {
                 Label::from_raw_bytes(label)
             };
