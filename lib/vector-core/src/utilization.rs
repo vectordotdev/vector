@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     pin::{Pin, pin},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -12,7 +15,8 @@ use std::time::Instant;
 #[cfg(test)]
 use mock_instant::global::Instant;
 
-use futures::{Stream, StreamExt, poll};
+use futures::{Stream, StreamExt};
+use futures_util::poll;
 use metrics::Gauge;
 use pin_project::pin_project;
 use tokio::{
@@ -35,7 +39,6 @@ pub struct Utilization<S> {
     timer_tx: UtilizationComponentSender,
     component_key: ComponentKey,
     inner: S,
-    waiting: bool,
 }
 
 impl<S> Utilization<S> {
@@ -54,7 +57,6 @@ impl<S> Utilization<S> {
             timer_tx,
             component_key,
             inner,
-            waiting: false,
         }
     }
 
@@ -81,24 +83,16 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         // Measures the time the inner stream spends pending. Nothing is sent
-        // when it is ready right away. `StartWait` is sent on every pending
-        // poll, not once per wait: the output side may have sent a `StopWait`
-        // in between.
+        // when it is ready right away.
         let this = self.project();
         _ = this.intervals.poll_next_unpin(cx);
-        match this.inner.poll_next_unpin(cx) {
-            Poll::Pending => {
-                this.timer_tx.try_send_start_wait();
-                *this.waiting = true;
-                Poll::Pending
-            }
-            Poll::Ready(result) => {
-                if std::mem::take(this.waiting) {
-                    this.timer_tx.try_send_stop_wait();
-                }
-                Poll::Ready(result)
-            }
+        let result = this.inner.poll_next_unpin(cx);
+        if result.is_pending() {
+            this.timer_tx.start_wait();
+        } else {
+            this.timer_tx.stop_wait();
         }
+        result
     }
 }
 
@@ -200,30 +194,57 @@ enum UtilizationTimerMessage {
 pub struct UtilizationComponentSender {
     component_key: ComponentKey,
     timer_tx: Sender<UtilizationTimerMessage>,
+    /// Last wait state successfully sent by [`Self::start_wait`] or [`Self::stop_wait`], shared
+    /// by all clones so that input and output sides of a component agree on it.
+    waiting: Arc<AtomicBool>,
 }
 
 impl UtilizationComponentSender {
     /// Records that this component has started waiting.
     ///
     /// If the channel is full or closed, the message is dropped and logged at debug level.
-    pub fn try_send_start_wait(&self) {
-        if let Err(err) = self.timer_tx.try_send(UtilizationTimerMessage::StartWait(
-            self.component_key.clone(),
-            Instant::now(),
-        )) {
-            debug!(component_id = ?self.component_key, error = ?err, "Couldn't send utilization start wait message.");
-        }
+    /// Returns whether the message was sent.
+    pub fn try_send_start_wait(&self) -> bool {
+        self.timer_tx
+            .try_send(UtilizationTimerMessage::StartWait(
+                self.component_key.clone(),
+                Instant::now(),
+            ))
+            .inspect_err(|err| {
+                debug!(component_id = ?self.component_key, error = ?err, "Couldn't send utilization start wait message.");
+            })
+            .is_ok()
     }
 
     /// Records that this component has stopped waiting.
     ///
     /// If the channel is full or closed, the message is dropped and logged at debug level.
-    pub fn try_send_stop_wait(&self) {
-        if let Err(err) = self.timer_tx.try_send(UtilizationTimerMessage::StopWait(
-            self.component_key.clone(),
-            Instant::now(),
-        )) {
-            debug!(component_id = ?self.component_key, error = ?err, "Couldn't send utilization stop wait message.");
+    /// Returns whether the message was sent.
+    pub fn try_send_stop_wait(&self) -> bool {
+        self.timer_tx
+            .try_send(UtilizationTimerMessage::StopWait(
+                self.component_key.clone(),
+                Instant::now(),
+            ))
+            .inspect_err(|err| {
+                debug!(component_id = ?self.component_key, error = ?err, "Couldn't send utilization stop wait message.");
+            })
+            .is_ok()
+    }
+
+    /// Like [`Self::try_send_start_wait`], but only sends when not already waiting. A dropped
+    /// message is retried on the next call.
+    pub fn start_wait(&self) {
+        if !self.waiting.swap(true, Ordering::Relaxed) && !self.try_send_start_wait() {
+            self.waiting.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Like [`Self::try_send_stop_wait`], but only sends when waiting. A dropped message is
+    /// retried on the next call.
+    pub fn stop_wait(&self) {
+        if self.waiting.swap(false, Ordering::Relaxed) && !self.try_send_stop_wait() {
+            self.waiting.store(true, Ordering::Relaxed);
         }
     }
 
@@ -235,9 +256,9 @@ impl UtilizationComponentSender {
         if let Poll::Ready(output) = poll!(&mut future) {
             return output;
         }
-        self.try_send_start_wait();
+        self.start_wait();
         let output = future.await;
-        self.try_send_stop_wait();
+        self.stop_wait();
         output
     }
 }
@@ -272,6 +293,7 @@ impl UtilizationRegistry {
         UtilizationComponentSender {
             timer_tx: self.timer_tx.clone(),
             component_key: key,
+            waiting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -593,7 +615,7 @@ mod tests {
     }
 
     /// Input that is always ready sends no utilization messages, a pending
-    /// input sends one `StartWait` per pending poll and one `StopWait` once ready.
+    /// input sends one `StartWait` and one `StopWait` once ready.
     #[tokio::test]
     #[serial]
     async fn test_input_utilization_messages() {
@@ -626,10 +648,89 @@ mod tests {
             messages.as_slice(),
             [
                 UtilizationTimerMessage::StartWait(..),
-                UtilizationTimerMessage::StartWait(..),
                 UtilizationTimerMessage::StopWait(..),
             ]
         ));
+    }
+
+    /// A `StopWait` dropped because the channel is full is sent on the next call.
+    #[test]
+    fn test_dropped_stop_wait_is_retried() {
+        let (mut emitter, registry) = UtilizationEmitter::new();
+        let sender = registry.add_component(
+            ComponentKey::from("test_component"),
+            gauge!(GaugeName::Utilization),
+        );
+
+        sender.start_wait();
+        while sender.try_send_start_wait() {}
+        sender.stop_wait();
+
+        while emitter.timer_rx.try_recv().is_ok() {}
+        sender.stop_wait();
+        assert!(matches!(
+            emitter.timer_rx.try_recv(),
+            Ok(UtilizationTimerMessage::StopWait(..))
+        ));
+        sender.stop_wait();
+        assert!(emitter.timer_rx.try_recv().is_err());
+    }
+
+    /// Work a task transform does on its own, e.g. on a timer while its input
+    /// is idle, ends the input wait.
+    ///
+    /// Timeline:
+    ///   T=100..103  waiting for input       (3s wait)
+    ///   T=103..105  timer-driven work       (2s work)
+    #[tokio::test]
+    #[serial]
+    async fn test_task_transform_timer_output_ends_wait() {
+        use futures::{
+            SinkExt,
+            channel::mpsc as futures_mpsc,
+            stream::{PollNext, select_with_strategy},
+        };
+        use std::num::NonZeroUsize;
+
+        use tokio_test::{assert_pending, task::spawn};
+        use tracing::Span;
+        use vector_buffers::{WhenFull, topology::builder::TopologyBuilder};
+
+        use crate::fanout::Fanout;
+
+        MockClock::set_time(Duration::from_secs(100));
+
+        let (mut emitter, registry) = UtilizationEmitter::new();
+        let key = ComponentKey::from("test_transform");
+        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
+
+        let (_input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
+        let (mut timer_tx, timer_rx) = futures_mpsc::channel::<EventArray>(10);
+        let input = Utilization::new(sender.clone(), key.clone(), input_rx);
+        // Timer output is polled first and produced without polling input.
+        let timer_output = timer_rx.map(|events| {
+            MockClock::advance(Duration::from_secs(2));
+            events
+        });
+        let transform_output = select_with_strategy(timer_output, input, |()| PollNext::Left)
+            .map(|events| (events, std::time::Instant::now()));
+        let (mut fanout, _control) = Fanout::new(key.clone());
+        let (buffer_tx, _buffer_rx) = TopologyBuilder::standalone_memory(
+            NonZeroUsize::new(10).unwrap(),
+            WhenFull::Block,
+            &Span::current(),
+            None,
+            None,
+        );
+        fanout.add(ComponentKey::from("downstream"), buffer_tx);
+        let mut task = spawn(fanout.send_stream(transform_output, sender));
+
+        assert_pending!(task.poll());
+        MockClock::advance(Duration::from_secs(3));
+        timer_tx.send(LogEvent::default().into()).await.unwrap();
+        assert_pending!(task.poll());
+        // T=105: 3s wait, 2s work → util = 0.4.
+        check_timer_utilization(&mut emitter, &key, 0.4, "0.4 (timer-driven work)");
     }
 
     /// Drain pending timer messages and assert the current EWMA utilization

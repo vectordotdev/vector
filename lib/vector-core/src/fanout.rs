@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use futures_util::{pending, poll};
 use indexmap::IndexMap;
 use tokio::sync::mpsc;
@@ -217,7 +217,12 @@ impl Fanout {
                 open = self.recv_control_message(), if control_channel_open => {
                     control_channel_open = open;
                 }
-                item = events.next() => match item {
+                // The stream may do work without its input being ready, e.g. on a timer, so any
+                // wait ends when it is polled.
+                item = poll_fn(|cx| {
+                    utilization.stop_wait();
+                    events.as_mut().poll_next(cx)
+                }) => match item {
                     Some((event_array, send_reference)) => {
                         utilization
                             .wait_on(self.send(event_array, Some(send_reference)))
