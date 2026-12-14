@@ -76,6 +76,33 @@ fn to_openssl_cipher_name(name: &str) -> String {
     }
 }
 
+/// Returns whether `context` still allows a protocol version older than TLS 1.3, given its
+/// minimum version and per-version disable options.
+///
+/// `SSLv3` isn't counted: OpenSSL 3 doesn't build it by default and security level 1 and above
+/// reject it. Security levels aren't modeled, so a version reported as enabled here can still be
+/// unusable at handshake time; that fails closed.
+fn older_than_tls13_enabled(context: &mut SslContextBuilder) -> bool {
+    let older = [
+        (SslVersion::TLS1, SslOptions::NO_TLSV1),
+        (SslVersion::TLS1_1, SslOptions::NO_TLSV1_1),
+        (SslVersion::TLS1_2, SslOptions::NO_TLSV1_2),
+    ];
+    // Versions below the minimum are disabled regardless of options.
+    let first_allowed = match context.min_proto_version() {
+        Some(min) if min == SslVersion::TLS1_3 => older.len(),
+        Some(min) => older
+            .iter()
+            .position(|(version, _)| *version == min)
+            .unwrap_or(0),
+        None => 0,
+    };
+    let options = context.options();
+    older[first_allowed..]
+        .iter()
+        .any(|(_, disabled)| !options.contains(*disabled))
+}
+
 fn cipher_display_name(cipher: &SslCipherRef) -> &'static str {
     cipher.standard_name().unwrap_or_else(|| cipher.name())
 }
@@ -261,13 +288,10 @@ impl StoredCipherPolicy {
         // so overriding TLS 1.3 first prevents a TLS 1.2 suite from `system_default`'s
         // `Ciphersuites` from lingering once `set_cipher_list` rebuilds the combined list.
         if let Some(ciphersuites) = &self.policy.ciphersuites {
-            // Disabling TLS 1.3 would leave no usable protocol when TLS 1.2 is already ruled out,
-            // for example by `MinProtocol = TLSv1.3` or `Protocol = -ALL, TLSv1.3` in OpenSSL's
-            // `system_default`.
-            if ciphersuites.is_empty()
-                && (context.min_proto_version() == Some(SslVersion::TLS1_3)
-                    || context.options().contains(SslOptions::NO_TLSV1_2))
-            {
+            // Disabling TLS 1.3 would leave no usable protocol when every older version is
+            // already ruled out, for example by `MinProtocol = TLSv1.3` or
+            // `Protocol = -ALL, TLSv1.3` in OpenSSL's `system_default`.
+            if ciphersuites.is_empty() && !older_than_tls13_enabled(context) {
                 return MalformedCipherPolicySnafu {
                     field: "ciphersuites",
                     reason: "is empty, which disables TLS 1.3, but TLS 1.3 is the only enabled \
@@ -1010,5 +1034,27 @@ mod tests {
             })
         ));
         assert!(cipher_policy().is_none());
+    }
+
+    #[test]
+    fn allows_empty_ciphersuites_when_an_older_version_remains() {
+        if run_with_openssl_conf(
+            "tls::cipher_policy::tests::allows_empty_ciphersuites_when_an_older_version_remains",
+            "protocol-no-tls12",
+            "Protocol = -TLSv1.2",
+        ) {
+            return;
+        }
+
+        // Confirm `OPENSSL_CONF` disabled TLS 1.2 but left TLS 1.1 enabled.
+        let fresh = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        assert!(fresh.options().contains(SslOptions::NO_TLSV1_2));
+        assert!(!fresh.options().contains(SslOptions::NO_TLSV1_1));
+
+        set_cipher_policy(CipherPolicy {
+            cipher_list: Some(TLS12_ALLOWED.into()),
+            ciphersuites: Some(String::new()),
+        })
+        .unwrap();
     }
 }
