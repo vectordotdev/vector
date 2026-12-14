@@ -13,8 +13,12 @@
 VDEV := cargo vdev
 PROFILE ?= release
 
-# Set version — only evaluated when this Makefile is loaded
-export VERSION ?= $(shell command -v cargo >/dev/null && $(VDEV) version || echo unknown)
+# Resolve VERSION before exporting it. GNU Make 4.4 passes exported variables
+# to $(shell), and vdev version would read the empty VERSION during expansion.
+ifeq ($(origin VERSION),undefined)
+VERSION := $(shell command -v cargo >/dev/null && $(VDEV) version || echo unknown)
+endif
+export VERSION
 export VECTOR_VERSION := ${VERSION}
 
 # Delegate cross-compilation prerequisites to the main Makefile
