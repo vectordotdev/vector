@@ -8,7 +8,10 @@ use chrono::{DateTime, Utc};
 use futures::{Sink, Stream, StreamExt, pin_mut, sink::SinkExt, stream};
 use snafu::Snafu;
 use tempfile::NamedTempFile;
-use tokio::time::{self, Instant, interval};
+use tokio::{
+    sync::Mutex,
+    time::{self, Instant, interval},
+};
 use tokio_tungstenite::tungstenite::{
     Message, error::Error as TungsteniteError, protocol::CloseFrame,
 };
@@ -63,6 +66,7 @@ pub(crate) struct WebSocketSource {
     last_received_message_id: ArcSwap<Option<String>>,
     /// Holds last received non-persisted message ID
     pending_last_received_message_id: ArcSwap<Option<String>>,
+    last_received_message_id_persist_guard: Mutex<()>,
 }
 
 #[derive(Debug, Snafu)]
@@ -151,6 +155,7 @@ impl WebSocketSource {
             params,
             last_received_message_id: ArcSwap::from_pointee(last_received_message_id),
             pending_last_received_message_id: ArcSwap::from_pointee(None),
+            last_received_message_id_persist_guard: Mutex::new(()),
         })
     }
 
@@ -267,6 +272,8 @@ impl WebSocketSource {
     }
 
     async fn store_last_message_id(&self) {
+        // Ensure only 1 thread is storing at a time, to prevent loss of latest ID
+        let _guard = self.last_received_message_id_persist_guard.lock().await;
         let pending_last_received_message_id =
             ArcSwapAny::load(&self.pending_last_received_message_id);
         if let Some(path) = self
