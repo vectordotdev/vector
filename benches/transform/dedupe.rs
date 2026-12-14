@@ -5,6 +5,7 @@ use criterion::{
     BatchSize, BenchmarkGroup, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group,
     measurement::WallTime,
 };
+use vector::event::{Event, LogEvent, ObjectMap};
 use vector::transforms::dedupe::{
     common::{CacheConfig, FieldMatchConfig, TimedCacheConfig},
     config::DedupeConfig,
@@ -44,12 +45,39 @@ fn dedupe(c: &mut Criterion) {
     let cache = CacheConfig {
         num_events: NonZeroUsize::new(4).unwrap(),
     };
+    // 128 events cycling over 2 shapes, each with 50 fields besides "message".
+    let wide_stream = FixedLogStream::new_from_vec(
+        (0..128)
+            .map(|i| {
+                let mut fields: ObjectMap = (0..50)
+                    .map(|field| {
+                        (
+                            format!("field{field}").into(),
+                            format!("value{field}").into(),
+                        )
+                    })
+                    .collect();
+                fields.insert("message".into(), format!("event{}", i % 2).into());
+                Event::Log(LogEvent::from(fields))
+            })
+            .collect(),
+    );
     for param in &[
         // Measurement where field "message" is ignored. This field is
         // automatically added by the LogEvent construction mechanism.
         Param {
             slug: "field_ignore_message",
             input: fixed_stream.clone(),
+            dedupe_config: DedupeConfig {
+                fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
+                cache: cache.clone(),
+                time_settings: None,
+            },
+        },
+        // Modification of previous on events with many fields.
+        Param {
+            slug: "field_ignore_message_wide",
+            input: wide_stream,
             dedupe_config: DedupeConfig {
                 fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
                 cache: cache.clone(),
