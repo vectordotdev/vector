@@ -75,12 +75,15 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             byte_size.add_event(&event, event.estimated_json_encoded_size_of());
             event
         });
-        if self.group_native_otlp_logs {
-            encoder.encode_batch_into(events, &mut body)
-        } else {
-            events.try_for_each(|event| encoder.encode_into(event, &mut body))
-        }
-        .map_err(|_| io::Error::other("unable to encode event"))?;
+        encoder
+            .encode_batch_with(n_events, |encoder| {
+                if self.group_native_otlp_logs {
+                    encoder.encode_batch_into(events, &mut body)
+                } else {
+                    events.try_for_each(|event| encoder.encode_into(event, &mut body))
+                }
+            })
+            .map_err(|_| io::Error::other("unable to encode event"))?;
 
         match (self.encoder.serializer(), self.encoder.framer()) {
             (Json(_), NewlineDelimited(_)) if !body.is_empty() => {
