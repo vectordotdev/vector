@@ -5,7 +5,7 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use lru::LruCache;
 use vector_lib::lookup::lookup_v2::ConfigTargetPath;
-use vrl::path::OwnedTargetPath;
+use vrl::path::{OwnedSegment, OwnedTargetPath};
 
 use super::common::FieldMatchConfig;
 use crate::{
@@ -136,27 +136,27 @@ pub(crate) fn build_cache_entry(
 }
 
 const MAX_FIELD_NAMES: usize = 4096;
-const MAX_FIELD_NAME_BYTES: usize = 1 << 20;
+const MAX_RETAINED_BYTES: usize = 1 << 20;
 
 #[derive(Clone)]
 pub(crate) struct FieldIds {
     max_names: usize,
-    remaining_name_bytes: usize,
+    remaining_bytes: usize,
     by_name: HashMap<KeyString, Option<FieldId>>,
     by_path: HashMap<OwnedTargetPath, FieldId>,
 }
 
 impl Default for FieldIds {
     fn default() -> Self {
-        Self::new(MAX_FIELD_NAMES, MAX_FIELD_NAME_BYTES)
+        Self::new(MAX_FIELD_NAMES, MAX_RETAINED_BYTES)
     }
 }
 
 impl FieldIds {
-    fn new(max_names: usize, max_name_bytes: usize) -> Self {
+    fn new(max_names: usize, max_bytes: usize) -> Self {
         Self {
             max_names,
-            remaining_name_bytes: max_name_bytes,
+            remaining_bytes: max_bytes,
             by_name: HashMap::new(),
             by_path: HashMap::new(),
         }
@@ -170,31 +170,49 @@ impl FieldIds {
             Ok(path) if !ignore.contains(&path) => Some(path.0),
             _ => None,
         };
-        if !self.reserve_name(field_name.len()) {
-            return path.map(|path| match self.by_path.get(&path) {
-                Some(&id) => FieldKey::Id(id),
-                None => FieldKey::Path(path),
-            });
+        let known = path
+            .as_ref()
+            .and_then(|path| self.by_path.get(path).copied());
+        let new_path_bytes = match (&path, known) {
+            (Some(path), None) => path_bytes(path),
+            _ => 0,
+        };
+        if !self.reserve(field_name.len() + new_path_bytes) {
+            return path.map(|path| known.map_or(FieldKey::Path(path), FieldKey::Id));
         }
-        let id = path.map(|path| {
-            let next_id = FieldId(self.by_path.len());
-            *self.by_path.entry(path).or_insert(next_id)
+        let id = known.or_else(|| {
+            path.map(|path| {
+                let id = FieldId(self.by_path.len());
+                self.by_path.insert(path, id);
+                id
+            })
         });
         self.by_name.insert(field_name, id);
         id.map(FieldKey::Id)
     }
 
-    fn reserve_name(&mut self, name_len: usize) -> bool {
+    fn reserve(&mut self, bytes: usize) -> bool {
         if self.by_name.len() >= self.max_names
-            || self.remaining_name_bytes == 0
-            || name_len > self.remaining_name_bytes
+            || self.remaining_bytes == 0
+            || bytes > self.remaining_bytes
         {
-            self.remaining_name_bytes = 0;
+            self.remaining_bytes = 0;
             return false;
         }
-        self.remaining_name_bytes -= name_len;
+        self.remaining_bytes -= bytes;
         true
     }
+}
+
+fn path_bytes(path: &OwnedTargetPath) -> usize {
+    path.path
+        .segments
+        .iter()
+        .map(|segment| match segment {
+            OwnedSegment::Field(field) => size_of::<OwnedSegment>() + field.len(),
+            OwnedSegment::Index(_) => size_of::<OwnedSegment>(),
+        })
+        .sum()
 }
 
 impl TaskTransform<Event> for Dedupe {
@@ -216,7 +234,6 @@ mod tests {
     use crate::event::{LogEvent, ObjectMap};
     use proptest::prelude::*;
     use vrl::event_path;
-    use vrl::path::OwnedSegment;
 
     #[test]
     fn dedupes_strings_and_bytes() {
@@ -252,7 +269,7 @@ mod tests {
 
     #[test]
     fn keys_new_paths_by_path_past_the_limit() {
-        let mut field_ids = FieldIds::new(1, MAX_FIELD_NAME_BYTES);
+        let mut field_ids = FieldIds::new(1, MAX_RETAINED_BYTES);
         let b = ConfigTargetPath::from("b").0;
         assert_eq!(
             field_ids.get("x.y".into(), &[]),
@@ -276,52 +293,52 @@ mod tests {
             None
         );
         assert_eq!(field_ids.get("\"x y".into(), &[]), None);
+        assert_eq!(field_ids.by_name.len(), 1);
+        assert_eq!(field_ids.remaining_bytes, 0);
+    }
+
+    fn x_y_bytes() -> usize {
+        "x.y".len() + path_bytes(&ConfigTargetPath::from("x.y").0)
     }
 
     #[test]
     fn refuses_names_past_the_byte_limit_and_stays_closed() {
-        let mut field_ids = FieldIds::new(MAX_FIELD_NAMES, 4);
-        let path = |name: &str| ConfigTargetPath::from(name).0;
+        let mut field_ids = FieldIds::new(MAX_FIELD_NAMES, x_y_bytes() + 1);
+        let c = ConfigTargetPath::from("c");
         assert_eq!(
             field_ids.get("x.y".into(), &[]),
             Some(FieldKey::Id(FieldId(0)))
         );
         assert_eq!(
             field_ids.get("bb".into(), &[]),
-            Some(FieldKey::Path(path("bb")))
+            Some(FieldKey::Path(ConfigTargetPath::from("bb").0))
         );
-        assert_eq!(
-            field_ids.get("c".into(), &[]),
-            Some(FieldKey::Path(path("c")))
-        );
+        assert_eq!(field_ids.get("c".into(), &[c]), None);
         assert_eq!(field_ids.get("".into(), &[]), None);
         assert_eq!(
             field_ids.get("\"x\".\"y\"".into(), &[]),
             Some(FieldKey::Id(FieldId(0)))
         );
+        assert_eq!(field_ids.by_name.len(), 1);
+        assert!(field_ids.by_name.contains_key("x.y"));
+        assert_eq!(field_ids.remaining_bytes, 0);
+    }
+
+    #[test]
+    fn accepts_a_name_that_fills_the_byte_limit() {
+        let mut field_ids = FieldIds::new(MAX_FIELD_NAMES, x_y_bytes());
         assert_eq!(
             field_ids.get("x.y".into(), &[]),
             Some(FieldKey::Id(FieldId(0)))
         );
+        assert_eq!(field_ids.get("".into(), &[]), None);
         assert_eq!(field_ids.by_name.len(), 1);
-        assert!(field_ids.by_name.contains_key("x.y"));
-        assert_eq!(field_ids.remaining_name_bytes, 0);
+        assert_eq!(field_ids.remaining_bytes, 0);
     }
 
-    fn retained_name_bytes(field_ids: &FieldIds) -> usize {
-        field_ids.by_name.keys().map(KeyString::len).sum()
-    }
-
-    fn retained_path_bytes(field_ids: &FieldIds) -> usize {
-        field_ids
-            .by_path
-            .keys()
-            .flat_map(|path| &path.path.segments)
-            .map(|segment| match segment {
-                OwnedSegment::Field(field) => field.len(),
-                OwnedSegment::Index(_) => 0,
-            })
-            .sum()
+    fn retained_bytes(field_ids: &FieldIds) -> usize {
+        field_ids.by_name.keys().map(KeyString::len).sum::<usize>()
+            + field_ids.by_path.keys().map(path_bytes).sum::<usize>()
     }
 
     fn reference_ignore_entry(
@@ -393,12 +410,12 @@ mod tests {
         fn ignore_entries_match_reference(
             events in prop::collection::vec(event_strategy(), 1..12),
             max_names in 0usize..6,
-            max_name_bytes in prop_oneof![Just(0usize), 1usize..24, Just(usize::MAX)],
+            max_bytes in prop_oneof![Just(0usize), 1usize..160, Just(usize::MAX)],
         ) {
             let ignore: Vec<ConfigTargetPath> =
                 IGNORE.iter().map(|p| ConfigTargetPath::from(*p)).collect();
             let fields = FieldMatchConfig::IgnoreFields(ignore.clone());
-            let mut field_ids = FieldIds::new(max_names, max_name_bytes);
+            let mut field_ids = FieldIds::new(max_names, max_bytes);
             let events: Vec<&Event> = events.iter().chain(&events).collect();
             let entries: Vec<CacheEntry> = events
                 .iter()
@@ -417,8 +434,7 @@ mod tests {
             }
             prop_assert!(field_ids.by_name.len() <= max_names);
             prop_assert!(field_ids.by_path.len() <= field_ids.by_name.len());
-            prop_assert!(retained_name_bytes(&field_ids) <= max_name_bytes);
-            prop_assert!(retained_path_bytes(&field_ids) <= retained_name_bytes(&field_ids));
+            prop_assert!(retained_bytes(&field_ids) <= max_bytes);
         }
     }
 }
