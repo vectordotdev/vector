@@ -475,6 +475,74 @@ async fn assert_removed_sink_behind_idle_transform_ends(transform: NoopTransform
     topology.stop().await;
 }
 
+/// Removes a transform together with a disk-buffered sink it feeds, while the transform is blocked
+/// sending to another sink.
+///
+/// The sink's input ends, which releases its buffer, only if the transform's fanout drops the
+/// sink's writer even though the transform itself stays blocked.
+#[tokio::test]
+async fn topology_removed_sink_behind_removed_transform_blocked_on_other_sink_ends() {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, source) = basic_source();
+    let (kept_events, kept_sink) = basic_sink(16);
+    tokio::spawn(kept_events.for_each(|_| async {}));
+    let (hot_events, hot_sink) = basic_sink(1);
+    let mut without_transform = Config::builder();
+    without_transform.set_data_dir(dir.path());
+    without_transform.add_source("in", source);
+    without_transform.add_sink("kept", &["in"], kept_sink);
+    let mut with_transform = without_transform.clone();
+    with_transform.add_transform(
+        "transform",
+        &["in"],
+        NoopTransformConfig::from(TransformType::Function),
+    );
+    let mut hot = SinkOuter::new(vec![String::from("transform")], hot_sink);
+    hot.buffer = BufferConfig::Single(BufferType::Memory {
+        size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
+        when_full: WhenFull::Block,
+    });
+    with_transform.add_sink_outer("hot", hot);
+    let (finalizers, _held_finalizers) = mpsc::unbounded_channel();
+    let (eof_tx, eof) = oneshot::channel();
+    with_transform.add_sink_outer(
+        "out",
+        disk_buffered_sink(
+            "transform",
+            ShutdownSink::HoldFinalizers {
+                finalizers,
+                eof: eof_tx,
+            },
+        ),
+    );
+    let (mut topology, _) = start_topology(with_transform.build().unwrap(), false).await;
+
+    // `hot` is never drained, so sends eventually back up to the source once the transform is
+    // blocked sending to it. Requiring consecutive stalls keeps a briefly starved but unblocked
+    // transform from ending the loop early.
+    let mut stalled_sends = 0;
+    while stalled_sends < 2 {
+        let sent = timeout(
+            Duration::from_millis(200),
+            input.send_event(Event::Log(LogEvent::from("hot"))),
+        )
+        .await
+        .is_ok();
+        stalled_sends = if sent { 0 } else { stalled_sends + 1 };
+    }
+
+    topology
+        .reload_config_and_respawn(without_transform.build().unwrap(), ExtraContext::default())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), eof).await.unwrap().unwrap();
+
+    drop(input);
+    tokio::spawn(hot_events.for_each(|_| async {}));
+    topology.stop().await;
+}
+
 #[tokio::test]
 async fn topology_readds_disk_buffer_sink_after_stopping_drain() {
     assert_readded_disk_buffer_sink_resumes(None, true).await;

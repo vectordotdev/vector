@@ -617,6 +617,13 @@ impl RunningTopology {
         diff: &ConfigDiff,
         new_config: &Config,
     ) -> HashMap<ComponentKey, BuiltBuffer> {
+        // Changed/removed sources and transforms may still hold senders to the changed/removed
+        // sinks below, including in a send that waits on a full buffer. Their outputs are removed
+        // only after every `remove_inputs` call, so that they also receive the `Remove` for those
+        // sinks. Otherwise they would keep the sinks' buffer writers, and the buffers' locks,
+        // until they exit.
+        let mut retired_outputs = Vec::new();
+
         // First, we shutdown any changed/removed sources. This ensures that we can allow downstream
         // components to terminate naturally by virtue of the flow of events stopping.
         if diff.sources.any_changed_or_removed()
@@ -637,7 +644,7 @@ impl RunningTopology {
                 let previous = self.tasks.remove(key).unwrap();
                 drop(previous); // detach and forget
 
-                self.remove_outputs(key);
+                retired_outputs.push(key);
                 source_shutdown_handles
                     .push(self.shutdown_coordinator.shutdown_source(key, deadline));
             }
@@ -650,7 +657,7 @@ impl RunningTopology {
             {
                 debug!(component_id = %key, "Changing source.");
 
-                self.remove_outputs(key);
+                retired_outputs.push(key);
                 source_shutdown_handles
                     .push(self.shutdown_coordinator.shutdown_source(key, deadline));
             }
@@ -683,7 +690,7 @@ impl RunningTopology {
             drop(previous); // detach and forget
 
             self.remove_inputs(key, diff, new_config);
-            self.remove_outputs(key);
+            retired_outputs.push(key);
 
             if let Some(registry) = self.utilization_registry.as_ref() {
                 registry.remove_component(key);
@@ -694,7 +701,7 @@ impl RunningTopology {
             debug!(component_id = %key, "Changing transform.");
 
             self.remove_inputs(key, diff, new_config);
-            self.remove_outputs(key);
+            retired_outputs.push(key);
         }
 
         // Now we'll process any changed/removed sinks.
@@ -940,6 +947,10 @@ impl RunningTopology {
                 }
             }
             self.remove_inputs(key, diff, new_config);
+        }
+
+        for key in retired_outputs {
+            self.remove_outputs(key);
         }
 
         // Now that we've disconnected or temporarily detached the inputs to all changed/removed
