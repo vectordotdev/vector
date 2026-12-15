@@ -19,7 +19,7 @@ use crate::event::{
     },
 };
 
-const NANOS_PER_SECOND: u128 = 1_000_000_000;
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
 /// Encodes a typed trace into its standalone protobuf payload.
 ///
@@ -47,7 +47,7 @@ pub fn encode(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -
 /// # Errors
 ///
 /// Returns [`DecodeError::InvalidTraceId`] for a zero or malformed top-level ID, or the existing
-/// metadata/timestamp decode error when those embedded values are invalid.
+/// metadata decode error when embedded metadata values are invalid.
 pub fn decode(
     proto: wire::TypedTrace,
     reporter: &mut impl TraceConversionReporter,
@@ -67,7 +67,7 @@ pub fn decode(
     decode_datadog_context(proto.datadog.unwrap_or_default(), &mut event);
 
     for span_proto in proto.spans {
-        if let Some(span) = decode_span(span_proto, reporter)? {
+        if let Some(span) = decode_span(span_proto, reporter) {
             event.spans_mut().push(span);
         }
     }
@@ -194,7 +194,7 @@ fn encode_span(span: &Span, reporter: &mut impl TraceConversionReporter) -> wire
 fn decode_span(
     proto: wire::TypedTraceSpan,
     reporter: &mut impl TraceConversionReporter,
-) -> Result<Option<Span>, DecodeError> {
+) -> Option<Span> {
     let span_id = match SpanId::from_slice(&proto.span_id) {
         Ok(id) => id,
         Err(error) => {
@@ -202,7 +202,7 @@ fn decode_span(
                 field: IdField::SpanId,
                 error,
             });
-            return Ok(None);
+            return None;
         }
     };
     let parent_span_id = match proto.parent_span_id {
@@ -213,28 +213,29 @@ fn decode_span(
                     field: IdField::ParentSpanId,
                     error,
                 });
-                return Ok(None);
+                return None;
             }
         },
         None => None,
     };
 
-    let start_time = decode_timestamp(proto.start_time_unix_nano)?;
+    if matches!(proto.status_code, SpanStatus::UNSET | SpanStatus::OK)
+        && !proto.status_message.is_empty()
+    {
+        reporter.report(TraceConversionIssue::NonconformingStatus);
+    }
+
     let mut span = Span::new(span_id, proto.name);
     span.parent_span_id = parent_span_id;
     span.trace_state = TraceState::from_raw(proto.trace_state);
     span.flags = OtlpSpanFlags::from(proto.flags);
     span.kind = SpanKind::from_i32(proto.kind);
-    span.start_time = start_time;
-    span.duration = duration_from_nanos(proto.duration_nanos);
+    span.start_time = decode_timestamp(proto.start_time_unix_nano);
+    span.duration = Duration::from_nanos(proto.duration_nanos);
     span.status = SpanStatus::from_i32(proto.status_code, proto.status_message);
     span.datadog = decode_datadog_span(proto.datadog.unwrap_or_default());
     span.attributes = decode_attributes(proto.attributes);
-    span.events = proto
-        .events
-        .into_iter()
-        .map(decode_span_event)
-        .collect::<Result<_, _>>()?;
+    span.events = proto.events.into_iter().map(decode_span_event).collect();
     span.links = Vec::with_capacity(proto.links.len());
     span.dropped_attributes_count = DroppedCount::new(proto.dropped_attributes_count);
     span.dropped_events_count = DroppedCount::new(proto.dropped_events_count);
@@ -247,7 +248,7 @@ fn decode_span(
             span.dropped_links_count.increment(1);
         }
     }
-    Ok(Some(span))
+    Some(span)
 }
 
 fn encode_datadog_span(context: &DatadogSpanContext) -> wire::TypedTraceDatadogSpan {
@@ -286,13 +287,13 @@ fn encode_span_event(
     }
 }
 
-fn decode_span_event(event: wire::TypedTraceSpanEvent) -> Result<SpanEvent, DecodeError> {
-    Ok(SpanEvent {
+fn decode_span_event(event: wire::TypedTraceSpanEvent) -> SpanEvent {
+    SpanEvent {
         name: event.name,
-        time: decode_timestamp(event.time_unix_nano)?,
+        time: decode_timestamp(event.time_unix_nano),
         attributes: decode_attributes(event.attributes),
         dropped_attributes_count: DroppedCount::new(event.dropped_attributes_count),
-    })
+    }
 }
 
 fn encode_span_link(link: &SpanLink) -> wire::TypedTraceSpanLink {
@@ -314,7 +315,7 @@ fn decode_span_link(
         Ok(id) => id,
         Err(error) => {
             reporter.report(TraceConversionIssue::DroppedLink {
-                field: IdField::LinkTraceId,
+                field: IdField::TraceId,
                 error,
             });
             return None;
@@ -324,7 +325,7 @@ fn decode_span_link(
         Ok(id) => id,
         Err(error) => {
             reporter.report(TraceConversionIssue::DroppedLink {
-                field: IdField::LinkSpanId,
+                field: IdField::SpanId,
                 error,
             });
             return None;
@@ -407,7 +408,7 @@ fn decode_attr_map(values: BTreeMap<String, wire::TypedTraceAttributeValue>) -> 
 }
 
 fn encode_timestamp(timestamp: DateTime<Utc>, reporter: &mut impl TraceConversionReporter) -> u64 {
-    let nanos = i128::from(timestamp.timestamp()) * 1_000_000_000
+    let nanos = i128::from(timestamp.timestamp()) * i128::from(NANOS_PER_SECOND)
         + i128::from(timestamp.timestamp_subsec_nanos());
     if nanos < 0 {
         reporter.report(TraceConversionIssue::ClampedTimestamp);
@@ -420,14 +421,13 @@ fn encode_timestamp(timestamp: DateTime<Utc>, reporter: &mut impl TraceConversio
     }
 }
 
-fn decode_timestamp(nanos: u64) -> Result<DateTime<Utc>, DecodeError> {
-    let seconds = i64::try_from(u128::from(nanos) / NANOS_PER_SECOND)
-        .map_err(|_| DecodeError::InvalidTimestamp)?;
-    let subsec_nanos = u32::try_from(u128::from(nanos) % NANOS_PER_SECOND)
-        .map_err(|_| DecodeError::InvalidTimestamp)?;
+fn decode_timestamp(nanos: u64) -> DateTime<Utc> {
+    // `u64::MAX` nanoseconds falls in year 2554, well inside chrono's range.
+    let seconds = i64::try_from(nanos / NANOS_PER_SECOND).unwrap_or(i64::MAX);
+    let subsec_nanos = u32::try_from(nanos % NANOS_PER_SECOND).unwrap_or_default();
     Utc.timestamp_opt(seconds, subsec_nanos)
         .single()
-        .ok_or(DecodeError::InvalidTimestamp)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 fn encode_duration(duration: Duration, reporter: &mut impl TraceConversionReporter) -> u64 {
@@ -437,13 +437,6 @@ fn encode_duration(duration: Duration, reporter: &mut impl TraceConversionReport
         reporter.report(TraceConversionIssue::ClampedDuration);
         u64::MAX
     }
-}
-
-fn duration_from_nanos(nanos: u64) -> Duration {
-    Duration::new(
-        nanos / 1_000_000_000,
-        u32::try_from(nanos % 1_000_000_000).expect("subsecond nanoseconds fit u32"),
-    )
 }
 
 #[cfg(test)]
@@ -583,10 +576,7 @@ mod tests {
             span.flags = OtlpSpanFlags::from(flags);
             span.kind = SpanKind::from_i32(kind);
             span.start_time = at_nanos(start_nanos);
-            span.duration = Duration::new(
-                duration_nanos / 1_000_000_000,
-                u32::try_from(duration_nanos % 1_000_000_000).expect("subsecond fits u32"),
-            );
+            span.duration = Duration::from_nanos(duration_nanos);
             span.status = SpanStatus::from_i32(status_code, status_message);
             span.datadog = DatadogSpanContext {
                 resource_name: optional_string,
@@ -891,6 +881,14 @@ mod tests {
             Some(SamplingPriority::Other(priority)) if priority.get() == 88
         ));
         assert_eq!(issues, TraceConversionCounts::default());
+
+        let mut proto = encode(&event, &mut TraceConversionCounts::default());
+        proto.spans[0].status_code = SpanStatus::OK;
+        proto.spans[0].status_message = "ignored".into();
+        let mut issues = TraceConversionCounts::default();
+        let decoded = decode(proto, &mut issues).unwrap();
+        assert_eq!(decoded.spans()[0].status, SpanStatus::Ok);
+        assert_eq!(issues.nonconforming_statuses, 1);
     }
 
     #[test]

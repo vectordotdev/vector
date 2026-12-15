@@ -11,10 +11,6 @@ pub enum IdField {
     SpanId,
     /// Parent span ID.
     ParentSpanId,
-    /// Linked trace ID.
-    LinkTraceId,
-    /// Linked span ID.
-    LinkSpanId,
 }
 
 /// A drop or normalization found while converting between a wire format and typed traces.

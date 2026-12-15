@@ -189,19 +189,19 @@ fn conversion_error_code(
 
     match issue {
         TraceConversionIssue::RejectedSpan {
-            field: IdField::TraceId | IdField::LinkTraceId,
+            field: IdField::TraceId,
             ..
         }
         | TraceConversionIssue::DroppedLink {
-            field: IdField::TraceId | IdField::LinkTraceId,
+            field: IdField::TraceId,
             ..
         } => "invalid_trace_id",
         TraceConversionIssue::RejectedSpan {
-            field: IdField::SpanId | IdField::ParentSpanId | IdField::LinkSpanId,
+            field: IdField::SpanId | IdField::ParentSpanId,
             ..
         }
         | TraceConversionIssue::DroppedLink {
-            field: IdField::SpanId | IdField::ParentSpanId | IdField::LinkSpanId,
+            field: IdField::SpanId | IdField::ParentSpanId,
             ..
         } => "invalid_span_id",
         TraceConversionIssue::MalformedGrouping => "discarded_span",
