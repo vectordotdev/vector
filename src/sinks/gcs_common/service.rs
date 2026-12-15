@@ -81,7 +81,7 @@ pub struct GcsRequestSettings {
 }
 
 /// Response of a GCS-family request, shared by the `gcp_cloud_storage` and `gcp_chronicle`
-/// services so both use [`GcsRetryLogic`](super::config::GcsRetryLogic).
+/// services.
 #[derive(Debug)]
 pub struct GcsResponse {
     /// The native client's response; delivery and retries use only its status, so the body
