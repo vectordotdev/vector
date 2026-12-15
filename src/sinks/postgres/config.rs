@@ -1,7 +1,6 @@
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
 
 use futures::FutureExt;
-use indexmap::IndexMap;
 use itertools::Itertools;
 use sqlx::{
     Pool, Postgres,
@@ -87,7 +86,7 @@ pub struct DoUpdateOption {
     /// **Note**: If a column name needs to be quoted, you must place
     /// double quotes around the column name here.
     #[serde(alias = "primary_key")]
-    primary_keys: OneOrMany<String>,
+    pub primary_keys: OneOrMany<String>,
 
     /// Column(s) to update when an insert conflicts with a table's
     /// primary key.
@@ -101,19 +100,56 @@ pub struct DoUpdateOption {
     /// double quotes around the column name here.
     /// ex: "\"column name\""
     #[serde(alias = "update_column")]
-    update_columns: OneOrMany<String>,
+    pub update_columns: OneOrMany<String>,
 
     /// Column(s) to use to determine the order events should be ordered
     /// when upserting.
     #[serde(alias = "order_column")]
-    order_columns: IndexMap<String, OrderingDirection>,
+    pub order_columns: Vec<OrderColumn>,
+}
+
+/// A mapping of column `name` to its ordering
+#[configurable_component]
+#[derive(Clone, Debug)]
+#[serde(
+    into = "BTreeMap<String, OrderingDirection>",
+    try_from = "BTreeMap<String, OrderingDirection>"
+)]
+pub struct OrderColumn {
+    pub name: String,
+
+    pub direction: OrderingDirection,
+}
+
+impl From<OrderColumn> for BTreeMap<String, OrderingDirection> {
+    fn from(value: OrderColumn) -> Self {
+        BTreeMap::from([(value.name, value.direction)])
+    }
+}
+
+impl TryFrom<BTreeMap<String, OrderingDirection>> for OrderColumn {
+    type Error = &'static str;
+
+    fn try_from(value: BTreeMap<String, OrderingDirection>) -> Result<Self, Self::Error> {
+        let mut iter = value.into_iter();
+
+        let Some((name, direction)) = iter.next() else {
+            return Err("expected a map with exactly one entry");
+        };
+
+        if iter.next().is_some() {
+            return Err("expected a map with exactly one entry");
+        }
+
+        Ok(OrderColumn { name, direction })
+    }
 }
 
 /// Direction to order the column in.
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum OrderingDirection {
+pub enum OrderingDirection {
     /// Order the column in ascending order.
     ///
     /// This is the default.
@@ -321,7 +357,10 @@ impl ValidatedSink for PostgresConfig {
 
                 confirm_non_empty_one_or_many(&options.primary_keys, "primary_keys")?;
                 confirm_non_empty_one_or_many(&options.update_columns, "update_columns")?;
-                confirm_non_empty_items(&mut options.order_columns.keys(), "order_columns")?;
+                confirm_non_empty_items(
+                    options.order_columns.iter().map(|entry| &entry.name),
+                    "order_columns",
+                )?;
 
                 // Ordering columns must start with select distinct expression columns (the primary key columns)
                 let primary_keys = options.primary_keys.clone().to_vec();
@@ -332,9 +371,9 @@ impl ValidatedSink for PostgresConfig {
                 }
 
                 if order_columns
-                    .keys()
+                    .iter()
                     .zip(primary_keys.iter())
-                    .any(|(order, primary)| order != primary)
+                    .any(|(order, primary)| &order.name != primary)
                 {
                     return Err("`order_columns` must start with `primary_keys`.".into());
                 }
@@ -358,7 +397,9 @@ impl ValidatedSink for PostgresConfig {
                     },
                     order_columns: order_columns
                         .iter()
-                        .map(|(column, direction)| format!("{column} {direction}"))
+                        .map(|OrderColumn { name, direction }: &OrderColumn| {
+                            format!("{name} {direction}")
+                        })
                         .join(","),
                 }
             }
@@ -615,8 +656,8 @@ mod tests {
               primary_key: primary
               update_column: update
               order_columns:
-                primary: asc
-                order: desc
+                - primary: asc
+                - order: desc
         "#})
         .unwrap();
         let validated = cfg.validate().expect("validation should succeed");
@@ -663,9 +704,8 @@ mod tests {
               primary_keys: []
               update_column: update
               order_columns:
-                primary: asc
-                order: desc
-              ordering: descending
+                - primary: asc
+                - order: desc
         "#})
         .unwrap();
         let err = cfg
@@ -693,9 +733,8 @@ mod tests {
                 - update
                 - ""
               order_columns:
-                primary: asc
-                order: desc
-              ordering: descending
+                - primary: asc
+                - order: desc
         "#})
         .unwrap();
         let err = cfg
@@ -721,9 +760,8 @@ mod tests {
               primary_key: ""
               update_column: update
               order_columns:
-                primary: asc
-                order: desc
-              ordering: descending
+                - primary: asc
+                - order: desc
         "#})
         .unwrap();
         let err = cfg
@@ -751,8 +789,7 @@ mod tests {
                 - keys
               update_column: update
               order_columns:
-                order: desc
-              ordering: descending
+                - order: desc
         "#})
         .unwrap();
         let err = cfg
@@ -781,11 +818,10 @@ mod tests {
                 - c
               update_column: update
               order_columns:
-                a: asc
-                c: desc
-                b: desc
-                d: asc
-              ordering: descending
+                - a: asc
+                - c: desc
+                - b: desc
+                - d: asc
         "#})
         .unwrap();
         let err = cfg
@@ -795,6 +831,34 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("must start with"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_order_columns_with_multiple_keys_per_entry() {
+        let err = serde_yaml::from_str::<PostgresConfig>(indoc::indoc! {r#"
+            endpoint: "postgres://user:password@localhost/default"
+            table: "mytable"
+            on_conflict: do_update
+            do_update:
+              primary_keys:
+                - a
+                - b
+                - c
+              update_column: update
+              order_columns:
+                - a: asc
+                  wrong: desc
+                - b: desc
+                - c: desc
+                - d: asc
+        "#})
+        .expect_err("order columns with more than one key/value per entry should not validate");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("expected a map with exactly one entry"),
             "unexpected error: {message}"
         );
     }

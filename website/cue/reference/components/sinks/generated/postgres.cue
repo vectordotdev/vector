@@ -40,15 +40,15 @@ generated: components: sinks: postgres: configuration: {
 					when upserting.
 					"""
 				required: true
-				type: object: options: "*": {
+				type: array: items: type: object: options: "*": {
 					description: "Direction to order the column in."
 					required:    true
 					type: string: enum: {
 						ascending: """
-																			Order the column in ascending order.
+																						Order the column in ascending order.
 
-																			This is the default.
-																			"""
+																						This is the default.
+																						"""
 						descending: "Order the column in descending order."
 					}
 				}

@@ -187,7 +187,7 @@ async fn prepare_upsert_config(
             order_columns_str.push('\n');
         }
 
-        order_columns_str.push_str("do_update.order_columns.");
+        order_columns_str.push_str("[[do_update.order_columns]]\n");
         order_columns_str.push_str(column);
         order_columns_str.push_str(" = \"");
         order_columns_str.push_str(order);
