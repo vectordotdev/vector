@@ -124,8 +124,8 @@ fn encode_datadog_context(event: &TraceEvent) -> wire::TypedTraceDatadogContext 
             host_name: agent.host_name.clone(),
             env: agent.env.clone(),
             agent_version: agent.agent_version.clone(),
-            target_tps: agent.target_tps,
-            error_tps: agent.error_tps,
+            target_tps: encode_f64(agent.target_tps),
+            error_tps: encode_f64(agent.error_tps),
             rare_sampler_enabled: agent.rare_sampler_enabled,
             tags: encode_attributes(&agent.tags),
         }),
@@ -148,8 +148,8 @@ fn decode_datadog_context(context: wire::TypedTraceDatadogContext, event: &mut T
         host_name: agent.host_name,
         env: agent.env,
         agent_version: agent.agent_version,
-        target_tps: agent.target_tps,
-        error_tps: agent.error_tps,
+        target_tps: agent.target_tps.unwrap_or(0.0),
+        error_tps: agent.error_tps.unwrap_or(0.0),
         rare_sampler_enabled: agent.rare_sampler_enabled,
         tags: decode_attributes(agent.tags),
     }));
@@ -428,6 +428,10 @@ fn decode_timestamp(nanos: u64) -> DateTime<Utc> {
     Utc.timestamp_opt(seconds, subsec_nanos)
         .single()
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+fn encode_f64(value: f64) -> Option<f64> {
+    (value.to_bits() != 0).then_some(value)
 }
 
 fn encode_duration(duration: Duration, reporter: &mut impl TraceConversionReporter) -> u64 {
@@ -764,6 +768,11 @@ mod tests {
         nested.insert(KeyString::from("null"), AttrValue::Null);
         nested.insert(KeyString::from("nan"), AttrValue::Float(nan));
         let mut event = TraceEvent::new(trace_id(3));
+        event.datadog_mut().set_agent(Some(DatadogAgentEnvelope {
+            target_tps: -0.0,
+            error_tps: -0.0,
+            ..DatadogAgentEnvelope::default()
+        }));
         let mut span = Span::new(span_id(3), "nested");
         span.attributes
             .insert("string", AttrValue::String("x".into()));
@@ -795,6 +804,9 @@ mod tests {
         ));
 
         let (decoded, _) = round_trip(&event);
+        let decoded_agent = decoded.datadog().agent().unwrap();
+        assert_eq!(decoded_agent.target_tps.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(decoded_agent.error_tps.to_bits(), (-0.0_f64).to_bits());
         let attrs = &decoded.spans()[0].attributes;
         assert_eq!(attrs.get("string"), Some(&AttrValue::String("x".into())));
         assert_eq!(
