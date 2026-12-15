@@ -14,7 +14,10 @@ use vector_common::{
 };
 use vrl::value::Value;
 
-use super::{Event, EventArray, EventContainer, EventStatus, LogEvent, Metric, TraceEvent, proto};
+use super::{
+    Event, EventArray, EventContainer, EventMetadata, EventStatus, LogEvent, Metric, TraceEvent,
+    proto,
+};
 
 /// Per-level prost recursion frame cost of an [`Value::Object`].
 ///
@@ -395,20 +398,36 @@ impl Bufferable for EventArray {
     }
 }
 
-// The estimates below are cheap stand-ins for the encoded size. `size_of` leaves out the metadata
-// value, and the encoding writes that value twice, in the deprecated `metadata` field and in
-// `metadata_full`. Metrics also write single-valued tags twice, so they count double.
+// The estimates below are cheap stand-ins for the encoded size. `size_of` measures memory, so it
+// leaves out most metadata fields, which events share in memory but the encoding writes for each
+// event. Metrics write single-valued tags twice, in `tags_v1` and `tags_v2`, so they count double.
 
 fn estimated_log_size(log: &LogEvent) -> usize {
-    log.size_of() + 2 * log.metadata().value().size_of()
+    log.size_of() + estimated_metadata_size(log.metadata())
 }
 
 fn estimated_metric_size(metric: &Metric) -> usize {
-    2 * (metric.size_of() + metric.metadata().value().size_of())
+    2 * metric.size_of() + estimated_metadata_size(metric.metadata())
 }
 
 fn estimated_trace_size(trace: &TraceEvent) -> usize {
-    trace.size_of() + 2 * trace.metadata().value().size_of()
+    trace.size_of() + estimated_metadata_size(trace.metadata())
+}
+
+/// Leaves out the fields of fixed size, such as the event ID. The metadata value counts twice, as
+/// it is written in the deprecated `metadata` field and in `metadata_full`.
+fn estimated_metadata_size(metadata: &EventMetadata) -> usize {
+    let secrets: usize = metadata
+        .secrets()
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum();
+    let source_id = metadata.source_id().map_or(0, |id| id.id().len());
+    let upstream_id = metadata.upstream_id().map_or(0, |id| {
+        id.component.id().len() + id.port.as_ref().map_or(0, String::len)
+    });
+    let source_type = metadata.source_type().map_or(0, str::len);
+    2 * metadata.value().size_of() + secrets + source_id + upstream_id + source_type
 }
 
 pub(crate) fn estimated_encoded_size(array: &EventArray) -> usize {

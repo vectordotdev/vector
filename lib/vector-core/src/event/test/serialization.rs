@@ -1,5 +1,7 @@
 use super::*;
-use crate::config::log_schema;
+use std::sync::Arc;
+
+use crate::config::{ComponentKey, OutputId, log_schema};
 use bytes::{Buf, BufMut, BytesMut};
 use chrono::TimeZone;
 use prost::Message;
@@ -799,6 +801,26 @@ fn log_with_big_metadata() -> LogEvent {
     event
 }
 
+fn log_with_big_secret() -> LogEvent {
+    let mut event = LogEvent::from("small");
+    event
+        .metadata_mut()
+        .secrets_mut()
+        .insert("key", big_payload());
+    event
+}
+
+fn log_with_long_ids() -> LogEvent {
+    let mut event = LogEvent::from("small");
+    let metadata = event.metadata_mut();
+    metadata.set_source_id(Arc::new(ComponentKey::from(big_payload())));
+    metadata.set_upstream_id(Arc::new(OutputId::from((
+        big_payload(),
+        Some(big_payload()),
+    ))));
+    event
+}
+
 fn metric_with_big_tag() -> Metric {
     Metric::new(
         "counter",
@@ -911,11 +933,13 @@ fn split_to_fit_makes_full_fitting_parts() {
 /// least half the encoded size.
 #[test]
 fn estimated_encoded_size_is_at_least_half_the_encoded_size() {
-    // Events with a large value, metadata value or tag are the ones that make arrays large, and the
+    // Events with a large value, metadata field or tag are the ones that make arrays large, and the
     // estimate should stay above their encoded size.
     for array in [
         EventArray::Logs(LogArray::from(vec![LogEvent::from(big_payload()); 2])),
         EventArray::Logs(LogArray::from(vec![log_with_big_metadata(); 2])),
+        EventArray::Logs(LogArray::from(vec![log_with_big_secret(); 2])),
+        EventArray::Logs(LogArray::from(vec![log_with_long_ids(); 2])),
         EventArray::Metrics(vec![metric_with_big_tag(); 2]),
     ] {
         assert!(array_encoded_len(&array) <= estimated_encoded_size(&array));

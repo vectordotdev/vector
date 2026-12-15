@@ -657,6 +657,13 @@ impl Secrets {
         self.0.is_empty()
     }
 
+    /// Returns an iterator over the secrets and their names.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_ref()))
+    }
+
     /// Gets a secret by its name.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Arc<str>> {
