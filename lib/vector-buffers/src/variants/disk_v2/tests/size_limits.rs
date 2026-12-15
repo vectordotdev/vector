@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 use tokio::time::timeout;
 use tokio_test::{assert_pending, task::spawn};
@@ -11,9 +11,10 @@ use super::{
 use vector_common::finalization::{AddBatchNotifier, BatchNotifier, BatchStatus};
 
 use crate::{
-    assert_buffer_is_empty, assert_buffer_records, assert_buffer_size, assert_enough_bytes_written,
-    assert_reader_writer_v2_file_positions,
-    test::{SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
+    EventCount, MemoryBufferSize, WhenFull, assert_buffer_is_empty, assert_buffer_records,
+    assert_buffer_size, assert_enough_bytes_written, assert_reader_writer_v2_file_positions,
+    test::{MultiEventRecord, SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
+    topology::channel::{BufferSender, SenderAdapter, limited},
     variants::disk_v2::{
         TryWriteOutcome,
         common::align16,
@@ -105,6 +106,76 @@ async fn writer_drops_record_that_is_over_the_limit() {
                 2,
                 first_bytes_written as u64 + third_bytes_written as u64
             );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sender_splits_item_over_the_record_limit() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let max_record_size = 1024;
+            let (writer, mut reader, ledger, _usage) =
+                create_buffer_v2_with_max_record_size_and_usage(data_dir, max_record_size).await;
+            let mut sender = BufferSender::new(SenderAdapter::from(writer), WhenFull::Block);
+
+            // Each event encodes to one byte, so the item is four times the record limit.
+            let event_count = 4 * max_record_size;
+            sender
+                .send(MultiEventRecord::new(event_count.try_into().unwrap()), None)
+                .await
+                .expect("send should not fail");
+            sender.flush().await.expect("flush should not fail");
+            assert_buffer_records!(ledger, event_count);
+
+            let mut read_events = 0;
+            while read_events < event_count {
+                read_events += read_next_some(&mut reader).await.event_count();
+            }
+            assert_eq!(read_events, event_count);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sender_errors_parts_left_after_a_failed_part() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let max_data_file_size = 1024;
+            let (writer, _reader, _ledger) =
+                create_buffer_v2_with_data_file_count_limit(data_dir, max_data_file_size, 2).await;
+            // The first part the full disk stage hands to this closed overflow stage fails.
+            let (overflow_tx, overflow_rx) = limited(
+                MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
+                None,
+                None,
+            );
+            drop(overflow_rx);
+            let mut sender = BufferSender::with_overflow(
+                SenderAdapter::from(writer),
+                BufferSender::new(SenderAdapter::from(overflow_tx), WhenFull::Block),
+            );
+
+            let (batch, mut batch_rx) = BatchNotifier::new_with_receiver();
+            let mut record = MultiEventRecord::new((8 * max_data_file_size).try_into().unwrap());
+            record.add_batch_notifier(batch);
+            sender
+                .send(record, None)
+                .await
+                .expect_err("send should fail on the closed overflow stage");
+
+            tokio::task::yield_now().await;
+            assert_eq!(batch_rx.try_recv(), Ok(BatchStatus::Errored));
         }
     })
     .await;

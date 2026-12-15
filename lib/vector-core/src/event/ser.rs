@@ -1,3 +1,5 @@
+use std::mem;
+
 use bytes::{Buf, BufMut};
 use enumflags2::{BitFlags, FromBitsError, bitflags};
 use prost::Message;
@@ -6,7 +8,10 @@ use vector_buffers::{
     Bufferable, EventCount,
     encoding::{AsMetadata, Encodable},
 };
-use vector_common::internal_event::{self, ComponentEventsDropped, UNINTENTIONAL};
+use vector_common::{
+    byte_size_of::ByteSizeOf,
+    internal_event::{self, ComponentEventsDropped, UNINTENTIONAL},
+};
 use vrl::value::Value;
 
 use super::{Event, EventArray, EventStatus, proto};
@@ -359,4 +364,57 @@ impl Bufferable for EventArray {
         }
         (filtered.event_count() > 0).then_some(filtered)
     }
+
+    fn split_to_fit(self, max_size: usize) -> Vec<Self> {
+        // `size_of` leaves out the metadata value, and the encoding writes that value twice, in the
+        // deprecated `metadata` field and in `metadata_full`. Metrics also write single-valued
+        // tags twice, so they count double.
+        match self {
+            EventArray::Logs(logs) => split_events_to_fit(logs, max_size, |log| {
+                log.size_of() + 2 * log.metadata().value().size_of()
+            })
+            .into_iter()
+            .map(EventArray::Logs)
+            .collect(),
+            EventArray::Metrics(metrics) => split_events_to_fit(metrics, max_size, |metric| {
+                2 * (metric.size_of() + metric.metadata().value().size_of())
+            })
+            .into_iter()
+            .map(EventArray::Metrics)
+            .collect(),
+            EventArray::Traces(traces) => split_events_to_fit(traces, max_size, |trace| {
+                trace.size_of() + 2 * trace.metadata().value().size_of()
+            })
+            .into_iter()
+            .map(EventArray::Traces)
+            .collect(),
+        }
+    }
+}
+
+/// Groups `events` into consecutive parts whose total `size` is at most `max_size`. An event
+/// larger than `max_size` gets a part of its own.
+fn split_events_to_fit<E>(
+    events: Vec<E>,
+    max_size: usize,
+    size: impl Fn(&E) -> usize,
+) -> Vec<Vec<E>> {
+    if events.len() <= 1 || events.iter().map(&size).sum::<usize>() <= max_size {
+        return vec![events];
+    }
+
+    let mut parts = Vec::new();
+    let mut part = Vec::new();
+    let mut part_size = 0;
+    for event in events {
+        let event_size = size(&event);
+        if !part.is_empty() && part_size + event_size > max_size {
+            parts.push(mem::take(&mut part));
+            part_size = 0;
+        }
+        part_size += event_size;
+        part.push(event);
+    }
+    parts.push(part);
+    parts
 }

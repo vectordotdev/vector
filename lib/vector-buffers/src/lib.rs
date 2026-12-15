@@ -181,6 +181,20 @@ pub trait Bufferable: InMemoryBufferable + Encodable + GroupedFinalizable {
     fn is_fully_encodable(&self) -> bool {
         true
     }
+
+    /// Splits this item into consecutive parts whose estimated encoded size is at most
+    /// `max_size`, keeping their order. A sub-item larger than `max_size` on its own gets a part
+    /// of its own.
+    ///
+    /// `BufferSender` calls this for stages that cannot write an item above some size, today the
+    /// disk-v2 stage, whose records have a maximum size. Each part is then sent as an item of its
+    /// own.
+    ///
+    /// The default returns the item whole, which is correct for any type without sub-items.
+    fn split_to_fit(self, max_size: usize) -> Vec<Self> {
+        _ = max_size;
+        vec![self]
+    }
 }
 
 /// Hook for observing items as they are sent into a `BufferSender`.

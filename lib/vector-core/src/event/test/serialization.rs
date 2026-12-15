@@ -785,6 +785,76 @@ fn filter_unencodable_drops_only_over_budget_events() {
     }
 }
 
+fn log_with_payload(id: i64, payload_len: usize) -> LogEvent {
+    let mut event = LogEvent::default();
+    event.insert(event_path!("id"), id);
+    event.insert(event_path!("payload"), "x".repeat(payload_len));
+    event
+}
+
+fn log_ids(array: &EventArray) -> Vec<i64> {
+    let EventArray::Logs(logs) = array else {
+        panic!("variant should be preserved");
+    };
+    logs.iter()
+        .map(|log| log.get(event_path!("id")).unwrap().as_integer().unwrap())
+        .collect()
+}
+
+#[test]
+fn split_to_fit_groups_events_in_order() {
+    let logs = vec![
+        log_with_payload(0, 1_000),
+        log_with_payload(1, 1_000),
+        log_with_payload(2, 10_000),
+        log_with_payload(3, 1_000),
+        log_with_payload(4, 1_000),
+        log_with_payload(5, 1_000),
+    ];
+    let max_size = logs[0].size_of() * 5 / 2;
+
+    let parts = EventArray::Logs(LogArray::from(logs)).split_to_fit(max_size);
+
+    let ids: Vec<_> = parts.iter().map(log_ids).collect();
+    assert_eq!(ids, vec![vec![0, 1], vec![2], vec![3, 4], vec![5]]);
+}
+
+#[test]
+fn split_to_fit_parts_encode_within_max_size() {
+    let max_size = 64 * 1024;
+    let payload = || "x".repeat(10_000);
+    let big_value = || LogEvent::from(payload());
+    let big_metadata = || {
+        let mut event = LogEvent::from("small");
+        *event.metadata_mut().value_mut() = Value::from(payload());
+        event
+    };
+    let big_tags = || {
+        Metric::new(
+            "counter",
+            MetricKind::Incremental,
+            MetricValue::Counter { value: 1.0 },
+        )
+        .with_tags(Some(crate::metric_tags!("tag" => payload())))
+    };
+
+    for array in [
+        EventArray::Logs(LogArray::from(vec![big_value(); 20])),
+        EventArray::Logs(LogArray::from(vec![big_metadata(); 20])),
+        EventArray::Metrics(vec![big_tags(); 20]),
+    ] {
+        let parts = array.split_to_fit(max_size);
+        assert!(parts.len() > 1);
+        for part in parts {
+            let encoded_len = proto::EventArray::from(part).encoded_len();
+            assert!(
+                encoded_len <= max_size,
+                "part encodes to {encoded_len} bytes, over {max_size}"
+            );
+        }
+    }
+}
+
 /// Verify that the public per-event entry point used by both the native codec and the
 /// vector sink charges `Value::Timestamp` for one frame, just like the buffer gate.
 /// Without this, a deep object chain ending in a timestamp could pass the codec check

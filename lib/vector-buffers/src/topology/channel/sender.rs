@@ -3,7 +3,10 @@ use std::{sync::Arc, time::Instant};
 use async_recursion::async_recursion;
 use tokio::sync::Mutex;
 use tracing::Span;
-use vector_common::internal_event::{InternalEventHandle, Registered, register};
+use vector_common::{
+    finalization::EventStatus,
+    internal_event::{InternalEventHandle, Registered, register},
+};
 
 use super::limited_queue::LimitedSender;
 use crate::{
@@ -20,7 +23,11 @@ pub enum SenderAdapter<T: Bufferable> {
     InMemory(LimitedSender<T>),
 
     /// The disk v2 buffer.
-    DiskV2(Arc<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>),
+    DiskV2 {
+        writer: Arc<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>,
+        /// Copied from the writer so senders can read it without taking the lock.
+        max_item_size: usize,
+    },
 }
 
 impl<T: Bufferable> From<LimitedSender<T>> for SenderAdapter<T> {
@@ -31,7 +38,10 @@ impl<T: Bufferable> From<LimitedSender<T>> for SenderAdapter<T> {
 
 impl<T: Bufferable> From<disk_v2::BufferWriter<T, ProductionFilesystem>> for SenderAdapter<T> {
     fn from(v: disk_v2::BufferWriter<T, ProductionFilesystem>) -> Self {
-        Self::DiskV2(Arc::new(Mutex::new(v)))
+        Self::DiskV2 {
+            max_item_size: v.max_item_size(),
+            writer: Arc::new(Mutex::new(v)),
+        }
     }
 }
 
@@ -51,7 +61,16 @@ where
     pub(crate) fn requires_encodable_items(&self) -> bool {
         match self {
             Self::InMemory(_) => false,
-            Self::DiskV2(_) => true,
+            Self::DiskV2 { .. } => true,
+        }
+    }
+
+    /// Largest estimated item size this backend takes as one item, per
+    /// [`Bufferable::split_to_fit`], if it has a limit.
+    pub(crate) fn max_item_size(&self) -> Option<usize> {
+        match self {
+            Self::InMemory(_) => None,
+            Self::DiskV2 { max_item_size, .. } => Some(*max_item_size),
         }
     }
 
@@ -62,7 +81,7 @@ where
                 .await
                 .map(|()| TryWriteOutcome::Written)
                 .map_err(Into::into),
-            Self::DiskV2(writer) => {
+            Self::DiskV2 { writer, .. } => {
                 let pre_count = item.event_count() as u64;
                 let pre_size = item.size_of() as u64;
                 let mut writer = writer.lock().await;
@@ -102,7 +121,7 @@ where
                 .try_send(item)
                 .map(|()| TryWriteOutcome::Written)
                 .or_else(|e| Ok(TryWriteOutcome::Full(e.into_inner()))),
-            Self::DiskV2(writer) => {
+            Self::DiskV2 { writer, .. } => {
                 let mut writer = writer.lock().await;
 
                 // Filtering here is unconditional and independent of current occupancy.
@@ -142,7 +161,7 @@ where
     pub(crate) async fn flush(&mut self) -> crate::Result<()> {
         match self {
             Self::InMemory(_) => Ok(()),
-            Self::DiskV2(writer) => {
+            Self::DiskV2 { writer, .. } => {
                 let mut writer = writer.lock().await;
                 writer.flush().await.map_err(|e| {
                     // Errors on the I/O path, which is all that flushing touches, are never recoverable.
@@ -158,7 +177,7 @@ where
     pub fn capacity(&self) -> Option<usize> {
         match self {
             Self::InMemory(tx) => Some(tx.available_capacity()),
-            Self::DiskV2(_) => None,
+            Self::DiskV2 { .. } => None,
         }
     }
 
@@ -168,7 +187,23 @@ where
                 event_count: 0,
                 byte_size: 0,
             }),
-            Self::DiskV2(writer) => writer.try_lock().ok().map(|writer| writer.usage_snapshot()),
+            Self::DiskV2 { writer, .. } => {
+                writer.try_lock().ok().map(|writer| writer.usage_snapshot())
+            }
+        }
+    }
+}
+
+/// Parts of a split item still to send.
+///
+/// If sending stops early, on an error or because the send is cancelled, the parts left are
+/// marked as errored: dropping them as they are would report their events as delivered.
+struct UnsentParts<T: Bufferable>(std::vec::IntoIter<T>);
+
+impl<T: Bufferable> Drop for UnsentParts<T> {
+    fn drop(&mut self) {
+        for mut part in self.0.by_ref() {
+            part.take_finalizers().update_status(EventStatus::Errored);
         }
     }
 }
@@ -326,6 +361,26 @@ impl<T: Bufferable> BufferSender<T> {
         if let Some(instrumentation) = self.custom_instrumentation.as_ref() {
             instrumentation.on_send(&mut item);
         }
+
+        if let Some(max_item_size) = self.base.max_item_size() {
+            let mut parts = UnsentParts(item.split_to_fit(max_item_size).into_iter());
+            for part in parts.0.by_ref() {
+                self.send_item(part, send_reference).await?;
+            }
+        } else {
+            self.send_item(item, send_reference).await?;
+        }
+
+        if let Some(send_duration) = self.send_duration.as_ref()
+            && let Some(send_reference) = send_reference
+        {
+            send_duration.emit(send_reference.elapsed());
+        }
+
+        Ok(())
+    }
+
+    async fn send_item(&mut self, item: T, send_reference: Option<Instant>) -> crate::Result<()> {
         let item_sizing = self
             .usage_instrumentation
             .as_ref()
@@ -388,11 +443,6 @@ impl<T: Bufferable> BufferSender<T> {
         {
             accounting.record(instrumentation, item_count, item_size);
         }
-        if let Some(send_duration) = self.send_duration.as_ref()
-            && let Some(send_reference) = send_reference
-        {
-            send_duration.emit(send_reference.elapsed());
-        }
 
         Ok(())
     }
@@ -441,7 +491,7 @@ mod tests {
             .unwrap();
         let overflow = sender.overflow.as_ref().unwrap();
         let writer = match &overflow.base {
-            SenderAdapter::DiskV2(writer) => writer,
+            SenderAdapter::DiskV2 { writer, .. } => writer,
             SenderAdapter::InMemory(_) => unreachable!(),
         };
         let _guard = writer.lock().await;

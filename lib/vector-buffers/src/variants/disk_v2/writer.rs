@@ -1524,6 +1524,14 @@ where
         Ok(true)
     }
 
+    /// Largest estimated item size, per [`Bufferable::split_to_fit`], to write as one record.
+    ///
+    /// This is half the maximum record size, because the estimate is not exact and a record above
+    /// the maximum is dropped.
+    pub(crate) fn max_item_size(&self) -> usize {
+        self.config.max_record_size / 2
+    }
+
     /// Returns whether the buffer is currently at or above its configured size limit.
     fn is_buffer_full(&self) -> bool {
         let total_buffer_size = self.ledger.get_total_buffer_size() + self.unflushed_bytes;

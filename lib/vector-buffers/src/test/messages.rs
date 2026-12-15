@@ -14,7 +14,25 @@ use crate::{Bufferable, EventCount, encoding::FixedEncodable};
 
 impl Bufferable for SizedRecord {}
 impl Bufferable for UndecodableRecord {}
-impl Bufferable for MultiEventRecord {}
+impl Bufferable for MultiEventRecord {
+    fn split_to_fit(self, max_size: usize) -> Vec<Self> {
+        // Each event encodes to one byte, after the event count.
+        let max_events = u32::try_from(max_size.saturating_sub(mem::size_of::<u32>()))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        if self.0 <= max_events {
+            return vec![self];
+        }
+        let mut parts = Vec::new();
+        let mut remaining = self.0;
+        while remaining > 0 {
+            let events = remaining.min(max_events);
+            parts.push(Self(events, self.1.clone()));
+            remaining -= events;
+        }
+        parts
+    }
+}
 
 macro_rules! message_wrapper {
     ($id:ident: $ty:ty, $event_count:expr) => {
