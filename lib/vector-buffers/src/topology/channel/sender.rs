@@ -65,7 +65,7 @@ where
         }
     }
 
-    /// Largest estimated item size this backend takes as one item, per
+    /// Largest encoded item size this backend takes as one item, per
     /// [`Bufferable::split_to_fit`], if it has a limit.
     pub(crate) fn max_item_size(&self) -> Option<usize> {
         match self {

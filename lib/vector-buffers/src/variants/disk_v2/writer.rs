@@ -1524,12 +1524,11 @@ where
         Ok(true)
     }
 
-    /// Largest estimated item size, per [`Bufferable::split_to_fit`], to write as one record.
+    /// Largest encoded item size, per [`Bufferable::split_to_fit`], that fits in one record.
     ///
-    /// This is half the maximum record size, because the estimate is not exact and a record above
-    /// the maximum is dropped.
+    /// This is the limit [`RecordWriter`] applies when encoding a record.
     pub(crate) fn max_item_size(&self) -> usize {
-        self.config.max_record_size / 2
+        self.config.max_record_size - RECORD_HEADER_LEN
     }
 
     /// Returns whether the buffer is currently at or above its configured size limit.

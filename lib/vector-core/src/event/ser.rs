@@ -14,7 +14,7 @@ use vector_common::{
 };
 use vrl::value::Value;
 
-use super::{Event, EventArray, EventStatus, proto};
+use super::{Event, EventArray, EventContainer, EventStatus, proto};
 
 /// Per-level prost recursion frame cost of an [`Value::Object`].
 ///
@@ -366,24 +366,27 @@ impl Bufferable for EventArray {
     }
 
     fn split_to_fit(self, max_size: usize) -> Vec<Self> {
-        // `size_of` leaves out the metadata value, and the encoding writes that value twice, in the
-        // deprecated `metadata` field and in `metadata_full`. Metrics also write single-valued
-        // tags twice, so they count double.
+        // Most arrays are far below the limit, and the estimate rules them out cheaply. Above it,
+        // the exact encoded size of each event decides, at the cost of encoding it once more.
+        if self.len() <= 1 || estimated_encoded_size(&self) <= max_size / 2 {
+            return vec![self];
+        }
+
         match self {
             EventArray::Logs(logs) => split_events_to_fit(logs, max_size, |log| {
-                log.size_of() + 2 * log.metadata().value().size_of()
+                proto::Log::from(log.clone()).encoded_len()
             })
             .into_iter()
             .map(EventArray::Logs)
             .collect(),
             EventArray::Metrics(metrics) => split_events_to_fit(metrics, max_size, |metric| {
-                2 * (metric.size_of() + metric.metadata().value().size_of())
+                proto::Metric::from(metric.clone()).encoded_len()
             })
             .into_iter()
             .map(EventArray::Metrics)
             .collect(),
             EventArray::Traces(traces) => split_events_to_fit(traces, max_size, |trace| {
-                trace.size_of() + 2 * trace.metadata().value().size_of()
+                proto::Trace::from(trace.clone()).encoded_len()
             })
             .into_iter()
             .map(EventArray::Traces)
@@ -392,27 +395,58 @@ impl Bufferable for EventArray {
     }
 }
 
-/// Groups `events` into consecutive parts whose total `size` is at most `max_size`. An event
-/// larger than `max_size` gets a part of its own.
+/// Cheap estimate of the encoded size of `array`. It is meant to stay above it, and `split_to_fit`
+/// only relies on it being at least half of it.
+///
+/// `size_of` leaves out the metadata value, and the encoding writes that value twice, in the
+/// deprecated `metadata` field and in `metadata_full`. Metrics also write single-valued tags twice,
+/// so they count double.
+pub(crate) fn estimated_encoded_size(array: &EventArray) -> usize {
+    match array {
+        EventArray::Logs(logs) => logs
+            .iter()
+            .map(|log| log.size_of() + 2 * log.metadata().value().size_of())
+            .sum(),
+        EventArray::Metrics(metrics) => metrics
+            .iter()
+            .map(|metric| 2 * (metric.size_of() + metric.metadata().value().size_of()))
+            .sum(),
+        EventArray::Traces(traces) => traces
+            .iter()
+            .map(|trace| trace.size_of() + 2 * trace.metadata().value().size_of())
+            .sum(),
+    }
+}
+
+/// Groups `events` into consecutive parts that each encode, as an array, to at most `max_size`
+/// bytes, given the encoded length of each event. An event too large on its own gets a part of its
+/// own.
 fn split_events_to_fit<E>(
     events: Vec<E>,
     max_size: usize,
-    size: impl Fn(&E) -> usize,
+    encoded_len: impl Fn(&E) -> usize,
 ) -> Vec<Vec<E>> {
-    if events.len() <= 1 || events.iter().map(&size).sum::<usize>() <= max_size {
+    // Each event is an entry of a repeated field, and the events together are an entry of the
+    // array's oneof field. Both field numbers are below 16, so their keys take one byte.
+    let entry_len = |len: usize| 1 + prost::length_delimiter_len(len) + len;
+
+    let entry_lens: Vec<usize> = events
+        .iter()
+        .map(|event| entry_len(encoded_len(event)))
+        .collect();
+    if entry_len(entry_lens.iter().sum()) <= max_size {
         return vec![events];
     }
 
     let mut parts = Vec::new();
     let mut part = Vec::new();
-    let mut part_size = 0;
-    for event in events {
-        let event_size = size(&event);
-        if !part.is_empty() && part_size + event_size > max_size {
+    let mut part_len = 0;
+    for (event, event_len) in events.into_iter().zip(entry_lens) {
+        if !part.is_empty() && entry_len(part_len + event_len) > max_size {
             parts.push(mem::take(&mut part));
-            part_size = 0;
+            part_len = 0;
         }
-        part_size += event_size;
+        part_len += event_len;
         part.push(event);
     }
     parts.push(part);
