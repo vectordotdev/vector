@@ -1,6 +1,7 @@
 use std::{collections::HashMap, convert::TryFrom};
 
 use futures::{FutureExt, TryFutureExt};
+use tokio::sync::Semaphore;
 use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
 use vector_lib::{
     configurable::configurable_component,
@@ -803,6 +804,7 @@ impl SinkConfig for ElasticsearchConfig {
 #[derive(Clone, Debug)]
 pub struct ValidatedElasticsearch {
     request_limits: TowerRequestSettings,
+    pending_batch_limit: Option<usize>,
     health_config: HealthConfig,
     batch_settings: BatcherSettings,
 }
@@ -833,11 +835,12 @@ impl ElasticsearchConfig {
         // Mirror the pure endpoint-required/exclusive checks from
         // `ElasticsearchCommon::parse_many` so configs that deterministically
         // fail at build time are rejected here instead.
-        match (&self.endpoint, self.endpoints.is_empty()) {
+        let endpoint_count = match (&self.endpoint, self.endpoints.is_empty()) {
             (Some(_), false) => return Err(ParseError::EndpointsExclusive.into()),
             (None, true) => return Err(ParseError::EndpointRequired.into()),
-            _ => {}
-        }
+            (Some(_), true) => 1,
+            (None, false) => self.endpoints.len(),
+        };
 
         // `HttpEndpoint` validates the scheme (http/https, defaulting a
         // missing scheme to https) and rejects host-less endpoints at load
@@ -902,10 +905,26 @@ impl ElasticsearchConfig {
         }
 
         let request_limits = self.request.tower.into_settings();
+        let pending_batch_limit = request_limits
+            .concurrency
+            .map(|per_endpoint| {
+                per_endpoint
+                    .checked_mul(endpoint_count)
+                    .filter(|&limit| (1..=Semaphore::MAX_PERMITS).contains(&limit))
+                    .ok_or_else(|| {
+                        format!(
+                            "request.concurrency ({per_endpoint}) times the number of endpoints \
+                             ({endpoint_count}) must be between 1 and {}",
+                            Semaphore::MAX_PERMITS
+                        )
+                    })
+            })
+            .transpose()?;
         let health_config = self.endpoint_health.clone().unwrap_or_default();
 
         Ok(ValidatedElasticsearch {
             request_limits,
+            pending_batch_limit,
             health_config,
             batch_settings,
         })
@@ -941,7 +960,6 @@ impl ElasticsearchConfig {
             })
             .collect::<Vec<_>>();
 
-        let concurrency_limit = validated.request_limits.concurrency;
         let service = validated.request_limits.clone().distributed_service(
             &ElasticsearchRetryLogic {
                 retry_partial: self.request_retry_partial,
@@ -952,9 +970,10 @@ impl ElasticsearchConfig {
             1,
         );
 
-        // Hold fixed-concurrency permits while requests are waiting to retry.
+        // Each endpoint limits active attempts. Hold one sink-wide permit per batch
+        // outside the retry service so backoff counts against the same capacity.
         let service = ServiceBuilder::new()
-            .option_layer(concurrency_limit.map(ConcurrencyLimitLayer::new))
+            .option_layer(validated.pending_batch_limit.map(ConcurrencyLimitLayer::new))
             .service(service);
 
         let sink = ElasticsearchSink::new(&common, self, service, validated.batch_settings);
@@ -1025,6 +1044,47 @@ mod tests {
         )
         .unwrap();
         config.validate().expect("endpoints should validate");
+    }
+
+    #[test]
+    fn validate_pending_batch_limit() {
+        use crate::sinks::util::Concurrency;
+
+        let mut config: ElasticsearchConfig = serde_yaml::from_str(
+            r"
+            endpoints: [http://localhost:9200, http://localhost:9201]
+            request:
+              concurrency: none
+            ",
+        )
+        .unwrap();
+        let validated = config.validate().unwrap();
+        assert_eq!(validated.request_limits.concurrency, Some(1));
+        assert_eq!(validated.pending_batch_limit, Some(2));
+
+        config.request.tower.concurrency = Concurrency::Fixed(2);
+        let validated = config.validate().unwrap();
+        assert_eq!(validated.request_limits.concurrency, Some(2));
+        assert_eq!(validated.pending_batch_limit, Some(4));
+
+        for limit in [Semaphore::MAX_PERMITS / 2 + 1, usize::MAX] {
+            config.request.tower.concurrency = Concurrency::Fixed(limit);
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("request.concurrency"));
+        }
+    }
+
+    #[test]
+    fn validate_pending_batch_limit_for_deprecated_endpoint() {
+        let config: ElasticsearchConfig = serde_yaml::from_str(&format!(
+            "endpoint: http://localhost:9200\nrequest:\n  concurrency: {}",
+            Semaphore::MAX_PERMITS
+        ))
+        .unwrap();
+        assert_eq!(
+            config.validate().unwrap().pending_batch_limit,
+            Some(Semaphore::MAX_PERMITS)
+        );
     }
 
     #[test]
@@ -1575,6 +1635,7 @@ mod tests {
         let validated = config.validate().expect("validation should succeed");
         // Default request limits and health settings are resolved during validation.
         assert_eq!(validated.request_limits.concurrency, None);
+        assert_eq!(validated.pending_batch_limit, None);
         assert!(validated.request_limits.timeout.as_secs() > 0);
         assert!(validated.health_config.retry_initial_backoff_secs > 0);
     }

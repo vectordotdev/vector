@@ -49,7 +49,9 @@ fn parse_unconfined(input: &str) -> UnconfinedTemplate {
     UnconfinedTemplate::try_from(input).unwrap()
 }
 
+const ENDPOINT_COUNT: usize = 2;
 type RetryReply = oneshot::Sender<Result<Response<Full<Bytes>>, io::Error>>;
+type BulkRequest = (usize, Bytes, RetryReply);
 
 fn retry_bulk_message(body: &[u8]) -> String {
     let mut lines = std::str::from_utf8(body).unwrap().lines();
@@ -62,52 +64,48 @@ fn retry_bulk_message(body: &[u8]) -> String {
     document["message"].as_str().unwrap().to_owned()
 }
 
+// Hold all replies until both endpoints are at capacity. A sink-wide limit
+// of just `per_endpoint` would stall here even with two healthy endpoints.
+async fn receive_bulk_round(
+    requests: &mut mpsc::UnboundedReceiver<BulkRequest>,
+    per_endpoint: usize,
+) -> BTreeMap<String, (Bytes, RetryReply)> {
+    let mut in_flight = [0; ENDPOINT_COUNT];
+    let mut round = BTreeMap::new();
+    for _ in 0..per_endpoint * ENDPOINT_COUNT {
+        let (endpoint, body, reply) = requests.recv().await.unwrap();
+        in_flight[endpoint] += 1;
+        let message = retry_bulk_message(&body);
+        assert!(
+            round.insert(message, (body, reply)).is_none(),
+            "concurrent duplicate batch"
+        );
+    }
+    assert_eq!(in_flight, [per_endpoint; ENDPOINT_COUNT]);
+    round
+}
+
 async fn assert_retry_backpressure(
-    requests: &mut mpsc::UnboundedReceiver<(Bytes, RetryReply)>,
-    concurrency: usize,
+    requests: &mut mpsc::UnboundedReceiver<BulkRequest>,
+    per_endpoint: usize,
     expected: &BTreeSet<String>,
     acknowledgements: &mut BTreeMap<String, BatchStatusReceiver>,
 ) {
-    let mut pending = BTreeSet::new();
-    let mut original_bodies = BTreeMap::new();
+    let mut round = receive_bulk_round(requests, per_endpoint).await;
+    let original_bodies = round
+        .iter()
+        .map(|(message, (body, _))| (message.clone(), body.clone()))
+        .collect::<BTreeMap<_, _>>();
     let mut stalled = Vec::new();
 
-    // Withhold responses until every permitted request has arrived. A retry
-    // must retain its original event instead of admitting a new pending batch.
     for failure in 0..4 {
-        let mut replies = Vec::new();
-        let mut round = BTreeSet::new();
-        for _ in 0..concurrency {
-            let (body, reply) = requests.recv().await.unwrap();
-            let message = retry_bulk_message(&body);
-            assert!(expected.contains(&message));
-            assert!(round.insert(message.clone()), "concurrent duplicate retry");
-            if failure == 0 {
-                pending.insert(message.clone());
-                original_bodies.insert(message, body);
-            } else {
-                assert!(
-                    pending.contains(&message),
-                    "fixed concurrency {concurrency} admitted a new event \
-                     while the original requests were still awaiting retries"
-                );
-                assert_eq!(original_bodies[&message], body);
-            }
-            replies.push(reply);
-        }
-        assert_eq!(round, pending);
         for receiver in acknowledgements.values_mut() {
             assert_eq!(
                 receiver.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
             );
         }
-        if failure == 3 {
-            // Keep the response channels open until the client times out.
-            stalled.extend(replies);
-            continue;
-        }
-        for reply in replies {
+        for (_, reply) in round.into_values() {
             let response = match failure {
                 0 => Ok(Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -117,37 +115,50 @@ async fn assert_retry_backpressure(
                     .status(StatusCode::TOO_MANY_REQUESTS)
                     .body(Full::default())
                     .unwrap()),
-                _ => Err(io::Error::new(
+                2 => Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "synthetic downstream transport failure",
                 )),
+                _ => {
+                    // Keep the response channels open until the client times out.
+                    stalled.push(reply);
+                    continue;
+                }
             };
             reply.send(response).unwrap();
         }
+
+        // Backoff frees endpoint slots, but no new batch may replace an
+        // unfinished one, even if its retry goes to a different endpoint.
+        round = receive_bulk_round(requests, per_endpoint).await;
+        for (message, (body, _)) in &round {
+            assert_eq!(
+                original_bodies.get(message),
+                Some(body),
+                "expected only the original batches while retrying"
+            );
+        }
     }
 
-    // Recover without rebuilding the sink, checking event identities and acks.
+    // Finish the retries, then fill both healthy endpoints with fresh batches.
     let mut delivered = BTreeSet::new();
-    for _ in 0..expected.len() {
-        let (body, reply) = requests.recv().await.unwrap();
-        let message = retry_bulk_message(&body);
-        assert!(expected.contains(&message));
-        assert!(
-            delivered.insert(message.clone()),
-            "duplicate event delivery"
-        );
-        if pending.remove(&message) {
-            assert_eq!(original_bodies[&message], body);
+    loop {
+        for (message, (_, reply)) in round {
+            assert_eq!(
+                acknowledgements.get_mut(&message).unwrap().try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+            assert!(delivered.insert(message), "duplicate event delivery");
+            reply
+                .send(Ok(Response::new(Full::new(Bytes::from_static(
+                    br#"{"errors":false}"#,
+                )))))
+                .unwrap();
         }
-        assert_eq!(
-            acknowledgements.get_mut(&message).unwrap().try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        );
-        reply
-            .send(Ok(Response::new(Full::new(Bytes::from_static(
-                br#"{"errors":false}"#,
-            )))))
-            .unwrap();
+        if delivered.len() == expected.len() {
+            break;
+        }
+        round = receive_bulk_round(requests, per_endpoint).await;
     }
     for reply in stalled {
         // The client may have already discarded the timed-out connection.
@@ -156,7 +167,6 @@ async fn assert_retry_backpressure(
             "discarding timed-out synthetic request",
         ))));
     }
-    assert!(pending.is_empty());
     assert_eq!(&delivered, expected);
 }
 
@@ -164,10 +174,10 @@ async fn assert_retry_backpressure(
 async fn fixed_concurrency_bounds_pending_retries_across_endpoints() {
     for concurrency in [1, 2] {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let (requests_tx, mut requests) = mpsc::unbounded_channel::<(Bytes, RetryReply)>();
+            let (requests_tx, mut requests) = mpsc::unbounded_channel::<BulkRequest>();
             let mut servers = JoinSet::new();
             let mut endpoints = Vec::new();
-            for _ in 0..2 {
+            for endpoint in 0..ENDPOINT_COUNT {
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
                 endpoints.push(format!("http://{}", listener.local_addr().unwrap()));
                 let requests_tx = requests_tx.clone();
@@ -177,7 +187,7 @@ async fn fixed_concurrency_bounds_pending_retries_across_endpoints() {
                         assert_eq!(request.uri().path(), "/_bulk");
                         let body = request.into_body().collect().await.unwrap().to_bytes();
                         let (reply, response) = oneshot::channel();
-                        requests_tx.send((body, reply)).unwrap();
+                        requests_tx.send((endpoint, body, reply)).unwrap();
                         response.await.unwrap()
                     }
                 });
@@ -219,7 +229,7 @@ async fn fixed_concurrency_bounds_pending_retries_across_endpoints() {
             .unwrap();
             let (sink, _healthcheck) = config.build(SinkContext::default()).await.unwrap();
 
-            let expected = (0..8)
+            let expected = (0..2 * ENDPOINT_COUNT * concurrency)
                 .map(|id| format!("retry-backpressure-{id}"))
                 .collect::<BTreeSet<_>>();
             let mut acknowledgements = BTreeMap::new();
