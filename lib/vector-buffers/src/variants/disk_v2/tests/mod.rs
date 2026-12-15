@@ -369,6 +369,35 @@ where
         .expect("should not fail to create buffer")
 }
 
+/// Creates a disk v2 buffer with the specified maximum record and data file sizes, and the smallest
+/// buffer size they allow: two data files.
+pub(crate) async fn create_buffer_v2_with_two_data_files<P, R>(
+    data_dir: P,
+    max_record_size: usize,
+    max_data_file_size: u64,
+) -> (
+    BufferWriter<R, FilesystemUnderTest>,
+    BufferReader<R, FilesystemUnderTest>,
+    Arc<Ledger<FilesystemUnderTest>>,
+)
+where
+    P: AsRef<Path>,
+    R: Bufferable,
+{
+    let ledger_len: u64 = LEDGER_LEN.try_into().unwrap();
+    let config = DiskBufferConfigBuilder::from_path(data_dir)
+        .max_record_size(max_record_size)
+        .max_data_file_size(max_data_file_size)
+        .max_buffer_size(2 * max_data_file_size + ledger_len)
+        .build()
+        .expect("creating buffer should not fail");
+    let usage_handle = BufferUsageHandle::noop();
+
+    Buffer::from_config_inner(config, usage_handle)
+        .await
+        .expect("should not fail to create buffer")
+}
+
 /// Creates a disk v2 buffer with the specified write buffer size.
 pub(crate) async fn create_buffer_v2_with_write_buffer_size<P, R>(
     data_dir: P,

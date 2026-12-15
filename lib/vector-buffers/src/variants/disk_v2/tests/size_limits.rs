@@ -6,7 +6,8 @@ use tracing::Instrument;
 
 use super::{
     create_buffer_v2_with_data_file_count_limit, create_buffer_v2_with_max_data_file_size,
-    create_buffer_v2_with_max_record_size_and_usage, read_next, read_next_some,
+    create_buffer_v2_with_max_record_size_and_usage, create_buffer_v2_with_two_data_files,
+    read_next, read_next_some,
 };
 use vector_common::finalization::{AddBatchNotifier, BatchNotifier, BatchStatus};
 
@@ -174,6 +175,39 @@ async fn sender_errors_parts_left_after_a_failed_part() {
                 .await
                 .expect_err("send should fail on the closed overflow stage");
 
+            tokio::task::yield_now().await;
+            assert_eq!(batch_rx.try_recv(), Ok(BatchStatus::Errored));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sender_errors_part_cancelled_while_waiting_for_space() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            // The buffer takes two parts, so the third and last one waits for space.
+            let max_record_size = 1024;
+            let (writer, _reader, ledger) =
+                create_buffer_v2_with_two_data_files(data_dir, max_record_size, 2048).await;
+            let writer = SenderAdapter::from(writer);
+            // Each event encodes to one byte, after the event count.
+            let part_events = writer.max_item_size().unwrap() - 4;
+            let mut sender = BufferSender::new(writer, WhenFull::Block);
+
+            let (batch, mut batch_rx) = BatchNotifier::new_with_receiver();
+            let mut record = MultiEventRecord::new((3 * part_events).try_into().unwrap());
+            record.add_batch_notifier(batch);
+            timeout(Duration::from_millis(500), sender.send(record, None))
+                .await
+                .expect_err("send should wait for space");
+
+            sender.flush().await.expect("flush should not fail");
+            assert_buffer_records!(ledger, 2 * part_events);
             tokio::task::yield_now().await;
             assert_eq!(batch_rx.try_recv(), Ok(BatchStatus::Errored));
         }

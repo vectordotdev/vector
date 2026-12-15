@@ -4,7 +4,7 @@ use async_recursion::async_recursion;
 use tokio::sync::Mutex;
 use tracing::Span;
 use vector_common::{
-    finalization::EventStatus,
+    finalization::{EventFinalizers, EventStatus},
     internal_event::{InternalEventHandle, Registered, register},
 };
 
@@ -194,15 +194,46 @@ where
     }
 }
 
-/// Parts of a split item still to send.
+/// Parts of a split item not sent yet.
 ///
-/// If sending stops early, on an error or because the send is cancelled, the parts left are
-/// marked as errored: dropping them as they are would report their events as delivered.
-struct UnsentParts<T: Bufferable>(std::vec::IntoIter<T>);
+/// If sending stops early, on an error or because the send is cancelled, the part being sent and
+/// the parts left are marked as errored: dropping them as they are would report their events as
+/// delivered. A part cancelled after the buffer wrote it is marked too, so its source may send it
+/// again.
+struct UnsentParts<T: Bufferable> {
+    parts: std::vec::IntoIter<T>,
+    /// Shares the finalizers of the part being sent, which the send owns.
+    sending: Option<EventFinalizers>,
+}
+
+impl<T: Bufferable> UnsentParts<T> {
+    fn new(parts: Vec<T>) -> Self {
+        Self {
+            parts: parts.into_iter(),
+            sending: None,
+        }
+    }
+
+    fn start_next(&mut self) -> Option<T> {
+        let mut part = self.parts.next()?;
+        // Going through the groups keeps each finalizer on its own event.
+        let finalizers = part.take_finalizer_groups();
+        self.sending = Some(finalizers.clone().flatten());
+        part.merge_finalizer_groups(finalizers);
+        Some(part)
+    }
+
+    fn sent(&mut self) {
+        self.sending = None;
+    }
+}
 
 impl<T: Bufferable> Drop for UnsentParts<T> {
     fn drop(&mut self) {
-        for mut part in self.0.by_ref() {
+        if let Some(finalizers) = self.sending.take() {
+            finalizers.update_status(EventStatus::Errored);
+        }
+        for mut part in self.parts.by_ref() {
             part.take_finalizers().update_status(EventStatus::Errored);
         }
     }
@@ -363,9 +394,16 @@ impl<T: Bufferable> BufferSender<T> {
         }
 
         if let Some(max_item_size) = self.base.max_item_size() {
-            let mut parts = UnsentParts(item.split_to_fit(max_item_size).into_iter());
-            for part in parts.0.by_ref() {
-                self.send_item(part, send_reference).await?;
+            let mut parts = item.split_to_fit(max_item_size);
+            if parts.len() > 1 {
+                let mut parts = UnsentParts::new(parts);
+                while let Some(part) = parts.start_next() {
+                    self.send_item(part, send_reference).await?;
+                    parts.sent();
+                }
+            } else if let Some(item) = parts.pop() {
+                // Guarding an item that is not split would walk its finalizers on every send.
+                self.send_item(item, send_reference).await?;
             }
         } else {
             self.send_item(item, send_reference).await?;
