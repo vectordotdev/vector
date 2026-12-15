@@ -293,6 +293,7 @@ where
                 .batches
                 .remove(&item_key)
                 .expect("batch should exist if it is set to expire");
+            this.flushed.emit(BatchFlushReason::Timeout);
             return Poll::Ready(Some(Ok((item_key, batch.take_batch()))));
         }
         loop {

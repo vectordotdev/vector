@@ -67,6 +67,7 @@ where
             // An overflowing item can fill the new batch before the previous batch is returned.
             if this.state.is_batch_full() {
                 this.timer.set(Maybe::None);
+                this.flushed.emit(BatchFlushReason::Size);
                 return Poll::Ready(Some(this.state.take_batch()));
             }
             match this.stream.poll_next(cx) {
