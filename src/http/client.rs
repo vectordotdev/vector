@@ -5,6 +5,7 @@ use http::{
     HeaderValue, Request, Response,
     header::{ACCEPT_ENCODING, USER_AGENT},
 };
+use http_body::Body;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use tracing::Instrument;
@@ -104,12 +105,16 @@ impl HttpClient {
 
             emit(AboutToSendHttpRequest { request: &request });
 
-            let protocol = request.uri().scheme_str().unwrap_or("http").to_owned();
-            let bytes_sent = register(SinkNetworkBytesSent {
-                protocol: protocol.into(),
-            });
-            let request = request
-                .map(|body| super::network::NetworkBody::new(body, bytes_sent).boxed_unsync());
+            let request = if request.body().is_end_stream() {
+                request
+            } else {
+                let protocol = request.uri().scheme_str().unwrap_or("http").to_owned();
+                let bytes_sent = register(SinkNetworkBytesSent {
+                    protocol: protocol.into(),
+                });
+                request
+                    .map(|body| super::network::NetworkBody::new(body, bytes_sent).boxed_unsync())
+            };
 
             let before = std::time::Instant::now();
             let response = self.client.send(request).await;
@@ -172,7 +177,7 @@ mod tests {
         header::{ACCEPT_ENCODING, USER_AGENT},
     };
     use tracing::Instrument;
-    use vector_http::full_body;
+    use vector_http::{empty_body, full_body};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
@@ -180,6 +185,41 @@ mod tests {
 
     use super::{HttpClient, default_request_headers};
     use crate::{config::ProxyConfig, test_util::metrics::counter_value_with_tags};
+
+    #[tokio::test]
+    async fn bodyless_provider_get_does_not_register_network_bytes() {
+        crate::test_util::trace_init();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/vector.yaml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("sources: {}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = HttpClient::new(None.into(), &ProxyConfig::default()).unwrap();
+        // The HTTP provider fetches its configuration outside a component span.
+        let request = Request::get(format!("{}/vector.yaml", server.uri()))
+            .body(empty_body())
+            .unwrap();
+        let response = client.send(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+
+        let metrics = vector_lib::metrics::Controller::get()
+            .unwrap()
+            .capture_metrics();
+        assert!(
+            !metrics.iter().any(|metric| {
+                metric.name() == "component_sent_network_bytes_total"
+                    && metric
+                        .tags()
+                        .is_some_and(|tags| tags.get("protocol") == Some("http"))
+                    && metric
+                        .tags()
+                        .is_none_or(|tags| tags.get("component_id").is_none())
+            }),
+            "a bodyless provider GET must not register an unattributed counter, even at zero",
+        );
+    }
 
     #[tokio::test]
     async fn network_bytes_count_compressed_http_attempts_despite_error_status() {
