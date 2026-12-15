@@ -14,7 +14,7 @@ use tokio::{
 };
 use tracing::Instrument;
 use vector_lib::{
-    buffers::{BufferConfig, topology::channel::BufferSender},
+    buffers::{BufferConfig, topology::channel::BufferSender, wait_for_disk_buffer_lock_release},
     extra_context::ExtraContext,
     gauge,
     internal_event::GaugeName,
@@ -84,6 +84,31 @@ pub struct RunningTopology {
     pending_reload: Option<HashSet<ComponentKey>>,
     sink_confinement_gauges: HashMap<ComponentKey, Gauge>,
     orphaned_disk_buffer_scanner: OrphanedDiskBufferScanner,
+}
+
+/// How long each wait for disk buffer locks can delay a reload.
+const DISK_BUFFER_LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Waits briefly for the lock of each disk buffer of the given sinks.
+///
+/// A closed buffer's background tasks can still hold its lock for a moment.
+async fn wait_for_disk_buffer_locks<'a>(
+    config: &Config,
+    sinks: impl Iterator<Item = &'a ComponentKey>,
+) {
+    let dirs = sinks
+        .flat_map(|key| disk_buffer_directories(config, key))
+        .collect::<HashSet<_>>();
+    // The waits run together, so this call waits at most one timeout in total.
+    future::join_all(dirs.into_iter().map(|dir| async move {
+        if !wait_for_disk_buffer_lock_release(&dir, DISK_BUFFER_LOCK_RELEASE_TIMEOUT).await {
+            warn!(
+                message = "Timed out waiting for a disk buffer's lock to be released.",
+                buffer_dir = %dir.display(),
+            );
+        }
+    }))
+    .await;
 }
 
 impl RunningTopology {
@@ -334,7 +359,15 @@ impl RunningTopology {
         // We also shutdown any component that is simply being removed entirely.
         let components_to_reload = self.pending_reload.take().unwrap_or_default();
         let diff = ConfigDiff::new(&self.config, &new_config, components_to_reload);
+        // Wait for added sinks' buffers before shutdown_diff pauses any inputs.
+        let added = diff.sinks.to_add.iter();
+        let added = added.chain(&diff.enrichment_tables.sinks.to_add);
+        wait_for_disk_buffer_locks(&new_config, added).await;
         let buffers = self.shutdown_diff(&diff, &new_config).await;
+        let changed = diff.sinks.to_change.iter();
+        let changed = changed.chain(&diff.enrichment_tables.sinks.to_change);
+        let not_reused = changed.filter(|key| !buffers.contains_key(*key));
+        wait_for_disk_buffer_locks(&new_config, not_reused).await;
 
         // Try to build all of the new components coming from the new configuration.  If we can
         // successfully build them, we'll attempt to connect them up to the topology and spawn their
@@ -373,6 +406,10 @@ impl RunningTopology {
         warn!("Failed to completely load new configuration. Restoring old configuration.");
 
         let diff = diff.flip();
+        let rebuilt = diff.sinks.changed_and_added();
+        let rebuilt = rebuilt.chain(diff.enrichment_tables.sinks.changed_and_added());
+        let not_reused = rebuilt.filter(|key| !buffers.contains_key(*key));
+        wait_for_disk_buffer_locks(&self.config, not_reused).await;
         if let Some(mut new_pieces) = TopologyPiecesBuilder::new(&self.config, &diff)
             .with_buffers(buffers)
             .with_extra_context(extra_context.clone())
@@ -1590,17 +1627,26 @@ fn enrichment_table_sink_buffer(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, io, time::Duration};
+    use std::{collections::HashSet, io, num::NonZeroU64, time::Duration};
 
+    use futures::StreamExt;
     use tokio::sync::{mpsc, oneshot};
     use tokio_test::{assert_pending, task::spawn};
-    use vector_lib::{config::ComponentKey, extra_context::ExtraContext};
+    use vector_lib::{
+        buffers::{BufferConfig, BufferType, WhenFull},
+        config::ComponentKey,
+        event::{Event, EventArray, LogEvent},
+        extra_context::ExtraContext,
+    };
 
-    use super::RunningTopology;
+    use super::{ReloadError, RunningTopology};
     use crate::{
-        config::Config,
+        config::{Config, SinkOuter},
         test_util::{
-            mock::{basic_sink, basic_source, basic_transform},
+            mock::{
+                basic_sink, basic_sink_failing_healthcheck, basic_sink_with_data, basic_source,
+                basic_transform,
+            },
             start_topology, trace_init,
         },
         topology::task::{TaskError, TaskOutput},
@@ -1637,6 +1683,124 @@ mod tests {
         assert_pending!(shutdown.poll());
         release.send(()).unwrap();
         assert!(!shutdown.await);
+    }
+
+    fn blocking_disk_buffer() -> BufferConfig {
+        BufferConfig::Single(BufferType::DiskV2 {
+            max_size: NonZeroU64::new(268_435_488).unwrap(),
+            when_full: WhenFull::Block,
+        })
+    }
+
+    #[tokio::test]
+    async fn reload_waits_for_added_disk_buffer_lock_before_pausing_inputs() {
+        trace_init();
+        let data_dir = tempfile::tempdir().unwrap();
+        let buffer = blocking_disk_buffer();
+        let (mut source_tx, source) = basic_source();
+        let (mut other_rx, other) = basic_sink(1);
+        let (_changed_rx, changed) = basic_sink_with_data(1, "old");
+        let mut old_config = Config::builder();
+        old_config.set_data_dir(data_dir.path());
+        old_config.add_source("in", source);
+        old_config.add_sink("other", &["in"], other);
+        old_config.add_sink("changed", &["in"], changed);
+        let new_config = {
+            let mut config = Config::builder();
+            config.set_data_dir(data_dir.path());
+            config.add_source("in", basic_source().1);
+            config.add_sink("other", &["in"], basic_sink(1).1);
+            config.add_sink("changed", &["in"], basic_sink_with_data(1, "new").1);
+            let mut out = SinkOuter::new(vec![String::from("in")], basic_sink(1).1);
+            out.buffer = buffer.clone();
+            config.add_sink_outer("out", out);
+            config.build().unwrap()
+        };
+        // Stands in for a background task that still holds a closed buffer's lock.
+        let held = buffer
+            .build::<EventArray>(
+                Some(data_dir.path().to_path_buf()),
+                String::from("out"),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap();
+        let (mut topology, _) = start_topology(old_config.build().unwrap(), false).await;
+
+        let mut reload =
+            spawn(topology.reload_config_and_respawn(new_config, ExtraContext::default()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut reload)
+                .await
+                .is_err()
+        );
+        // The changed sink's input is not paused yet, so the unchanged sink keeps receiving.
+        source_tx
+            .send_event(Event::Log(LogEvent::from("during the wait")))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), other_rx.next())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), reload)
+            .await
+            .unwrap()
+            .unwrap();
+        topology.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_waits_for_removed_disk_buffer_lock_before_restoring_sink() {
+        trace_init();
+        let data_dir = tempfile::tempdir().unwrap();
+        let (mut source_tx, source) = basic_source();
+        let (mut out_rx, out) = basic_sink(1);
+        let mut out = SinkOuter::new(vec![String::from("in")], out);
+        out.buffer = blocking_disk_buffer();
+        let mut old_config = Config::builder();
+        old_config.set_data_dir(data_dir.path());
+        old_config.add_source("in", source);
+        old_config.add_sink_outer("out", out);
+        let (mut topology, _) = start_topology(old_config.build().unwrap(), false).await;
+
+        // Keep the old buffer's writer alive after its input is disconnected.
+        let held = topology.inputs[&ComponentKey::from("out")].clone();
+        let mut new_config = Config::builder();
+        new_config.set_data_dir(data_dir.path());
+        new_config.add_source("in", basic_source().1);
+        new_config.add_sink("unhealthy", &["in"], basic_sink_failing_healthcheck(1).1);
+        let mut new_config = new_config.build().unwrap();
+        new_config.healthchecks.require_healthy = true;
+        let mut reload =
+            spawn(topology.reload_config_and_respawn(new_config, ExtraContext::default()));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut reload)
+                .await
+                .is_err(),
+            "rollback must not try to reopen the locked buffer"
+        );
+        drop(held);
+        let result = tokio::time::timeout(Duration::from_secs(1), reload)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(ReloadError::TopologyBuildFailed)));
+
+        source_tx
+            .send_event(Event::Log(LogEvent::from("after rollback")))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), out_rx.next())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        topology.stop().await;
     }
 
     #[tokio::test]
