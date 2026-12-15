@@ -10,29 +10,12 @@ tags: ["level up", "guides", "guide", "kubernetes", "load balancing", "nginx"]
 ---
 
 {{< requirement >}}
-This guide assumes you understand Vector sources, transforms, and sinks, and
-are comfortable with Kubernetes Deployments, Services, CPU requests and
-limits, and Helm releases. You do not need prior experience configuring an HPA.
-
-If you are new to Vector or Kubernetes, start with the
+If you're new to Vector or Kubernetes, start with the
 [Vector quickstart](/docs/setup/quickstart/) and the
 [Kubernetes installation guide](/docs/setup/installation/platforms/kubernetes/).
-This guide builds on a working deployment rather than teaching those basics.
-{{< /requirement >}}
-
-This guide shows how to scale a CPU-bound Vector deployment on Kubernetes
-beyond one pod. By the end, you should be able to:
-
-1. **Measure a single pod's CPU-bound capacity** and use that baseline to
-   estimate replica requirements ([Manual scaling](#metric-gathering-and-manual-scaling)).
-2. **Load balance HTTP requests to new replicas**, then verify that manual
-   scaling improves throughput ([Manual scaling](#metric-gathering-and-manual-scaling)).
-3. **Replace a fixed replica count with CPU-based autoscaling** using the
-   Kubernetes [Horizontal Pod Autoscaler (HPA)](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/),
-   which settles at a stable count with CPU headroom and no over-provisioning
-   ([Automatic scaling with HPA](#automatic-scaling-with-hpa)).
-4. **Recognize when autoscaling cannot protect against event loss** and choose
-   how to handle load while pods start ([Handling sudden bursts](#handling-sudden-bursts)).
+Before continuing, you should be familiar with Vector sources, transforms, and
+sinks, as well as Kubernetes Deployments, Services, CPU requests and limits, and
+Helm releases. You don't need prior experience configuring an HPA.
 
 If you already operate autoscaled Vector deployments, you can skip the basic
 setup and scaling sections. The sections on
@@ -40,6 +23,14 @@ setup and scaling sections. The sections on
 [HPA rounding and stabilization](#deep-dive-why-the-hpa-can-stabilize-at-six-pods)
 are useful when diagnosing slow scale-up or an unexpected steady-state replica
 count.
+{{< /requirement >}}
+
+If a Vector pod can't keep up with incoming traffic, adding replicas can help,
+but only if those replicas receive a share of the traffic. We'll measure a
+CPU-bound pipeline, distribute HTTP requests across pods, and use the Kubernetes
+[Horizontal Pod Autoscaler (HPA)](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
+to adjust the replica count. We'll also look at what can happen to requests
+while new pods start.
 
 All steps in this guide are reproducible. See [Replicating the experiments](#replicating-the-experiments)
 for the manifests and Helm values used.
