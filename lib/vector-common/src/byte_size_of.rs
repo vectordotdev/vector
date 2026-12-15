@@ -7,7 +7,10 @@ use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use serde_json::{Value as JsonValue, value::RawValue};
 use smallvec::SmallVec;
-use vrl::value::{KeyString, ObjectMap, Value};
+use vrl::{
+    path::{OwnedSegment, OwnedTargetPath, OwnedValuePath},
+    value::{KeyString, ObjectMap, Value},
+};
 
 pub trait ByteSizeOf {
     /// Returns the in-memory size of this type
@@ -197,6 +200,27 @@ impl ByteSizeOf for Value {
     }
 }
 
+impl ByteSizeOf for OwnedSegment {
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Field(field) => field.allocated_bytes(),
+            Self::Index(_) => 0,
+        }
+    }
+}
+
+impl ByteSizeOf for OwnedValuePath {
+    fn allocated_bytes(&self) -> usize {
+        self.segments.allocated_bytes()
+    }
+}
+
+impl ByteSizeOf for OwnedTargetPath {
+    fn allocated_bytes(&self) -> usize {
+        self.path.allocated_bytes()
+    }
+}
+
 impl ByteSizeOf for DateTime<Utc> {
     fn allocated_bytes(&self) -> usize {
         0
@@ -232,5 +256,18 @@ mod tests {
         let value = Value::from("café");
         assert_eq!(value.allocated_bytes(), 5);
         assert_eq!(value.size_of(), Value::Bytes("café".into()).size_of());
+    }
+
+    #[test]
+    fn owned_target_paths_count_their_segments() {
+        let path = vrl::owned_event_path!("ab", 0, "c");
+        assert_eq!(
+            path.allocated_bytes(),
+            3 * mem::size_of::<OwnedSegment>() + "ab".len() + "c".len()
+        );
+        assert_eq!(
+            path.size_of(),
+            mem::size_of::<OwnedTargetPath>() + path.allocated_bytes()
+        );
     }
 }

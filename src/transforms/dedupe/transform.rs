@@ -1,5 +1,5 @@
 use std::{collections::HashMap, future::ready, num::NonZeroUsize, pin::Pin};
-use vector_lib::internal_event::emit;
+use vector_lib::{ByteSizeOf, internal_event::emit};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -14,7 +14,7 @@ use crate::{
     transforms::TaskTransform,
 };
 
-const MAX_FIELD_NAMES: usize = 4096;
+const MAX_FIELD_MEMO_BYTES: usize = 16 * 1024 * 1024;
 
 type TypeId = u8;
 
@@ -68,23 +68,55 @@ pub(crate) enum FieldKey {
     Path(OwnedTargetPath),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoBudget {
+    Open { remaining: usize },
+    Frozen,
+}
+
+impl MemoBudget {
+    fn charge(&mut self, bytes: impl FnOnce() -> usize) -> bool {
+        let Self::Open { remaining } = *self else {
+            return false;
+        };
+
+        if let Some(remaining) = remaining.checked_sub(bytes()) {
+            *self = Self::Open { remaining };
+            true
+        } else {
+            *self = Self::Frozen;
+            false
+        }
+    }
+}
+
+fn name_entry_bytes(field_name: &KeyString) -> usize {
+    field_name.size_of() + size_of::<Option<FieldId>>()
+}
+
+fn path_entry_bytes(path: &OwnedTargetPath) -> usize {
+    path.size_of() + size_of::<FieldId>()
+}
+
 #[derive(Clone)]
 pub(crate) struct FieldIds {
-    max_names: usize,
+    budget: MemoBudget,
     by_name: HashMap<KeyString, Option<FieldId>>,
     by_path: HashMap<OwnedTargetPath, FieldId>,
 }
 
 impl Default for FieldIds {
     fn default() -> Self {
-        Self::new(MAX_FIELD_NAMES)
+        Self::new(MAX_FIELD_MEMO_BYTES)
     }
 }
 
 impl FieldIds {
-    fn new(max_names: usize) -> Self {
+    fn new(max_bytes: usize) -> Self {
         Self {
-            max_names,
+            budget: MemoBudget::Open {
+                remaining: max_bytes,
+            },
             by_name: HashMap::new(),
             by_path: HashMap::new(),
         }
@@ -99,19 +131,29 @@ impl FieldIds {
             .parse::<OwnedTargetPath>()
             .ok()
             .filter(|parsed_field_name| !ignore.contains(parsed_field_name));
+        let known_id = path
+            .as_ref()
+            .and_then(|path| self.by_path.get(path).copied());
 
-        if self.by_name.len() >= self.max_names {
-            return path.map(|path| {
-                self.by_path
-                    .get(&path)
-                    .copied()
-                    .map_or(FieldKey::Path(path), FieldKey::Id)
-            });
+        // Closure rather than a value to avoid computing the entry size if MemoBudget is frozen
+        let entry_bytes = || {
+            name_entry_bytes(&field_name)
+                + path
+                    .as_ref()
+                    .filter(|_| known_id.is_none())
+                    .map_or(0, path_entry_bytes)
+        };
+
+        if !self.budget.charge(entry_bytes) {
+            return path.map(|path| known_id.map_or(FieldKey::Path(path), FieldKey::Id));
         }
 
-        let id = path.map(|path| {
-            let next_id = FieldId(self.by_path.len());
-            *self.by_path.entry(path).or_insert(next_id)
+        let id = known_id.or_else(|| {
+            path.map(|path| {
+                let id = FieldId(self.by_path.len());
+                self.by_path.insert(path, id);
+                id
+            })
         });
 
         self.by_name.insert(field_name, id);
@@ -240,7 +282,7 @@ mod tests {
     use super::*;
     use crate::event::{LogEvent, ObjectMap};
     use proptest::prelude::*;
-    use vrl::event_path;
+    use vrl::{event_path, path::OwnedSegment};
 
     #[test]
     fn dedupes_strings_and_bytes() {
@@ -274,9 +316,28 @@ mod tests {
         assert!(transform.transform_one(nested.into()).is_none());
     }
 
+    fn entry_bytes(field_name: &str) -> usize {
+        name_entry_bytes(&field_name.into())
+            + path_entry_bytes(&ConfigTargetPath::from(field_name).0)
+    }
+
+    fn retained_string_bytes(field_ids: &FieldIds) -> usize {
+        let name_bytes: usize = field_ids.by_name.keys().map(KeyString::len).sum();
+        let path_bytes: usize = field_ids
+            .by_path
+            .keys()
+            .flat_map(|path| &path.path.segments)
+            .map(|segment| match segment {
+                OwnedSegment::Field(field) => field.len(),
+                OwnedSegment::Index(_) => 0,
+            })
+            .sum();
+        name_bytes + path_bytes
+    }
+
     #[test]
     fn keys_new_paths_by_path_past_the_limit() {
-        let mut field_ids = FieldIds::new(1);
+        let mut field_ids = FieldIds::new(entry_bytes("x.y"));
         let b = ConfigTargetPath::from("b").0;
         assert_eq!(
             field_ids.get("x.y".into(), &[]),
@@ -300,6 +361,47 @@ mod tests {
             None
         );
         assert_eq!(field_ids.get("\"x y".into(), &[]), None);
+        assert_eq!(field_ids.by_name.len(), 1);
+        assert_eq!(field_ids.budget, MemoBudget::Frozen);
+    }
+
+    #[test]
+    fn stays_frozen_after_an_entry_that_does_not_fit() {
+        let mut field_ids = FieldIds::new(entry_bytes("x.y") + entry_bytes("b"));
+        let long = "l".repeat(64);
+        assert_eq!(
+            field_ids.get("x.y".into(), &[]),
+            Some(FieldKey::Id(FieldId(0)))
+        );
+        assert_eq!(
+            field_ids.get(long.as_str().into(), &[]),
+            Some(FieldKey::Path(ConfigTargetPath::from(long.as_str()).0))
+        );
+        assert_eq!(
+            field_ids.get("b".into(), &[]),
+            Some(FieldKey::Path(ConfigTargetPath::from("b").0))
+        );
+        assert_eq!(field_ids.by_name.len(), 1);
+        assert_eq!(field_ids.budget, MemoBudget::Frozen);
+    }
+
+    #[test]
+    fn caps_retained_bytes_for_long_field_names() {
+        let mut field_ids = FieldIds::default();
+        let names: Vec<String> = (0..300)
+            .map(|i| format!("{i:03}{}", "n".repeat(64 * 1024)))
+            .collect();
+        let keys: Vec<_> = names
+            .iter()
+            .map(|name| field_ids.get(name.as_str().into(), &[]))
+            .collect();
+
+        assert!(retained_string_bytes(&field_ids) <= MAX_FIELD_MEMO_BYTES);
+        assert!(field_ids.by_name.len() < names.len());
+        assert_eq!(field_ids.budget, MemoBudget::Frozen);
+        for (name, key) in names.iter().zip(keys) {
+            assert_eq!(field_ids.get(name.as_str().into(), &[]), key);
+        }
     }
 
     fn reference_ignore_entry(
@@ -370,13 +472,13 @@ mod tests {
         #[test]
         fn ignore_entries_match_reference(
             events in prop::collection::vec(event_strategy(), 1..12),
-            max_names in 0usize..6,
+            max_bytes in 0usize..1024,
         ) {
             let ignore: Vec<ConfigTargetPath> =
                 IGNORE.iter().map(|p| ConfigTargetPath::from(*p)).collect();
             let mut matcher = FieldMatcher::Ignore {
                 fields: ignore.iter().map(|path| path.0.clone()).collect(),
-                ids: FieldIds::new(max_names),
+                ids: FieldIds::new(max_bytes),
             };
             let events: Vec<&Event> = events.iter().chain(&events).collect();
             let entries: Vec<CacheEntry> = events
