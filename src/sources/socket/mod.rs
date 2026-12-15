@@ -663,15 +663,13 @@ mod test {
         encoder.finish().unwrap()
     }
 
-    /// A zlib-compressed frame without NUL bytes decodes over the default NUL-delimited TCP framing.
     #[tokio::test]
     async fn tcp_gelf_decodes_compressed_frame() {
         assert_source_compliance(&SOCKET_PUSH_SOURCE_TAGS, async {
             let (tx, rx) = SourceSender::new_test();
             let (guard, addr) = next_addr();
 
-            // The default GELF stream framing splits on NUL, so use a payload whose compressed
-            // form contains none.
+            // The default framing splits on NUL, so pick a payload without a NUL byte.
             let (message, compressed) = (0..100)
                 .map(|i| {
                     let message = format!("compressed {i}");
@@ -716,7 +714,6 @@ mod test {
         encoder.finish().unwrap()
     }
 
-    /// Compressed GELF frames that contain NUL bytes decode over length-delimited TCP framing.
     #[tokio::test]
     async fn tcp_gelf_decodes_compressed_frame_with_nul_bytes() {
         assert_source_compliance(&SOCKET_PUSH_SOURCE_TAGS, async {

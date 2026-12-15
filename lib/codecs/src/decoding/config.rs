@@ -54,8 +54,8 @@ impl DecodingConfig {
         // Build the framer.
         let framer = self.framing.build();
 
-        // Build the deserializer. `chunked_gelf` framing decompresses by itself, so the decoder
-        // must not override its `None` setting.
+        // Build the deserializer.
+        // `chunked_gelf` framing decompresses by itself; the decoder must not override `None`.
         let decoding = match (&self.framing, &self.decoding) {
             (FramingConfig::ChunkedGelf(_), DeserializerConfig::Gelf(config)) => {
                 let mut options = config.gelf.clone();
