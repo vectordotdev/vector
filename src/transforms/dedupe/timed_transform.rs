@@ -6,14 +6,13 @@ use lru::LruCache;
 
 use super::{
     common::{FieldMatchConfig, TimedCacheConfig},
-    transform::{CacheEntry, FieldIds, build_cache_entry},
+    transform::{CacheEntry, FieldMatcher},
 };
 use crate::{event::Event, internal_events::DedupeEventsDropped, transforms::TaskTransform};
 
 #[derive(Clone)]
 pub struct TimedDedupe {
-    fields: FieldMatchConfig,
-    field_ids: FieldIds,
+    fields: FieldMatcher,
     cache: LruCache<CacheEntry, Instant>,
     time_config: TimedCacheConfig,
 }
@@ -26,15 +25,14 @@ impl TimedDedupe {
         time_config: TimedCacheConfig,
     ) -> Self {
         Self {
-            fields,
-            field_ids: FieldIds::default(),
+            fields: fields.into(),
             cache: LruCache::new(num_entries),
             time_config,
         }
     }
 
     pub fn transform_one(&mut self, event: Event) -> Option<Event> {
-        let cache_entry = build_cache_entry(&event, &self.fields, &mut self.field_ids);
+        let cache_entry = self.fields.build_cache_entry(&event);
         let now = Instant::now();
         let drop_event = if let Some(&time) = self.cache.get(&cache_entry) {
             let drop = now.duration_since(time) < self.time_config.max_age_ms;

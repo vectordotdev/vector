@@ -14,14 +14,21 @@ use crate::{
     transforms::TaskTransform,
 };
 
-#[derive(Clone)]
-pub struct Dedupe {
-    fields: FieldMatchConfig,
-    field_ids: FieldIds,
-    cache: LruCache<CacheEntry, bool>,
-}
+const MAX_FIELD_NAMES: usize = 4096;
 
 type TypeId = u8;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CachedValue {
+    type_id: TypeId,
+    bytes: Bytes,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CachedField {
+    key: FieldKey,
+    value: CachedValue,
+}
 
 /// A `CacheEntry` comes in two forms, depending on the `FieldMatchConfig` in use.
 ///
@@ -48,8 +55,8 @@ type TypeId = u8;
 /// same order.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CacheEntry {
-    Match(Vec<Option<(TypeId, Bytes)>>),
-    Ignore(Vec<(FieldKey, TypeId, Bytes)>),
+    Match(Vec<Option<CachedValue>>),
+    Ignore(Vec<CachedField>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -60,82 +67,6 @@ pub(crate) enum FieldKey {
     Id(FieldId),
     Path(OwnedTargetPath),
 }
-
-/// Assigns a unique number to each logical value type, treating strings as bytes.
-const fn type_id_for_value(val: &Value) -> TypeId {
-    match val {
-        Value::Bytes(_) | Value::String(_) => 0,
-        Value::Timestamp(_) => 1,
-        Value::Integer(_) => 2,
-        Value::Float(_) => 3,
-        Value::Boolean(_) => 4,
-        Value::Object(_) => 5,
-        Value::Array(_) => 6,
-        Value::Null => 7,
-        Value::Regex(_) => 8,
-    }
-}
-
-impl Dedupe {
-    #[must_use]
-    pub fn new(num_entries: NonZeroUsize, fields: FieldMatchConfig) -> Self {
-        Self {
-            fields,
-            field_ids: FieldIds::default(),
-            cache: LruCache::new(num_entries),
-        }
-    }
-
-    pub fn transform_one(&mut self, event: Event) -> Option<Event> {
-        let cache_entry = build_cache_entry(&event, &self.fields, &mut self.field_ids);
-        if self.cache.put(cache_entry, true).is_some() {
-            emit(DedupeEventsDropped { count: 1 });
-            None
-        } else {
-            Some(event)
-        }
-    }
-}
-
-/// Takes in an Event and returns a `CacheEntry` to place into the LRU cache
-/// containing all relevant information for the fields that need matching
-/// against according to the specified `FieldMatchConfig`.
-pub(crate) fn build_cache_entry(
-    event: &Event,
-    fields: &FieldMatchConfig,
-    field_ids: &mut FieldIds,
-) -> CacheEntry {
-    match &fields {
-        FieldMatchConfig::MatchFields(fields) => {
-            let mut entry = Vec::new();
-            for field_name in fields {
-                if let Some(value) = event.as_log().get(field_name) {
-                    entry.push(Some((type_id_for_value(value), value.coerce_to_bytes())));
-                } else {
-                    entry.push(None);
-                }
-            }
-            CacheEntry::Match(entry)
-        }
-        FieldMatchConfig::IgnoreFields(fields) => {
-            let mut entry = Vec::new();
-
-            if let Some(event_fields) = event.as_log().all_event_fields()
-                && let Some(metadata_fields) = event.as_log().all_metadata_fields()
-            {
-                for (field_name, value) in event_fields.chain(metadata_fields) {
-                    if let Some(key) = field_ids.get(field_name, fields) {
-                        entry.push((key, type_id_for_value(value), value.coerce_to_bytes()));
-                    }
-                }
-            }
-
-            CacheEntry::Ignore(entry)
-        }
-    }
-}
-
-const MAX_FIELD_NAMES: usize = 4096;
 
 #[derive(Clone)]
 pub(crate) struct FieldIds {
@@ -159,26 +90,135 @@ impl FieldIds {
         }
     }
 
-    fn get(&mut self, field_name: KeyString, ignore: &[ConfigTargetPath]) -> Option<FieldKey> {
+    fn get(&mut self, field_name: KeyString, ignore: &[OwnedTargetPath]) -> Option<FieldKey> {
         if let Some(&id) = self.by_name.get(&field_name) {
             return id.map(FieldKey::Id);
         }
-        let path = match field_name.parse::<OwnedTargetPath>().map(ConfigTargetPath) {
-            Ok(path) if !ignore.contains(&path) => Some(path.0),
-            _ => None,
-        };
+
+        let path = field_name
+            .parse::<OwnedTargetPath>()
+            .ok()
+            .filter(|parsed_field_name| !ignore.contains(parsed_field_name));
+
         if self.by_name.len() >= self.max_names {
-            return path.map(|path| match self.by_path.get(&path) {
-                Some(&id) => FieldKey::Id(id),
-                None => FieldKey::Path(path),
+            return path.map(|path| {
+                self.by_path
+                    .get(&path)
+                    .copied()
+                    .map_or(FieldKey::Path(path), FieldKey::Id)
             });
         }
+
         let id = path.map(|path| {
             let next_id = FieldId(self.by_path.len());
             *self.by_path.entry(path).or_insert(next_id)
         });
+
         self.by_name.insert(field_name, id);
         id.map(FieldKey::Id)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum FieldMatcher {
+    Match(Vec<ConfigTargetPath>),
+    Ignore {
+        fields: Vec<OwnedTargetPath>,
+        ids: FieldIds,
+    },
+}
+
+impl From<FieldMatchConfig> for FieldMatcher {
+    fn from(value: FieldMatchConfig) -> Self {
+        match value {
+            FieldMatchConfig::MatchFields(fields) => Self::Match(fields),
+            FieldMatchConfig::IgnoreFields(fields) => Self::Ignore {
+                fields: fields.into_iter().map(|field| field.0).collect(),
+                ids: FieldIds::default(),
+            },
+        }
+    }
+}
+
+impl FieldMatcher {
+    /// Takes in an Event and returns a `CacheEntry` to place into the LRU cache
+    /// containing all relevant information for the fields that need matching
+    /// against according to the specified `FieldMatchConfig`.
+    pub(crate) fn build_cache_entry(&mut self, event: &Event) -> CacheEntry {
+        match self {
+            FieldMatcher::Match(fields) => CacheEntry::Match(
+                fields
+                    .iter()
+                    .map(|field| {
+                        event.as_log().get(field).map(|value| CachedValue {
+                            type_id: type_id_for_value(value),
+                            bytes: value.coerce_to_bytes(),
+                        })
+                    })
+                    .collect(),
+            ),
+            FieldMatcher::Ignore { fields, ids } => CacheEntry::Ignore(
+                if let Some(event_fields) = event.as_log().all_event_fields()
+                    && let Some(metadata_fields) = event.as_log().all_metadata_fields()
+                {
+                    event_fields
+                        .chain(metadata_fields)
+                        .filter_map(|(field_name, value)| {
+                            ids.get(field_name, fields).map(|key| CachedField {
+                                key,
+                                value: CachedValue {
+                                    type_id: type_id_for_value(value),
+                                    bytes: value.coerce_to_bytes(),
+                                },
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            ),
+        }
+    }
+}
+
+/// Assigns a unique number to each logical value type, treating strings as bytes.
+const fn type_id_for_value(val: &Value) -> TypeId {
+    match val {
+        Value::Bytes(_) | Value::String(_) => 0,
+        Value::Timestamp(_) => 1,
+        Value::Integer(_) => 2,
+        Value::Float(_) => 3,
+        Value::Boolean(_) => 4,
+        Value::Object(_) => 5,
+        Value::Array(_) => 6,
+        Value::Null => 7,
+        Value::Regex(_) => 8,
+    }
+}
+
+#[derive(Clone)]
+pub struct Dedupe {
+    fields: FieldMatcher,
+    cache: LruCache<CacheEntry, bool>,
+}
+
+impl Dedupe {
+    #[must_use]
+    pub fn new(num_entries: NonZeroUsize, fields: FieldMatchConfig) -> Self {
+        Self {
+            fields: fields.into(),
+            cache: LruCache::new(num_entries),
+        }
+    }
+
+    pub fn transform_one(&mut self, event: Event) -> Option<Event> {
+        let cache_entry = self.fields.build_cache_entry(&event);
+        if self.cache.put(cache_entry, true).is_some() {
+            emit(DedupeEventsDropped { count: 1 });
+            None
+        } else {
+            Some(event)
+        }
     }
 }
 
@@ -256,7 +296,7 @@ mod tests {
             Some(FieldKey::Id(FieldId(0)))
         );
         assert_eq!(
-            field_ids.get("c".into(), &[ConfigTargetPath::from("c")]),
+            field_ids.get("c".into(), &[ConfigTargetPath::from("c").0]),
             None
         );
         assert_eq!(field_ids.get("\"x y".into(), &[]), None);
@@ -334,12 +374,14 @@ mod tests {
         ) {
             let ignore: Vec<ConfigTargetPath> =
                 IGNORE.iter().map(|p| ConfigTargetPath::from(*p)).collect();
-            let fields = FieldMatchConfig::IgnoreFields(ignore.clone());
-            let mut field_ids = FieldIds::new(max_names);
+            let mut matcher = FieldMatcher::Ignore {
+                fields: ignore.iter().map(|path| path.0.clone()).collect(),
+                ids: FieldIds::new(max_names),
+            };
             let events: Vec<&Event> = events.iter().chain(&events).collect();
             let entries: Vec<CacheEntry> = events
                 .iter()
-                .map(|event| build_cache_entry(event, &fields, &mut field_ids))
+                .map(|event| matcher.build_cache_entry(event))
                 .collect();
             let expected: Vec<_> = events
                 .iter()
