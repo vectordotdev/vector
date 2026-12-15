@@ -278,6 +278,7 @@ pub(crate) async fn create_buffer_v2_with_data_file_count_limit<P, R>(
     BufferWriter<R, FilesystemUnderTest>,
     BufferReader<R, FilesystemUnderTest>,
     Arc<Ledger<FilesystemUnderTest>>,
+    BufferUsageHandle,
 )
 where
     P: AsRef<Path>,
@@ -308,10 +309,10 @@ where
         .build()
         .expect("creating buffer should not fail");
     let usage_handle = BufferUsageHandle::noop();
-
-    Buffer::from_config_inner(config, usage_handle)
+    let (writer, reader, ledger) = Buffer::from_config_inner(config, usage_handle.clone())
         .await
-        .expect("should not fail to create buffer")
+        .expect("should not fail to create buffer");
+    (writer, reader, ledger, usage_handle)
 }
 
 /// Creates a disk v2 buffer with the specified maximum record size, but returns a handle to the
