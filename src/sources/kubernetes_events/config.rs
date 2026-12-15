@@ -206,20 +206,8 @@ pub struct KubernetesEventsLeaderElectionConfig {
     /// Enables Lease-based leader election.
     pub enabled: bool,
 
-    /// Name of the Kubernetes Lease object used for coordination.
-    ///
-    /// This is required when leader election is enabled. All replicas of the same logical source
-    /// must use the same name, and separate sources in the same Lease namespace must use different
-    /// names.
-    #[configurable(metadata(docs::examples = "vector-kubernetes-events"))]
-    pub lease_name: Option<String>,
-
-    /// Namespace containing the Kubernetes Lease object.
-    ///
-    /// If omitted, Vector uses `VECTOR_SELF_POD_NAMESPACE`, then the in-cluster service account
-    /// namespace file, then `default`.
-    #[configurable(metadata(docs::examples = "observability"))]
-    pub lease_namespace: Option<String>,
+    /// Kubernetes Lease object settings.
+    pub lease: KubernetesEventsLeaseConfig,
 
     /// Identity of this replica for leader election.
     ///
@@ -234,15 +222,9 @@ pub struct KubernetesEventsLeaderElectionConfig {
     #[configurable(metadata(docs::examples = "vector-0"))]
     pub identity: Option<String>,
 
-    /// Lease duration.
-    ///
-    /// Must be greater than `renew_deadline_seconds`.
-    #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Lease Duration"))]
-    pub lease_duration_seconds: u64,
-
     /// Maximum time this replica will continue as leader without a successful renewal.
     ///
-    /// Must be greater than `retry_period_seconds` and less than `lease_duration_seconds`.
+    /// Must be greater than `retry_period_seconds` and less than `lease.duration_seconds`.
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Renew Deadline"))]
     pub renew_deadline_seconds: u64,
 
@@ -253,14 +235,49 @@ pub struct KubernetesEventsLeaderElectionConfig {
     pub retry_period_seconds: u64,
 }
 
+/// Kubernetes Lease object settings for leader election.
+#[configurable_component]
+#[derive(Clone, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct KubernetesEventsLeaseConfig {
+    /// Name of the Kubernetes Lease object used for coordination.
+    ///
+    /// This is required when leader election is enabled. All replicas of the same logical source
+    /// must use the same name, and separate sources in the same Lease namespace must use different
+    /// names.
+    #[configurable(metadata(docs::examples = "vector-kubernetes-events"))]
+    pub name: Option<String>,
+
+    /// Namespace containing the Kubernetes Lease object.
+    ///
+    /// If omitted, Vector uses `VECTOR_SELF_POD_NAMESPACE`, then the in-cluster service account
+    /// namespace file, then `default`.
+    #[configurable(metadata(docs::examples = "observability"))]
+    pub namespace: Option<String>,
+
+    /// Lease duration.
+    ///
+    /// Must be greater than `renew_deadline_seconds`.
+    #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Lease Duration"))]
+    pub duration_seconds: u64,
+}
+
+impl Default for KubernetesEventsLeaseConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            namespace: None,
+            duration_seconds: DEFAULT_LEASE_DURATION_SECS,
+        }
+    }
+}
+
 impl Default for KubernetesEventsLeaderElectionConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            lease_name: None,
-            lease_namespace: None,
+            lease: KubernetesEventsLeaseConfig::default(),
             identity: None,
-            lease_duration_seconds: DEFAULT_LEASE_DURATION_SECS,
             renew_deadline_seconds: DEFAULT_RENEW_DEADLINE_SECS,
             retry_period_seconds: DEFAULT_RETRY_PERIOD_SECS,
         }

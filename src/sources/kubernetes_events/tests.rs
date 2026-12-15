@@ -11,7 +11,7 @@ use super::{
     config::{
         self, KubernetesEventsConfig, KubernetesEventsDeduplicationConfig,
         KubernetesEventsIncludeConfig, KubernetesEventsLeaderElectionConfig,
-        KubernetesEventsManagedFields, KubernetesEventsPreviousEvent,
+        KubernetesEventsLeaseConfig, KubernetesEventsManagedFields, KubernetesEventsPreviousEvent,
     },
     deduper::{DedupResult, Deduper},
     kube_timestamp,
@@ -924,8 +924,11 @@ async fn built_source_counts_events_api_bytes_but_not_lease_bytes() {
         kube_config_file: Some(kubeconfig),
         leader_election: KubernetesEventsLeaderElectionConfig {
             enabled: true,
-            lease_name: Some("events".to_string()),
-            lease_namespace: Some("default".to_string()),
+            lease: KubernetesEventsLeaseConfig {
+                name: Some("events".to_string()),
+                namespace: Some("default".to_string()),
+                ..Default::default()
+            },
             identity: Some("vector-0".to_string()),
             ..Default::default()
         },

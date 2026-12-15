@@ -23,8 +23,8 @@ mod watcher;
 
 pub use self::config::{
     KubernetesEventsConfig, KubernetesEventsDeduplicationConfig, KubernetesEventsIncludeConfig,
-    KubernetesEventsLeaderElectionConfig, KubernetesEventsManagedFields,
-    KubernetesEventsPreviousEvent, KubernetesEventsSelectorsConfig,
+    KubernetesEventsLeaderElectionConfig, KubernetesEventsLeaseConfig,
+    KubernetesEventsManagedFields, KubernetesEventsPreviousEvent, KubernetesEventsSelectorsConfig,
 };
 pub(crate) use self::{
     leader_election::LeaseErrorCode, source::InvalidEventErrorCode, watcher::WatchErrorCode,

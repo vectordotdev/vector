@@ -136,8 +136,8 @@ impl LeaderElectionSettings {
         }
         for (ok, message) in [
             (
-                config.lease_duration_seconds > 0,
-                "leader_election.lease_duration_seconds must be greater than 0",
+                config.lease.duration_seconds > 0,
+                "leader_election.lease.duration_seconds must be greater than 0",
             ),
             (
                 config.renew_deadline_seconds > 0,
@@ -148,8 +148,8 @@ impl LeaderElectionSettings {
                 "leader_election.retry_period_seconds must be greater than 0",
             ),
             (
-                config.renew_deadline_seconds < config.lease_duration_seconds,
-                "leader_election.renew_deadline_seconds must be less than lease_duration_seconds",
+                config.renew_deadline_seconds < config.lease.duration_seconds,
+                "leader_election.renew_deadline_seconds must be less than lease.duration_seconds",
             ),
             (
                 config.retry_period_seconds < config.renew_deadline_seconds,
@@ -160,24 +160,25 @@ impl LeaderElectionSettings {
                 return Err(message.into());
             }
         }
-        if config.lease_duration_seconds > i32::MAX as u64 {
+        if config.lease.duration_seconds > i32::MAX as u64 {
             return Err(format!(
-                "leader_election.lease_duration_seconds must not exceed {}",
+                "leader_election.lease.duration_seconds must not exceed {}",
                 i32::MAX
             )
             .into());
         }
         let lease_name = config
-            .lease_name
+            .lease
+            .name
             .as_deref()
             .and_then(non_empty_trimmed)
-            .ok_or("leader_election.lease_name must be set when leader election is enabled")?;
+            .ok_or("leader_election.lease.name must be set when leader election is enabled")?;
 
         Ok(Some(Self {
             lease_name,
-            lease_namespace: resolve_lease_namespace(config.lease_namespace.as_deref()),
+            lease_namespace: resolve_lease_namespace(config.lease.namespace.as_deref()),
             identity: resolve_identity(config.identity.as_deref())?,
-            lease_duration: Duration::from_secs(config.lease_duration_seconds),
+            lease_duration: Duration::from_secs(config.lease.duration_seconds),
             renew_deadline: Duration::from_secs(config.renew_deadline_seconds),
             retry_period: Duration::from_secs(config.retry_period_seconds),
         }))
@@ -868,89 +869,73 @@ mod tests {
 
     #[test]
     fn leader_election_rejects_invalid_settings() {
-        let valid = KubernetesEventsLeaderElectionConfig {
+        let mut valid = KubernetesEventsLeaderElectionConfig {
             enabled: true,
-            lease_name: Some("events".to_string()),
             ..KubernetesEventsLeaderElectionConfig::default()
         };
+        valid.lease.name = Some("events".to_string());
+        let with = |mutate: fn(&mut KubernetesEventsLeaderElectionConfig)| {
+            let mut cfg = valid.clone();
+            mutate(&mut cfg);
+            cfg
+        };
         let max_lease_error = format!(
-            "leader_election.lease_duration_seconds must not exceed {}",
+            "leader_election.lease.duration_seconds must not exceed {}",
             i32::MAX
         );
         let cases = [
             (
                 "missing lease name",
-                KubernetesEventsLeaderElectionConfig {
-                    lease_name: None,
-                    ..valid.clone()
-                },
-                "leader_election.lease_name must be set when leader election is enabled",
+                with(|c| c.lease.name = None),
+                "leader_election.lease.name must be set when leader election is enabled",
             ),
             (
                 "whitespace lease name",
-                KubernetesEventsLeaderElectionConfig {
-                    lease_name: Some("   ".to_string()),
-                    ..valid.clone()
-                },
-                "leader_election.lease_name must be set when leader election is enabled",
+                with(|c| c.lease.name = Some("   ".to_string())),
+                "leader_election.lease.name must be set when leader election is enabled",
             ),
             (
                 "zero lease duration",
-                KubernetesEventsLeaderElectionConfig {
-                    lease_duration_seconds: 0,
-                    ..valid.clone()
-                },
-                "leader_election.lease_duration_seconds must be greater than 0",
+                with(|c| c.lease.duration_seconds = 0),
+                "leader_election.lease.duration_seconds must be greater than 0",
             ),
             (
                 "lease duration exceeding i32::MAX",
-                KubernetesEventsLeaderElectionConfig {
-                    lease_duration_seconds: i32::MAX as u64 + 1,
-                    ..valid.clone()
-                },
+                with(|c| c.lease.duration_seconds = i32::MAX as u64 + 1),
                 max_lease_error.as_str(),
             ),
             (
                 "zero renew deadline",
-                KubernetesEventsLeaderElectionConfig {
-                    renew_deadline_seconds: 0,
-                    ..valid.clone()
-                },
+                with(|c| c.renew_deadline_seconds = 0),
                 "leader_election.renew_deadline_seconds must be greater than 0",
             ),
             (
                 "zero retry period",
-                KubernetesEventsLeaderElectionConfig {
-                    retry_period_seconds: 0,
-                    ..valid.clone()
-                },
+                with(|c| c.retry_period_seconds = 0),
                 "leader_election.retry_period_seconds must be greater than 0",
             ),
             (
                 "renew deadline equal to lease duration",
-                KubernetesEventsLeaderElectionConfig {
-                    lease_duration_seconds: 15,
-                    renew_deadline_seconds: 15,
-                    ..valid.clone()
-                },
-                "leader_election.renew_deadline_seconds must be less than lease_duration_seconds",
+                with(|c| {
+                    c.lease.duration_seconds = 15;
+                    c.renew_deadline_seconds = 15;
+                }),
+                "leader_election.renew_deadline_seconds must be less than lease.duration_seconds",
             ),
             (
                 "retry period equal to renew deadline",
-                KubernetesEventsLeaderElectionConfig {
-                    renew_deadline_seconds: 10,
-                    retry_period_seconds: 10,
-                    ..valid.clone()
-                },
+                with(|c| {
+                    c.renew_deadline_seconds = 10;
+                    c.retry_period_seconds = 10;
+                }),
                 "leader_election.retry_period_seconds must be less than renew_deadline_seconds",
             ),
             (
                 "retry period longer than renew deadline",
-                KubernetesEventsLeaderElectionConfig {
-                    renew_deadline_seconds: 10,
-                    retry_period_seconds: 11,
-                    ..valid
-                },
+                with(|c| {
+                    c.renew_deadline_seconds = 10;
+                    c.retry_period_seconds = 11;
+                }),
                 "leader_election.retry_period_seconds must be less than renew_deadline_seconds",
             ),
         ];

@@ -196,9 +196,10 @@ fn kubernetes_events_leader_election_values(
                 reasons: ["{KUBERNETES_EVENTS_LEADER_ELECTION_REASON}"]
               leader_election:
                 enabled: true
-                lease_name: "{lease_name}"
-                lease_namespace: "{namespace}"
-                lease_duration_seconds: 8
+                lease:
+                  name: "{lease_name}"
+                  namespace: "{namespace}"
+                  duration_seconds: 8
                 renew_deadline_seconds: 5
                 retry_period_seconds: 1
           sinks:

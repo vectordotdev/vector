@@ -125,44 +125,50 @@ generated: components: sources: kubernetes_events: configuration: {
 				required: false
 				type: string: examples: ["vector-0"]
 			}
-			lease_duration_seconds: {
-				description: """
-					Lease duration.
+			lease: {
+				description: "Kubernetes Lease object settings."
+				required:    false
+				type: object: options: {
+					duration_seconds: {
+						description: """
+							Lease duration.
 
-					Must be greater than `renew_deadline_seconds`.
-					"""
-				required: false
-				type: uint: {
-					default: 15
-					unit:    "seconds"
+							Must be greater than `renew_deadline_seconds`.
+							"""
+						required: false
+						type: uint: {
+							default: 15
+							unit:    "seconds"
+						}
+					}
+					name: {
+						description: """
+							Name of the Kubernetes Lease object used for coordination.
+
+							This is required when leader election is enabled. All replicas of the same logical source
+							must use the same name, and separate sources in the same Lease namespace must use different
+							names.
+							"""
+						required: false
+						type: string: examples: ["vector-kubernetes-events"]
+					}
+					namespace: {
+						description: """
+							Namespace containing the Kubernetes Lease object.
+
+							If omitted, Vector uses `VECTOR_SELF_POD_NAMESPACE`, then the in-cluster service account
+							namespace file, then `default`.
+							"""
+						required: false
+						type: string: examples: ["observability"]
+					}
 				}
-			}
-			lease_name: {
-				description: """
-					Name of the Kubernetes Lease object used for coordination.
-
-					This is required when leader election is enabled. All replicas of the same logical source
-					must use the same name, and separate sources in the same Lease namespace must use different
-					names.
-					"""
-				required: false
-				type: string: examples: ["vector-kubernetes-events"]
-			}
-			lease_namespace: {
-				description: """
-					Namespace containing the Kubernetes Lease object.
-
-					If omitted, Vector uses `VECTOR_SELF_POD_NAMESPACE`, then the in-cluster service account
-					namespace file, then `default`.
-					"""
-				required: false
-				type: string: examples: ["observability"]
 			}
 			renew_deadline_seconds: {
 				description: """
 					Maximum time this replica will continue as leader without a successful renewal.
 
-					Must be greater than `retry_period_seconds` and less than `lease_duration_seconds`.
+					Must be greater than `retry_period_seconds` and less than `lease.duration_seconds`.
 					"""
 				required: false
 				type: uint: {

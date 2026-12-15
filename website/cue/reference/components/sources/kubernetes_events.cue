@@ -132,7 +132,7 @@ components: sources: kubernetes_events: {
 				```
 
 				When `leader_election.enabled` is `true`, grant access to the Lease with a separate `Role`
-				and `RoleBinding` in the lease namespace (`leader_election.lease_namespace`, which defaults
+				and `RoleBinding` in the lease namespace (`leader_election.lease.namespace`, which defaults
 				to the namespace Vector runs in, for example `observability`). This namespace does not have
 				to be one of the watched namespaces. Do not grant Lease access in a `ClusterRole`: that lets
 				Vector modify every Lease in the cluster, including the control-plane leader election Leases
@@ -151,7 +151,7 @@ components: sources: kubernetes_events: {
 				    verbs: ["create"]
 				  - apiGroups: ["coordination.k8s.io"]
 				    resources: ["leases"]
-				    resourceNames: ["vector-kubernetes-events"] # The value of `leader_election.lease_name`.
+				    resourceNames: ["vector-kubernetes-events"] # The value of `leader_election.lease.name`.
 				    verbs: ["get", "update"]
 				---
 				apiVersion: rbac.authorization.k8s.io/v1
