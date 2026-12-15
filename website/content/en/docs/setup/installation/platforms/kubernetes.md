@@ -192,7 +192,7 @@ Vector provides rich filtering options for Kubernetes log collection:
 
 ### Kubernetes API access control
 
-Vector requires access to the Kubernetes API. Specifically, the [`kubernetes_logs` source][kubernetes_logs] source uses the `/api/v1/pods` endpoint to "watch" Pods from all namespaces.
+Vector requires access to the Kubernetes API when collecting Pod logs. Specifically, the [`kubernetes_logs` source][kubernetes_logs] uses the `/api/v1/pods` endpoint to "watch" Pods from all namespaces. To collect control-plane API server audit logs from files on disk without Kubernetes API RBAC, see the [`kubernetes_audit_logs` source][kubernetes_audit_logs].
 
 Modern Kubernetes clusters run with a role-based access control (RBAC) scheme. RBAC-enabled clusters require some configuration to grant Vector the authorization to access Kubernetes API endpoints. As RBAC is currently the standard way of controlling access to the Kubernetes API, we ship the necessary configuration out of the box. See `ClusterRole`, `ClusterRoleBinding`, and a `ServiceAccount` in our kubectl YAML config and the `rbac` configuration in the Helm chart.
 
@@ -269,6 +269,7 @@ Vector is tested extensively against Kubernetes. In addition to Kubernetes being
 [k8s_api]: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver
 [kubectl]: https://kubernetes.io/docs/reference/kubectl/overview
 [kubernetes]: https://kubernetes.io
+[kubernetes_audit_logs]: /docs/reference/configuration/sources/kubernetes_audit_logs
 [kubernetes_logs]: /docs/reference/configuration/sources/kubernetes_logs
 [kubernetes_logs_config]: /docs/reference/configuration/sources/kubernetes_logs/#configuration
 [kubernetes_logs_output]: /docs/reference/configuration/sources/kubernetes_logs#output-types

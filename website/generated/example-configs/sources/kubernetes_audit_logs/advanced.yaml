@@ -1,0 +1,20 @@
+sources:
+  my_source_id:
+    type: kubernetes_audit_logs
+    data_dir: /var/local/lib/vector/
+    exclude:
+      - "**/excluded.log"
+    file_key: file
+    fingerprint_lines: 1
+    glob_minimum_cooldown_ms: 1000
+    host_key: hostname
+    ignore_not_found: false
+    ignore_older_secs: 3600
+    include:
+      - /var/log/kubernetes/audit/*.log
+    max_line_bytes: 3145728
+    max_read_bytes: 262144
+    offset_key: offset
+    oldest_first: true
+    read_from: beginning
+    self_node_name: ${VECTOR_SELF_NODE_NAME:-}

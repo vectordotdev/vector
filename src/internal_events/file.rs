@@ -5,11 +5,15 @@ use vector_lib::{
     internal_event::{GaugeName, InternalEvent, LossyF64},
 };
 
-#[cfg(feature = "sources-file")]
+#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_audit_logs"))]
 pub(crate) use self::file_source::*;
 #[cfg(feature = "sinks-file")]
 pub(crate) use self::sink::*;
-#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_logs"))]
+#[cfg(any(
+    feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
+    feature = "sources-kubernetes_logs"
+))]
 pub(crate) use self::source::*;
 
 /// Configuration of internal metrics for file-based components.
@@ -148,7 +152,7 @@ mod sink {
     }
 }
 
-#[cfg(feature = "sources-file")]
+#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_audit_logs"))]
 mod file_source {
     use vector_lib::{
         NamedInternalEvent, counter,
@@ -223,7 +227,11 @@ mod file_source {
     }
 }
 
-#[cfg(any(feature = "sources-file", feature = "sources-kubernetes_logs"))]
+#[cfg(any(
+    feature = "sources-file",
+    feature = "sources-kubernetes_audit_logs",
+    feature = "sources-kubernetes_logs"
+))]
 mod source {
     use std::{io::Error, path::Path, time::Duration};
 
