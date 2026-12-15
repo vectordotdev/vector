@@ -21,7 +21,7 @@ use vector_common::{
 
 use super::{
     create_buffer_v2_with_max_data_file_size, create_default_buffer_v2,
-    create_default_buffer_v2_with_usage, get_corrected_max_record_size,
+    create_default_buffer_v2_with_usage, get_corrected_max_record_size, reopen_and_drain,
 };
 use crate::{
     Bufferable, EventCount, assert_buffer_size, assert_enough_bytes_written,
@@ -418,6 +418,42 @@ async fn restart_counts_unread_leading_corrupt_record_in_reader_boundary_file() 
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn reader_close_persists_skipped_corrupt_record_before_unreturned_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut writer, mut reader, ledger) = create_default_buffer_v2(dir.path()).await;
+    let mut record_ends = Vec::new();
+    let mut end = 0;
+    for size in [32, 33, 34] {
+        end += writer.write_record(SizedRecord::new(size)).await.unwrap();
+        record_ends.push(end);
+    }
+    writer.flush().await.unwrap();
+    let data_file_path = ledger.get_current_writer_data_file_path();
+    corrupt_record_checksum(&data_file_path, record_ends[0], record_ends[1]).await;
+
+    let first = await_timeout!(reader.next(), 2).unwrap().unwrap();
+    assert_eq!(first, SizedRecord::new(32));
+    acknowledge(first).await;
+    let bad_read = await_timeout!(reader.next(), 2).expect_err("read should fail");
+    assert!(matches!(bad_read, ReaderError::Checksum { .. }));
+    // The third record was read but never returned to a consumer.
+    let unreturned = await_timeout!(reader.next(), 2).unwrap().unwrap();
+    assert_eq!(unreturned, SizedRecord::new(34));
+
+    timeout(Duration::from_secs(1), reader.close(1))
+        .await
+        .expect("close should not wait behind the skipped record")
+        .unwrap();
+    drop(reader);
+    drop(unreturned);
+    drop(writer);
+    assert_eq!(
+        reopen_and_drain(dir.path(), ledger).await,
+        vec![SizedRecord::new(34)]
+    );
 }
 
 #[tokio::test]
