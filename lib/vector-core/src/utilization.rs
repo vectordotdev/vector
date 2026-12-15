@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    future::poll_fn,
     pin::{Pin, pin},
     sync::{
         Arc, Mutex,
@@ -16,7 +17,6 @@ use std::time::Instant;
 use mock_instant::global::Instant;
 
 use futures::{Stream, StreamExt};
-use futures_util::poll;
 use metrics::Gauge;
 use pin_project::pin_project;
 use tokio::{
@@ -208,7 +208,8 @@ pub struct UtilizationComponentSender {
     component_key: ComponentKey,
     timer_tx: Sender<UtilizationTimerMessage>,
     /// Last wait state successfully sent by [`Self::start_wait`] or [`Self::stop_wait`], shared
-    /// by all clones so that input and output sides of a component agree on it.
+    /// by all clones so that input and output sides of a component agree on it. They run in the
+    /// same task, so they never update it concurrently.
     waiting: Arc<AtomicBool>,
 }
 
@@ -248,8 +249,8 @@ impl UtilizationComponentSender {
     /// Like [`Self::try_send_start_wait`], but only sends when not already waiting. A dropped
     /// message is retried on the next call.
     pub fn start_wait(&self) {
-        if !self.waiting.swap(true, Ordering::Relaxed) && !self.try_send_start_wait() {
-            self.waiting.store(false, Ordering::Relaxed);
+        if !self.waiting.load(Ordering::Relaxed) {
+            self.resend_start_wait();
         }
     }
 
@@ -272,8 +273,8 @@ impl UtilizationComponentSender {
     /// Like [`Self::try_send_stop_wait`], but only sends when waiting. A dropped message is
     /// retried on the next call.
     pub fn stop_wait(&self) {
-        if self.waiting.swap(false, Ordering::Relaxed) && !self.try_send_stop_wait() {
-            self.waiting.store(true, Ordering::Relaxed);
+        if self.waiting.load(Ordering::Relaxed) {
+            self.resend_stop_wait();
         }
     }
 
@@ -282,13 +283,17 @@ impl UtilizationComponentSender {
     /// Nothing is sent if `future` is ready on its first poll.
     pub async fn wait_on<F: Future>(&self, future: F) -> F::Output {
         let mut future = pin!(future);
-        if let Poll::Ready(output) = poll!(&mut future) {
-            return output;
-        }
-        self.start_wait();
-        let output = future.await;
-        self.stop_wait();
-        output
+        poll_fn(|cx| match future.as_mut().poll(cx) {
+            Poll::Ready(output) => {
+                self.stop_wait();
+                Poll::Ready(output)
+            }
+            Poll::Pending => {
+                self.start_wait();
+                Poll::Pending
+            }
+        })
+        .await
     }
 }
 
