@@ -16,14 +16,16 @@ If you're new to Vector or Kubernetes, start with the
 Before continuing, you should be familiar with Vector sources, transforms, and
 sinks, as well as Kubernetes Deployments, Services, CPU requests and limits, and
 Helm releases. You don't need prior experience configuring an HPA.
+{{< /requirement >}}
 
+{{< info >}}
 If you already operate autoscaled Vector deployments, you can skip the basic
 setup and scaling sections. The sections on
 [burst handling](#handling-sudden-bursts) and
 [HPA rounding and stabilization](#deep-dive-why-the-hpa-can-stabilize-at-six-pods)
 are useful when diagnosing slow scale-up or an unexpected steady-state replica
 count.
-{{< /requirement >}}
+{{< /info >}}
 
 If a Vector pod can't keep up with incoming traffic, adding replicas can help,
 but only if those replicas receive a share of the traffic. We'll measure a
@@ -53,6 +55,8 @@ establish loss.
 
 ## Architecture
 
+{{< svg "/img/guides/k8s-autoscaling-architecture.svg" >}}
+
 We compare Vector deployments with one, three, and eight fixed replicas against
 an HPA-managed deployment. Each run uses the same workload and pod settings.
 Each Vector pod has 1 vCPU and 2 GiB of memory, with requests equal to limits
@@ -62,8 +66,6 @@ The experiments run on a single-node [K3s](https://k3s.io/) cluster on an
 [Amazon EC2](https://aws.amazon.com/ec2/) `c5.4xlarge` instance (16 vCPU,
 32 GiB RAM), reducing latency and network variance. A local Kubernetes cluster
 with enough capacity also works, though results may be less consistent.
-
-{{< svg "/img/guides/k8s-autoscaling-architecture.svg" >}}
 
 The pipeline has three parts:
 
