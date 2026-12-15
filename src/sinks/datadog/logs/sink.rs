@@ -188,16 +188,14 @@ pub fn normalize_as_agent_event(event: &mut Event) {
     let Some(object_map) = log.as_map_mut() else {
         return;
     };
-    // Move all non reserved fields into a new object
+    // Move all non reserved fields into a new object. Single pass over the sorted root, so both
+    // maps are filled in key order.
     let mut local_root = ObjectMap::default();
-    let keys_to_move = object_map
-        .keys()
-        .filter(|ks| !is_reserved_attribute(ks.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    for key in keys_to_move {
-        if let Some(entry_v) = object_map.remove(key.as_str()) {
-            local_root.insert(key, entry_v);
+    for (key, value) in std::mem::take(object_map) {
+        if is_reserved_attribute(key.as_str()) {
+            object_map.insert(key, value);
+        } else {
+            local_root.insert(key, value);
         }
     }
     // .. nest this object at the root under the reserved key named 'message'
