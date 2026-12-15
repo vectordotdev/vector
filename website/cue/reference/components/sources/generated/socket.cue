@@ -178,7 +178,6 @@ generated: components: sources: socket: configuration: {
 			Number of concurrent socket readers.
 
 			With more than one reader, events from different datagrams can arrive out of order.
-			Every reader wakes up for each datagram, so a few are usually enough.
 			"""
 		relevant_when: #"mode = "udp""#
 		required:      false

@@ -113,7 +113,6 @@ pub struct UdpConfig {
     /// Number of concurrent socket readers.
     ///
     /// With more than one reader, events from different datagrams can arrive out of order.
-    /// Every reader wakes up for each datagram, so a few are usually enough.
     #[serde(default = "default_receive_concurrency")]
     #[configurable(validation(range(min = 1)))]
     receive_concurrency: usize,
@@ -263,7 +262,6 @@ pub(super) fn udp(
         let port_key = config.port_key.clone();
         let receive_concurrency = config.receive_concurrency;
 
-        // Capture the span so spawned tasks inherit component labels for metrics.
         let span = tracing::Span::current();
 
         let mut join_set = tokio::task::JoinSet::new();
@@ -283,7 +281,6 @@ pub(super) fn udp(
             );
         }
 
-        // Each reader holds a completion token; the source completes when the last one exits.
         while let Some(result) = join_set.join_next().await {
             match result {
                 Ok(Ok(())) => {}
