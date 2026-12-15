@@ -201,9 +201,10 @@ pub trait OAuthTokenProvider: Send + Sync {
     /// starts, so that its first request does not fail. librdkafka asks again about 10 seconds
     /// after an error, and reports the error message as an authentication error when it differs
     /// from the previous one, so the message must not contain the token. A panic, an empty error
-    /// message, or a token with characters other than visible ASCII, space, tab, CR, or LF is
-    /// replaced with an error that does not contain the token. The panic hook still prints the
-    /// panic message, so it must not contain the token either.
+    /// message, a token with characters other than visible ASCII, space, tab, CR, or LF, or an
+    /// expiry time that overflows when librdkafka converts it to microseconds is replaced with an
+    /// error that does not contain the token. The panic hook still prints the panic message, so it
+    /// must not contain the token either.
     fn token(&self, oauthbearer_config: Option<&str>) -> Result<OAuthToken, vector_lib::Error>;
 }
 
@@ -272,6 +273,14 @@ impl ClientContext for KafkaStatisticsContext {
                  allowed at byte {offset}"
             )
             .into());
+        }
+        // librdkafka multiplies `lifetime_ms` by 1000 in a signed 64-bit integer, without an
+        // overflow check, before it validates the expiry time.
+        if token.lifetime_ms.checked_mul(1_000).is_none() {
+            return Err(
+                "the SASL/OAUTHBEARER token from the provider has an expiry time out of range"
+                    .into(),
+            );
         }
         Ok(token)
     }

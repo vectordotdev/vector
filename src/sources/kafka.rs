@@ -343,8 +343,8 @@ impl KafkaSourceConfig {
     /// Returns an error if the configuration is not valid or the consumer cannot be created. With
     /// a provider, it also returns an error if librdkafka would not get every token from the
     /// provider: `security.protocol` must be `sasl_ssl` or `sasl_plaintext`, the SASL mechanism
-    /// must be `OAUTHBEARER`, `sasl.oauthbearer.method` must not be `oidc`, and
-    /// `enable.sasl.oauthbearer.unsecure.jwt` must not be on.
+    /// must be `OAUTHBEARER`, `sasl.oauthbearer.method` must not be `oidc`, and neither
+    /// `enable.sasl.oauthbearer.unsecure.jwt` nor `enable_sasl_queue` can be on.
     ///
     /// # Panics
     ///
@@ -1449,15 +1449,16 @@ fn check_oauth_token_provider_config(client_config: &ClientConfig) -> Result<(),
             reason: "`security.protocol` must be `sasl_ssl` or `sasl_plaintext`"
         }
     );
-    // librdkafka matches the mechanism name exactly. `sasl.mechanism` is an alias of
-    // `sasl.mechanisms`, and librdkafka gets the options in no fixed order, so check both.
+    // librdkafka removes leading C `isspace` characters from string options, and then matches the
+    // mechanism name exactly. `sasl.mechanism` is an alias of `sasl.mechanisms`, and librdkafka
+    // gets the options in no fixed order, so check both.
     let mechanisms = ["sasl.mechanism", "sasl.mechanisms"].map(|key| client_config.get(key));
     snafu::ensure!(
         mechanisms.iter().any(Option::is_some)
-            && mechanisms
-                .iter()
-                .flatten()
-                .all(|mechanism| *mechanism == "OAUTHBEARER"),
+            && mechanisms.iter().flatten().all(|mechanism| {
+                mechanism.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+                    == "OAUTHBEARER"
+            }),
         InvalidOAuthTokenProviderConfigSnafu {
             reason: "the SASL mechanism must be `OAUTHBEARER`"
         }
@@ -1474,6 +1475,15 @@ fn check_oauth_token_provider_config(client_config: &ClientConfig) -> Result<(),
         InvalidOAuthTokenProviderConfigSnafu {
             reason: "with `enable.sasl.oauthbearer.unsecure.jwt`, librdkafka makes the first \
                      token itself, without a signature"
+        }
+    );
+    // This hidden librdkafka option sends token requests to a separate SASL queue, and
+    // rust-rdkafka never polls that queue.
+    snafu::ensure!(
+        !is_one_of("enable_sasl_queue", &["true", "t", "1"]),
+        InvalidOAuthTokenProviderConfigSnafu {
+            reason: "with `enable_sasl_queue`, token requests go to a queue that the source does \
+                     not poll"
         }
     );
     Ok(())
@@ -1953,7 +1963,15 @@ mod test {
                 })
             }))
         };
-        let cases: [(Option<Arc<dyn kafka::OAuthTokenProvider>>, &str); 5] = [
+        // The smallest expiry time that overflows when librdkafka converts it to microseconds.
+        let expires_out_of_range = |_: Option<&str>| -> Answer {
+            Ok(kafka::OAuthToken {
+                token: "secret".to_owned(),
+                lifetime_ms: i64::MAX / 1_000 + 1,
+                ..test_token()
+            })
+        };
+        let cases: [(Option<Arc<dyn kafka::OAuthTokenProvider>>, &str); 6] = [
             (None, "method=oidc` in `librdkafka_options`"),
             (Some(Arc::new(panics)), "panicked"),
             (
@@ -1962,6 +1980,7 @@ mod test {
             ),
             (returns("secret\u{7f}"), "at byte 6"),
             (returns("secret\u{e9}"), "at byte 6"),
+            (Some(Arc::new(expires_out_of_range)), "out of range"),
         ];
         for (provider, expected) in cases {
             let error = answer(provider).err().expect("an error");
@@ -2138,6 +2157,20 @@ mod test {
                     ("enable.sasl.oauthbearer.unsecure.jwt", "true"),
                 ],
                 Some("`enable.sasl.oauthbearer.unsecure.jwt`"),
+            ),
+            (
+                vec![SASL, OAUTHBEARER, ("enable_sasl_queue", "true")],
+                Some("`enable_sasl_queue`"),
+            ),
+            // Accepted. librdkafka removes leading C `isspace` characters, which include vertical
+            // tab, from the mechanism.
+            (
+                vec![
+                    SASL,
+                    ("sasl.mechanism", " OAUTHBEARER"),
+                    ("sasl.mechanisms", "\x0bOAUTHBEARER"),
+                ],
+                None,
             ),
             // Accepted. librdkafka matches `security.protocol` without case. This leaves
             // `sasl.oauthbearer.method` unset, because a librdkafka build without OIDC support
