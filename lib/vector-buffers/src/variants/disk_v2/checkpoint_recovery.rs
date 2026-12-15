@@ -90,6 +90,7 @@ struct CheckpointBoundaryScanResult {
     last_checkpoint_record_id: Option<u64>,
     last_checkpoint_record_next_id: Option<u64>,
     has_trailing_corrupt_records: bool,
+    reader_checkpoint_overlap: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +190,15 @@ impl CheckpointBoundaryScanResult {
 
     fn include_reader_record(&mut self, record: &CheckpointRecord, skip_through_record_id: u64) {
         self.reconcile_corrupt_acknowledged_prefix(skip_through_record_id, Some(record.id));
+        if let Some(overlap) = record
+            .last_id
+            .filter(|last_record_id| {
+                record.id <= skip_through_record_id && skip_through_record_id < *last_record_id
+            })
+            .map(|last_record_id| (record.id, last_record_id))
+        {
+            self.reader_checkpoint_overlap = Some(overlap);
+        }
         self.include_record(
             record,
             record.checkpoint_last_id() <= skip_through_record_id,
@@ -262,6 +272,10 @@ impl<'a> CheckpointBoundaryScan<'a> {
         }
     }
 
+    fn reader_checkpoint_overlap(&self) -> Option<(u64, u64)> {
+        self.result.reader_checkpoint_overlap
+    }
+
     fn recovered_bytes(mut self) -> u64 {
         if let Some(acknowledged_through_record_id) = self.acknowledged_through_record_id {
             self.result.unread_bytes(acknowledged_through_record_id)
@@ -326,6 +340,8 @@ where
             .expect("effective reader file ID must be in the checkpoint window");
         let is_reader_ahead_recovery = reader_file_id == self.ledger().get_next_writer_file_id()
             && effective_reader_file_id == writer_file_id;
+        let reader_ahead_expects_unread_records = is_reader_ahead_recovery
+            && reader_last_record_id.saturating_add(1) < writer_next_record_id;
         let writer_data_file_path = self.ledger().get_data_file_path(writer_file_id);
         let writer_file_had_data_before_validation =
             writer_file_size_before_validation.is_some_and(|size| size > 0);
@@ -334,10 +350,7 @@ where
         // when the reader is one file ahead and the durable record checkpoint proves unread records
         // should exist in the writer's current file. Writer validation may create a missing current
         // file, so use the size captured before validation rather than the post-validation file.
-        if is_reader_ahead_recovery
-            && reader_last_record_id.saturating_add(1) < writer_next_record_id
-            && !writer_file_had_data_before_validation
-        {
+        if reader_ahead_expects_unread_records && !writer_file_had_data_before_validation {
             return Err(self.unrecoverable_checkpoint_error(
                 writer_file_id,
                 &writer_data_file_path,
@@ -383,6 +396,22 @@ where
                 );
                 0
             };
+        }
+
+        // Writer validation can truncate a torn tail that existed in the original nonempty writer
+        // file. If durable record IDs still prove unread records should remain, but reconciliation
+        // now finds no unread bytes, do not treat this as an empty reader-ahead window: writer
+        // alignment would silently advance past missing unread data.
+        if reader_ahead_expects_unread_records
+            && writer_file_had_data_before_validation
+            && unread_buffer_size == 0
+        {
+            return Err(self.unrecoverable_checkpoint_error(
+                writer_file_id,
+                &writer_data_file_path,
+                reader_last_record_id,
+                "required writer data file contained no recoverable unread records after writer validation",
+            ));
         }
 
         // A reader file checkpoint one file ahead of the writer is only valid when the writer's
@@ -941,6 +970,22 @@ where
 
             scan.include_record(&record);
         };
+
+        // A reader checkpoint must identify an exact physical-record boundary. If it falls inside
+        // a multi-event record, neither replay nor startup bypass can position the reader safely.
+        if let (Some((record_id, last_record_id)), Some(reader_last_record_id)) = (
+            scan.reader_checkpoint_overlap(),
+            scan.acknowledged_through_record_id,
+        ) {
+            return Err(self.unrecoverable_checkpoint_error(
+                scan.file.id,
+                scan.file.path,
+                reader_last_record_id,
+                format!(
+                    "reader record checkpoint falls inside record {record_id}..={last_record_id}"
+                ),
+            ));
+        }
 
         // Windows does not permit truncating a file while the scan's read handle remains open.
         drop(record_reader);
