@@ -281,8 +281,14 @@
    the copy button alongside the code. */
 @layer prose {
 
+.prose pre,
+.prose .chroma,
 .has-code-controls {
-  @apply flex items-start rounded-md bg-black;
+  @apply rounded-xl;
+}
+
+.has-code-controls {
+  @apply flex items-start overflow-hidden bg-black;
 }
 
 /* Move Tailwind Typography's pre margin to the container (:where keeps .no-prose rules winning) */
