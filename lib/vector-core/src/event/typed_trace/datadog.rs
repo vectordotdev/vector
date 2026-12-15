@@ -41,6 +41,11 @@ impl DatadogEventContext {
         self.agent = agent.map(Box::new);
     }
 
+    /// Removes and returns the agent envelope.
+    pub fn take_agent(&mut self) -> Option<DatadogAgentEnvelope> {
+        self.agent.take().map(|agent| *agent)
+    }
+
     /// Returns the tracer-payload context.
     #[must_use]
     pub fn tracer(&self) -> &DatadogTracerContext {
@@ -50,11 +55,6 @@ impl DatadogEventContext {
     /// Returns a mutable tracer-payload context.
     pub fn tracer_mut(&mut self) -> &mut DatadogTracerContext {
         &mut self.tracer
-    }
-
-    /// Removes and returns the agent envelope.
-    pub fn take_agent(&mut self) -> Option<DatadogAgentEnvelope> {
-        self.agent.take().map(|agent| *agent)
     }
 
     /// Returns the chunk context if present.

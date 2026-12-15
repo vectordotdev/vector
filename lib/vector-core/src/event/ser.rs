@@ -181,7 +181,7 @@ pub enum DecodeError {
     NanFloat,
     #[snafu(display("event protobuf contained an invalid timestamp"))]
     InvalidTimestamp,
-    #[snafu(display("typed trace protobuf contained an invalid top-level trace ID"))]
+    #[snafu(display("event protobuf contained an invalid top-level trace ID"))]
     InvalidTraceId,
     #[snafu(display(
         "event protobuf contained an AgentDDSketch whose k and n bin lists have different lengths"

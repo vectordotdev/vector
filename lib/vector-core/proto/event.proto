@@ -59,7 +59,7 @@ message Trace {
 
 // Standalone typed trace payload. It is intentionally not wired into either event oneof yet.
 message TypedTrace {
-  // Non-zero 16-byte big-endian trace ID; a malformed value rejects the event.
+  // Non-zero 16-byte big-endian trace ID. A malformed value rejects the event.
   bytes trace_id = 1;
   TypedTraceResource resource = 2;
   TypedTraceScope scope = 3;
@@ -116,15 +116,15 @@ message TypedTraceDatadogChunk {
 }
 
 message TypedTraceSpan {
-  // Non-zero 8-byte big-endian span ID; malformed spans are dropped.
+  // Non-zero 8-byte big-endian span ID. Malformed spans are dropped.
   bytes span_id = 1;
-  // Absent means no parent; present values use the same 8-byte encoding as span_id.
+  // Absent means no parent. Present values use the same 8-byte encoding as span_id.
   optional bytes parent_span_id = 2;
   string trace_state = 3;
   uint32 flags = 4;
   string name = 5;
   int32 kind = 6;
-  // Unsigned nanoseconds; encoders clamp and report values outside this domain.
+  // Unsigned nanoseconds. Encoders clamp and report values outside this domain.
   fixed64 start_time_unix_nano = 7;
   fixed64 duration_nanos = 8;
   int32 status_code = 9;
