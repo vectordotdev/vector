@@ -58,8 +58,6 @@ pub(super) enum OnConflict {
         update_columns: String,
 
         order_columns: String,
-
-        ordering_direction: String,
     },
 }
 
@@ -177,22 +175,17 @@ impl Service<PostgresRequest> for PostgresService {
                 .collect::<Result<Vec<_>, _>>()
                 .context(VectorCommonSnafu)?;
 
-            let select_clause = match &service.on_conflict {
-                OnConflict::Error => "",
-                OnConflict::DoNothing => "",
-                OnConflict::DoUpdate { primary_keys, .. } => {
-                    &format!(" DISTINCT ON ({primary_keys})")
-                }
-            };
-
-            let select_clause_tail = match &service.on_conflict {
-                OnConflict::Error => "",
-                OnConflict::DoNothing => "",
+            let (alias_table, select_clause_head, select_clause_tail) = match &service.on_conflict {
                 OnConflict::DoUpdate {
+                    primary_keys,
                     order_columns,
-                    ordering_direction,
                     ..
-                } => &format!(" ORDER BY {order_columns} {ordering_direction}"),
+                } => (
+                    " AS vector_postgres_target",
+                    format!(" DISTINCT ON ({primary_keys})"),
+                    format!(" ORDER BY {order_columns}"),
+                ),
+                _ => ("", String::new(), String::new()),
             };
 
             let conflict_clause = match &service.on_conflict {
@@ -206,7 +199,7 @@ impl Service<PostgresRequest> for PostgresService {
             };
 
             let result = sqlx::query(&format!(
-                "INSERT INTO {table} SELECT{select_clause} * FROM jsonb_populate_recordset(NULL::{table}, $1){select_clause_tail}{conflict_clause}"
+                "INSERT INTO {table}{alias_table} SELECT{select_clause_head} * FROM jsonb_populate_recordset(NULL::{table}, $1){select_clause_tail}{conflict_clause}"
             ))
             .bind(Json(serialized_values))
             .execute(&service.connection_pool)

@@ -175,12 +175,25 @@ async fn prepare_config() -> (PostgresConfig, String, PgConnection) {
 async fn prepare_upsert_config(
     primary_keys: Vec<&str>,
     update_columns: Vec<&str>,
-    order_columns: Vec<&str>,
-    ascending: bool,
+    order_columns: Vec<(&str, &str)>,
     max_events: usize,
 ) -> (PostgresConfig, String, PgConnection) {
     let table = random_table_name();
     let endpoint = pg_url();
+
+    let mut order_columns_str = String::new();
+    for (nth, (column, order)) in order_columns.iter().enumerate() {
+        if nth != 0 {
+            order_columns_str.push('\n');
+        }
+
+        order_columns_str.push_str("do_update.order_columns.");
+        order_columns_str.push_str(column);
+        order_columns_str.push_str(" = \"");
+        order_columns_str.push_str(order);
+        order_columns_str.push('"');
+    }
+
     let config_str = format!(
         r#"
             endpoint = "{endpoint}"
@@ -190,10 +203,8 @@ async fn prepare_upsert_config(
             on_conflict = "do_update"
             do_update.primary_keys = {primary_keys:?}
             do_update.update_columns = {update_columns:?}
-            do_update.order_columns = {order_columns:?}
-            do_update.ordering = "{}"
-        "#,
-        if ascending { "ascending" } else { "descending" }
+            {order_columns_str}
+        "#
     );
 
     let (config, _) = load_sink::<PostgresConfig>(&config_str).unwrap();
@@ -299,8 +310,7 @@ async fn upsert_single_event_without_conflict() {
     let (config, table, mut connection) = prepare_upsert_config(
         vec!["id"],
         vec!["host", "timestamp", "message", "payload"],
-        vec!["id", "timestamp"],
-        true,
+        vec![("id", "asc"), ("timestamp", "asc")],
         1,
     )
     .await;
@@ -381,8 +391,7 @@ async fn upsert_multiple_events_without_conflict() {
     let (config, table, mut connection) = prepare_upsert_config(
         vec!["id"],
         vec!["host", "timestamp", "message", "payload"],
-        vec!["id", "timestamp"],
-        true,
+        vec![("id", "asc"), ("timestamp", "asc")],
         1,
     )
     .await;
@@ -702,8 +711,7 @@ async fn upsert_two_events_with_primary_key_violation_succeeds() {
     let (config, table, mut connection) = prepare_upsert_config(
         vec!["id"],
         vec!["host", "timestamp", "message", "payload"],
-        vec!["id", "timestamp"],
-        true,
+        vec![("id", "asc"), ("timestamp", "asc")],
         1,
     )
     .await;
@@ -753,8 +761,7 @@ async fn upsert_two_events_with_primary_key_violation_within_same_batch() {
     let (config, table, mut connection) = prepare_upsert_config(
         vec!["id"],
         vec!["host", "timestamp", "message", "payload"],
-        vec!["id", "timestamp"],
-        true,
+        vec![("id", "asc"), ("timestamp", "asc")],
         2,
     )
     .await;
@@ -804,8 +811,7 @@ async fn upsert_fails_on_unquoted_field() {
     let (config, table, mut connection) = prepare_upsert_config(
         vec!["id"],
         vec!["column with spaces"],
-        vec!["id", "timestamp"],
-        true,
+        vec![("id", "asc"), ("timestamp", "asc")],
         1,
     )
     .await;
@@ -841,8 +847,7 @@ async fn upsert_success_on_quoted_field() {
     let (config, table, mut connection) = prepare_upsert_config(
         vec!["id"],
         vec![r#""column with spaces""#],
-        vec!["id", "timestamp"],
-        true,
+        vec![("id", "asc"), ("timestamp", "asc")],
         1,
     )
     .await;
@@ -909,8 +914,7 @@ async fn upsert_with_multi_column_primary_key_succeeds() {
     let (config, table, mut connection) = prepare_upsert_config(
         vec!["id1", "id2"],
         vec!["host", "timestamp", "message", "payload"],
-        vec!["id1", "id2", "timestamp"],
-        true,
+        vec![("id1", "asc"), ("id2", "asc"), ("timestamp", "asc")],
         1,
     )
     .await;

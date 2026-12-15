@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use futures::FutureExt;
+use indexmap::IndexMap;
 use itertools::Itertools;
 use sqlx::{
     Pool, Postgres,
@@ -105,28 +106,33 @@ pub struct DoUpdateOption {
     /// Column(s) to use to determine the order events should be ordered
     /// when upserting.
     #[serde(alias = "order_column")]
-    order_columns: OneOrMany<String>,
-
-    /// Direction to order the order columns in.
-    #[serde(alias = "ordering")]
-    ordering_direction: OrderingDirection,
+    order_columns: IndexMap<String, OrderingDirection>,
 }
 
-/// Direction to order the order columns in.
+/// Direction to order the column in.
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum OrderingDirection {
-    /// Order columns in ascending order.
+    /// Order the column in ascending order.
     ///
     /// This is the default.
     #[default]
     #[serde(alias = "asc")]
     Ascending,
 
-    /// Order columns in descending order.
+    /// Order the column in descending order.
     #[serde(alias = "desc")]
     Descending,
+}
+
+impl std::fmt::Display for OrderingDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ascending => "ASC",
+            Self::Descending => "DESC",
+        })
+    }
 }
 
 /// Configuration for the `postgres` sink.
@@ -262,27 +268,30 @@ fn pg_connect_options(endpoint: &str) -> crate::Result<PgConnectOptions> {
 }
 
 /// Validates that all items, the one or many, are non-empty strings
-fn confirm_non_empty_items(items: &OneOrMany<String>, name: &str) -> crate::Result<()> {
-    match items {
-        OneOrMany::One(item) => {
-            if item.is_empty() {
-                return Err(format!("`{name}` cannot be empty.").into());
-            }
+fn confirm_non_empty_items<'i, I>(mut items: I, name: &str) -> crate::Result<()>
+where
+    I: Iterator<Item = &'i String>,
+{
+    match items.next() {
+        None => return Err(format!("`{name}` must contain at least one column.").into()),
+        Some(item) if item.is_empty() => {
+            return Err(format!("`{name}` cannot be empty.").into());
         }
-        OneOrMany::Many(items) => {
-            if items.is_empty() {
-                return Err(format!("`{name}` must contain at least one column.").into());
-            }
+        _ => (),
+    };
 
-            for item in items {
-                if item.is_empty() {
-                    return Err(format!("`{name}` cannot have an empty entry.").into());
-                }
-            }
-        }
+    if items.any(String::is_empty) {
+        return Err(format!("`{name}` cannot have an empty entry.").into());
     }
 
     Ok(())
+}
+
+fn confirm_non_empty_one_or_many(items: &OneOrMany<String>, name: &str) -> crate::Result<()> {
+    match items {
+        OneOrMany::One(item) => confirm_non_empty_items(std::iter::once(item), name),
+        OneOrMany::Many(items) => confirm_non_empty_items(items.iter(), name),
+    }
 }
 
 #[async_trait::async_trait]
@@ -310,20 +319,20 @@ impl ValidatedSink for PostgresConfig {
                     );
                 };
 
-                confirm_non_empty_items(&options.primary_keys, "primary_keys")?;
-                confirm_non_empty_items(&options.update_columns, "update_columns")?;
-                confirm_non_empty_items(&options.order_columns, "order_columns")?;
+                confirm_non_empty_one_or_many(&options.primary_keys, "primary_keys")?;
+                confirm_non_empty_one_or_many(&options.update_columns, "update_columns")?;
+                confirm_non_empty_items(&mut options.order_columns.keys(), "order_columns")?;
 
                 // Ordering columns must start with select distinct expression columns (the primary key columns)
                 let primary_keys = options.primary_keys.clone().to_vec();
-                let order_columns = options.order_columns.clone().to_vec();
+                let order_columns = &options.order_columns;
 
                 if order_columns.len() < primary_keys.len() {
                     return Err("`order_columns` must start with `primary_keys`.".into());
                 }
 
                 if order_columns
-                    .iter()
+                    .keys()
                     .zip(primary_keys.iter())
                     .any(|(order, primary)| order != primary)
                 {
@@ -347,12 +356,10 @@ impl ValidatedSink for PostgresConfig {
                             .map(|column| format!("{column}=EXCLUDED.{column}"))
                             .join(","),
                     },
-                    order_columns: order_columns.join(","),
-                    ordering_direction: match options.ordering_direction {
-                        OrderingDirection::Ascending => "ASC",
-                        OrderingDirection::Descending => "DESC",
-                    }
-                    .to_owned(),
+                    order_columns: order_columns
+                        .iter()
+                        .map(|(column, direction)| format!("{column} {direction}"))
+                        .join(","),
                 }
             }
         };
@@ -608,9 +615,8 @@ mod tests {
               primary_key: primary
               update_column: update
               order_columns:
-                - primary
-                - order
-              ordering: descending
+                primary: asc
+                order: desc
         "#})
         .unwrap();
         let validated = cfg.validate().expect("validation should succeed");
@@ -619,8 +625,7 @@ mod tests {
             OnConflict::DoUpdate {
                 primary_keys: "primary".to_owned(),
                 update_columns: "update=EXCLUDED.update".to_owned(),
-                order_columns: "primary,order".to_owned(),
-                ordering_direction: "DESC".to_owned()
+                order_columns: "primary ASC,order DESC".to_owned(),
             }
         );
     }
@@ -658,8 +663,8 @@ mod tests {
               primary_keys: []
               update_column: update
               order_columns:
-                - primary
-                - order
+                primary: asc
+                order: desc
               ordering: descending
         "#})
         .unwrap();
@@ -688,8 +693,8 @@ mod tests {
                 - update
                 - ""
               order_columns:
-                - primary
-                - order
+                primary: asc
+                order: desc
               ordering: descending
         "#})
         .unwrap();
@@ -716,8 +721,8 @@ mod tests {
               primary_key: ""
               update_column: update
               order_columns:
-                - primary
-                - order
+                primary: asc
+                order: desc
               ordering: descending
         "#})
         .unwrap();
@@ -746,7 +751,7 @@ mod tests {
                 - keys
               update_column: update
               order_columns:
-                - order
+                order: desc
               ordering: descending
         "#})
         .unwrap();
@@ -776,10 +781,10 @@ mod tests {
                 - c
               update_column: update
               order_columns:
-                - a
-                - c
-                - b
-                - d
+                a: asc
+                c: desc
+                b: desc
+                d: asc
               ordering: descending
         "#})
         .unwrap();
