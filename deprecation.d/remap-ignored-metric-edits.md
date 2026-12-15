@@ -5,8 +5,8 @@ deprecated_since: "0.65.0"
 
 When a `remap` program makes an edit that metrics don't support, Vector ignores that edit and applies the rest.
 This behavior is deprecated. In v0.67.0 or later, `remap` validates metric edits when the program finishes and applies
-either all of them or none. If validation fails, `remap` logs an error and forwards the original metric. Logs and
-traces aren't affected.
+either all of them or none. If validation fails, `remap` logs an error and forwards the original metric, or drops it
+if `drop_on_error` is enabled. Logs and traces aren't affected.
 
 Before upgrading to v0.67.0, check your `remap` programs for metric edits such as:
 
@@ -25,11 +25,11 @@ source: |
   }
 ```
 
-Some edits that Vector ignores today will take effect without an error. For example, in v0.67.0 or later, this
-assignment will leave `env` as the only tag:
+Also check for edits that Vector ignores today but that will apply without an error, which can change your output.
+For example, this assignment replaces all existing tags, leaving `env` as the only tag:
 
 ```vrl
 . = merge(., {"tags": {"env": "prod"}})
 ```
 
-To add `env` and keep the other tags, use `.tags.env = "prod"` instead.
+To keep the other tags, use `.tags.env = "prod"` instead.

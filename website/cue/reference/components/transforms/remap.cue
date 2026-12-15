@@ -121,8 +121,9 @@ components: transforms: "remap": {
 				`aggregated_summary` | Read | `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus `.aggregated_summary.count` and `.aggregated_summary.sum`.
 				`sketch` | Read | Summary statistics only: `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`.
 
-				Vector currently ignores metric edits that it can't apply. This behavior is deprecated. See the
-				[migration guide](/deprecations/#remap-ignored-metric-edits).
+				If a program makes a metric edit that Vector can't apply, such as deleting the `name` field with `del(.name)`,
+				Vector ignores that edit, applies the rest, and doesn't throw an error. This behavior is deprecated. For migration
+				steps, see the [ignored metric edits deprecation notice](/deprecations/#remap-ignored-metric-edits).
 				"""
 		}
 		metric_values: {
