@@ -5,8 +5,8 @@ deprecated_since: "0.65.0"
 
 When a `remap` program makes an edit that metrics don't support, Vector ignores that edit and applies the rest.
 This behavior is deprecated. In v0.67.0 or later, `remap` validates metric edits when the program finishes and applies
-either all of them or none. If validation fails, `remap` logs an error and forwards the original metric, or drops it
-if `drop_on_error` is enabled. Logs and traces aren't affected.
+either all of them or none. If validation fails, by default `remap` logs an error and forwards the original
+metric. Logs and traces aren't affected.
 
 Before upgrading to v0.67.0, check your `remap` programs for metric edits such as:
 
