@@ -114,8 +114,9 @@ cargo vdev e2e run opentelemetry-traces-multiservice --always-show-logs
 
 To run one transport, add `-e otlphttp` (HTTP) or `-e otlp` (gRPC).
 
-In CI, the test runs automatically in the Merge Queue (and scheduled coverage /
-release preparation PRs) when relevant OpenTelemetry or trace-model paths change.
+In CI, the test runs automatically in the Merge Queue when relevant OpenTelemetry
+or trace-model paths change, and unconditionally on scheduled coverage runs and
+release preparation PRs.
 A Vector-team member can also submit a PR review starting with
 `/ci-run-e2e-opentelemetry-traces-multiservice` to test the reviewed commit, or
 `/ci-run-e2e-trace-model` to also run the [Datadog Agent trace test](../datadog-traces/README.md),
