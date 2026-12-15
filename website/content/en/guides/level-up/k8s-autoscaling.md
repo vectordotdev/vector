@@ -136,8 +136,7 @@ helm upgrade --install vector vectordotdev/vector --namespace vector-perf --vers
 
 ### Producer and NGINX
 
-The following Ingress routes HTTP POST requests to the Vector Service at the request level,
-so every pod receives a share of traffic as soon as it's Ready, independent of how or why the replica count changes:
+The following Ingress routes HTTP POST requests to the Vector Service:
 
 {{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/ingress-chart/templates/ingress.yaml" dir=true collapsed=true >}}
 
@@ -527,7 +526,6 @@ Install the collection once from the `k8s-autoscaling/` directory:
 ansible-galaxy collection install -r scripts/requirements.yaml
 ```
 
-The playbook deploys the workloads and runs each experiment in sequence.
 The probe helper (`scripts/probe.py`) waits for the pods to stabilize, measures
 throughput over a 30-second window, and watches the HPA until it reaches
 equilibrium. Helm remains the sole owner of the Deployment and HPA
