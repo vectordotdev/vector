@@ -189,19 +189,19 @@ fn conversion_error_code(
 
     match issue {
         TraceConversionIssue::RejectedSpan {
-            field: IdField::TraceId,
+            field: IdField::TraceId | IdField::LinkTraceId,
             ..
         }
         | TraceConversionIssue::DroppedLink {
-            field: IdField::TraceId,
+            field: IdField::TraceId | IdField::LinkTraceId,
             ..
         } => "invalid_trace_id",
         TraceConversionIssue::RejectedSpan {
-            field: IdField::SpanId | IdField::ParentSpanId,
+            field: IdField::SpanId | IdField::ParentSpanId | IdField::LinkSpanId,
             ..
         }
         | TraceConversionIssue::DroppedLink {
-            field: IdField::SpanId | IdField::ParentSpanId,
+            field: IdField::SpanId | IdField::ParentSpanId | IdField::LinkSpanId,
             ..
         } => "invalid_span_id",
         TraceConversionIssue::MalformedGrouping => "discarded_span",
@@ -220,6 +220,7 @@ fn conversion_error_code(
         TraceConversionIssue::NonconformingStatus => "nonconforming_status",
         TraceConversionIssue::ReversedSpanTimestamps => "reversed_span_timestamps",
         TraceConversionIssue::ClampedTimestamp => "timestamp_clamped",
+        TraceConversionIssue::ClampedDuration => "duration_clamped",
     }
 }
 
