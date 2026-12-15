@@ -136,7 +136,7 @@ helm upgrade --install vector vectordotdev/vector --namespace vector-perf --vers
 
 ### Producer and NGINX
 
-The following Ingress routes HTTP POST requests to the Vector Service at the request level (L7),
+The following Ingress routes HTTP POST requests to the Vector Service at the request level,
 so every pod receives a share of traffic as soon as it's Ready, independent of how or why the replica count changes:
 
 {{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/ingress-chart/templates/ingress.yaml" dir=true collapsed=true >}}
@@ -144,8 +144,7 @@ so every pod receives a share of traffic as soon as it's Ready, independent of h
 The Ingress uses the default 60-second `proxy-read-timeout` and `proxy-send-timeout`.
 See [Handling sudden bursts](#handling-sudden-bursts) for how these timeouts affect delivery.
 
-The producer is [lading](https://github.com/DataDog/lading), configured to
-generate `apache_common` log lines at 60 MiB/s across 100 parallel connections:
+The producer configuration sets lading's workload and connections:
 
 {{< code-file file="content/en/guides/level-up/k8s-autoscaling/manifests/producer-chart/templates/producer.yaml" dir=true collapsed=true >}}
 
@@ -243,10 +242,8 @@ those adjustments, adding pods when CPU utilization rises and removing them
 when demand falls. This makes it a better fit for most deployments with varying
 traffic than a fixed, manually managed replica count.
 
-We can now configure the HPA to keep average CPU utilization around a 70%
-target, leaving headroom without keeping all eight pods running.
-
-We'll do this by first scaling down back to one pod and then setting up HPA.
+Let's scale back to one pod and configure the HPA with a 70% CPU target. This
+leaves headroom without keeping all eight pods running.
 
 {{< collapsible title="Scale down and HPA setup" open="false" >}}
 
@@ -397,10 +394,10 @@ This suggests that the pods in the original HPA run parsed data about
 | Scaling vs. single pod | 1× | 2.89× | 3.19× | **3.18×** |
 | Pod count | manual (1) | manual (3) | manual (8) | **auto (5)** |
 
-The HPA delivers throughput comparable to eight manually scaled pods with three fewer pods and no manual scaling.
-The HPA scales to five pods, matching the prediction
-and keeping CPU at 67% instead of
-leaving each pod with roughly 56% of unused CPU capacity.
+
+The HPA reached throughput comparable to eight manually scaled pods with three fewer pods and no manual scaling.
+It settled at the predicted five pods, with 67% average CPU usage
+instead of leaving each pod with roughly 56% of unused CPU capacity.
 
 ## Handling sudden bursts
 
@@ -530,8 +527,8 @@ Install the collection once from the `k8s-autoscaling/` directory:
 ansible-galaxy collection install -r scripts/requirements.yaml
 ```
 
-The playbook deploys the workloads and runs each experiment in sequence; the
-probe helper (`scripts/probe.py`) waits for the pods to stabilize, measures
+The playbook deploys the workloads and runs each experiment in sequence.
+The probe helper (`scripts/probe.py`) waits for the pods to stabilize, measures
 throughput over a 30-second window, and watches the HPA until it reaches
 equilibrium. Helm remains the sole owner of the Deployment and HPA
 configuration. The probe inherits the same `KUBECONFIG` as the playbook and
