@@ -188,21 +188,7 @@ The pod is pinned near its 1000m CPU limit at 99%, and throughput tops out at
 18.72 MiB/s, confirming the expected CPU ceiling. This per-pod throughput is the
 baseline for the three- and eight-pod measurements.
 
-After collecting the single-pod metrics, scale to three replicas, then eight.
-Collect metrics after each upgrade before continuing to the next replica count:
-
-
-```bash
-# Three pods.
-helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
-  -f values.yaml --set replicas=3 --set autoscaling.enabled=false --wait --timeout=3m
-
-# Collect metrics...
-
-# Eight pods.
-helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
-  -f values.yaml --set replicas=8 --set autoscaling.enabled=false --wait --timeout=3m
-```
+We repeated the same measurements with three and eight pods.
 
 ### Results
 
@@ -506,6 +492,26 @@ You can use any Kubernetes 1.28+ cluster with enough capacity, including a local
 cluster. The [`terraform/`](https://github.com/vectordotdev/vector/tree/master/website/content/en/guides/level-up/k8s-autoscaling/terraform)
 directory provisions the K3s single-node EC2 environment used for the published
 measurements if you want to reduce infrastructure variance.
+
+### Manual scaling commands
+
+From the `k8s-autoscaling/` directory, scale Vector to three pods and collect
+metrics as described in [Manual scaling](#metric-gathering-and-manual-scaling).
+Then scale to eight pods and collect the metrics again:
+
+```bash
+# Three pods.
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
+  -f values.yaml --set replicas=3 --set autoscaling.enabled=false --wait --timeout=3m
+
+# Collect metrics...
+
+# Eight pods.
+helm upgrade vector vectordotdev/vector --namespace vector-perf --version 0.63.0 \
+  -f values.yaml --set replicas=8 --set autoscaling.enabled=false --wait --timeout=3m
+```
+
+### Automated experiments
 
 After deploying the components in [Manual scaling](#metric-gathering-and-manual-scaling), the
 `run-experiment.yaml` Ansible playbook can run all four experiments or one
