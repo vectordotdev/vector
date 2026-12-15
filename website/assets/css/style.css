@@ -226,8 +226,8 @@
   --primary: #28d9f2; /* Vector Greenish Blue */
   --primary-rgb: 40, 217, 242;
 
-  --primary-dark: #00a9bc; /* Vector Darker Greenish Blue */
-  --primary-dark-rgb: 0, 169, 188;
+  --primary-dark: #00717d; /* Readable teal for links on light surfaces */
+  --primary-dark-rgb: 0, 113, 125;
 
   --secondary: #f44af5; /* Vector Magenta */
   --secondary-rgb: 244, 74, 245;
@@ -241,37 +241,33 @@
   --aa-input-border-color-alpha: 0.25;
 }
 
-/* Neutral surfaces make long release notes easier to scan in dark mode.
-   Keep this palette local to release pages, including their navigation. */
-.dark .release-page {
-  --color-dark: var(--color-neutral-900);
-  --color-gray-100: var(--color-neutral-100);
-  --color-gray-200: var(--color-neutral-200);
-  --color-gray-300: var(--color-neutral-300);
-  --color-gray-400: var(--color-neutral-400);
-  --color-gray-500: var(--color-neutral-500);
-  --color-gray-600: var(--color-neutral-600);
-  --color-gray-700: var(--color-neutral-700);
-  --color-gray-800: var(--color-neutral-800);
-  --color-gray-900: var(--color-neutral-900);
+/* Use the same cool gray palette for page backgrounds, cards, code samples,
+   and navigation throughout the site. */
+.dark {
+  --color-dark: var(--color-zinc-900);
+  --color-gray-100: var(--color-zinc-100);
+  --color-gray-200: var(--color-zinc-200);
+  --color-gray-300: var(--color-zinc-300);
+  --color-gray-400: var(--color-zinc-400);
+  --color-gray-500: var(--color-zinc-500);
+  --color-gray-600: var(--color-zinc-600);
+  --color-gray-700: var(--color-zinc-700);
+  --color-gray-800: var(--color-zinc-800);
+  --color-gray-900: var(--color-zinc-900);
 }
 
-.dark .release-page .changelog-card {
-  background-color: var(--color-neutral-800);
+.changelog-card .prose code:not([class^="language-"]) {
+  background-color: var(--color-gray-100);
 }
 
-.dark .release-page .prose code:not([class^="language-"]) {
-  background-color: color-mix(in oklab, var(--color-neutral-700) 50%, var(--color-neutral-800));
+.dark .prose code:not([class^="language-"]) {
+  background-color: color-mix(in oklab, var(--color-gray-700) 50%, var(--color-gray-800));
 }
 
-.dark .release-page .prose pre,
-.dark .release-page .prose .chroma,
-.dark .release-page .has-code-controls {
-  background-color: var(--color-neutral-900);
-}
-
-.dark .release-page #toc {
-  border-color: var(--color-neutral-700);
+.dark .prose pre,
+.dark .prose .chroma,
+.dark .has-code-controls {
+  background-color: var(--color-gray-900);
 }
 
 @layer components {

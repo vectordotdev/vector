@@ -15,7 +15,7 @@ autobenches = false # our benchmarks are not runnable on their own either way
 rust-version = "1.95"
 
 [workspace.package]
-version = "0.64.0-dev"
+version = "0.65.0-dev"
 
 [[bin]]
 name = "vector"
