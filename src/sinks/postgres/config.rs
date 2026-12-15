@@ -366,6 +366,21 @@ impl ValidatedSink for PostgresConfig {
                 let primary_keys = options.primary_keys.clone().to_vec();
                 let order_columns = &options.order_columns;
 
+                // Ensure a direction is only set once for a given column
+                let mut directions = BTreeMap::new();
+                for OrderColumn { name, direction } in &options.order_columns {
+                    if directions
+                        .insert(name, direction)
+                        .is_some_and(|previous| previous != direction)
+                    {
+                        return Err(format!(
+                            "`order_columns` specifies conflicting directions for `{name}`."
+                        )
+                        .into());
+                    }
+                }
+                drop(directions);
+
                 if order_columns.len() < primary_keys.len() {
                     return Err("`order_columns` must start with `primary_keys`.".into());
                 }
@@ -859,6 +874,39 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("expected a map with exactly one entry"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_order_columns_with_conflicting_directions() {
+        use crate::config::ValidatedSink;
+
+        let cfg = serde_yaml::from_str::<PostgresConfig>(indoc::indoc! {r#"
+            endpoint: "postgres://user:password@localhost/default"
+            table: "mytable"
+            on_conflict: do_update
+            do_update:
+              primary_keys:
+                - a
+                - b
+                - c
+              update_column: update
+              order_columns:
+                - a: asc
+                - b: desc
+                - c: desc
+                - dup: asc
+                - dup: desc
+        "#})
+        .unwrap();
+        let err = cfg
+            .validate()
+            .expect_err("order columns with conflicting directions should not validate");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("conflicting directions for `dup`"),
             "unexpected error: {message}"
         );
     }
