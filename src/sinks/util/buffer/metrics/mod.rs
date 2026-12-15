@@ -123,8 +123,6 @@ pub fn compress_distribution(samples: &mut Vec<Sample>) -> Vec<Sample> {
     result
 }
 
-/// Reject a native histogram at a sink that does not support its representation.
-/// Returns true when the caller should drop the metric.
 pub(crate) fn reject_native_histogram(metric: &mut vector_lib::event::Metric) -> bool {
     if matches!(metric.value(), MetricValue::NativeHistogram(_)) {
         vector_lib::internal_event::emit(crate::internal_events::NativeHistogramUnsupported);

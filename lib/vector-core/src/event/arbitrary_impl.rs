@@ -179,9 +179,7 @@ impl Arbitrary for MetricKind {
 }
 
 fn arbitrary_native_histogram(g: &mut Gen) -> MetricValue {
-    // Prometheus native histograms are either integer-typed or
-    // float-typed; count and bucket storage must agree on type
-    // for proto roundtrips to be lossless.
+    // Empty bucket encodings are inferred from counts during protobuf decoding.
     let is_float = bool::arbitrary(g);
     let make_count = |g: &mut Gen| {
         if is_float {
@@ -190,7 +188,6 @@ fn arbitrary_native_histogram(g: &mut Gen) -> MetricValue {
             NativeHistogramCount::Integer(u64::arbitrary(g) % 10_000)
         }
     };
-    // Generate 0..=2 spans and the matching number of bucket values.
     let make_spans_buckets = |g: &mut Gen| {
         let span_count = u8::arbitrary(g) % 3;
         let mut spans = Vec::with_capacity(span_count as usize);
@@ -431,10 +428,7 @@ impl Arbitrary for MetricValue {
             MetricValue::Sketch { sketch } => Box::new(iter::once(MetricValue::Sketch {
                 sketch: sketch.clone(),
             })),
-            // Similar to sketches, native histograms have tightly coupled internal invariants
-            // (spans must match bucket counts, deltas encode running totals) that don't lend
-            // themselves to naive shrinking.
-            native @ MetricValue::NativeHistogram(_) => Box::new(iter::once(native.clone())),
+            MetricValue::NativeHistogram(_) => Box::new(iter::empty()),
         }
     }
 }

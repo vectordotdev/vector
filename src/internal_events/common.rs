@@ -182,7 +182,6 @@ impl<E: std::fmt::Display> InternalEvent for SinkRequestBuildError<E> {
     }
 }
 
-/// A sink cannot represent native histograms without a lossy conversion.
 #[derive(Debug, NamedInternalEvent)]
 pub struct NativeHistogramUnsupported;
 

@@ -80,11 +80,11 @@ fn native_spans_and_buckets(
             .collect();
         let total: usize = raw_spans.iter().map(|&(_, l)| l as usize).sum();
         if is_float {
-            arb_vec(realistic_float().prop_map(f64::abs), total..=total)
+            arb_vec(realistic_float().prop_map(f64::abs), total)
                 .prop_map(move |v| (spans.clone(), NativeHistogramBuckets::FloatCounts(v)))
                 .boxed()
         } else {
-            arb_vec(0i64..100, total..=total)
+            arb_vec(0i64..100, total)
                 .prop_map(move |v| (spans.clone(), NativeHistogramBuckets::IntegerDeltas(v)))
                 .boxed()
         }

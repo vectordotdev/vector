@@ -917,43 +917,45 @@ fn native_histogram_subfields_to_vrl_value(
     wanted: &impl Fn(&str) -> bool,
 ) -> ObjectMap {
     let mut map = ObjectMap::new();
-    for (name, count) in [
-        ("count", histogram.count),
-        ("zero_count", histogram.zero_count),
-    ] {
-        insert_if_wanted(&mut map, wanted, name, || {
-            native_histogram_count_to_vrl_value(count)
-        });
-    }
-    for (name, value) in [
-        ("sum", histogram.sum),
-        ("zero_threshold", histogram.zero_threshold),
-    ] {
-        insert_if_wanted(&mut map, wanted, name, || metric_float_to_vrl_value(value));
-    }
+    insert_if_wanted(&mut map, wanted, "count", || {
+        native_histogram_count_to_vrl_value(histogram.count)
+    });
+    insert_if_wanted(&mut map, wanted, "zero_count", || {
+        native_histogram_count_to_vrl_value(histogram.zero_count)
+    });
+    insert_if_wanted(&mut map, wanted, "sum", || {
+        metric_float_to_vrl_value(histogram.sum)
+    });
+    insert_if_wanted(&mut map, wanted, "zero_threshold", || {
+        metric_float_to_vrl_value(histogram.zero_threshold)
+    });
     insert_if_wanted(&mut map, wanted, "schema", || Value::from(histogram.schema));
-    for (name, spans) in [
-        ("positive_spans", &histogram.positive_spans),
-        ("negative_spans", &histogram.negative_spans),
-    ] {
-        insert_if_wanted(&mut map, wanted, name, || {
-            Value::Array(
-                spans
-                    .iter()
-                    .copied()
-                    .map(native_histogram_span_to_vrl_value)
-                    .collect(),
-            )
-        });
-    }
-    for (name, buckets) in [
-        ("positive_buckets", &histogram.positive_buckets),
-        ("negative_buckets", &histogram.negative_buckets),
-    ] {
-        insert_if_wanted(&mut map, wanted, name, || {
-            native_histogram_buckets_to_vrl_value(buckets)
-        });
-    }
+    insert_if_wanted(&mut map, wanted, "positive_spans", || {
+        Value::Array(
+            histogram
+                .positive_spans
+                .iter()
+                .copied()
+                .map(native_histogram_span_to_vrl_value)
+                .collect(),
+        )
+    });
+    insert_if_wanted(&mut map, wanted, "negative_spans", || {
+        Value::Array(
+            histogram
+                .negative_spans
+                .iter()
+                .copied()
+                .map(native_histogram_span_to_vrl_value)
+                .collect(),
+        )
+    });
+    insert_if_wanted(&mut map, wanted, "positive_buckets", || {
+        native_histogram_buckets_to_vrl_value(&histogram.positive_buckets)
+    });
+    insert_if_wanted(&mut map, wanted, "negative_buckets", || {
+        native_histogram_buckets_to_vrl_value(&histogram.negative_buckets)
+    });
     insert_if_wanted(&mut map, wanted, "reset_hint", || {
         match histogram.reset_hint {
             NativeHistogramResetHint::Unknown => "unknown",
@@ -2739,43 +2741,34 @@ mod test {
         cases
     }
 
-    fn native_histogram_cases() -> Vec<(MetricValue, &'static str, Value)> {
-        let mut cases = Vec::new();
-        for (count, zero_count, buckets, empty_buckets) in [
+    fn native_histogram_cases() -> [(MetricValue, &'static str, Value); 2] {
+        let integer = serde_json::json!({
+            "count": {"integer": 5},
+            "sum": 7.5,
+            "schema": -1,
+            "zero_threshold": 0.001,
+            "zero_count": {"integer": 0},
+            "positive_spans": [{"offset": -2, "length": 2}],
+            "positive_buckets": {"integer_deltas": [3, -1]},
+            "negative_spans": [],
+            "negative_buckets": {"integer_deltas": []},
+            "reset_hint": "no",
+        });
+        let mut float = integer.clone();
+        float["count"] = serde_json::json!({"float": 5.0});
+        float["zero_count"] = serde_json::json!({"float": 0.0});
+        float["positive_buckets"] = serde_json::json!({"float_counts": [3.0, 2.0]});
+        float["negative_buckets"] = serde_json::json!({"float_counts": []});
+
+        [integer, float].map(|payload| {
             (
-                serde_json::json!({"integer": 5}),
-                serde_json::json!({"integer": 0}),
-                serde_json::json!({"integer_deltas": [3, -1]}),
-                serde_json::json!({"integer_deltas": []}),
-            ),
-            (
-                serde_json::json!({"float": 5.0}),
-                serde_json::json!({"float": 0.0}),
-                serde_json::json!({"float_counts": [3.0, 2.0]}),
-                serde_json::json!({"float_counts": []}),
-            ),
-        ] {
-            let payload = serde_json::json!({
-                "count": count,
-                "sum": 7.5,
-                "schema": -1,
-                "zero_threshold": 0.001,
-                "zero_count": zero_count,
-                "positive_spans": [{"offset": -2, "length": 2}],
-                "positive_buckets": buckets,
-                "negative_spans": [],
-                "negative_buckets": empty_buckets,
-                "reset_hint": "no",
-            });
-            cases.push((
                 MetricValue::NativeHistogram(Box::new(
                     serde_json::from_value(payload.clone()).unwrap(),
                 )),
                 "native_histogram",
                 serde_json::from_value(payload).unwrap(),
-            ));
-        }
-        cases
+            )
+        })
     }
 
     #[test]
@@ -2829,13 +2822,12 @@ mod test {
 
     #[test]
     fn native_histogram_value_is_read_only() {
-        for (value, field, _) in native_histogram_cases() {
-            let mut target = metric_target_with_queries(value.clone(), &[]);
-            let path = OwnedTargetPath::event(owned_value_path!(field, "schema"));
-            assert!(target.target_insert(&path, Value::from(1)).is_err());
-            assert!(target.target_remove(&path, false).is_err());
-            assert_eq!(into_metric(target).value(), &value);
-        }
+        let [(value, field, _), _] = native_histogram_cases();
+        let mut target = metric_target_with_queries(value.clone(), &[]);
+        let path = OwnedTargetPath::event(owned_value_path!(field, "schema"));
+        assert!(target.target_insert(&path, Value::from(1)).is_err());
+        assert!(target.target_remove(&path, false).is_err());
+        assert_eq!(into_metric(target).value(), &value);
     }
 
     #[test]

@@ -492,55 +492,43 @@ impl MetricCollector for TimeSeries {
         tags: Option<&MetricTags>,
         histogram: &vector_lib::event::metric::NativeHistogram,
     ) {
-        let vector_lib::event::metric::NativeHistogram {
-            count,
-            sum,
-            schema,
-            zero_threshold,
-            zero_count,
-            positive_spans,
-            positive_buckets,
-            negative_spans,
-            negative_buckets,
-            reset_hint,
-        } = histogram;
-
         let timestamp = timestamp_millis.unwrap_or_else(|| self.default_timestamp());
 
-        let proto_count = match count {
-            NativeHistogramCount::Integer(v) => Count::CountInt(*v),
-            NativeHistogramCount::Float(v) => Count::CountFloat(*v),
+        let proto_count = match histogram.count {
+            NativeHistogramCount::Integer(v) => Count::CountInt(v),
+            NativeHistogramCount::Float(v) => Count::CountFloat(v),
         };
 
-        let proto_zero_count = match zero_count {
-            NativeHistogramCount::Integer(v) => ZeroCount::ZeroCountInt(*v),
-            NativeHistogramCount::Float(v) => ZeroCount::ZeroCountFloat(*v),
+        let proto_zero_count = match histogram.zero_count {
+            NativeHistogramCount::Integer(v) => ZeroCount::ZeroCountInt(v),
+            NativeHistogramCount::Float(v) => ZeroCount::ZeroCountFloat(v),
         };
 
-        let proto_reset_hint = match reset_hint {
+        let proto_reset_hint = match histogram.reset_hint {
             NativeHistogramResetHint::Unknown => ResetHint::Unknown,
             NativeHistogramResetHint::Yes => ResetHint::Yes,
             NativeHistogramResetHint::No => ResetHint::No,
             NativeHistogramResetHint::Gauge => ResetHint::Gauge,
         };
 
-        let (positive_deltas, positive_counts) = match positive_buckets {
+        let (positive_deltas, positive_counts) = match &histogram.positive_buckets {
             NativeHistogramBuckets::IntegerDeltas(d) => (d.clone(), Vec::new()),
             NativeHistogramBuckets::FloatCounts(c) => (Vec::new(), c.clone()),
         };
 
-        let (negative_deltas, negative_counts) = match negative_buckets {
+        let (negative_deltas, negative_counts) = match &histogram.negative_buckets {
             NativeHistogramBuckets::IntegerDeltas(d) => (d.clone(), Vec::new()),
             NativeHistogramBuckets::FloatCounts(c) => (Vec::new(), c.clone()),
         };
 
         let histogram = proto::Histogram {
             count: Some(proto_count),
-            sum: *sum,
-            schema: *schema,
-            zero_threshold: *zero_threshold,
+            sum: histogram.sum,
+            schema: histogram.schema,
+            zero_threshold: histogram.zero_threshold,
             zero_count: Some(proto_zero_count),
-            negative_spans: negative_spans
+            negative_spans: histogram
+                .negative_spans
                 .iter()
                 .map(|s| proto::BucketSpan {
                     offset: s.offset,
@@ -549,7 +537,8 @@ impl MetricCollector for TimeSeries {
                 .collect(),
             negative_deltas,
             negative_counts,
-            positive_spans: positive_spans
+            positive_spans: histogram
+                .positive_spans
                 .iter()
                 .map(|s| proto::BucketSpan {
                     offset: s.offset,

@@ -41,7 +41,6 @@ impl ToValue for () {
     }
 }
 
-// Heap allocation does not change the configuration representation.
 impl<T: Configurable> Configurable for Box<T> {
     fn referenceable_name() -> Option<&'static str> {
         T::referenceable_name()

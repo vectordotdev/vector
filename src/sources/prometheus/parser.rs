@@ -215,13 +215,13 @@ fn reparse_groups(
                 }
             }
             GroupKind::NativeHistogram(metrics) => {
-                for (key, metric) in metrics {
-                    if skip_nan_values && metric.histogram.sum.is_nan() {
+                for (key, histogram) in metrics {
+                    if skip_nan_values && histogram.sum.is_nan() {
                         continue;
                     }
 
                     let tags = combine_tags(key.labels, tag_overrides.clone());
-                    let value = proto_histogram_to_native(metric.histogram);
+                    let value = proto_histogram_to_native(histogram);
 
                     result.push(
                         Metric::new(group.name.clone(), metric_kind, value)

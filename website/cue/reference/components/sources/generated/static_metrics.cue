@@ -194,61 +194,35 @@ generated: components: sources: static_metrics: configuration: {
 						}
 						native_histogram: {
 							description: """
-								A Prometheus-style native (exponential) histogram.
+								A Prometheus native histogram, preserving its sparse exponential bucket representation.
 
-								Native histograms use exponential bucket boundaries determined by a `schema` parameter, allowing for high
-								resolution at low cost. Unlike `AggregatedHistogram` which uses fixed bucket boundaries, native histograms use
-								sparse buckets indexed by integer keys, where adjacent buckets grow by a factor of `2^(2^-schema)`.
-
-								See <https://prometheus.io/docs/specs/native_histograms/> for details.
+								See <https://prometheus.io/docs/specs/native_histograms/>.
 								"""
 							required: true
 							type: object: options: {
 								count: {
-									description: """
-										The total number of observations.
-
-										May use integer or floating-point encoding, independently of the reset hint.
-										"""
-									required: true
-									type:     _schemaDefinitions["vector_core::event::metric::value::NativeHistogramCount"]
+									description: "The total number of observations."
+									required:    true
+									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramCount"]
 								}
 								negative_buckets: {
-									description: """
-										Bucket values for negative buckets.
-
-										For integer counts, these are deltas from the previous bucket (first is absolute). For float counts, these
-										are absolute values. The interpretation depends on the `count` type.
-										"""
-									required: true
-									type:     _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
+									description: "Bucket values for negative buckets."
+									required:    true
+									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
 								}
 								negative_spans: {
-									description: """
-										A span of consecutive populated buckets in a native histogram.
-
-										Spans of populated negative buckets.
-										"""
-									required: true
+									description: "Spans of populated negative buckets."
+									required:    true
 									type: array: items: type: _schemaDefinitions["vector_core::event::metric::value::NativeHistogramSpan"]
 								}
 								positive_buckets: {
-									description: """
-										Bucket values for positive buckets.
-
-										For integer counts, these are deltas from the previous bucket (first is absolute). For float counts, these
-										are absolute values. The interpretation depends on the `count` type.
-										"""
-									required: true
-									type:     _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
+									description: "Bucket values for positive buckets."
+									required:    true
+									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
 								}
 								positive_spans: {
-									description: """
-										A span of consecutive populated buckets in a native histogram.
-
-										Spans of populated positive buckets.
-										"""
-									required: true
+									description: "Spans of populated positive buckets."
+									required:    true
 									type: array: items: type: _schemaDefinitions["vector_core::event::metric::value::NativeHistogramSpan"]
 								}
 								reset_hint: {
@@ -283,7 +257,7 @@ generated: components: sources: static_metrics: configuration: {
 								}
 								zero_threshold: {
 									description: """
-										The width of the "zero bucket".
+										The threshold of the "zero bucket".
 
 										Observations in `[-zero_threshold, zero_threshold]` are counted in the zero bucket rather than in positive
 										or negative exponential buckets.

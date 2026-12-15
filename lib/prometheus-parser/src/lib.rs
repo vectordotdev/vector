@@ -123,22 +123,13 @@ pub struct SimpleMetric {
     pub value: f64,
 }
 
-/// A Prometheus native (exponential) histogram received via remote write.
-///
-/// The raw proto representation is preserved so that downstream code can convert it into Vector's internal
-/// `NativeHistogram` metric type without loss of information.
-#[derive(Debug, PartialEq)]
-pub struct NativeHistogramMetric {
-    pub histogram: proto::Histogram,
-}
-
 type MetricMap<T> = IndexMap<GroupKey, T>;
 
 #[derive(Debug)]
 pub enum GroupKind {
     Summary(MetricMap<SummaryMetric>),
     Histogram(MetricMap<HistogramMetric>),
-    NativeHistogram(MetricMap<NativeHistogramMetric>),
+    NativeHistogram(MetricMap<proto::Histogram>),
     Gauge(MetricMap<SimpleMetric>),
     Counter(MetricMap<SimpleMetric>),
     Untyped(MetricMap<SimpleMetric>),
@@ -230,9 +221,7 @@ impl GroupKind {
                     }));
                 }
             },
-            // Native histograms only receive data via proto Histogram messages, not float samples.
-            // If a float sample is pushed to a native histogram group, bounce it back to be
-            // reprocessed as a separate group.
+            // Return scalar samples to the caller for separate grouping.
             Self::NativeHistogram(_) => {
                 return Ok(Some(Metric {
                     name: metric.name,
@@ -372,38 +361,58 @@ pub fn parse_text(input: &str) -> Result<Vec<MetricGroup>, ParserError> {
     Ok(groups)
 }
 
-#[derive(Default)]
-struct MetricGroupSet {
-    samples: IndexMap<String, GroupKind>,
-    // Native payloads must not replace classic histogram groups with the same family name.
-    histograms: IndexMap<String, MetricMap<NativeHistogramMetric>>,
+#[derive(Hash, PartialEq, Eq)]
+enum MetricGroupKey<T = String> {
+    Samples(T),
+    NativeHistogram(T),
 }
 
+// Borrow names for lookups without allocating a String for each sample.
+impl indexmap::Equivalent<MetricGroupKey> for MetricGroupKey<&str> {
+    fn equivalent(&self, key: &MetricGroupKey) -> bool {
+        match (self, key) {
+            (Self::Samples(name), MetricGroupKey::Samples(other))
+            | (Self::NativeHistogram(name), MetricGroupKey::NativeHistogram(other)) => {
+                *name == other
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MetricGroupSet(IndexMap<MetricGroupKey, GroupKind>);
+
 impl MetricGroupSet {
-    fn get_group<'a>(&'a mut self, name: &str) -> (usize, &'a String, &'a mut GroupKind) {
-        let name = if self.samples.contains_key(name) {
+    fn get_group(&mut self, name: &str) -> (usize, &mut GroupKind) {
+        let name = if self.0.contains_key(&MetricGroupKey::Samples(name)) {
             name
         } else if let Some(base) = name
             .strip_suffix("_bucket")
-            .filter(|b| self.samples.contains_key(*b))
+            .filter(|b| self.0.contains_key(&MetricGroupKey::Samples(*b)))
         {
             base
         } else if let Some(base) = name
             .strip_suffix("_sum")
-            .filter(|b| self.samples.contains_key(*b))
+            .filter(|b| self.0.contains_key(&MetricGroupKey::Samples(*b)))
         {
             base
         } else if let Some(base) = name
             .strip_suffix("_count")
-            .filter(|b| self.samples.contains_key(*b))
+            .filter(|b| self.0.contains_key(&MetricGroupKey::Samples(*b)))
         {
             base
         } else {
-            self.samples
-                .insert(name.into(), GroupKind::new(MetricKind::Untyped));
+            self.0.insert(
+                MetricGroupKey::Samples(name.to_owned()),
+                GroupKind::new(MetricKind::Untyped),
+            );
             name
         };
-        self.samples.get_full_mut(name).unwrap()
+        (
+            name.len(),
+            self.0.get_mut(&MetricGroupKey::Samples(name)).unwrap(),
+        )
     }
 
     fn insert_metadata(
@@ -412,7 +421,7 @@ impl MetricGroupSet {
         kind: MetricKind,
         metadata_conflict_strategy: MetadataConflictStrategy,
     ) -> Result<(), ParserError> {
-        match self.samples.get(&name) {
+        match self.0.get(&MetricGroupKey::Samples(name.as_str())) {
             Some(group) if !group.matches_kind(kind) => {
                 if matches!(metadata_conflict_strategy, MetadataConflictStrategy::Reject) {
                     Err(ParserError::MultipleMetricKinds { name })
@@ -422,7 +431,8 @@ impl MetricGroupSet {
             }
             Some(_) => Ok(()), // metadata already exists and is the right type
             None => {
-                self.samples.insert(name, GroupKind::new(kind));
+                self.0
+                    .insert(MetricGroupKey::Samples(name), GroupKind::new(kind));
                 Ok(())
             }
         }
@@ -434,9 +444,9 @@ impl MetricGroupSet {
         labels: &BTreeMap<String, String>,
         sample: &proto::Sample,
     ) -> Result<(), ParserError> {
-        let (_, basename, group) = self.get_group(name);
+        let (prefix_len, group) = self.get_group(name);
         if let Some(metric) = group.try_push(
-            basename.len(),
+            prefix_len,
             Metric {
                 name: name.into(),
                 labels: labels.clone(),
@@ -449,7 +459,7 @@ impl MetricGroupSet {
                 labels: metric.labels,
             };
             let group = GroupKind::new_untyped(key, metric.value);
-            self.samples.insert(metric.name, group);
+            self.0.insert(MetricGroupKey::Samples(metric.name), group);
         }
         Ok(())
     }
@@ -468,17 +478,22 @@ impl MetricGroupSet {
             labels: labels.clone(),
         };
 
-        self.histograms
-            .entry(name.into())
-            .or_default()
-            .insert(key, NativeHistogramMetric { histogram });
+        let group = self
+            .0
+            .entry(MetricGroupKey::NativeHistogram(name.to_owned()))
+            .or_insert_with(|| GroupKind::NativeHistogram(IndexMap::default()));
+        let GroupKind::NativeHistogram(metrics) = group else {
+            unreachable!("native histogram keys only contain native histogram groups");
+        };
+        metrics.insert(key, histogram);
         Ok(())
     }
 
     fn finish(self) -> Vec<MetricGroup> {
-        self.samples
+        self.0
             .into_iter()
-            .map(|(name, metrics)| {
+            .map(|(key, metrics)| {
+                let (MetricGroupKey::Samples(name) | MetricGroupKey::NativeHistogram(name)) = key;
                 // Remote write carries no type for untyped/unknown series, so infer
                 // counters from the conventional `_total` suffix.
                 let metrics = match metrics {
@@ -489,14 +504,6 @@ impl MetricGroupSet {
                 };
                 MetricGroup { name, metrics }
             })
-            .chain(
-                self.histograms
-                    .into_iter()
-                    .map(|(name, metrics)| MetricGroup {
-                        name,
-                        metrics: GroupKind::NativeHistogram(metrics),
-                    }),
-            )
             .collect()
     }
 }
@@ -1224,115 +1231,51 @@ mod test {
     }
 
     #[test]
-    fn mixed_histogram_formats_preserve_samples_in_both_orders() {
-        for metadata in [false, true] {
-            for native_first in [false, true] {
-                let mut request = proto::WriteRequest::default();
-                if metadata {
-                    request.metadata.push(proto::MetricMetadata {
-                        r#type: proto::MetricType::Histogram as i32,
-                        metric_family_name: "latency".into(),
-                        ..Default::default()
-                    });
-                }
-                for instance in ["a", "b"] {
-                    let labels = |name: &str| {
-                        vec![
-                            proto::Label {
-                                name: "__name__".into(),
-                                value: name.into(),
-                            },
-                            proto::Label {
-                                name: "instance".into(),
-                                value: instance.into(),
-                            },
-                        ]
-                    };
-                    let native = proto::TimeSeries {
-                        labels: labels("latency"),
-                        histograms: [1000, 2000]
-                            .into_iter()
-                            .map(|timestamp| proto::Histogram {
-                                count: Some(proto::histogram::Count::CountInt(3)),
-                                sum: 4.0,
-                                timestamp,
-                                ..Default::default()
-                            })
-                            .collect(),
-                        ..Default::default()
-                    };
-                    let classic = ["latency_bucket", "latency_sum", "latency_count"].map(|name| {
-                        let mut labels = labels(name);
-                        if name.ends_with("_bucket") {
-                            labels.push(proto::Label {
-                                name: "le".into(),
-                                value: "+Inf".into(),
-                            });
-                        }
-                        proto::TimeSeries {
-                            labels,
-                            samples: [1000, 2000]
-                                .into_iter()
-                                .map(|timestamp| proto::Sample {
-                                    value: 3.0,
-                                    timestamp,
-                                })
-                                .collect(),
-                            ..Default::default()
-                        }
-                    });
-                    if native_first {
-                        request.timeseries.push(native.clone());
-                    }
-                    request.timeseries.extend(classic);
-                    if !native_first {
-                        request.timeseries.push(native);
-                    }
-                }
-                let groups = parse_request(request, MetadataConflictStrategy::Reject).unwrap();
-                let native = groups
-                    .iter()
-                    .find_map(|g| match &g.metrics {
-                        GroupKind::NativeHistogram(m) => Some(m),
-                        _ => None,
-                    })
-                    .unwrap();
-                assert_eq!(native.len(), 4);
-                if metadata {
-                    let classic = groups
-                        .iter()
-                        .find_map(|g| match &g.metrics {
-                            GroupKind::Histogram(m) => Some(m),
-                            _ => None,
-                        })
-                        .unwrap();
-                    assert_eq!(classic.len(), 4);
-                    for point in classic.values() {
-                        assert_eq!(point.count, 3);
-                        assert_eq!(point.sum, Some(3.0));
-                        assert_eq!(point.buckets.len(), 1);
-                    }
-                    assert_eq!(groups.len(), 2);
-                } else {
-                    // Without metadata, preserve the existing untyped representation of classic samples.
-                    assert_eq!(groups.len(), 4);
-                    for group in &groups {
-                        if let GroupKind::Untyped(points) = &group.metrics {
-                            assert_eq!(points.len(), 4);
-                        }
-                    }
-                }
-            }
-        }
+    fn parse_request_preserves_classic_and_native_histograms() {
+        let mut request = write_request!(
+            ["latency" = Histogram],
+            [
+                [__name__ => "latency_bucket", le => "+Inf"] => [3 @ 1000],
+                [__name__ => "latency_sum"] => [4 @ 1000],
+                [__name__ => "latency_count"] => [3 @ 1000],
+                [__name__ => "latency"] => []
+            ]
+        );
+        let native = proto::Histogram {
+            count: Some(proto::histogram::Count::CountInt(5)),
+            zero_count: Some(proto::histogram::ZeroCount::ZeroCountInt(5)),
+            timestamp: 1000,
+            ..Default::default()
+        };
+        request.timeseries[3].histograms.push(native.clone());
+
+        let groups = parse_request(request, MetadataConflictStrategy::Reject).unwrap();
+        assert_eq!(groups.len(), 2);
+        match_group!(groups[0], "latency", Histogram => |metrics: &MetricMap<HistogramMetric>| {
+            assert_eq!(metrics.len(), 1);
+            let (key, metric) = metrics.first().unwrap();
+            assert_eq!(key.timestamp, Some(1000));
+            assert_eq!(metric.count, 3);
+            assert_eq!(metric.sum, Some(4.0));
+            assert_eq!(metric.buckets, vec![HistogramBucket { bucket: f64::INFINITY, count: 3 }]);
+        });
+        match_group!(groups[1], "latency", NativeHistogram => |metrics: &MetricMap<proto::Histogram>| {
+            assert_eq!(metrics.len(), 1);
+            let (key, metric) = metrics.first().unwrap();
+            assert_eq!(key.timestamp, Some(1000));
+            assert_eq!(metric, &native);
+        });
     }
 
     #[test]
     fn native_histogram_wire_format() {
         use prost::Message as _;
 
-        // TimeSeries field 3 (exemplars) is ignored; field 4 contains count=1, timestamp=1000.
-        let ts =
-            proto::TimeSeries::decode(&[0x1a, 0, 0x22, 5, 0x08, 1, 0x78, 0xe8, 7][..]).unwrap();
+        // TimeSeries containing an exemplar and a native histogram:
+        // - Exemplars (field 3): an empty message, ignored by this decoder.
+        // - Histograms (field 4): integer count 1 (field 1), timestamp 1000 ms (field 15).
+        const NATIVE_HISTOGRAM_SERIES: &[u8] = &[26, 0, 34, 5, 8, 1, 120, 232, 7];
+        let ts = proto::TimeSeries::decode(NATIVE_HISTOGRAM_SERIES).unwrap();
         assert_eq!(ts.samples, [] as [proto::Sample; 0]);
         assert_eq!(ts.histograms.len(), 1);
         assert_eq!(

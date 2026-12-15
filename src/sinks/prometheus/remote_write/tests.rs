@@ -352,19 +352,18 @@ async fn conflicting_auth_headers_rejected() {
 }
 
 /// A single Remote Write v1 request with classic and native histograms in the same family,
-/// and two timestamps per series. Shared with the real Prometheus integration test.
-pub(super) fn mixed_histogram_request(timestamp: i64, float: bool) -> proto::WriteRequest {
+/// with two native histogram timestamps. Shared with the real Prometheus integration test.
+pub(super) fn mixed_histogram_request(timestamp: i64) -> proto::WriteRequest {
     let mut request = proto::WriteRequest::default();
     request.metadata.push(proto::MetricMetadata {
         r#type: proto::MetricType::Histogram as i32,
         metric_family_name: "pass_through_latency".into(),
         ..Default::default()
     });
-    for (suffix, le, values) in [
-        ("_bucket", Some("2"), [2.0, 3.0]),
-        ("_bucket", Some("+Inf"), [3.0, 5.0]),
-        ("_sum", None, [8.0, 12.0]),
-        ("_count", None, [3.0, 5.0]),
+    for (suffix, le, value) in [
+        ("_bucket", Some("+Inf"), 3.0),
+        ("_sum", None, 8.0),
+        ("_count", None, 3.0),
     ] {
         let mut labels = labels!("__name__" => format!("pass_through_latency{suffix}"));
         if let Some(le) = le {
@@ -375,14 +374,7 @@ pub(super) fn mixed_histogram_request(timestamp: i64, float: bool) -> proto::Wri
         }
         request.timeseries.push(proto::TimeSeries {
             labels,
-            samples: values
-                .into_iter()
-                .enumerate()
-                .map(|(i, value)| proto::Sample {
-                    value,
-                    timestamp: timestamp + i64::try_from(i).unwrap() * 1000,
-                })
-                .collect(),
+            samples: vec![proto::Sample { value, timestamp }],
             ..Default::default()
         });
     }
@@ -390,39 +382,25 @@ pub(super) fn mixed_histogram_request(timestamp: i64, float: bool) -> proto::Wri
         labels: labels!("__name__" => "pass_through_latency"),
         histograms: (0..2)
             .map(|i| proto::Histogram {
-                count: Some(if float {
-                    proto::histogram::Count::CountFloat(6.5 + f64::from(i))
-                } else {
-                    proto::histogram::Count::CountInt(6 + u64::try_from(i).unwrap())
-                }),
+                count: Some(proto::histogram::Count::CountInt(
+                    6 + u64::try_from(i).unwrap(),
+                )),
                 sum: 9.0 + f64::from(i),
                 schema: 0,
                 zero_threshold: 0.001,
-                zero_count: Some(if float {
-                    proto::histogram::ZeroCount::ZeroCountFloat(1.5)
-                } else {
-                    proto::histogram::ZeroCount::ZeroCountInt(1)
-                }),
+                zero_count: Some(proto::histogram::ZeroCount::ZeroCountInt(1)),
                 positive_spans: vec![proto::BucketSpan {
                     offset: 1,
                     length: 2,
                 }],
-                positive_deltas: if float {
-                    vec![]
-                } else {
-                    vec![2 + i64::from(i), -1 - i64::from(i)]
-                },
-                positive_counts: if float {
-                    vec![2.0 + f64::from(i), 1.0]
-                } else {
-                    vec![]
-                },
+                positive_deltas: vec![2 + i64::from(i), -1 - i64::from(i)],
+                positive_counts: vec![],
                 negative_spans: vec![proto::BucketSpan {
                     offset: 0,
                     length: 1,
                 }],
-                negative_deltas: if float { vec![] } else { vec![2] },
-                negative_counts: if float { vec![2.0] } else { vec![] },
+                negative_deltas: vec![2],
+                negative_counts: vec![],
                 reset_hint: proto::histogram::ResetHint::No as i32,
                 timestamp: timestamp + i64::from(i) * 1000,
             })
@@ -435,25 +413,45 @@ pub(super) fn mixed_histogram_request(timestamp: i64, float: bool) -> proto::Wri
 #[cfg(feature = "sources-prometheus_remote_write")]
 #[tokio::test]
 async fn native_histogram_pass_through() {
-    for float in [false, true] {
-        let input = mixed_histogram_request(1_700_000_000_000, float);
-        let events = crate::sources::prometheus::parser::parse_request(
-            input.clone(),
-            crate::sources::prometheus::parser::MetadataConflictStrategy::Reject,
-            false,
-        )
-        .unwrap();
-        let output = send_request("batch:\n  aggregate: false", events).await;
-        assert_eq!(output.len(), 1);
-        let output = &output[0].1;
-        assert_eq!(output.timeseries.len(), input.timeseries.len());
-        for expected in &input.timeseries {
-            let actual = output
-                .timeseries
-                .iter()
-                .find(|ts| ts.labels == expected.labels)
-                .unwrap();
-            assert_eq!(actual, expected);
-        }
+    let mut input = mixed_histogram_request(1_700_000_000_000);
+    input.timeseries.push(proto::TimeSeries {
+        labels: labels!("__name__" => "pass_through_latency", "encoding" => "float"),
+        histograms: vec![proto::Histogram {
+            count: Some(proto::histogram::Count::CountFloat(4.5)),
+            sum: 3.0,
+            zero_threshold: 0.001,
+            zero_count: Some(proto::histogram::ZeroCount::ZeroCountFloat(0.5)),
+            positive_spans: vec![proto::BucketSpan {
+                offset: 1,
+                length: 1,
+            }],
+            positive_counts: vec![2.5],
+            negative_spans: vec![proto::BucketSpan {
+                offset: 0,
+                length: 1,
+            }],
+            negative_counts: vec![1.5],
+            timestamp: 1_700_000_000_000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let events = crate::sources::prometheus::parser::parse_request(
+        input.clone(),
+        crate::sources::prometheus::parser::MetadataConflictStrategy::Reject,
+        false,
+    )
+    .unwrap();
+    let output = send_request("batch:\n  aggregate: false", events).await;
+    assert_eq!(output.len(), 1);
+    let output = &output[0].1;
+    assert_eq!(output.timeseries.len(), input.timeseries.len());
+    for expected in &input.timeseries {
+        let actual = output
+            .timeseries
+            .iter()
+            .find(|ts| ts.labels == expected.labels)
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 }

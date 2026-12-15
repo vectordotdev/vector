@@ -1,2 +1,1 @@
-global:
-  scrape_interval: 1s
+{}

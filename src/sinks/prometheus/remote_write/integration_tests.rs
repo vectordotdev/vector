@@ -9,17 +9,16 @@ use super::tests::*;
 use crate::{
     SourceSender,
     config::{SinkConfig as _, SinkContext, SourceConfig as _, SourceContext},
-    event::{Event, EventStatus, metric::MetricValue},
+    event::{Event, metric::MetricValue},
     sinks::{
         influxdb::test_util::{cleanup_v1, format_timestamp, onboarding_v1, query_v1},
         prometheus::remote_write::config::RemoteWriteConfig,
-        util::{HttpEndpoint, test::build_test_server},
+        util::HttpEndpoint,
     },
     sources::prometheus::PrometheusRemoteWriteConfig,
     test_util::{
-        self,
         components::{HTTP_SINK_TAGS, assert_sink_compliance},
-        wait_for_tcp,
+        retry_until, wait_for_tcp,
     },
     tls::{self, TlsConfig},
 };
@@ -122,36 +121,45 @@ fn create_events(name_range: Range<i32>, value: impl Fn(f64) -> f64) -> Vec<Even
         .collect()
 }
 
-/// Forward samples from Prometheus in one mixed request, preserving both timestamps.
+/// Verify Prometheus → Vector → Prometheus preserves two native histogram timestamps alongside classic samples.
 #[tokio::test]
 async fn native_histogram_prometheus_pass_through() {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let timestamp = (chrono::Utc::now().timestamp() - 10) * 1000;
-    let mut input = mixed_histogram_request(timestamp, false);
+    let mut input = mixed_histogram_request(timestamp);
     for series in &mut input.timeseries {
         series.labels.push(proto::Label {
             name: "test_run".into(),
             value: timestamp.to_string(),
         });
     }
-    let body = collect_prometheus_native_request(&client, &input).await;
-    forward_native_request(&client, body).await;
-    assert_prometheus_histogram_samples(&client, &input, timestamp).await;
-}
-
-async fn collect_prometheus_native_request(
-    client: &reqwest::Client,
-    input: &proto::WriteRequest,
-) -> bytes::Bytes {
     let address = std::env::var("NATIVE_HISTOGRAM_RECEIVE_ADDRESS")
         .unwrap_or_else(|_| "127.0.0.1:9103".into())
         .to_socket_addrs()
         .unwrap()
         .next()
         .unwrap();
-    let (mut requests, trigger, server) = build_test_server(address);
-    let capture = tokio::spawn(server);
+    let (tx, events) = SourceSender::new_test();
+    let source: PrometheusRemoteWriteConfig =
+        serde_yaml::from_str(&format!("address: {address}\npath: /api/v1/write")).unwrap();
+    let source = tokio::spawn(
+        source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap(),
+    );
     wait_for_tcp(address).await;
+
+    let sink: RemoteWriteConfig = serde_yaml::from_str(&format!(
+        "endpoint: {}/api/v1/write\nbatch:\n  aggregate: false",
+        native_prometheus_url("receiver"),
+    ))
+    .unwrap();
+    let (sink, _) = sink.build(SinkContext::default()).await.unwrap();
+    let sink = tokio::spawn(sink.run(events.map(Into::into)));
 
     let body = snap::raw::Encoder::new()
         .compress_vec(&input.encode_to_vec())
@@ -168,80 +176,14 @@ async fn collect_prometheus_native_request(
         .error_for_status()
         .unwrap();
 
-    let expected_points: usize = input
-        .timeseries
-        .iter()
-        .map(|ts| ts.samples.len() + ts.histograms.len())
-        .sum();
-    let request = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut collected = proto::WriteRequest::default();
-        let mut points = 0;
-        while points < expected_points {
-            let (_, body) = requests.next().await.unwrap();
-            let decoded = snap::raw::Decoder::new().decompress_vec(&body).unwrap();
-            let request = proto::WriteRequest::decode(decoded.as_slice()).unwrap();
-            collected.metadata.extend(request.metadata);
-            for series in request.timeseries {
-                if input.timeseries.iter().any(|ts| ts.labels == series.labels) {
-                    points += series.samples.len() + series.histograms.len();
-                    collected.timeseries.push(series);
-                }
-            }
-        }
-        collected
-    })
-    .await
-    .expect("Prometheus did not send all samples");
-    drop(trigger);
-    capture.await.unwrap().unwrap();
-
-    // Control the request boundary rather than relying on Prometheus's batching.
-    snap::raw::Encoder::new()
-        .compress_vec(&request.encode_to_vec())
-        .unwrap()
-        .into()
-}
-
-async fn forward_native_request(client: &reqwest::Client, body: bytes::Bytes) {
-    let (_guard, source_address) = test_util::addr::next_addr();
-    let (tx, mut events) = SourceSender::new_test_finalize(EventStatus::Delivered);
-    let source: PrometheusRemoteWriteConfig =
-        serde_yaml::from_str(&format!("address: {source_address}")).unwrap();
-    let source = tokio::spawn(
-        source
-            .build(SourceContext::new_test(tx, None))
-            .await
-            .unwrap(),
-    );
-    wait_for_tcp(source_address).await;
-    client
-        .post(format!("http://{source_address}/"))
-        .header("Content-Type", "application/x-protobuf")
-        .header("Content-Encoding", "snappy")
-        .body(body)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    // The HTTP source sends all events before completing its response.
-    let events = test_util::collect_ready(&mut events);
-    assert_ne!(events.len(), 0);
+    assert_prometheus_histogram_samples(&client, &input).await;
     source.abort();
-
-    let sink: RemoteWriteConfig = serde_yaml::from_str(&format!(
-        "endpoint: {}/api/v1/write\nbatch:\n  aggregate: false",
-        native_prometheus_url("receiver"),
-    ))
-    .unwrap();
-    let (sink, _) = sink.build(SinkContext::default()).await.unwrap();
-    sink.run_events(events).await.unwrap();
+    sink.abort();
 }
 
 async fn assert_prometheus_histogram_samples(
     client: &reqwest::Client,
     input: &proto::WriteRequest,
-    timestamp: i64,
 ) {
     for expected in &input.timeseries {
         let selector = expected
@@ -250,48 +192,62 @@ async fn assert_prometheus_histogram_samples(
             .map(|label| format!(r#"{}="{}""#, label.name, label.value))
             .collect::<Vec<_>>()
             .join(",");
-        let response: Value = client
-            .get(format!(
-                "{}/api/v1/query",
-                native_prometheus_url("receiver")
-            ))
-            .query(&[("query", format!("{{{selector}}}[5m]"))])
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let field = if expected.samples.is_empty() {
+            "histograms"
+        } else {
+            "values"
+        };
+        let expected_points = expected.samples.len() + expected.histograms.len();
+        let response = retry_until(
+            || async {
+                let response: Value = client
+                    .get(format!(
+                        "{}/api/v1/query",
+                        native_prometheus_url("receiver")
+                    ))
+                    .query(&[("query", format!("{{{selector}}}[5m]"))])
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                match response["data"]["result"][0][field].as_array() {
+                    Some(points) if points.len() >= expected_points => Ok(response),
+                    _ => Err(()),
+                }
+            },
+            Duration::from_millis(100),
+            Duration::from_secs(30),
+        )
+        .await;
         assert_eq!(response["status"], "success");
         let series = response["data"]["result"].as_array().unwrap();
         assert_eq!(series.len(), 1, "{selector}: {response}");
-        let native = !expected.histograms.is_empty();
-        let points = series[0][if native { "histograms" } else { "values" }]
-            .as_array()
-            .unwrap();
-        assert_eq!(points.len(), 2, "{selector}: {response}");
-        for (i, point) in points.iter().enumerate() {
+        let points = series[0][field].as_array().unwrap();
+        assert_eq!(points.len(), expected_points, "{selector}: {response}");
+        for (point, sample) in points.iter().zip(&expected.samples) {
             assert_eq!(
                 point[0].as_f64().unwrap(),
-                f64::from(u32::try_from(timestamp / 1000).unwrap())
-                    + f64::from(u32::try_from(i).unwrap())
+                f64::from(u32::try_from(sample.timestamp / 1000).unwrap())
             );
-            if native {
-                let proto::histogram::Count::CountInt(count) =
-                    expected.histograms[i].count.unwrap()
-                else {
-                    panic!("fixture must use integer histograms");
-                };
-                assert_eq!(point[1]["count"], count.to_string());
-                assert_eq!(point[1]["sum"], expected.histograms[i].sum.to_string());
-            } else {
-                assert_eq!(
-                    point[1].as_str().unwrap().parse::<f64>().unwrap(),
-                    expected.samples[i].value
-                );
-            }
+            assert_eq!(
+                point[1].as_str().unwrap().parse::<f64>().unwrap(),
+                sample.value
+            );
+        }
+        for (point, histogram) in points.iter().zip(&expected.histograms) {
+            assert_eq!(
+                point[0].as_f64().unwrap(),
+                f64::from(u32::try_from(histogram.timestamp / 1000).unwrap())
+            );
+            let proto::histogram::Count::CountInt(count) = histogram.count.unwrap() else {
+                panic!("fixture must use integer histograms");
+            };
+            assert_eq!(point[1]["count"], count.to_string());
+            assert_eq!(point[1]["sum"], histogram.sum.to_string());
         }
     }
 }

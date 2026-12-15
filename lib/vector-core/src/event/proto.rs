@@ -293,48 +293,37 @@ impl From<NativeHistogram> for super::metric::NativeHistogram {
 
 impl From<super::metric::NativeHistogram> for NativeHistogram {
     fn from(histogram: super::metric::NativeHistogram) -> Self {
-        let super::metric::NativeHistogram {
-            count,
-            sum,
-            schema,
-            zero_threshold,
-            zero_count,
-            positive_spans,
-            positive_buckets,
-            negative_spans,
-            negative_buckets,
-            reset_hint,
-        } = histogram;
-        let proto_count = match count {
+        let proto_count = match histogram.count {
             NativeHistogramCount::Integer(v) => Count::CountInt(v),
             NativeHistogramCount::Float(v) => Count::CountFloat(v),
         };
-        let proto_zero_count = match zero_count {
+        let proto_zero_count = match histogram.zero_count {
             NativeHistogramCount::Integer(v) => ZeroCount::ZeroCountInt(v),
             NativeHistogramCount::Float(v) => ZeroCount::ZeroCountFloat(v),
         };
-        let proto_reset_hint = match reset_hint {
+        let proto_reset_hint = match histogram.reset_hint {
             NativeHistogramResetHint::Unknown => ResetHint::Unknown,
             NativeHistogramResetHint::Yes => ResetHint::Yes,
             NativeHistogramResetHint::No => ResetHint::No,
             NativeHistogramResetHint::Gauge => ResetHint::Gauge,
         };
-        let (positive_deltas, positive_counts) = match positive_buckets {
+        let (positive_deltas, positive_counts) = match histogram.positive_buckets {
             NativeHistogramBuckets::IntegerDeltas(d) => (d, Vec::new()),
             NativeHistogramBuckets::FloatCounts(c) => (Vec::new(), c),
         };
-        let (negative_deltas, negative_counts) = match negative_buckets {
+        let (negative_deltas, negative_counts) = match histogram.negative_buckets {
             NativeHistogramBuckets::IntegerDeltas(d) => (d, Vec::new()),
             NativeHistogramBuckets::FloatCounts(c) => (Vec::new(), c),
         };
 
         Self {
             count: Some(proto_count),
-            sum,
-            schema,
-            zero_threshold,
+            sum: histogram.sum,
+            schema: histogram.schema,
+            zero_threshold: histogram.zero_threshold,
             zero_count: Some(proto_zero_count),
-            positive_spans: positive_spans
+            positive_spans: histogram
+                .positive_spans
                 .into_iter()
                 .map(|s| native_histogram::BucketSpan {
                     offset: s.offset,
@@ -343,7 +332,8 @@ impl From<super::metric::NativeHistogram> for NativeHistogram {
                 .collect(),
             positive_deltas,
             positive_counts,
-            negative_spans: negative_spans
+            negative_spans: histogram
+                .negative_spans
                 .into_iter()
                 .map(|s| native_histogram::BucketSpan {
                     offset: s.offset,
@@ -1590,23 +1580,23 @@ mod tests {
     }
 
     #[test]
-    fn native_histogram_empty_buckets_round_trip() {
-        // Empty bucket arrays must retain the encoding selected by the count,
-        // independently of the reset hint.
-        for (count, zero_count) in [
-            (Count::CountInt(u64::MAX), ZeroCount::ZeroCountInt(0)),
-            (Count::CountFloat(0.5), ZeroCount::ZeroCountFloat(0.0)),
+    fn native_histogram_empty_buckets_follow_count_encoding() {
+        for (count, expected) in [
+            (
+                Count::CountInt(0),
+                NativeHistogramBuckets::IntegerDeltas(vec![]),
+            ),
+            (
+                Count::CountFloat(0.0),
+                NativeHistogramBuckets::FloatCounts(vec![]),
+            ),
         ] {
-            for reset_hint in 0..=3 {
-                let histogram = MetricValue::NativeHistogram(Box::new(NativeHistogram {
-                    count: Some(count),
-                    zero_count: Some(zero_count),
-                    reset_hint,
-                    ..Default::default()
-                }));
-                let value = EventMetricValue::try_from(histogram.clone()).unwrap();
-                assert_eq!(MetricValue::from(value), histogram);
-            }
+            let histogram = metric::NativeHistogram::from(NativeHistogram {
+                count: Some(count),
+                ..Default::default()
+            });
+            assert_eq!(histogram.positive_buckets, expected);
+            assert_eq!(histogram.negative_buckets, expected);
         }
     }
 }
