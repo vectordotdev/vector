@@ -1,7 +1,7 @@
 //! This sink sends data to Google Chronicles unstructured log entries endpoint.
 //! See <https://cloud.google.com/chronicle/docs/reference/ingestion-api#unstructuredlogentries>
 //! for more information.
-use std::{collections::HashMap, io, time::Duration};
+use std::{collections::HashMap, io};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{future::BoxFuture, task::Poll};
@@ -700,19 +700,6 @@ impl RetryLogic for ChronicleRetryLogic {
             ChronicleResponseError::HttpError { error } => error.is_retriable(),
         }
     }
-
-    // https://cloud.google.com/chronicle/docs/reference/ingestion-api#frequently_asked_questions
-    fn retry_delay(&self, error: &Self::Error) -> Option<Duration> {
-        match error {
-            ChronicleResponseError::ServerError {
-                code: StatusCode::TOO_MANY_REQUESTS,
-            } => Some(Duration::from_secs(30)),
-            ChronicleResponseError::ServerError { code } if code.is_server_error() => {
-                Some(Duration::from_secs(1))
-            }
-            _ => None,
-        }
-    }
 }
 
 impl Service<ChronicleRequest> for ChronicleService {
@@ -849,21 +836,6 @@ mod unit_tests {
         };
         let logic = ChronicleRetryLogic { retry_unauthorized };
         assert_eq!(logic.is_retriable_error(&error), retry_unauthorized);
-    }
-
-    #[rstest]
-    #[case(StatusCode::TOO_MANY_REQUESTS, Some(Duration::from_secs(30)))]
-    #[case(StatusCode::SERVICE_UNAVAILABLE, Some(Duration::from_secs(1)))]
-    #[case(StatusCode::REQUEST_TIMEOUT, None)]
-    fn waits_documented_minimum_before_retry(
-        #[case] code: StatusCode,
-        #[case] delay: Option<Duration>,
-    ) {
-        let error = ChronicleResponseError::ServerError { code };
-        let logic = ChronicleRetryLogic {
-            retry_unauthorized: false,
-        };
-        assert_eq!(logic.retry_delay(&error), delay);
     }
 
     #[tokio::test]
