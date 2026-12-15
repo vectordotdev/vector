@@ -114,9 +114,10 @@ fn is_explicit_cipher_name(entry: &str) -> bool {
 /// The ciphers offered and accepted by the TLS contexts Vector builds. See
 /// [`set_cipher_policy`] for which contexts those are.
 ///
-/// A `None` field keeps that context's default. When `cipher_list` is `None` and only
-/// `ciphersuites` is set, the context keeps its default TLS 1.2 ciphers (including any configured
-/// by OpenSSL's `system_default`).
+/// A `None` field leaves the corresponding cipher list up to the context. Vector's OpenSSL
+/// connector and acceptor builders set their own TLS 1.2 cipher lists, which can override
+/// `CipherString` from OpenSSL's `system_default`. Set `cipher_list` to enforce an explicit
+/// TLS 1.2 allowlist on those contexts.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CipherPolicy {
     /// Explicit TLS 1.2 and earlier cipher names, colon separated (OpenSSL or IANA names), for
