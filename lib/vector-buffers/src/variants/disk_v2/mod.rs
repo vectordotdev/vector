@@ -290,19 +290,24 @@ where
             .await
             .context(WriterSeekFailedSnafu)?;
 
-        let mut unread_buffer_size = reader
+        let mut recovered = reader
             .reconcile_checkpoint_window(writer_file_size_before_validation)
             .await
             .context(ReaderSeekFailedSnafu)?;
+        let mut unread_buffer_size = recovered.unread_buffer_size;
         if writer
             .align_with_reader_ahead_checkpoint(unread_buffer_size)
             .await
             .context(WriterSeekFailedSnafu)?
         {
-            unread_buffer_size = reader
+            recovered = reader
                 .reconcile_checkpoint_window(writer_file_size_before_validation)
                 .await
                 .context(ReaderSeekFailedSnafu)?;
+            unread_buffer_size = recovered.unread_buffer_size;
+        }
+        if recovered.reader_starts_after_checkpoint {
+            reader.mark_startup_after_durable_checkpoint();
         }
         reader
             .seek_to_next_record()

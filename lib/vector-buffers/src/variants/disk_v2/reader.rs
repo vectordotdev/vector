@@ -480,6 +480,7 @@ where
     data_file_record_count: u64,
     data_file_marked_record_count: u64,
     ready_to_read: bool,
+    startup_after_durable_checkpoint: bool,
     input_exhausted: bool,
     record_acks: OrderedAcknowledgements<u64, u64>,
     data_file_acks: OrderedAcknowledgements<u64, ()>,
@@ -508,6 +509,7 @@ where
             data_file_record_count: 0,
             data_file_marked_record_count: 0,
             ready_to_read: false,
+            startup_after_durable_checkpoint: false,
             input_exhausted: false,
             record_acks: OrderedAcknowledgements::from_acked(next_expected_record_id),
             data_file_acks: OrderedAcknowledgements::from_acked(0),
@@ -894,6 +896,13 @@ where
         }
     }
 
+    /// Marks the reader as starting in a file whose frames are all unread after the durable
+    /// checkpoint: either an exact preceding-file checkpoint or a same-file recovery boundary
+    /// with no acknowledged prefix.
+    pub(super) fn mark_startup_after_durable_checkpoint(&mut self) {
+        self.startup_after_durable_checkpoint = true;
+    }
+
     /// Seeks to where this reader previously left off.
     ///
     /// In cases where Vector has restarted, but the reader hasn't yet finished a file, we would
@@ -924,6 +933,21 @@ where
             last_acknowledged_record_id = ledger_last,
             "Seeking to last acknowledged record for reader."
         );
+
+        if self.startup_after_durable_checkpoint {
+            // Recovery established that the reader starts in a file whose acknowledged prefix is
+            // empty and every frame in it is unread. There are no acknowledged records to replay
+            // here. Leave leading corrupt unread frames for the normal read path to account for
+            // after initialization instead of consuming them without dropped-read accounting.
+            self.startup_after_durable_checkpoint = false;
+            self.last_reader_record_id = ledger_last;
+            self.ready_to_read = true;
+            debug!(
+                last_record_id_read = ledger_last,
+                "Reader starts after the durable checkpoint; skipping startup replay."
+            );
+            return Ok(());
+        }
 
         // We may end up in a situation where a data file hasn't yet been physically deleted but
         // we've moved on to the next data file, including acknowledging records within it. If
