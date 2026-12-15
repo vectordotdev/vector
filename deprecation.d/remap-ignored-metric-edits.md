@@ -8,9 +8,14 @@ This behavior is deprecated. In v0.67.0 or later, `remap` validates metric edits
 either all of them or none. If validation fails, `remap` logs an error and forwards the original metric. Logs and
 traces aren't affected.
 
-Before upgrading, check for unsupported fields such as `.team`, invalid values such as `.gauge.value = "abc"`, and
-deletions of required fields such as `del(.name)`. If the transform also handles logs or traces, use `is_metric()` to
-guard the edits that metrics don't support:
+Before upgrading to v0.67.0, check your `remap` programs for metric edits such as:
+
+- Writes to unsupported fields, such as `.team = "payments"`
+- Invalid values, such as `.gauge.value = "abc"`
+- Deletions of required fields, such as `del(.name)`
+
+If the transform handles only metrics, remove these edits. If it also handles logs or traces, use `is_metric()`
+(available in v0.64.0 and later) to guard the edits that metrics don't support:
 
 ```yaml
 source: |
