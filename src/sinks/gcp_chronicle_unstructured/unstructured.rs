@@ -1,7 +1,7 @@
 //! This sink sends data to Google Chronicles unstructured log entries endpoint.
 //! See <https://cloud.google.com/chronicle/docs/reference/ingestion-api#unstructuredlogentries>
 //! for more information.
-use std::{collections::HashMap, io};
+use std::{collections::HashMap, io, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{future::BoxFuture, task::Poll};
@@ -383,8 +383,11 @@ impl ChronicleUnstructuredConfig {
 
         let partitioner = self.partitioner();
 
+        let retry_logic = ChronicleRetryLogic {
+            retry_unauthorized: matches!(creds, GcpAuthenticator::Credentials(_)),
+        };
         let svc = ServiceBuilder::new()
-            .settings(request, ChronicleRetryLogic)
+            .settings(request, retry_logic)
             .service(ChronicleService::new(client, base_url, creds));
 
         let request_builder = ChronicleRequestBuilder::new(self)?;
@@ -676,7 +679,10 @@ pub enum ChronicleResponseError {
 }
 
 #[derive(Clone)]
-struct ChronicleRetryLogic;
+struct ChronicleRetryLogic {
+    /// Only OAuth tokens are refreshed between attempts; an API key would fail again.
+    retry_unauthorized: bool,
+}
 
 impl RetryLogic for ChronicleRetryLogic {
     type Error = ChronicleResponseError;
@@ -685,13 +691,26 @@ impl RetryLogic for ChronicleRetryLogic {
 
     fn is_retriable_error(&self, error: &Self::Error) -> bool {
         match error {
-            ChronicleResponseError::ServerError { code } => {
-                *code == StatusCode::UNAUTHORIZED
-                    || RetryStrategy::Default
-                        .retry_action::<()>(*code)
-                        .is_retryable()
-            }
+            ChronicleResponseError::ServerError {
+                code: StatusCode::UNAUTHORIZED,
+            } => self.retry_unauthorized,
+            ChronicleResponseError::ServerError { code } => RetryStrategy::Default
+                .retry_action::<()>(*code)
+                .is_retryable(),
             ChronicleResponseError::HttpError { error } => error.is_retriable(),
+        }
+    }
+
+    // https://cloud.google.com/chronicle/docs/reference/ingestion-api#frequently_asked_questions
+    fn retry_delay(&self, error: &Self::Error) -> Option<Duration> {
+        match error {
+            ChronicleResponseError::ServerError {
+                code: StatusCode::TOO_MANY_REQUESTS,
+            } => Some(Duration::from_secs(30)),
+            ChronicleResponseError::ServerError { code } if code.is_server_error() => {
+                Some(Duration::from_secs(1))
+            }
+            _ => None,
         }
     }
 }
@@ -807,7 +826,6 @@ mod unit_tests {
     }
 
     #[rstest]
-    #[case(StatusCode::UNAUTHORIZED, true)]
     #[case(StatusCode::REQUEST_TIMEOUT, true)]
     #[case(StatusCode::TOO_MANY_REQUESTS, true)]
     #[case(StatusCode::SERVICE_UNAVAILABLE, true)]
@@ -816,7 +834,36 @@ mod unit_tests {
     #[case(StatusCode::NOT_IMPLEMENTED, false)]
     fn retries_expected_statuses(#[case] code: StatusCode, #[case] retriable: bool) {
         let error = ChronicleResponseError::ServerError { code };
-        assert_eq!(ChronicleRetryLogic.is_retriable_error(&error), retriable);
+        let logic = ChronicleRetryLogic {
+            retry_unauthorized: false,
+        };
+        assert_eq!(logic.is_retriable_error(&error), retriable);
+    }
+
+    #[rstest]
+    fn retries_unauthorized_only_with_refreshable_credentials(
+        #[values(true, false)] retry_unauthorized: bool,
+    ) {
+        let error = ChronicleResponseError::ServerError {
+            code: StatusCode::UNAUTHORIZED,
+        };
+        let logic = ChronicleRetryLogic { retry_unauthorized };
+        assert_eq!(logic.is_retriable_error(&error), retry_unauthorized);
+    }
+
+    #[rstest]
+    #[case(StatusCode::TOO_MANY_REQUESTS, Some(Duration::from_secs(30)))]
+    #[case(StatusCode::SERVICE_UNAVAILABLE, Some(Duration::from_secs(1)))]
+    #[case(StatusCode::REQUEST_TIMEOUT, None)]
+    fn waits_documented_minimum_before_retry(
+        #[case] code: StatusCode,
+        #[case] delay: Option<Duration>,
+    ) {
+        let error = ChronicleResponseError::ServerError { code };
+        let logic = ChronicleRetryLogic {
+            retry_unauthorized: false,
+        };
+        assert_eq!(logic.retry_delay(&error), delay);
     }
 
     #[tokio::test]
