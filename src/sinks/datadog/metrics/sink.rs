@@ -328,7 +328,7 @@ mod tests {
     use std::{collections::HashSet, num::NonZeroU32, time::Duration};
 
     use chrono::{DateTime, Utc};
-    use futures_util::{FutureExt as _, StreamExt as _, stream};
+    use futures_util::{FutureExt as _, Stream, StreamExt as _, stream};
     use proptest::prelude::*;
     use vector_lib::metric_tags;
     use vector_lib::{
@@ -349,6 +349,24 @@ mod tests {
         CountAggregationConfig, aggregate_counts,
     };
     use crate::sinks::{datadog::metrics::config::SeriesApiVersion, util::SinkBuilderExt};
+
+    fn batch_metrics(
+        input: impl Stream<Item = Metric> + Unpin,
+        settings: BatcherSettings,
+        aggregate_counts_enabled: bool,
+    ) -> impl Stream<Item = Vec<Metric>> + Unpin {
+        input
+            .batched_partitioned(
+                DatadogMetricsTypePartitioner {
+                    series_api_version: SeriesApiVersion::V2,
+                    aggregate_counts_enabled,
+                },
+                settings.timeout,
+                move |_| metric_batch_config(settings, aggregate_counts_enabled),
+            )
+            .unwrap_infallible()
+            .map(|(_, batch)| batch)
+    }
 
     #[tokio::test(start_paused = true)]
     async fn request_batching_accounts_for_aggregated_count_finalizers() {
@@ -374,19 +392,10 @@ mod tests {
                 ..settings
             };
             let input = stream::iter([metric]).chain(stream::pending());
-            let mut batches = input
-                .batched_partitioned(
-                    DatadogMetricsTypePartitioner {
-                        series_api_version: SeriesApiVersion::V2,
-                        aggregate_counts_enabled,
-                    },
-                    settings.timeout,
-                    move |_| metric_batch_config(settings, aggregate_counts_enabled),
-                )
-                .unwrap_infallible();
+            let mut batches = batch_metrics(input, settings, aggregate_counts_enabled);
             let before = tokio::time::Instant::now();
             let immediate = batches.next().now_or_never();
-            let (_, batch) = if aggregate_counts_enabled {
+            let batch = if aggregate_counts_enabled {
                 immediate
                     .expect("retained finalizers must flush before the long timeout")
                     .unwrap()
@@ -436,20 +445,14 @@ mod tests {
                 size_limit: metric.size_of() + 1,
                 item_limit: 100_000,
             };
-            let mut batches = stream::iter([metric])
-                .chain(stream::pending())
-                .batched_partitioned(
-                    DatadogMetricsTypePartitioner {
-                        series_api_version: SeriesApiVersion::V2,
-                        aggregate_counts_enabled: true,
-                    },
-                    settings.timeout,
-                    move |_| metric_batch_config(settings, true),
-                )
-                .unwrap_infallible();
+            let mut batches = batch_metrics(
+                stream::iter([metric]).chain(stream::pending()),
+                settings,
+                true,
+            );
             assert!(batches.next().now_or_never().is_none());
             tokio::time::advance(settings.timeout).await;
-            let (_, batch) = batches.next().await.unwrap();
+            let batch = batches.next().await.unwrap();
             assert_eq!(batch.len(), 1);
             assert!((&mut receiver).now_or_never().is_none());
             batch[0].metadata().update_status(EventStatus::Delivered);
@@ -486,22 +489,17 @@ mod tests {
                 size_limit: count.size_of() + 2 * rate.size_of() + 1,
                 ..settings
             };
-            let batches = stream::iter([rate.clone(), count, rate])
-                .batched_partitioned(
-                    DatadogMetricsTypePartitioner {
-                        series_api_version: SeriesApiVersion::V2,
-                        aggregate_counts_enabled,
-                    },
-                    settings.timeout,
-                    move |_| metric_batch_config(settings, aggregate_counts_enabled),
-                )
-                .unwrap_infallible()
-                .collect::<Vec<_>>()
-                .await;
+            let batches = batch_metrics(
+                stream::iter([rate.clone(), count, rate]),
+                settings,
+                aggregate_counts_enabled,
+            )
+            .collect::<Vec<_>>()
+            .await;
             assert_eq!(batches.len(), if aggregate_counts_enabled { 2 } else { 1 });
             let metrics = batches
                 .into_iter()
-                .flat_map(|(_, batch)| {
+                .flat_map(|batch| {
                     sort_and_collapse_counters_by_series_and_timestamp(
                         batch,
                         aggregate_counts_enabled,
@@ -561,63 +559,50 @@ mod tests {
     }
 
     #[test]
-    fn collapse_keeps_count_and_rate_intervals_separate() {
-        let timestamp = Utc::now();
-        let input = vec![
-            create_counter("requests", 3.0).with_timestamp(Some(timestamp)),
-            create_counter("requests", 10.0)
-                .with_timestamp(Some(timestamp))
-                .with_interval_ms(NonZeroU32::new(1_000)),
-            create_counter("requests", 20.0)
-                .with_timestamp(Some(timestamp))
-                .with_interval_ms(NonZeroU32::new(2_000)),
-            create_counter("requests", 4.0).with_timestamp(Some(timestamp)),
-        ];
-        let output = sort_and_collapse_counters_by_series_and_timestamp(input, false);
-        assert_eq!(output.len(), 3);
-        for (metric, (interval, value)) in output.iter().zip([
-            (None, 7.0),
-            (NonZeroU32::new(1_000), 10.0),
-            (NonZeroU32::new(2_000), 20.0),
-        ]) {
-            assert_eq!(metric.interval_ms(), interval);
-            assert_eq!(metric.value(), &MetricValue::Counter { value });
-        }
-    }
-
-    #[test]
-    fn collapse_rates_with_equivalent_encoded_intervals() {
-        let timestamp = Utc::now();
-        let mut input = vec![create_counter("requests", 3.0).with_timestamp(Some(timestamp))];
-        for (interval, value) in [
-            (1_000, 10.0),
-            (1_100, 20.0),
-            (1_500, 30.0),
-            (1_900, 40.0),
-            (2_000, 50.0),
+    fn collapse_keeps_counts_and_encoded_rate_intervals_separate() {
+        for (input, expected, interval_divisor, modes) in [
+            (
+                vec![(0, 3.0), (1_000, 10.0), (2_000, 20.0), (0, 4.0)],
+                [(None, 7.0), (Some(1_000), 10.0), (Some(2_000), 20.0)],
+                1,
+                &[false][..],
+            ),
+            (
+                vec![
+                    (0, 3.0),
+                    (1_000, 10.0),
+                    (1_100, 20.0),
+                    (1_500, 30.0),
+                    (1_900, 40.0),
+                    (2_000, 50.0),
+                ],
+                [(None, 3.0), (Some(1), 100.0), (Some(2), 50.0)],
+                1_000,
+                &[false, true][..],
+            ),
         ] {
-            input.push(
-                create_counter("requests", value)
-                    .with_timestamp(Some(timestamp))
-                    .with_interval_ms(NonZeroU32::new(interval)),
-            );
-        }
-        for aggregate_counts_enabled in [false, true] {
-            let output = sort_and_collapse_counters_by_series_and_timestamp(
-                input.clone(),
-                aggregate_counts_enabled,
-            );
-            assert_eq!(output.len(), 3);
-            for (metric, (interval, value)) in
-                output
-                    .iter()
-                    .zip([(None, 3.0), (Some(1), 100.0), (Some(2), 50.0)])
-            {
-                assert_eq!(
-                    metric.interval_ms().map(|interval| interval.get() / 1_000),
-                    interval
-                );
-                assert_eq!(metric.value(), &MetricValue::Counter { value });
+            let timestamp = Utc::now();
+            let input: Vec<_> = input
+                .into_iter()
+                .map(|(interval, value)| {
+                    create_counter("requests", value)
+                        .with_timestamp(Some(timestamp))
+                        .with_interval_ms(NonZeroU32::new(interval))
+                })
+                .collect();
+            for &enabled in modes {
+                let output =
+                    sort_and_collapse_counters_by_series_and_timestamp(input.clone(), enabled);
+                assert_eq!(output.len(), expected.len());
+                for (metric, (interval, value)) in output.iter().zip(expected) {
+                    assert_eq!(
+                        metric
+                            .interval_ms()
+                            .map(|interval| interval.get() / interval_divisor),
+                        interval
+                    );
+                    assert_eq!(metric.value(), &MetricValue::Counter { value });
+                }
             }
         }
     }

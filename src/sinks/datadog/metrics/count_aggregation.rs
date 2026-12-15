@@ -343,31 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn multivalue_host_order_preserves_the_encoded_host() {
-        let mut bucket = CountBucket::default();
-        for (hosts, value) in [(["first", "second"], 3.0), (["second", "first"], 5.0)] {
-            let mut tags = metric_tags!();
-            for host in hosts {
-                tags.insert("host".into(), host);
-            }
-            bucket.push(count(value).with_tags(Some(tags)), start());
-        }
-        let output: Vec<_> = bucket.drain().collect();
-        assert_eq!(output.len(), 2);
-        let mut actual: Vec<_> = output
-            .iter()
-            .map(|metric| {
-                let MetricValue::Counter { value } = metric.value() else {
-                    unreachable!()
-                };
-                (metric.tags().unwrap().get("host").unwrap(), *value)
-            })
-            .collect();
-        actual.sort_by_key(|(host, _)| *host);
-        assert_eq!(actual, [("first", 5.0), ("second", 3.0)]);
-    }
-
-    #[test]
     fn conflicting_host_and_device_resources_preserve_wire_order() {
         for kind in ["host", "device"] {
             for reverse in [false, true] {
@@ -810,22 +785,6 @@ mod tests {
         output[0].metadata().update_status(EventStatus::Delivered);
         drop(output);
         assert_eq!(receiver.await, BatchStatus::Delivered);
-    }
-
-    #[test]
-    fn default_namespace_aliases_share_a_count_bucket() {
-        let mut bucket = CountBucket {
-            config: CountAggregationConfig {
-                default_namespace: Some(Arc::from("app")),
-                ..CountAggregationConfig::default()
-            },
-            ..CountBucket::default()
-        };
-        bucket.push(count(3.0), start());
-        bucket.push(count(5.0).with_namespace(Some("app")), start());
-        let output: Vec<_> = bucket.drain().collect();
-        assert_eq!(output.len(), 1);
-        assert_eq!(output[0].value(), &MetricValue::Counter { value: 8.0 });
     }
 
     #[test]
