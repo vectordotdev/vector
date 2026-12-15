@@ -59,12 +59,12 @@ pub struct KubernetesEventsConfig {
     #[configurable(metadata(docs::type_unit = "seconds", docs::human_name = "Maximum Event Age"))]
     pub max_event_age_seconds: u64,
 
-    /// Keep `metadata.managedFields` in emitted events.
+    /// Controls whether `metadata.managedFields` is kept in emitted events.
     ///
     /// Kubernetes uses this field to record which client manages which fields of the Event for
     /// server-side apply. It is rarely useful for analyzing events and makes each payload larger,
-    /// so it is removed by default, including from `old_event` and the deduplication cache.
-    pub include_managed_fields: bool,
+    /// so it is omitted by default, including from `old_event` and the deduplication cache.
+    pub managed_fields: KubernetesEventsManagedFields,
 
     /// Deduplication settings.
     pub deduplication: KubernetesEventsDeduplicationConfig,
@@ -155,11 +155,37 @@ pub struct KubernetesEventsDeduplicationConfig {
     #[configurable(metadata(docs::type_unit = "events"))]
     pub max_entries: NonZeroUsize,
 
-    /// When enabled, the previous version of the event is included in the emitted payload on updates.
+    /// Controls whether the previous version of the event is included in the emitted payload on updates.
     ///
-    /// This keeps a full copy of each tracked event in the deduplication cache, which increases
-    /// memory usage.
-    pub include_previous_event: bool,
+    /// When set to `include`, a full copy of each tracked event is kept in the deduplication cache
+    /// and attached as `old_event` when available, which increases memory usage.
+    pub previous_event: KubernetesEventsPreviousEvent,
+}
+
+/// Controls whether `metadata.managedFields` is retained on emitted Kubernetes events.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum KubernetesEventsManagedFields {
+    /// Remove `metadata.managedFields` from emitted events, `old_event`, and the deduplication cache.
+    #[default]
+    Omit,
+
+    /// Preserve `metadata.managedFields` in emitted events, `old_event`, and the deduplication cache.
+    Include,
+}
+
+/// Controls whether the previous version of a Kubernetes event is attached on updates.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum KubernetesEventsPreviousEvent {
+    /// Do not cache full event payloads or attach `old_event` on updates.
+    #[default]
+    Omit,
+
+    /// Cache full event payloads in the deduplication cache and attach `old_event` on updates when available.
+    Include,
 }
 
 impl Default for KubernetesEventsDeduplicationConfig {
@@ -167,7 +193,7 @@ impl Default for KubernetesEventsDeduplicationConfig {
         Self {
             retention_seconds: DEFAULT_DEDUPE_RETENTION_SECS,
             max_entries: DEFAULT_DEDUPE_MAX_ENTRIES,
-            include_previous_event: false,
+            previous_event: KubernetesEventsPreviousEvent::default(),
         }
     }
 }
@@ -249,7 +275,7 @@ impl Default for KubernetesEventsConfig {
             selectors: KubernetesEventsSelectorsConfig::default(),
             include: KubernetesEventsIncludeConfig::default(),
             max_event_age_seconds: DEFAULT_MAX_EVENT_AGE_SECS,
-            include_managed_fields: false,
+            managed_fields: KubernetesEventsManagedFields::default(),
             deduplication: KubernetesEventsDeduplicationConfig::default(),
             watch_timeout_seconds: DEFAULT_WATCH_TIMEOUT_SECS,
             leader_election: KubernetesEventsLeaderElectionConfig::default(),
@@ -353,6 +379,32 @@ mod tests {
         assert!(
             !leader_election.contains_key("identity"),
             "generated config must not emit an identity placeholder: {leader_election:?}"
+        );
+    }
+
+    #[test]
+    fn deserialize_managed_fields_and_previous_event_enums() {
+        let default_cfg: KubernetesEventsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            default_cfg.managed_fields,
+            KubernetesEventsManagedFields::Omit
+        );
+        assert_eq!(
+            default_cfg.deduplication.previous_event,
+            KubernetesEventsPreviousEvent::Omit
+        );
+
+        let include_cfg: KubernetesEventsConfig = serde_json::from_str(
+            r#"{"managed_fields": "include", "deduplication": {"previous_event": "include"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            include_cfg.managed_fields,
+            KubernetesEventsManagedFields::Include
+        );
+        assert_eq!(
+            include_cfg.deduplication.previous_event,
+            KubernetesEventsPreviousEvent::Include
         );
     }
 

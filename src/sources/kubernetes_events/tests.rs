@@ -11,6 +11,7 @@ use super::{
     config::{
         self, KubernetesEventsConfig, KubernetesEventsDeduplicationConfig,
         KubernetesEventsIncludeConfig, KubernetesEventsLeaderElectionConfig,
+        KubernetesEventsManagedFields, KubernetesEventsPreviousEvent,
     },
     deduper::{DedupResult, Deduper},
     kube_timestamp,
@@ -443,10 +444,13 @@ async fn handle_event_filters_age_identity_and_watch_verb() {
 
 #[tokio::test]
 async fn caches_event_payload_only_when_previous_event_is_enabled() {
-    for include_previous_event in [false, true] {
+    for (previous_event, expected_cached) in [
+        (KubernetesEventsPreviousEvent::Omit, false),
+        (KubernetesEventsPreviousEvent::Include, true),
+    ] {
         let mut source = make_source_with_config(&KubernetesEventsConfig {
             deduplication: KubernetesEventsDeduplicationConfig {
-                include_previous_event,
+                previous_event,
                 ..Default::default()
             },
             ..KubernetesEventsConfig::default()
@@ -461,10 +465,10 @@ async fn caches_event_payload_only_when_previous_event_is_enabled() {
             )
             .expect("event should be emitted");
 
-        assert_eq!(processed.1.event.is_some(), include_previous_event);
+        assert_eq!(processed.1.event.is_some(), expected_cached);
         deduper.commit(processed.1);
         assert!(matches!(
-            deduper.evaluate("uid", "rv", include_previous_event),
+            deduper.evaluate("uid", "rv", expected_cached),
             DedupResult::Duplicate
         ));
     }
@@ -482,11 +486,14 @@ async fn managed_fields_are_removed_unless_enabled() {
         event
     }
 
-    for include_managed_fields in [false, true] {
+    for (managed_fields, expected_present) in [
+        (KubernetesEventsManagedFields::Omit, false),
+        (KubernetesEventsManagedFields::Include, true),
+    ] {
         let mut source = make_source_with_config(&KubernetesEventsConfig {
-            include_managed_fields,
+            managed_fields,
             deduplication: KubernetesEventsDeduplicationConfig {
-                include_previous_event: true,
+                previous_event: KubernetesEventsPreviousEvent::Include,
                 ..Default::default()
             },
             ..KubernetesEventsConfig::default()
@@ -514,7 +521,7 @@ async fn managed_fields_are_removed_unless_enabled() {
         for field in ["event", "old_event"] {
             assert_eq!(
                 log.get(path!(field, "metadata", "managedFields")).is_some(),
-                include_managed_fields,
+                expected_present,
             );
         }
     }
@@ -528,7 +535,7 @@ async fn filtered_versions_are_retained_for_previous_event_output() {
             ..Default::default()
         },
         deduplication: KubernetesEventsDeduplicationConfig {
-            include_previous_event: true,
+            previous_event: KubernetesEventsPreviousEvent::Include,
             ..Default::default()
         },
         ..KubernetesEventsConfig::default()
@@ -995,7 +1002,7 @@ async fn run_active_prunes_cached_payloads_while_watch_is_idle_with_bookmarks() 
     let config = KubernetesEventsConfig {
         deduplication: KubernetesEventsDeduplicationConfig {
             retention_seconds: 10,
-            include_previous_event: true,
+            previous_event: KubernetesEventsPreviousEvent::Include,
             ..Default::default()
         },
         ..KubernetesEventsConfig::default()
@@ -1685,7 +1692,7 @@ async fn lost_leadership_invalidates_previous_payloads_without_replaying() {
         client,
         &KubernetesEventsConfig {
             deduplication: KubernetesEventsDeduplicationConfig {
-                include_previous_event: true,
+                previous_event: KubernetesEventsPreviousEvent::Include,
                 ..Default::default()
             },
             ..KubernetesEventsConfig::default()

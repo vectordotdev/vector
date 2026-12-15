@@ -5,16 +5,6 @@ generated: components: sources: kubernetes_events: configuration: {
 		description: "Deduplication settings."
 		required:    false
 		type: object: options: {
-			include_previous_event: {
-				description: """
-					When enabled, the previous version of the event is included in the emitted payload on updates.
-
-					This keeps a full copy of each tracked event in the deduplication cache, which increases
-					memory usage.
-					"""
-				required: false
-				type: bool: default: false
-			}
 			max_entries: {
 				description: """
 					Maximum number of events tracked in the deduplication cache.
@@ -27,6 +17,22 @@ generated: components: sources: kubernetes_events: configuration: {
 				type: uint: {
 					default: 100000
 					unit:    "events"
+				}
+			}
+			previous_event: {
+				description: """
+					Controls whether the previous version of the event is included in the emitted payload on updates.
+
+					When set to `include`, a full copy of each tracked event is kept in the deduplication cache
+					and attached as `old_event` when available, which increases memory usage.
+					"""
+				required: false
+				type: string: {
+					default: "omit"
+					enum: {
+						include: "Cache full event payloads in the deduplication cache and attach `old_event` on updates when available."
+						omit:    "Do not cache full event payloads or attach `old_event` on updates."
+					}
 				}
 			}
 			retention_seconds: {
@@ -78,17 +84,6 @@ generated: components: sources: kubernetes_events: configuration: {
 				}
 			}
 		}
-	}
-	include_managed_fields: {
-		description: """
-			Keep `metadata.managedFields` in emitted events.
-
-			Kubernetes uses this field to record which client manages which fields of the Event for
-			server-side apply. It is rarely useful for analyzing events and makes each payload larger,
-			so it is removed by default, including from `old_event` and the deduplication cache.
-			"""
-		required: false
-		type: bool: default: false
 	}
 	kube_config_file: {
 		description: "Path to a kubeconfig file. If omitted, in-cluster configuration or the local kubeconfig is used."
@@ -186,6 +181,23 @@ generated: components: sources: kubernetes_events: configuration: {
 					default: 2
 					unit:    "seconds"
 				}
+			}
+		}
+	}
+	managed_fields: {
+		description: """
+			Controls whether `metadata.managedFields` is kept in emitted events.
+
+			Kubernetes uses this field to record which client manages which fields of the Event for
+			server-side apply. It is rarely useful for analyzing events and makes each payload larger,
+			so it is omitted by default, including from `old_event` and the deduplication cache.
+			"""
+		required: false
+		type: string: {
+			default: "omit"
+			enum: {
+				include: "Preserve `metadata.managedFields` in emitted events, `old_event`, and the deduplication cache."
+				omit:    "Remove `metadata.managedFields` from emitted events, `old_event`, and the deduplication cache."
 			}
 		}
 	}

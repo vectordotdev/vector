@@ -226,7 +226,7 @@ components: sources: kubernetes_events: {
 				event: {
 					description: """
 						The full Kubernetes event payload. `metadata.managedFields` is removed unless
-						`include_managed_fields` is `true`.
+						`managed_fields` is set to `include`.
 						"""
 					required: true
 					type: object: options: {}
@@ -241,7 +241,7 @@ components: sources: kubernetes_events: {
 				old_event: {
 					description: """
 						The previous version of the Kubernetes event payload. Only present on updates when
-						`deduplication.include_previous_event` is `true` and the previous version is still in the
+						`deduplication.previous_event` is set to `include` and the previous version is still in the
 						deduplication cache.
 						"""
 					required: false
@@ -325,7 +325,7 @@ components: sources: kubernetes_events: {
 					description: """
 						The full Kubernetes event payload at the log root (for example `.metadata.resourceVersion`,
 						`.note`, `.reason`, and `.regarding`). `metadata.managedFields` is removed unless
-						`include_managed_fields` is `true`.
+						`managed_fields` is set to `include`.
 						"""
 					required: true
 					type: object: options: {}
@@ -354,7 +354,7 @@ components: sources: kubernetes_events: {
 				"%kubernetes_events.old_event": {
 					description: """
 						The previous version of the Kubernetes event payload. Only present on updates when
-						`deduplication.include_previous_event` is `true` and the previous version is still in the
+						`deduplication.previous_event` is set to `include` and the previous version is still in the
 						deduplication cache.
 						"""
 					required: false

@@ -11,7 +11,9 @@ use std::{
     time::Duration,
 };
 
-use super::config::{self, KubernetesEventsConfig};
+use super::config::{
+    self, KubernetesEventsConfig, KubernetesEventsManagedFields, KubernetesEventsPreviousEvent,
+};
 use super::deduper::{DedupResult, Deduper, PendingDedupeRecord};
 use super::kube_timestamp_to_chrono;
 use super::leader_election::{
@@ -253,8 +255,9 @@ impl KubernetesEventsSource {
             dedupe_retention: Duration::from_secs(config.deduplication.retention_seconds),
             dedupe_max_entries: config.deduplication.max_entries,
             watcher_config,
-            include_previous_event: config.deduplication.include_previous_event,
-            include_managed_fields: config.include_managed_fields,
+            include_previous_event: config.deduplication.previous_event
+                == KubernetesEventsPreviousEvent::Include,
+            include_managed_fields: config.managed_fields == KubernetesEventsManagedFields::Include,
             events_received: register(EventsReceived),
             leader_election: LeaderElectionSettings::from_config(&config.leader_election)?,
             checkpoint_configuration_hash,
