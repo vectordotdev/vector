@@ -1,5 +1,6 @@
 use smallvec::SmallVec;
 use std::{net::SocketAddr, time::Duration};
+use vector_lib::opentelemetry::proto::logs::v1::ResourceLogs;
 use vector_lib::opentelemetry::proto::metrics::v1::ResourceMetrics;
 use vector_lib::opentelemetry::proto::trace::v1::ResourceSpans;
 
@@ -43,6 +44,7 @@ use crate::{
         http_server::HttpConfigParamKind,
         opentelemetry::{
             config::{LOGS, METRICS, OpentelemetryConfig, TRACES},
+            expansion::{ExpansionLimitExceeded, check_expansion},
             request_control::{
                 AcknowledgementFailure, HttpRequest, MiddlewareError, PendingAcknowledgement,
                 RequestControlLayer, SharedPendingAcknowledgement,
@@ -185,6 +187,15 @@ fn emit_decode_error(error: impl std::fmt::Display) -> ErrorMessage {
         &message,
     ));
     ErrorMessage::new(StatusCode::BAD_REQUEST, message)
+}
+
+fn emit_expansion_error(error: &ExpansionLimitExceeded) -> ErrorMessage {
+    let message = error.to_string();
+    emit(HttpBadRequest::new(
+        StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+        &message,
+    ));
+    ErrorMessage::new(StatusCode::PAYLOAD_TOO_LARGE, message)
 }
 
 fn parse_with_deserializer(
@@ -384,6 +395,13 @@ fn decode_trace_body(
     events_received: &Registered<EventsReceived>,
 ) -> Result<Vec<Event>, ErrorMessage> {
     let request = ExportTraceServiceRequest::decode(body).map_err(emit_decode_error)?;
+    check_expansion(
+        request
+            .resource_spans
+            .iter()
+            .map(ResourceSpans::expanded_metadata_size),
+    )
+    .map_err(|error| emit_expansion_error(&error))?;
 
     let events: Vec<Event> = request
         .resource_spans
@@ -405,6 +423,13 @@ fn decode_log_body(
     events_received: &Registered<EventsReceived>,
 ) -> Result<Vec<Event>, ErrorMessage> {
     let request = ExportLogsServiceRequest::decode(body).map_err(emit_decode_error)?;
+    check_expansion(
+        request
+            .resource_logs
+            .iter()
+            .map(ResourceLogs::expanded_metadata_size),
+    )
+    .map_err(|error| emit_expansion_error(&error))?;
 
     let events: Vec<Event> = request
         .resource_logs
@@ -425,6 +450,13 @@ fn decode_metrics_body(
     events_received: &Registered<EventsReceived>,
 ) -> Result<Vec<Event>, ErrorMessage> {
     let request = ExportMetricsServiceRequest::decode(body).map_err(emit_decode_error)?;
+    check_expansion(
+        request
+            .resource_metrics
+            .iter()
+            .map(ResourceMetrics::expanded_metadata_size),
+    )
+    .map_err(|error| emit_expansion_error(&error))?;
 
     let events: Vec<Event> = request
         .resource_metrics
