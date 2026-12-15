@@ -20,6 +20,11 @@ source: |
   }
 ```
 
-Some edits that Vector ignores today will take effect without an error. For example,
-`. = merge(., {"tags": {"env": "prod"}})` will leave `env` as the only tag. Use `.tags.env = "prod"` to keep the
-other tags.
+Some edits that Vector ignores today will take effect without an error. For example, in v0.67.0 or later, this
+assignment will leave `env` as the only tag:
+
+```vrl
+. = merge(., {"tags": {"env": "prod"}})
+```
+
+To add `env` and keep the other tags, use `.tags.env = "prod"` instead.
