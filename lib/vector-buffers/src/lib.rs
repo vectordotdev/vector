@@ -182,9 +182,10 @@ pub trait Bufferable: InMemoryBufferable + Encodable + GroupedFinalizable {
         true
     }
 
-    /// Splits this item into as few consecutive parts as possible whose encoded size is at most
-    /// `max_size`, keeping their order. An item that fits is returned whole, and a sub-item larger
-    /// than `max_size` on its own gets a part of its own.
+    /// Splits this item into consecutive parts whose encoded size is at most `max_size`, keeping
+    /// their order. A sub-item larger than `max_size` on its own gets a part of its own.
+    ///
+    /// Implementations may estimate sizes, and split items that would just fit.
     ///
     /// `BufferSender` calls this for stages that cannot write an item above some size, today the
     /// disk-v2 stage, whose records have a maximum size. Each part is then sent as an item of its

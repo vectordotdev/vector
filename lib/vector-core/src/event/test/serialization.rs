@@ -808,35 +808,61 @@ fn metric_with_big_tag() -> Metric {
     .with_tags(Some(crate::metric_tags!("tag" => big_payload())))
 }
 
-/// An array is split only when its encoding is over `max_size`, even for shapes whose estimated
-/// size is far above their encoded size.
+/// An array that fits in one record is split in few parts, even for shapes whose estimated size is
+/// far above their encoded size.
 #[test]
-fn split_to_fit_splits_only_arrays_over_max_size() {
+fn split_to_fit_makes_few_parts_for_arrays_that_fit() {
+    let max_size = 1024 * 1024;
     let mut nested_ints = LogEvent::default();
     let items = (0..100)
         .map(|i| Value::from(vrl::btreemap! { "a" => i, "b" => i }))
         .collect();
     nested_ints.insert(event_path!("items"), Value::Array(items));
+    let small_fields = LogEvent::from_map(
+        (0..50)
+            .map(|i| {
+                (
+                    format!("field_{i}").into(),
+                    Value::from(format!("value_{i}")),
+                )
+            })
+            .collect(),
+        EventMetadata::default(),
+    );
 
-    for array in [
-        EventArray::Logs(LogArray::from(vec![nested_ints; 50])),
-        EventArray::Logs(LogArray::from(vec![log_with_big_metadata(); 20])),
+    let repeat = |array: &EventArray, count: usize| match array {
+        EventArray::Logs(logs) => EventArray::Logs(vec![logs[0].clone(); count]),
+        EventArray::Metrics(metrics) => EventArray::Metrics(vec![metrics[0].clone(); count]),
+        EventArray::Traces(traces) => EventArray::Traces(vec![traces[0].clone(); count]),
+    };
+
+    for (shape, event) in [
+        ("nested ints", EventArray::Logs(vec![nested_ints])),
+        ("small fields", EventArray::Logs(vec![small_fields])),
+        (
+            "big value",
+            EventArray::Logs(vec![LogEvent::from(big_payload())]),
+        ),
+        (
+            "big metadata",
+            EventArray::Logs(vec![log_with_big_metadata()]),
+        ),
+        ("big tag", EventArray::Metrics(vec![metric_with_big_tag()])),
     ] {
-        let len = array_encoded_len(&array);
-        assert_eq!(array.clone().split_to_fit(len).len(), 1);
+        let array = repeat(&event, max_size / array_encoded_len(&event));
+        assert!(array_encoded_len(&array) <= max_size);
 
-        let parts = array.split_to_fit(len - 1);
-        assert_eq!(parts.len(), 2);
-        for part in &parts {
-            assert!(array_encoded_len(part) < len);
-        }
+        // The estimate is up to ~8x the encoded size for these shapes, and parts aim at half the
+        // limit, so the worst of them takes about 20 parts.
+        let parts = array.split_to_fit(max_size).len();
+        assert!(parts <= 32, "{shape} split in {parts} parts");
     }
 }
 
-/// Splitting keeps every event in order, and makes as few parts as it can: each part fits unless it
-/// holds a single event, and is too full to take the first event of the next one.
+/// Splitting keeps every event in order, and makes parts that fit unless they hold a single event.
+/// By its estimate, each part is too full to take the first event of the next one.
 #[test]
-fn split_to_fit_makes_fewest_fitting_parts() {
+fn split_to_fit_makes_full_fitting_parts() {
     fn with_next_event(part: &EventArray, next: &EventArray) -> EventArray {
         match (part, next) {
             (EventArray::Logs(part), EventArray::Logs(next)) => {
@@ -865,14 +891,12 @@ fn split_to_fit_makes_fewest_fitting_parts() {
             .flat_map(EventArray::into_events)
             .collect();
         assert_eq!(rejoined, events);
-        if len <= max_size {
-            assert_eq!(parts.len(), 1);
-        }
         for part in &parts {
             assert!(part.len() <= 1 || array_encoded_len(part) <= max_size);
         }
         for pair in parts.windows(2) {
-            assert!(array_encoded_len(&with_next_event(&pair[0], &pair[1])) > max_size);
+            let merged = with_next_event(&pair[0], &pair[1]);
+            assert!(estimated_encoded_size(&merged) > max_size / 2);
         }
         TestResult::passed()
     }
@@ -883,27 +907,25 @@ fn split_to_fit_makes_fewest_fitting_parts() {
         .quickcheck(inner as fn(EventArray, u8) -> TestResult);
 }
 
-/// `split_to_fit` skips exact sizing for arrays estimated under half the limit, which relies on
-/// the estimate being at least half the encoded size.
+/// `split_to_fit` makes parts estimated at most half the limit, which relies on the estimate being at
+/// least half the encoded size.
 #[test]
 fn estimated_encoded_size_is_at_least_half_the_encoded_size() {
-    fn holds(array: &EventArray) -> bool {
-        array.len() <= 1 || array_encoded_len(array) <= 2 * estimated_encoded_size(array)
-    }
-
-    // Large values, metadata values and tags, which arbitrary events rarely have.
+    // Events with a large value, metadata value or tag are the ones that make arrays large, and the
+    // estimate should stay above their encoded size.
     for array in [
         EventArray::Logs(LogArray::from(vec![LogEvent::from(big_payload()); 2])),
         EventArray::Logs(LogArray::from(vec![log_with_big_metadata(); 2])),
         EventArray::Metrics(vec![metric_with_big_tag(); 2]),
     ] {
-        assert!(holds(&array));
+        assert!(array_encoded_len(&array) <= estimated_encoded_size(&array));
     }
 
-    QuickCheck::new()
-        .tests(1_000)
-        .max_tests(10_000)
-        .quickcheck((|array: EventArray| holds(&array)) as fn(EventArray) -> bool);
+    QuickCheck::new().tests(1_000).max_tests(10_000).quickcheck(
+        (|array: EventArray| {
+            array.len() <= 1 || array_encoded_len(&array) <= 2 * estimated_encoded_size(&array)
+        }) as fn(EventArray) -> bool,
+    );
 }
 
 /// Verify that the public per-event entry point used by both the native codec and the
