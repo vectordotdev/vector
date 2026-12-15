@@ -53,22 +53,19 @@ establish loss.
 
 ## Architecture
 
-The experiments compare one, three, and eight fixed Vector replicas with an
-HPA-managed deployment. All runs use a [K3s](https://k3s.io/) single-node
-cluster on an [Amazon EC2](https://aws.amazon.com/ec2/) `c5.4xlarge` instance
-(16 vCPU, 32 GiB RAM), which reduces latency and network variance in the
-measurements. A local Kubernetes cluster with enough capacity also works,
-although the results may be less consistent.
+We compare Vector deployments with one, three, and eight fixed replicas against
+an HPA-managed deployment. Each run uses the same workload and pod settings.
+Each Vector pod has 1 vCPU and 2 GiB of memory, with requests equal to limits
+for Guaranteed QoS.
+
+The experiments run on a single-node [K3s](https://k3s.io/) cluster on an
+[Amazon EC2](https://aws.amazon.com/ec2/) `c5.4xlarge` instance (16 vCPU,
+32 GiB RAM), reducing latency and network variance. A local Kubernetes cluster
+with enough capacity also works, though results may be less consistent.
 
 {{< svg "/img/guides/k8s-autoscaling-architecture.svg" >}}
 
-Every run uses the same load and pod settings. [lading](https://github.com/DataDog/lading)
-sends [Apache Common Log Format](https://httpd.apache.org/docs/current/logs.html#common)
-lines (`apache_common`) at 60 MiB/s over 100 persistent connections.
-Each Vector pod has 1 vCPU and 2 GiB of memory, with `requests == limits` for
-Guaranteed QoS.
-
-The test pipeline has three parts, described here in the order that events flow:
+The pipeline has three parts:
 
 1. Lading: the producer. Lading is used to send `apache_common` log lines at a target rate of
    60 MiB/s over 100 persistent HTTP connections to the NGINX Ingress Controller, which
@@ -78,7 +75,6 @@ The test pipeline has three parts, described here in the order that events flow:
 3. Consumer. A `socat` process effectively voids incoming data by forwarding the TCP stream to
    `/dev/null`. We do that so there is little to no sink backpressure or latency on Vector's side,
    allowing us to analyze only ingestion and processing; minimizing external factors.
-
 
 ### Load balancing with NGINX Ingress Controller
 
