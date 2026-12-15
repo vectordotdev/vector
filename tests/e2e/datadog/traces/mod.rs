@@ -872,6 +872,10 @@ mod tests {
             failed.error = 1;
             failed.meta.insert("error.message".into(), "failed".into());
             failed.span_events.push(SpanEvent::default());
+            // Tagged too, so nothing here depends on the status of the inheritance rule.
+            failed
+                .meta
+                .insert(TRACE_ID_HIGH_TAG.into(), "6a1b2c3d00000000".into());
             python.push(vec![root, failed]);
             python.push(vec![span("frontend", trace_id, 6, 1)]);
             nodejs.push(vec![span("pricing", trace_id, 3, 1)]);
@@ -948,14 +952,6 @@ mod tests {
         assert_eq!(rfc_target(full_record()), target_record());
     }
 
-    /// Records whose `_dd.p.tid` rules apply: a tagged root and an untagged child.
-    fn tid_siblings() -> AgentPayload {
-        let mut root = span("frontend", 1, 10, 0);
-        root.meta
-            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
-        single_chunk_payload(vec![root, span("frontend", 1, 11, 10)]).remove(0)
-    }
-
     fn results(
         input: &[AgentPayload],
         output: &[AgentPayload],
@@ -966,96 +962,102 @@ mod tests {
             .collect()
     }
 
-    /// What every rule reports against today's relay output.
-    fn unfixed(rule: &Rule) -> RuleResult {
+    fn implemented(id: &str) -> bool {
+        RULES
+            .iter()
+            .any(|rule| rule.id == id && rule.status == Status::Implemented)
+    }
+
+    /// What a rule reports when the output follows the RFC on its fields.
+    fn holding(rule: &Rule) -> RuleResult {
         match rule.status {
             Status::Implemented => RuleResult::Holds,
+            Status::NotImplemented => RuleResult::NowHolds,
+        }
+    }
+
+    /// What a rule reports when only its own fields are wrong.
+    fn broken_result(rule: &Rule) -> RuleResult {
+        match rule.status {
+            Status::Implemented => RuleResult::Broken,
             Status::NotImplemented => RuleResult::NotImplemented,
         }
     }
 
+    // The rule tests below hold whatever each rule's status is, so a PR that implements a
+    // rule only changes its status in rules.toml.
+
     #[test]
-    fn todays_relay_passes_with_not_implemented_rules_reported() {
+    fn rfc_target_output_asks_to_mark_not_implemented_rules_implemented() {
         let input = [full_record(), tid_siblings()];
-        let output = [relayed_record(), tid_siblings()];
+        let output = [target_record(), tid_target()];
         assert_eq!(compare(&input, &output), Vec::<String>::new());
         let results = results(&input, &output);
         for rule in RULES.iter() {
-            assert_eq!(results[rule.id.as_str()], unfixed(rule), "{}", rule.id);
+            assert_eq!(results[rule.id.as_str()], holding(rule), "{}", rule.id);
+        }
+
+        let pending: Vec<_> = RULES
+            .iter()
+            .filter(|rule| rule.status == Status::NotImplemented)
+            .collect();
+        let directory = tempfile::tempdir().unwrap();
+        match validate_captures(directory.path(), &input, &output) {
+            Ok(_) => assert!(pending.is_empty()),
+            Err(error) => {
+                for rule in pending {
+                    let message =
+                        format!("`{}` now holds on every record: set its status", rule.id);
+                    assert_eq!(error.matches(&message).count(), 1, "{error}");
+                }
+            }
         }
     }
 
     #[test]
-    fn fixing_a_rule_asks_to_mark_only_that_rule_implemented() {
-        let input = [full_record()];
-        for fixed_rule in RULES.iter() {
-            if fixed_rule.status == Status::Implemented || fixed_rule.id.starts_with("DD-TID") {
-                continue;
-            }
-            let output = [fixed(&fixed_rule.id)];
-            assert_eq!(compare(&input, &output), Vec::<String>::new());
+    fn breaking_a_rule_flags_only_that_rule() {
+        for broken_rule in RULES.iter() {
+            let id = broken_rule.id.as_str();
+            let (input, output) = broken(id);
             let results = results(&input, &output);
-            for rule in RULES.iter().filter(|rule| !rule.id.starts_with("DD-TID")) {
-                let expected = if rule.id == fixed_rule.id {
-                    RuleResult::NowHolds
+            for rule in RULES.iter() {
+                let expected = if rule.id == id {
+                    broken_result(rule)
                 } else {
-                    unfixed(rule)
+                    holding(rule)
                 };
                 assert_eq!(
                     results[rule.id.as_str()],
                     expected,
-                    "{} fixed",
-                    fixed_rule.id
+                    "{} with {id} broken",
+                    rule.id
                 );
             }
 
-            let directory = tempfile::tempdir().unwrap();
-            let error = validate_captures(directory.path(), &input, &output).unwrap_err();
-            let id = &fixed_rule.id;
-            assert!(
-                error.contains(&format!("`{id}` now holds on every record: set its status")),
-                "{error}"
-            );
-            assert_eq!(
-                error.matches("now holds on every record").count(),
-                1,
-                "{error}"
-            );
-        }
-
-        // The relay inheriting `_dd.p.tid` for the untagged child fixes DD-TID-02.
-        let mut inherited = tid_siblings();
-        inherited.tracer_payloads[0].chunks[0].spans[1]
-            .meta
-            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
-        let results = results(&[tid_siblings()], &[inherited]);
-        assert_eq!(results["DD-TID-02"], RuleResult::NowHolds);
-        assert_eq!(results["DD-TID-01"], RuleResult::Holds);
-    }
-
-    #[test]
-    fn every_rule_is_exercised_by_the_fixtures() {
-        let input = [full_record(), tid_siblings()];
-        let results = results(&input, &[target_record(), tid_siblings()]);
-        for rule in RULES.iter() {
-            assert_ne!(
-                results[rule.id.as_str()],
-                RuleResult::NotExercised,
-                "{}",
-                rule.id
-            );
+            // Only a broken implemented rule fails the comparison.
+            let differences = compare(&input, &output);
+            match broken_rule.status {
+                Status::Implemented => {
+                    assert_eq!(differences.len(), 1, "{id}");
+                    assert!(differences[0].contains("FAIL: "), "{}", differences[0]);
+                    assert!(differences[0].contains(id), "{}", differences[0]);
+                }
+                Status::NotImplemented => {
+                    assert_eq!(differences, Vec::<String>::new(), "{id}");
+                }
+            }
         }
     }
 
     #[test]
     fn rule_results_report_unexercised_rules() {
-        // Default envelopes carry no value on any envelope rule's fields.
+        // Default envelopes and explicitly tagged spans carry no value on any other rule's
+        // fields.
         let input = covered();
         let results = results(&input, &input);
         for rule in RULES.iter() {
             let expected = match rule.id.as_str() {
-                "DD-TID-01" => RuleResult::Holds,
-                "DD-TID-02" => RuleResult::NotImplemented,
+                "DD-TID-01" => holding(rule),
                 _ => RuleResult::NotExercised,
             };
             assert_eq!(results[rule.id.as_str()], expected, "{}", rule.id);
@@ -1063,29 +1065,11 @@ mod tests {
     }
 
     #[test]
-    fn implemented_rule_regression_fails() {
-        let mut output = relayed_record();
-        output.tracer_payloads[0].container_debug =
-            full_record().tracer_payloads[0].container_debug.clone();
-        let differences = compare(&[full_record()], &[output.clone()]);
-        assert_eq!(differences.len(), 1);
-        assert!(
-            differences[0].contains("FAIL: tracer.container_debug (DD-CONTAINER-DEBUG-01)"),
-            "{}",
-            differences[0]
-        );
-        assert_eq!(
-            results(&[full_record()], &[output])["DD-CONTAINER-DEBUG-01"],
-            RuleResult::Broken
-        );
-    }
-
-    #[test]
-    fn comparison_detects_changes_on_fields_no_not_implemented_rule_owns() {
-        // Mutate OUTPUT to values neither the RFC model nor today's relay produces.
+    fn comparison_detects_changes_on_fields_no_rule_owns() {
+        // Mutate OUTPUT to values the RFC model doesn't produce.
         macro_rules! fails {
             ($($field:ident $([$index:literal])?).+ => $value:expr) => {{
-                let mut output = relayed_record();
+                let mut output = target_record();
                 output.$($field $([$index])?).+ = $value;
                 let differences = compare(&[full_record()], &[output]);
                 assert_eq!(differences.len(), 1, "{}", stringify!($($field).+));
@@ -1107,7 +1091,7 @@ mod tests {
         fails!(tracer_payloads[0].chunks[0].spans[0].service => "wrong".into());
 
         // A wrong colliding `meta` value isn't "kept", so it's not the collision rule's.
-        let mut output = relayed_record();
+        let mut output = target_record();
         output.tracer_payloads[0].chunks[0].spans[0]
             .meta
             .insert("http.status_code".into(), "500".into());
@@ -1115,41 +1099,31 @@ mod tests {
     }
 
     #[test]
-    fn not_implemented_rules_own_their_fields_whatever_the_value() {
+    fn rules_own_their_fields_whatever_the_value() {
         // ponytail: the cost of not modelling today's behavior. A wrong value on a field
         // whose rule isn't implemented yet is reported, not failed, until the rule is.
-        macro_rules! reported {
-            ($($field:ident $([$index:literal])?).+ => $value:expr) => {{
-                let mut output = relayed_record();
+        macro_rules! owned {
+            ($rule:literal: $($field:ident $([$index:literal])?).+ => $value:expr) => {{
+                let rule = RULES.iter().find(|rule| rule.id == $rule).expect($rule);
+                let mut output = target_record();
                 output.$($field $([$index])?).+ = $value;
                 assert_eq!(
-                    compare(&[full_record()], &[output]),
-                    Vec::<String>::new(),
+                    compare(&[full_record()], &[output]).is_empty(),
+                    rule.status == Status::NotImplemented,
                     "{}",
                     stringify!($($field).+)
                 );
             }};
         }
-        reported!(tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
-        reported!(target_tps => 7.0);
-        reported!(error_tps => 7.0);
-        reported!(rare_sampler_enabled => true);
-        reported!(tracer_payloads[0].env => "wrong".into());
-        reported!(tracer_payloads[0].hostname => "wrong".into());
-        reported!(tracer_payloads[0].tags => BTreeMap::new());
-        reported!(tracer_payloads[0].chunks[0].tags => BTreeMap::new());
-    }
-
-    fn expected_covered_output(input: &[AgentPayload]) -> Vec<AgentPayload> {
-        let mut output = input.to_vec();
-        for chunk in &mut output[0].tracer_payloads[0].chunks {
-            if chunk.spans.len() == 2 {
-                chunk.spans[1]
-                    .meta
-                    .insert(TRACE_ID_HIGH_TAG.into(), "6a1b2c3d00000000".into());
-            }
-        }
-        output
+        owned!("DD-TAGS-01": tags => BTreeMap::from([("unexpected".into(), "tag".into())]));
+        owned!("DD-TPS-01": target_tps => 7.0);
+        owned!("DD-TPS-01": error_tps => 7.0);
+        owned!("DD-RARE-SAMPLER-01": rare_sampler_enabled => false);
+        owned!("DD-ENV-01": tracer_payloads[0].env => "wrong".into());
+        owned!("DD-HOSTNAME-01": tracer_payloads[0].hostname => "wrong".into());
+        owned!("DD-TAGS-01": tracer_payloads[0].tags => BTreeMap::new());
+        owned!("DD-TAGS-01": tracer_payloads[0].chunks[0].tags =>
+            BTreeMap::from([("_dd.p.dm".into(), "-4".into())]));
     }
 
     fn single_chunk_payload(spans: Vec<Span>) -> Vec<AgentPayload> {
@@ -1162,7 +1136,7 @@ mod tests {
     #[test]
     fn comparison_ignores_grouping_but_preserves_spans_and_multiplicity() {
         let input = covered();
-        let output = expected_covered_output(&input);
+        let output = input.clone();
         let mut regrouped = AgentPayload::default();
         for tracer in &output[0].tracer_payloads {
             for chunk in &tracer.chunks {
@@ -1206,8 +1180,8 @@ mod tests {
         let mut second = full_record();
         second.agent_version = "another-agent".into();
         let input = [full_record(), second];
-        let first = relayed_record();
-        let mut second = relayed_record();
+        let first = target_record();
+        let mut second = target_record();
         second.agent_version = "another-agent".into();
         let output = [second, first.clone()];
         assert_eq!(compare(&input, &output), Vec::<String>::new());
@@ -1227,7 +1201,6 @@ mod tests {
     fn captures_can_be_validated_repeatedly() {
         let directory = tempfile::tempdir().unwrap();
         let input = covered();
-        // Today's relay: untagged children stay untagged, which DD-TID-02 reports.
         let output = input.clone();
         assert!(validate_captures(directory.path(), &input, &output).is_ok());
         assert!(validate_captures(directory.path(), &input, &output).is_ok());
@@ -1258,18 +1231,23 @@ mod tests {
         let child = span("frontend", 1, 11, 10);
         let input = single_chunk_payload(vec![root.clone(), child.clone()]);
 
-        let mut normalized_child = child.clone();
+        let mut normalized_child = child;
         normalized_child
             .meta
             .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
-        let valid_output = single_chunk_payload(vec![root.clone(), normalized_child]);
+        let valid_output = single_chunk_payload(vec![root.clone(), normalized_child.clone()]);
         assert_eq!(compare(&input, &valid_output), Vec::<String>::new());
 
-        // Legacy pre-RFC output leaves untagged child spans without _dd.p.tid.
-        assert_eq!(compare(&input, &input), Vec::<String>::new());
+        // Legacy output leaves the untagged child without _dd.p.tid, which fails only once
+        // DD-TID-02 is implemented.
+        assert_eq!(
+            compare(&input, &input).is_empty(),
+            !implemented("DD-TID-02")
+        );
 
         // Dropping _dd.p.tid from the explicitly tagged root span must still fail.
-        let dropped_root_tid = single_chunk_payload(vec![span("frontend", 1, 10, 0), child]);
+        let dropped_root_tid =
+            single_chunk_payload(vec![span("frontend", 1, 10, 0), normalized_child]);
         assert_eq!(compare(&input, &dropped_root_tid).len(), 1);
 
         // Wrong _dd.p.tid on the inherited child span must fail: only a missing one is
@@ -1430,8 +1408,12 @@ mod tests {
             .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
         let input = single_chunk_payload(vec![untagged, tagged.clone()]);
 
-        // Legacy output keeps one untagged and one tagged occurrence.
-        assert_eq!(compare(&input, &input), Vec::<String>::new());
+        // Legacy output keeps one untagged and one tagged occurrence: the tagged one still
+        // matches exactly, and only the untagged one is DD-TID-02's.
+        assert_eq!(
+            compare(&input, &input).len(),
+            usize::from(implemented("DD-TID-02"))
+        );
 
         // Normalized output emits both with _dd.p.tid.
         let normalized_output = single_chunk_payload(vec![tagged.clone(), tagged]);
@@ -1446,22 +1428,113 @@ mod tests {
             .meta
             .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
         spans.push(span("service", 1, 3, 2));
-        let mut output = relayed_record();
+        let mut output = target_record();
         let output_spans = &mut output.tracer_payloads[0].chunks[0].spans;
         output_spans[0]
             .meta
             .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
-        output_spans.push(span("service", 1, 3, 2));
+        let mut child = span("service", 1, 3, 2);
+        child
+            .meta
+            .insert(TRACE_ID_HIGH_TAG.into(), "6b06287200000000".into());
+        child.meta.insert("_dd.p.dm".into(), "-4".into());
+        output_spans.push(child);
         assert_eq!(compare(&[input.clone()], &[output]), Vec::<String>::new());
 
-        // Keeping containerDebug must fail for the untagged child too.
-        let mut differences = compare(&[input.clone()], &[input]);
+        // A wrong envelope must fail for the untagged child too.
+        let mut wrong = input.clone();
+        wrong.host_name = "wrong".into();
+        let mut differences = compare(&[input], &[wrong]);
         differences.retain(|difference| difference.contains("span_id=0000000000000003"));
         assert_eq!(differences.len(), 1, "{differences:#?}");
         assert!(
-            differences[0].contains("FAIL: tracer.container_debug"),
+            differences[0].contains("FAIL: payload.host_name (no rule)"),
             "{}",
             differences[0]
         );
+    }
+
+    fn dm_record(chunk_dm: Option<&str>, span_dm: Option<&str>) -> AgentPayload {
+        let mut s = span("service", 1, 2, 0);
+        if let Some(value) = span_dm {
+            s.meta.insert("_dd.p.dm".into(), value.into());
+        }
+        let mut chunk = TraceChunk {
+            priority: 1,
+            spans: vec![s],
+            ..Default::default()
+        };
+        if let Some(value) = chunk_dm {
+            chunk.tags.insert("_dd.p.dm".into(), value.into());
+        }
+        AgentPayload {
+            tracer_payloads: vec![TracerPayload {
+                language_name: "python".into(),
+                chunks: vec![chunk],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn dm_values(record: &AgentPayload) -> (Option<&str>, Option<&str>) {
+        let chunk = &record.tracer_payloads[0].chunks[0];
+        (
+            chunk.tags.get("_dd.p.dm").map(String::as_str),
+            chunk.spans[0].meta.get("_dd.p.dm").map(String::as_str),
+        )
+    }
+
+    #[test]
+    fn sampling_mechanism_target_covers_edge_cases() {
+        // Chunk tag propagates to an untagged span.
+        assert_eq!(
+            dm_values(&rfc_target(dm_record(Some("-4"), None))),
+            (Some("-4"), Some("-4"))
+        );
+
+        // Unsigned form canonicalizes to `-<n>`.
+        assert_eq!(
+            dm_values(&rfc_target(dm_record(Some("4"), None))),
+            (Some("-4"), Some("-4"))
+        );
+
+        // Chunk tag wins over differing span meta.
+        assert_eq!(
+            dm_values(&rfc_target(dm_record(Some("-3"), Some("-4")))),
+            (Some("-3"), Some("-3"))
+        );
+
+        // Span-only mechanism propagates to chunk tags.
+        assert_eq!(
+            dm_values(&rfc_target(dm_record(None, Some("-4")))),
+            (Some("-4"), Some("-4"))
+        );
+
+        // Unparseable values are dropped.
+        for bad in ["+4", "bad"] {
+            assert_eq!(
+                dm_values(&rfc_target(dm_record(Some(bad), Some(bad)))),
+                (None, None)
+            );
+        }
+
+        // Sink-owned `_dd.p.dm` in `metrics` and `meta_struct` is stripped.
+        let mut with_other_maps = dm_record(Some("-3"), Some("-4"));
+        let span = &mut with_other_maps.tracer_payloads[0].chunks[0].spans[0];
+        span.metrics.insert("_dd.p.dm".into(), 4.0);
+        span.meta_struct.insert("_dd.p.dm".into(), vec![1, 2, 3]);
+        let target = rfc_target(with_other_maps);
+        assert_eq!(dm_values(&target), (Some("-3"), Some("-3")));
+        let target_span = &target.tracer_payloads[0].chunks[0].spans[0];
+        assert!(!target_span.metrics.contains_key("_dd.p.dm"));
+        assert!(!target_span.meta_struct.contains_key("_dd.p.dm"));
+
+        // Unparseable `_dd.p.dm` colliding with `metrics` also stays dropped.
+        let mut bad_collision = dm_record(None, Some("bad"));
+        bad_collision.tracer_payloads[0].chunks[0].spans[0]
+            .metrics
+            .insert("_dd.p.dm".into(), 4.0);
+        assert_eq!(dm_values(&rfc_target(bad_collision)), (None, None));
     }
 }

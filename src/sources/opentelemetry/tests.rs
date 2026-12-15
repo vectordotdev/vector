@@ -1,4 +1,3 @@
-use crate::config::SourceAcknowledgementsConfig;
 mod decoding;
 
 use crate::http::KeepaliveConfig;
@@ -345,13 +344,15 @@ async fn check_acknowledgement_waits(concurrency_limit: Option<usize>, timeout: 
     let (_guard_0, grpc_addr) = next_addr();
     let (_guard_1, http_addr) = next_addr();
     let mut config = get_source_config_with_headers(grpc_addr, http_addr, false);
-    config.acknowledgements = true.into();
     config.max_concurrent_requests = concurrency_limit.map(|limit| limit.try_into().unwrap());
     config.request_timeout_secs = timeout;
 
     let (sender, mut output) = new_unacknowledged_logs_source(&config);
     let server = config
-        .build(SourceContext::new_test(sender, None))
+        .build(SourceContext {
+            acknowledgements: true,
+            ..SourceContext::new_test(sender, None)
+        })
         .await
         .unwrap();
     tokio::spawn(server);
@@ -420,12 +421,14 @@ async fn check_acknowledgement_waits(concurrency_limit: Option<usize>, timeout: 
 async fn acknowledgement_status_is_reported_over_http_and_grpc() {
     let (_guard_0, grpc_addr) = next_addr();
     let (_guard_1, http_addr) = next_addr();
-    let mut config = get_source_config_with_headers(grpc_addr, http_addr, false);
-    config.acknowledgements = true.into();
+    let config = get_source_config_with_headers(grpc_addr, http_addr, false);
 
     let (sender, mut output) = new_unacknowledged_logs_source(&config);
     let server = config
-        .build(SourceContext::new_test(sender, None))
+        .build(SourceContext {
+            acknowledgements: true,
+            ..SourceContext::new_test(sender, None)
+        })
         .await
         .unwrap();
     tokio::spawn(server);
@@ -1600,7 +1603,6 @@ fn get_source_config_with_headers(
                 "AbsentHeader".to_string(),
             ],
         },
-        acknowledgements: SourceAcknowledgementsConfig::default(),
         max_concurrent_requests: None,
         request_timeout_secs: None,
         log_namespace: Option::default(),
@@ -2045,7 +2047,6 @@ async fn build_otlp_test_env_with(
             keepalive: KeepaliveConfig::default(),
             headers: Vec::default(),
         },
-        acknowledgements: SourceAcknowledgementsConfig::default(),
         max_concurrent_requests: None,
         request_timeout_secs: None,
         log_namespace,
@@ -2153,7 +2154,6 @@ async fn http_logs_preserve_otlp_emits_metric() {
             keepalive: KeepaliveConfig::default(),
             headers: Vec::default(),
         },
-        acknowledgements: SourceAcknowledgementsConfig::default(),
         max_concurrent_requests: None,
         request_timeout_secs: None,
         log_namespace: None,
@@ -2236,7 +2236,6 @@ async fn http_logs_preserve_otlp_emits_metric() {
 
 #[cfg(test)]
 mod otlp_decoding_config_tests {
-    use crate::config::SourceAcknowledgementsConfig;
     use crate::http::KeepaliveConfig;
     use crate::sources::util::grpc::GrpcKeepaliveConfig;
     use indoc::indoc;
@@ -2395,7 +2394,6 @@ mod otlp_decoding_config_tests {
                 keepalive: KeepaliveConfig::default(),
                 headers: vec![],
             },
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: None,
@@ -2445,7 +2443,6 @@ mod otlp_decoding_config_tests {
                 keepalive: KeepaliveConfig::default(),
                 headers: vec![],
             },
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: None,
@@ -2492,7 +2489,6 @@ mod otlp_decoding_config_tests {
                 keepalive: KeepaliveConfig::default(),
                 headers: vec![],
             },
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: None,

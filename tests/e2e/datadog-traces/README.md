@@ -131,7 +131,9 @@ and tracer `hostname`, which native tracers here never set.
 ### When the run fails
 
 - ``<id>` now holds on every record``: your PR implemented that rule. Set its `status`
-  to `implemented` in `rules.toml`, and delete its arm from `fixed` in `rules.rs`.
+  to `implemented` in `rules.toml`. That's the whole change: the unit tests don't depend
+  on any rule's status, so if anything else in the test has to change, that's a test bug
+  for a separate PR.
 - `<n> span records differ`: `differences.txt` and the log list each differing field
   with `FAIL` and its owner. Check them against the RFC.
   - A field owned by an implemented rule, or by no rule, changed: a regression, or a

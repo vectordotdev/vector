@@ -3,8 +3,13 @@
 
 use std::sync::LazyLock;
 
-use datadog_proto::trace::{AgentPayload, Span};
+use datadog_proto::trace::{
+    AgentPayload, Span,
+    idx::{format_sampling_mechanism, parse_sampling_mechanism},
+};
 use serde::Deserialize;
+
+const SAMPLING_MECHANISM_TAG: &str = "_dd.p.dm";
 
 pub(super) const RFC_BASE: &str =
     "https://github.com/vectordotdev/vector/blob/master/rfcs/2026-04-29-25329-trace-data-model/";
@@ -68,8 +73,36 @@ pub(super) static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 pub(super) fn rfc_target(mut record: AgentPayload) -> AgentPayload {
     let tracer = &mut record.tracer_payloads[0];
     tracer.container_debug = None;
-    let Span { meta, metrics, .. } = &mut tracer.chunks[0].spans[0];
+    let chunk = &mut tracer.chunks[0];
+    let Span {
+        meta,
+        metrics,
+        meta_struct,
+        ..
+    } = &mut chunk.spans[0];
+
+    // `_dd.p.dm` is chunk-scoped and sink-owned. Singleton records rely on the Agent
+    // normalizer promoting a span's `_dd.p.dm` onto `chunk.tags`.
+    let mechanism = [
+        chunk.tags.get(SAMPLING_MECHANISM_TAG),
+        meta.get(SAMPLING_MECHANISM_TAG),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|value| parse_sampling_mechanism(value));
+    metrics.remove(SAMPLING_MECHANISM_TAG);
+    meta_struct.remove(SAMPLING_MECHANISM_TAG);
+    meta.remove(SAMPLING_MECHANISM_TAG);
+    chunk.tags.remove(SAMPLING_MECHANISM_TAG);
+
     meta.retain(|key, _| !metrics.contains_key(key));
+    if let Some(mechanism) = mechanism {
+        let formatted = format_sampling_mechanism(mechanism);
+        chunk
+            .tags
+            .insert(SAMPLING_MECHANISM_TAG.into(), formatted.clone());
+        meta.insert(SAMPLING_MECHANISM_TAG.into(), formatted);
+    }
     record
 }
 
@@ -127,6 +160,7 @@ pub(super) mod fixtures {
                     origin: "synthetics".into(),
                     dropped_trace: true,
                     tags: BTreeMap::from([
+                        ("_dd.p.dm".into(), "-4".into()),
                         ("chunk".into(), "c".into()),
                         ("shared".into(), "chunk-loses".into()),
                         ("tracer-chunk".into(), "chunk-loses".into()),
@@ -142,56 +176,84 @@ pub(super) mod fixtures {
     pub fn target_record() -> AgentPayload {
         let mut output = full_record();
         output.tracer_payloads[0].container_debug = None;
-        output.tracer_payloads[0].chunks[0].spans[0]
-            .meta
-            .remove("http.status_code");
+        let span = &mut output.tracer_payloads[0].chunks[0].spans[0];
+        span.meta.remove("http.status_code");
+        span.meta.insert("_dd.p.dm".into(), "-4".into());
         output
     }
 
-    /// Today's relay output. The collision is kept.
-    pub fn relayed_record() -> AgentPayload {
-        let mut output = full_record();
-        output.tags.clear();
-        output.target_tps = 0.0;
-        output.error_tps = 0.0;
-        output.rare_sampler_enabled = false;
-        let tracer = &mut output.tracer_payloads[0];
-        tracer.env = "agent-env".into();
-        tracer.hostname.clear();
-        tracer.container_debug = None;
-        tracer.tags = BTreeMap::from([
-            ("agent".into(), "a".into()),
-            ("tracer".into(), "t".into()),
-            ("chunk".into(), "c".into()),
-            ("shared".into(), "agent-wins".into()),
-            ("tracer-chunk".into(), "tracer-wins".into()),
-        ]);
-        tracer.chunks[0].tags = tracer.tags.clone();
-        output
-    }
-
-    /// `relayed_record` with one not-implemented rule fixed, as a PR fixing it would relay.
-    pub fn fixed(rule: &str) -> AgentPayload {
-        let (input, mut output) = (full_record(), relayed_record());
-        let (from, to) = (&input.tracer_payloads[0], &mut output.tracer_payloads[0]);
-        match rule {
-            "DD-COLLISION-01" => {
-                to.chunks[0].spans[0].meta.remove("http.status_code");
-            }
-            "DD-ENV-01" => to.env.clone_from(&from.env),
-            "DD-HOSTNAME-01" => to.hostname.clone_from(&from.hostname),
-            "DD-TAGS-01" => {
-                to.tags.clone_from(&from.tags);
-                to.chunks[0].tags.clone_from(&from.chunks[0].tags);
-                output.tags.clone_from(&input.tags);
-            }
-            "DD-TPS-01" => {
-                output.target_tps = input.target_tps;
-                output.error_tps = input.error_tps;
-            }
-            "DD-RARE-SAMPLER-01" => output.rare_sampler_enabled = input.rare_sampler_enabled,
-            other => panic!("no fix for {other}"),
+    fn span(span_id: u64, tid: Option<&str>) -> Span {
+        let mut span = Span {
+            service: "frontend".into(),
+            trace_id: 1,
+            span_id,
+            ..Default::default()
+        };
+        if let Some(tid) = tid {
+            span.meta.insert("_dd.p.tid".into(), tid.into());
         }
-        output
+        span
+    }
+
+    fn chunk_of(spans: Vec<Span>) -> AgentPayload {
+        AgentPayload {
+            tracer_payloads: vec![TracerPayload {
+                language_name: "python".into(),
+                chunks: vec![TraceChunk {
+                    priority: 1,
+                    spans,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    const TID: &str = "6b06287200000000";
+
+    /// A tagged root and an untagged child, so both `_dd.p.tid` rules apply.
+    pub fn tid_siblings() -> AgentPayload {
+        chunk_of(vec![span(10, Some(TID)), span(11, None)])
+    }
+
+    /// RFC target output for `tid_siblings`: the child inherits the tag.
+    pub fn tid_target() -> AgentPayload {
+        chunk_of(vec![span(10, Some(TID)), span(11, Some(TID))])
+    }
+
+    /// Inputs covering every rule, and their RFC target output with only `rule`'s fields
+    /// wrong. Independent of each rule's `status`, so changing a status needs no test change.
+    pub fn broken(rule: &str) -> ([AgentPayload; 2], [AgentPayload; 2]) {
+        let input = [full_record(), tid_siblings()];
+        let [mut output, mut tids] = [target_record(), tid_target()];
+        let from = &input[0].tracer_payloads[0];
+        let tracer = &mut output.tracer_payloads[0];
+        let span = &mut tracer.chunks[0].spans[0];
+        match rule {
+            "DD-CONTAINER-DEBUG-01" => tracer.container_debug.clone_from(&from.container_debug),
+            "DD-TID-01" => {
+                tids.tracer_payloads[0].chunks[0].spans[0].meta.clear();
+            }
+            "DD-TID-02" => {
+                tids.tracer_payloads[0].chunks[0].spans[1].meta.clear();
+            }
+            "DD-SAMPLING-MECHANISM-01" => {
+                span.meta.remove("_dd.p.dm");
+            }
+            "DD-COLLISION-01" => {
+                span.meta.insert("http.status_code".into(), "200".into());
+            }
+            "DD-ENV-01" => tracer.env = "agent-env".into(),
+            "DD-HOSTNAME-01" => tracer.hostname.clear(),
+            "DD-TAGS-01" => output.tags.clear(),
+            "DD-TPS-01" => {
+                output.target_tps = 0.0;
+                output.error_tps = 0.0;
+            }
+            "DD-RARE-SAMPLER-01" => output.rare_sampler_enabled = false,
+            other => panic!("no broken output for {other}"),
+        }
+        (input, [output, tids])
     }
 }

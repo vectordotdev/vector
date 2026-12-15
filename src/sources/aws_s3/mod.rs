@@ -25,9 +25,7 @@ use crate::{
     aws::{RegionOrEndpoint, auth::AwsAuthentication, create_client, create_client_and_region},
     codecs::DecodingConfig,
     common::{s3::S3ClientBuilder, sqs::SqsClientBuilder},
-    config::{
-        ProxyConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-    },
+    config::{ProxyConfig, SourceConfig, SourceContext, SourceOutput},
     line_agg,
     serde::default_decoding,
     tls::TlsConfig,
@@ -137,9 +135,6 @@ pub struct AwsS3Config {
     ///
     /// If not specified, multiline aggregation is disabled.
     multiline: Option<MultilineConfig>,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     tls_options: Option<TlsConfig>,
 
@@ -292,11 +287,9 @@ impl AwsS3Config {
                     }
                     None => ingestor,
                 };
-                Ok(crate::sources::opaque_source(ingestor.run(
-                    cx,
-                    self.acknowledgements,
-                    log_namespace,
-                )))
+                Ok(crate::sources::opaque_source(
+                    ingestor.run(cx, log_namespace),
+                ))
             }
         }
     }
@@ -898,7 +891,6 @@ mod integration_tests {
                 client_concurrency: None,
                 ..Default::default()
             }),
-            acknowledgements: true.into(),
             log_namespace: Some(log_namespace),
             decoding,
             ..Default::default()
@@ -1015,7 +1007,8 @@ mod integration_tests {
                 .unwrap();
 
             let (tx, rx) = SourceSender::new_test_finalize(status);
-            let cx = SourceContext::new_test(tx, None);
+            let mut cx = SourceContext::new_test(tx, None);
+            cx.acknowledgements = true;
             let namespace = cx.log_namespace(Some(log_namespace));
             let source = config.build(cx).await.unwrap();
             tokio::spawn(async move { source.await.unwrap() });

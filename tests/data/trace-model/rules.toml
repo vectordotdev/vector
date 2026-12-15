@@ -49,6 +49,20 @@ status = "not-implemented"
 owner = "source and sink"
 
 [[rule]]
+id = "DD-SAMPLING-MECHANISM-01"
+rfc = "datadog-mapping.md#sampling-mechanism"
+rule = "A parseable _dd.p.dm from chunk tags, else span meta, is written as -<n> on chunk tags and every span's meta; unparseable values and copies in other partitions are dropped"
+backed_by = "rfc-only"
+fields = [
+  "chunk.tags._dd.p.dm",
+  "span.meta._dd.p.dm",
+  "span.metrics._dd.p.dm",
+  "span.meta_struct._dd.p.dm",
+]
+status = "not-implemented"
+owner = "source and sink"
+
+[[rule]]
 id = "DD-COLLISION-01"
 rfc = "datadog-mapping.md#datadog-attribute-partitions-convention-versus-invariant"
 rule = "A key in both meta and metrics keeps only the metrics value"
