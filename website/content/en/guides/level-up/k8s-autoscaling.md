@@ -30,11 +30,11 @@ If a Vector pod can't keep up with incoming traffic, adding replicas can help,
 but only if those replicas receive a share of the traffic. We'll measure a
 CPU-bound pipeline, distribute HTTP requests across pods, and use the Kubernetes
 [Horizontal Pod Autoscaler (HPA)](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
-to adjust the replica count. We'll also look at what can happen to requests
-while new pods start.
+to adjust the replica count.
 
-All steps in this guide are reproducible. See [Replicating the experiments](#replicating-the-experiments)
-for the manifests and Helm values used.
+In this experiment, we'll see how one and three pods are not enough to handle the load, and how
+eight is way too much. We'll then set up the HPA so that pods are scaled automatically, without
+wasting too many resources.
 
 ## Background
 
