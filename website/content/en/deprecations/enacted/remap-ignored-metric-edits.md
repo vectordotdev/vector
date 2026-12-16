@@ -1,14 +1,15 @@
 ---
 what: "Ignored metric edits in the `remap` transform"
 deprecated_since: "0.65.0"
+removed_in: "0.67.0"
 ---
 
-When a `remap` program makes an edit that metrics don't support, Vector ignores that edit and applies the rest.
-This behavior is deprecated. In a future version, `remap` will validate metric edits when the program finishes and
-apply either all of them or none. If validation fails, `remap` handles it like other runtime errors. Logs and traces
-aren't affected.
+When a `remap` program made an edit that metrics don't support, Vector ignored that edit and applied the rest.
+Vector 0.67.0 removed this behavior. `remap` now validates metric edits when the program finishes and applies either
+all of them or none. If validation fails, `remap` handles it like other runtime errors. Logs and traces aren't
+affected.
 
-To prepare, check your `remap` programs for metric edits such as:
+Check your `remap` programs for metric edits such as:
 
 - Writes to unsupported fields, such as `.team = "payments"`
 - Invalid values, such as `.gauge.value = "abc"`
@@ -25,7 +26,7 @@ source: |
   }
 ```
 
-Also check for edits that Vector ignores today but that will apply without an error, which can change your output.
+Also check for edits that Vector used to ignore but that now apply without an error, which can change your output.
 For example, this assignment replaces all existing tags, leaving `env` as the only tag:
 
 ```vrl

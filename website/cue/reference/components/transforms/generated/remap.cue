@@ -73,9 +73,11 @@ generated: components: transforms: remap: configuration: {
 			values.
 
 			When set to `auto`, single-value tags are exposed as strings and multi-value tags as
-			arrays. Writes follow the same convention -- assigning a string or null produces a
-			single tag, assigning an array produces a multi-value tag. This preserves the
-			underlying shape of metrics that mix single- and multi-value tags.
+			arrays. This preserves the underlying shape of metrics that mix single- and multi-value
+			tags.
+
+			Writes work the same way in every mode: assigning a string or null produces a single tag,
+			and assigning an array produces a multi-value tag.
 			"""
 		required: false
 		type: string: {
