@@ -246,8 +246,9 @@ fn event_strategy(
         Just(TraceLayout::Datadog),
         Just(TraceLayout::OtelFlattened),
         Just(TraceLayout::OtlpResourceSpans),
+        Just(TraceLayout::DatadogIdx),
         any::<i32>()
-            .prop_filter("unrecognized trace layout", |value| !matches!(value, 1..=3))
+            .prop_filter("unrecognized trace layout", |value| !matches!(value, 1..=4))
             .prop_map(TraceLayout::Unrecognized),
     ]);
     let trace = (object_map(value), metadata.clone(), trace_layout).prop_map(
@@ -463,6 +464,7 @@ fn native_json_decodes_legacy_trace() {
 #[case::datadog(Some(TraceLayout::Datadog))]
 #[case::otel_flattened(Some(TraceLayout::OtelFlattened))]
 #[case::otlp_resource_spans(Some(TraceLayout::OtlpResourceSpans))]
+#[case::datadog_idx(Some(TraceLayout::DatadogIdx))]
 #[case::unspecified(Some(TraceLayout::Unrecognized(0)))]
 #[case::future(Some(TraceLayout::Unrecognized(99)))]
 #[case::negative(Some(TraceLayout::Unrecognized(-1)))]
