@@ -9,7 +9,7 @@ use tokio::sync::oneshot::{Sender, channel};
 use tower::Service;
 use vector_lib::{
     config::log_schema,
-    event::{Event, Value},
+    event::{Event, TraceLayout, Value},
     internal_event::emit,
     partition::{PartitionDecision, Partitioner},
     sink::{PreparationError, StreamSink},
@@ -37,6 +37,8 @@ pub(crate) struct PartitionKey {
     // trace-agent config directly: https://github.com/DataDog/datadog-agent/blob/0f73a78/pkg/trace/config/config.go#L293-L294
     pub(crate) target_tps: Option<i64>,
     pub(crate) error_tps: Option<i64>,
+    /// When set, the batch is encoded as `idxTracerPayloads` instead of legacy tracer payloads.
+    pub(crate) idx: bool,
 }
 
 impl Partitioner for EventPartitioner {
@@ -69,6 +71,7 @@ impl Partitioner for EventPartitioner {
                     .map(|s| s.to_string_lossy().into_owned()),
                 target_tps: t.get(event_path!("target_tps")).and_then(Value::as_integer),
                 error_tps: t.get(event_path!("error_tps")).and_then(Value::as_integer),
+                idx: t.metadata().trace_layout() == Some(TraceLayout::DatadogIdx),
             },
         };
         Ok(PartitionDecision::Route(key))
@@ -160,5 +163,38 @@ where
 {
     async fn run(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         self.run_inner(input).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vector_lib::event::TraceLayout;
+
+    use vector_lib::partition::{PartitionDecision, Partitioner};
+
+    use super::{EventPartitioner, PartitionKey};
+    use crate::event::{Event, TraceEvent};
+
+    fn routed_key(event: &Event) -> PartitionKey {
+        match EventPartitioner.partition(event).unwrap() {
+            PartitionDecision::Route(key) => key,
+            PartitionDecision::Discard => panic!("trace events are routed"),
+        }
+    }
+
+    #[test]
+    fn idx_layout_is_partitioned_separately_from_legacy() {
+        let legacy = Event::Trace(TraceEvent::default());
+        let mut native_trace = TraceEvent::default();
+        native_trace
+            .metadata_mut()
+            .set_trace_layout(TraceLayout::DatadogIdx);
+        let native = Event::Trace(native_trace);
+
+        let legacy_key = routed_key(&legacy);
+        let native_key = routed_key(&native);
+        assert!(!legacy_key.idx);
+        assert!(native_key.idx);
+        assert_ne!(legacy_key, native_key);
     }
 }

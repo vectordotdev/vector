@@ -154,6 +154,19 @@ pub(crate) fn default_site() -> String {
 ///
 /// Vector's integer `Value` is `i64`, so casting a Datadog `uint64` ID would wrap any value
 /// above `i64::MAX`. A fixed-width hex string preserves the full unsigned range.
+#[cfg(any(
+    feature = "sources-datadog_agent",
+    feature = "sinks-datadog_traces",
+    feature = "sinks-datadog_metrics"
+))]
+#[allow(unused_imports)]
+pub(crate) use datadog_proto::trace::idx::encode_u64_id_hex;
+
+#[cfg(not(any(
+    feature = "sources-datadog_agent",
+    feature = "sinks-datadog_traces",
+    feature = "sinks-datadog_metrics"
+)))]
 pub(crate) fn encode_u64_id_hex(id: u64) -> String {
     format!("{id:016x}")
 }

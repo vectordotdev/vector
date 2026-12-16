@@ -49,8 +49,8 @@ use crate::{
     serde::{default_decoding, default_framing_message_based},
     sources::datadog_agent::{
         APM_STATS, DatadogAgentConfig, DatadogAgentSource, LLMOBS, LOGS, LogMsg, METRICS, TRACES,
-        ddmetric_proto, ddmetric_v3_proto, ddtrace_proto, default_max_trace_expansion_bytes,
-        logs::decode_log_body, metrics::DatadogSeriesRequest,
+        TracesLayout, ddmetric_proto, ddmetric_v3_proto, ddtrace_proto,
+        default_max_trace_expansion_bytes, logs::decode_log_body, metrics::DatadogSeriesRequest,
     },
     test_util::{
         addr::{PortGuard, next_addr},
@@ -274,6 +274,7 @@ async fn source(
         store_api_key,
         multiple_outputs,
         split_metric_namespace,
+        "legacy",
     )
     .await;
     (recv, logs_output, metrics_output, address, guard)
@@ -305,6 +306,7 @@ async fn source_with_timeout(
         store_api_key,
         multiple_outputs,
         split_metric_namespace,
+        "legacy",
     )
     .await;
     let recv = recv.into_stream().flat_map(into_event_stream);
@@ -322,6 +324,7 @@ async fn source_with_sender(
     store_api_key: bool,
     multiple_outputs: bool,
     split_metric_namespace: bool,
+    traces_layout: &str,
 ) -> (
     Option<impl Stream<Item = Event>>,
     Option<impl Stream<Item = Event>>,
@@ -351,8 +354,9 @@ async fn source_with_sender(
             multiple_outputs: {}
             split_metric_namespace: {}
             trace_proto: v1v2
+            traces_layout: {}
         "#},
-        address, store_api_key, multiple_outputs, split_metric_namespace
+        address, store_api_key, multiple_outputs, split_metric_namespace, traces_layout
     ))
     .unwrap();
     let schema_definitions =
@@ -1715,15 +1719,113 @@ fn idx_only_agent_payload() -> ddtrace_proto::AgentPayload {
     }
 }
 
+/// Sends [`idx_only_agent_payload`] to a source configured with the given
+/// `traces_layout` and returns the single event it produces.
+async fn collect_idx_only_event(traces_layout: &str) -> Event {
+    let (sender, recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
+    let (_, _, addr, _guard) = source_with_sender(
+        sender,
+        EventStatus::Delivered,
+        true,
+        true,
+        false,
+        true,
+        traces_layout,
+    )
+    .await;
+
+    let mut buf = Vec::new();
+    idx_only_agent_payload().encode(&mut buf).unwrap();
+    let events = spawn_collect_n(
+        async move {
+            assert_eq!(
+                200,
+                send_with_path(addr, buf.clone(), dd_api_key_headers(), DD_API_TRACES_PATH).await
+            );
+        },
+        recv,
+        1,
+    )
+    .await;
+    events.into_iter().next().unwrap()
+}
+
 #[tokio::test]
-async fn decode_traces_idx_only_payload() {
+async fn decode_traces_idx_native_layout() {
     assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
-        let (rx, _, _, addr, _guard) =
-            source(EventStatus::Delivered, true, true, false, true).await;
+        let event = collect_idx_only_event("native").await;
+
+        let event = event.as_trace();
+        assert_eq!(
+            event.metadata().trace_layout(),
+            Some(TraceLayout::DatadogIdx)
+        );
+        let trace = event.as_map();
+        assert_eq!(trace.get("payload_version").unwrap(), &Value::from("idx"));
+        assert_eq!(trace.get("host").unwrap(), &Value::from("a_hostname"));
+        assert_eq!(trace.get("env").unwrap(), &Value::from("env"));
+        let span = trace.get("spans").unwrap().as_array().unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            span.get("span_id").unwrap(),
+            &Value::from("00000000000001c8")
+        );
+        assert_eq!(span.get("error").unwrap(), &Value::from(false));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn decode_legacy_traces_native_layout() {
+    assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
+        let (sender, recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
+        let (_, _, addr, _guard) = source_with_sender(
+            sender,
+            EventStatus::Delivered,
+            true,
+            true,
+            false,
+            true,
+            "native",
+        )
+        .await;
+
+        let agent_payload = ddtrace_proto::AgentPayload {
+            host_name: "agent-host".to_string(),
+            env: "agent-env".to_string(),
+            tags: BTreeMap::from([
+                ("agent-only".to_string(), "from-agent".to_string()),
+                ("shared".to_string(), "agent-val".to_string()),
+            ]),
+            tracer_payloads: vec![ddtrace_proto::TracerPayload {
+                env: "tracer-env".to_string(),
+                hostname: "tracer-host".to_string(),
+                tags: BTreeMap::from([
+                    ("payload-only".to_string(), "from-payload".to_string()),
+                    ("shared".to_string(), "payload-val".to_string()),
+                ]),
+                chunks: vec![ddtrace_proto::TraceChunk {
+                    tags: BTreeMap::from([
+                        ("chunk-only".to_string(), "from-chunk".to_string()),
+                        ("shared".to_string(), "chunk-val".to_string()),
+                    ]),
+                    spans: vec![ddtrace_proto::Span {
+                        service: "a_service".to_string(),
+                        name: "a_name".to_string(),
+                        span_id: 0x1c8,
+                        error: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
 
         let mut buf = Vec::new();
-        idx_only_agent_payload().encode(&mut buf).unwrap();
-
+        agent_payload.encode(&mut buf).unwrap();
         let events = spawn_collect_n(
             async move {
                 assert_eq!(
@@ -1732,22 +1834,65 @@ async fn decode_traces_idx_only_payload() {
                         .await
                 );
             },
-            rx,
+            recv,
             1,
         )
         .await;
 
-        let start = Value::from(Utc.timestamp_nanos(1_431_648_000_000_001));
+        let event = events[0].as_trace();
         assert_eq!(
-            events[0].metadata().trace_layout(),
-            Some(TraceLayout::Datadog)
+            event.metadata().trace_layout(),
+            Some(TraceLayout::DatadogIdx)
+        );
+        let trace = event.as_map();
+        assert_eq!(trace.get("payload_version").unwrap(), &Value::from("idx"));
+        assert_eq!(trace.get("host").unwrap(), &Value::from("agent-host"));
+        assert_eq!(trace.get("env").unwrap(), &Value::from("agent-env"));
+        assert_eq!(
+            trace.get("payload_env").unwrap(),
+            &Value::from("tracer-env")
         );
         assert_eq!(
-            events[0].metadata().datadog_api_key().as_deref().unwrap(),
+            trace.get("payload_hostname").unwrap(),
+            &Value::from("tracer-host")
+        );
+        assert_eq!(
+            trace.get("attributes").unwrap(),
+            &value!({ "chunk-only": "from-chunk", shared: "chunk-val" })
+        );
+        assert_eq!(
+            trace.get("payload_attributes").unwrap(),
+            &value!({ "payload-only": "from-payload", shared: "payload-val" })
+        );
+        assert_eq!(
+            trace.get("tags").unwrap(),
+            &value!({ "agent-only": "from-agent", shared: "agent-val" })
+        );
+        let span = trace.get("spans").unwrap().as_array().unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert_eq!(
+            span.get("span_id").unwrap(),
+            &Value::from("00000000000001c8")
+        );
+        assert_eq!(span.get("error").unwrap(), &Value::from(true));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn decode_traces_idx_only_payload() {
+    assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
+        let event = collect_idx_only_event("legacy").await;
+
+        let start = Value::from(Utc.timestamp_nanos(1_431_648_000_000_001));
+        assert_eq!(event.metadata().trace_layout(), Some(TraceLayout::Datadog));
+        assert_eq!(
+            event.metadata().datadog_api_key().as_deref().unwrap(),
             DD_API_KEY
         );
         assert_eq!(
-            Value::Object(events[0].as_trace().as_map().clone()),
+            Value::Object(event.as_trace().as_map().clone()),
             value!({
                 "host": "a_hostname",
                 "env": "env",
@@ -2359,6 +2504,7 @@ fn test_config_outputs_with_disabled_data_types() {
             keepalive: KeepaliveConfig::default(),
             send_timeout_secs: None,
             max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
+            traces_layout: TracesLayout::Legacy,
         };
 
         let outputs: Vec<DataType> = config
@@ -2899,6 +3045,7 @@ fn test_config_outputs() {
             keepalive: KeepaliveConfig::default(),
             send_timeout_secs: None,
             max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
+            traces_layout: TracesLayout::Legacy,
         };
 
         let mut outputs = config
@@ -4262,6 +4409,7 @@ impl ValidatableComponent for DatadogAgentConfig {
             keepalive: KeepaliveConfig::default(),
             send_timeout_secs: None,
             max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
+            traces_layout: TracesLayout::Legacy,
         };
 
         let log_namespace: LogNamespace = config.log_namespace.unwrap_or_default().into();

@@ -13382,7 +13382,6 @@ dependencies = [
  "evmap-derive",
  "exitcode",
  "fakedata",
- "fixed_decimal",
  "flate2",
  "futures",
  "futures-util",
