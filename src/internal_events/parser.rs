@@ -47,7 +47,10 @@ mod kubernetes_logs {
 
     use vector_lib::{
         NamedInternalEvent, counter,
-        internal_event::{CounterName, InternalEvent, error_stage, error_type},
+        internal_event::{
+            ComponentEventsDropped, CounterName, InternalEvent, UNINTENTIONAL, emit, error_stage,
+            error_type,
+        },
     };
 
     fn truncate_string_at(s: &str, maxlen: usize) -> Cow<'_, str> {
@@ -74,8 +77,9 @@ mod kubernetes_logs {
 
     impl InternalEvent for ParserMatchError<'_> {
         fn emit(self) {
+            let reason = "Pattern failed to match.";
             error!(
-                message = "Pattern failed to match.",
+                message = reason,
                 error_code = "no_match_found",
                 error_type = error_type::CONDITION_FAILED,
                 stage = error_stage::PROCESSING,
@@ -88,6 +92,9 @@ mod kubernetes_logs {
                 "stage" => error_stage::PROCESSING,
             )
             .increment(1);
+
+            // The caller cannot parse a line that does not match, so it drops the event.
+            emit(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
         }
     }
 
