@@ -100,6 +100,10 @@ pub struct MetricEdits {
     /// The top-level fields other than `tags` that the program assigned or deleted.
     fields: SmallVec<[&'static str; 4]>,
     tags: TagEdits,
+    /// Whether the object got all the tags that the program sees, when it was built or since. After
+    /// that, the tags aren't filled again, so that `.tags` stays deleted, for example by
+    /// `del(.tags.host, compact: true)` on the last tag.
+    tags_filled: bool,
 }
 
 /// What a program changed in the tags of a metric.
@@ -191,12 +195,18 @@ impl VrlTarget {
                 // the event. This allows us to then return references to those
                 // values, even if the field is accessed more than once.
                 let value = precompute_metric_value(&metric, info, tag_mode);
+                let edits = MetricEdits {
+                    tags_filled: value
+                        .as_object()
+                        .is_some_and(|value| value.contains_key("tags")),
+                    ..MetricEdits::default()
+                };
 
                 VrlTarget::Metric {
                     metric,
                     value,
                     tag_mode,
-                    edits: MetricEdits::default(),
+                    edits,
                 }
             }
             Event::Trace(event) => {
@@ -373,9 +383,13 @@ impl MetricEdits {
             _ => None,
         };
         match (field, tag) {
-            // An edit to one tag needs only that tag, which keeps edits on metrics with many tags
-            // cheap.
-            (_, Some(tag)) => self.fill_tags(Some(tag), metric, tag_mode, object),
+            // Assigning one tag needs only that tag, which keeps edits on metrics with many tags
+            // cheap. A deletion needs all of them, because `compact` removes `.tags` only if no
+            // other tag is left.
+            (_, Some(tag)) if matches!(kind, EditKind::Assign) => {
+                self.fill_tags(Some(tag), metric, tag_mode, object);
+            }
+            (_, Some(_)) => self.fill_tags(None, metric, tag_mode, object),
             (Some(field), None) => self.fill(field, metric, tag_mode, object),
             (None, None) => {}
         }
@@ -440,7 +454,7 @@ impl MetricEdits {
     /// Fills in a field from the metric, so that the object holds the whole field as the program
     /// reads it. A field that the program already changed isn't filled again.
     fn fill(
-        &self,
+        &mut self,
         field: &'static str,
         metric: &Metric,
         tag_mode: MetricTagMode,
@@ -465,15 +479,18 @@ impl MetricEdits {
     }
 
     /// Fills in the tags that the object doesn't have, or only the tag `only`, as the program reads
-    /// them. The tags may be partly filled in, because an edit to one tag fills only that tag.
-    /// Tags that the program changed aren't filled again.
+    /// them. The tags may be partly filled in, because assigning one tag fills only that tag.
+    /// Tags that the program changed aren't filled again, and nothing is once all the tags are.
     fn fill_tags(
-        &self,
+        &mut self,
         only: Option<&str>,
         metric: &Metric,
         tag_mode: MetricTagMode,
         object: &mut Value,
     ) {
+        if self.tags_filled {
+            return;
+        }
         let edited: &[String] = match &self.tags {
             TagEdits::Unchanged => &[],
             TagEdits::Keys(names) => names,
@@ -484,12 +501,14 @@ impl MetricEdits {
         };
         // An edit to one tag looks up only that tag, so its cost doesn't grow with the number of
         // tags.
-        let only = match only {
-            Some(name) => match tags.0.get(name) {
-                Some(values) => Some((name, values)),
-                None => return,
-            },
-            None => None,
+        let only = if let Some(name) = only {
+            let Some(values) = tags.0.get(name) else {
+                return;
+            };
+            Some((name, values))
+        } else {
+            self.tags_filled = true;
+            None
         };
         let Value::Object(filled) = object
             .entry("tags".into())
@@ -4297,6 +4316,35 @@ mod test {
                 "{tag_mode:?}"
             );
             assert_eq!(into_metric(target).tags(), Some(&tags), "{tag_mode:?}");
+        }
+    }
+
+    #[test]
+    fn metric_tag_edits_keep_the_tags_removed_by_compact() {
+        // Deleting the last tag that the program sees removes `.tags`, and the bare tag stays.
+        let metric = gauge().with_tags(Some(metric_tags!(
+            "host" => "h1",
+            "flag" => None::<String>,
+        )));
+        let flag_only = metric
+            .clone()
+            .with_tags(Some(metric_tags!("flag" => None::<String>)));
+        for (source, expected) in [
+            (
+                r#"del(.tags.host, compact: true); . = merge(., {"name": "renamed"})"#,
+                flag_only.clone().with_name("renamed"),
+            ),
+            ("del(.tags.host, compact: true); . = .", flag_only.clone()),
+            (
+                r#"del(.tags.host, compact: true); . = {"name": "renamed", "kind": "absolute", "gauge": {"value": 42.0}}"#,
+                flag_only.with_name("renamed"),
+            ),
+        ] {
+            assert_eq!(
+                edit_metric(metric.clone(), MetricTagMode::Single, source),
+                Ok(expected),
+                "{source}"
+            );
         }
     }
 
