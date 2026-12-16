@@ -1,5 +1,3 @@
-use std::fmt;
-
 use metrics::Counter;
 use vector_lib::{
     NamedInternalEvent, counter,
@@ -19,13 +17,6 @@ registered_event!(
     }
 );
 
-impl fmt::Debug for AggregateEventRecordedHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AggregateEventRecordedHandle")
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct AggregateFlushed;
 
@@ -44,13 +35,6 @@ registered_event!(
         self.updates_failed.increment(data.0 as u64);
     }
 );
-
-impl fmt::Debug for AggregateUpdateFailedHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AggregateUpdateFailedHandle")
-            .finish_non_exhaustive()
-    }
-}
 
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct AggregateEventDropped {

@@ -83,7 +83,6 @@ pub(crate) type MetricEntry = (MetricData, EventMetadata);
 
 pub(crate) type BucketKey = i64;
 
-#[derive(Debug)]
 pub struct Aggregate {
     interval: Duration,
     map: HashMap<MetricSeries, MetricEntry>,
