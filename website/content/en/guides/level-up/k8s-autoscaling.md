@@ -265,13 +265,15 @@ The following timeline shows how the HPA scales the deployment from one replica 
 | t=90 s | **5** | — | HPA scales 3→5 |
 | t=173 s | **5** | **67%** | **Stable, equilibrium** |
 
+Our probe records each timestamp when it polls the HPA. At 0 seconds, the HPA starts with one replica. At 15, 45, and 90 seconds, the HPA reports two, three, and five replicas. At 173 seconds, we can confirm that the deployment has stabilized.
+
 Time to equilibrium: **173 seconds (approximately 3 minutes)**, 3 scale events, no manual scaling.
 
 **Throughput at equilibrium: 59.60 MiB/s, 468,613 ev/s, 5 pods, 67% average CPU.**
 
 The HPA settles at five pods: CPU settles at 67%, within the ±10% tolerance band (63–77%) set by the
 [`--horizontal-pod-autoscaler-tolerance`](https://kubernetes.io/docs/reference/command-line-tools-reference/kube-controller-manager/)
-flag's `0.1` default, and holds stable for four consecutive 15-second intervals (60 seconds).
+flag's `0.1` default. Our probe considers the deployment stable after 60 seconds (four consecutive 15-second polls) with an unchanged replica count, no pending rescale (`desiredReplicas` equals `currentReplicas`), and all replicas Ready.
 
 <!-- RESULTS-HPA-END -->
 
