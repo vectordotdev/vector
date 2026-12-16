@@ -1724,23 +1724,18 @@ where
         &mut self,
         record: T,
     ) -> Result<TryWriteOutcome<T>, WriterError<T>> {
-        let mut next = Some(record);
-        let mut pending = Vec::new();
+        let mut unwritten = UnwrittenPieces::new(record);
         let mut outcome = TryWriteOutcome::Dropped;
-        while let Some(record) = next.take().or_else(|| pending.pop()) {
-            match self.try_write_record_inner(record).await {
-                Ok(WriteAttempt::Written(_)) => outcome = TryWriteOutcome::Written,
-                Ok(WriteAttempt::Dropped) => {}
-                Ok(WriteAttempt::Split(pieces)) => pending.extend(pieces),
-                Ok(WriteAttempt::Full(mut rest)) => {
-                    while let Some(piece) = pending.pop() {
+        while let Some(record) = unwritten.pop() {
+            match self.try_write_record_inner(record).await? {
+                WriteAttempt::Written(_) => outcome = TryWriteOutcome::Written,
+                WriteAttempt::Dropped => {}
+                WriteAttempt::Split(pieces) => unwritten.pending.extend(pieces),
+                WriteAttempt::Full(mut rest) => {
+                    while let Some(piece) = unwritten.pop() {
                         rest.append(piece);
                     }
                     return Ok(TryWriteOutcome::Full(rest));
-                }
-                Err(error) => {
-                    error_unwritten_pieces(pending);
-                    return Err(error);
                 }
             }
         }
@@ -1955,21 +1950,16 @@ where
     /// A record that is too large is split and written as several records.
     #[instrument(skip_all, level = "debug")]
     pub async fn write_record(&mut self, record: T) -> Result<usize, WriterError<T>> {
-        let mut next = Some(record);
-        let mut pending = Vec::new();
+        let mut unwritten = UnwrittenPieces::new(record);
         let mut bytes_written = 0;
-        while let Some(record) = next.take().or_else(|| pending.pop()) {
-            match self.try_write_record_inner(record).await {
-                Ok(WriteAttempt::Written(written)) => bytes_written += written,
-                Ok(WriteAttempt::Dropped) => {}
-                Ok(WriteAttempt::Split(pieces)) => pending.extend(pieces),
-                Ok(WriteAttempt::Full(record)) => {
-                    next = Some(record);
+        while let Some(record) = unwritten.pop() {
+            match self.try_write_record_inner(record).await? {
+                WriteAttempt::Written(written) => bytes_written += written,
+                WriteAttempt::Dropped => {}
+                WriteAttempt::Split(pieces) => unwritten.pending.extend(pieces),
+                WriteAttempt::Full(record) => {
+                    unwritten.next = Some(record);
                     self.ledger.wait_for_reader().await;
-                }
-                Err(error) => {
-                    error_unwritten_pieces(pending);
-                    return Err(error);
                 }
             }
         }
@@ -2097,13 +2087,34 @@ pub(super) fn split_oversized_record<T: Bufferable>(
     pieces
 }
 
-/// Marks the finalizers of pieces that will not be written as errored, so that their events are
-/// not acknowledged.
-pub(super) fn error_unwritten_pieces<T: Bufferable>(pieces: Vec<T>) {
-    for mut piece in pieces {
-        piece
-            .take_finalizer_groups()
-            .update_status(EventStatus::Errored);
+/// The pieces of a record that are still to be written, next piece first. Pieces left when this is
+/// dropped, because the write failed or was cancelled, are marked as errored so that their events
+/// are not acknowledged.
+struct UnwrittenPieces<T: Bufferable> {
+    next: Option<T>,
+    pending: Vec<T>,
+}
+
+impl<T: Bufferable> UnwrittenPieces<T> {
+    const fn new(record: T) -> Self {
+        Self {
+            next: Some(record),
+            pending: Vec::new(),
+        }
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.next.take().or_else(|| self.pending.pop())
+    }
+}
+
+impl<T: Bufferable> Drop for UnwrittenPieces<T> {
+    fn drop(&mut self) {
+        while let Some(mut piece) = self.pop() {
+            piece
+                .take_finalizer_groups()
+                .update_status(EventStatus::Errored);
+        }
     }
 }
 

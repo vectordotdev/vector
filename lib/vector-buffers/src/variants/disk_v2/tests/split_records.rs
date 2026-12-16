@@ -1,14 +1,14 @@
 //! Splitting records whose encoded form exceeds the maximum record size.
 
-use std::{error, fmt, time::Duration};
+use std::{error, fmt, mem, time::Duration};
 
 use bytes::{Buf, BufMut};
 use tokio::time::timeout;
 use vector_common::{
     byte_size_of::ByteSizeOf,
     finalization::{
-        AddBatchNotifier, BatchNotifier, BatchStatus, EventFinalizers, Finalizable,
-        MergeFinalizable,
+        AddBatchNotifier, BatchNotifier, BatchStatus, BatchStatusReceiver, EventFinalizer,
+        EventFinalizerGroups, EventFinalizers, Finalizable, GroupedFinalizable,
     },
 };
 
@@ -19,28 +19,43 @@ use super::{
 use crate::{
     Bufferable, EventCount, WhenFull,
     encoding::{EncodeFailure, FixedEncodable},
-    test::{SizedRecord, install_tracing_helpers, with_temp_dir},
+    test::{install_tracing_helpers, with_temp_dir},
     topology::channel::{BufferSender, SenderAdapter},
     variants::disk_v2::{
-        BufferReader, Filesystem, TryWriteOutcome,
-        writer::{error_unwritten_pieces, split_oversized_record},
+        BufferReader, Filesystem, TryWriteOutcome, writer::split_oversized_record,
     },
 };
 
 /// Bytes of payload carried by a regular item in these tests.
 const ITEM_LEN: u32 = 100;
 
-/// A batch of numbered items, each carrying `len` bytes of payload.
+/// A batch of numbered items, each carrying `len` bytes of payload and its own finalizers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Batch {
     items: Vec<(u32, u32)>,
+    finalizers: Vec<EventFinalizers>,
 }
 
 impl Batch {
     fn of(lens: &[u32]) -> Self {
         Self {
             items: (0u32..).zip(lens.iter().copied()).collect(),
+            finalizers: vec![EventFinalizers::default(); lens.len()],
         }
+    }
+
+    /// Gives each item its own batch notifier, returning the receivers in item order.
+    fn with_receivers(mut self) -> (Self, Vec<BatchStatusReceiver>) {
+        let receivers = self
+            .finalizers
+            .iter_mut()
+            .map(|finalizers| {
+                let (batch, receiver) = BatchNotifier::new_with_receiver();
+                finalizers.add(EventFinalizer::new(batch));
+                receiver
+            })
+            .collect();
+        (self, receivers)
     }
 
     fn ids(&self) -> Vec<u32> {
@@ -50,19 +65,27 @@ impl Batch {
 
 impl AddBatchNotifier for Batch {
     fn add_batch_notifier(&mut self, batch: BatchNotifier) {
-        drop(batch);
+        for finalizers in &mut self.finalizers {
+            finalizers.add(EventFinalizer::new(batch.clone()));
+        }
     }
 }
 
 impl Finalizable for Batch {
     fn take_finalizers(&mut self) -> EventFinalizers {
-        EventFinalizers::default()
+        self.take_finalizer_groups().flatten()
+    }
+
+    fn take_finalizer_groups(&mut self) -> EventFinalizerGroups {
+        self.finalizers.iter_mut().map(mem::take).collect()
     }
 }
 
-impl MergeFinalizable for Batch {
-    fn merge_finalizers(&mut self, finalizers: EventFinalizers) {
-        drop(finalizers);
+impl GroupedFinalizable for Batch {
+    fn merge_finalizer_groups(&mut self, groups: EventFinalizerGroups) {
+        for (finalizers, group) in self.finalizers.iter_mut().zip(groups.into_groups()) {
+            finalizers.merge(group);
+        }
     }
 }
 
@@ -110,7 +133,7 @@ impl FixedEncodable for Batch {
 
     fn decode<B: Buf>(mut buf: B) -> Result<Self, Self::DecodeError> {
         let count = buf.get_u32();
-        let items = (0..count)
+        let items: Vec<_> = (0..count)
             .map(|_| {
                 let id = buf.get_u32();
                 let len = buf.get_u32();
@@ -118,7 +141,10 @@ impl FixedEncodable for Batch {
                 (id, len)
             })
             .collect();
-        Ok(Self { items })
+        Ok(Self {
+            finalizers: vec![EventFinalizers::default(); items.len()],
+            items,
+        })
     }
 
     fn encoded_size(&self) -> Option<usize> {
@@ -150,11 +176,13 @@ impl Bufferable for Batch {
     fn split_off(&mut self, at: usize) -> Option<Self> {
         (0 < at && at < self.items.len()).then(|| Self {
             items: self.items.split_off(at),
+            finalizers: self.finalizers.split_off(at),
         })
     }
 
     fn append(&mut self, mut other: Self) {
         self.items.append(&mut other.items);
+        self.finalizers.append(&mut other.finalizers);
     }
 }
 
@@ -346,22 +374,48 @@ fn oversized_record_splits_into_balanced_pieces() {
     );
 }
 
+/// A blocking send cancelled partway through a split record marks the unwritten events as errored.
 #[tokio::test]
-async fn unwritten_pieces_resolve_as_errored() {
-    let mut receivers = Vec::new();
-    let pieces: Vec<_> = (0..2)
-        .map(|value| {
-            let (batch, receiver) = BatchNotifier::new_with_receiver();
-            let mut piece = SizedRecord::new(value);
-            piece.add_batch_notifier(batch);
-            receivers.push(receiver);
-            piece
-        })
-        .collect();
+async fn cancelled_send_errors_the_unwritten_pieces() {
+    let _a = install_tracing_helpers();
 
-    error_unwritten_pieces(pieces);
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
 
-    for receiver in receivers {
-        assert_eq!(receiver.await, BatchStatus::Errored);
-    }
+        async move {
+            let max_data_file_size =
+                get_minimum_data_file_size_for_record_payload(&Batch::of(&[ITEM_LEN, ITEM_LEN]));
+            let (writer, _reader, _ledger) =
+                create_buffer_v2_with_data_file_count_limit::<_, Batch>(
+                    data_dir,
+                    max_data_file_size,
+                    3,
+                )
+                .await;
+            let mut sender = BufferSender::new(SenderAdapter::from(writer), WhenFull::Block);
+
+            // Nothing reads from the buffer, so the send waits for room until it is cancelled.
+            let (batch, receivers) = Batch::of(&[ITEM_LEN; 16]).with_receivers();
+            let send = timeout(Duration::from_millis(100), sender.send(batch, None)).await;
+            assert!(send.is_err(), "the send should still be waiting for room");
+
+            let mut statuses = Vec::new();
+            for receiver in receivers {
+                statuses.push(receiver.await);
+            }
+            let written = statuses
+                .iter()
+                .take_while(|status| **status == BatchStatus::Delivered)
+                .count();
+            assert!(written > 0, "some pieces should have been written");
+            assert!(written < statuses.len(), "some pieces should be unwritten");
+            assert!(
+                statuses[written..]
+                    .iter()
+                    .all(|status| *status == BatchStatus::Errored),
+                "every unwritten event is errored: {statuses:?}",
+            );
+        }
+    })
+    .await;
 }
