@@ -408,7 +408,7 @@ impl TaskTransform<Event> for ShardedReduce {
         // absorb bursts.
         let (output_tx, output_rx) = mpsc::channel(self.shards.get());
 
-        let shards_sender = iter::repeat_with(|| {
+        let shards_senders = iter::repeat_with(|| {
             let (shard_tx, shard_rx) = mpsc::channel::<Vec<Event>>(SHARD_QUEUE_BATCHES);
             tasks.spawn_timed(run_shard(
                 Box::new(self.reduce.clone()),
