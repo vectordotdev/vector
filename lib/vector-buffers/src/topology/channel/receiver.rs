@@ -241,7 +241,9 @@ impl<T: Bufferable> BufferReceiverStream<T> {
     ///
     /// Unlike [`Self::finish`], this does not require EOF. Disk reads cannot be cancelled without
     /// losing their position, so a read still in progress is completed first, which waits until a
-    /// record arrives or every writer is closed. Its item is never returned. A disk stage replays
+    /// record arrives or every writer is closed. If any sender remains open and idle, this can wait
+    /// indefinitely. Callers that need a bounded shutdown must close or drop all senders first, or
+    /// wrap this future in a timeout. Its item is never returned. A disk stage replays
     /// it on reopen; a memory stage counts it as sent and does not replay it.
     /// Dropping the returned future drops the buffer without persisting acknowledgements that have
     /// not been applied yet.
