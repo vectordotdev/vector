@@ -155,7 +155,7 @@ impl InternalEvent for EncoderSerializeError<'_> {
 /// Emitted when typed OTLP trace encoding drops or normalizes part of an event and still
 /// encodes what remains.
 pub struct OtlpTraceConversionError<'a> {
-    /// The reported issue. Its error code and drop decision are derived from it.
+    /// The conversion issue used to derive the error code.
     pub issue: vector_core::event::typed_trace::TraceConversionIssue<'a>,
 }
 
@@ -177,12 +177,6 @@ impl InternalEvent for OtlpTraceConversionError<'_> {
             "stage" => error_stage::SENDING,
         )
         .increment(1);
-        if drops_span(&self.issue) {
-            emit(ComponentEventsDropped::<UNINTENTIONAL> {
-                count: 1,
-                reason: "Dropped a span while encoding an OTLP trace.",
-            });
-        }
     }
 }
 
@@ -230,8 +224,10 @@ fn conversion_error_code(
 }
 
 /// A rejected span or malformed grouping removes span data from the encoded request.
-#[cfg(feature = "typed-trace")]
-fn drops_span(issue: &vector_core::event::typed_trace::TraceConversionIssue<'_>) -> bool {
+#[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
+pub(crate) fn drops_span(
+    issue: &vector_core::event::typed_trace::TraceConversionIssue<'_>,
+) -> bool {
     matches!(
         issue,
         vector_core::event::typed_trace::TraceConversionIssue::RejectedSpan { .. }

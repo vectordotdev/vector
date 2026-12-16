@@ -5,8 +5,5 @@ sinks:
       - my-source-or-transform-id
     compression: none
     dangerously_allow_unconfined_template_resolution: false
-    encoding:
-      codec: otlp
-    method: post
-    protocol: http
+    protocol: grpc
     uri: https://10.22.212.22:9000/endpoint

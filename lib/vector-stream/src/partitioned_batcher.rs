@@ -218,7 +218,6 @@ where
     St: Stream<Item = Prt::Item>,
     Prt: Partitioner + Unpin,
     Prt::Key: Eq + Hash + Clone,
-    Prt::Item: ByteSizeOf,
     C: BatchConfig<Prt::Item>,
     F: Fn(&Prt::Key) -> C + Send,
 {
@@ -240,7 +239,6 @@ where
     St: Stream<Item = Prt::Item>,
     Prt: Partitioner + Unpin,
     Prt::Key: Eq + Hash + Clone,
-    Prt::Item: ByteSizeOf,
     C: BatchConfig<Prt::Item, Batch = B>,
     F: Fn(&Prt::Key) -> C + Send,
 {
@@ -261,7 +259,7 @@ where
     St: Stream<Item = Prt::Item>,
     Prt: Partitioner + Unpin,
     Prt::Key: Eq + Hash + Clone,
-    Prt::Item: ByteSizeOf + Finalizable,
+    Prt::Item: Finalizable,
     KT: KeyedTimer<Prt::Key>,
     C: BatchConfig<Prt::Item, Batch = B>,
     F: Fn(&Prt::Key) -> C + Send,

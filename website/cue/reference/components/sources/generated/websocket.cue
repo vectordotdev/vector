@@ -27,6 +27,15 @@ generated: components: sources: websocket: configuration: {
 		required:    false
 		type:        _schemaDefinitions["derived::codecs::decoding::FramingConfig::2a4f9b813a8f495175f80ccf"]
 	}
+	headers: {
+		description: """
+			Headers to apply to the connection request.
+
+			One or more values for the same header can be provided.
+			"""
+		required: false
+		type:     _schemaDefinitions["derived::46bb095c824810f857f5c4c8"]
+	}
 	initial_message: {
 		description: "An optional message to send to the server upon connection."
 		required:    false

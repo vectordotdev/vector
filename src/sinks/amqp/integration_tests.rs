@@ -346,7 +346,6 @@ async fn amqp_round_trip() {
         queue: queue.clone(),
         consumer: format!("test-{}-amqp-source", random_string(10)),
         log_namespace: Some(true),
-        acknowledgements: true.into(),
         ..Default::default()
     };
     let (tx, rx) = SourceSender::new_test();

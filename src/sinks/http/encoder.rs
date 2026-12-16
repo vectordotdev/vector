@@ -26,6 +26,7 @@ pub(super) struct HttpEncoder {
     transformer: Transformer,
     payload_prefix: String,
     payload_suffix: String,
+    group_native_otlp_logs: bool,
 }
 
 impl HttpEncoder {
@@ -41,7 +42,13 @@ impl HttpEncoder {
             transformer,
             payload_prefix,
             payload_suffix,
+            group_native_otlp_logs: false,
         }
+    }
+
+    pub(super) const fn with_native_otlp_log_grouping(mut self, enabled: bool) -> Self {
+        self.group_native_otlp_logs = enabled;
+        self
     }
 }
 
@@ -63,15 +70,20 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             body.put_u8(b'[');
         }
 
-        for mut event in events {
+        let mut events = events.into_iter().map(|mut event| {
             self.transformer.transform(&mut event);
-
             byte_size.add_event(&event, event.estimated_json_encoded_size_of());
-
-            encoder
-                .encode_into(event, &mut body)
-                .map_err(|_| io::Error::other("unable to encode event"))?;
-        }
+            event
+        });
+        encoder
+            .encode_batch_with(n_events, |encoder| {
+                if self.group_native_otlp_logs {
+                    encoder.encode_batch_into(events, &mut body)
+                } else {
+                    events.try_for_each(|event| encoder.encode_into(event, &mut body))
+                }
+            })
+            .map_err(|_| io::Error::other("unable to encode event"))?;
 
         match (self.encoder.serializer(), self.encoder.framer()) {
             (Json(_), NewlineDelimited(_)) if !body.is_empty() => {
