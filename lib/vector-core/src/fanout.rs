@@ -52,7 +52,7 @@ impl fmt::Debug for ControlMessage {
 pub type ControlChannel = mpsc::UnboundedSender<ControlMessage>;
 
 pub struct Fanout {
-    senders: IndexMap<ComponentKey, Output>,
+    outputs: IndexMap<ComponentKey, Output>,
     control_channel: mpsc::UnboundedReceiver<ControlMessage>,
     upstream_component: ComponentKey,
 }
@@ -62,7 +62,7 @@ impl Fanout {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
 
         let fanout = Self {
-            senders: IndexMap::default(),
+            outputs: IndexMap::default(),
             control_channel: control_rx,
             upstream_component,
         };
@@ -77,13 +77,13 @@ impl Fanout {
     /// Function will panic if a sink with the same ID is already present.
     pub fn add(&mut self, id: ComponentKey, sink: BufferSender<EventArray>) {
         assert!(
-            !self.senders.contains_key(&id),
+            !self.outputs.contains_key(&id),
             "Adding duplicate output id to fanout: {id}"
         );
 
         // A sink added during an in-flight send is idle until the next batch. This send does not
         // have the batch to give it.
-        self.senders.insert(
+        self.outputs.insert(
             id,
             Output {
                 phase: Phase::Idle,
@@ -95,7 +95,7 @@ impl Fanout {
 
     fn remove(&mut self, id: &ComponentKey) {
         // Detach before dropping the entry so an in-flight send keeps its `Sender` and can finish.
-        let Some(mut output) = self.senders.shift_remove(id) else {
+        let Some(mut output) = self.outputs.shift_remove(id) else {
             panic!("Removing nonexistent sink from fanout: {id}");
         };
         if matches!(output.phase, Phase::InFlight) {
@@ -104,7 +104,7 @@ impl Fanout {
     }
 
     fn replace(&mut self, id: &ComponentKey, sink: BufferSender<EventArray>) {
-        let Some(output) = self.senders.get_mut(id) else {
+        let Some(output) = self.outputs.get_mut(id) else {
             panic!("Replacing unknown sink from fanout: {id}");
         };
         // Only a paused output can be replaced. An in-flight send still owns the previous sender,
@@ -118,7 +118,7 @@ impl Fanout {
     }
 
     fn pause(&mut self, id: &ComponentKey) {
-        let Some(output) = self.senders.get_mut(id) else {
+        let Some(output) = self.outputs.get_mut(id) else {
             panic!("Pausing unknown sink from fanout: {id}");
         };
         match output.phase {
@@ -175,7 +175,7 @@ impl Fanout {
     /// that when this method returns, all senders are ready for the next send to be triggered.
     async fn wait_for_replacements(&mut self) {
         while self
-            .senders
+            .outputs
             .values()
             .any(|output| matches!(output.phase, Phase::Paused))
         {
@@ -291,7 +291,7 @@ impl Fanout {
             warn!(
                 message = "Dropping empty event batch emitted by upstream component. This is likely a bug in that component.",
                 component_id = %self.upstream_component,
-                downstream_count = self.senders.len(),
+                downstream_count = self.outputs.len(),
             );
             return Ok(());
         }
@@ -302,7 +302,7 @@ impl Fanout {
         // flight: `try_recv` already drained the control channel, and `drive` would only select
         // on it again.
         if self
-            .senders
+            .outputs
             .values()
             .any(|output| matches!(output.phase, Phase::InFlight))
         {
@@ -312,7 +312,7 @@ impl Fanout {
 
         // Nothing to send if we have no sender. A dropped send cannot have left an in-flight
         // future behind either: removing the last output detaches that future.
-        if self.senders.is_empty() {
+        if self.outputs.is_empty() {
             trace!("No senders present.");
             return Ok(());
         }
@@ -325,14 +325,14 @@ impl Fanout {
 
     fn arm_sends(&mut self, events: EventArray, send_reference: Option<Instant>) {
         debug_assert!(
-            self.senders
+            self.outputs
                 .values()
                 .all(|output| matches!(output.phase, Phase::Idle) && output.sender.is_some())
         );
 
-        let last_sender_idx = self.senders.len().saturating_sub(1);
+        let last_sender_idx = self.outputs.len().saturating_sub(1);
         let mut events = Some(events);
-        for (i, output) in self.senders.values_mut().enumerate() {
+        for (i, output) in self.outputs.values_mut().enumerate() {
             // `send` finishes in-flight work and waits until nothing is paused before calling this.
             // Idle is the only phase left, and that phase holds the sender.
             let Some(mut sender) = output.sender.take() else {
@@ -378,7 +378,7 @@ impl Fanout {
                 }
 
                 // `poll_inflight` returns as soon as nothing is in flight, which ends the drive.
-                result = poll_inflight(&mut self.senders) => return result,
+                result = poll_inflight(&mut self.outputs) => return result,
             }
         }
     }
@@ -402,7 +402,12 @@ enum Phase {
     Idle,
     /// `send` owns the `Sender` and the batch it is flushing.
     InFlight,
-    /// Waiting for [`ControlMessage::Replace`]. Any in-flight send was detached.
+    /// Waiting for [`ControlMessage::Replace`]. No sender is held: an in-flight send was either
+    /// detached or failed.
+    ///
+    /// A failed send leaves its output paused, so a `Fanout` that returned an error from `send`
+    /// must be discarded: a later `send` would wait in `wait_for_replacements` for a `Replace` no
+    /// one will send.
     Paused,
 }
 
@@ -432,15 +437,15 @@ fn spawn_inflight(output: &mut Output) {
     });
 }
 
-// Free function so `drive` can borrow `senders` while `select!` also borrows `control_channel`.
-async fn poll_inflight(senders: &mut IndexMap<ComponentKey, Output>) -> crate::Result<()> {
+// Free function so `drive` can borrow `outputs` while `select!` also borrows `control_channel`.
+async fn poll_inflight(outputs: &mut IndexMap<ComponentKey, Output>) -> crate::Result<()> {
     // Poll each in-flight send once, then yield, so control messages are observed while a buffer
     // is pending. `FuturesUnordered` would wake only the futures that become ready, but each
     // future has to stay in its map entry: pause, remove, and replace look that entry up and may
     // detach the send. Moving the futures into another collection would split them from that state.
     loop {
         let mut waiting = false;
-        for output in senders.values_mut() {
+        for output in outputs.values_mut() {
             if !matches!(output.phase, Phase::InFlight) {
                 continue;
             }
@@ -723,6 +728,52 @@ mod tests {
     fn assert_next_ready(receiver: &mut BufferReceiver<EventArray>, expected: &Event) {
         let mut next = spawn(receiver.next());
         assert_eq!(assert_ready!(next.poll()), Some(expected.clone().into()));
+    }
+
+    #[tokio::test]
+    async fn fanout_add_during_in_flight_send_starts_with_next_batch() {
+        let (mut fanout, control, mut receivers) = fanout_from_senders(&[1, 1]);
+        let events = make_events(3);
+
+        fanout
+            .send(events[0].clone().into(), None)
+            .await
+            .expect("should not fail");
+
+        let mut blocked = spawn(fanout.send(events[1].clone().into(), None));
+        assert_pending!(blocked.poll());
+
+        let (sender, receiver) = build_sender_pair(2);
+        receivers.push(receiver);
+        control
+            .send(ControlMessage::Add(ComponentKey::from("2"), sender))
+            .expect("sending control message should not fail");
+        assert_pending!(blocked.poll());
+
+        for receiver in &mut receivers[..2] {
+            assert_next(receiver, &events[0]).await;
+        }
+        assert_ready!(blocked.poll()).expect("should not fail");
+        drop(blocked);
+
+        // The new output must not receive the batch that was already in flight.
+        let mut next = spawn(receivers[2].next());
+        assert_pending!(next.poll());
+        drop(next);
+
+        for receiver in &mut receivers[..2] {
+            assert_next_ready(receiver, &events[1]);
+        }
+        fanout
+            .send(events[2].clone().into(), None)
+            .await
+            .expect("should not fail");
+        drop(fanout);
+
+        for receiver in &mut receivers {
+            assert_next_ready(receiver, &events[2]);
+            assert_eq!(None, receiver.next().await);
+        }
     }
 
     #[tokio::test]

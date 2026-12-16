@@ -50,21 +50,21 @@ where
         match self {
             Self::InMemory(rx) => Either::Left(rx.next()),
             // Boxed so the memory receive future does not include the disk reader's state.
-            Self::DiskV2(reader) => Either::Right(Box::pin(async move {
-                loop {
-                    match reader.next().await {
-                        Ok(result) => break result,
-                        Err(e) => match e.as_recoverable_error() {
-                            Some(re) => {
-                                // If we've hit a recoverable error, we'll emit an event to indicate as much but we'll still
-                                // keep trying to read the next available record.
-                                emit(re);
-                            }
-                            None => panic!("Reader encountered unrecoverable error: {e:?}"),
-                        },
-                    }
-                }
-            })),
+            Self::DiskV2(reader) => Either::Right(Box::pin(read_disk_record(reader))),
+        }
+    }
+}
+
+async fn read_disk_record<T: Bufferable>(
+    reader: &mut disk_v2::BufferReader<T, ProductionFilesystem>,
+) -> Option<T> {
+    loop {
+        match reader.next().await {
+            Ok(result) => break result,
+            Err(error) => match error.as_recoverable_error() {
+                Some(recoverable) => emit(recoverable),
+                None => panic!("Reader encountered unrecoverable error: {error:?}"),
+            },
         }
     }
 }
@@ -266,7 +266,21 @@ mod tests {
 
     use tracing::Span;
 
-    use crate::{WhenFull, test::SizedRecord, topology::builder::TopologyBuilder};
+    use crate::{
+        WhenFull,
+        test::SizedRecord,
+        topology::builder::TopologyBuilder,
+        variants::disk_v2::{self, ProductionFilesystem},
+    };
+
+    fn assert_smaller_than_disk_reader(size: usize, description: &str) {
+        let disk_reader =
+            mem::size_of::<disk_v2::BufferReader<SizedRecord, ProductionFilesystem>>();
+        assert!(
+            size < disk_reader,
+            "{description} is {size} bytes; the {disk_reader}-byte disk reader should be boxed"
+        );
+    }
 
     #[test]
     fn memory_receiver_does_not_store_disk_reader_inline() {
@@ -277,11 +291,7 @@ mod tests {
             None,
             None,
         );
-        let size = mem::size_of_val(&receiver);
-        assert!(
-            size < 256,
-            "memory BufferReceiver is {size} bytes; the disk reader should be boxed"
-        );
+        assert_smaller_than_disk_reader(mem::size_of_val(&receiver), "memory BufferReceiver");
     }
 
     #[tokio::test]
@@ -294,10 +304,9 @@ mod tests {
             None,
         );
         let fut = receiver.next();
-        let size = mem::size_of_val(&fut);
-        assert!(
-            size < 512,
-            "memory BufferReceiver::next future is {size} bytes; the disk arm should be boxed"
+        assert_smaller_than_disk_reader(
+            mem::size_of_val(&fut),
+            "memory BufferReceiver::next future",
         );
     }
 }

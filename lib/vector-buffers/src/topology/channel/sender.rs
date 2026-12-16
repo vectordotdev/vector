@@ -67,7 +67,9 @@ where
                     .map_err(Into::into)
             }),
             // The disk arm is boxed so the in-memory future does not include the writer's state.
-            Self::DiskV2(writer) => Either::Right(Box::pin(disk_send(writer, item))),
+            Self::DiskV2(writer) => {
+                Either::Right(Box::pin(disk_write(writer, item, WriteMode::Write)))
+            }
         }
     }
 
@@ -81,7 +83,9 @@ where
                     .map(|()| TryWriteOutcome::Written)
                     .or_else(|e| Ok(TryWriteOutcome::Full(e.into_inner()))),
             )),
-            Self::DiskV2(writer) => Either::Right(Box::pin(disk_try_send(writer, item))),
+            Self::DiskV2(writer) => {
+                Either::Right(Box::pin(disk_write(writer, item, WriteMode::TryWrite)))
+            }
         }
     }
 
@@ -111,45 +115,23 @@ where
     }
 }
 
-async fn disk_send<T: Bufferable>(
-    writer: &Arc<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>,
-    item: T,
-) -> crate::Result<TryWriteOutcome<T>> {
-    let pre_count = item.event_count() as u64;
-    let pre_size = item.size_of() as u64;
-    let mut writer = writer.lock().await;
-
-    let Some(item) = item.filter_unencodable() else {
-        // The whole item was filtered out (e.g. every sub-item over the
-        // protobuf nesting budget). Report the drop directly via the
-        // ledger's usage handle so it shows up in the disk-v2 stage's
-        // `received` / `dropped` metrics — `BufferSender` does not carry
-        // its own handle for backends that `provides_instrumentation()`.
-        writer.track_dropped(pre_count, pre_size);
-        return Ok(TryWriteOutcome::Dropped);
-    };
-    if item.event_count() as u64 != pre_count {
-        let dropped_events = pre_count - item.event_count() as u64;
-        let dropped_bytes = pre_size.saturating_sub(item.size_of() as u64);
-        writer.track_dropped(dropped_events, dropped_bytes);
-    }
-
-    writer.write_record_outcome(item).await.map_err(|e| {
-        // Record-level failures that can never succeed (a record too large to encode
-        // within the max record size) are handled inside the writer and surfaced as a
-        // dropped outcome. Anything that reaches this point -- I/O errors,
-        // serialization failures, an inconsistent writer state -- is genuinely
-        // unrecoverable.
-        error!("Disk buffer writer has encountered an unrecoverable error.");
-
-        e.into()
-    })
+/// Which disk writer call performs the record write.
+enum WriteMode {
+    /// Wait for space in the writer, then write the record.
+    Write,
+    /// Report [`TryWriteOutcome::Full`] instead of waiting when the writer has no space.
+    TryWrite,
 }
 
-async fn disk_try_send<T: Bufferable>(
+/// Filter an item for the disk stage and write it, reporting what became of it.
+async fn disk_write<T: Bufferable>(
     writer: &Arc<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>,
     item: T,
+    mode: WriteMode,
 ) -> crate::Result<TryWriteOutcome<T>> {
+    // Capture the counts before filtering, so the ledger can be charged for whatever it removes.
+    let pre_count = item.event_count() as u64;
+    let pre_size = item.size_of() as u64;
     let mut writer = writer.lock().await;
 
     // Filtering here is unconditional and independent of current occupancy.
@@ -160,9 +142,12 @@ async fn disk_try_send<T: Bufferable>(
     // anything arriving here is therefore expected to be persistable. Keeping
     // the filter unconditional means a given item is treated the same at 99%
     // full as at 100% full.
-    let pre_count = item.event_count() as u64;
-    let pre_size = item.size_of() as u64;
     let Some(item) = item.filter_unencodable() else {
+        // The whole item was filtered out (e.g. every sub-item over the
+        // protobuf nesting budget). Report the drop directly via the
+        // ledger's usage handle so it shows up in the disk-v2 stage's
+        // `received` / `dropped` metrics -- `BufferSender` does not carry
+        // its own handle for backends that `provides_instrumentation()`.
         writer.track_dropped(pre_count, pre_size);
         return Ok(TryWriteOutcome::Dropped);
     };
@@ -172,28 +157,33 @@ async fn disk_try_send<T: Bufferable>(
         writer.track_dropped(dropped_events, dropped_bytes);
     }
 
-    writer.try_write_record(item).await.map_err(|e| {
-        // Record-level failures that can never succeed (a record too large to encode
-        // within the max record size) are handled inside the writer and surfaced as a
-        // dropped outcome. Anything that reaches this point -- I/O errors,
-        // serialization failures, an inconsistent writer state -- is genuinely
-        // unrecoverable.
-        error!("Disk buffer writer has encountered an unrecoverable error.");
+    let result = match mode {
+        WriteMode::Write => writer.write_record_outcome(item).await,
+        WriteMode::TryWrite => writer.try_write_record(item).await,
+    };
+    // Record-level failures that can never succeed (a record too large to encode within the max
+    // record size) are handled inside the writer and surfaced as a dropped outcome. Anything that
+    // reaches this point -- I/O errors, serialization failures, an inconsistent writer state -- is
+    // genuinely unrecoverable.
+    result.map_err(unrecoverable)
+}
 
-        e.into()
-    })
+/// Map a disk writer failure that the buffer cannot recover from.
+fn unrecoverable<E>(error: E) -> vector_common::Error
+where
+    E: Into<vector_common::Error>,
+{
+    error!("Disk buffer writer has encountered an unrecoverable error.");
+
+    error.into()
 }
 
 async fn disk_flush<T: Bufferable>(
     writer: &Arc<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>,
 ) -> crate::Result<()> {
     let mut writer = writer.lock().await;
-    writer.flush().await.map_err(|e| {
-        // Errors on the I/O path, which is all that flushing touches, are never recoverable.
-        error!("Disk buffer writer has encountered an unrecoverable error.");
-
-        e.into()
-    })
+    // Errors on the I/O path, which is all that flushing touches, are never recoverable.
+    writer.flush().await.map_err(unrecoverable)
 }
 
 enum UsageAccounting {
@@ -339,6 +329,21 @@ impl<T: Bufferable> BufferSender<T> {
         self.overflow.as_ref().map(AsRef::as_ref)
     }
 
+    /// Sends `item` to the overflow stage, which the `WhenFull::Overflow` policy requires.
+    async fn send_to_overflow(
+        &mut self,
+        item: T,
+        send_reference: Option<Instant>,
+    ) -> crate::Result<()> {
+        let overflow = self
+            .overflow
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("overflow must exist"));
+        // Boxed because this call is recursive: an unboxed `send` would need a future type sized
+        // for every stage in the chain.
+        Box::pin(overflow.send(item, send_reference)).await
+    }
+
     /// Sends `item` into this buffer, overflowing or dropping it when the buffer is full.
     ///
     /// # Errors
@@ -381,25 +386,13 @@ impl<T: Bufferable> BufferSender<T> {
                 // item perfectly well, so diverting it past memory would send an item the
                 // base could have kept to a stage that must drop it.
                 if self.base.requires_encodable_items() && !item.is_fully_encodable() {
-                    Box::pin(
-                        self.overflow
-                            .as_mut()
-                            .unwrap_or_else(|| unreachable!("overflow must exist"))
-                            .send(item, send_reference),
-                    )
-                    .await?;
+                    self.send_to_overflow(item, send_reference).await?;
                     UsageAccounting::NotAccepted
                 } else {
                     match self.base.try_send(item).await? {
                         TryWriteOutcome::Written => UsageAccounting::Accepted,
                         TryWriteOutcome::Full(item) => {
-                            Box::pin(
-                                self.overflow
-                                    .as_mut()
-                                    .unwrap_or_else(|| unreachable!("overflow must exist"))
-                                    .send(item, send_reference),
-                            )
-                            .await?;
+                            self.send_to_overflow(item, send_reference).await?;
                             UsageAccounting::NotAccepted
                         }
                         TryWriteOutcome::Dropped => UsageAccounting::NotAccepted,
@@ -451,8 +444,10 @@ mod tests {
 
     use super::SenderAdapter;
     use crate::{
-        BufferConfig, BufferType, MemoryBufferSize, WhenFull, test::SizedRecord,
+        BufferConfig, BufferType, MemoryBufferSize, WhenFull,
+        test::SizedRecord,
         topology::builder::TopologyBuilder,
+        variants::disk_v2::{self, ProductionFilesystem},
     };
 
     #[tokio::test]
@@ -497,9 +492,15 @@ mod tests {
         );
         let fut = sender.send(SizedRecord::new(1), None);
         let size = std::mem::size_of_val(&fut);
+        // An inline disk writer would have to sit beside the record this future already owns, so a
+        // future holding one would exceed the writer's size plus the record's. Bounding the check
+        // by those two keeps its meaning if the future gains state of its own.
+        let disk_writer =
+            std::mem::size_of::<disk_v2::BufferWriter<SizedRecord, ProductionFilesystem>>();
+        let inline_writer = disk_writer + std::mem::size_of::<SizedRecord>();
         assert!(
-            size < 512,
-            "memory BufferSender::send future is {size} bytes; the disk arm should be boxed"
+            size < inline_writer,
+            "memory BufferSender::send future is {size} bytes; a {disk_writer}-byte inline disk writer would push it past {inline_writer}"
         );
     }
 }
