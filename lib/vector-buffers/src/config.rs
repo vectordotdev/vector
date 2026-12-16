@@ -390,6 +390,16 @@ impl BufferConfig {
             .any(|stage| matches!(stage, BufferType::DiskV2 { .. }))
     }
 
+    /// Returns true if every stage in this buffer configuration uses disk-based storage.
+    #[must_use]
+    pub fn has_only_disk_stages(&self) -> bool {
+        let stages = self.stages();
+        !stages.is_empty()
+            && stages
+                .iter()
+                .all(|stage| matches!(stage, BufferType::DiskV2 { .. }))
+    }
+
     /// Gets all of the configured stages for this buffer.
     #[must_use]
     pub fn stages(&self) -> &[BufferType] {

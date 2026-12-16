@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    mem,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -9,8 +10,9 @@ use metrics::Gauge;
 use snafu::Snafu;
 use stream_cancel::Trigger;
 use tokio::{
-    sync::{mpsc, watch},
-    time::{Duration, Instant, interval, sleep_until},
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::{Duration, Instant, interval, sleep_until, timeout_at},
 };
 use tracing::Instrument;
 use vector_lib::{
@@ -41,7 +43,10 @@ use crate::{
         enrichment_table_sinks,
     },
     event::EventArray,
-    internal_events::{TopologyDiskBufferRemoved, TopologyDiskBufferReplacementUnreferenced},
+    internal_events::{
+        DiskBufferDrainStop, TopologyDiskBufferDrainStopped, TopologyDiskBufferRemoved,
+        TopologyDiskBufferReplacementUnreferenced,
+    },
     shutdown::SourceShutdownCoordinator,
     signal::ShutdownError,
 };
@@ -84,14 +89,70 @@ pub struct RunningTopology {
     pending_reload: Option<HashSet<ComponentKey>>,
     sink_confinement_gauges: HashMap<ComponentKey, Gauge>,
     orphaned_disk_buffer_scanner: OrphanedDiskBufferScanner,
+    draining_sinks: Vec<DrainingSink>,
 }
 
-/// How long each wait for disk buffer locks can delay a reload.
+/// How long a reload waits for a closed disk buffer's background tasks to release the buffer's
+/// lock before opening the buffer again. They hold it only for a scan of the buffer directory.
 const DISK_BUFFER_LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A removed disk-buffered sink whose task is still draining its buffer in the background.
+///
+/// A helper task owns the sink's task until it finishes or is stopped, so that the sink's handles
+/// to its buffer are dropped by the time the helper finishes.
+struct DrainingSink {
+    key: ComponentKey,
+    buffer_dirs: Vec<PathBuf>,
+    stop: oneshot::Sender<Option<Instant>>,
+    helper: JoinHandle<bool>,
+}
+
+impl DrainingSink {
+    fn new(
+        key: ComponentKey,
+        mut task: TaskHandle,
+        trigger: DisabledTrigger,
+        buffer_dirs: Vec<PathBuf>,
+    ) -> Self {
+        let (stop, stop_rx) = oneshot::channel();
+        let helper_key = key.clone();
+        let helper_buffer_dirs = buffer_dirs.clone();
+        let helper = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                Ok(deadline) = stop_rx => {
+                    stop_draining_sink(key, task, trigger, &helper_buffer_dirs, deadline).await
+                }
+                result = &mut task => matches!(result, Ok(Ok(_))),
+            }
+        });
+        Self {
+            key: helper_key,
+            buffer_dirs,
+            stop,
+            helper,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.helper.is_finished()
+    }
+
+    /// Stops the task and closes its buffer, so that a new sink can open the buffer.
+    ///
+    /// Without a deadline, this waits for as long as the task takes, like [`RunningTopology::stop`].
+    fn stop(self, deadline: Option<Instant>) -> impl Future<Output = bool> {
+        // This fails only if the task already finished, which dropped its buffer.
+        let helper = self.helper;
+        _ = self.stop.send(deadline);
+        async move { helper.await.unwrap_or(false) }
+    }
+}
 
 /// Waits briefly for the lock of each disk buffer of the given sinks.
 ///
-/// A closed buffer's background tasks can still hold its lock for a moment.
+/// A closed buffer's background tasks can still hold its lock for a moment, whether the buffer
+/// belonged to a stopped draining sink, a changed sink, or components built by a failed reload.
 async fn wait_for_disk_buffer_locks<'a>(
     config: &Config,
     sinks: impl Iterator<Item = &'a ComponentKey>,
@@ -99,7 +160,7 @@ async fn wait_for_disk_buffer_locks<'a>(
     let dirs = sinks
         .flat_map(|key| disk_buffer_directories(config, key))
         .collect::<HashSet<_>>();
-    // The waits run together, so this call waits at most one timeout in total.
+    // The waits run together, so the reload waits at most one timeout in total.
     future::join_all(dirs.into_iter().map(|dir| async move {
         if !wait_for_disk_buffer_lock_release(&dir, DISK_BUFFER_LOCK_RELEASE_TIMEOUT).await {
             warn!(
@@ -109,6 +170,49 @@ async fn wait_for_disk_buffer_locks<'a>(
         }
     }))
     .await;
+}
+
+async fn stop_draining_sink(
+    key: ComponentKey,
+    mut task: TaskHandle,
+    trigger: DisabledTrigger,
+    buffer_dirs: &[PathBuf],
+    deadline: Option<Instant>,
+) -> bool {
+    info!(message = "Stopping removed sink that is still draining its disk buffer.", component_id = %key);
+    trigger.into_inner().cancel();
+
+    let stop = match with_deadline(deadline, &mut task).await {
+        Some(Ok(Ok(TaskOutput::Sink(rx)))) => {
+            match with_deadline(deadline, rx.into_inner().close()).await {
+                Some(Ok(())) => DiskBufferDrainStop::Graceful,
+                Some(Err(error)) => DiskBufferDrainStop::Failed(error),
+                None => DiskBufferDrainStop::TimedOut,
+            }
+        }
+        // The task already reported its own failure, and dropped its buffer.
+        Some(_) => return false,
+        None => {
+            task.abort();
+            // The buffer is released only once the cancelled task has been dropped.
+            _ = task.await;
+            DiskBufferDrainStop::TimedOut
+        }
+    };
+    let stopped_gracefully = matches!(&stop, DiskBufferDrainStop::Graceful);
+    emit(TopologyDiskBufferDrainStopped {
+        component_id: &key,
+        buffer_dirs,
+        stop,
+    });
+    stopped_gracefully
+}
+
+async fn with_deadline<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
+    match deadline {
+        Some(deadline) => timeout_at(deadline, future).await.ok(),
+        None => Some(future.await),
+    }
 }
 
 impl RunningTopology {
@@ -137,6 +241,7 @@ impl RunningTopology {
             pending_reload: None,
             sink_confinement_gauges: HashMap::new(),
             orphaned_disk_buffer_scanner: OrphanedDiskBufferScanner::new(),
+            draining_sinks: Vec::new(),
         }
     }
 
@@ -182,11 +287,10 @@ impl RunningTopology {
     /// will shut down automatically once their input tasks finish.
     ///
     /// This function takes ownership of `self`, so once it returns everything
-    /// in the [`RunningTopology`] instance has been dropped except for the
-    /// `tasks` map. This map gets moved into the returned future and is used to
-    /// poll for when the tasks have completed. Once the returned future is
-    /// dropped then everything from this `RunningTopology` instance is fully
-    /// dropped.
+    /// in the [`RunningTopology`] instance has been dropped except for the task
+    /// handles needed to monitor shutdown. These handles are moved into the
+    /// returned future. Once the returned future is dropped then everything
+    /// from this `RunningTopology` instance is fully dropped.
     ///
     /// The returned future resolves to `true` if every component finished on its own before
     /// the graceful shutdown deadline, or `false` if any component had to be forcefully killed.
@@ -204,24 +308,31 @@ impl RunningTopology {
         // We need to give some time to the sources to gracefully shutdown, so
         // we will merge them with other tasks.
         for (key, task) in self.tasks.into_iter().chain(self.source_tasks) {
-            let task = task.map(map_closure).shared();
+            let task = task.map(map_closure).boxed().shared();
 
             wait_handles.push(task.clone());
             check_handles.entry(key).or_default().push(task);
         }
 
         if let Some(utilization_task) = self.utilization_task {
-            wait_handles.push(utilization_task.map(map_closure).shared());
+            wait_handles.push(utilization_task.map(map_closure).boxed().shared());
         }
 
         if let Some(metrics_task) = self.metrics_task {
-            wait_handles.push(metrics_task.map(map_closure).shared());
+            wait_handles.push(metrics_task.map(map_closure).boxed().shared());
         }
 
         // If we reach this, we will forcefully shutdown the sources. If None, we will never force shutdown.
         let deadline = self
             .graceful_shutdown_duration
             .map(|grace_period| Instant::now() + grace_period);
+
+        for sink in self.draining_sinks {
+            let key = sink.key.clone();
+            let sink = sink.stop(deadline).boxed().shared();
+            wait_handles.push(sink.clone());
+            check_handles.entry(key).or_default().push(sink);
+        }
 
         let timeout = if let Some(deadline) = deadline {
             // If we reach the deadline, this future will print out which components
@@ -359,7 +470,11 @@ impl RunningTopology {
         // We also shutdown any component that is simply being removed entirely.
         let components_to_reload = self.pending_reload.take().unwrap_or_default();
         let diff = ConfigDiff::new(&self.config, &new_config, components_to_reload);
-        // Wait for added sinks' buffers before shutdown_diff pauses any inputs.
+        // This runs before anything is paused or detached so that intake keeps flowing meanwhile.
+        self.stop_draining_sinks(&needed_disk_buffer_directories(&diff, &new_config))
+            .await;
+        // Added sinks' buffers are not closed by `shutdown_diff`, so this waits for them before
+        // it pauses any inputs.
         let added = diff.sinks.to_add.iter();
         let added = added.chain(&diff.enrichment_tables.sinks.to_add);
         wait_for_disk_buffer_locks(&new_config, added).await;
@@ -406,6 +521,9 @@ impl RunningTopology {
         warn!("Failed to completely load new configuration. Restoring old configuration.");
 
         let diff = diff.flip();
+        // A sink this reload removed may still be draining its buffer, which the rollback needs.
+        let needed_dirs = needed_disk_buffer_directories(&diff, &self.config);
+        self.stop_draining_sinks(&needed_dirs).await;
         let rebuilt = diff.sinks.changed_and_added();
         let rebuilt = rebuilt.chain(diff.enrichment_tables.sinks.changed_and_added());
         let not_reused = rebuilt.filter(|key| !buffers.contains_key(*key));
@@ -481,6 +599,24 @@ impl RunningTopology {
         }
     }
 
+    /// Stops removed sinks that are still draining disk buffers which changed/added sinks open.
+    ///
+    /// Each waits up to the graceful shutdown limit before its sink is stopped forcefully. If the
+    /// reload is then rolled back, the buffer's remaining events stay on disk until a sink using
+    /// the buffer is added again.
+    async fn stop_draining_sinks(&mut self, needed_dirs: &HashSet<PathBuf>) {
+        let (stopping, draining): (Vec<_>, _) = mem::take(&mut self.draining_sinks)
+            .into_iter()
+            .filter(|sink| !sink.is_finished())
+            .partition(|sink| sink.buffer_dirs.iter().any(|dir| needed_dirs.contains(dir)));
+        self.draining_sinks = draining;
+
+        let deadline = self
+            .graceful_shutdown_duration
+            .map(|grace_period| Instant::now() + grace_period);
+        future::join_all(stopping.into_iter().map(|sink| sink.stop(deadline))).await;
+    }
+
     /// Shuts down any changed/removed component in the given configuration diff.
     ///
     /// If buffers for any of the changed/removed components can be recovered, they'll be returned.
@@ -493,6 +629,13 @@ impl RunningTopology {
         diff: &ConfigDiff,
         new_config: &Config,
     ) -> HashMap<ComponentKey, BuiltBuffer> {
+        // Changed/removed sources and transforms may still hold senders to the changed/removed
+        // sinks below, including in a send that waits on a full buffer. Their outputs are removed
+        // only after every `remove_inputs` call, so that they also receive the `Remove` for those
+        // sinks. Otherwise they would keep the sinks' buffer writers, and the buffers' locks,
+        // until they exit.
+        let mut retired_outputs = Vec::new();
+
         // First, we shutdown any changed/removed sources. This ensures that we can allow downstream
         // components to terminate naturally by virtue of the flow of events stopping.
         if diff.sources.any_changed_or_removed()
@@ -513,7 +656,7 @@ impl RunningTopology {
                 let previous = self.tasks.remove(key).unwrap();
                 drop(previous); // detach and forget
 
-                self.remove_outputs(key);
+                retired_outputs.push(key);
                 source_shutdown_handles
                     .push(self.shutdown_coordinator.shutdown_source(key, deadline));
             }
@@ -526,7 +669,7 @@ impl RunningTopology {
             {
                 debug!(component_id = %key, "Changing source.");
 
-                self.remove_outputs(key);
+                retired_outputs.push(key);
                 source_shutdown_handles
                     .push(self.shutdown_coordinator.shutdown_source(key, deadline));
             }
@@ -559,7 +702,7 @@ impl RunningTopology {
             drop(previous); // detach and forget
 
             self.remove_inputs(key, diff, new_config);
-            self.remove_outputs(key);
+            retired_outputs.push(key);
 
             if let Some(registry) = self.utilization_registry.as_ref() {
                 registry.remove_component(key);
@@ -570,7 +713,7 @@ impl RunningTopology {
             debug!(component_id = %key, "Changing transform.");
 
             self.remove_inputs(key, diff, new_config);
-            self.remove_outputs(key);
+            retired_outputs.push(key);
         }
 
         // Now we'll process any changed/removed sinks.
@@ -700,10 +843,15 @@ impl RunningTopology {
             .iter()
             .chain(diff.enrichment_tables.sinks.to_remove.iter())
             .collect::<Vec<_>>();
+        // Removed sinks that drain their disk buffers in the background keep their detach
+        // triggers, so that a later reload can stop them to reopen their buffers.
+        let mut draining_triggers = HashMap::new();
         for key in &removed_sinks {
             debug!(component_id = %key, "Removing sink.");
 
-            if sink_buffer(&self.config, key).is_some_and(|buffer| buffer.has_disk_stage()) {
+            if let Some(buffer) =
+                sink_buffer(&self.config, key).filter(BufferConfig::has_disk_stage)
+            {
                 let usage = self
                     .inputs
                     .get(*key)
@@ -711,24 +859,27 @@ impl RunningTopology {
                     .disk_usage_snapshot();
                 let buffer_dirs = disk_buffer_directories(&self.config, key);
                 let drain_in_background = !wait_for_sinks.contains(*key);
-                match usage {
-                    Some(usage) if usage.event_count > 0 || usage.byte_size > 0 => {
-                        emit(TopologyDiskBufferRemoved {
-                            component_id: key,
-                            buffer_dirs: &buffer_dirs,
-                            usage: Some(usage),
-                            drain_in_background,
-                        });
-                    }
-                    None => {
-                        emit(TopologyDiskBufferRemoved {
-                            component_id: key,
-                            buffer_dirs: &buffer_dirs,
-                            usage: None,
-                            drain_in_background,
-                        });
-                    }
-                    Some(_) => {}
+                if usage.is_none()
+                    || usage
+                        .as_ref()
+                        .is_some_and(|usage| usage.event_count > 0 || usage.byte_size > 0)
+                {
+                    emit(TopologyDiskBufferRemoved {
+                        component_id: key,
+                        buffer_dirs: &buffer_dirs,
+                        usage,
+                        drain_in_background,
+                    });
+                }
+                // Stopping a sink drops the events in any memory stage of its buffer, so only
+                // sinks with disk-only buffers can be stopped for a later reload.
+                // TODO: Also stop sinks whose memory stages overflow to disk, once their
+                // memory-stage events can be preserved or reported as dropped.
+                if drain_in_background
+                    && buffer.has_only_disk_stages()
+                    && let Some(trigger) = self.detach_triggers.remove(*key)
+                {
+                    draining_triggers.insert(*key, (trigger, buffer_dirs));
                 }
             }
 
@@ -803,6 +954,10 @@ impl RunningTopology {
             self.remove_inputs(key, diff, new_config);
         }
 
+        for key in retired_outputs {
+            self.remove_outputs(key);
+        }
+
         // Now that we've disconnected or temporarily detached the inputs to all changed/removed
         // sinks, we can actually wait for them to shutdown before collecting any buffers that are
         // marked for reuse.
@@ -814,6 +969,13 @@ impl RunningTopology {
             if wait_for_sinks.contains(key) {
                 debug!(message = "Waiting for sink to shutdown.", component_id = %key);
                 previous.await.unwrap().unwrap();
+            } else if let Some((trigger, buffer_dirs)) = draining_triggers.remove(*key) {
+                self.draining_sinks.push(DrainingSink::new(
+                    (*key).clone(),
+                    previous,
+                    trigger,
+                    buffer_dirs,
+                ));
             } else {
                 drop(previous); // detach and forget
             }
@@ -1599,11 +1761,35 @@ fn sink_buffer(config: &Config, sink_key: &ComponentKey) -> Option<BufferConfig>
         .or_else(|| enrichment_table_sink_buffer(config, sink_key))
 }
 
+/// Returns the disk buffer directories of the sinks that building `diff` opens or reuses.
+fn needed_disk_buffer_directories(diff: &ConfigDiff, config: &Config) -> HashSet<PathBuf> {
+    diff.sinks
+        .changed_and_added()
+        .chain(diff.enrichment_tables.sinks.changed_and_added())
+        .flat_map(|key| disk_buffer_directories(config, key))
+        .collect()
+}
+
 fn disk_buffer_directories(config: &Config, sink_key: &ComponentKey) -> Vec<PathBuf> {
+    config
+        .sink(sink_key)
+        .map(|sink| disk_buffer_directories_for_buffer(config, sink_key, &sink.buffer))
+        .or_else(|| {
+            enrichment_table_sink_buffer(config, sink_key)
+                .map(|buffer| disk_buffer_directories_for_buffer(config, sink_key, &buffer))
+        })
+        .unwrap_or_default()
+}
+
+fn disk_buffer_directories_for_buffer(
+    config: &Config,
+    sink_key: &ComponentKey,
+    buffer: &BufferConfig,
+) -> Vec<PathBuf> {
     let global_data_dir = config.global.data_dir.clone();
-    sink_buffer(config, sink_key)
-        .into_iter()
-        .flat_map(|buffer| buffer.stages().to_vec())
+    buffer
+        .stages()
+        .iter()
         .filter_map(|stage| stage.disk_usage(global_data_dir.clone(), sink_key))
         .map(|usage| usage.data_dir().to_path_buf())
         .collect()

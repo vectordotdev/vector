@@ -1562,6 +1562,9 @@ where
             return Err(WriterError::ReaderClosed);
         }
         self.ledger.wait_for_reader().await;
+        if self.ledger.is_reader_closed() {
+            return Err(WriterError::ReaderClosed);
+        }
         Ok(())
     }
 
