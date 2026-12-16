@@ -1,5 +1,5 @@
 ARG TARGET=x86_64-unknown-linux-musl
-ARG CROSS_DIGEST
+ARG CROSS_SHA256
 
 FROM docker.io/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b8911f8d8ccda136bf3573c AS bootstrap
 
@@ -13,7 +13,7 @@ RUN apt-get update && \
 COPY scripts/environment/install-protoc.sh scripts/environment/download.sh /
 RUN bash /install-protoc.sh
 
-FROM ghcr.io/cross-rs/${TARGET}@${CROSS_DIGEST}
+FROM ghcr.io/cross-rs/${TARGET}@sha256:${CROSS_SHA256}
 
 # Replace both the source certificates and generated links before any downloads.
 RUN rm -rf /usr/share/ca-certificates /etc/ssl/certs && mkdir -p /etc/ssl/certs

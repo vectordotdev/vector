@@ -158,7 +158,7 @@ cross-image-%:
 	@if [ -n "$(CROSS_DIGEST_$*)" ]; then \
 		$(CONTAINER_TOOL) build \
 			--build-arg TARGET=$* \
-			--build-arg CROSS_DIGEST=$(CROSS_DIGEST_$*) \
+			--build-arg CROSS_SHA256=$(patsubst sha256:%,%,$(CROSS_DIGEST_$*)) \
 			--file scripts/cross/Dockerfile \
 			--tag vector-cross-env:$* \
 			. ; \
