@@ -123,6 +123,18 @@ pub struct DstRunner<
     rot_counter: u64,
 }
 
+impl DstRunner<LegacyPollingScheduler, NoopFsEventSource> {
+    pub async fn new(config: DstConfig) -> Self {
+        Self::new_with(
+            config,
+            EventDelivery::Normal,
+            |_| LegacyPollingScheduler::default(),
+            |_| NoopFsEventSource,
+        )
+        .await
+    }
+}
+
 impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
     #[cfg(test)]
     pub fn fs(&self) -> &SimFileSystem {
