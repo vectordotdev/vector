@@ -64,7 +64,11 @@ runs:
         fi
 
         shopt -s nullglob
-        summaries=("${evidence_dir}/summary.md" "${evidence_dir}"/*/summary.md)
+        summaries=()
+        if [ -f "${evidence_dir}/summary.md" ]; then
+          summaries+=("${evidence_dir}/summary.md")
+        fi
+        summaries+=("${evidence_dir}"/*/summary.md)
         if [ "${#summaries[@]}" -gt 0 ]; then
           cat "${summaries[@]}" >> "$GITHUB_STEP_SUMMARY"
         elif [ -n "${FALLBACK_SUMMARY_MESSAGE}" ]; then
