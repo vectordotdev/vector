@@ -5,7 +5,7 @@ remap: errors: "652": {
 	description: """
 		You're attempting to merge two values together but one or both isn't an object.
 		"""
-	rationale:  """
+	rationale: """
 		Amongst VRL's available types, only objects can be merged together. It's not clear what it
 		would mean to merge, for example, an object with a Boolean. Please note, however,
 		that some other VRL types do have merge-like operations available:

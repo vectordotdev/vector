@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use vector_lib::{
     NamedInternalEvent, counter,
-    internal_event::{CounterName, InternalEvent, error_stage, error_type},
+    internal_event::{CounterName, InternalEvent, emit, error_stage, error_type},
 };
 
 use crate::{internal_events::SocketOutgoingConnectionError, tls::TlsError};
@@ -32,7 +32,7 @@ impl<E: std::error::Error> InternalEvent for TcpSocketOutgoingConnectionError<E>
     fn emit(self) {
         // ## skip check-duplicate-events ##
         // ## skip check-validity-events ##
-        emit!(SocketOutgoingConnectionError { error: self.error });
+        emit(SocketOutgoingConnectionError { error: self.error });
     }
 }
 
@@ -59,6 +59,36 @@ impl InternalEvent for TcpSourceConnectionClosed {
     fn emit(self) {
         debug!(message = "Connection closed.");
         counter!(CounterName::ConnectionShutdownTotal, "mode" => "tcp").increment(1);
+    }
+}
+
+#[cfg(feature = "sources-utils-net-tcp")]
+#[derive(Debug, NamedInternalEvent)]
+pub struct TcpSourceFramingError<E> {
+    pub error: E,
+    pub peer_addr: SocketAddr,
+}
+
+#[cfg(feature = "sources-utils-net-tcp")]
+impl<E: std::fmt::Display> InternalEvent for TcpSourceFramingError<E> {
+    fn emit(self) {
+        error!(
+            // Preserve the tracing target used by the previous codec event.
+            target: "codecs::internal_events",
+            message = "Failed framing bytes.",
+            error = %self.error,
+            peer_addr = %self.peer_addr,
+            error_code = "decoder_frame",
+            error_type = error_type::PARSER_FAILED,
+            stage = error_stage::PROCESSING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "decoder_frame",
+            "error_type" => error_type::PARSER_FAILED,
+            "stage" => error_stage::PROCESSING,
+        )
+        .increment(1);
     }
 }
 

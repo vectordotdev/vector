@@ -26,7 +26,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub struct StackdriverMetricsTowerRequestConfigDefaults;
+pub(super) struct StackdriverMetricsTowerRequestConfigDefaults;
 
 impl TowerRequestConfigDefaults for StackdriverMetricsTowerRequestConfigDefaults {
     const RATE_LIMIT_NUM: u64 = 1_000;
@@ -39,7 +39,7 @@ impl TowerRequestConfigDefaults for StackdriverMetricsTowerRequestConfigDefaults
 ))]
 #[derive(Clone, Debug, Derivative)]
 #[derivative(Default)]
-pub struct StackdriverConfig {
+pub(super) struct StackdriverConfig {
     #[derivative(Default(value = "default_endpoint()"))]
     #[serde(skip, default = "default_endpoint")]
     pub(super) endpoint: HttpEndpoint,
@@ -74,7 +74,7 @@ pub struct StackdriverConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub(super) acknowledgements: AcknowledgementsConfig,
@@ -173,7 +173,7 @@ impl ValidatedSink for StackdriverConfig {
 }
 
 #[derive(Clone, Debug)]
-pub struct ValidatedStackdriverMetrics {
+pub(super) struct ValidatedStackdriverMetrics {
     batch_settings: BatcherSettings,
     uri: HttpEndpoint,
 }
@@ -199,7 +199,7 @@ mod tests {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StackdriverMetricsDefaultBatchSettings;
+pub(super) struct StackdriverMetricsDefaultBatchSettings;
 
 impl SinkBatchSettings for StackdriverMetricsDefaultBatchSettings {
     const MAX_EVENTS: Option<usize> = Some(1);

@@ -31,6 +31,12 @@ const GROUPS: &[(&str, &str, &str, &str)] = &[
     ),
     ("feat", "new feature", "new features", "new-features"),
     ("enhancement", "enhancement", "enhancements", "enhancements"),
+    (
+        "perf",
+        "performance improvement",
+        "performance improvements",
+        "performance-improvements",
+    ),
     ("fix", "bug fix", "bug fixes", "bug-fixes"),
     ("deprecation", "deprecation", "deprecations", "deprecations"),
 ];
@@ -308,6 +314,8 @@ mod tests {
         let changelog = [
             entry("chore", true, &["alice"]),
             entry("feat", false, &["bob", "alice"]),
+            entry("perf", false, &["alice"]),
+            entry("perf", false, &["carol"]),
             entry("fix", false, &["carol"]),
             entry("fix", false, &["bob"]),
         ];
@@ -319,9 +327,10 @@ mod tests {
 
         assert_eq!(
             notes,
-            "0.59.0|0.59|3 contributors|4|false|\
+            "0.59.0|0.59|3 contributors|6|false|\
              breaking:1/breaking change/https://vector.dev/releases/0.59.0/#breaking-changes|\
              section:1/new feature/https://vector.dev/releases/0.59.0/#new-features|\
+             section:2/performance improvements/https://vector.dev/releases/0.59.0/#performance-improvements|\
              section:2/bug fixes/https://vector.dev/releases/0.59.0/#bug-fixes|\
              upgrade:https://vector.dev/highlights/2026-10-05-0-59-0-upgrade-guide/|\
              release:https://vector.dev/releases/0.59.0/"
@@ -360,6 +369,8 @@ mod tests {
         let changelog = [
             entry("feat", true, &["alice"]),
             entry("feat", false, &["alice", "bob"]),
+            entry("perf", true, &["alice"]),
+            entry("perf", false, &["bob"]),
         ];
         let version = Version::new(0, 99, 0);
         let template = include_str!("release_notes.hbs");
@@ -368,16 +379,23 @@ mod tests {
         let website = render_notes(&version, &changelog, guide, template, Target::Website).unwrap();
 
         for notes in [&github, &website] {
-            assert!(notes.contains("2 contributors who made the 2 changes"));
-            assert!(notes.contains("[1 breaking change]"));
+            assert!(notes.contains("2 contributors who made the 4 changes"));
+            assert!(notes.contains("[2 breaking changes]"));
             assert!(notes.contains("[1 new feature]"));
             assert!(!notes.contains("[2 new features]"));
+            assert!(notes.contains("[1 performance improvement]"));
+            assert!(!notes.contains("[2 performance improvements]"));
         }
         assert!(github.contains("[Vector](https://vector.dev)"));
         assert!(github.contains("[View the full release notes]"));
         assert!(!website.contains("[Vector](https://vector.dev)"));
         assert!(!website.contains("[View the full release notes]"));
         assert!(website.contains("[1 new feature](/releases/0.99.0/#new-features)"));
+        assert!(
+            website.contains(
+                "[1 performance improvement](/releases/0.99.0/#performance-improvements)"
+            )
+        );
         assert!(website.contains("[upgrade guide](/releases/0.99.0/#upgrade-guide)"));
     }
 

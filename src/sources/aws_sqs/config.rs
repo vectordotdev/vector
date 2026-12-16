@@ -12,11 +12,13 @@ use crate::{
     aws::{auth::AwsAuthentication, create_client, region::RegionOrEndpoint},
     codecs::DecodingConfig,
     common::sqs::SqsClientBuilder,
-    config::{SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{SourceConfig, SourceContext, SourceOutput},
     serde::{default_decoding, default_framing_message_based},
     sources::aws_sqs::source::SqsSource,
     tls::TlsConfig,
 };
+
+const TIMESTAMP_KEY: &str = "timestamp";
 
 /// Configuration for the `aws_sqs` source.
 #[configurable_component(source("aws_sqs", "Collect logs from AWS SQS."))]
@@ -88,9 +90,6 @@ pub struct AwsSqsConfig {
     #[derivative(Default(value = "default_decoding()"))]
     pub decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub acknowledgements: SourceAcknowledgementsConfig,
-
     pub tls: Option<TlsConfig>,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -109,7 +108,7 @@ impl SourceConfig for AwsSqsConfig {
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         Ok(crate::sources::opaque_source(
             SqsSource {
@@ -136,10 +135,10 @@ impl SourceConfig for AwsSqsConfig {
             .with_standard_vector_source_metadata()
             .with_source_metadata(
                 Self::NAME,
-                Some(LegacyKey::Overwrite(owned_value_path!("timestamp"))),
-                &owned_value_path!("timestamp"),
+                Some(LegacyKey::Overwrite(owned_value_path!(TIMESTAMP_KEY))),
+                &owned_value_path!(TIMESTAMP_KEY),
                 Kind::timestamp().or_undefined(),
-                Some("timestamp"),
+                Some(TIMESTAMP_KEY),
             );
 
         vec![SourceOutput::new_maybe_logs(

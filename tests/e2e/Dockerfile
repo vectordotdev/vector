@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends gettext-base &&
 
 COPY tests/data/ca/certs /certs
 
-COPY scripts/environment/install-protoc.sh /
+COPY scripts/environment/install-protoc.sh scripts/environment/download.sh /
 COPY scripts/environment/prepare.sh /
 COPY scripts/environment/binstall.sh /
 

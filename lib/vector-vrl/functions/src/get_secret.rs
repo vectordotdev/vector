@@ -27,7 +27,7 @@ impl Function for GetSecret {
         "get_secret"
     }
 
-    fn usage(&self) -> &'static str {
+    fn description(&self) -> &'static str {
         "Returns the value of the given secret from an event."
     }
 
@@ -70,7 +70,7 @@ impl Function for GetSecret {
         arguments: ArgumentList,
     ) -> Compiled {
         let key = arguments.required("key");
-        Ok(GetSecretFn { key }.as_expr())
+        Ok(GetSecretFn { key }.into())
     }
 }
 

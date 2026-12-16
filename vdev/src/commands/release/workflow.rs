@@ -618,16 +618,10 @@ fn validate_version_substitutions(base: &str, version: &Version) -> Result<()> {
         })
         .context("base installer is missing the default VECTOR_VERSION")?;
     let previous = parse_stable_version(previous, "base installer version")?;
-    for file in [
-        file,
-        "website/cue/reference/administration/interfaces/kubectl.cue",
-    ] {
-        let before = git::run_and_check_output(&["show", &format!("{base}:{file}")])?;
-        ensure!(
-            fs::read_to_string(file)? == replace_version_references(&before, &previous, version),
-            "{file} may only contain release version substitutions"
-        );
-    }
+    ensure!(
+        fs::read_to_string(file)? == replace_version_references(&before, &previous, version),
+        "{file} may only contain release version substitutions"
+    );
     Ok(())
 }
 
@@ -686,7 +680,7 @@ fn validate_release_manifest(
     let expected: toml::Value = toml::from_str(&expected)?;
     ensure!(
         actual == expected,
-        "Cargo.toml may only change package.version to {version} and pin VRL to {vrl_version}"
+        "Cargo.toml may only change the Vector package version to {version} and pin VRL to {vrl_version}"
     );
 
     let lock: toml::Value =
@@ -787,7 +781,6 @@ fn release_file_allowed(file: &str, version: &Version) -> bool {
             | "Cargo.lock"
             | "LICENSE-3rdparty.csv"
             | "distribution/install.sh"
-            | "website/cue/reference/administration/interfaces/kubectl.cue"
             | "website/cue/reference/versions.cue"
     ) || file.starts_with("docs/generated/")
         || changelog_fragment(file)

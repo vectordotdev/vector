@@ -12,7 +12,7 @@ _schemaDefinitions: "codecs::encoding::format::syslog::SyslogSerializerOptions":
 		type: string: {}
 	}
 	facility: {
-		description: "Path to a field in the event to use for the facility. Defaults to \"user\"."
+		description: #"Path to a field in the event to use for the facility. Defaults to "user"."#
 		required:    false
 		type: string: {}
 	}
@@ -38,7 +38,7 @@ _schemaDefinitions: "codecs::encoding::format::syslog::SyslogSerializerOptions":
 		}
 	}
 	severity: {
-		description: "Path to a field in the event to use for the severity. Defaults to \"informational\"."
+		description: #"Path to a field in the event to use for the severity. Defaults to "informational"."#
 		required:    false
 		type: string: {}
 	}

@@ -1,0 +1,50 @@
+# Sets the GitHub issue type of one issue.
+#
+# The Vector Auto Labeler (a Datadog workflow) dispatches this workflow after it
+# classifies a new issue. The type is written here with GITHUB_TOKEN because the
+# Datadog workflow has no GitHub action that sets issue types.
+name: Set Issue Type
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Issue number"
+        required: true
+        type: number
+      issue_type:
+        description: "Issue type"
+        required: true
+        type: choice
+        options:
+          - Bug
+          - Feature
+          - Enhancement
+          - Task
+
+permissions: {}
+
+concurrency:
+  group: set-issue-type-${{ inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  set-type:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Set issue type
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          ISSUE_TYPE: ${{ inputs.issue_type }}
+        run: |
+          applied=$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
+            -f type="$ISSUE_TYPE" --jq '.type.name')
+          if [ "$applied" != "$ISSUE_TYPE" ]; then
+            echo "::error::Issue #$ISSUE_NUMBER has type '$applied', expected '$ISSUE_TYPE'"
+            exit 1
+          fi
+          echo "Issue #$ISSUE_NUMBER type: $applied"

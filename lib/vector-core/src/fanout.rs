@@ -1,4 +1,10 @@
-use std::{fmt, mem, task::Poll, time::Instant};
+use std::{
+    fmt,
+    future::poll_fn,
+    mem,
+    task::{Context, Poll},
+    time::Instant,
+};
 
 use futures::{Stream, StreamExt};
 use futures_util::{pending, poll};
@@ -136,13 +142,19 @@ impl Fanout {
     /// Returns `true` if a message was processed, `false` if the control
     /// channel was closed.
     pub async fn recv_control_message(&mut self) -> bool {
-        match self.control_channel.recv().await {
-            Some(msg) => {
-                self.apply_control_message(msg);
-                true
-            }
-            None => false,
-        }
+        poll_fn(|cx| self.poll_control_message(cx)).await
+    }
+
+    /// Polls for the next control message and applies it.
+    ///
+    /// Returns `Ready(true)` if a message was processed, `Ready(false)` if the control channel was
+    /// closed.
+    pub(crate) fn poll_control_message(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        self.control_channel.poll_recv(cx).map(|message| {
+            message
+                .map(|message| self.apply_control_message(message))
+                .is_some()
+        })
     }
 
     /// Apply a control message directly against this instance.
@@ -211,10 +223,24 @@ impl Fanout {
         events: impl Stream<Item = (EventArray, Instant)>,
     ) -> crate::Result<()> {
         tokio::pin!(events);
-        while let Some((event_array, send_reference)) = events.next().await {
-            self.send(event_array, Some(send_reference)).await?;
+        // Control messages are also applied while waiting for events, so that removing or pausing a
+        // sink drops its sender even if no further events arrive.
+        let mut control_channel_open = true;
+        loop {
+            tokio::select! {
+                biased;
+
+                open = self.recv_control_message(), if control_channel_open => {
+                    control_channel_open = open;
+                }
+                item = events.next() => match item {
+                    Some((event_array, send_reference)) => {
+                        self.send(event_array, Some(send_reference)).await?;
+                    }
+                    None => return Ok(()),
+                },
+            }
         }
-        Ok(())
     }
 
     /// Send a batch of events to all connected sinks.
@@ -467,7 +493,7 @@ impl Sender {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, num::NonZeroUsize};
+    use std::{mem, num::NonZeroUsize, pin::pin, task::Poll, time::Instant};
 
     use futures_util::poll;
     use tokio::sync::mpsc::UnboundedSender;
@@ -858,6 +884,34 @@ mod tests {
                 expected_events[i]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fanout_send_stream_removes_sender_while_idle() {
+        assert_send_stream_drops_sender_while_idle(ControlMessage::Remove(ComponentKey::from("0")))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn fanout_send_stream_pauses_sender_while_idle() {
+        assert_send_stream_drops_sender_while_idle(ControlMessage::Pause(ComponentKey::from("0")))
+            .await;
+    }
+
+    async fn assert_send_stream_drops_sender_while_idle(message: ControlMessage) {
+        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4]);
+        let mut send_stream =
+            spawn(fanout.send_stream(futures::stream::pending::<(EventArray, Instant)>()));
+        assert_pending!(send_stream.poll());
+
+        control
+            .send(message)
+            .expect("sending control message should not fail");
+        assert_pending!(send_stream.poll());
+        assert!(matches!(
+            poll!(pin!(receivers[0].next())),
+            Poll::Ready(None)
+        ));
     }
 
     #[tokio::test]
