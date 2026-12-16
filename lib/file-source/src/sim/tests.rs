@@ -1,8 +1,18 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_compression::tokio::bufread::GzipEncoder;
 use bytes::Bytes;
-use file_source_common::{Checkpointer, FingerprintStrategy, Fingerprinter, ReadFrom};
+use chrono::{DateTime, Utc};
+use file_source_common::{
+    Checkpointer, Clock, FingerprintStrategy, Fingerprinter, MonotonicInstant, ReadFrom,
+};
 use proptest::prelude::*;
 use tokio::io::AsyncReadExt as _;
 
@@ -13,7 +23,7 @@ use super::{
     clock::SimClock,
     emitter::RecordingEmitter,
     fs::{SimFileSystem, SimPathsProvider},
-    runner::run_dst_scenario,
+    runner::{DstRunner, run_dst_scenario},
 };
 
 fn make_server(
@@ -391,6 +401,154 @@ fn dst_final_drain_handles_large_backlog_and_rotate_outside_glob() {
         &actions2,
     )
     .expect("118-line RotateOutsideGlob backlog must drain without expiring rotate_wait");
+}
+
+#[derive(Clone)]
+struct PauseAfterMonotonicSampleClock {
+    inner: SimClock,
+    pause: Duration,
+    armed: Arc<AtomicBool>,
+}
+
+impl Clock for PauseAfterMonotonicSampleClock {
+    fn now(&self) -> MonotonicInstant {
+        let t = self.inner.now();
+        if self.armed.swap(false, Ordering::SeqCst) {
+            // Simulate a 3s task pause immediately after `now()` is sampled.
+            // With `now_utc()` sampled first, the poll sees age 8s (< 10s);
+            // if `now()` were sampled first, `now_utc()` would see +3s too and
+            // double-count the pause to age 11s (>= 10s).
+            self.inner.advance(self.pause);
+        }
+        t
+    }
+
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.inner.now_utc()
+    }
+
+    fn sleep(&self, duration: Duration) -> impl std::future::Future<Output = ()> + Send {
+        self.inner.sleep(duration)
+    }
+}
+
+#[tokio::test]
+async fn startup_age_samples_wall_time_before_monotonic() {
+    let sim_clock = SimClock::new();
+    let fs = SimFileSystem::new(sim_clock.clone());
+    fs.create_file("/logs/old.log");
+    fs.append_bytes("/logs/old.log", b"existing line\n");
+    // File is 5s old when startup begins.
+    sim_clock.advance(Duration::from_secs(5));
+
+    let pause_clock = PauseAfterMonotonicSampleClock {
+        inner: sim_clock.clone(),
+        pause: Duration::from_secs(3),
+        armed: Arc::new(AtomicBool::new(false)),
+    };
+    let emitter = RecordingEmitter::new();
+    let mut checkpointer =
+        Checkpointer::new_with(&PathBuf::from("/data"), fs.clone(), pause_clock.clone());
+    let mut server = make_server(&fs, emitter, FingerprintStrategy::DevInode, 2048, b"\n");
+    server.read_from = ReadFrom::End;
+    server.remove_after = Some(Duration::from_secs(10));
+
+    let mut state =
+        FileServerState::init(server, &mut checkpointer, fs.clone(), pause_clock.clone()).await;
+
+    // Discover and open the file with the 3s pause armed on `FileWatcher`'s `clock.now()` call.
+    pause_clock.armed.store(true, Ordering::SeqCst);
+    state.discover_files().await;
+    let mut lines = Vec::new();
+    let _ = state.step(&mut lines).await;
+
+    // File is only 8s old (5s + 3s pause), below `remove_after_secs = 10` — must NOT be deleted.
+    assert!(
+        fs.exists("/logs/old.log"),
+        "file must not be deleted at age 8s when remove_after_secs is 10s"
+    );
+}
+
+#[test]
+fn dst_rotate_outside_glob_expiry_allows_unread_suffix() {
+    // Exact repro: 12 AppendLine + RotateOutsideGlob + 22×14s clock advances + Step
+    // with max_read_bytes=32 & rotate_wait_secs=300.
+    let mut actions: Vec<SimAction> =
+        std::iter::repeat_n(SimAction::AppendLine { slot: 0 }, 12).collect();
+    actions.push(SimAction::RotateOutsideGlob { slot: 0 });
+    actions.extend(std::iter::repeat_n(
+        SimAction::AdvanceClock { advance_secs: 14 },
+        22,
+    ));
+    actions.push(SimAction::Step { advance_ms: 0 });
+
+    run_dst_scenario(
+        DstConfig {
+            strategy: FingerprintStrategy::DevInode,
+            oldest_first: false,
+            max_read_bytes: 32,
+            max_line_bytes: 128,
+            max_bytes_per_read: None,
+            remove_after_secs: None,
+            rotate_wait_secs: 300,
+        },
+        &actions,
+    )
+    .expect("expired rotated file should pass strict prefix check");
+}
+
+#[tokio::test]
+async fn dst_mixed_ack_flush_keeps_replay_check_per_file() {
+    let config = DstConfig {
+        strategy: FingerprintStrategy::DevInode,
+        oldest_first: false,
+        max_read_bytes: 2048,
+        max_line_bytes: 128,
+        max_bytes_per_read: None,
+        remove_after_secs: None,
+        rotate_wait_secs: 300,
+    };
+
+    // File A (slot 0) is acked and flushed while File B (slot 1) still has an unacked line.
+    let setup_actions = [
+        SimAction::AppendLine { slot: 0 },
+        SimAction::Step { advance_ms: 1000 },
+        SimAction::AckPending,
+        SimAction::AppendLine { slot: 1 },
+        SimAction::Step { advance_ms: 1000 },
+        SimAction::CheckpointFlush { crash_bytes: None },
+    ];
+
+    // 1. Healthy restart: A resumes at its saved offset (no replay), B replays cleanly.
+    let mut actions_ok = setup_actions.to_vec();
+    actions_ok.push(SimAction::Restart);
+    let mut runner = DstRunner::new(config.clone()).await;
+    for (idx, action) in actions_ok.iter().enumerate() {
+        runner.execute_action(idx, action).await.unwrap();
+    }
+    runner
+        .finish_and_verify()
+        .await
+        .expect("mixed ack flush + restart must succeed when A resumes cleanly");
+
+    // 2. Simulated recovery regression: delete persisted checkpoints before Restart.
+    //    File A was acked + flushed, so replaying A MUST be rejected by finish_and_verify.
+    let mut runner_reg = DstRunner::new(config).await;
+    for (idx, action) in setup_actions.iter().enumerate() {
+        runner_reg.execute_action(idx, action).await.unwrap();
+    }
+    runner_reg
+        .fs()
+        .unlink_file("/data/checkpoints.json")
+        .expect("remove persisted checkpoint to simulate recovery regression");
+    runner_reg
+        .execute_action(setup_actions.len(), &SimAction::Restart)
+        .await
+        .unwrap();
+    assert!(
+        runner_reg.finish_and_verify().await.is_err(),
+        "replaying already-flushed file A must fail verification even though file B was unacked"
+    );
 }
 
 // ---------------------------------------------------------------------------
