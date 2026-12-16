@@ -358,7 +358,7 @@ impl RootOpts {
 /// On macOS, the hard limit can be `RLIM_INFINITY`, so we first try the hard limit,
 /// then fall back to the kernel-enforced `kern.maxfilesperproc` (typically 10240).
 #[cfg(unix)]
-pub(crate) fn raise_file_descriptor_limit() {
+pub fn raise_file_descriptor_limit() {
     use nix::sys::resource::{Resource, getrlimit, setrlimit};
     use tracing::{info, warn};
 

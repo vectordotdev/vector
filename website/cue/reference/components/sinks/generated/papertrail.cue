@@ -10,7 +10,7 @@ generated: components: sinks: papertrail: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	encoding: {
 		description: """
@@ -35,9 +35,9 @@ generated: components: sinks: papertrail: configuration: {
 		description: "The value to use as the `process` in Papertrail."
 		required:    false
 		type: string: {
-			default: "vector"
+			default:  "vector"
 			examples: ["{{ process }}", "my-process"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	send_buffer_bytes: {

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -o errexit -o verbose
 
+# shellcheck source=scripts/environment/download.sh
+source "$(dirname "${BASH_SOURCE[0]}")/download.sh"
+
 # A parameter can be optionally passed to this script to specify an alternative
 # location to install protoc. Default is /usr/bin.
 readonly INSTALL_PATH=${1:-"/usr/bin"}
@@ -116,9 +119,7 @@ install_protoc() {
   local download_path="${TMP_DIR}/${archive}"
 
   echo "Downloading ${url}"
-  # Keep support for older curl versions in maintained GNU build containers.
-  # Use the transport-level retry covered by --retry.
-  curl --retry 5 --retry-delay 10 -fsSL "${url}" -o "${download_path}"
+  download_with_retry "${url}" "${download_path}" --retry 5 --retry-delay 10
 
   local actual_sha256
   actual_sha256="$(sha256_of "${download_path}")"
@@ -127,7 +128,7 @@ install_protoc() {
     exit 1
   fi
 
-  unzip -qq "${download_path}" -d "${TMP_DIR}"
+  extract_zip "${download_path}" "${TMP_DIR}"
   # protoc finds well-known types in an include directory beside its executable.
   # Keep these files when installing outside a system protobuf development package.
   mkdir -p "${INSTALL_PATH}/include"

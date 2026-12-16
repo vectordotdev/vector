@@ -21,8 +21,8 @@ RUN curl --retry 5 -fsSL "https://static.rust-lang.org/rustup/dist/${RUST_HOST}/
 ARG INSTALL_CLIPPY=false
 RUN if [ "${INSTALL_CLIPPY}" = true ]; then rustup component add clippy; fi
 
-COPY scripts/environment/install-protoc.sh /tmp/install-protoc.sh
-RUN bash /tmp/install-protoc.sh /usr/local/bin && rm /tmp/install-protoc.sh
+COPY scripts/environment/install-protoc.sh scripts/environment/download.sh /tmp/
+RUN bash /tmp/install-protoc.sh /usr/local/bin && rm /tmp/install-protoc.sh /tmp/download.sh
 
 # EL8's keyutils development headers otherwise make vendored Cyrus SASL silently
 # omit its GSSAPI plugin. Keep the same setting as the native GNU publish job.

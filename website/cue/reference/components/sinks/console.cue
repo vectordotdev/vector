@@ -4,11 +4,11 @@ components: sinks: console: {
 	title: "Console"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,7 +22,7 @@ components: sinks: console: {
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			request: enabled: false
@@ -36,7 +36,7 @@ components: sinks: console: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.console.configuration

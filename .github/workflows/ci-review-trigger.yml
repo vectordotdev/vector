@@ -263,6 +263,7 @@ jobs:
       contents: write
       packages: write
       id-token: write # Required by the reusable publish workflow
+      attestations: write # Required by the reusable publish workflow's release job.
     uses: ./.github/workflows/publish.yml
     with:
       git_ref: ${{ github.event.review.commit_id }}

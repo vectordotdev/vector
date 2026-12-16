@@ -1,10 +1,23 @@
 #![allow(clippy::missing_errors_doc)]
 
-use std::{fmt::Debug, net::SocketAddr, num::TryFromIntError, path::PathBuf, time::Duration};
+use std::{
+    ffi::{c_int, c_void},
+    fmt::Debug,
+    net::SocketAddr,
+    num::TryFromIntError,
+    path::PathBuf,
+    sync::LazyLock,
+    time::Duration,
+};
 
+use foreign_types::ForeignType;
 use openssl::{
     error::ErrorStack,
     ssl::{ConnectConfiguration, SslConnector, SslConnectorBuilder, SslMethod},
+    x509::{
+        X509VerifyResult,
+        store::{X509Store, X509StoreBuilder},
+    },
 };
 use snafu::{ResultExt, Snafu};
 use tokio::net::TcpStream;
@@ -12,12 +25,16 @@ use tokio_openssl::SslStream;
 
 use crate::tcp::{self, TcpKeepaliveConfig};
 
+mod client_cert_verifier;
 mod incoming;
 mod maybe_tls;
 mod outgoing;
 mod reload;
 mod settings;
+#[cfg(test)]
+mod test_util;
 
+pub use client_cert_verifier::ClientCertVerifier;
 pub use incoming::{CertificateMetadata, MaybeTlsIncomingStream, MaybeTlsListener};
 pub use maybe_tls::MaybeTls;
 pub use reload::{TlsAcceptorReloader, WeakTlsAcceptorReloader};
@@ -101,8 +118,27 @@ pub enum TlsError {
     },
     #[snafu(display("TLS configuration requires a certificate when enabled"))]
     MissingRequiredIdentity,
+    #[snafu(display("A reloadable TLS acceptor requires TLS to be enabled"))]
+    ReloaderWithoutTls,
+    #[snafu(display(
+        "A client certificate verifier requires a CA file to validate client certificates"
+    ))]
+    ClientCertVerifierWithoutCa,
+    #[snafu(display(
+        "A client certificate verifier cannot be combined with system root certificates"
+    ))]
+    ClientCertVerifierWithSystemRoots,
     #[snafu(display("TLS handshake failed: {}", source))]
     Handshake { source: openssl::ssl::Error },
+    #[snafu(display(
+        "TLS handshake failed: peer certificate rejected: {}: {}",
+        reason,
+        source
+    ))]
+    PeerCertificateRejected {
+        source: openssl::ssl::Error,
+        reason: X509VerifyResult,
+    },
     #[snafu(display("Incoming listener failed: {}", source))]
     IncomingListener { source: tokio::io::Error },
     #[snafu(display("Creating the TLS acceptor failed: {}", source))]
@@ -121,6 +157,8 @@ pub enum TlsError {
     AddCertToStore { source: ErrorStack },
     #[snafu(display("Error setting up the verification certificate: {}", source))]
     SetVerifyCert { source: ErrorStack },
+    #[snafu(display("Error setting the TLS session id context: {}", source))]
+    SetSessionIdContext { source: ErrorStack },
     #[snafu(display("Error setting SNI: {}", source))]
     SetSni { source: ErrorStack },
     #[snafu(display("Error setting ALPN protocols: {}", source))]
@@ -197,8 +235,37 @@ impl MaybeTlsStream<TcpStream> {
     }
 }
 
+static SYSTEM_ROOT_STORE: LazyLock<Option<X509Store>> = LazyLock::new(|| {
+    let load = || -> std::result::Result<X509Store, ErrorStack> {
+        let mut store = X509StoreBuilder::new()?;
+        store.set_default_paths()?;
+        Ok(store.build())
+    };
+    load()
+        .inspect_err(|error| {
+            warn!(message = "Could not load the shared system root store; each TLS connector loads its own.", %error);
+        })
+        .ok()
+});
+
+unsafe extern "C" {
+    fn X509_STORE_up_ref(store: *mut c_void) -> c_int;
+}
+
+fn shared_system_root_store() -> Option<X509Store> {
+    let store = SYSTEM_ROOT_STORE.as_ref()?;
+    // SAFETY: the static keeps `store` alive for the whole process. `X509_STORE_up_ref` adds the
+    // reference that the returned `X509Store` owns, which the connector it is given frees.
+    unsafe {
+        (X509_STORE_up_ref(store.as_ptr().cast()) == 1).then(|| X509Store::from_ptr(store.as_ptr()))
+    }
+}
+
 pub fn tls_connector_builder(settings: &MaybeTlsSettings) -> Result<SslConnectorBuilder> {
     let mut builder = SslConnector::builder(SslMethod::tls()).context(TlsBuildConnectorSnafu)?;
+    if let Some(store) = shared_system_root_store() {
+        builder.set_cert_store(store);
+    }
     if let Some(settings) = settings.tls() {
         settings.apply_context(&mut builder)?;
     }
