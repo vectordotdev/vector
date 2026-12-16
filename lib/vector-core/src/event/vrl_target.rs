@@ -368,13 +368,17 @@ impl MetricEdits {
             return;
         };
         let field = metric_field_name(field);
-        if let Some(field) = field {
-            self.fill(field, metric, tag_mode, object);
-        }
         let tag = match (field, path.segments.get(1)) {
             (Some("tags"), Some(OwnedSegment::Field(tag))) => Some(tag),
             _ => None,
         };
+        match (field, tag) {
+            // An edit to one tag needs only that tag, which keeps edits on metrics with many tags
+            // cheap.
+            (_, Some(tag)) => self.fill_tags(Some(tag), metric, tag_mode, object),
+            (Some(field), None) => self.fill(field, metric, tag_mode, object),
+            (None, None) => {}
+        }
         // Deleting a path that doesn't exist changes nothing. Deleting a tag still removes it, even
         // if the program can't see it, such as a bare tag in `single` mode.
         if matches!(kind, EditKind::Delete)
@@ -442,14 +446,14 @@ impl MetricEdits {
         tag_mode: MetricTagMode,
         object: &mut Value,
     ) {
-        let changed = match field {
-            "tags" => !matches!(self.tags, TagEdits::Unchanged),
-            _ => self.fields.contains(&field),
-        };
+        if field == "tags" {
+            self.fill_tags(None, metric, tag_mode, object);
+            return;
+        }
         let Value::Object(object) = object else {
             return;
         };
-        if changed {
+        if self.fields.contains(&field) {
             return;
         }
         // A value field might hold only the subfields that the program read, so it's filled again.
@@ -458,6 +462,55 @@ impl MetricEdits {
             object.remove(field);
         }
         insert_metric_field(object, metric, field, tag_mode);
+    }
+
+    /// Fills in the tags that the object doesn't have, or only the tag `only`, as the program reads
+    /// them. The tags may be partly filled in, because an edit to one tag fills only that tag.
+    /// Tags that the program changed aren't filled again.
+    fn fill_tags(
+        &self,
+        only: Option<&str>,
+        metric: &Metric,
+        tag_mode: MetricTagMode,
+        object: &mut Value,
+    ) {
+        let edited: &[String] = match &self.tags {
+            TagEdits::Unchanged => &[],
+            TagEdits::Keys(names) => names,
+            TagEdits::All => return,
+        };
+        let (Value::Object(object), Some(tags)) = (object, metric.tags()) else {
+            return;
+        };
+        // An edit to one tag looks up only that tag, so its cost doesn't grow with the number of
+        // tags.
+        let only = match only {
+            Some(name) => match tags.0.get(name) {
+                Some(values) => Some((name, values)),
+                None => return,
+            },
+            None => None,
+        };
+        let Value::Object(filled) = object
+            .entry("tags".into())
+            .or_insert_with(|| Value::Object(ObjectMap::new()))
+        else {
+            return;
+        };
+        let mut fill = |name: &str, values: &TagValueSet| {
+            if !edited.iter().any(|edited| edited == name)
+                && !filled.contains_key(name)
+                && let Some(value) = tag_to_vrl_value(values, tag_mode)
+            {
+                filled.insert(name.into(), value);
+            }
+        };
+        match only {
+            Some((name, values)) => fill(name, values),
+            None => tags
+                .iter_sets()
+                .for_each(|(name, values)| fill(name, values)),
+        }
     }
 }
 
@@ -674,6 +727,17 @@ fn tag_value_set_to_vrl_value(tag_set: &TagValueSet, tag_mode: MetricTagMode) ->
             },
             _ => Value::Array(tag_set.iter().map(tag_ref_to_vrl_value).collect()),
         },
+    }
+}
+
+/// Converts one tag as the program reads it. `single` leaves out a tag without a string value, such
+/// as a bare tag.
+fn tag_to_vrl_value(values: &TagValueSet, tag_mode: MetricTagMode) -> Option<Value> {
+    match tag_mode {
+        MetricTagMode::Single => values.as_single().map(Value::from),
+        MetricTagMode::Full | MetricTagMode::Auto => {
+            Some(tag_value_set_to_vrl_value(values, tag_mode))
+        }
     }
 }
 
@@ -4183,6 +4247,27 @@ mod test {
                 r#". = merge(., {"tags": {"env": "prod"}})"#,
                 with_tags(metric_tags!("env" => "prod")),
             ),
+            // An edit to one tag fills in only that tag, but `.` is compared with all the tags.
+            (
+                &metric,
+                r#".tags.env = "prod"; . = {"name": "requests", "kind": "absolute", "gauge": {"value": 42.0}, "tags": {"env": "prod"}}"#,
+                with_tags(metric_tags!("env" => "prod")),
+            ),
+            (
+                &metric,
+                r#".tags.env = "prod"; .tags = {"env": "prod"}"#,
+                with_tags(metric_tags!("env" => "prod")),
+            ),
+            (
+                &metric,
+                "del(.tags.env, compact: true)",
+                with_tags(metric_tags!("flag" => None::<String>, "host" => "h1")),
+            ),
+            (
+                &metric,
+                r#"del(.tags.missing); . = merge(., {"name": "x"})"#,
+                metric.clone().with_name("x"),
+            ),
         ] {
             assert_eq!(
                 edit_metric(metric.clone(), MetricTagMode::Single, source),
@@ -4212,6 +4297,29 @@ mod test {
                 "{tag_mode:?}"
             );
             assert_eq!(into_metric(target).tags(), Some(&tags), "{tag_mode:?}");
+        }
+    }
+
+    #[test]
+    fn metric_tag_edits_under_one_tag_in_full_mode() {
+        let metric = gauge().with_tags(Some(metric_tags!(
+            "env" => "a",
+            "env" => "b",
+            "host" => "h1",
+        )));
+        for (source, expected) in [
+            (
+                "del(.tags.env[0])",
+                metric_tags!("env" => "b", "host" => "h1"),
+            ),
+            (
+                r#".tags.env[1] = "c""#,
+                metric_tags!("env" => "a", "env" => "c", "host" => "h1"),
+            ),
+            ("del(.tags.env[5])", metric.tags().unwrap().clone()),
+        ] {
+            let edited = edit_metric(metric.clone(), MetricTagMode::Full, source).unwrap();
+            assert_eq!(edited.tags(), Some(&expected), "{source}");
         }
     }
 
