@@ -96,7 +96,6 @@ pub mod serde;
 #[cfg(windows)]
 pub mod service;
 pub mod signal;
-pub(crate) mod sink_ext;
 pub mod sinks;
 pub mod sources;
 #[cfg(feature = "api-client")]
@@ -215,6 +214,9 @@ pub fn get_version() -> String {
 #[allow(warnings)]
 pub mod built_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
+
+    /// The full version of this package.
+    pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 }
 
 /// Returns the host name of the current system.

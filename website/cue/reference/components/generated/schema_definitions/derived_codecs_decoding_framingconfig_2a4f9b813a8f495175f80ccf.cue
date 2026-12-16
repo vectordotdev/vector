@@ -3,25 +3,25 @@ package metadata
 _schemaDefinitions: "derived::codecs::decoding::FramingConfig::2a4f9b813a8f495175f80ccf": object: options: {
 	character_delimited: {
 		description:   "Options for the character delimited decoder."
-		relevant_when: "method = \"character_delimited\""
+		relevant_when: #"method = "character_delimited""#
 		required:      true
 		type:          _schemaDefinitions["codecs::decoding::framing::character_delimited::CharacterDelimitedDecoderOptions"]
 	}
 	chunked_gelf: {
 		description:   "Options for the chunked GELF decoder."
-		relevant_when: "method = \"chunked_gelf\""
+		relevant_when: #"method = "chunked_gelf""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::framing::chunked_gelf::ChunkedGelfDecoderOptions"]
 	}
 	length_delimited: {
 		description:   "Options for the length delimited decoder."
-		relevant_when: "method = \"length_delimited\""
+		relevant_when: #"method = "length_delimited""#
 		required:      true
 		type:          _schemaDefinitions["codecs::common::length_delimited::LengthDelimitedCoderOptions"]
 	}
 	max_frame_length: {
 		description:   "Maximum frame length"
-		relevant_when: "method = \"varint_length_delimited\""
+		relevant_when: #"method = "varint_length_delimited""#
 		required:      false
 		type: uint: default: 8388608
 	}
@@ -54,13 +54,13 @@ _schemaDefinitions: "derived::codecs::decoding::FramingConfig::2a4f9b813a8f49517
 	}
 	newline_delimited: {
 		description:   "Options for the newline delimited decoder."
-		relevant_when: "method = \"newline_delimited\""
+		relevant_when: #"method = "newline_delimited""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::framing::newline_delimited::NewlineDelimitedDecoderOptions"]
 	}
 	octet_counting: {
 		description:   "Options for the octet counting decoder."
-		relevant_when: "method = \"octet_counting\""
+		relevant_when: #"method = "octet_counting""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::framing::octet_counting::OctetCountingDecoderOptions"]
 	}

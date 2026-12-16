@@ -1,5 +1,5 @@
 remap: concepts: assertions: {
-	title:       "Assertions"
+	title: "Assertions"
 	description: """
 		VRL offers two functions that you can use to assert that VRL values conform to your
 		expectations: [`assert`](\(urls.vrl_functions)/#assert) and

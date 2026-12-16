@@ -27,7 +27,6 @@ pub(crate) struct AggregateUpdateFailed;
 impl InternalEvent for AggregateUpdateFailed {
     fn emit(self) {
         counter!(CounterName::AggregateFailedUpdatesTotal).increment(1);
-        counter!(CounterName::AggregateFailedUpdates).increment(1);
     }
 }
 
@@ -76,18 +75,19 @@ mod tests {
     #[test]
     // https://github.com/vectordotdev/vector/issues/23659
     #[allow(clippy::float_cmp, reason = "Counters are exact integers")]
-    fn emits_total_and_legacy_counters() {
+    fn emits_only_aggregate_failed_updates_total() {
         let metrics = capture_metrics(|| AggregateUpdateFailed.emit());
 
         let total = assert_single_metric(&metrics, "aggregate_failed_updates_total");
-        let legacy = assert_single_metric(&metrics, "aggregate_failed_updates");
-
-        for metric in [total, legacy] {
-            assert!(
-                matches!(metric.value(), MetricValue::Counter { value } if *value == 1.0),
-                "expected counter with value 1 for {}",
-                metric.name()
-            );
-        }
+        assert!(
+            matches!(total.value(), MetricValue::Counter { value } if *value == 1.0),
+            "expected counter with value 1",
+        );
+        assert!(
+            metrics
+                .iter()
+                .all(|metric| metric.name() != "aggregate_failed_updates"),
+            "legacy counter must not be emitted",
+        );
     }
 }

@@ -103,7 +103,11 @@ generated: components: sinks: splunk_hec_logs: configuration: {
 			[splunk]: https://docs.splunk.com/Documentation/Splunk/8.0.0/Data/HECRESTendpoints
 			"""
 		required: true
-		type: string: examples: ["https://http-inputs-hec.splunkcloud.com", "https://hec.splunk.com:8088", "http://example.com"]
+		type: string: examples: [
+			"https://http-inputs-hec.splunkcloud.com",
+			"https://hec.splunk.com:8088",
+			"http://example.com",
+		]
 	}
 	endpoint_target: {
 		description: "Splunk HEC endpoint configuration."
@@ -153,7 +157,7 @@ generated: components: sinks: splunk_hec_logs: configuration: {
 		required: false
 		type: string: {
 			examples: ["index-{{ host }}", "custom_index"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	indexed_fields: {
@@ -190,7 +194,7 @@ generated: components: sinks: splunk_hec_logs: configuration: {
 		required: false
 		type: string: {
 			examples: ["source-{{ file }}", "/var/log/syslog", "UDP:514"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	sourcetype: {
@@ -202,7 +206,7 @@ generated: components: sinks: splunk_hec_logs: configuration: {
 		required: false
 		type: string: {
 			examples: ["sourcetype-{{ sourcetype }}", "_json"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	timestamp_key: {

@@ -44,13 +44,7 @@ pub struct HecClientAcknowledgementsConfig {
     /// Once reached, the sink begins applying backpressure.
     pub max_pending_acks: NonZeroU64,
 
-    // Flattened fields receive map entries, never a standalone boolean shorthand.
-    #[serde(
-        default,
-        deserialize_with = "crate::serde::bool_or_struct",
-        flatten,
-        skip_serializing_if = "crate::serde::is_default"
-    )]
+    #[serde(default, flatten, skip_serializing_if = "crate::serde::is_default")]
     pub inner: AcknowledgementsConfig,
 }
 
@@ -384,7 +378,7 @@ mod tests {
         ack_client.expire_ack_ids_with_status(EventStatus::Rejected);
 
         let ack_request_body = ack_client.get_ack_query_body();
-        assert!(ack_request_body.acks.is_empty());
+        assert_eq!(ack_request_body.acks, [] as [u64; 0]);
     }
 
     #[tokio::test]

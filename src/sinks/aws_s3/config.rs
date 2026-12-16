@@ -159,7 +159,7 @@ pub struct S3SinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -398,7 +398,6 @@ impl S3SinkConfig {
     }
 
     /// Builds the future that checks access to the configured bucket.
-    #[must_use]
     pub fn build_healthcheck(&self, client: S3Client) -> Healthcheck {
         s3_common::config::build_healthcheck(self.bucket.clone(), client)
     }

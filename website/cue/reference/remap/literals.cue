@@ -6,10 +6,10 @@ remap: {
 		title:           string
 		description:     string
 		characteristics: remap.#Characteristics
-		examples: [string, ...string]
+		examples:        [string, ...string]
 	}
 
-	literals: [Name=string]: #Literal & {
+	literals: [string]~(Name,_): #Literal & {
 		name: Name
 	}
 }

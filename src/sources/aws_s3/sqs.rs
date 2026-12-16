@@ -47,7 +47,7 @@ use crate::{
     aws::AwsTimeout,
     codecs::Decoder,
     common::backoff::ExponentialBackoff,
-    config::{SourceAcknowledgementsConfig, SourceContext},
+    config::SourceContext,
     event::{BatchNotifier, BatchStatus, EstimatedJsonEncodedSizeOf, Event, LogEvent},
     internal_events::{
         EventsReceived, S3ObjectProcessingFailed, S3ObjectProcessingSucceeded,
@@ -382,10 +382,9 @@ impl Ingestor {
     pub(super) async fn run(
         self,
         cx: SourceContext,
-        acknowledgements: SourceAcknowledgementsConfig,
         log_namespace: LogNamespace,
     ) -> Result<(), ()> {
-        let acknowledgements = cx.do_acknowledgements(acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let state = Arc::new(self.state);
         let mut handles = Vec::new();
         for _ in 0..state.client_concurrency {
@@ -637,6 +636,10 @@ impl IngestorProcess {
         Ok(())
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn handle_sqs_message(&mut self, message: Message) -> Result<(), ProcessingError> {
         let batches: ProcessingBatches = match &self.state.notification_parser {
             Some(parser) => {
@@ -665,6 +668,10 @@ impl IngestorProcess {
         Ok(())
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn handle_notification_batch(
         &mut self,
         batch: NotificationBatch,
@@ -691,6 +698,10 @@ impl IngestorProcess {
     #[allow(
         clippy::too_many_lines,
         reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
     )]
     async fn handle_s3_object(
         &mut self,
@@ -893,6 +904,10 @@ impl IngestorProcess {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn receive_messages(
         &mut self,
     ) -> Result<Vec<Message>, SdkError<ReceiveMessageError, HttpResponse>> {
@@ -908,6 +923,10 @@ impl IngestorProcess {
             .await
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn delete_messages(
         &mut self,
         entries: Vec<DeleteMessageBatchRequestEntry>,
@@ -921,6 +940,10 @@ impl IngestorProcess {
             .await
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn send_messages(
         &mut self,
         entries: Vec<SendMessageBatchRequestEntry>,

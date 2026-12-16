@@ -22,6 +22,7 @@ use std::{
 };
 
 pub use config_builder::ConfigBuilderLoader;
+pub(crate) use config_builder::validate_source_acknowledgements;
 use glob::glob;
 pub use interpolation::interpolate_config_map_with_env_vars;
 pub(crate) use loader::ParsedInputs;

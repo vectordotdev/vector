@@ -8,7 +8,7 @@ releases: "0.57.0": {
 	description: """
 		## Breaking Changes
 
-		See the [0.57 upgrade guide](/highlights/2026-07-14-0-57-0-upgrade-guide/) for full details
+		See the [0.57 upgrade guide](/releases/0.57.0/#upgrade-guide) for full details
 		and migration steps. At a glance, you are affected if you:
 
 		- rely on `${VAR}` interpolation in Vector configuration files: environment variable interpolation
@@ -454,7 +454,9 @@ releases: "0.57.0": {
 
 		[PR #1821](https://github.com/vectordotdev/vrl/pull/1821) by [@jacklongsd](https://github.com/jacklongsd)
 
-		#### Enhancements
+		<a id="enhancements" aria-hidden="true"></a>
+
+		#### Performance Improvements
 
 		- Improved performance of `parse_regex` and `parse_regex_all` by pre-computing capture group names and indices at compile time, replacing name-based hash lookups with direct index-based access at runtime.
 

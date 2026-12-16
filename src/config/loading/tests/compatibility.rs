@@ -4,10 +4,8 @@ use indoc::indoc;
 use serde_json::{Value, json};
 
 use super::with_absent_env_var;
-#[cfg(any(feature = "sources-demo_logs", feature = "sinks-console"))]
-use crate::config::Format;
 use crate::config::{
-    ConfigPath,
+    ConfigPath, Format,
     loading::{ConfigBuilderLoader, load_source_from_paths},
 };
 
@@ -86,8 +84,7 @@ fn no_proxy_preserves_string_and_list_matching() {
 }
 
 #[test]
-#[cfg(feature = "sinks-console")]
-fn healthchecks_accept_boolean_shorthand_and_objects() {
+fn healthchecks_require_objects_and_coerce_enabled() {
     struct Case {
         name: &'static str,
         input: Value,
@@ -98,12 +95,12 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         Case {
             name: "false",
             input: json!(false),
-            enabled: Some(false),
+            enabled: None,
         },
         Case {
             name: "true",
             input: json!(true),
-            enabled: Some(true),
+            enabled: None,
         },
         Case {
             name: "object false",
@@ -118,11 +115,21 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         Case {
             name: "interpolated environment boolean shorthand",
             input: json!("${VECTOR_TEST_COMPAT_UNSET:-false}"),
+            enabled: None,
+        },
+        Case {
+            name: "interpolated environment boolean in enabled",
+            input: json!({"enabled": "${VECTOR_TEST_COMPAT_UNSET:-false}"}),
             enabled: Some(false),
         },
         Case {
             name: "interpolated secret boolean shorthand",
             input: json!("SECRET[backend.healthcheck]"),
+            enabled: None,
+        },
+        Case {
+            name: "interpolated secret boolean in enabled",
+            input: json!({"enabled": "SECRET[backend.healthcheck]"}),
             enabled: Some(false),
         },
         Case {
@@ -146,9 +153,10 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
             enabled: None,
         },
     ] {
-        let input = json!({"sinks": {"console": {
-            "type": "console", "inputs": [], "encoding": {"codec": "json"}, "healthcheck": case.input
-        }}}).to_string();
+        let input = json!({"sinks": {"out": {
+            "type": "test_basic", "inputs": [], "healthcheck": case.input
+        }}})
+        .to_string();
         let input = with_absent_env_var(&input);
         let result = ConfigBuilderLoader::default()
             .interpolate_env(true)
@@ -160,7 +168,7 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         if let Some(enabled) = case.enabled {
             let builder = result.unwrap_or_else(|errors| panic!("{}: {errors:?}", case.name));
             assert_eq!(
-                serde_json::to_value(builder).unwrap()["sinks"]["console"]["healthcheck"]["enabled"],
+                serde_json::to_value(builder).unwrap()["sinks"]["out"]["healthcheck"]["enabled"],
                 enabled,
                 "{}",
                 case.name
@@ -172,7 +180,42 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
 }
 
 #[test]
-#[cfg(feature = "sinks-console")]
+#[cfg(feature = "sources-datadog_agent")]
+fn retired_source_acknowledgements_require_migration() {
+    for option in [json!(true), json!({"enabled": false})] {
+        let source = json!({
+            "type": "datadog_agent",
+            "address": "127.0.0.1:8080",
+            "acknowledgements": option
+        });
+        let config = json!({"sources": {"agent": source}}).to_string();
+        let error = ConfigBuilderLoader::default()
+            .load_from_input(config.as_bytes(), Format::Json)
+            .unwrap_err();
+        assert!(
+            error
+                .join("\n")
+                .contains("Source `agent` uses the removed `acknowledgements` setting"),
+            "{error:?}"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let sources = directory.path().join("sources");
+        std::fs::create_dir(&sources).unwrap();
+        std::fs::write(sources.join("agent.json"), source.to_string()).unwrap();
+        let error = ConfigBuilderLoader::default()
+            .load_from_paths(&[ConfigPath::Dir(directory.path().to_owned())])
+            .unwrap_err();
+        assert!(
+            error
+                .join("\n")
+                .contains("Source `agent` uses the removed `acknowledgements` setting"),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
 fn custom_buffer_and_duration_defaults_match_serde() {
     const CONFIG: &str = indoc! {r"
         expire_metrics:
@@ -180,10 +223,8 @@ fn custom_buffer_and_duration_defaults_match_serde() {
           nanos: 42
         sinks:
           out:
-            type: console
+            type: test_basic
             inputs: []
-            encoding:
-              codec: json
             buffer: @BUFFER@
     "};
 
@@ -427,14 +468,12 @@ fn directory_fragments_preserve_merge_semantics() {
 }
 
 #[test]
-#[cfg(feature = "sources-demo_logs")]
 fn file_and_directory_inputs_preserve_append_boundaries() {
     const CONFIG: &str = indoc! {r"
         sources:
-          demo:
-            type: demo_logs
-            format: json
-            count: 43
+          source:
+            type: test_basic
+            data: retained
     "};
 
     struct Case {
@@ -496,15 +535,15 @@ fn file_and_directory_inputs_preserve_append_boundaries() {
             assert!(
                 errors
                     .iter()
-                    .any(|error| error.contains("duplicate source id found: demo")),
+                    .any(|error| error.contains("duplicate source id found: source")),
                 "{}: {errors:?}",
                 case.name
             );
         } else {
             let builder = result.unwrap_or_else(|errors| panic!("{}: {errors:?}", case.name));
             assert_eq!(
-                serde_json::to_value(builder).unwrap()["sources"]["demo"]["count"],
-                43,
+                serde_json::to_value(builder).unwrap()["sources"]["source"]["data"],
+                "retained",
                 "{}",
                 case.name
             );
