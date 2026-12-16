@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
         Arc, OnceLock, Weak,
@@ -1589,14 +1590,42 @@ impl ClientContext for KafkaSourceContext {
         &self,
         oauthbearer_config: Option<&str>,
     ) -> Result<kafka::OAuthToken, Box<dyn std::error::Error>> {
-        match &self.oauth_token_provider {
-            Some(provider) => provider
+        let provider = self.oauth_token_provider.as_deref().ok_or(
+            "no token provider; set sasl.oauthbearer.method=oidc in librdkafka_options or pass a \
+             token provider",
+        )?;
+        // A panic would end the task that polls the consumer and hang the source. The error's
+        // `Display` and `Drop` are provider code too, so it is formatted and dropped inside.
+        let token = catch_unwind(AssertUnwindSafe(|| {
+            provider
                 .token(oauthbearer_config)
-                .map_err(|error| error as _),
-            None => Err("no token provider; set sasl.oauthbearer.method=oidc in \
-                         librdkafka_options or pass a token provider"
-                .into()),
+                .map_err(|error| error.to_string())
+        }))
+        .map_err(|payload| {
+            // The payload's `Drop` is provider code too. Leak the payload of a panic in it.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(payload);
+            }
+            "the token provider panicked"
+        })?
+        .map_err(|message| {
+            // librdkafka never asks again after an empty error message.
+            if message.is_empty() {
+                "the token provider returned an empty error message".to_owned()
+            } else {
+                message
+            }
+        })?;
+        // librdkafka copies a token with a character outside this set into its error message.
+        let allowed = |byte: u8| matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r');
+        if let Some(offset) = token.token.bytes().position(|byte| !allowed(byte)) {
+            return Err(format!("the token has an invalid character at byte {offset}").into());
         }
+        // librdkafka multiplies `lifetime_ms` by 1000 without an overflow check.
+        if token.lifetime_ms.checked_mul(1_000).is_none() {
+            return Err("the token expiry time is out of range".into());
+        }
+        Ok(token)
     }
 }
 
@@ -1804,14 +1833,37 @@ mod test {
         assert!(create_consumer(&config, true, None).is_err());
     }
 
-    struct TestTokenProvider;
+    /// Answers each token request with the outcome that the variant names.
+    enum TestTokenProvider {
+        FromConfig,
+        Panic,
+        PanicWithBadPayload,
+        Failure(&'static str),
+        Token(&'static str, i64),
+    }
+
+    /// A panic payload whose `Drop` panics.
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("secret");
+        }
+    }
 
     impl kafka::OAuthTokenProvider for TestTokenProvider {
         fn token(&self, config: Option<&str>) -> Result<kafka::OAuthToken, vector_lib::Error> {
+            let (token, lifetime_ms) = match *self {
+                Self::FromConfig => (format!("token for {}", config.unwrap_or_default()), 1),
+                Self::Panic => panic!("secret"),
+                Self::PanicWithBadPayload => std::panic::panic_any(PanicOnDrop),
+                Self::Failure(message) => return Err(message.into()),
+                Self::Token(token, lifetime_ms) => (token.to_owned(), lifetime_ms),
+            };
             Ok(kafka::OAuthToken {
-                token: format!("token for {}", config.unwrap_or_default()),
+                token,
                 principal_name: "principal".to_owned(),
-                lifetime_ms: 1,
+                lifetime_ms,
             })
         }
     }
@@ -1823,7 +1875,7 @@ mod test {
 
     #[test]
     fn oauth_token_comes_from_the_provider() {
-        let token = source_context(Some(Arc::new(TestTokenProvider)))
+        let token = source_context(Some(Arc::new(TestTokenProvider::FromConfig)))
             .generate_oauth_token(Some("scope=test"))
             .unwrap();
         assert_eq!(token.token, "token for scope=test");
@@ -1847,6 +1899,31 @@ mod test {
             .filter_map(|_| consumer.poll(Duration::from_millis(100))?.err())
             .any(|error| error.rdkafka_error_code() == Some(RDKafkaErrorCode::Authentication));
         assert!(found);
+    }
+
+    #[test]
+    fn bad_token_provider_answers_become_errors_without_the_token() {
+        use TestTokenProvider::{Failure, Panic, PanicWithBadPayload, Token};
+        let answer = |provider: TestTokenProvider| {
+            source_context(Some(Arc::new(provider))).generate_oauth_token(None)
+        };
+        for (provider, expected) in [
+            (Panic, "provider panicked"),
+            (PanicWithBadPayload, "provider panicked"),
+            (Failure(""), "empty error message"),
+            (Failure("no token yet"), "no token yet"),
+            (Token("secret\x1f", 1), "at byte 6"),
+            (Token("secret\x7f", 1), "at byte 6"),
+            (Token("secret\u{e9}", 1), "at byte 6"),
+            (Token("secret", i64::MAX / 1_000 + 1), "out of range"),
+            (Token("secret", i64::MIN / 1_000 - 1), "out of range"),
+        ] {
+            let error = answer(provider).err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        // The edges of the allowed characters and expiry times pass.
+        assert!(answer(Token(" \t\n\r~", i64::MAX / 1_000)).is_ok());
     }
 }
 
