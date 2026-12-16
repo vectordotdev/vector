@@ -44,7 +44,6 @@ pub(crate) fn create_producer(
         .create_with_context(KafkaStatisticsContext {
             expose_lag_metrics: false,
             span: Span::current(),
-            oauth_token_provider: None,
         })
         .context(KafkaCreateFailedSnafu)?;
     Ok(producer)
