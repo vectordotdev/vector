@@ -444,35 +444,47 @@ async fn startup_age_samples_wall_time_before_monotonic() {
     let pause_clock = PauseAfterMonotonicSampleClock {
         inner: sim_clock.clone(),
         pause: Duration::from_secs(3),
-        armed: Arc::new(AtomicBool::new(false)),
+        armed: Arc::new(AtomicBool::new(true)),
     };
-    let emitter = RecordingEmitter::new();
-    let mut checkpointer =
-        Checkpointer::new_with(&PathBuf::from("/data"), fs.clone(), pause_clock.clone());
-    let mut server = make_server(&fs, emitter, FingerprintStrategy::DevInode, 2048, b"\n");
-    server.read_from = ReadFrom::End;
-    server.remove_after = Some(Duration::from_secs(10));
 
-    let mut state =
-        FileServerState::init(server, &mut checkpointer, fs.clone(), pause_clock.clone()).await;
+    // Construct `FileWatcher` directly while the 3s pause is armed so it fires
+    // inside `FileWatcher::new_with_fs` between the two clock samples.
+    let watcher = crate::file_watcher::FileWatcher::new_with_fs(
+        PathBuf::from("/logs/old.log"),
+        ReadFrom::End,
+        None,
+        2048,
+        Bytes::from_static(b"\n"),
+        fs,
+        &pause_clock,
+    )
+    .await
+    .expect("open existing file at EOF");
 
-    // Discover and open the file with the 3s pause armed on `FileWatcher`'s `clock.now()` call.
-    pause_clock.armed.store(true, Ordering::SeqCst);
-    state.discover_files().await;
-    let mut lines = Vec::new();
-    let _ = state.step(&mut lines).await;
-
-    // File is only 8s old (5s + 3s pause), below `remove_after_secs = 10` — must NOT be deleted.
-    assert!(
-        fs.exists("/logs/old.log"),
-        "file must not be deleted at age 8s when remove_after_secs is 10s"
+    // The pause must have been consumed by `FileWatcher::new_with_fs` and counted
+    // exactly once (5s original age + 3s pause = 8s, NOT 11s).
+    assert!(!pause_clock.armed.load(Ordering::SeqCst));
+    assert_eq!(
+        sim_clock
+            .now()
+            .saturating_duration_since(watcher.last_read_success()),
+        Duration::from_secs(8)
     );
 }
 
 #[test]
 fn dst_rotate_outside_glob_expiry_allows_unread_suffix() {
-    // Exact repro: 12 AppendLine + RotateOutsideGlob + 22×14s clock advances + Step
-    // with max_read_bytes=32 & rotate_wait_secs=300.
+    let cfg = DstConfig {
+        strategy: FingerprintStrategy::DevInode,
+        oldest_first: false,
+        max_read_bytes: 32,
+        max_line_bytes: 128,
+        max_bytes_per_read: None,
+        remove_after_secs: None,
+        rotate_wait_secs: 300,
+    };
+
+    // 1. Exact repro: 12 AppendLine + RotateOutsideGlob + 22×14s clock advances + Step.
     let mut actions: Vec<SimAction> =
         std::iter::repeat_n(SimAction::AppendLine { slot: 0 }, 12).collect();
     actions.push(SimAction::RotateOutsideGlob { slot: 0 });
@@ -481,20 +493,27 @@ fn dst_rotate_outside_glob_expiry_allows_unread_suffix() {
         22,
     ));
     actions.push(SimAction::Step { advance_ms: 0 });
+    run_dst_scenario(cfg.clone(), &actions)
+        .expect("expired rotated file should pass strict prefix check");
 
-    run_dst_scenario(
-        DstConfig {
-            strategy: FingerprintStrategy::DevInode,
-            oldest_first: false,
-            max_read_bytes: 32,
-            max_line_bytes: 128,
-            max_bytes_per_read: None,
-            remove_after_secs: None,
-            rotate_wait_secs: 300,
-        },
-        &actions,
-    )
-    .expect("expired rotated file should pass strict prefix check");
+    // 2. Replayed prefix before rotation expiry: unpersisted restarts replay the first
+    //    records so total delivered count >= 12 while distinct offset < expected_end_offset.
+    let mut replayed: Vec<SimAction> =
+        std::iter::repeat_n(SimAction::AppendLine { slot: 0 }, 12).collect();
+    replayed.push(SimAction::Step { advance_ms: 1000 });
+    replayed.push(SimAction::Step { advance_ms: 1000 });
+    replayed.push(SimAction::Restart);
+    replayed.push(SimAction::Step { advance_ms: 1000 });
+    replayed.push(SimAction::Step { advance_ms: 1000 });
+    replayed.push(SimAction::Restart);
+    replayed.push(SimAction::RotateOutsideGlob { slot: 0 });
+    replayed.extend(std::iter::repeat_n(
+        SimAction::AdvanceClock { advance_secs: 14 },
+        22,
+    ));
+    replayed.push(SimAction::Step { advance_ms: 0 });
+    run_dst_scenario(cfg, &replayed)
+        .expect("replayed rotated file that expires with unread suffix must pass prefix check");
 }
 
 #[tokio::test]

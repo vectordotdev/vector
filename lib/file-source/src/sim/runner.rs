@@ -43,6 +43,13 @@ struct StreamModel {
     /// Total newlines written (including oversized lines), used to determine
     /// whether `FirstLinesChecksum { lines }` threshold was reached.
     total_newlines: usize,
+    /// Total uncompressed bytes written to this stream.
+    bytes_written: u64,
+    /// Uncompressed byte offset immediately after the last non-oversized expected line.
+    expected_end_offset: u64,
+    /// Highest `end_offset` ever delivered for this stream (persists across restarts
+    /// so replay counts never mask unread suffixes).
+    max_end_offset: u64,
     completeness: StreamCompleteness,
     /// True if THIS specific stream experienced an unpersisted restart or
     /// transient `EACCES` reopen, allowing at-least-once redelivery for this
@@ -177,22 +184,24 @@ impl DstRunner {
                 );
             }
             self.epoch_offset_by_ino.insert(ino, line.end_offset);
+            if let Some(model) = self.models.get_mut(&ino) {
+                model.max_end_offset = model.max_end_offset.max(line.end_offset);
+            }
             self.delivered_by_ino.entry(ino).or_default().push(text);
         }
 
         // If any unfindable file has now exceeded `rotate_wait_secs` while still
-        // having unread lines, `FileServer::step` legitimately expired its watcher.
+        // having unread expected lines (tracked via replay-independent byte offsets),
+        // `FileServer::step` legitimately expired its watcher.
         let now = self.clock.now();
         let rotate_wait = Duration::from_secs(self.config.rotate_wait_secs);
         for (&ino, &since) in &self.unfindable_since {
             if now.saturating_duration_since(since) >= rotate_wait
                 && let Some(model) = self.models.get_mut(&ino)
                 && model.completeness == StreamCompleteness::Complete
+                && model.max_end_offset < model.expected_end_offset
             {
-                let delivered_len = self.delivered_by_ino.get(&ino).map_or(0, Vec::len);
-                if delivered_len < model.expected_lines.len() {
-                    model.completeness = StreamCompleteness::ExpiredRotateWait;
-                }
+                model.completeness = StreamCompleteness::ExpiredRotateWait;
             }
         }
         Ok(delivered)
@@ -250,6 +259,8 @@ impl DstRunner {
         let model = self.models.get_mut(&ino).unwrap();
         if !model.pending_partial.is_empty() {
             self.fs.append_bytes(path, b"\n");
+            model.bytes_written += 1;
+            model.expected_end_offset = model.bytes_written;
             let completed = std::mem::take(&mut model.pending_partial);
             model.expected_lines.push(completed);
             model.total_newlines += 1;
@@ -264,8 +275,10 @@ impl DstRunner {
         } else {
             format!("_cont_{}", self.line_counter)
         };
-        self.fs
-            .append_bytes(path, format!("{payload}\n").as_bytes());
+        let bytes = format!("{payload}\n");
+        self.fs.append_bytes(path, bytes.as_bytes());
+        model.bytes_written += bytes.len() as u64;
+        model.expected_end_offset = model.bytes_written;
         let full_line = format!("{}{payload}", model.pending_partial);
         model.pending_partial.clear();
         model.expected_lines.push(full_line);
@@ -281,6 +294,7 @@ impl DstRunner {
         let ino = self.fs.create_file(&path);
         let mut expected = Vec::new();
         let mut compressed = Vec::new();
+        let mut total_plain_bytes = 0u64;
         for m in 0..members {
             let mut member_plain = String::new();
             // Write 2 lines per member so even `FirstLinesChecksum { lines: 2 }` fingerprints it.
@@ -291,6 +305,7 @@ impl DstRunner {
                 member_plain.push('\n');
                 expected.push(line);
             }
+            total_plain_bytes += member_plain.len() as u64;
             let mut out = Vec::new();
             GzipEncoder::new(member_plain.as_bytes())
                 .read_to_end(&mut out)
@@ -305,6 +320,9 @@ impl DstRunner {
                 total_newlines: expected.len(),
                 expected_lines: expected,
                 pending_partial: String::new(),
+                bytes_written: total_plain_bytes,
+                expected_end_offset: total_plain_bytes,
+                max_end_offset: 0,
                 completeness: StreamCompleteness::Complete,
                 allow_replay: false,
             },
@@ -457,6 +475,8 @@ impl DstRunner {
             // fingerprint is already mapped to `ino`, and not mid-partial-line.
             if !model.expected_lines.is_empty() && model.pending_partial.is_empty() {
                 self.fs.append_bytes(&path, b"\n");
+                model.bytes_written += 1;
+                model.expected_end_offset = model.bytes_written;
                 model.expected_lines.push(String::new());
                 model.total_newlines += 1;
             }
@@ -488,6 +508,7 @@ impl DstRunner {
                 self.line_counter += 1;
             }
             self.fs.append_bytes(&path, chunk.as_bytes());
+            model.bytes_written += chunk.len() as u64;
             model.pending_partial.push_str(&chunk);
         }
     }
@@ -503,6 +524,7 @@ impl DstRunner {
                 oversized.resize(oversized.len() + pad_len, b'X');
                 oversized.push(b'\n');
                 self.fs.append_bytes(&path, &oversized);
+                model.bytes_written += oversized.len() as u64;
                 model.total_newlines += 1;
             }
         }
