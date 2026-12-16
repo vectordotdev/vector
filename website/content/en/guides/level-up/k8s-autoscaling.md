@@ -24,15 +24,18 @@ are useful when diagnosing slow scale-up or an unexpected steady-state replica
 count.
 {{< /info >}}
 
-If a Vector pod can't keep up with incoming traffic, adding replicas can help,
-but only if those replicas receive a share of the traffic. We'll measure a
-CPU-bound pipeline, distribute HTTP requests across pods, and use the Kubernetes
-[Horizontal Pod Autoscaler (HPA)](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
-to adjust the replica count.
+A single Vector pod might keep up with your logs on a normal day. Then traffic
+picks up, the pod hits its CPU limit, and HTTP requests start to stall. How many
+replicas do you need, and how do you make sure they get a share of the traffic?
 
-In this experiment, we'll see how one and three pods are not enough to handle the load, and how
-eight is way too much. We'll then set up the HPA so that pods are scaled automatically, without
-wasting too many resources.
+To answer both questions, we'll measure a CPU-bound pipeline, distribute HTTP
+requests across pods, and use the Kubernetes
+[Horizontal Pod Autoscaler (HPA)](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
+to adjust the replica count. In this experiment, we'll see how one and three
+pods are not enough to handle the load, and how eight is way too much, then set
+up the HPA so pods scale automatically without wasting resources. With the HPA
+enabled, five autoscaled pods matched the ingestion rate of eight fixed pods and
+took about three minutes to stabilize.
 
 ## Background
 
