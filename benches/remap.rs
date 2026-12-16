@@ -4,7 +4,10 @@ use chrono::{DateTime, Utc};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use vector::{
     config::{DataType, TransformContext, TransformOutput},
-    event::{Event, LogEvent, Value},
+    event::{
+        Event, LogEvent, Metric, Value,
+        metric::{Bucket, MetricKind, MetricTags, MetricValue},
+    },
     transforms::{
         ErasedSyncTransform, StatefulTransform, TransformOutputsBuf,
         remap::{AstRunner, Remap, RemapConfig},
@@ -17,7 +20,7 @@ criterion_group!(
     // encapsulates CI noise we saw in
     // https://github.com/vectordotdev/vector/issues/5394
     config = Criterion::default().noise_threshold(0.02);
-    targets = benchmark_remap, benchmark_remap_huge
+    targets = benchmark_remap, benchmark_remap_huge, benchmark_remap_metrics
 );
 criterion_main!(benches);
 
@@ -254,6 +257,74 @@ fn benchmark_remap_huge(c: &mut Criterion) {
                 |(arrays, mut output)| {
                     shared.transform_batch(arrays, &mut output);
                     std::hint::black_box(output);
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
+// Small edits to large metrics, which are checked when the program ends.
+fn benchmark_remap_metrics(c: &mut Criterion) {
+    let tags = (0..100)
+        .map(|index| (format!("tag_{index}"), "value".to_owned()))
+        .collect::<MetricTags>();
+    let tagged = Event::Metric(
+        Metric::new(
+            "requests",
+            MetricKind::Incremental,
+            MetricValue::Counter { value: 1.0 },
+        )
+        .with_tags(Some(tags)),
+    );
+    let histogram = Event::Metric(Metric::new(
+        "latency",
+        MetricKind::Absolute,
+        MetricValue::AggregatedHistogram {
+            buckets: (0..1000)
+                .map(|index| Bucket {
+                    upper_limit: f64::from(index),
+                    count: 1,
+                })
+                .collect(),
+            count: 1000,
+            sum: Some(500.0),
+        },
+    ));
+
+    let mut group = c.benchmark_group("remap/metrics");
+    for (name, source, event) in [
+        ("set_tag", r#".tags.env = "prod""#, tagged),
+        (
+            "set_histogram_count",
+            ".aggregated_histogram.count = 2000",
+            histogram,
+        ),
+    ] {
+        let (tform, _) = Remap::new_ast(
+            &RemapConfig {
+                source: Some(source.to_owned()),
+                drop_on_error: true,
+                drop_on_abort: true,
+                ..Default::default()
+            },
+            &TransformContext::default(),
+        )
+        .unwrap();
+        let mut state = tform.new_state();
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || event.clone(),
+                |event| {
+                    let mut outputs = TransformOutputsBuf::new_with_capacity(
+                        vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
+                        1,
+                    );
+                    tform.transform(&mut state, event, &mut outputs);
+                    let result = outputs.take_primary();
+                    debug_assert_eq!(result.len(), 1, "the edit should apply");
+                    result
                 },
                 BatchSize::SmallInput,
             );

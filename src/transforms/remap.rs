@@ -605,9 +605,9 @@ where
         // `reroute_dropped`, however, we still need to do the clone to ensure that we can forward
         // the event to the `dropped` output.
         //
-        // A rejected metric edit can make a program that the compiler marked infallible fail at
-        // runtime. Check both path lists because `del()` paths are tracked as queries, and skip
-        // `%` paths because metadata edits are never rejected.
+        // Metric edits are checked when the program ends, so a program that the compiler marked
+        // infallible can still fail on a metric. Check both path lists because `del()` paths are
+        // tracked as queries, and skip `%` paths because metadata edits aren't checked.
         let info = self.program.info();
         let forward_on_error = !self.drop_on_error || self.reroute_dropped;
         let forward_on_abort = !self.drop_on_abort || self.reroute_dropped;
@@ -630,16 +630,19 @@ where
             .map_or(LogNamespace::Legacy, LogEvent::namespace);
 
         let mut target = VrlTarget::new(event, self.program.info(), self.metric_tag_values.into());
-        let result = self.run_vrl(runner, &mut target);
+        // Edits that don't make a valid metric fail the program like any other runtime error.
+        let result = self.run_vrl(runner, &mut target).and_then(|_| {
+            target
+                .into_events(log_namespace)
+                .map_err(|error| Terminate::Error(error.into()))
+        });
 
         match result {
-            Ok(_) => match target.into_events(log_namespace) {
-                TargetEvents::One(event) => push_default(event, output),
-                TargetEvents::Logs(events) => events.for_each(|event| push_default(event, output)),
-                TargetEvents::Traces(events) => {
-                    events.for_each(|event| push_default(event, output));
-                }
-            },
+            Ok(TargetEvents::One(event)) => push_default(event, output),
+            Ok(TargetEvents::Logs(events)) => events.for_each(|event| push_default(event, output)),
+            Ok(TargetEvents::Traces(events)) => {
+                events.for_each(|event| push_default(event, output));
+            }
             Err(Terminate::Interrupted) => {
                 emit(RemapMappingError {
                     error: ExpressionError::Interrupted.to_string(),
@@ -1494,13 +1497,13 @@ mod tests {
 
     #[test]
     fn check_remap_metric_value_write() {
-        // An integer is stored as a float. `assert_eq!` tells `100` apart from `100.0`, unlike
-        // `==`, so it fails if the next read sees the assigned integer instead of the stored value.
+        // The program reads back the integer that it wrote, and the metric stores a float when the
+        // program ends. `assert_eq!` tells `100` apart from `100.0`, unlike `==`.
         let tform = remap(RemapConfig {
             source: Some(
                 indoc! {r"
                     .gauge.value = 100
-                    assert_eq!(.gauge.value, 100.0)
+                    assert_eq!(.gauge.value, 100)
                 "}
                 .to_string(),
             ),
@@ -1518,12 +1521,12 @@ mod tests {
 
     #[test]
     fn check_remap_metric_value_samples_write() {
-        // Use `assert_eq!` to distinguish integers from floats.
+        // The program reads back what it wrote, and the metric stores floats when the program ends.
         let tform = remap(RemapConfig {
             source: Some(
                 indoc! {r#"
                     .distribution.samples = [{"value": 2, "rate": 1}, {"value": 4.5, "rate": 3}]
-                    assert_eq!(.distribution.samples, [{"value": 2.0, "rate": 1}, {"value": 4.5, "rate": 3}])
+                    assert_eq!(.distribution.samples, [{"value": 2, "rate": 1}, {"value": 4.5, "rate": 3}])
                 "#}
                 .to_string(),
             ),
@@ -1672,34 +1675,39 @@ mod tests {
             (
                 "requests_count",
                 MetricValue::Gauge { value: 4.5 },
-                MetricValue::Counter { value: 4.5 },
+                Some(MetricValue::Counter { value: 4.5 }),
             ),
             (
                 "queue_depth",
                 MetricValue::Gauge { value: 4.5 },
-                MetricValue::Gauge { value: 4.5 },
+                Some(MetricValue::Gauge { value: 4.5 }),
             ),
-            // Unsupported conversions are ignored rather than failing the program, so the metric
-            // passes through unchanged instead of being dropped.
-            ("latency_count", distribution.clone(), distribution),
+            // A distribution can't be read as a counter, so the program fails, and the metric is
+            // dropped.
+            ("latency_count", distribution, None),
         ];
 
         for (name, value, expected) in cases {
             let metric = Event::Metric(Metric::new(name, MetricKind::Absolute, value));
-            let result = transform_one(&tform, &mut tform_state, metric).unwrap();
-            let metric = result.as_metric();
-            assert_eq!(metric.value(), &expected, "{name}");
-            assert_eq!(metric.kind(), MetricKind::Absolute, "{name}");
+            let result = transform_one(&tform, &mut tform_state, metric).map(Event::into_metric);
+            assert_eq!(
+                result.as_ref().map(Metric::value),
+                expected.as_ref(),
+                "{name}"
+            );
+            if let Some(metric) = result {
+                assert_eq!(metric.kind(), MetricKind::Absolute, "{name}");
+            }
         }
     }
 
-    /// The metric rejects the string assigned to `.gauge.value`, so `upcase` fails although the
-    /// compiler considers the program infallible. The tag edits before it must not reach the output.
+    /// A gauge's value can't be a string, so the program fails when it ends, although the compiler
+    /// considers it infallible. The tag and metadata edits before it must not reach the output.
     const REJECTED_METRIC_WRITE: &str = r#"
         .tags.env = "prod"
         del(.tags.region)
+        %note = "x"
         .gauge.value = "abc"
-        .tags.shout = upcase(.gauge.value)
     "#;
 
     fn gauge_with_region() -> Event {
@@ -1751,7 +1759,10 @@ mod tests {
             .expect("the metric should keep its tags");
         assert_eq!(tags.get("region"), Some("us"));
         assert!(!tags.contains_key("env"));
-        assert!(!tags.contains_key("shout"));
+        assert_eq!(
+            dropped.metadata().value().get(&owned_value_path!("note")),
+            None
+        );
         assert_eq!(dropped.as_metric().value(), original.as_metric().value());
     }
 
@@ -2766,42 +2777,54 @@ mod tests {
             (true, false, 0, 0, 1.0, 1.0),
             (true, true, 0, 1, 0.0, 0.0),
         ];
-        for (drop_on_error, reroute_dropped, primary, dropped, errors, discarded) in cases {
-            controller.reset();
-            let transform = remap(RemapConfig {
-                source: Some("parse_json!(.message)".to_owned()),
-                drop_on_error,
-                reroute_dropped,
-                ..Default::default()
-            })
-            .unwrap();
-            let mut state = transform.new_state();
-
-            let output = collect_outputs(
-                &transform,
-                &mut state,
+        // A program that fails while it runs, and metric edits that fail when the program ends.
+        let gauge = Event::Metric(Metric::new(
+            "queue_depth",
+            MetricKind::Absolute,
+            MetricValue::Gauge { value: 42.0 },
+        ));
+        let programs = [
+            (
+                "parse_json!(.message)",
                 Event::from(LogEvent::from("not json")),
-            );
-            let case =
-                format!("drop_on_error: {drop_on_error}, reroute_dropped: {reroute_dropped}");
-            assert_eq!(output.primary.len(), primary, "{case}");
-            assert_eq!(
-                output.named.get(DROPPED).map_or(0, OutputBuffer::len),
-                dropped,
-                "{case}"
-            );
+            ),
+            (r#".tags.env = "prod"; .gauge.value = "abc""#, gauge),
+        ];
+        for (source, event) in programs {
+            for (drop_on_error, reroute_dropped, primary, dropped, errors, discarded) in cases {
+                controller.reset();
+                let transform = remap(RemapConfig {
+                    source: Some(source.to_owned()),
+                    drop_on_error,
+                    reroute_dropped,
+                    ..Default::default()
+                })
+                .unwrap();
+                let mut state = transform.new_state();
 
-            let metrics = controller.capture_metrics();
-            assert_eq!(
-                counter_total(&metrics, "component_errors_total"),
-                errors,
-                "{case}"
-            );
-            assert_eq!(
-                counter_total(&metrics, "component_discarded_events_total"),
-                discarded,
-                "{case}"
-            );
+                let output = collect_outputs(&transform, &mut state, event.clone());
+                let case = format!(
+                    "{source}, drop_on_error: {drop_on_error}, reroute_dropped: {reroute_dropped}"
+                );
+                assert_eq!(output.primary.len(), primary, "{case}");
+                assert_eq!(
+                    output.named.get(DROPPED).map_or(0, OutputBuffer::len),
+                    dropped,
+                    "{case}"
+                );
+
+                let metrics = controller.capture_metrics();
+                assert_eq!(
+                    counter_total(&metrics, "component_errors_total"),
+                    errors,
+                    "{case}"
+                );
+                assert_eq!(
+                    counter_total(&metrics, "component_discarded_events_total"),
+                    discarded,
+                    "{case}"
+                );
+            }
         }
     }
 }
