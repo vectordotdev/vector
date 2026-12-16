@@ -5,9 +5,16 @@ FROM docker.io/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b891
 
 # Fetch the pinned host protoc with Ubuntu 24.04 curl and use its maintained
 # CA store. The GNU toolchain stages keep their existing target sysroots.
+# Refresh the signed metadata again if a mirror changes its indexes mid-update.
 # hadolint ignore=DL3008
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl unzip && \
+RUN set -eu; \
+    for attempt in 1 2 3 4; do \
+      if apt-get update --error-on=any; then break; fi; \
+      if [ "$attempt" -eq 4 ]; then exit 1; fi; \
+      rm -rf /var/lib/apt/lists/*; \
+      sleep "$((attempt * 5))"; \
+    done; \
+    apt-get install -y --no-install-recommends ca-certificates curl unzip; \
     rm -rf /var/lib/apt/lists/*
 
 COPY scripts/environment/install-protoc.sh scripts/environment/download.sh /
