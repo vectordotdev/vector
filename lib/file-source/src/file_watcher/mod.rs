@@ -277,8 +277,8 @@ impl<FS: FileSystem> FileWatcher<FS> {
                 }
             };
 
-        let now = clock.now();
         let now_utc = clock.now_utc();
+        let now = clock.now();
         let ts = metadata
             .modified
             .and_then(|mtime| now_utc.signed_duration_since(mtime).to_std().ok())

@@ -7,7 +7,8 @@ use std::{
 use async_compression::tokio::bufread::GzipEncoder;
 use bytes::Bytes;
 use file_source_common::{
-    Checkpointer, FileFingerprint, FingerprintStrategy, Fingerprinter, ReadFrom,
+    Checkpointer, Clock, FileFingerprint, FingerprintStrategy, Fingerprinter, MonotonicInstant,
+    ReadFrom,
 };
 use proptest::prelude::*;
 use tokio::io::AsyncReadExt as _;
@@ -33,7 +34,8 @@ pub struct DstOutcome {
     /// Delivered lines per stream `ino`.
     pub delivered_by_ino: BTreeMap<u64, Vec<String>>,
     /// Streams that were unlinked/moved outside glob (or partially-checkpointed gzip)
-    /// across a `Restart`, where earlier draining can legitimately deliver more lines.
+    /// across a `Restart`, or expired `rotate_wait_secs`, where earlier draining can
+    /// legitimately deliver more lines.
     pub lost_across_restart_inos: HashSet<u64>,
     /// Streams that experienced an unpersisted restart or transient `EACCES` reopen.
     pub allow_replay_inos: HashSet<u64>,
@@ -42,6 +44,18 @@ pub struct DstOutcome {
     /// Cumulative filesystem operation counters.
     #[allow(dead_code)]
     pub fs_stats: FsStats,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum StreamCompleteness {
+    #[default]
+    Complete,
+    /// Unlinked or moved outside the watched glob before `FileServer` ever discovered it.
+    UnfindableBeforeDiscovery,
+    /// Unlinked or moved outside the watched glob before a `Restart`.
+    LostAcrossRestart,
+    /// Unfindable file exceeded `rotate_wait_secs` while still having unread lines.
+    ExpiredRotateWait,
 }
 
 #[derive(Default)]
@@ -53,12 +67,7 @@ struct StreamModel {
     /// Total newlines written (including oversized lines), used to determine
     /// whether `FirstLinesChecksum { lines }` threshold was reached.
     total_newlines: usize,
-    /// True if the file was unlinked or moved outside the watched glob before a
-    /// `Restart` (in which case a fresh process cannot re-open it).
-    lost_across_restart: bool,
-    /// True if the file was unlinked or moved outside the watched glob before
-    /// `FileServer` ever discovered it.
-    unfindable_before_discovery: bool,
+    completeness: StreamCompleteness,
     /// True if THIS specific stream experienced an unpersisted restart or
     /// transient `EACCES` reopen, allowing at-least-once redelivery for this
     /// stream without relaxing verification on unrelated streams.
@@ -91,8 +100,9 @@ pub struct DstRunner<
     active_slots: Vec<Option<SlotEntry>>,
     /// Rotated files that remain inside `/logs/*` and can still receive appends.
     rotated_in_glob: Vec<(PathBuf, u64)>,
-    /// Files moved outside `/logs/*` or unlinked (cannot be re-opened after `Restart`).
-    unfindable_inos: HashSet<u64>,
+    /// Files moved outside `/logs/*` or unlinked (cannot be re-opened after `Restart`),
+    /// mapped to the monotonic timestamp when they became unfindable.
+    unfindable_since: HashMap<u64, MonotonicInstant>,
     /// Paths currently marked unreadable (`EACCES`).
     unreadable_paths: HashSet<PathBuf>,
     models: BTreeMap<u64, StreamModel>,
@@ -104,15 +114,21 @@ pub struct DstRunner<
     epoch_offset_by_ino: HashMap<u64, u64>,
     /// Mapping from `FileFingerprint` -> `ino` learned from tagged lines or `DevInode`.
     fp_to_ino: HashMap<FileFingerprint, u64>,
-    /// Lines emitted by `FileServer` that have not yet been acknowledged into `CheckpointsView`.
-    pending_acks: Vec<(FileFingerprint, u64)>,
-    /// Stream `ino`s that have delivered/acked lines since the last clean `CheckpointFlush`.
+    /// Lines emitted by `FileServer` that have not yet been acknowledged into `CheckpointsView`:
+    /// `(ino, file_id, end_offset)`.
+    pending_acks: Vec<(u64, FileFingerprint, u64)>,
+    /// Stream `ino`s that have delivered/acked lines since their last durable `CheckpointFlush`.
     dirty_streams: HashSet<u64>,
     line_counter: u64,
     rot_counter: u64,
 }
 
 impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
+    #[cfg(test)]
+    pub fn fs(&self) -> &SimFileSystem {
+        &self.fs
+    }
+
     pub async fn new_with(
         config: DstConfig,
         delivery: EventDelivery,
@@ -150,7 +166,7 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
             make_event_source: Box::new(make_event_source),
             active_slots: vec![None; NUM_SLOTS],
             rotated_in_glob: Vec::new(),
-            unfindable_inos: HashSet::new(),
+            unfindable_since: HashMap::new(),
             unreadable_paths: HashSet::new(),
             models: BTreeMap::new(),
             delivered_by_ino: HashMap::new(),
@@ -181,11 +197,10 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
             .max_read_bytes
             .saturating_add(self.config.max_line_bytes);
         for line in batch {
-            self.pending_acks.push((line.file_id, line.end_offset));
-
             let text = String::from_utf8(line.text.to_vec())
                 .map_err(|e| TestCaseError::fail(format!("invalid utf8: {e}")))?;
             let ino = self.resolve_line_ino(&line, &text)?;
+            self.pending_acks.push((ino, line.file_id, line.end_offset));
             self.dirty_streams.insert(ino);
 
             let entry = bytes_per_file.entry(ino).or_insert(0);
@@ -210,6 +225,22 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
             }
             self.epoch_offset_by_ino.insert(ino, line.end_offset);
             self.delivered_by_ino.entry(ino).or_default().push(text);
+        }
+
+        // If any unfindable file has now exceeded `rotate_wait_secs` while still
+        // having unread lines, `FileServer::step` legitimately expired its watcher.
+        let now = self.clock.now();
+        let rotate_wait = Duration::from_secs(self.config.rotate_wait_secs);
+        for (&ino, &since) in &self.unfindable_since {
+            if now.saturating_duration_since(since) >= rotate_wait
+                && let Some(model) = self.models.get_mut(&ino)
+                && model.completeness == StreamCompleteness::Complete
+            {
+                let delivered_len = self.delivered_by_ino.get(&ino).map_or(0, Vec::len);
+                if delivered_len < model.expected_lines.len() {
+                    model.completeness = StreamCompleteness::ExpiredRotateWait;
+                }
+            }
         }
         Ok(delivered)
     }
@@ -238,7 +269,7 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
 
     fn ack_pending(&mut self) {
         let state = self.state.as_ref().expect("server running");
-        for (file_id, end_offset) in self.pending_acks.drain(..) {
+        for (_ino, file_id, end_offset) in self.pending_acks.drain(..) {
             state.checkpoints().update(file_id, end_offset);
         }
     }
@@ -321,8 +352,7 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
                 total_newlines: expected.len(),
                 expected_lines: expected,
                 pending_partial: String::new(),
-                lost_across_restart: false,
-                unfindable_before_discovery: false,
+                completeness: StreamCompleteness::Complete,
                 allow_replay: false,
             },
         );
@@ -356,12 +386,10 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
         };
         self.fs.rename_file(&entry.path, &rotated).unwrap();
         if outside_glob {
-            self.unfindable_inos.insert(entry.ino);
+            self.unfindable_since.insert(entry.ino, self.clock.now());
             if self.models[&entry.ino].total_newlines < self.min_fingerprint_lines() {
-                self.models
-                    .get_mut(&entry.ino)
-                    .unwrap()
-                    .unfindable_before_discovery = true;
+                self.models.get_mut(&entry.ino).unwrap().completeness =
+                    StreamCompleteness::UnfindableBeforeDiscovery;
             }
         } else {
             self.rotated_in_glob.push((rotated, entry.ino));
@@ -389,12 +417,10 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
             self.clock.advance(Duration::from_secs(1));
             self.drain_step().await?;
             // Old target lives under `/targets/...` (outside `/logs/*`).
-            self.unfindable_inos.insert(old.ino);
+            self.unfindable_since.insert(old.ino, self.clock.now());
             if self.models[&old.ino].total_newlines < self.min_fingerprint_lines() {
-                self.models
-                    .get_mut(&old.ino)
-                    .unwrap()
-                    .unfindable_before_discovery = true;
+                self.models.get_mut(&old.ino).unwrap().completeness =
+                    StreamCompleteness::UnfindableBeforeDiscovery;
             }
         }
         self.rot_counter += 1;
@@ -430,9 +456,11 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
 
         // Any file that is unlinked or moved outside `/logs/*` cannot be re-opened by
         // a brand-new FileServer process.
-        for &ino in &self.unfindable_inos {
-            if let Some(model) = self.models.get_mut(&ino) {
-                model.lost_across_restart = true;
+        for &ino in self.unfindable_since.keys() {
+            if let Some(model) = self.models.get_mut(&ino)
+                && model.completeness != StreamCompleteness::UnfindableBeforeDiscovery
+            {
+                model.completeness = StreamCompleteness::LostAcrossRestart;
             }
         }
 
@@ -467,7 +495,7 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
                 && recovered_inos.contains(&entry.ino)
                 && let Some(model) = self.models.get_mut(&entry.ino)
             {
-                model.lost_across_restart = true;
+                model.completeness = StreamCompleteness::LostAcrossRestart;
             }
         }
 
@@ -548,12 +576,10 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
             self.clock.advance(Duration::from_secs(1));
             self.drain_step().await?;
             self.fs.unlink_file(&entry.path).unwrap();
-            self.unfindable_inos.insert(entry.ino);
+            self.unfindable_since.insert(entry.ino, self.clock.now());
             if self.models[&entry.ino].total_newlines < self.min_fingerprint_lines() {
-                self.models
-                    .get_mut(&entry.ino)
-                    .unwrap()
-                    .unfindable_before_discovery = true;
+                self.models.get_mut(&entry.ino).unwrap().completeness =
+                    StreamCompleteness::UnfindableBeforeDiscovery;
             }
         }
         Ok(())
@@ -651,9 +677,11 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
                         .write_checkpoints()
                         .await
                         .map_err(|e| TestCaseError::fail(format!("write_checkpoints: {e}")))?;
-                    if self.pending_acks.is_empty() {
-                        self.dirty_streams.clear();
-                    }
+                    // Clear replay eligibility per file: any stream with no remaining
+                    // unacknowledged lines now has its latest offset persisted on disk.
+                    let unacked_inos: HashSet<u64> =
+                        self.pending_acks.iter().map(|(ino, _, _)| *ino).collect();
+                    self.dirty_streams.retain(|ino| unacked_inos.contains(ino));
                 }
             }
             SimAction::Restart => self.restart_server(step_idx).await?,
@@ -744,7 +772,7 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
                 .delivered_by_ino
                 .get(&ino)
                 .map_or(&[][..], Vec::as_slice);
-            verify_stream_delivery(ino, model, got, min_lines)?;
+            verify_stream(ino, model, got, min_lines)?;
         }
 
         self.state = None;
@@ -757,7 +785,12 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
         let lost_across_restart_inos: HashSet<u64> = self
             .models
             .iter()
-            .filter(|(_, m)| m.lost_across_restart)
+            .filter(|(_, m)| {
+                matches!(
+                    m.completeness,
+                    StreamCompleteness::LostAcrossRestart | StreamCompleteness::ExpiredRotateWait
+                )
+            })
             .map(|(&ino, _)| ino)
             .collect();
         let allow_replay_inos: HashSet<u64> = self
@@ -779,53 +812,112 @@ impl<S: ReadScheduler, Ev: FsEventSource> DstRunner<S, Ev> {
     }
 }
 
-fn verify_stream_delivery(
+fn verify_stream(
     ino: u64,
     model: &StreamModel,
     got: &[String],
     min_lines: usize,
 ) -> Result<(), TestCaseError> {
-    if model.total_newlines < min_lines || model.unfindable_before_discovery {
+    if model.total_newlines < min_lines
+        || model.completeness == StreamCompleteness::UnfindableBeforeDiscovery
+    {
         return Ok(());
     }
-    if model.lost_across_restart {
-        for line in got {
-            prop_assert!(
-                model.expected_lines.contains(line),
-                "ino={}: unexpected line {:?} not in expected {:?}",
-                ino,
-                line,
-                model.expected_lines
-            );
+
+    match model.completeness {
+        StreamCompleteness::UnfindableBeforeDiscovery => Ok(()),
+        StreamCompleteness::LostAcrossRestart => {
+            for line in got {
+                prop_assert!(
+                    model.expected_lines.contains(line),
+                    "ino={}: unexpected line {:?} not in expected {:?}",
+                    ino,
+                    line,
+                    model.expected_lines
+                );
+            }
+            Ok(())
         }
-        return Ok(());
-    }
-    if model.allow_replay {
-        let mut first_seen_order = Vec::new();
-        let mut seen = HashSet::new();
-        let mut empty_delivered = 0usize;
-        for line in got {
-            prop_assert!(
-                model.expected_lines.contains(line),
-                "ino={}: unexpected line {:?}",
-                ino,
-                line
-            );
-            if line.is_empty() {
-                empty_delivered += 1;
-            } else if seen.insert(line.clone()) {
-                first_seen_order.push(line.clone());
+        StreamCompleteness::ExpiredRotateWait => {
+            if model.allow_replay {
+                verify_at_least_once(ino, model, got, true)
+            } else {
+                prop_assert!(
+                    got.len() <= model.expected_lines.len(),
+                    "ino={}: delivered {} lines > expected {}",
+                    ino,
+                    got.len(),
+                    model.expected_lines.len()
+                );
+                prop_assert_eq!(
+                    got,
+                    &model.expected_lines[..got.len()],
+                    "ino={}: expired rotated file prefix diverged from ground truth",
+                    ino
+                );
+                Ok(())
             }
         }
-        let expected_non_empty: Vec<String> = model
-            .expected_lines
-            .iter()
-            .filter(|l| !l.is_empty())
-            .cloned()
-            .collect();
+        StreamCompleteness::Complete => {
+            if model.allow_replay {
+                verify_at_least_once(ino, model, got, false)
+            } else {
+                prop_assert_eq!(
+                    got,
+                    model.expected_lines.as_slice(),
+                    "ino={}: delivered lines diverged from ground truth",
+                    ino
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+fn verify_at_least_once(
+    ino: u64,
+    model: &StreamModel,
+    got: &[String],
+    prefix_only: bool,
+) -> Result<(), TestCaseError> {
+    let mut first_seen = Vec::new();
+    let mut seen = HashSet::new();
+    let mut empty_delivered = 0usize;
+    for line in got {
+        prop_assert!(
+            model.expected_lines.contains(line),
+            "ino={}: unexpected line {:?}",
+            ino,
+            line
+        );
+        if line.is_empty() {
+            empty_delivered += 1;
+        } else if seen.insert(line.clone()) {
+            first_seen.push(line.clone());
+        }
+    }
+    let expected_non_empty: Vec<String> = model
+        .expected_lines
+        .iter()
+        .filter(|l| !l.is_empty())
+        .cloned()
+        .collect();
+    if prefix_only {
+        prop_assert!(
+            first_seen.len() <= expected_non_empty.len(),
+            "ino={}: delivered more unique lines than expected",
+            ino
+        );
+        prop_assert_eq!(
+            first_seen.as_slice(),
+            &expected_non_empty[..first_seen.len()],
+            "ino={}: expired rotated file prefix order violated",
+            ino
+        );
+    } else {
         let expected_empty = model.expected_lines.len() - expected_non_empty.len();
         prop_assert_eq!(
-            first_seen_order,
+            first_seen,
             expected_non_empty,
             "ino={}: at-least-once order/completeness violated",
             ino
@@ -836,13 +928,6 @@ fn verify_stream_delivery(
             ino,
             empty_delivered,
             expected_empty
-        );
-    } else {
-        prop_assert_eq!(
-            got,
-            model.expected_lines.as_slice(),
-            "ino={}: delivered lines diverged from ground truth",
-            ino
         );
     }
     Ok(())
