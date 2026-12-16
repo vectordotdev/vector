@@ -1,6 +1,7 @@
 #![allow(missing_docs)]
 use std::path::{Path, PathBuf};
 
+pub use rdkafka::client::OAuthToken;
 use rdkafka::{ClientConfig, ClientContext, Statistics, consumer::ConsumerContext};
 use snafu::Snafu;
 use tracing::Span;
@@ -163,6 +164,34 @@ impl KafkaAuthConfig {
 fn pathbuf_to_string(path: &Path) -> crate::Result<&str> {
     path.to_str()
         .ok_or_else(|| KafkaError::InvalidPath { path: path.into() }.into())
+}
+
+/// Supplies SASL/OAUTHBEARER tokens to a Kafka client.
+///
+/// librdkafka asks for a token when the client starts and before the token expires, in the
+/// configurations that `KafkaSourceConfig::build_with_oauth_token_provider` lists. The client sends
+/// the token to the brokers of its configuration: the bootstrap servers and the brokers that they
+/// advertise. The token is not protected in transit with `sasl_plaintext`, or when TLS certificate
+/// or host name verification is off (`tls.verify_certificate` or `tls.verify_hostname` set to
+/// `false`, or the matching options in `librdkafka_options`). Use a provider only with a
+/// configuration that you trust.
+///
+/// `token` runs on the thread that polls the client, so it must not block: return a cached token,
+/// for example. In the `kafka` source this thread is inside a Tokio `block_on`, so calling
+/// `block_on` there panics. The source turns these cases into errors that do not contain the token:
+/// a panic; a token with a character other than visible ASCII, space, tab, CR and LF; and an expiry
+/// time that overflows when librdkafka converts it to microseconds. The panic hook still prints the
+/// panic message, so keep the token out of it. librdkafka also logs `OAuthToken::principal_name`.
+pub trait OAuthTokenProvider: Send + Sync {
+    /// Returns a token. `oauthbearer_config` is the client's `sasl.oauthbearer.config` option, from
+    /// the same configuration as the brokers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no token is available. librdkafka logs the message, which must not
+    /// contain the token, and asks again about 10 seconds later. The source replaces an empty
+    /// message with a fixed one, because librdkafka never asks again after an empty message.
+    fn token(&self, oauthbearer_config: Option<&str>) -> Result<OAuthToken, vector_lib::Error>;
 }
 
 pub(crate) struct KafkaStatisticsContext {
