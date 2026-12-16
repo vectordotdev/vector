@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     hash::{BuildHasher, Hash, Hasher, RandomState},
+    iter,
     num::NonZeroUsize,
     pin::Pin,
     time::{Duration, Instant},
@@ -406,17 +407,18 @@ impl TaskTransform<Event> for ShardedReduce {
         // All shards send into one shared output channel, with room for one batch per shard to
         // absorb bursts.
         let (output_tx, output_rx) = mpsc::channel(self.shards.get());
-        let shards_senders = (0..self.shards.get())
-            .map(|_| {
-                let (tx, rx) = mpsc::channel::<Vec<Event>>(SHARD_QUEUE_BATCHES);
-                tasks.spawn_timed(run_shard(
-                    Box::new(self.reduce.clone()),
-                    rx,
-                    output_tx.clone(),
-                ));
-                tx
-            })
-            .collect();
+
+        let shards_sender = iter::repeat_with(|| {
+            let (shard_tx, shard_rx) = mpsc::channel::<Vec<Event>>(SHARD_QUEUE_BATCHES);
+            tasks.spawn_timed(run_shard(
+                Box::new(self.reduce.clone()),
+                shard_rx,
+                output_tx.clone(),
+            ));
+            shard_tx
+        })
+        .take(self.shards.get())
+        .collect();
 
         drop(output_tx);
 
