@@ -15,7 +15,9 @@ use vector_lib::{
     internal_event::{
         ByteSize, BytesReceived, CountByteSize, InternalEventHandle as _, Protocol, Registered,
     },
+    json_size::JsonSize,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
+    source_sender::chunk_size_events,
 };
 use vrl::value::Kind;
 
@@ -259,59 +261,87 @@ struct InputHandler {
 }
 
 impl InputHandler {
-    /// Decodes and emits each entry in order; stops if downstream has closed.
+    /// Decodes and emits each entry in order; stops if downstream has closed. The whole reply has
+    /// already been received, so its bytes and decoded events are counted before forwarding, and
+    /// any unsent events are counted as dropped if downstream closes mid-batch.
     async fn handle_lines(&mut self, lines: Vec<String>) -> Result<(), ()> {
-        for line in lines {
-            self.handle_line(line).await?;
+        if lines.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let byte_size = lines.iter().map(String::len).sum();
+        self.bytes_received.emit(ByteSize(byte_size));
+        self.forward_lines(lines).await
     }
 
     async fn handle_line(&mut self, line: String) -> Result<(), ()> {
-        let now = Utc::now();
-
         self.bytes_received.emit(ByteSize(line.len()));
+        self.forward_lines(std::iter::once(line)).await
+    }
 
-        let mut stream = DecoderFramedRead::new(line.as_ref(), self.decoder.clone());
-        while let Some(next) = stream.next().await {
-            match next {
-                Ok((events, _byte_size)) => {
-                    let count = events.len();
-                    let byte_size = events.estimated_json_encoded_size_of();
-                    self.events_received.emit(CountByteSize(count, byte_size));
+    async fn forward_lines(&mut self, lines: impl IntoIterator<Item = String>) -> Result<(), ()> {
+        let now = Utc::now();
+        let lines = lines.into_iter();
+        let mut decoded = Vec::with_capacity(lines.size_hint().0);
+        let mut byte_size = JsonSize::zero();
 
-                    let events = events.into_iter().map(|mut event| {
-                        if let Event::Log(ref mut log) = event {
-                            self.log_namespace.insert_standard_vector_source_metadata(
-                                log,
-                                RedisSourceConfig::NAME,
-                                now,
-                            );
+        for line in lines {
+            let mut stream = DecoderFramedRead::new(line.as_ref(), self.decoder.clone());
+            while let Some(next) = stream.next().await {
+                match next {
+                    Ok((events, _byte_size)) => {
+                        byte_size += events.estimated_json_encoded_size_of();
+                        decoded.extend(events.into_iter().map(|mut event| {
+                            if let Event::Log(log) = &mut event {
+                                self.log_namespace.insert_standard_vector_source_metadata(
+                                    log,
+                                    RedisSourceConfig::NAME,
+                                    now,
+                                );
 
-                            self.log_namespace.insert_source_metadata(
-                                RedisSourceConfig::NAME,
-                                log,
-                                self.redis_key.as_ref().map(LegacyKey::InsertIfEmpty),
-                                path!(KEY),
-                                self.key.as_str(),
-                            );
+                                self.log_namespace.insert_source_metadata(
+                                    RedisSourceConfig::NAME,
+                                    log,
+                                    self.redis_key.as_ref().map(LegacyKey::InsertIfEmpty),
+                                    path!(KEY),
+                                    self.key.as_str(),
+                                );
+                            }
+
+                            event
+                        }));
+                    }
+                    Err(error) => {
+                        // Error is logged by `vector_lib::codecs::Decoder`, no further
+                        // handling is needed here.
+                        if !error.can_continue() {
+                            break;
                         }
-
-                        event
-                    });
-
-                    if (self.cx.out.send_batch(events).await).is_err() {
-                        emit(StreamClosedError { count });
-                        return Err(());
                     }
                 }
-                Err(error) => {
-                    // Error is logged by `vector_lib::codecs::Decoder`, no further
-                    // handling is needed here.
-                    if !error.can_continue() {
-                        break;
-                    }
-                }
+            }
+        }
+
+        if decoded.is_empty() {
+            return Ok(());
+        }
+
+        self.events_received
+            .emit(CountByteSize(decoded.len(), byte_size));
+
+        let chunk_size = chunk_size_events();
+        let mut iter = decoded.into_iter();
+        while iter.len() > 0 {
+            let remaining = iter.len();
+            let chunk_len = remaining.min(chunk_size);
+            if self
+                .cx
+                .out
+                .send_batch(iter.by_ref().take(chunk_len))
+                .await
+                .is_err()
+            {
+                emit(StreamClosedError { count: remaining });
+                return Err(());
             }
         }
         Ok(())
@@ -320,6 +350,8 @@ impl InputHandler {
 
 #[cfg(test)]
 mod test {
+    use vector_lib::event::EventContainer;
+
     use super::*;
 
     #[test]
@@ -352,6 +384,85 @@ mod test {
     #[test]
     fn list_option_default_has_batch_size_one() {
         assert_eq!(ListOption::default().batch_size.get(), 1);
+    }
+
+    fn test_input_handler(tx: crate::SourceSender) -> InputHandler {
+        let log_namespace = LogNamespace::Legacy;
+        let decoder = DecodingConfig::new(
+            default_framing_message_based(),
+            default_decoding(),
+            log_namespace,
+        )
+        .build()
+        .unwrap();
+        InputHandler {
+            client: redis::Client::open("redis://127.0.0.1:6379/0").unwrap(),
+            bytes_received: register(BytesReceived::from(Protocol::from("tcp"))),
+            events_received: register(EventsReceived),
+            key: "test-key".to_owned(),
+            redis_key: None,
+            decoder,
+            log_namespace,
+            cx: SourceContext::new_test(tx, None),
+        }
+    }
+
+    fn discarded_events_total() -> f64 {
+        vector_lib::metrics::Controller::get()
+            .expect("metrics controller must be initialized")
+            .capture_metrics()
+            .into_iter()
+            .filter(|m| m.name() == "component_discarded_events_total")
+            .map(|m| match m.value() {
+                crate::event::metric::MetricValue::Counter { value } => *value,
+                other => panic!("unexpected metric value: {other:?}"),
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn handle_lines_reports_all_dropped_events_when_downstream_is_closed() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+
+        let (tx, rx) = crate::SourceSender::new_test();
+        drop(rx);
+        let mut handler = test_input_handler(tx);
+
+        let lines = vec![
+            "1".to_owned(),
+            "2".to_owned(),
+            "3".to_owned(),
+            "4".to_owned(),
+        ];
+        assert!(handler.handle_lines(lines).await.is_err());
+        assert_eq!(discarded_events_total(), 4.0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn handle_lines_reports_only_unsent_events_when_downstream_closes_mid_batch() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+
+        let chunk_size = chunk_size_events();
+        let (tx, mut rx) = crate::SourceSender::new_test_sender_with_options(chunk_size, None);
+        let mut handler = test_input_handler(tx);
+
+        let lines: Vec<String> = (0..(chunk_size + 3)).map(|i| i.to_string()).collect();
+        let mut handle_fut = Box::pin(handler.handle_lines(lines));
+
+        let first_chunk = tokio::select! {
+            biased;
+            res = &mut handle_fut => panic!("handle_lines finished before second chunk blocked: {res:?}"),
+            item = rx.next() => item.expect("expected first chunk"),
+        };
+        assert_eq!(first_chunk.events.len(), chunk_size);
+        drop(rx);
+
+        assert!(handle_fut.await.is_err());
+        assert_eq!(discarded_events_total(), 3.0);
     }
 }
 
