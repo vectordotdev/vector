@@ -170,14 +170,18 @@ fn pathbuf_to_string(path: &Path) -> crate::Result<&str> {
 ///
 /// librdkafka asks for a token when the client starts and before the token expires, in the
 /// configurations that `KafkaSourceConfig::build_with_oauth_token_provider` lists. The client sends
-/// the token to the brokers of its configuration, without encryption with `sasl_plaintext`, so use
-/// a provider only with a configuration that you trust.
+/// the token to the brokers of its configuration: the bootstrap servers and the brokers that they
+/// advertise. The token is not protected in transit with `sasl_plaintext`, or when TLS certificate
+/// or host name verification is off (`tls.verify_certificate` or `tls.verify_hostname` set to
+/// `false`, or the matching options in `librdkafka_options`). Use a provider only with a
+/// configuration that you trust.
 ///
 /// `token` runs on the thread that polls the client, so it must not block: return a cached token,
 /// for example. In the `kafka` source this thread is inside a Tokio `block_on`, so calling
 /// `block_on` there panics. `token` must not panic: the source does not catch the panic, and then
-/// gets no more tokens and logs no error. Return only valid bearer tokens, because librdkafka logs
-/// a token that it rejects. librdkafka also logs `OAuthToken::principal_name`.
+/// gets no more tokens and logs no error. Return a token that has only visible ASCII characters,
+/// space, tab, CR and LF: librdkafka copies a token with another character into an error message,
+/// which the source logs at the error level. librdkafka also logs `OAuthToken::principal_name`.
 pub trait OAuthTokenProvider: Send + Sync {
     /// Returns a token. `oauthbearer_config` is the client's `sasl.oauthbearer.config` option, from
     /// the same configuration as the brokers.
@@ -185,7 +189,8 @@ pub trait OAuthTokenProvider: Send + Sync {
     /// # Errors
     ///
     /// Returns an error when no token is available. librdkafka logs the message, which must not
-    /// contain the token, and asks again about 10 seconds later, but not after an empty message.
+    /// contain the token, and asks again about 10 seconds later. Do not return an empty message:
+    /// librdkafka then never asks again, so the source gets no new token and no error tells why.
     fn token(&self, oauthbearer_config: Option<&str>) -> Result<OAuthToken, vector_lib::Error>;
 }
 

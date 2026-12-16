@@ -340,6 +340,11 @@ impl KafkaSourceConfig {
     /// # Errors
     ///
     /// Returns an error if the configuration is not valid or the consumer cannot be created.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it is not called inside a Tokio runtime, because creating the consumer spawns a
+    /// task.
     pub fn build_with_oauth_token_provider(
         &self,
         cx: SourceContext,
