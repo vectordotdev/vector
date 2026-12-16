@@ -13388,6 +13388,7 @@ dependencies = [
  "headers",
  "heim",
  "hex",
+ "hickory-resolver",
  "hostname 0.4.2",
  "http",
  "http-body",
