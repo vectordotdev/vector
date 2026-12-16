@@ -60,23 +60,24 @@ components: sources: prometheus_remote_write: {
 			title: "Native histogram pass-through"
 			body: """
 				The source accepts Remote Write v1 native histograms with exponential schemas
-				from -4 through 8 and integer or floating-point bucket counts. Requests
-				containing unsupported schemas are rejected.
+				-4 through 8, and with integer or floating-point bucket counts. If a request
+				contains an unsupported schema, the source rejects the entire request with
+				HTTP 400 Bad Request. No samples or histograms from that request are forwarded.
 
 				To forward native histograms, connect this source to a `prometheus_remote_write`
-				sink with `batch.aggregate: false` to preserve every timestamp.
+				sink and set the sink's `batch.aggregate` option to `false` to preserve every timestamp.
 				"""
 		}
 		metric_types: {
 			title: "Metric type interpretation"
 			body: """
-				Remote Write v1 carries optional metric-family metadata. When available,
-				Vector uses it to reconstruct classic histograms and other metric types.
-				Native histogram payloads identify their representation independently
-				of metadata and are emitted as absolute native histogram metrics.
+				Remote Write v1 carries optional metric-family metadata. When metadata is present,
+				Vector uses it to reconstruct classic histograms, summaries, counters, and gauges.
+				Vector emits native histograms as absolute `native_histogram` metrics, whether or
+				not metadata is present.
 
-				Without metadata, float samples named with a suffix of `_total` are
-				emitted as counters. Other float samples are emitted as gauges.
+				When metadata isn't present, Vector emits float samples whose names end in `_total`
+				as counters, and all other float samples as gauges.
 				"""
 		}
 

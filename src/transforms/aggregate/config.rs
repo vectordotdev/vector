@@ -184,7 +184,11 @@ pub enum MetricType {
     /// A `sketch` metric.
     Sketch,
 
-    /// A `native_histogram` metric. Native histogram merging is not supported.
+    /// A `native_histogram` metric.
+    ///
+    /// Native histograms from Remote Write are absolute metrics. The default `auto` mode and
+    /// `latest` mode keep the latest sample per series in each interval; `sum` passes them through
+    /// unchanged. Native histogram merging is not supported.
     NativeHistogram,
 }
 

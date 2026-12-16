@@ -183,13 +183,13 @@ impl<E: std::fmt::Display> InternalEvent for SinkRequestBuildError<E> {
 }
 
 #[derive(Debug, NamedInternalEvent)]
-pub struct NativeHistogramUnsupported;
+pub struct NativeHistogramUnsupportedError;
 
-impl InternalEvent for NativeHistogramUnsupported {
+impl InternalEvent for NativeHistogramUnsupportedError {
     fn emit(self) {
         let reason = "Native histograms are not supported by this sink.";
         error!(
-            message = reason,
+            message = "Native histograms are not supported by this sink.",
             error_type = error_type::ENCODER_FAILED,
             stage = error_stage::PROCESSING
         );

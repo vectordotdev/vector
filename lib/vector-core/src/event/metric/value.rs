@@ -84,9 +84,9 @@ pub enum MetricValue {
     /// every single sample in memory. They are also, typically, able to be merged with other sketches of the same type
     /// such that client-side _and_ server-side aggregation can be accomplished without loss of accuracy in the queries.
     Sketch { sketch: MetricSketch },
-    /// A Prometheus native histogram, preserving its sparse exponential bucket representation.
+    /// A Prometheus native histogram that preserves its sparse exponential bucket representation.
     ///
-    /// See <https://prometheus.io/docs/specs/native_histograms/>.
+    /// For more information, see the [Prometheus native histograms specification](https://prometheus.io/docs/specs/native_histograms/).
     NativeHistogram(Box<NativeHistogram>),
 }
 
@@ -897,7 +897,7 @@ impl PartialEq for NativeHistogramCount {
 #[configurable_component]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeHistogramSpan {
-    /// Gap in bucket indices from the previous span (or from zero for the first span).
+    /// Gap in bucket indices from the end of the previous span. For the first span, the offset is from index zero.
     pub offset: i32,
 
     /// Number of consecutive buckets in this span.
@@ -917,8 +917,8 @@ impl ByteSizeOf for NativeHistogramSpan {
 pub enum NativeHistogramBuckets {
     /// Delta-encoded integer bucket counts.
     ///
-    /// The first value is the absolute count of the first bucket; subsequent values are the delta from the previous
-    /// bucket's count.
+    /// The first value is the absolute count of the first bucket. Each subsequent value is the difference from the
+    /// previous bucket's count.
     IntegerDeltas(Vec<i64>),
 
     /// Absolute floating-point bucket counts.
@@ -975,10 +975,10 @@ impl ByteSizeOf for NativeHistogramBuckets {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeHistogramResetHint {
-    /// No hint; receiver should detect resets from the data.
+    /// This histogram has no reset hint. The receiver detects resets from the data.
     Unknown,
 
-    /// This histogram is the first after a reset (or the very first observation).
+    /// This histogram is the first after a reset, or the first observation.
     Yes,
 
     /// This histogram is known not to be the first after a reset.
@@ -998,15 +998,14 @@ pub struct NativeHistogram {
     /// The sum of all observations.
     pub sum: f64,
 
-    /// The resolution parameter.
+    /// The resolution of the exponential buckets.
     ///
-    /// Valid values are from -4 to 8 for standard exponential schemas. Higher values give finer resolution.
-    /// Bucket boundaries are at `(2^(2^-schema))^n` for positive buckets.
+    /// Valid values are -4 through 8. Higher values give finer resolution.
     pub schema: i32,
 
-    /// The threshold of the "zero bucket".
+    /// The threshold for the zero bucket.
     ///
-    /// Observations in `[-zero_threshold, zero_threshold]` are counted in the zero bucket rather than in positive
+    /// Observations in `[-zero_threshold, zero_threshold]` are counted in the zero bucket instead of in the positive
     /// or negative exponential buckets.
     pub zero_threshold: f64,
 
@@ -1016,16 +1015,16 @@ pub struct NativeHistogram {
     /// Spans of populated positive buckets.
     pub positive_spans: Vec<NativeHistogramSpan>,
 
-    /// Bucket values for positive buckets.
+    /// Counts for the populated positive buckets.
     pub positive_buckets: NativeHistogramBuckets,
 
     /// Spans of populated negative buckets.
     pub negative_spans: Vec<NativeHistogramSpan>,
 
-    /// Bucket values for negative buckets.
+    /// Counts for the populated negative buckets.
     pub negative_buckets: NativeHistogramBuckets,
 
-    /// Hint about whether this represents a counter reset.
+    /// Indicates whether this histogram represents a counter reset.
     pub reset_hint: NativeHistogramResetHint,
 }
 

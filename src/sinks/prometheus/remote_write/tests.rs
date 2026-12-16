@@ -353,6 +353,10 @@ async fn conflicting_auth_headers_rejected() {
 
 /// A single Remote Write v1 request with classic and native histograms in the same family,
 /// with two native histogram timestamps. Shared with the real Prometheus integration test.
+#[cfg(any(
+    feature = "sources-prometheus_remote_write",
+    feature = "prometheus-integration-tests"
+))]
 pub(super) fn mixed_histogram_request(timestamp: i64) -> proto::WriteRequest {
     let mut request = proto::WriteRequest::default();
     request.metadata.push(proto::MetricMetadata {
@@ -408,6 +412,35 @@ pub(super) fn mixed_histogram_request(timestamp: i64) -> proto::WriteRequest {
         ..Default::default()
     });
     request
+}
+
+#[cfg(feature = "sources-prometheus_remote_write")]
+#[tokio::test]
+async fn aggregates_classic_and_native_histograms_separately() {
+    let input = mixed_histogram_request(1_700_000_000_000);
+    let events = crate::sources::prometheus::parser::parse_request(
+        input.clone(),
+        crate::sources::prometheus::parser::MetadataConflictStrategy::Reject,
+        false,
+    )
+    .unwrap();
+
+    let output = send_request("", events).await;
+    assert_eq!(output.len(), 1);
+    let output = &output[0].1;
+    assert_eq!(output.timeseries.len(), input.timeseries.len());
+    for expected in &input.timeseries {
+        let mut expected = expected.clone();
+        if let Some(latest) = expected.histograms.last().cloned() {
+            expected.histograms = vec![latest];
+        }
+        let actual = output
+            .timeseries
+            .iter()
+            .find(|ts| ts.labels == expected.labels)
+            .unwrap();
+        assert_eq!(actual, &expected);
+    }
 }
 
 #[cfg(feature = "sources-prometheus_remote_write")]

@@ -1,7 +1,4 @@
-use vector_lib::event::{
-    EventStatus, Finalizable,
-    metric::{Metric, MetricValue, Sample},
-};
+use vector_lib::event::metric::{Metric, MetricValue, Sample};
 
 use crate::sinks::util::{
     Merged, SinkBatchSettings,
@@ -123,9 +120,18 @@ pub fn compress_distribution(samples: &mut Vec<Sample>) -> Vec<Sample> {
     result
 }
 
+#[cfg(any(
+    test,
+    feature = "sinks-datadog_metrics",
+    feature = "sinks-greptimedb_metrics",
+    feature = "sinks-influxdb",
+    feature = "sinks-prometheus"
+))]
 pub(crate) fn reject_native_histogram(metric: &mut vector_lib::event::Metric) -> bool {
+    use vector_lib::event::{EventStatus, Finalizable};
+
     if matches!(metric.value(), MetricValue::NativeHistogram(_)) {
-        vector_lib::internal_event::emit(crate::internal_events::NativeHistogramUnsupported);
+        vector_lib::internal_event::emit(crate::internal_events::NativeHistogramUnsupportedError);
         metric
             .take_finalizers()
             .update_status(EventStatus::Rejected);
