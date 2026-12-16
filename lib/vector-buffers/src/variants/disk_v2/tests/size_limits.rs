@@ -6,7 +6,8 @@ use tracing::Instrument;
 
 use super::{
     create_buffer_v2_with_data_file_count_limit, create_buffer_v2_with_max_data_file_size,
-    create_buffer_v2_with_max_record_size_and_usage, read_next, read_next_some,
+    create_buffer_v2_with_max_record_size_and_usage, create_default_buffer_v2, read_next,
+    read_next_some,
 };
 use vector_common::finalization::{AddBatchNotifier, BatchNotifier, BatchStatus};
 
@@ -16,7 +17,7 @@ use crate::{
     test::{SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
     topology::channel::SenderAdapter,
     variants::disk_v2::{
-        TryWriteOutcome,
+        TryWriteOutcome, WriterError,
         common::align16,
         tests::{get_corrected_max_record_size, get_minimum_data_file_size_for_record_payload},
     },
@@ -513,6 +514,43 @@ async fn blocked_write_is_dropped_when_reader_is_dropped() {
             assert_eq!(snapshot.received_event_count, 2);
             assert_eq!(snapshot.dropped_event_count, 1);
             assert_eq!(snapshot.dropped_event_count_intentional, 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn write_returns_error_if_reader_closes_after_wakeup() {
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, reader, ledger) =
+                create_default_buffer_v2::<_, SizedRecord>(data_dir).await;
+            let mut record = SizedRecord::new(96);
+            let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+            record.add_batch_notifier(batch);
+
+            // Force the writer into the full-buffer wait without writing data. This lets the test
+            // free capacity and signal progress while keeping the writer paused until the reader is
+            // closed.
+            let max_capacity = ledger.config().max_buffer_size;
+            ledger.increment_total_buffer_size(max_capacity);
+            let mut blocked_write = spawn(writer.write_record(record));
+            assert_pending!(blocked_write.poll());
+
+            ledger.decrement_total_buffer_size(max_capacity);
+            ledger.notify_reader_waiters();
+            drop(reader);
+
+            let result = blocked_write.await;
+            assert!(
+                matches!(result, Err(WriterError::ReaderClosed)),
+                "unexpected write result: {result:?}"
+            );
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+            tokio::task::yield_now().await;
+            assert_eq!(receiver.try_recv(), Ok(BatchStatus::Errored));
         }
     })
     .await;

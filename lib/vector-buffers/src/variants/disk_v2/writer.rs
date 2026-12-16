@@ -1562,7 +1562,11 @@ where
             return Err(WriterError::ReaderClosed);
         }
         self.ledger.wait_for_reader().await;
-        Ok(())
+        if self.ledger.is_reader_closed() {
+            Err(WriterError::ReaderClosed)
+        } else {
+            Ok(())
+        }
     }
 
     /// Ensures this writer is ready to attempt writer the next record.
