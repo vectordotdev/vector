@@ -328,9 +328,9 @@ desired = ⌈ 6 × (61% / 70%) ⌉ = ⌈ 5.2285714286 ⌉ = 6
 
 Once the deployment passes the saturation point, the workload is no longer
 CPU-bound. The *total* CPU demand becomes fixed, and the HPA spreads that
-demand across the available pods. Slower pods change this number: A pod that
-parses 10% slower needs approximately 10% more CPU for the same 60 MiB/s
-workload, increasing the total CPU demand. Faster pods reduce the total CPU demand.
+demand across the available pods. Slower pods change this number: a pod that
+parses 10% slower processes 0.9× the throughput and needs 1 ÷ 0.9 ≈ 11% more
+CPU for the same 60 MiB/s workload. Faster pods reduce the total CPU demand.
 
 Based on the single-pod results, the total workload demand is:
 
@@ -359,14 +359,14 @@ fall somewhere in between the benchmark and the 10% slower band, which can lead
 to the results we observed.
 
 Comparing the observed CPU utilization (67%) with the theoretical prediction
-(64.10%) shows a difference of 4.52%:
+(64.10%) shows an increase of 4.52%:
 
 ```text
 ((67% - 64.10%) / 64.10%) × 100 = 4.52%
 ```
 
 This suggests that the pods in the original HPA run parsed data about
-4.52% more slowly than the benchmark predicted.
+4.3% more slowly than the benchmark predicted (1 ÷ 1.0452 ≈ 0.957).
 {{< /collapsible >}}
 
 ## Results comparison
