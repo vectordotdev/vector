@@ -19,7 +19,7 @@ use tracing::Instrument;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     codecs::{ReadyFrames, StreamDecodingError},
-    config::{LegacyKey, LogNamespace, SourceAcknowledgementsConfig},
+    config::{LegacyKey, LogNamespace},
     event::{BatchNotifier, BatchStatus, Event},
     finalization::AddBatchNotifier,
     internal_event::emit,
@@ -141,15 +141,13 @@ where
         receive_buffer_bytes: Option<usize>,
         max_connection_duration_secs: Option<u64>,
         tls_handshake_timeout_secs: Option<NonZeroU64>,
+        acknowledgements: bool,
         cx: SourceContext,
-        acknowledgements: SourceAcknowledgementsConfig,
         max_connections: Option<u32>,
         allowlist: Option<Vec<IpNet>>,
         source_name: &'static str,
         log_namespace: LogNamespace,
     ) -> crate::Result<crate::sources::Source> {
-        let acknowledgements = cx.do_acknowledgements(acknowledgements);
-
         Ok(Box::pin(async move {
             let listenfd = ListenFd::from_env();
             let listener = try_bind_tcp_listener(addr, listenfd, &tls, tls_reloader, allowlist)

@@ -15,7 +15,6 @@ use pin_project::pin_project;
 use tower::Service;
 use tracing::Span;
 use vector_lib::{
-    ByteSizeOf,
     event::{Finalizable, Metric},
     partition::Partitioner,
     stream::{
@@ -71,7 +70,7 @@ pub trait SinkBuilderExt: Stream {
         Self: Stream<Item = P::Item> + Sized,
         P: Partitioner + Unpin,
         P::Key: Eq + Hash + Clone,
-        P::Item: ByteSizeOf + Finalizable,
+        P::Item: Finalizable,
         C: BatchConfig<P::Item>,
         F: Fn(&P::Key) -> C + Send,
     {

@@ -84,7 +84,7 @@ fn no_proxy_preserves_string_and_list_matching() {
 }
 
 #[test]
-fn healthchecks_accept_boolean_shorthand_and_objects() {
+fn healthchecks_require_objects_and_coerce_enabled() {
     struct Case {
         name: &'static str,
         input: Value,
@@ -95,12 +95,12 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         Case {
             name: "false",
             input: json!(false),
-            enabled: Some(false),
+            enabled: None,
         },
         Case {
             name: "true",
             input: json!(true),
-            enabled: Some(true),
+            enabled: None,
         },
         Case {
             name: "object false",
@@ -115,11 +115,21 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         Case {
             name: "interpolated environment boolean shorthand",
             input: json!("${VECTOR_TEST_COMPAT_UNSET:-false}"),
+            enabled: None,
+        },
+        Case {
+            name: "interpolated environment boolean in enabled",
+            input: json!({"enabled": "${VECTOR_TEST_COMPAT_UNSET:-false}"}),
             enabled: Some(false),
         },
         Case {
             name: "interpolated secret boolean shorthand",
             input: json!("SECRET[backend.healthcheck]"),
+            enabled: None,
+        },
+        Case {
+            name: "interpolated secret boolean in enabled",
+            input: json!({"enabled": "SECRET[backend.healthcheck]"}),
             enabled: Some(false),
         },
         Case {
@@ -166,6 +176,42 @@ fn healthchecks_accept_boolean_shorthand_and_objects() {
         } else {
             assert!(result.is_err(), "{}", case.name);
         }
+    }
+}
+
+#[test]
+#[cfg(feature = "sources-datadog_agent")]
+fn retired_source_acknowledgements_require_migration() {
+    for option in [json!(true), json!({"enabled": false})] {
+        let source = json!({
+            "type": "datadog_agent",
+            "address": "127.0.0.1:8080",
+            "acknowledgements": option
+        });
+        let config = json!({"sources": {"agent": source}}).to_string();
+        let error = ConfigBuilderLoader::default()
+            .load_from_input(config.as_bytes(), Format::Json)
+            .unwrap_err();
+        assert!(
+            error
+                .join("\n")
+                .contains("Source `agent` uses the removed `acknowledgements` setting"),
+            "{error:?}"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let sources = directory.path().join("sources");
+        std::fs::create_dir(&sources).unwrap();
+        std::fs::write(sources.join("agent.json"), source.to_string()).unwrap();
+        let error = ConfigBuilderLoader::default()
+            .load_from_paths(&[ConfigPath::Dir(directory.path().to_owned())])
+            .unwrap_err();
+        assert!(
+            error
+                .join("\n")
+                .contains("Source `agent` uses the removed `acknowledgements` setting"),
+            "{error:?}"
+        );
     }
 }
 

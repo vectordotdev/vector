@@ -263,11 +263,10 @@ components: sources: opentelemetry: {
 				    inputs:
 				      - otel.logs
 				    type: opentelemetry
-				    protocol:
-				      type: http
-				      uri: http://localhost:5318/v1/logs
-				      encoding:
-				        codec: otlp
+				    protocol: http
+				    uri: http://localhost:5318/v1/logs
+				    encoding:
+				      codec: otlp
 				```
 
 				To preserve OTLP metrics or traces, include `metrics` or `traces` in `signal_types` and route

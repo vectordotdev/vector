@@ -251,9 +251,13 @@ releases: "0.61.0": {
 		- `http_request` now uses the platform certificate verifier for HTTPS connections.
 		
 		*Thanks to [pront](https://github.com/pront) for contributing PR [#2026](https://github.com/vectordotdev/vrl/pull/2026)!*
+
 		- Accept `critical` keyword in `to_syslog_severity` in addition to `crit`.
 		
 		*Thanks to [slopggobblercobbler81](https://github.com/slopggobblercobbler81) for contributing PR [#2010](https://github.com/vectordotdev/vrl/pull/2010)!*
+
+		#### Performance Improvements
+
 		- VRL programs that assign objects or arrays now run faster and allocate less: an assignment whose value
 		isn't used (for example, any statement that isn't the last expression of a block) no longer makes a deep
 		copy of the assigned value.

@@ -617,7 +617,7 @@ impl SourceConfig for WindowsEventLogConfig {
                 .globals
                 .resolve_and_make_data_subdir(self.data_dir.as_ref(), _cx.key.id())?;
 
-            let acknowledgements = _cx.do_acknowledgements(self.acknowledgements);
+            let acknowledgements = _cx.acknowledgements;
 
             let log_namespace = _cx.log_namespace(self.log_namespace);
             let source = WindowsEventLogSource::new(

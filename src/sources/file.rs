@@ -29,10 +29,7 @@ use vrl::value::{Kind, Value};
 use super::util::{EncodingConfig, MultilineConfig};
 use crate::{
     SourceSender,
-    config::{
-        DataType, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-        log_schema,
-    },
+    config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
     encoding_transcode::{Decoder, Encoder},
     event::{BatchNotifier, BatchStatus, LogEvent},
     internal_events::{
@@ -220,9 +217,6 @@ pub struct FileConfig {
     #[serde(default)]
     pub encoding: Option<EncodingConfig>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
     #[serde(default)]
@@ -377,7 +371,6 @@ impl Default for FileConfig {
             remove_after_secs: None,
             line_delimiter: default_line_delimiter(),
             encoding: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             internal_metrics: FileInternalMetricsConfig::default(),
             rotate_wait: default_rotate_wait(),
@@ -409,7 +402,7 @@ impl SourceConfig for FileConfig {
                 .with_context(|_| InvalidMessageStartIndicatorSnafu { indicator })?;
         }
 
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         let log_namespace = cx.log_namespace(self.log_namespace);
 
