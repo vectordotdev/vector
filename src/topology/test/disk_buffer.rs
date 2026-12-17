@@ -403,15 +403,10 @@ async fn topology_changes_disk_buffer_sink_behind_idle_function_transform() {
 /// Changes the buffer size of a disk-buffered sink fed by one output of a `route` transform while
 /// the transform is blocked sending to another output.
 ///
-/// The reload can reopen the buffer only once the idle output drops its paused writer, which it
-/// must do while the other output's send is still blocked.
+/// The reload can reopen the buffer only once the idle output drops its writer, which it must do
+/// while the other output's send is still blocked.
 #[cfg(feature = "transforms-route")]
-#[tokio::test]
-async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_output_blocked() {
-    use std::num::NonZeroUsize;
-
-    use vector_lib::buffers::MemoryBufferSize;
-
+async fn assert_changes_disk_buffer_sink_behind_blocked_route(change_transform: bool) {
     use crate::transforms::route::RouteConfig;
 
     crate::test_util::trace_init();
@@ -420,6 +415,7 @@ async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_outpu
     let (hot_events, hot_sink) = basic_sink(1);
     let mut base = Config::builder();
     base.set_data_dir(dir.path());
+    base.graceful_shutdown_duration = Some(Duration::from_millis(500));
     base.add_source("in", source);
     base.add_transform(
         "split",
@@ -427,10 +423,7 @@ async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_outpu
         serde_yaml::from_str::<RouteConfig>("route: { hot: 'true', cold: 'false' }").unwrap(),
     );
     let mut hot = SinkOuter::new(vec![String::from("split.hot")], hot_sink);
-    hot.buffer = BufferConfig::Single(BufferType::Memory {
-        size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-        when_full: WhenFull::Block,
-    });
+    hot.buffer = blocking_memory_buffer(NonZeroUsize::MIN);
     base.add_sink_outer("hot", hot);
     let held = HeldShutdownChannels::default();
     let with_sink = |max_size: u64| {
@@ -454,17 +447,32 @@ async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_outpu
         stalled_sends = if sent { 0 } else { stalled_sends + 1 };
     }
 
+    if change_transform {
+        topology.extend_reload_set(["split".into()].into_iter().collect());
+    }
     timeout(
         Duration::from_secs(5),
         topology.reload_config_and_respawn(with_sink(536_870_976), ExtraContext::default()),
     )
     .await
-    .unwrap()
+    .expect("reload must not hang behind a blocked transform")
     .unwrap();
 
     drop(input);
     tokio::spawn(hot_events.for_each(|_| async {}));
     topology.stop().await;
+}
+
+#[cfg(feature = "transforms-route")]
+#[tokio::test]
+async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_output_blocked() {
+    Box::pin(assert_changes_disk_buffer_sink_behind_blocked_route(false)).await;
+}
+
+#[cfg(feature = "transforms-route")]
+#[tokio::test]
+async fn topology_changes_disk_buffer_sink_behind_blocked_retiring_route() {
+    Box::pin(assert_changes_disk_buffer_sink_behind_blocked_route(true)).await;
 }
 
 /// Holds the channels of every [`ShutdownSink::HoldFinalizers`] sink it builds, because the sink
@@ -530,73 +538,168 @@ async fn assert_removed_sink_behind_idle_transform_ends(transform: NoopTransform
     topology.stop().await;
 }
 
-/// Removes a transform together with a disk-buffered sink it feeds, while the transform is blocked
-/// sending to another sink.
-///
-/// The sink's input ends, which releases its buffer, only if the transform's fanout drops the
-/// sink's writer even though the transform itself stays blocked.
-#[tokio::test]
-async fn topology_removed_sink_behind_removed_transform_blocked_on_other_sink_ends() {
-    crate::test_util::trace_init();
-    let dir = tempfile::tempdir().unwrap();
-    let (mut input, source) = basic_source();
-    let (kept_events, kept_sink) = basic_sink(16);
-    tokio::spawn(kept_events.for_each(|_| async {}));
-    let (hot_events, hot_sink) = basic_sink(1);
-    let mut without_transform = Config::builder();
-    without_transform.set_data_dir(dir.path());
-    without_transform.add_source("in", source);
-    without_transform.add_sink("kept", &["in"], kept_sink);
-    let mut with_transform = without_transform.clone();
-    with_transform.add_transform(
-        "transform",
-        &["in"],
-        NoopTransformConfig::from(TransformType::Function),
-    );
-    let mut hot = SinkOuter::new(vec![String::from("transform")], hot_sink);
-    hot.buffer = BufferConfig::Single(BufferType::Memory {
-        size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-        when_full: WhenFull::Block,
-    });
-    with_transform.add_sink_outer("hot", hot);
-    let (finalizers, held_finalizers) = mpsc::unbounded_channel();
-    let (eof_tx, eof) = oneshot::channel();
-    with_transform.add_sink_outer(
-        "out",
-        disk_buffered_sink(
-            "transform",
-            ShutdownSink::HoldFinalizers {
-                finalizers,
-                eof: eof_tx,
-            },
-        ),
-    );
-    let (mut topology, _) = start_topology(with_transform.build().unwrap(), false).await;
+struct BlockedRetiringTransform {
+    topology: RunningTopology,
+    hot_permits: Arc<Semaphore>,
+    hot_events: mpsc::UnboundedReceiver<Event>,
+    out_events: mpsc::UnboundedReceiver<Event>,
+    delivered_to_out: Vec<String>,
+    messages: Vec<String>,
+    _dir: TempDir,
+}
 
-    // `hot` is never drained, so sends eventually back up to the source once the transform is
-    // blocked sending to it. Requiring consecutive stalls keeps a briefly starved but unblocked
-    // transform from ending the loop early.
-    let mut stalled_sends = 0;
-    while stalled_sends < 2 {
-        let sent = timeout(
-            Duration::from_millis(200),
-            input.send_event(Event::Log(LogEvent::from("hot"))),
+impl BlockedRetiringTransform {
+    /// Remove a transform and both sinks while one sink is blocking its output.
+    async fn start(buffer: BufferConfig) -> Self {
+        crate::test_util::trace_init();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut input, source) = basic_source();
+        let (kept_events, kept_sink) = basic_sink(16);
+        let (hot_permits, hot_sink, hot_events) = sink_with_permits(0);
+        let (out_sink, mut out_events) = unlimited_permits_sink();
+        let mut without_transform = Config::builder();
+        without_transform.set_data_dir(dir.path());
+        without_transform.graceful_shutdown_duration = Some(Duration::from_millis(500));
+        without_transform.add_source("in", source);
+        without_transform.add_sink("kept", &["in"], kept_sink);
+        let mut with_transform = without_transform.clone();
+        with_transform.add_transform(
+            "transform",
+            &["in"],
+            NoopTransformConfig::from(TransformType::Function),
+        );
+        for (key, sink, buffer) in [
+            ("hot", hot_sink, blocking_memory_buffer(NonZeroUsize::MIN)),
+            ("out", out_sink, buffer),
+        ] {
+            with_transform.add_sink_outer(
+                key,
+                buffered_sink("transform", Arc::new(Mutex::new(Some(sink))), buffer),
+            );
+        }
+        let (mut topology, _) = start_topology(with_transform.build().unwrap(), false).await;
+        let messages = (0..4).map(|n| format!("event{n}")).collect::<Vec<_>>();
+        send_before_barrier(
+            &mut input,
+            &messages,
+            kept_events.flat_map(into_message_stream),
+        )
+        .await;
+
+        // `hot` has one buffer slot and no read permits. The second event reaches `out` while
+        // its send to `hot` is blocked. The remaining events are already queued at the transform.
+        let mut delivered_to_out = Vec::new();
+        for expected in &messages[..2] {
+            let event = timeout(Duration::from_secs(5), out_events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let actual = acknowledge_message(event);
+            assert_eq!(&actual, expected);
+            delivered_to_out.push(actual);
+        }
+
+        timeout(
+            Duration::from_secs(5),
+            topology.reload_config_and_respawn(
+                without_transform.build().unwrap(),
+                ExtraContext::default(),
+            ),
         )
         .await
-        .is_ok();
-        stalled_sends = if sent { 0 } else { stalled_sends + 1 };
-    }
-
-    topology
-        .reload_config_and_respawn(without_transform.build().unwrap(), ExtraContext::default())
-        .await
+        .expect("reload must not wait for the blocked transform")
         .unwrap();
-    timeout(Duration::from_secs(5), eof).await.unwrap().unwrap();
+        drop(input);
+        Self {
+            topology,
+            hot_permits,
+            hot_events,
+            out_events,
+            delivered_to_out,
+            messages,
+            _dir: dir,
+        }
+    }
+}
 
-    drop(input);
-    drop(held_finalizers);
-    tokio::spawn(hot_events.for_each(|_| async {}));
-    topology.stop().await;
+fn blocking_memory_buffer(size: NonZeroUsize) -> BufferConfig {
+    BufferConfig::Single(BufferType::Memory {
+        size: MemoryBufferSize::MaxEvents(size),
+        when_full: WhenFull::Block,
+    })
+}
+
+fn acknowledge_message(mut event: Event) -> String {
+    event
+        .take_finalizers()
+        .update_status(EventStatus::Delivered);
+    into_message(event)
+}
+
+async fn collect_retired_output(
+    mut events: mpsc::UnboundedReceiver<Event>,
+    mut messages: Vec<String>,
+) -> Vec<String> {
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            let message = acknowledge_message(event);
+            // The source pump may or may not send the barrier to the transform before removal.
+            if message != BARRIER {
+                messages.push(message);
+            }
+        }
+    })
+    .await
+    .expect("the retired output must eventually drain");
+    messages
+}
+
+async fn assert_removed_transform_outputs_drain(buffer: BufferConfig) {
+    let test = BlockedRetiringTransform::start(buffer).await;
+    test.hot_permits.add_permits(Semaphore::MAX_PERMITS);
+    let (hot, out) = tokio::join!(
+        collect_retired_output(test.hot_events, Vec::new()),
+        collect_retired_output(test.out_events, test.delivered_to_out),
+    );
+    assert_eq!(out, test.messages, "removal must not discard queued output");
+    assert_eq!(
+        hot, test.messages,
+        "the blocked branch must drain its queued events"
+    );
+    assert!(
+        timeout(Duration::from_secs(5), test.topology.stop())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn topology_retains_removed_transform_outputs_to_disk_until_it_drains() {
+    Box::pin(assert_removed_transform_outputs_drain(
+        BufferConfig::Single(DISK_STAGE),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn topology_retains_removed_transform_outputs_to_memory_until_it_drains() {
+    Box::pin(assert_removed_transform_outputs_drain(
+        blocking_memory_buffer(NonZeroUsize::new(16).unwrap()),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn topology_shutdown_stops_removed_sink_with_blocked_producer() {
+    let test = Box::pin(BlockedRetiringTransform::start(BufferConfig::Single(
+        DISK_STAGE,
+    )))
+    .await;
+    timeout(Duration::from_secs(5), test.topology.stop())
+        .await
+        .expect("shutdown must not hang behind a blocked retired producer");
+    // Even with `hot` still blocked, the removed disk-buffered sink must close its output.
+    drop(collect_retired_output(test.out_events, Vec::new()).await);
 }
 
 #[tokio::test]
@@ -711,12 +814,8 @@ impl RemovedDrainingSink {
         };
         without_out.add_sink("kept", &[upstream], kept_sink);
 
-        let old_permits = Arc::new(Semaphore::new(OLD_READS));
-        let (old_output, mut old_events) = mpsc::unbounded_channel();
-        let old_config_sink = Arc::new(Mutex::new(Some(ShutdownSink::Permits {
-            permits: Arc::clone(&old_permits),
-            output: old_output,
-        })));
+        let (old_permits, old_sink, mut old_events) = sink_with_permits(OLD_READS);
+        let old_config_sink = Arc::new(Mutex::new(Some(old_sink)));
         let old_config = with_out(
             &without_out,
             upstream,
@@ -775,12 +874,20 @@ fn with_out(
 }
 
 fn unlimited_permits_sink() -> (ShutdownSink, mpsc::UnboundedReceiver<Event>) {
+    let (_, sink, events) = sink_with_permits(Semaphore::MAX_PERMITS);
+    (sink, events)
+}
+
+fn sink_with_permits(
+    count: usize,
+) -> (Arc<Semaphore>, ShutdownSink, mpsc::UnboundedReceiver<Event>) {
     let (output, events) = mpsc::unbounded_channel();
+    let permits = Arc::new(Semaphore::new(count));
     let sink = ShutdownSink::Permits {
-        permits: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+        permits: Arc::clone(&permits),
         output,
     };
-    (sink, events)
+    (permits, sink, events)
 }
 
 /// A handoff lets a pending retry finish, or replays it if the deadline expires.
