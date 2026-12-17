@@ -32,9 +32,9 @@ This addresses a longstanding [community request for automatic discovery](https:
 
 ##### **Collect Kubernetes Events**
 
-In a future release, you'll be able to send Kubernetes scheduling events and cluster warnings through the same pipelines as your application logs. The new `kubernetes_events` source watches the Events API, with filtering and deduplication to control what reaches your pipeline.
+In a future release, you'll be able to send Kubernetes scheduling events and cluster warnings through the same pipelines as your application logs. The new [`kubernetes_events` source](https://github.com/vectordotdev/vector/pull/24448) watches the Events API, with filtering and deduplication to control what reaches your pipeline.
 
-Thanks to [@elohmeier](https://github.com/elohmeier) for [#24448](https://github.com/vectordotdev/vector/pull/24448), addressing a longstanding [community request](https://github.com/vectordotdev/vector/issues/1293). Available in the next release, `0.65.0`.
+This addresses a longstanding [community request](https://github.com/vectordotdev/vector/issues/1293). Available in the next release, `0.65.0`.
 
 {{< /changelog-card >}}
 
@@ -105,9 +105,9 @@ For trace export, continue to use OTLP/HTTP.
 
 <div class="overflow-x-auto">
 
-| Sink | What you can do | Author | PR |
-| --- | --- | --- | --- |
-| [`opensearch`]({{< ref "/docs/reference/configuration/sinks/opensearch" >}}) | Send data to self-managed OpenSearch, Amazon OpenSearch Service, or OpenSearch Serverless with compatible defaults | [@pront](https://github.com/pront) | [#26722](https://github.com/vectordotdev/vector/pull/26722) |
+| Sink | What you can do | PR |
+| --- | --- | --- |
+| [`opensearch`]({{< ref "/docs/reference/configuration/sinks/opensearch" >}}) | Send data to self-managed OpenSearch, Amazon OpenSearch Service, or OpenSearch Serverless with compatible defaults | [#26722](https://github.com/vectordotdev/vector/pull/26722) |
 
 </div>
 
@@ -119,7 +119,7 @@ OpenSearch is now officially supported in Vector, addressing a popular [communit
 
 #### Use federated identities to reach GCP
 
-You can now authenticate GCP components from outside Google Cloud using short-lived federated tokens. With [Workload Identity Federation support](https://github.com/vectordotdev/vector/pull/27210), Vector accepts `external_account` credentials, addressing a popular [community request](https://github.com/vectordotdev/vector/issues/16387) for an alternative to long-lived service account keys.
+You can now authenticate GCP components from outside Google Cloud using short-lived federated tokens. With [Workload Identity Federation support](https://github.com/vectordotdev/vector/pull/27210), Vector accepts `external_account` credentials. This addresses a popular [community request](https://github.com/vectordotdev/vector/issues/16387) for an alternative to long-lived service account keys.
 
 {{< /changelog-card >}}
 
@@ -139,7 +139,7 @@ You can now authenticate GCP components from outside Google Cloud using short-li
 
 #### Bring MessagePack data into your pipelines
 
-You can now ingest MessagePack objects and arrays as log events using the `message_pack` decoder. Thanks to [@keuin](https://github.com/keuin) and [@byronwolfman](https://github.com/byronwolfman) for [#27119](https://github.com/vectordotdev/vector/pull/27119).
+You can now ingest MessagePack objects and arrays as log events using the [`message_pack` decoder](https://github.com/vectordotdev/vector/pull/27119).
 
 {{< /changelog-card >}}
 
@@ -198,12 +198,12 @@ See the [release notes]({{< ref "/releases" >}}) for all changes and upgrade ste
 
 <div class="overflow-x-auto">
 
-| Function | What you can do | Author | PR |
-| --- | --- | --- | --- |
-| [`event_type`]({{< ref "/docs/reference/vrl/functions/#event_type" >}}), [`is_log`]({{< ref "/docs/reference/vrl/functions/#is_log" >}}), [`is_metric`]({{< ref "/docs/reference/vrl/functions/#is_metric" >}}), [`is_trace`]({{< ref "/docs/reference/vrl/functions/#is_trace" >}}) | Choose how to process an event based on its type | [@JinchengCao](https://github.com/JinchengCao) | [vector#27521](https://github.com/vectordotdev/vector/pull/27521) |
-| [`log10`]({{< ref "/docs/reference/vrl/functions/#log10" >}}), [`pow`]({{< ref "/docs/reference/vrl/functions/#pow" >}}) | Convert between logarithmic and linear scales, such as dBm and milliwatts | [@lchabert](https://github.com/lchabert) | [vrl#2012](https://github.com/vectordotdev/vrl/pull/2012) |
-| [`parse_ddtags`]({{< ref "/docs/reference/vrl/functions/#parse_ddtags" >}}) | Turn a Datadog tag string into an object | [@Mk555](https://github.com/Mk555) | [vrl#2084](https://github.com/vectordotdev/vrl/pull/2084) |
-| [`range`]({{< ref "/docs/reference/vrl/functions/#range" >}}) | Generate an array of integers from a range | [@lchabert](https://github.com/lchabert) | [vrl#1994](https://github.com/vectordotdev/vrl/pull/1994) |
+| Function | What you can do | PR |
+| --- | --- | --- |
+| [`event_type`]({{< ref "/docs/reference/vrl/functions/#event_type" >}}), [`is_log`]({{< ref "/docs/reference/vrl/functions/#is_log" >}}), [`is_metric`]({{< ref "/docs/reference/vrl/functions/#is_metric" >}}), [`is_trace`]({{< ref "/docs/reference/vrl/functions/#is_trace" >}}) | Choose how to process an event based on its type | [vector#27521](https://github.com/vectordotdev/vector/pull/27521) |
+| [`log10`]({{< ref "/docs/reference/vrl/functions/#log10" >}}), [`pow`]({{< ref "/docs/reference/vrl/functions/#pow" >}}) | Convert between logarithmic and linear scales, such as dBm and milliwatts | [vrl#2012](https://github.com/vectordotdev/vrl/pull/2012) |
+| [`parse_ddtags`]({{< ref "/docs/reference/vrl/functions/#parse_ddtags" >}}) | Turn a Datadog tag string into an object | [vrl#2084](https://github.com/vectordotdev/vrl/pull/2084) |
+| [`range`]({{< ref "/docs/reference/vrl/functions/#range" >}}) | Generate an array of integers from a range | [vrl#1994](https://github.com/vectordotdev/vrl/pull/1994) |
 
 </div>
 
@@ -236,6 +236,8 @@ The [VRL Playground](https://playground.vrl.dev) makes it easier to write and tr
 We encourage everyone in the Vector community to [share ideas](https://github.com/vectordotdev/vector/discussions), request new features and never hesitate to [open a bug report](https://github.com/vectordotdev/vector/issues/new). Every detail helps, especially a quick note about what you're trying to do with Vector.
 
 Again, big thanks to everyone who helped make Vector better.
+
+{{< contributor-cloud data="highlights-december-2026" id="contributors" caption="Vector and VRL PR contributors for this roundup" >}}
 
 ## Appendix
 
