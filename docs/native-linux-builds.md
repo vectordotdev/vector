@@ -105,5 +105,10 @@ verification. The no-publish packaging workflow performs those checks separately
 QEMU is used only after compilation, for ARM1176 tests of completed ARMv6
 production images. It is never registered with binfmt or used for build tools.
 
+To publish a custom build, run **Custom Builds** on the desired branch. To build
+and verify without publishing, run **Publish** on the desired branch or tag with
+`skip_publish` enabled. Each run builds the commit selected by GitHub at dispatch.
+Use `/ci-run-packaging` to build the exact commit associated with a PR review.
+
 PR validation must keep `channel: custom`, `skip_publish: true`, `PUSH=false`, and
 `LOAD=true`. Do not publish PR packages, images, or releases.
