@@ -52,8 +52,7 @@ impl RequestBuilder<(PartitionKey, Vec<Event>)> for HttpRequestBuilder {
             .map_err(PreparationError::Transient)?
             .freeze();
         let result = if is_compressed {
-            let compressed_byte_size = payload.len();
-            EncodeResult::compressed(payload, compressed_byte_size, json_size)
+            EncodeResult::compressed(payload, written, json_size)
         } else {
             EncodeResult::uncompressed(payload, json_size)
         };
