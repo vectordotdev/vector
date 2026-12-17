@@ -145,6 +145,14 @@ where
     ///
     /// Empty records are not supported.
     EmptyRecord,
+
+    /// The reader was dropped while the writer waited for it to free space or finish a data file.
+    ///
+    /// Nothing can make that progress once the reader is gone. The error carries the count and
+    /// size of the unwritten events, whose finalizers are resolved as `Errored` so that
+    /// acknowledging sources can retry.
+    #[snafu(display("buffer reader closed while the writer was waiting for it"))]
+    ReaderClosed { event_count: u64, byte_size: u64 },
 }
 
 impl<T> WriterError<T>
@@ -211,6 +219,16 @@ impl<T: Bufferable + PartialEq> PartialEq for WriterError<T> {
                 },
             ) => l_encoded_len == r_encoded_len && l_event_count == r_event_count,
             (
+                Self::ReaderClosed {
+                    event_count: l_count,
+                    byte_size: l_size,
+                },
+                Self::ReaderClosed {
+                    event_count: r_count,
+                    byte_size: r_size,
+                },
+            ) => l_count == r_count && l_size == r_size,
+            (
                 Self::FailedToSerialize { reason: l_reason },
                 Self::FailedToSerialize { reason: r_reason },
             )
@@ -264,6 +282,10 @@ pub enum TryWriteOutcome<T> {
     /// Its finalizers have already been resolved as [`EventStatus::Dropped`] (equivalent to
     /// `BatchStatus::Delivered`), so acking sources ack/checkpoint rather than redelivering
     /// a record that can never be written.
+    ///
+    /// The buffer's sender also reports a write that failed with [`WriterError::ReaderClosed`]
+    /// as dropped. The unwritten events' finalizers are resolved as [`EventStatus::Errored`]
+    /// instead, so acking sources can send them again.
     Dropped,
 }
 
@@ -1145,7 +1167,7 @@ where
         let previous_writer_file_id = self.ledger.get_current_writer_file_id();
         self.reset();
         self.ledger.state().increment_writer_file_id();
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
         self.reconcile_current_data_file_with_checkpoint().await?;
         self.ledger.flush().context(IoSnafu)?;
 
@@ -1374,7 +1396,7 @@ where
             current_writer_data_file = ?self.ledger.get_current_writer_data_file_path(),
             "Validating last written record in current data file."
         );
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
 
         // If our current file is empty, there's no sense doing this check.
         if self.data_file_size == 0 {
@@ -1538,7 +1560,7 @@ where
 
         self.reset();
         self.mark_for_skip();
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
         self.ledger.flush().context(IoSnafu)?;
 
         debug!(
@@ -1566,12 +1588,36 @@ where
         self.ledger.track_dropped(event_count, byte_size);
     }
 
+    /// Waits for the reader to make progress.
+    ///
+    /// # Errors
+    ///
+    /// If the reader is gone, so that it never will, `WriterError::ReaderClosed` is returned.
+    /// Its counts are placeholders; write paths replace them with the unwritten pieces' counts.
+    async fn wait_for_reader(&self) -> Result<(), WriterError<T>> {
+        if self.ledger.is_reader_closed() {
+            return Err(WriterError::ReaderClosed {
+                event_count: 0,
+                byte_size: 0,
+            });
+        }
+        self.ledger.wait_for_reader().await;
+        if self.ledger.is_reader_closed() {
+            Err(WriterError::ReaderClosed {
+                event_count: 0,
+                byte_size: 0,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// Ensures this writer is ready to attempt writer the next record.
     #[instrument(skip(self), level = "debug")]
     // The inline antithesis assertion block pushes this over the line limit. Its
     // source lines count even when the feature is off, so the allow is unconditional.
     #[allow(clippy::too_many_lines)]
-    async fn ensure_ready_for_write(&mut self) -> io::Result<()> {
+    async fn ensure_ready_for_write(&mut self) -> Result<(), WriterError<T>> {
         // Check the overall size of the buffer and figure out if we can write.
         loop {
             // If we haven't yet exceeded the maximum buffer size, then we can proceed. Likewise, if
@@ -1604,7 +1650,7 @@ where
                 );
             }
 
-            self.ledger.wait_for_reader().await;
+            self.wait_for_reader().await?;
         }
 
         // If we already have an open writer, and we have no more space in the data file to write,
@@ -1701,7 +1747,7 @@ where
                         }
                     }
                     // Legitimate I/O error with the operation, bubble this up.
-                    _ => return Err(e),
+                    _ => return Err(e.into()),
                 },
             };
 
@@ -1761,7 +1807,7 @@ where
 
             // Wait until the reader signals progress and try again.
             debug!("Target data file is still present and not yet processed. Waiting for reader.");
-            self.ledger.wait_for_reader().await;
+            self.wait_for_reader().await?;
         }
     }
 
@@ -1789,6 +1835,10 @@ where
                 WriteAttempt::Written(_) => outcome = TryWriteOutcome::Written,
                 WriteAttempt::Dropped => {}
                 WriteAttempt::Split(pieces) => unwritten.pending.extend(pieces),
+                WriteAttempt::ReaderClosed(record) => {
+                    unwritten.next = Some(record);
+                    return Err(unwritten.reader_closed());
+                }
                 WriteAttempt::Full(mut rest) => {
                     while let Some(piece) = unwritten.pop() {
                         rest.append(piece);
@@ -1830,7 +1880,15 @@ where
             // Make sure we have an open data file to write to, which might also be us opening the
             // next data file because our first attempt at writing had to finalize a data file that
             // was already full.
-            self.ensure_ready_for_write().await.context(IoSnafu)?;
+            if let Err(error) = self.ensure_ready_for_write().await {
+                return match error {
+                    WriterError::ReaderClosed { .. } => {
+                        record.merge_finalizer_groups(record_finalizers.into_inner());
+                        Ok(WriteAttempt::ReaderClosed(record))
+                    }
+                    error => Err(error),
+                };
+            }
 
             let writer = self
                 .writer
@@ -2015,9 +2073,18 @@ where
                 WriteAttempt::Written(written) => bytes_written += written,
                 WriteAttempt::Dropped => {}
                 WriteAttempt::Split(pieces) => unwritten.pending.extend(pieces),
-                WriteAttempt::Full(record) => {
+                WriteAttempt::ReaderClosed(record) => {
                     unwritten.next = Some(record);
-                    self.ledger.wait_for_reader().await;
+                    return Err(unwritten.reader_closed());
+                }
+                WriteAttempt::Full(record) => {
+                    // Returning the record to `unwritten` on failure marks its finalizers as
+                    // errored as it is dropped, so an acknowledging source can send it again.
+                    unwritten.next = Some(record);
+                    self.wait_for_reader().await.map_err(|error| match error {
+                        WriterError::ReaderClosed { .. } => unwritten.reader_closed(),
+                        error => error,
+                    })?;
                 }
             }
         }
@@ -2119,6 +2186,8 @@ enum WriteAttempt<T> {
     Written(usize),
     Dropped,
     Full(T),
+    /// The reader closed while waiting to write this record.
+    ReaderClosed(T),
     /// The record was too large and was split into these pieces, last piece first.
     Split(Vec<T>),
 }
@@ -2164,6 +2233,20 @@ impl<T: Bufferable> UnwrittenPieces<T> {
 
     fn pop(&mut self) -> Option<T> {
         self.next.take().or_else(|| self.pending.pop())
+    }
+
+    /// Counts only the pieces still held here; dropping them resolves their finalizers as errored.
+    fn reader_closed(&self) -> WriterError<T> {
+        let mut event_count = 0;
+        let mut byte_size = 0;
+        for piece in self.next.iter().chain(&self.pending) {
+            event_count += piece.event_count() as u64;
+            byte_size += piece.size_of() as u64;
+        }
+        WriterError::ReaderClosed {
+            event_count,
+            byte_size,
+        }
     }
 }
 
