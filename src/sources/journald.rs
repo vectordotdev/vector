@@ -45,10 +45,7 @@ use vrl::{
 
 use crate::{
     SourceSender,
-    config::{
-        DataType, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-        log_schema,
-    },
+    config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
     event::{BatchNotifier, BatchStatus, BatchStatusReceiver, LogEvent},
     internal_events::{
         EventsReceived, JournaldCheckpointFileOpenError, JournaldCheckpointSetError,
@@ -93,10 +90,14 @@ enum BuildError {
     ))]
     DuplicatedMatches { field: String, value: String },
     #[snafu(display(
-        "`current_boot_only: false` not supported for systemd versions 250 through 257 (got {}).",
-        systemd_version
+        "`current_boot_only: false` is not supported for systemd versions 250 through 257 (got {} from `{}`). Use journalctl from systemd 258 or later in Vector's runtime environment (inside the container for container deployments), or set `current_boot_only: true` to collect only the current boot.",
+        systemd_version,
+        journalctl_path.display()
     ))]
-    AllBootsNotSupported { systemd_version: u32 },
+    AllBootsNotSupported {
+        systemd_version: u32,
+        journalctl_path: PathBuf,
+    },
 }
 
 type Matches = HashMap<String, HashSet<String>>;
@@ -115,6 +116,10 @@ pub struct JournaldConfig {
     pub since_now: bool,
 
     /// Only include entries that occurred after the current boot of the system.
+    ///
+    /// Setting this to `false` requires systemd 258 or later, or a version older than 250.
+    /// Versions 250 through 257 are not supported. For container deployments, this
+    /// requirement applies to the `journalctl` inside the container image.
     #[serde(default = "crate::serde::default_true")]
     pub current_boot_only: bool,
 
@@ -210,9 +215,6 @@ pub struct JournaldConfig {
     /// [journalctl-namespace-option]: https://www.freedesktop.org/software/systemd/man/journalctl.html#--namespace=NAMESPACE
     #[serde(default)]
     pub journal_namespace: Option<String>,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// Enables remapping the `PRIORITY` field from an integer to string value.
     ///
@@ -330,7 +332,6 @@ impl Default for JournaldConfig {
             journal_directory: None,
             journal_namespace: None,
             extra_args: vec![],
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             remap_priority: false,
             log_namespace: None,
             emit_cursor: false,
@@ -385,7 +386,11 @@ impl SourceConfig for JournaldConfig {
 
         if !self.current_boot_only && (250..=257).contains(&systemd_version) {
             // https://github.com/vectordotdev/vector/issues/18068
-            return Err(BuildError::AllBootsNotSupported { systemd_version }.into());
+            return Err(BuildError::AllBootsNotSupported {
+                systemd_version,
+                journalctl_path,
+            }
+            .into());
         }
 
         let starter = StartJournalctl::new(
@@ -399,7 +404,7 @@ impl SourceConfig for JournaldConfig {
         );
 
         let batch_size = self.batch_size;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         Ok(Box::pin(
@@ -1271,7 +1276,6 @@ mod tests {
                 exclude_matches,
                 data_dir: Some(tempdir),
                 remap_priority: true,
-                acknowledgements: false.into(),
                 emit_cursor,
                 ..Default::default()
             };
@@ -1500,10 +1504,11 @@ mod tests {
             journalctl_path: Some(TEST_JOURNALCTL.into()),
             data_dir: Some(tempdir),
             remap_priority: true,
-            acknowledgements: true.into(),
             ..Default::default()
         };
-        let (cx, _shutdown) = SourceContext::new_shutdown(&ComponentKey::from(TEST_COMPONENT), tx);
+        let (mut cx, _shutdown) =
+            SourceContext::new_shutdown(&ComponentKey::from(TEST_COMPONENT), tx);
+        cx.acknowledgements = true;
         let source = config.build(cx).await.unwrap();
         tokio::spawn(async move { source.await.unwrap() });
 

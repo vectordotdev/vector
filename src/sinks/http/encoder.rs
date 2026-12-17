@@ -3,7 +3,6 @@
 use std::io;
 
 use bytes::{BufMut, BytesMut};
-use tokio_util::codec::Encoder as _;
 use vector_lib::codecs::{
     CharacterDelimitedEncoder,
     encoding::{
@@ -27,6 +26,7 @@ pub(super) struct HttpEncoder {
     transformer: Transformer,
     payload_prefix: String,
     payload_suffix: String,
+    group_native_otlp_logs: bool,
 }
 
 impl HttpEncoder {
@@ -58,7 +58,13 @@ impl HttpEncoder {
             transformer,
             payload_prefix,
             payload_suffix,
+            group_native_otlp_logs: false,
         }
+    }
+
+    pub(super) const fn with_native_otlp_log_grouping(mut self, enabled: bool) -> Self {
+        self.group_native_otlp_logs = enabled;
+        self
     }
 }
 
@@ -80,28 +86,37 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             body.put_u8(b'[');
         }
 
-        for mut event in events {
+        let mut events = events.into_iter().map(|mut event| {
             self.transformer.transform(&mut event);
-
-            #[cfg(not(feature = "typed-trace"))]
-            {
-                byte_size.add_event(&event, event.estimated_json_encoded_size_of());
-                encoder.encode(event, &mut body).map_err(io::Error::other)?;
-            }
-            // An OTLP trace whose spans were all rejected encodes to nothing, and the
-            // codec already counted it as discarded. Other codecs can also write zero
-            // bytes without reporting a discard, so they stay in the sent count.
-            #[cfg(feature = "typed-trace")]
-            {
-                let json_size = event.estimated_json_encoded_size_of();
-                let tags = byte_size.event_tags(&event);
-                let body_len = body.len();
-                encoder.encode(event, &mut body).map_err(io::Error::other)?;
-                if !self.is_otlp() || body.len() > body_len {
-                    byte_size.add_event_tags(tags, json_size);
+            event
+        });
+        // An OTLP trace whose spans were all rejected encodes to nothing, and the codec
+        // already counted its spans as discarded. Other codecs can also write zero bytes
+        // without reporting a discard, so they stay in the sent count.
+        let skip_empty_otlp = cfg!(feature = "typed-trace") && self.is_otlp();
+        encoder
+            .encode_batch_with(n_events, |encoder| {
+                if self.group_native_otlp_logs {
+                    // Adjacent native logs share one request, so the output of a single
+                    // event is not measured here and every event counts as sent.
+                    let events = events.inspect(|event| {
+                        byte_size.add_event(event, event.estimated_json_encoded_size_of());
+                    });
+                    encoder.encode_batch_into(events, &mut body)
+                } else {
+                    events.try_for_each(|event| {
+                        let json_size = event.estimated_json_encoded_size_of();
+                        let tags = byte_size.event_tags(&event);
+                        let body_len = body.len();
+                        encoder.encode_into(event, &mut body)?;
+                        if !skip_empty_otlp || body.len() > body_len {
+                            byte_size.add_event_tags(tags, json_size);
+                        }
+                        Ok(())
+                    })
                 }
-            }
-        }
+            })
+            .map_err(io::Error::other)?;
 
         match (self.encoder.serializer(), self.encoder.framer()) {
             (Json(_), NewlineDelimited(_)) if !body.is_empty() => {

@@ -81,7 +81,7 @@ impl Function for FindEnrichmentTableRecords {
         "find_enrichment_table_records"
     }
 
-    fn usage(&self) -> &'static str {
+    fn description(&self) -> &'static str {
         const_str::concat!(
             "Searches an [enrichment table](/docs/reference/glossary/#enrichment-tables) for rows that match the provided condition.\n\n",
             super::ENRICHMENT_TABLE_EXPLAINER
@@ -202,7 +202,7 @@ impl Function for FindEnrichmentTableRecords {
             wildcard,
             enrichment_tables: registry.as_readonly(),
         }
-        .as_expr())
+        .into())
     }
 }
 

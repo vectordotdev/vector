@@ -5,8 +5,11 @@ use std::io;
 use bytes::Bytes;
 
 use super::encoder::HttpEncoder;
-use crate::sinks::util::encoding::Encoder as _;
-use crate::sinks::{http::sink::PartitionKey, prelude::*, util::http::HttpRequest};
+use crate::sinks::{
+    http::sink::PartitionKey,
+    prelude::*,
+    util::{Compressor, http::HttpRequest, request_builder::encode_to_writer},
+};
 
 pub(super) struct HttpRequestBuilder {
     pub(super) encoder: HttpEncoder,
@@ -14,7 +17,7 @@ pub(super) struct HttpRequestBuilder {
 }
 
 impl RequestBuilder<(PartitionKey, Vec<Event>)> for HttpRequestBuilder {
-    type Metadata = (PartitionKey, EventFinalizers);
+    type Metadata = PartitionKey;
     type Events = Vec<Event>;
     type Encoder = HttpEncoder;
     type Payload = Bytes;
@@ -32,19 +35,22 @@ impl RequestBuilder<(PartitionKey, Vec<Event>)> for HttpRequestBuilder {
     fn encode_events(
         &self,
         events: Self::Events,
-    ) -> Result<EncodeResult<Self::Payload>, Self::Error> {
+    ) -> Result<EncodeResult<Self::Payload>, PreparationError<Self::Error>> {
         // Same packing as `RequestBuilder::encode_events`. An empty OTLP body stays
         // empty: finishing a compressor with no input still emits a gzip or zstd
         // frame, and a collector rejects that body, which rejects acknowledgements
         // for spans the conversion already consumed.
-        let mut compressor = crate::sinks::util::Compressor::from(self.compression());
+        let mut compressor = Compressor::from(self.compression());
         let is_compressed = compressor.is_compressed();
-        let (written, json_size) = self.encoder().encode_input(events, &mut compressor)?;
+        let (written, json_size) = encode_to_writer(self.encoder(), events, &mut compressor)?;
         if written == 0 && self.encoder.is_otlp() {
             return Ok(EncodeResult::uncompressed(Bytes::new(), json_size));
         }
 
-        let payload = compressor.into_inner().freeze();
+        let payload = compressor
+            .finish()
+            .map_err(PreparationError::Transient)?
+            .freeze();
         let result = if is_compressed {
             let compressed_byte_size = payload.len();
             EncodeResult::compressed(payload, compressed_byte_size, json_size)
@@ -57,21 +63,26 @@ impl RequestBuilder<(PartitionKey, Vec<Event>)> for HttpRequestBuilder {
     fn split_input(
         &self,
         input: (PartitionKey, Vec<Event>),
-    ) -> (Self::Metadata, RequestMetadataBuilder, Self::Events) {
+    ) -> RequestParts<Self::Metadata, Self::Events> {
         let (partition_key, mut events) = input;
 
         let finalizers = events.take_finalizers();
         let builder = RequestMetadataBuilder::from_events(&events);
-        ((partition_key, finalizers), builder, events)
+        RequestParts {
+            metadata: partition_key,
+            request_metadata_builder: builder,
+            events,
+            finalizers,
+        }
     }
 
     fn build_request(
         &self,
-        metadata: Self::Metadata,
+        partition_key: Self::Metadata,
+        finalizers: EventFinalizers,
         request_metadata: RequestMetadata,
         payload: EncodeResult<Self::Payload>,
     ) -> Self::Request {
-        let (partition_key, finalizers) = metadata;
         HttpRequest::new(
             payload.into_payload(),
             finalizers,

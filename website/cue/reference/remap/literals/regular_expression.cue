@@ -1,7 +1,7 @@
 package metadata
 
 remap: literals: regular_expression: {
-	title:       "Regular Expression"
+	title: "Regular Expression"
 	description: """
 		A _regular expression_ literal represents a [Regular Expression](\(urls.regex)) used for string matching and
 		parsing.
@@ -19,7 +19,7 @@ remap: literals: regular_expression: {
 
 	characteristics: {
 		flags: {
-			title:       "Flags"
+			title: "Flags"
 			description: #"""
 				Regular expressions allow for flags. Flags can be combined, as in `r'(?ixm)pattern'`,
 				`r'(?im)pattern'`, etc.
@@ -42,7 +42,7 @@ remap: literals: regular_expression: {
 				Regular expressions support named capture groups, allowing extractions to be associated with keys.
 				Named captures should be preceded with a `?P<name>` declaration. This regex, for example...
 
-				```coffee
+				```vrl
 				r'(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})'
 				```
 

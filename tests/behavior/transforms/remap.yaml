@@ -281,6 +281,18 @@ transforms:
     inputs: []
     type: remap
     source: "     .tags.host = \"ook\"\n     .tags.name = .name\n     .tags.namespace = .namespace\n     .tags.type = .type\n   "
+  remap_function_event_type:
+    inputs: []
+    type: remap
+    source: "     if event_type() == \"metric\" {\n       .tags.env = \"prod\"\n     } else {\n       .env = \"prod\"\n     }\n   "
+  remap_function_is_log:
+    inputs: []
+    type: remap
+    source: "     if is_log() {\n       .env = \"prod\"\n     }\n   "
+  remap_function_is_metric:
+    inputs: []
+    type: remap
+    source: "     if is_metric() {\n       .tags.env = \"prod\"\n     }\n   "
   remap_function_encode_json:
     inputs: []
     type: remap
@@ -1131,6 +1143,56 @@ tests:
         conditions:
           - type: vrl
             source: "         .tags.name == \"example counter\" &&\n         .tags.namespace == \"zork\" &&\n         .tags.host == \"ook\" &&\n         .tags.type == \"counter\"\n       "
+  - name: remap_function_event_type_log
+    input:
+      insert_at: remap_function_event_type
+      type: log
+      log_fields:
+        message: hello
+    outputs:
+      - extract_from: remap_function_event_type
+        conditions:
+          - type: vrl
+            source: '.env == "prod"'
+  - name: remap_function_event_type_metric
+    input:
+      insert_at: remap_function_event_type
+      type: metric
+      metric:
+        name: example counter
+        kind: absolute
+        counter:
+          value: 1.0
+    outputs:
+      - extract_from: remap_function_event_type
+        conditions:
+          - type: vrl
+            source: '.tags.env == "prod"'
+  - name: remap_function_is_log
+    input:
+      insert_at: remap_function_is_log
+      type: log
+      log_fields:
+        message: hello
+    outputs:
+      - extract_from: remap_function_is_log
+        conditions:
+          - type: vrl
+            source: '.env == "prod"'
+  - name: remap_function_is_metric
+    input:
+      insert_at: remap_function_is_metric
+      type: metric
+      metric:
+        name: example counter
+        kind: absolute
+        counter:
+          value: 1.0
+    outputs:
+      - extract_from: remap_function_is_metric
+        conditions:
+          - type: vrl
+            source: '.tags.env == "prod"'
   - name: remap_function_encode_json
     input:
       insert_at: remap_function_encode_json

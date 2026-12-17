@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    fs,
-    process::Command,
-};
+use std::{collections::HashMap, fs, process::Command};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -21,6 +17,11 @@ const SKIP_FUNCTION_EXAMPLES: &[&str] = &[
     "get_hostname",
     "now",
     "get_env_var",
+    // These need a Vector event, which the runner doesn't have.
+    "event_type",
+    "is_log",
+    "is_metric",
+    "is_trace",
 ];
 
 #[derive(Debug, Deserialize)]
@@ -118,7 +119,7 @@ fn examples_to_tests(
 }
 
 fn test_from_cue_example(category: &'static str, name: &str, example: Example) -> Test {
-    use vrl::value::Value;
+    use vrl::value::{ObjectMap, Value};
 
     let Example {
         title,
@@ -136,7 +137,7 @@ fn test_from_cue_example(category: &'static str, name: &str, example: Example) -
         Some(event) => {
             serde_json::from_value::<Value>(serde_json::Value::Object(event.log)).unwrap()
         }
-        None => Value::Object(BTreeMap::default()),
+        None => Value::Object(ObjectMap::new()),
     };
 
     assert!(
