@@ -256,6 +256,7 @@ jobs:
       branch: ${{ github.event.pull_request.head.ref }}
     secrets: inherit
 
+  # Test packaging for the exact commit attached to the review.
   packaging:
     needs: validate
     if: startsWith(github.event.review.body, '/ci-run-all') || contains(github.event.review.body, '/ci-run-packaging')
@@ -266,7 +267,6 @@ jobs:
       attestations: write # Required by the reusable publish workflow's release job.
     uses: ./.github/workflows/publish.yml
     with:
-      git_ref: ${{ github.event.review.commit_id }}
       channel: custom
       skip_publish: true
     secrets: inherit

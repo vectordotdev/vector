@@ -4,6 +4,7 @@ permissions:
   contents: read # Restrictive default
 
 on:
+  # Select the branch to build in Run workflow.
   workflow_dispatch: {}
 
 jobs:
@@ -15,6 +16,5 @@ jobs:
       attestations: write # Required by the reusable publish workflow's release job.
     uses: ./.github/workflows/publish.yml
     with:
-      git_ref: ${{ github.ref }}
       channel: custom
     secrets: inherit
