@@ -351,17 +351,15 @@ fn native_to_legacy_matches_the_idx_mapping_cases() {
     );
 }
 
-#[test]
-fn protobuf_event_round_trip_preserves_strings_and_bytes() {
+fn disk_buffer_round_trip(event: &ObjectMap) -> vector_core::event::TraceEvent {
     use prost::Message;
     use vector_core::event::{Event, EventArray, TraceEvent, TraceLayout, proto};
 
-    let decoded = decode_tracer_payload(sample_payload()).unwrap();
     let mut trace = TraceEvent::default();
     trace
         .metadata_mut()
         .set_trace_layout(TraceLayout::DatadogIdx);
-    *trace.value_mut() = Value::Object(decoded[0].clone());
+    *trace.value_mut() = Value::Object(event.clone());
 
     let encoded_bytes =
         proto::EventArray::from(EventArray::from(Event::Trace(trace))).encode_to_vec();
@@ -369,7 +367,17 @@ fn protobuf_event_round_trip_preserves_strings_and_bytes() {
     let EventArray::Traces(mut traces) = EventArray::try_from(decoded_proto).unwrap() else {
         panic!("expected trace event array");
     };
-    let round_tripped = traces.remove(0);
+    traces.remove(0)
+}
+
+fn string_ref(strings: &[String], value: &str) -> u32 {
+    u32::try_from(strings.iter().position(|s| s == value).unwrap()).unwrap()
+}
+
+#[test]
+fn protobuf_event_round_trip_preserves_strings_and_bytes() {
+    let decoded = decode_tracer_payload(sample_payload()).unwrap();
+    let round_tripped = disk_buffer_round_trip(&decoded[0]);
     let event = round_tripped.as_map();
 
     // Confirm `vector-core` decoded string attributes as `Value::Bytes` so this test
@@ -387,24 +395,16 @@ fn protobuf_event_round_trip_preserves_strings_and_bytes() {
     let reencoded = encode_tracer_payload(event);
     let table = idx::StringTable::new(&reencoded.strings);
     let encoded_span = &reencoded.chunks[0].spans[0];
-    let str_key_ref = reencoded
-        .strings
-        .iter()
-        .position(|s| s == "str-key")
-        .unwrap();
-    let bytes_key_ref = reencoded
-        .strings
-        .iter()
-        .position(|s| s == "bytes-key")
-        .unwrap();
+    let str_key_ref = string_ref(&reencoded.strings, "str-key");
+    let bytes_key_ref = string_ref(&reencoded.strings, "bytes-key");
     assert!(matches!(
-        encoded_span.attributes.get(&u32::try_from(str_key_ref).unwrap()),
+        encoded_span.attributes.get(&str_key_ref),
         Some(AnyValue {
             value: Some(IdxValue::StringValueRef(idx_ref))
         }) if table.get(*idx_ref) == Ok("hello")
     ));
     assert!(matches!(
-        encoded_span.attributes.get(&u32::try_from(bytes_key_ref).unwrap()),
+        encoded_span.attributes.get(&bytes_key_ref),
         Some(AnyValue {
             value: Some(IdxValue::BytesValue(data))
         }) if data == b"hi"
@@ -636,7 +636,7 @@ fn legacy_tracer_payload_decodes_to_native() {
     let root = spans[0].as_object().unwrap();
     assert_eq!(
         root.get("span_id").unwrap(),
-        &Value::from(format!("{high_id:016x}"))
+        &Value::from("fffffffffffffffa")
     );
     assert_eq!(
         root.get("parent_id").unwrap(),
@@ -689,7 +689,7 @@ fn legacy_tracer_payload_decodes_to_native() {
     assert_eq!(child.get("kind").unwrap(), &Value::from("unknown"));
     assert_eq!(
         child.get("parent_id").unwrap(),
-        &Value::from(format!("{high_id:016x}"))
+        &Value::from("fffffffffffffffa")
     );
 }
 
@@ -891,7 +891,7 @@ fn non_utf8_bytes_attribute_encodes_as_bytes_value() {
         Value::Object(ObjectMap::from([("bin".into(), Value::Bytes(raw.clone()))])),
     )]);
     let encoded = encode_tracer_payload(&event);
-    let key_ref = u32::try_from(encoded.strings.iter().position(|s| s == "bin").unwrap()).unwrap();
+    let key_ref = string_ref(&encoded.strings, "bin");
     assert_eq!(
         encoded.chunks[0].attributes.get(&key_ref),
         Some(&AnyValue {
@@ -902,9 +902,6 @@ fn non_utf8_bytes_attribute_encodes_as_bytes_value() {
 
 #[test]
 fn colliding_key_value_lists_are_escaped_and_round_trip() {
-    use prost::Message;
-    use vector_core::event::{Event, EventArray, TraceEvent, TraceLayout, proto};
-
     let strings = Strings::new();
     let span = idx::Span {
         attributes: strings.map(vec![
@@ -929,18 +926,7 @@ fn colliding_key_value_lists_are_escaped_and_round_trip() {
     };
 
     let decoded = decode_tracer_payload(payload).unwrap();
-    let mut trace = TraceEvent::default();
-    trace
-        .metadata_mut()
-        .set_trace_layout(TraceLayout::DatadogIdx);
-    *trace.value_mut() = Value::Object(decoded[0].clone());
-    let encoded_bytes =
-        proto::EventArray::from(EventArray::from(Event::Trace(trace))).encode_to_vec();
-    let decoded_proto = proto::EventArray::decode(encoded_bytes.as_slice()).unwrap();
-    let EventArray::Traces(mut traces) = EventArray::try_from(decoded_proto).unwrap() else {
-        panic!("expected trace event array");
-    };
-    let buffered = traces.remove(0);
+    let buffered = disk_buffer_round_trip(&decoded[0]);
     let event = buffered.as_map();
 
     // `native_to_legacy` keeps both in `meta` as JSON, never moving them to `meta_struct`.
@@ -964,14 +950,7 @@ fn colliding_key_value_lists_are_escaped_and_round_trip() {
     let reencoded = encode_tracer_payload(event);
     let table = idx::StringTable::new(&reencoded.strings);
     let encoded_span = &reencoded.chunks[0].spans[0];
-    let bytes_obj_ref = u32::try_from(
-        reencoded
-            .strings
-            .iter()
-            .position(|s| s == "user-bytes-obj")
-            .unwrap(),
-    )
-    .unwrap();
+    let bytes_obj_ref = string_ref(&reencoded.strings, "user-bytes-obj");
     match encoded_span.attributes.get(&bytes_obj_ref) {
         Some(AnyValue {
             value: Some(IdxValue::KeyValueList(list)),
@@ -989,4 +968,46 @@ fn colliding_key_value_lists_are_escaped_and_round_trip() {
     }
     let round_tripped = decode_tracer_payload(reencoded).unwrap();
     assert_eq!(round_tripped, decoded);
+}
+
+#[test]
+fn integer_timestamps_are_preserved_in_idx_and_legacy_outputs() {
+    use chrono::{TimeZone, Utc};
+
+    let start_nanos: i64 = 1_700_000_000_123_456_789;
+    let event_nanos: i64 = 1_700_000_001_000_000_000;
+    let event = value!({
+        spans: [{
+            start: start_nanos,
+            events: [{
+                time: event_nanos,
+                name: "tick",
+            }],
+        }],
+    });
+    let event = event.as_object().unwrap();
+
+    let encoded = encode_tracer_payload(event);
+    let encoded_span = &encoded.chunks[0].spans[0];
+    assert_eq!(encoded_span.start, u64::try_from(start_nanos).unwrap());
+    assert_eq!(
+        encoded_span.events[0].time,
+        u64::try_from(event_nanos).unwrap()
+    );
+
+    let legacy = native_to_legacy(event);
+    let legacy_span = legacy.get("spans").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        legacy_span.get("start").unwrap(),
+        &Value::from(Utc.timestamp_nanos(start_nanos))
+    );
+    let legacy_event = legacy_span.get("span_events").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        legacy_event.get("time_unix_nano").unwrap(),
+        &Value::from(Utc.timestamp_nanos(event_nanos))
+    );
 }

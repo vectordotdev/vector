@@ -1,4 +1,5 @@
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use bytes::Bytes;
 use fixed_decimal::{Decimal, FloatPrecision};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use vector_core::event::{ObjectMap, Value};
@@ -175,56 +176,42 @@ fn split_span_attributes(attributes: Option<&ObjectMap>) -> SpanAttributes {
         return split;
     };
     for (key, value) in attributes {
-        match value {
-            Value::String(text) => {
-                split.meta.insert(key.clone(), Value::String(text.clone()));
-            }
-            Value::Bytes(bytes) => {
-                split.meta.insert(
-                    key.clone(),
-                    Value::from(String::from_utf8_lossy(bytes).into_owned()),
-                );
-            }
-            Value::Boolean(bool_value) => {
-                split.meta.insert(
-                    key.clone(),
-                    Value::from(if *bool_value { "true" } else { "false" }),
-                );
-            }
-            Value::Integer(int_value) => {
-                split
-                    .metrics
-                    .insert(key.clone(), metric_from_int(*int_value));
-            }
-            Value::Float(float_value) => {
-                split
-                    .metrics
-                    .insert(key.clone(), Value::Float(*float_value));
-            }
-            Value::Null => {
-                split.metrics.insert(key.clone(), Value::Null);
-            }
+        let (target, projected) = match value {
+            Value::String(text) => (&mut split.meta, Value::String(text.clone())),
+            Value::Bytes(bytes) => (
+                &mut split.meta,
+                Value::from(String::from_utf8_lossy(bytes).into_owned()),
+            ),
+            Value::Boolean(bool_value) => (
+                &mut split.meta,
+                Value::from(if *bool_value { "true" } else { "false" }),
+            ),
+            Value::Integer(int_value) => (&mut split.metrics, metric_from_int(*int_value)),
+            Value::Float(float_value) => (&mut split.metrics, Value::Float(*float_value)),
+            Value::Null => (&mut split.metrics, Value::Null),
             Value::Object(entries) => {
                 if let Some(bytes) = as_tagged_bytes(entries) {
-                    split.meta_struct.insert(key.clone(), Value::Bytes(bytes));
+                    (
+                        &mut split.meta_struct,
+                        Value::Bytes(Bytes::copy_from_slice(bytes)),
+                    )
                 } else {
-                    split
-                        .meta
-                        .insert(key.clone(), Value::from(json_text(&value_to_json(value))));
+                    (
+                        &mut split.meta,
+                        Value::from(json_text(&value_to_json(value))),
+                    )
                 }
             }
-            Value::Array(_) => {
-                split
-                    .meta
-                    .insert(key.clone(), Value::from(json_text(&value_to_json(value))));
-            }
-            Value::Timestamp(_) | Value::Regex(_) => {
-                split.meta.insert(
-                    key.clone(),
-                    Value::from(value.to_string_lossy().into_owned()),
-                );
-            }
-        }
+            Value::Array(_) => (
+                &mut split.meta,
+                Value::from(json_text(&value_to_json(value))),
+            ),
+            Value::Timestamp(_) | Value::Regex(_) => (
+                &mut split.meta,
+                Value::from(value.to_string_lossy().into_owned()),
+            ),
+        };
+        target.insert(key.clone(), projected);
     }
     split
 }
@@ -258,7 +245,7 @@ fn value_as_legacy_string(value: &Value) -> String {
         Value::Null => "NaN".to_owned(),
         Value::Object(entries) => {
             if let Some(bytes) = as_tagged_bytes(entries) {
-                String::from_utf8_lossy(&bytes).into_owned()
+                String::from_utf8_lossy(bytes).into_owned()
             } else {
                 json_text(&value_to_json(value))
             }
@@ -308,7 +295,7 @@ fn value_to_json(value: &Value) -> JsonValue {
         Value::Array(items) => JsonValue::Array(items.iter().map(value_to_json).collect()),
         Value::Object(entries) => {
             if let Some(bytes) = as_tagged_bytes(entries) {
-                return JsonValue::String(BASE64_STANDARD.encode(&bytes));
+                return JsonValue::String(BASE64_STANDARD.encode(bytes));
             }
             let entries = as_escaped_object(entries).unwrap_or(entries);
             let mut object = JsonMap::new();

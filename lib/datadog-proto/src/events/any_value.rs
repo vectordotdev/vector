@@ -22,13 +22,13 @@ pub(super) fn bytes_value(bytes: Bytes) -> Value {
     )]))
 }
 
-pub(super) fn as_tagged_bytes(entries: &ObjectMap) -> Option<Bytes> {
+pub(super) fn as_tagged_bytes(entries: &ObjectMap) -> Option<&[u8]> {
     if entries.len() != 1 {
         return None;
     }
     match entries.get(BYTES_TAG_KEY)? {
-        Value::Bytes(bytes) => Some(bytes.clone()),
-        Value::String(text) => Some(Bytes::copy_from_slice(text.as_bytes())),
+        Value::Bytes(bytes) => Some(bytes.as_ref()),
+        Value::String(text) => Some(text.as_bytes()),
         _ => None,
     }
 }

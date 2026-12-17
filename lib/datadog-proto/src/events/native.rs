@@ -145,6 +145,31 @@ struct TracerFields<'a> {
     payload_attributes: ObjectMap,
 }
 
+impl TracerFields<'_> {
+    fn to_object(&self) -> ObjectMap {
+        ObjectMap::from([
+            ("container_id".into(), Value::from(self.container_id)),
+            ("language_name".into(), Value::from(self.language_name)),
+            (
+                "language_version".into(),
+                Value::from(self.language_version),
+            ),
+            ("tracer_version".into(), Value::from(self.tracer_version)),
+            ("runtime_id".into(), Value::from(self.runtime_id)),
+            ("app_version".into(), Value::from(self.app_version)),
+            ("payload_env".into(), Value::from(self.payload_env)),
+            (
+                "payload_hostname".into(),
+                Value::from(self.payload_hostname),
+            ),
+            (
+                "payload_attributes".into(),
+                Value::Object(self.payload_attributes.clone()),
+            ),
+        ])
+    }
+}
+
 fn decode_chunk(
     table: &StringTable<'_>,
     fields: &TracerFields<'_>,
@@ -155,25 +180,8 @@ fn decode_chunk(
         .into_iter()
         .map(|span| decode_span(table, &span).map(Value::Object))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ObjectMap::from([
-        ("container_id".into(), Value::from(fields.container_id)),
-        ("language_name".into(), Value::from(fields.language_name)),
-        (
-            "language_version".into(),
-            Value::from(fields.language_version),
-        ),
-        ("tracer_version".into(), Value::from(fields.tracer_version)),
-        ("runtime_id".into(), Value::from(fields.runtime_id)),
-        ("app_version".into(), Value::from(fields.app_version)),
-        ("payload_env".into(), Value::from(fields.payload_env)),
-        (
-            "payload_hostname".into(),
-            Value::from(fields.payload_hostname),
-        ),
-        (
-            "payload_attributes".into(),
-            Value::Object(fields.payload_attributes.clone()),
-        ),
+    let mut object = fields.to_object();
+    object.extend([
         ("priority".into(), Value::from(i64::from(chunk.priority))),
         ("origin".into(), Value::from(table.get(chunk.origin_ref)?)),
         ("dropped".into(), Value::from(chunk.dropped_trace)),
@@ -194,7 +202,8 @@ fn decode_chunk(
             )?),
         ),
         ("spans".into(), Value::Array(spans)),
-    ]))
+    ]);
+    Ok(object)
 }
 
 fn decode_span(table: &StringTable<'_>, span: &idx::Span) -> Result<ObjectMap, InvalidStringRef> {
@@ -307,11 +316,14 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
             chunk.tags.remove(SAMPLING_MECHANISM_TAG);
         }
     } else {
-        sampling_mechanism = extract_sampling_mechanism(&mut chunk.spans, root_index);
+        sampling_mechanism =
+            take_from_root_first(&mut chunk.spans, root_index, take_sampling_mechanism)
+                .unwrap_or(0);
     }
 
     let trace_low = root_index.map_or(0, |index| chunk.spans[index].trace_id);
-    let trace_high = extract_trace_id_high(&mut chunk.spans, root_index);
+    let trace_high =
+        take_from_root_first(&mut chunk.spans, root_index, take_trace_id_high).unwrap_or(0);
     let trace_id = format_trace_id_hex(trace_high, trace_low);
 
     let spans = chunk
@@ -320,25 +332,8 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
         .map(|span| Value::Object(decode_legacy_span(span)))
         .collect();
 
-    ObjectMap::from([
-        ("container_id".into(), Value::from(fields.container_id)),
-        ("language_name".into(), Value::from(fields.language_name)),
-        (
-            "language_version".into(),
-            Value::from(fields.language_version),
-        ),
-        ("tracer_version".into(), Value::from(fields.tracer_version)),
-        ("runtime_id".into(), Value::from(fields.runtime_id)),
-        ("app_version".into(), Value::from(fields.app_version)),
-        ("payload_env".into(), Value::from(fields.payload_env)),
-        (
-            "payload_hostname".into(),
-            Value::from(fields.payload_hostname),
-        ),
-        (
-            "payload_attributes".into(),
-            Value::Object(fields.payload_attributes.clone()),
-        ),
+    let mut object = fields.to_object();
+    object.extend([
         ("priority".into(), Value::from(i64::from(chunk.priority))),
         ("origin".into(), Value::from(chunk.origin)),
         ("dropped".into(), Value::from(chunk.dropped_trace)),
@@ -352,24 +347,20 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
             Value::Object(string_map_to_object(chunk.tags)),
         ),
         ("spans".into(), Value::Array(spans)),
-    ])
+    ]);
+    object
 }
 
-fn extract_sampling_mechanism(spans: &mut [trace::Span], root_index: Option<usize>) -> u32 {
-    if let Some(index) = root_index
-        && let Some(mechanism) = take_sampling_mechanism(&mut spans[index])
-    {
-        return mechanism;
-    }
-    for (index, span) in spans.iter_mut().enumerate() {
-        if Some(index) == root_index {
-            continue;
-        }
-        if let Some(mechanism) = take_sampling_mechanism(span) {
-            return mechanism;
-        }
-    }
-    0
+fn take_from_root_first<T>(
+    spans: &mut [trace::Span],
+    root_index: Option<usize>,
+    take: fn(&mut trace::Span) -> Option<T>,
+) -> Option<T> {
+    let others = (0..spans.len()).filter(|&index| Some(index) != root_index);
+    root_index
+        .into_iter()
+        .chain(others)
+        .find_map(|index| take(&mut spans[index]))
 }
 
 fn take_sampling_mechanism(span: &mut trace::Span) -> Option<u32> {
@@ -385,23 +376,6 @@ fn take_sampling_mechanism(span: &mut trace::Span) -> Option<u32> {
         .filter(|&mechanism| mechanism != 0)?;
     span.meta.remove(SAMPLING_MECHANISM_TAG);
     Some(mechanism)
-}
-
-fn extract_trace_id_high(spans: &mut [trace::Span], root_index: Option<usize>) -> u64 {
-    if let Some(index) = root_index
-        && let Some(high) = take_trace_id_high(&mut spans[index])
-    {
-        return high;
-    }
-    for (index, span) in spans.iter_mut().enumerate() {
-        if Some(index) == root_index {
-            continue;
-        }
-        if let Some(high) = take_trace_id_high(span) {
-            return high;
-        }
-    }
-    0
 }
 
 fn take_trace_id_high(span: &mut trace::Span) -> Option<u64> {
@@ -675,7 +649,15 @@ impl Interner {
 }
 
 pub(super) fn trace_halves(text: &str) -> (u64, u64) {
-    split_trace_id(&trace_id_bytes(text))
+    let padded;
+    let hex = if text.len() == 32 && text.is_ascii() {
+        text
+    } else {
+        padded = format!("{text:0>32}");
+        padded.get(padded.len().saturating_sub(32)..).unwrap_or("")
+    };
+    let (high_hex, low_hex) = hex.split_at_checked(16).unwrap_or(("", ""));
+    (parse_u64_hex(high_hex), parse_u64_hex(low_hex))
 }
 
 fn format_trace_id_hex(high: u64, low: u64) -> String {
@@ -688,18 +670,7 @@ fn trace_id_hex(bytes: &[u8]) -> String {
 }
 
 fn trace_id_bytes(text: &str) -> Vec<u8> {
-    let (high_hex, low_hex) = if text.len() == 32 && text.is_ascii() {
-        text.split_at(16)
-    } else {
-        let padded = format!("{text:0>32}");
-        let hex = padded.get(padded.len().saturating_sub(32)..).unwrap_or("");
-        let (high_hex, low_hex) = hex.split_at_checked(16).unwrap_or(("", ""));
-        let high = u64::from_str_radix(high_hex, 16).unwrap_or(0);
-        let low = u64::from_str_radix(low_hex, 16).unwrap_or(0);
-        return join_trace_id(high, low).to_vec();
-    };
-    let high = u64::from_str_radix(high_hex, 16).unwrap_or(0);
-    let low = u64::from_str_radix(low_hex, 16).unwrap_or(0);
+    let (high, low) = trace_halves(text);
     join_trace_id(high, low).to_vec()
 }
 
@@ -741,10 +712,11 @@ pub(super) fn field_array<'a>(map: &'a ObjectMap, key: &str) -> &'a [Value] {
 }
 
 pub(super) fn field_timestamp(map: &ObjectMap, key: &str) -> Value {
-    map.get(key)
-        .filter(|value| matches!(value, Value::Timestamp(_)))
-        .cloned()
-        .unwrap_or_else(|| timestamp_from_nanos(0))
+    match map.get(key) {
+        Some(value @ Value::Timestamp(_)) => value.clone(),
+        Some(Value::Integer(nanos)) => Value::from(Utc.timestamp_nanos(*nanos)),
+        _ => timestamp_from_nanos(0),
+    }
 }
 
 #[allow(
