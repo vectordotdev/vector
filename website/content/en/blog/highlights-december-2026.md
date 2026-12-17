@@ -183,8 +183,8 @@ You can now see how much CPU individual [transforms](https://github.com/vectordo
 
 ##### **Before upgrading**
 
-* **Review configurations that use interpolation.** Starting in `0.62`, Vector [parses configuration before substituting environment variables and secrets](https://github.com/vectordotdev/vector/pull/26475), so quotes and newlines in values stay within their fields ([@pront](https://github.com/pront)). The [0.62 upgrade guide]({{< ref "/releases/0.62.0/#upgrade-guide" >}}) explains the removal of structural interpolation and how to opt in to environment-variable interpolation.
-* **Update your APT or YUM repository signing key.** The key changed on December 8. If you haven't migrated, follow the [migration instructions](/deprecations/#package-repository-signing-key) ([@pront](https://github.com/pront), [@evazorro](https://github.com/evazorro)) before your next package update.
+* **Review configurations that use interpolation.** Starting in `0.62`, Vector [parses configuration before substituting environment variables and secrets](https://github.com/vectordotdev/vector/pull/26475), so quotes and newlines in values stay within their fields. The [0.62 upgrade guide]({{< ref "/releases/0.62.0/#upgrade-guide" >}}) explains the removal of structural interpolation and how to opt in to environment-variable interpolation.
+* **Update your APT or YUM repository signing key.** The key changed on December 8. If you haven't migrated, follow the [migration instructions](/deprecations/#package-repository-signing-key) before your next package update.
 
 See the [release notes]({{< ref "/releases" >}}) for all changes and upgrade steps.
 
