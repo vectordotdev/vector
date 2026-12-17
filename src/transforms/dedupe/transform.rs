@@ -322,7 +322,11 @@ mod tests {
         for name in 'a'..='z' {
             field_ids.get(name.to_string().as_str().into(), &[]);
         }
-        assert!(field_ids.by_name.len() <= 1024 / 64);
+        let entry_bytes = size_of::<KeyString>()
+            + size_of::<Option<FieldId>>()
+            + LRU_ENTRY_OVERHEAD_BYTES
+            + "a".len();
+        assert_eq!(field_ids.by_name.len(), 26.min(1024 / entry_bytes));
         assert_accounted(&field_ids);
     }
 
