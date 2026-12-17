@@ -77,13 +77,23 @@ impl ValidatedSink for ShutdownSinkConfig {
     async fn build(
         &self,
         _validated: &Self::Validated,
-        _cx: SinkContext,
+        cx: SinkContext,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
         let sink = self.sink.lock().unwrap().take().unwrap();
-        Ok((
-            VectorSink::from_event_streamsink(sink),
-            Box::pin(async { Ok(()) }),
-        ))
+        let sink = match sink {
+            ShutdownSink::Retry {
+                started,
+                resume,
+                detached,
+            } => VectorSink::from_event_streamsink(RetrySink {
+                started,
+                resume,
+                detached,
+                input_detach: cx.input_detach,
+            }),
+            sink => VectorSink::from_event_streamsink(sink),
+        };
+        Ok((sink, Box::pin(async { Ok(()) })))
     }
 }
 
@@ -96,6 +106,12 @@ enum ShutdownSink {
     HoldFinalizers {
         finalizers: mpsc::UnboundedSender<EventFinalizers>,
         eof: oneshot::Sender<()>,
+    },
+    /// Simulates a socket retry which drops its pending event on input detachment.
+    Retry {
+        started: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+        detached: oneshot::Sender<()>,
     },
     /// Reads one event per permit and forwards it, unacknowledged, to the test.
     Permits {
@@ -156,6 +172,7 @@ impl StreamSink<Event> for ShutdownSink {
                 }
                 eof.send(()).unwrap();
             }
+            Self::Retry { .. } => unreachable!("retry sink is constructed separately"),
             Self::Permits { permits, output } => {
                 while let Ok(permit) = permits.acquire().await {
                     permit.forget();
@@ -166,6 +183,44 @@ impl StreamSink<Event> for ShutdownSink {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+struct RetrySink {
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+    detached: oneshot::Sender<()>,
+    input_detach: Option<stream_cancel::Tripwire>,
+}
+
+#[async_trait]
+impl StreamSink<Event> for RetrySink {
+    async fn run(self: Box<Self>, mut input: BoxStream<'_, Event>) -> Result<(), ()> {
+        let Self {
+            started,
+            resume,
+            detached,
+            input_detach,
+        } = *self;
+        let mut event = input.next().await.unwrap();
+        started.send(()).unwrap();
+        let detach = async {
+            if let Some(tripwire) = input_detach
+                && tripwire.await
+            {
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = resume => event.take_finalizers().update_status(EventStatus::Delivered),
+            () = detach => {
+                detached.send(()).unwrap();
+                event.take_finalizers().update_status(EventStatus::Errored);
+            }
+        }
+        while input.next().await.is_some() {}
         Ok(())
     }
 }
@@ -728,6 +783,103 @@ fn unlimited_permits_sink() -> (ShutdownSink, mpsc::UnboundedReceiver<Event>) {
     (sink, events)
 }
 
+/// A handoff lets a pending retry finish, or replays it if the deadline expires.
+async fn assert_retry_handoff_replays_only_unfinished(release_retry: bool) {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, source) = basic_source();
+    let (kept_events, kept_sink) = basic_sink(16);
+    tokio::spawn(kept_events.for_each(|_| async {}));
+    let mut base = Config::builder();
+    base.set_data_dir(dir.path());
+    base.graceful_shutdown_duration = Some(Duration::from_millis(500));
+    base.add_source("in", source);
+    base.add_sink("kept", &["in"], kept_sink);
+    let (started, started_rx) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    let mut resume = Some(resume);
+    let (detached, mut detached_rx) = oneshot::channel();
+    let mut initial = base.clone();
+    initial.add_sink_outer(
+        "out",
+        disk_buffered_sink(
+            "in",
+            ShutdownSink::Retry {
+                started,
+                resume: resume_rx,
+                detached,
+            },
+        ),
+    );
+    let (mut topology, _) = start_topology(initial.build().unwrap(), false).await;
+    input
+        .send_event(Event::Log(LogEvent::from("retry")))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    topology
+        .reload_config_and_respawn(base.clone().build().unwrap(), ExtraContext::default())
+        .await
+        .unwrap();
+
+    let (new_sink, mut events) = unlimited_permits_sink();
+    let received = tokio::spawn(async move {
+        let mut received = Vec::new();
+        while let Some(event) = events.recv().await {
+            received.push(into_message(event));
+        }
+        received
+    });
+    let mut readd = base;
+    readd.add_sink_outer("out", disk_buffered_sink("in", new_sink));
+    let mut reload =
+        spawn(topology.reload_config_and_respawn(readd.build().unwrap(), ExtraContext::default()));
+    assert_pending!(reload.poll());
+    if release_retry {
+        tokio::select! {
+            result = &mut reload => panic!("reload finished before the retry was released: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        resume.take().unwrap().send(()).unwrap();
+    }
+    timeout(Duration::from_secs(5), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !matches!(detached_rx.try_recv(), Ok(())),
+        "retry was detached and discarded"
+    );
+    drop(resume);
+    drop(input);
+    assert!(
+        timeout(Duration::from_secs(5), topology.stop())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        received.await.unwrap(),
+        if release_retry {
+            Vec::<String>::new()
+        } else {
+            vec!["retry".to_owned()]
+        }
+    );
+}
+
+#[tokio::test]
+async fn topology_handoff_finishes_retry_within_deadline() {
+    Box::pin(assert_retry_handoff_replays_only_unfinished(true)).await;
+}
+
+#[tokio::test]
+async fn topology_handoff_replays_retry_after_deadline() {
+    Box::pin(assert_retry_handoff_replays_only_unfinished(false)).await;
+}
+
 #[tokio::test]
 async fn topology_keeps_draining_removed_sink_with_memory_stage_when_readded() {
     let buffer = BufferConfig::Chained(vec![
@@ -868,6 +1020,11 @@ async fn assert_readded_disk_buffer_sink_resumes(
     );
     assert_pending!(reload.poll());
     if release_old_sink {
+        // Give the reload time to stop buffer reads before the sink polls its input again.
+        tokio::select! {
+            result = &mut reload => panic!("reload finished before the sink was released: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
         test.old_permits.add_permits(1);
     }
     timeout(Duration::from_secs(5), reload)

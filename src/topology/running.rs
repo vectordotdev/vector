@@ -77,6 +77,7 @@ pub struct RunningTopology {
     tasks: HashMap<ComponentKey, TaskHandle>,
     shutdown_coordinator: SourceShutdownCoordinator,
     detach_triggers: HashMap<ComponentKey, DisabledTrigger>,
+    handoff_triggers: HashMap<ComponentKey, DisabledTrigger>,
     pub(crate) config: Config,
     pub(crate) abort_tx: mpsc::UnboundedSender<ShutdownError>,
     watch: (WatchTx, WatchRx),
@@ -227,6 +228,7 @@ impl RunningTopology {
             component_type_names: HashMap::new(),
             shutdown_coordinator: SourceShutdownCoordinator::default(),
             detach_triggers: HashMap::new(),
+            handoff_triggers: HashMap::new(),
             source_tasks: HashMap::new(),
             tasks: HashMap::new(),
             abort_tx,
@@ -843,7 +845,7 @@ impl RunningTopology {
             .iter()
             .chain(diff.enrichment_tables.sinks.to_remove.iter())
             .collect::<Vec<_>>();
-        // Removed sinks that drain their disk buffers in the background keep their detach
+        // Removed sinks that drain their disk buffers in the background keep their handoff
         // triggers, so that a later reload can stop them to reopen their buffers.
         let mut draining_triggers = HashMap::new();
         for key in &removed_sinks {
@@ -877,7 +879,7 @@ impl RunningTopology {
                 // memory-stage events can be preserved or reported as dropped.
                 if drain_in_background
                     && buffer.has_only_disk_stages()
-                    && let Some(trigger) = self.detach_triggers.remove(*key)
+                    && let Some(trigger) = self.handoff_triggers.remove(*key)
                 {
                     draining_triggers.insert(*key, (trigger, buffer_dirs));
                 }
@@ -1258,6 +1260,10 @@ impl RunningTopology {
             .detach_triggers
             .remove(key)
             .map(|trigger| self.detach_triggers.insert(key.clone(), trigger.into()));
+        new_pieces
+            .handoff_triggers
+            .remove(key)
+            .map(|trigger| self.handoff_triggers.insert(key.clone(), trigger.into()));
     }
 
     fn remove_outputs(&mut self, key: &ComponentKey) {
@@ -1267,6 +1273,7 @@ impl RunningTopology {
     fn remove_inputs(&mut self, key: &ComponentKey, diff: &ConfigDiff, new_config: &Config) {
         self.inputs.remove(key);
         self.detach_triggers.remove(key);
+        self.handoff_triggers.remove(key);
 
         let old_inputs = self.config.inputs_for_node(key).expect("node exists");
         let new_inputs = new_config
