@@ -91,7 +91,7 @@ impl Cli {
                 "--platform",
                 self.target.platform(),
                 "--file",
-                "scripts/native/Dockerfile.alpine",
+                "scripts/environment/Dockerfile.musl",
                 "--build-arg",
                 &format!("RUST_VERSION={version}"),
                 "--build-arg",

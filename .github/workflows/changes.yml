@@ -355,7 +355,7 @@ jobs:
               - "Cross.toml"
               - "Makefile"
               - "scripts/cross/**"
-              - "scripts/native/Dockerfile.alpine"
+              - "scripts/environment/Dockerfile.musl"
               - "vdev/src/commands/build/linux.rs"
               - "vdev/src/commands/build/mod.rs"
               - "tests/data/native-release-smoke.yaml"
