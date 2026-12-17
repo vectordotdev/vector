@@ -438,7 +438,8 @@ impl BufferConfig {
             warn!(
                 %buffer_id,
                 stage_count = self.stages().len(),
-                "Overflow buffers should have exactly two stages, with memory first and disk second."
+                "This overflow buffer layout will soon be deprecated. \
+                 Use exactly two stages, with memory first and disk second."
             );
         }
 
