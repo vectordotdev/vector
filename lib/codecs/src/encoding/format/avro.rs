@@ -308,7 +308,7 @@ impl AvroOcfSerializerConfig {
     pub const fn new(options: AvroSerializerOptions) -> Self {
         Self {
             avro: options,
-            compression: BatchSerializerCompression::None,
+            compression: BatchSerializerCompression::Snappy,
         }
     }
 
@@ -573,6 +573,21 @@ mod tests {
                 .unwrap();
             assert_eq!(records.len(), 1, "round trip failed for {codec_name}");
         }
+    }
+
+    #[test]
+    fn avro_ocf_defaults_to_snappy_when_compression_is_omitted() {
+        let config: AvroOcfSerializerConfig =
+            serde_json::from_value(serde_json::json!({"schema": schema_str()})).unwrap();
+        assert_eq!(config.compression, BatchSerializerCompression::Snappy);
+    }
+
+    #[test]
+    fn avro_ocf_constructor_defaults_to_snappy() {
+        let config = AvroOcfSerializerConfig::new(AvroSerializerOptions {
+            schema: schema_str(),
+        });
+        assert_eq!(config.compression, BatchSerializerCompression::Snappy);
     }
 
     #[test]

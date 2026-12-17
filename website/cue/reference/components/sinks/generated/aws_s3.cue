@@ -123,6 +123,7 @@ generated: components: sinks: aws_s3: configuration: {
 						description: "The compression algorithm to use for the encoded batch file."
 						required:    false
 						type: string: {
+							default: "snappy"
 							enum: {
 								deflate: "Uses Avro OCF Deflate compression."
 								gzip:    "Uses Gzip compression. Level must be between 1 and 9."

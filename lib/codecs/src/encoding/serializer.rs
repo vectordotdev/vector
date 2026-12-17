@@ -156,9 +156,9 @@ impl Default for SerializerConfig {
 #[serde(tag = "algorithm", rename_all = "snake_case")]
 pub enum BatchSerializerCompression {
     /// Writes uncompressed batch files.
-    #[default]
     None,
     /// Uses Snappy compression.
+    #[default]
     Snappy,
     /// Uses Avro OCF Deflate compression.
     Deflate,

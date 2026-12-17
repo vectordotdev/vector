@@ -79,7 +79,7 @@ pub enum ParquetSchemaMode {
 ///
 /// Either `schema_file` must be provided, or `schema_mode` must be set to `auto_infer`.
 #[configurable_component]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ParquetSerializerConfig {
     /// Path to a native Parquet schema file (`.schema`).
     ///
@@ -95,16 +95,6 @@ pub struct ParquetSerializerConfig {
     /// Controls how events with fields not present in the schema are handled.
     #[serde(default)]
     pub schema_mode: ParquetSchemaMode,
-}
-
-impl Default for ParquetSerializerConfig {
-    fn default() -> Self {
-        Self {
-            schema_file: None,
-            compression: ParquetCompression::Snappy,
-            schema_mode: ParquetSchemaMode::default(),
-        }
-    }
 }
 
 impl ParquetSerializerConfig {
@@ -641,6 +631,13 @@ mod tests {
             .expect("Empty events should succeed");
 
         assert!(buffer.is_empty(), "Buffer should be empty for empty events");
+    }
+
+    #[test]
+    fn parquet_defaults_to_snappy_when_compression_is_omitted() {
+        let config: ParquetSerializerConfig =
+            serde_json::from_value(serde_json::json!({"schema_mode": "auto_infer"})).unwrap();
+        assert_eq!(config.compression, ParquetCompression::Snappy);
     }
 
     #[test]
