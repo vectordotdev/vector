@@ -3,7 +3,5 @@ sinks:
     type: opentelemetry
     inputs:
       - my-source-or-transform-id
-    encoding:
-      codec: otlp
-    protocol: http
+    protocol: grpc
     uri: https://10.22.212.22:9000/endpoint

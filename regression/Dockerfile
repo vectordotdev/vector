@@ -1,8 +1,9 @@
 #
 # VECTOR BUILDER
 #
-ARG RUST_VERSION=1
-FROM docker.io/rust:${RUST_VERSION}-slim-trixie AS builder
+# Refresh the index digest with
+# docker buildx imagetools inspect docker.io/rust:1-slim-trixie
+FROM docker.io/rust:1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
 
 # Copy the whole scripts/environment/ tree so prepare.sh can source its sibling
 # scripts on older checkouts in regression baseline builds.
