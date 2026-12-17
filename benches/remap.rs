@@ -265,7 +265,8 @@ fn benchmark_remap_huge(c: &mut Criterion) {
     group.finish();
 }
 
-// Small edits to large metrics, which are checked when the program ends.
+// The cost of checking metric edits when the program ends: one tag on a metric with many tags, and
+// the count of histograms with more and more buckets.
 fn benchmark_remap_metrics(c: &mut Criterion) {
     let tags = (0..100)
         .map(|index| (format!("tag_{index}"), "value".to_owned()))

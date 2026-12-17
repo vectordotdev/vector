@@ -10,18 +10,30 @@ type by writing the value of the new type. Logs and traces aren't affected.
 
 ## Migration
 
-- If a program also handles logs or traces, guard the edits that metrics don't support with `is_metric()`,
-  available since v0.64.0, or send metrics to their own `remap` with a `route` transform, which works on every
-  version.
-- Assigning `.` now applies. `. = merge(., {"tags": {"env": "prod"}})` replaces all tags. To keep the others, use
-  `.tags.env = "prod"`. To make sure that `env` is the only tag, use `.tags = {"env": "prod"}`, because assigning
-  `.` keeps the tags when the ones that the program reads don't change.
-- Until the program ends, reads return what the program wrote. `.gauge.value = 100` reads back `100`, not `100.0`,
-  and after `.type = "counter"`, the value is still in `.gauge`, such as in
-  `.counter.value = float!(.gauge.value) * 2`.
-- With `metric_tag_values` set to `auto` or `full`, an index into a tag that reads as an array, such as
-  `.tags.env[0]`, returns that value instead of `null`, as `get!(.tags.env, [0])` already does.
-- Before arithmetic on a value that can be NaN, check `.gauge.value != "NaN"`, because NaN reads as the string
-  `"NaN"` and a write that isn't a number now fails the program.
+Edits that `remap` used to ignore now fail the program, and `remap` handles them like other runtime errors. After
+upgrading, look for `invalid metric at` in the logs. Each error names the field, such as
+`invalid metric at .gauge.value: expected a number or "NaN", got "abc"`.
+
+If a program also handles logs or traces, a field that metrics don't have, such as `.team`, now fails on a metric.
+Guard log-only edits with `is_metric()`, or send metrics to their own `remap` with a `route` transform:
+
+#### Old
+
+```coffee
+.team = "payments"
+```
+
+#### New
+
+```coffee
+if !is_metric() { .team = "payments" }
+```
+
+Assigning `.` on a metric used to fail, and now applies. The tags in the new object replace the old ones, so to add
+or change one tag, assign it directly:
+
+```coffee
+.tags.env = "prod"
+```
 
 authors: JinchengCao

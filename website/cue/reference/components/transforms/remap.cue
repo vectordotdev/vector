@@ -101,9 +101,8 @@ components: transforms: "remap": {
 				modified.
 
 				A [metric event](\(urls.vector_metric)) is the object that `vector tap` shows, plus a `type` field. While the
-				program runs, it's a plain object: reads, assignments, and `del()` work as they do on a log event, and a field
-				that the metric doesn't have reads as `null`. When the program ends, Vector reads the object back into the
-				metric:
+				program runs, you can read, assign, and delete its fields like a log event's. When the program ends, Vector turns
+				the object back into a metric, so it must look like this:
 
 				Field | Required | Value
 				:-----|:---------|:------------------------------
@@ -111,77 +110,65 @@ components: transforms: "remap": {
 				`kind` | Yes | `absolute` or `incremental`.
 				`namespace` | No | A string.
 				`timestamp` | No | A [VRL timestamp](\(urls.vrl_expressions)/#timestamp).
-				`interval_ms` | No | An integer from 1 to `4294967295`. A float is truncated.
-				`tags` | No | An object of tag values, described below.
-				`type` | No | `counter`, `gauge`, `set`, `distribution`, `aggregated histogram`, `aggregated summary`, or `agent dd sketch`, or the name of a value field, such as `aggregated_histogram`. If `type` is missing, the type comes from the only value field.
+				`interval_ms` | No | An integer from 1 to `4294967295`.
+				`tags` | No | An object of tags, described below.
+				`type` | No | The metric type, such as `counter` or `aggregated histogram`. Defaults to the type of the value field.
 				Value field | Yes | The value, under the field for the metric's type, such as `gauge`. See Metric Values.
 
-				Outside of `tags`, `null` means the same as a missing field: a missing optional field is removed, and a missing
-				required field is an error. Any other field is an error, and so is a `.` that isn't an object. Only the final
-				object counts, so a program can add a temporary field and delete it before it ends. Strings that aren't valid
-				UTF-8 are converted with replacement characters.
+				`null` counts as a missing field. Other fields are errors, but only the final object is checked, so a temporary
+				field is fine if you delete it before the program ends.
 
-				A tag value is a string, `null` for a bare tag, or an array of strings and nulls for a tag with several values.
-				A program can write these with any `metric_tag_values` setting, which only changes how tags read. Assigning one
-				tag, such as `.tags.env = "prod"`, sets that tag and leaves the others as they are, and `del(.tags.env)` removes
-				it. Assigning `.tags` replaces all tags. Assigning `.` replaces the tags only if the tags in the new object differ
-				from the ones that the program reads, so `. = merge(., {"name": "x"})` keeps them, and
-				`. = merge(., {"tags": {"env": "prod"}})` replaces them.
+				Tags work like this:
 
-				With `metric_tag_values: single`, a program doesn't read every tag: a tag with several values reads as its last
-				string, and a bare tag isn't shown. Then `.tags = .tags` keeps one value per tag and removes bare tags. To read
-				every tag and write it back, use `auto` or `full`.
+				* `.tags.env = "prod"` sets one tag and keeps the others, and `del(.tags.env)` removes it.
+				* `.tags = {"env": "prod"}` replaces all tags.
+				* `. = merge(., {"name": "x"})` keeps the tags. Assigning `.` changes the tags only if the new object has
+				  different ones.
+				* A tag value is a string, `null` for a bare tag, or an array for a tag with several values. You can write any of
+				  these whatever `metric_tag_values` is set to.
 
-				If the object isn't a valid metric when the program ends, the program fails with an error that names the field,
-				such as `invalid metric at .gauge.value: expected a number or "NaN", got "abc"`, and the metric keeps all its
-				original data. `remap` handles the error like other runtime errors.
+				With `metric_tag_values: single`, the program doesn't see bare tags or every value of a multi-value tag, so
+				`.tags = .tags` loses them. Use `auto` or `full` to keep them.
+
+				If the object isn't a valid metric, the program fails with an error that names the field, such as
+				`invalid metric at .gauge.value: expected a number or "NaN", got "abc"`, and the metric is left unchanged.
+				`remap` handles this like any other runtime error.
 				"""
 		}
 		metric_values: {
 			title: "Metric Values"
 			body: """
-				A metric's value is under the field for its type. For example, `.gauge.value` holds the value of a gauge, and
-				`.counter` is `null` for a gauge. Reading the whole event with `.` also includes the value field.
-
-				The value fields match the JSON encoding of metrics that `vector tap` shows. For some metric types, these names
-				differ from the value of `type`. For example, an aggregated histogram reports `aggregated histogram` in `.type` but
-				holds its count at `.aggregated_histogram.count`.
+				A metric's value is under the field for its type, such as `.gauge.value`. The fields for other types read as
+				`null`. These field names match what `vector tap` shows, so they can differ from `.type`: an aggregated histogram
+				has `.type` set to `aggregated histogram`, and its value is under `.aggregated_histogram`.
 
 				Field | Value
 				:-----|:------------------------------
 				`counter`, `gauge` | `{"value": number}`
 				`set` | `{"values": [string]}`
 				`distribution` | `{"samples": [{"value": number, "rate": integer}], "statistic": "histogram" or "summary"}`. Each rate is at least 1, and the rates add up to at most `4294967295`.
-				`aggregated_histogram` | `{"buckets": [{"upper_limit": number, "count": count}], "count": count, "sum": number}`. `sum` is optional. When it isn't set, it's left out, so it reads as `null` and `exists(.aggregated_histogram.sum)` is `false`.
+				`aggregated_histogram` | `{"buckets": [{"upper_limit": number, "count": count}], "count": count, "sum": number}`. `sum` is optional, and reads as `null` when it isn't set.
 				`aggregated_summary` | `{"quantiles": [{"quantile": number, "value": number}], "count": count, "sum": number}`. Each quantile is from 0 to 1.
-				`sketch` | Summary statistics only: `count`, `min`, `max`, `sum`, and `avg`. A sketch can't be changed.
+				`sketch` | Read-only summary statistics: `count`, `min`, `max`, `sum`, and `avg`.
 
-				A number is an integer, a float, or `"NaN"`. A count is an integer from 0 to `18446744073709551615`, or a decimal
-				string in that range. These objects can't have other fields.
+				A number is an integer, a float, or `"NaN"`. A count is a non-negative integer.
 
-				A program can change any value field except `sketch`, for example, `.gauge.value = 100` or
-				`.distribution.samples = [{"value": 2.5, "rate": 1}]`. Until the program ends, it reads back what it wrote, such
-				as `100`. Counter, gauge, and sample values are stored as floats, so integers larger than `9007199254740992`
-				(2^53) in absolute value might be rounded.
+				You can change any value except a sketch, for example, `.gauge.value = 100`. Counter, gauge, and sample values
+				are stored as floats, so integers above `9007199254740992` (2^53) might be rounded.
 
-				To change the type, set `.type` and write the value of the new type. For example, this turns a gauge into a
-				distribution with one sample:
+				To change the type, set `.type` and write the new value field. For example, this turns a gauge into a
+				distribution:
 
 				```vrl
 				.type = "distribution"
 				.distribution = {"statistic": "histogram", "samples": [{"value": .gauge.value, "rate": 1}]}
 				```
 
-				The field of the original type can stay only if it still holds the original value. A counter and a gauge hold
-				their value the same way, so `.type = "counter"` alone turns a gauge into a counter with the same value, and
-				`.type = "gauge"` turns a counter into a gauge. A metric can't be changed into a sketch.
+				The old value field is dropped if you leave it unchanged. Between counters and gauges, setting `.type` is enough,
+				for example, `.type = "counter"`. A metric can't be changed into a sketch.
 
-				A value that the program doesn't change keeps its original data, including what VRL can't show, such as the exact
-				NaN that Prometheus uses to mark stale samples. Vector compares each value with the one that the program started
-				with, and each array as a whole: an array that the program changes in any way, such as the rate of one sample, is
-				read back from the object, so the NaNs in it become plain NaNs. Only changed values are checked, so a metric from a
-				source that doesn't follow every rule above, such as a quantile above 1, can still have its tags or its `count`
-				changed.
+				Values that you don't change keep their exact original data, including the NaN that Prometheus uses to mark
+				stale samples.
 
 				Two kinds of numbers need special handling in VRL:
 
@@ -192,8 +179,7 @@ components: transforms: "remap": {
 
 				The type of a metric's value is known only at runtime, so use `float!` to assert that it's a float before
 				using it in arithmetic, for example, `float!(.gauge.value) * 100`. `float!` fails on a NaN value because
-				NaN reads as the string `"NaN"`, so check for it first. For example, this doubles the value and leaves a NaN as
-				it is:
+				NaN reads as the string `"NaN"`, so check for it first:
 
 				```vrl
 				if .gauge.value != "NaN" {

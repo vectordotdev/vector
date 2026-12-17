@@ -607,9 +607,9 @@ where
         // `reroute_dropped`, however, we still need to do the clone to ensure that we can forward
         // the event to the `dropped` output.
         //
-        // Metric edits are checked when the program ends, so a program that the compiler marked
-        // infallible can still fail on a metric. Check both path lists because `del()` paths are
-        // tracked as queries, and skip `%` paths because metadata edits aren't checked.
+        // Metric edits are checked when the program ends, so any program that changes a metric can
+        // fail. Look at both reads and writes, because `del()` paths are recorded as reads, and skip
+        // `%` paths, which are metadata and aren't checked.
         let info = self.program.info();
         let forward_on_error = !self.drop_on_error || self.reroute_dropped;
         let forward_on_abort = !self.drop_on_abort || self.reroute_dropped;
@@ -1684,8 +1684,8 @@ mod tests {
                 MetricValue::Gauge { value: 4.5 },
                 Some(MetricValue::Gauge { value: 4.5 }),
             ),
-            // A distribution can't be read as a counter, so the program fails, and the metric is
-            // dropped.
+            // A distribution can't be read as a counter, so the program fails, and `drop_on_error`
+            // drops the metric.
             ("latency_count", distribution, None),
         ];
 
