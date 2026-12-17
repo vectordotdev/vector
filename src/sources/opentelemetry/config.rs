@@ -444,11 +444,6 @@ impl OpentelemetryConfig {
         })
         .max_decoding_message_size(max_decompressed_size_bytes());
 
-        // These steps can fail, so they come before `health_routes` starts its shutdown task.
-        let http_tls_settings = MaybeTlsSettings::from_config(self.http.tls.as_ref(), true)?;
-        let headers =
-            build_param_matcher(&remove_duplicates(self.http.headers.clone(), "headers"))?;
-
         let mut builder = health_routes(&OTLP_SERVICES, cx.shutdown.clone()).await;
         builder
             .add_service(log_service)
@@ -468,8 +463,11 @@ impl OpentelemetryConfig {
             error!(message = "OpenTelemetry source gRPC server failed.", %error);
         });
 
+        let http_tls_settings = MaybeTlsSettings::from_config(self.http.tls.as_ref(), true)?;
         let protocol = http_tls_settings.http_protocol_name();
         let bytes_received = register(BytesReceived::from(Protocol::from(protocol)));
+        let headers =
+            build_param_matcher(&remove_duplicates(self.http.headers.clone(), "headers"))?;
 
         let filters = build_warp_filter(
             acknowledgements,

@@ -2346,6 +2346,32 @@ async fn health_watch_ends_when_the_source_shuts_down() {
     assert!(watch.message().await.unwrap().is_none());
 }
 
+/// When the source future exits on its own, for example after both binds fail, no health task may
+/// keep the source alive. Otherwise Vector keeps running without a listener.
+#[tokio::test]
+async fn health_task_ends_with_the_source() {
+    // Hold both ports, so both binds fail and the source future exits.
+    let grpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = get_source_config_with_headers(
+        grpc_listener.local_addr().unwrap(),
+        http_listener.local_addr().unwrap(),
+        false,
+    );
+
+    let key = ComponentKey::from("otel");
+    let (sender, _output, _) = new_source(EventStatus::Delivered, LOGS.to_string());
+    let (context, shutdown) = SourceContext::new_shutdown(&key, sender);
+    config.build(context).await.unwrap().await.unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        shutdown.shutdown_tripwire(),
+    )
+    .await
+    .expect("the source must count as finished once its future exits");
+}
+
 #[tokio::test]
 async fn health_checks_are_not_counted_as_received_bytes() {
     use crate::metrics::Controller;
