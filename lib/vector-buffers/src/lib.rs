@@ -14,7 +14,7 @@ mod buffer_usage_data;
 
 pub mod config;
 pub use config::{BufferConfig, BufferType, MemoryBufferSize};
-use encoding::Encodable;
+use encoding::{Encodable, EncodeFailure};
 pub(crate) use vector_common::Result;
 use vector_config::configurable_component;
 
@@ -35,6 +35,8 @@ pub use variants::disk_v2::DiskBufferUsageSnapshot;
 pub use variants::disk_v2::common::DEFAULT_WRITE_BUFFER_SIZE as WRITE_BUFFER_SIZE_V2;
 
 use std::fmt::Debug;
+
+use bytes::BufMut;
 
 #[cfg(test)]
 use quickcheck::{Arbitrary, Gen};
@@ -180,6 +182,37 @@ pub trait Bufferable: InMemoryBufferable + Encodable + GroupedFinalizable {
     /// drop at least one sub-item.
     fn is_fully_encodable(&self) -> bool {
         true
+    }
+
+    /// Encodes this item like [`Encodable::encode`], but hands it back if it does not fit in the
+    /// buffer.
+    ///
+    /// The disk-v2 writer uses this to split an item whose encoded form exceeds the maximum record
+    /// size, rather than dropping it whole. Implementations returning
+    /// [`EncodeFailure::TooLarge`] must also implement [`Bufferable::split_off`] and
+    /// [`Bufferable::append`]. The default never hands the item back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeFailure::TooLarge`] with the item if it does not fit in the buffer, or
+    /// [`EncodeFailure::Other`] if encoding fails for any other reason.
+    fn encode_recoverable<B: BufMut>(
+        self,
+        buffer: &mut B,
+    ) -> std::result::Result<(), EncodeFailure<Self, Self::EncodeError>> {
+        self.encode(buffer).map_err(EncodeFailure::Other)
+    }
+
+    /// Splits this item at sub-item index `at`, keeping `[0, at)` and returning `[at, len)`.
+    ///
+    /// Returns `None` if `at` is not strictly between zero and the number of sub-items.
+    fn split_off(&mut self, _at: usize) -> Option<Self> {
+        None
+    }
+
+    /// Moves all sub-items of `other` to the end of this item, undoing [`Bufferable::split_off`].
+    fn append(&mut self, _other: Self) {
+        unimplemented!("`append` must be implemented along with `split_off`")
     }
 }
 

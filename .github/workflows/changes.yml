@@ -300,6 +300,7 @@ jobs:
               - ".github/workflows/vdev_publish.yml"
               - ".github/workflows/changes.yml"
             k8s:
+              - "src/sources/kubernetes_events/**"
               - "src/sources/kubernetes_logs/**"
               - "lib/k8s-e2e-tests/**"
               - "lib/k8s-test-framework/**"
@@ -354,6 +355,10 @@ jobs:
               - "Cross.toml"
               - "Makefile"
               - "scripts/cross/**"
+              - "scripts/environment/Dockerfile.musl"
+              - "vdev/src/commands/build/linux.rs"
+              - "vdev/src/commands/build/mod.rs"
+              - "tests/data/native-release-smoke.yaml"
               - "scripts/environment/download.sh"
               - "scripts/environment/install-protoc.sh"
               - ".github/workflows/changes.yml"
