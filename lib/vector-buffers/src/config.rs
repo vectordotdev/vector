@@ -438,8 +438,9 @@ impl BufferConfig {
             warn!(
                 %buffer_id,
                 stage_count = self.stages().len(),
-                "This overflow buffer layout will soon be deprecated. \
-                 Use exactly two stages, with memory first and disk second."
+                "This buffer layout is deprecated. The only supported layout is memory -> disk. \
+                 Please refer to this github discussion for more information: \
+                 https://github.com/vectordotdev/vector/discussions/27607"
             );
         }
 
