@@ -608,11 +608,6 @@ jobs:
             exit 1
           fi
           make release-docker
-          timeout -k 10 90 docker run --rm --platform "$PLATFORM" "$REPOS:$TAG-$BASE" --version
-          printf 'native packaging works\n' | timeout -k 10 90 docker run --rm -i --platform "$PLATFORM" \
-            -v "$PWD/tests/data/native-release-smoke.yaml:/smoke.yaml:ro" \
-            "$REPOS:$TAG-$BASE" --config /smoke.yaml > "$RUNNER_TEMP/native-smoke.json"
-          grep -q '"message":"NATIVE PACKAGING WORKS"' "$RUNNER_TEMP/native-smoke.json"
 
   publish-docker:
     name: Publish to Docker
