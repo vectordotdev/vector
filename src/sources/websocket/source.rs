@@ -261,7 +261,7 @@ impl WebSocketSource {
                         break;
                     },
 
-                    res = self.reconnect(&mut out, &mut ws_sink, &mut ws_source) => {
+                    res = this.reconnect(&mut out, &mut ws_sink, &mut ws_source) => {
                         if res.is_err() {
                             break;
                         }
