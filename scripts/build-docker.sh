@@ -17,8 +17,6 @@ VERSION="${VECTOR_VERSION:-"$($vdev_cmd version)"}"
 DATE="${DATE:-"$(date -u +%Y-%m-%d)"}"
 PLATFORM="${PLATFORM:-}"
 PUSH="${PUSH:-"true"}"
-# Load one platform into the local daemon for CI runtime tests without a push.
-LOAD="${LOAD:-"false"}"
 REPOS="${REPOS:-"timberio/vector"}"
 IFS=, read -ra REPO_LIST <<< "$REPOS"
 
@@ -72,8 +70,6 @@ build() {
     ARGS=()
     if [[ "$PUSH" == "true" ]]; then
       ARGS+=(--push)
-    elif [[ "$LOAD" == "true" ]]; then
-      ARGS+=(--load)
     fi
 
     docker buildx build \
@@ -93,12 +89,6 @@ build() {
         docker push "$TAG"
       done
     fi
-  fi
-
-  if [[ "$PUSH" == "false" && "$LOAD" == "true" ]]; then
-    # The installed vdev may predate the verifier. Run this checkout's command.
-    cargo vdev release verify-docker "${REPO_LIST[0]}:$VERSION-$BASE" \
-      --base "$BASE" --platform "$BUILDABLE_PLATFORMS"
   fi
 }
 

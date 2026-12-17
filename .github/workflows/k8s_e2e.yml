@@ -83,6 +83,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust: true
+          cross: true
           mold: false
           cargo-deb: true
           cmark-gfm: true

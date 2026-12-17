@@ -234,8 +234,7 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'Makefile'
-              - 'scripts/native/**'
-              - 'vdev/src/commands/build/linux.rs'
+              - 'scripts/cross/**'
               - "vdev/Cargo.toml"
               - ".github/workflows/changes.yml"
             deny:
@@ -353,18 +352,16 @@ jobs:
               - ".github/actions/setup/**"
             cross-yml:
               - ".github/workflows/cross.yml"
+              - "Cross.toml"
               - "Makefile"
+              - "scripts/cross/**"
+              - "scripts/native/Dockerfile.alpine"
+              - "vdev/src/commands/build/linux.rs"
+              - "vdev/src/commands/build/mod.rs"
+              - "tests/data/native-release-smoke.yaml"
               - "scripts/environment/download.sh"
               - "scripts/environment/install-protoc.sh"
               - ".github/workflows/changes.yml"
-              - ".github/actions/build-linux-native/**"
-              - ".github/actions/prepare-armv6-runtime/**"
-              - ".github/actions/setup/**"
-              - "scripts/native/**"
-              - "vdev/src/commands/build/linux.rs"
-              - "vdev/src/commands/build/mod.rs"
-              - "tests/data/native-release-*"
-              - "tests/data/native-release-toolchain-probe/**"
             unit_mac-yml:
               - ".github/workflows/unit_mac.yml"
               - ".github/workflows/changes.yml"

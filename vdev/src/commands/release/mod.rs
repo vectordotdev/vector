@@ -5,7 +5,6 @@ mod prepare;
 mod release_notes;
 #[cfg(feature = "package-repositories")]
 mod repositories;
-mod verify_docker;
 mod versions;
 mod vrl_changelog;
 mod workflow;
@@ -43,7 +42,6 @@ enum Commands {
     Channel(channel::Cli),
     /// Build the Vector docker images and optionally push it to the registry
     Docker(ScriptArgs),
-    VerifyDocker(verify_docker::Cli),
     GenerateCue(generate_cue::Cli),
     Github(github::Cli),
     Prepare(prepare::Cli),
@@ -59,7 +57,6 @@ impl Cli {
         match self.command {
             Commands::Channel(cli) => cli.exec(),
             Commands::Docker(args) => args.exec("build-docker.sh"),
-            Commands::VerifyDocker(cli) => cli.exec(),
             Commands::GenerateCue(cli) => cli.exec(),
             Commands::Github(cli) => cli.exec(),
             Commands::Prepare(cli) => cli.exec(),

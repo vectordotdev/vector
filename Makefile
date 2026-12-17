@@ -47,9 +47,6 @@ export CURRENT_DIR = $(shell pwd)
 # Preserve any caller-supplied VDEV (e.g. CI exports the pinned prebuilt binary
 # via .github/actions/setup; falling back to `cargo vdev` recompiles vdev).
 VDEV ?= cargo vdev
-# The Linux builder is new. Use this checkout until the command is available in
-# the pinned published vdev, without changing VDEV for existing packaging tools.
-NATIVE_VDEV ?= cargo vdev
 
 # Comma-separated `cargo deny` lints to allow; all other warnings are errors. Set empty to allow none.
 DENY_ALLOW ?= duplicate,source-not-allowed
@@ -135,39 +132,62 @@ ifeq ($(shell command -v cargo >/dev/null || echo not-found), not-found)
 	$(error "Please install Rust: https://www.rust-lang.org/tools/install")
 endif
 
-##@ Linux Container Builds
+##@ Cross Compiling
 .PHONY: CARGO_HANDLES_FRESHNESS
 CARGO_HANDLES_FRESHNESS:
 	${EMPTY}
 
-# ARM32 uses ARM64-hosted cross-compilers. Each target requires a matching
-# x86-64 or ARM64 host; the builder rejects QEMU and preserves release fat LTO.
-# Define image patterns first for GNU Make < 3.82.
-.PHONY: native-image-% cross-image-%
-native-image-%:
-	$(NATIVE_VDEV) build linux "$*" --container-tool "$(CONTAINER_TOOL)" --image-only
-cross-image-%: native-image-%
-	${EMPTY}
+# Pinned digests for ghcr.io/cross-rs/<target>:edge.
+# Keep the GNU pins on their existing target sysroots. The Ubuntu 24.04
+# upstream GNU images raise the minimum glibc required by built binaries.
+# Refresh musl pins with: crane digest ghcr.io/cross-rs/<target>:edge
+CROSS_DIGEST_x86_64-unknown-linux-gnu       := sha256:13f7a68e55cb05a19e840bce65834fc785dc069e0c2218d12b8fdb8f8a1519d5
+CROSS_DIGEST_aarch64-unknown-linux-gnu      := sha256:3bf094d22fc4f73c9bdce45ddd7a8bbae349efdbd51b4d4b5ee1bedd8454466b
+CROSS_DIGEST_x86_64-unknown-linux-musl      := sha256:793f4e51a12e5cf2513000b16c39c0665cc9c1db23d82ddf2e4cf3e6a3a86376
+CROSS_DIGEST_aarch64-unknown-linux-musl     := sha256:f5078e4b9f09da5db33152452498b44a25623a2fa756a91ada0a739466226e69
+CROSS_DIGEST_armv7-unknown-linux-gnueabihf  := sha256:73294ebb06e077e49bbbecfe8f17507e9e0b733a2a1ba23056abcd9c0ba617c9
+CROSS_DIGEST_armv7-unknown-linux-musleabihf := sha256:b55c6fed6ea897f76714b6161c7bed01e4d78d2e03c2d4cb4476ae26f1414491
+CROSS_DIGEST_arm-unknown-linux-gnueabi      := sha256:0c70b0e54724bd599dff00a2888f8ea176a5b6c85af47aad9ad25296f63e2967
+CROSS_DIGEST_arm-unknown-linux-musleabi     := sha256:d5778490622137542818dc382f88a11252b794c06312457bd29d2f1d6f9e67fa
 
-.PHONY: native-% cross-%
-native-%: export PAIR =$(subst -, ,$(@:native-%=%))
-native-%: export COMMAND ?=$(word 1,${PAIR})
-native-%: export TRIPLE ?=$(subst ${SPACE},-,$(wordlist 2,99,${PAIR}))
-native-%: export PROFILE ?= release
-native-%: export CFLAGS += -g0 -O3
-native-%:
-	$(NATIVE_VDEV) build linux "${TRIPLE}" --command "${COMMAND}" \
-		--profile $(if $(findstring release,$(PROFILE)),release,debug) \
-		--container-tool "$(CONTAINER_TOOL)" $(if $(filter true,$(NATIVE_VERIFY)),--verify)
-# Keep existing developer commands and external callers without cross-rs.
-cross-%: native-%
-	${EMPTY}
+# GNU Make < 3.82 pattern matching priority depends on the definition order
+# so cross-image-% must be defined before cross-%
+.PHONY: cross-image-%
+cross-image-%: export TRIPLE =$($(strip @):cross-image-%=%)
+cross-image-%:
+	@if [ -n "$(CROSS_DIGEST_$*)" ]; then \
+		$(CONTAINER_TOOL) build \
+			--build-arg TARGET=$* \
+			--build-arg CROSS_SHA256=$(patsubst sha256:%,%,$(CROSS_DIGEST_$*)) \
+			--file scripts/cross/Dockerfile \
+			--tag vector-cross-env:$* \
+			. ; \
+	else \
+		echo "No image digest pinned for $*. Add it to the digest table in Makefile." >&2 ; \
+		exit 1 ; \
+	fi
+
+# This is basically a shorthand for folks.
+# `cross-anything-triple` will call `cross anything --target triple` with the right features.
+.PHONY: cross-%
+cross-%: export PAIR =$(subst -, ,$($(strip @):cross-%=%))
+cross-%: export COMMAND ?=$(word 1,${PAIR})
+cross-%: export TRIPLE ?=$(subst ${SPACE},-,$(wordlist 2,99,${PAIR}))
+cross-%: export PROFILE ?= release
+cross-%: export CFLAGS += -g0 -O3
+cross-%:
+	$(MAKE) -k cross-image-${TRIPLE}
+	cross ${COMMAND} \
+		$(if $(findstring release,$(PROFILE)),--release,) \
+		--target ${TRIPLE} \
+		--no-default-features \
+		--features target-${TRIPLE}
 
 target/%/vector: export PAIR =$(subst /, ,$(@:target/%/vector=%))
 target/%/vector: export TRIPLE ?=$(word 1,${PAIR})
 target/%/vector: export PROFILE ?=$(word 2,${PAIR})
 target/%/vector: export CFLAGS += -g0 -O3
-# Packaging can use a verified container-built binary without a host rebuild.
+# Publish stages a verified musl binary before invoking the standard packaging targets.
 ifeq ($(PREBUILT),true)
 target/%/vector: CARGO_HANDLES_FRESHNESS
 	@test -x "$@" || { echo "Expected a prebuilt executable at $@" >&2; exit 1; }
@@ -180,9 +200,12 @@ target/%/vector: CARGO_HANDLES_FRESHNESS
 		--features target-${TRIPLE}
 else
 target/%/vector: CARGO_HANDLES_FRESHNESS
-	$(NATIVE_VDEV) build linux "${TRIPLE}" \
-		--profile $(if $(findstring release,$(PROFILE)),release,debug) \
-		--container-tool "$(CONTAINER_TOOL)"
+	$(MAKE) -k cross-image-${TRIPLE}
+	cross build \
+		$(if $(findstring release,$(PROFILE)),--release,) \
+		--target ${TRIPLE} \
+		--no-default-features \
+		--features target-${TRIPLE}
 endif
 
 target/%/vector.tar.gz: export PAIR =$(subst /, ,$(@:target/%/vector.tar.gz=%))
@@ -235,11 +258,11 @@ test-docs: ## Run the docs test suite
 	cargo test --doc --workspace --no-fail-fast $(if $(FEATURES),--no-default-features --features "$(FEATURES)") ${SCOPE}
 
 .PHONY: test-x86_64-unknown-linux-gnu
-test-x86_64-unknown-linux-gnu: native-test-x86_64-unknown-linux-gnu ## Runs unit tests on the x86_64-unknown-linux-gnu triple
+test-x86_64-unknown-linux-gnu: cross-test-x86_64-unknown-linux-gnu ## Runs unit tests on the x86_64-unknown-linux-gnu triple
 	${EMPTY}
 
 .PHONY: test-aarch64-unknown-linux-gnu
-test-aarch64-unknown-linux-gnu: native-test-aarch64-unknown-linux-gnu ## Runs unit tests on the aarch64-unknown-linux-gnu triple
+test-aarch64-unknown-linux-gnu: cross-test-aarch64-unknown-linux-gnu ## Runs unit tests on the aarch64-unknown-linux-gnu triple
 	${EMPTY}
 
 .PHONY: test-behavior-config
