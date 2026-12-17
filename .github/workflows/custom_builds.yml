@@ -4,6 +4,7 @@ permissions:
   contents: read # Restrictive default
 
 on:
+  # Select the branch to build in Run workflow.
   workflow_dispatch: {}
 
 jobs:

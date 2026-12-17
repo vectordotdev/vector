@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "Release channel (release/nightly/custom)"
+        description: "Release channel (release/nightly/custom). The workflow builds the ref selected for the run."
         type: string
         default: custom
       skip_publish:
-        description: "Build and verify only. Skip publishing to Docker, S3, and GitHub"
+        description: "Build, verify, and upload workflow artifacts only"
         type: boolean
         default: false
   workflow_call:
@@ -157,6 +157,7 @@ jobs:
           name: vector-${{ env.VECTOR_VERSION }}-${{ matrix.target }}
           path: target/artifacts/vector*
 
+  # Run Actions on the host and use Alpine for the build and smoke test.
   build-linux-musl-native:
     name: Build Vector for ${{ matrix.target }} (native)
     if: github.repository == 'vectordotdev/vector'
