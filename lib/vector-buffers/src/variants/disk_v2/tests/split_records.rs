@@ -3,6 +3,7 @@
 use std::{error, fmt, mem, time::Duration};
 
 use bytes::{Buf, BufMut};
+use futures::future::join_all;
 use tokio::time::timeout;
 use vector_common::{
     byte_size_of::ByteSizeOf,
@@ -13,8 +14,9 @@ use vector_common::{
 };
 
 use super::{
-    create_buffer_v2_with_data_file_count_limit, create_buffer_v2_with_max_record_size_and_usage,
-    get_corrected_max_record_size, get_minimum_data_file_size_for_record_payload, read_next_some,
+    create_buffer_v2_with_data_file_count_limit, create_buffer_v2_with_max_data_file_size,
+    create_buffer_v2_with_max_record_size_and_usage, get_corrected_max_record_size,
+    get_minimum_data_file_size_for_record_payload, read_next_some,
 };
 use crate::{
     Bufferable, EventCount, WhenFull,
@@ -22,7 +24,8 @@ use crate::{
     test::{install_tracing_helpers, with_temp_dir},
     topology::channel::{BufferSender, SenderAdapter},
     variants::disk_v2::{
-        BufferReader, Filesystem, TryWriteOutcome, writer::split_oversized_record,
+        BufferReader, Filesystem, TryWriteOutcome, WriterError, common::MAX_FILE_ID,
+        writer::split_oversized_record,
     },
 };
 
@@ -202,16 +205,15 @@ where
     ids
 }
 
-/// A record over the limit only because of how many events it holds is written as several records.
-#[tokio::test]
-async fn item_over_the_record_limit_is_written_as_several_records() {
+/// Sends a batch and checks which items are read back and how many are dropped.
+async fn assert_split_record(lens: &[u32], expected_ids: &[u32], expected_drops: u64) {
     let _a = install_tracing_helpers();
 
     with_temp_dir(|dir| {
         let data_dir = dir.to_path_buf();
 
         async move {
-            // Two regular items fit in a record; six do not.
+            // Two regular items fit in a record; larger batches are split.
             let max_record_size = get_corrected_max_record_size(&Batch::of(&[ITEM_LEN, ITEM_LEN]));
             let (writer, mut reader, _ledger, usage) =
                 create_buffer_v2_with_max_record_size_and_usage::<_, Batch>(
@@ -222,57 +224,38 @@ async fn item_over_the_record_limit_is_written_as_several_records() {
             let mut sender = BufferSender::new(SenderAdapter::from(writer), WhenFull::Block);
 
             sender
-                .send(Batch::of(&[ITEM_LEN; 6]), None)
+                .send(Batch::of(lens), None)
                 .await
                 .expect("send should succeed");
             sender.flush().await.expect("flush should succeed");
 
-            assert_eq!(read_ids(&mut reader, 6).await, vec![0, 1, 2, 3, 4, 5]);
-            let snapshot = usage.snapshot();
-            assert_eq!(snapshot.received_event_count, 6);
             assert_eq!(
-                snapshot.dropped_event_count, 0,
-                "splitting means no event is lost to the record limit",
+                read_ids(&mut reader, expected_ids.len()).await,
+                expected_ids
             );
+            let snapshot = usage.snapshot();
+            assert_eq!(snapshot.received_event_count, lens.len() as u64);
+            assert_eq!(snapshot.dropped_event_count, expected_drops);
         }
     })
     .await;
 }
 
+/// A record over the limit only because of how many events it holds is written as several records.
+#[tokio::test]
+async fn item_over_the_record_limit_is_written_as_several_records() {
+    assert_split_record(&[ITEM_LEN; 6], &[0, 1, 2, 3, 4, 5], 0).await;
+}
+
 /// Only an event over the record limit on its own is dropped.
 #[tokio::test]
 async fn only_the_event_over_the_record_limit_is_dropped() {
-    let _a = install_tracing_helpers();
-
-    with_temp_dir(|dir| {
-        let data_dir = dir.to_path_buf();
-
-        async move {
-            let max_record_size = get_corrected_max_record_size(&Batch::of(&[ITEM_LEN, ITEM_LEN]));
-            let (writer, mut reader, _ledger, usage) =
-                create_buffer_v2_with_max_record_size_and_usage::<_, Batch>(
-                    data_dir,
-                    max_record_size,
-                )
-                .await;
-            let mut sender = BufferSender::new(SenderAdapter::from(writer), WhenFull::Block);
-
-            // Item 1 alone is ten times the record limit.
-            let oversized = u32::try_from(max_record_size * 10).unwrap();
-            sender
-                .send(Batch::of(&[ITEM_LEN, oversized, ITEM_LEN, ITEM_LEN]), None)
-                .await
-                .expect("send should succeed");
-            sender.flush().await.expect("flush should succeed");
-
-            assert_eq!(read_ids(&mut reader, 3).await, vec![0, 2, 3]);
-            let snapshot = usage.snapshot();
-            assert_eq!(
-                snapshot.dropped_event_count, 1,
-                "only the event that cannot fit a record on its own is dropped",
-            );
-        }
-    })
+    // Item 1 alone exceeds the record limit, so only it is dropped.
+    assert_split_record(
+        &[ITEM_LEN, ITEM_LEN * 10, ITEM_LEN, ITEM_LEN],
+        &[0, 2, 3],
+        1,
+    )
     .await;
 }
 
@@ -378,9 +361,8 @@ fn oversized_record_splits_into_balanced_pieces() {
     );
 }
 
-/// A blocking send cancelled partway through a split record marks the unwritten events as errored.
-#[tokio::test]
-async fn cancelled_send_errors_the_unwritten_pieces() {
+/// A blocked split record marks only unwritten events as errored when cancelled or the reader closes.
+async fn assert_unwritten_pieces_errored(close_reader: bool) {
     let _a = install_tracing_helpers();
 
     with_temp_dir(|dir| {
@@ -389,22 +371,34 @@ async fn cancelled_send_errors_the_unwritten_pieces() {
         async move {
             let max_data_file_size =
                 get_minimum_data_file_size_for_record_payload(&Batch::of(&[ITEM_LEN, ITEM_LEN]));
-            let (writer, _reader, _ledger, _usage) = create_buffer_v2_with_data_file_count_limit::<
+            let (writer, reader, ledger, usage) = create_buffer_v2_with_data_file_count_limit::<
                 _,
                 Batch,
             >(data_dir, max_data_file_size, 3)
             .await;
-            let mut sender = BufferSender::new(SenderAdapter::from(writer), WhenFull::Block);
+            let mut sender = SenderAdapter::from(writer);
 
-            // Nothing reads from the buffer, so the send waits for room until it is cancelled.
+            // Nothing reads from the buffer, so the send waits after writing some pieces.
             let (batch, receivers) = Batch::of(&[ITEM_LEN; 16]).with_receivers();
-            let send = timeout(Duration::from_millis(100), sender.send(batch, None)).await;
-            assert!(send.is_err(), "the send should still be waiting for room");
-
-            let mut statuses = Vec::new();
-            for receiver in receivers {
-                statuses.push(receiver.await);
+            let mut send = Box::pin(sender.send(batch));
+            assert!(
+                timeout(Duration::from_millis(100), &mut send)
+                    .await
+                    .is_err(),
+                "the send should still be waiting for room",
+            );
+            if close_reader {
+                drop(reader);
+                let outcome = timeout(Duration::from_secs(1), &mut send)
+                    .await
+                    .expect("closing the reader should unblock the send")
+                    .expect("the send should not fail");
+                assert!(matches!(outcome, TryWriteOutcome::Dropped));
             }
+            drop(send);
+            sender.flush().await.expect("flush should succeed");
+
+            let statuses = join_all(receivers).await;
             let written = statuses
                 .iter()
                 .take_while(|status| **status == BatchStatus::Delivered)
@@ -417,7 +411,105 @@ async fn cancelled_send_errors_the_unwritten_pieces() {
                     .all(|status| *status == BatchStatus::Errored),
                 "every unwritten event is errored: {statuses:?}",
             );
+            if close_reader {
+                let snapshot = usage.snapshot();
+                assert_eq!(snapshot.received_event_count, 16);
+                assert_eq!(snapshot.dropped_event_count, (16 - written) as u64);
+                assert_eq!(snapshot.dropped_event_count_intentional, 0);
+                // Each unwritten item uses 108 bytes and each remaining piece adds a 4-byte header.
+                let unwritten = (16 - written) as u64;
+                let item_bytes = unwritten * u64::from(8 + ITEM_LEN);
+                assert!(
+                    (item_bytes + 4..=item_bytes + 4 * unwritten)
+                        .contains(&snapshot.dropped_event_byte_size),
+                );
+                // Published written bytes remain in the ledger after the drops cancel out.
+                assert_eq!(
+                    snapshot.received_byte_size - snapshot.dropped_event_byte_size,
+                    ledger.get_total_buffer_size(),
+                );
+            }
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn cancelled_send_errors_the_unwritten_pieces() {
+    assert_unwritten_pieces_errored(false).await;
+}
+
+#[tokio::test]
+async fn reader_closure_drops_only_the_unwritten_pieces() {
+    assert_unwritten_pieces_errored(true).await;
+}
+
+/// A full file-ID ring blocks inside `try_write_record_inner` with a current and pending piece.
+async fn assert_reader_closure_counts_current_and_pending(blocking: bool) {
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+        async move {
+            let pair = Batch::of(&[ITEM_LEN, ITEM_LEN]);
+            let max_data_file_size = get_minimum_data_file_size_for_record_payload(&pair);
+            let (mut writer, reader, _ledger) =
+                create_buffer_v2_with_max_data_file_size::<_, Batch>(data_dir, max_data_file_size)
+                    .await;
+
+            // Leave one file for the first piece of the split batch.
+            for _ in 0..MAX_FILE_ID - 1 {
+                writer.write_record(pair.clone()).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+            let (batch, receivers) = Batch::of(&[ITEM_LEN; 6]).with_receivers();
+            let mut write = Box::pin(async {
+                if blocking {
+                    writer.write_record(batch).await.map(drop)
+                } else {
+                    writer.try_write_record(batch).await.map(drop)
+                }
+            });
+            assert!(
+                timeout(Duration::from_millis(100), &mut write)
+                    .await
+                    .is_err()
+            );
+            drop(reader);
+            let error = timeout(Duration::from_secs(1), &mut write)
+                .await
+                .expect("closing the reader should unblock the writer")
+                .expect_err("the unwritten pieces should be returned as an error");
+            assert_eq!(
+                error,
+                WriterError::ReaderClosed {
+                    event_count: 4,
+                    byte_size: 2 * u64::from(4 + 2 * (8 + ITEM_LEN)),
+                },
+            );
+            drop(write);
+
+            let statuses = join_all(receivers).await;
+            assert_eq!(
+                statuses,
+                vec![
+                    BatchStatus::Delivered,
+                    BatchStatus::Delivered,
+                    BatchStatus::Errored,
+                    BatchStatus::Errored,
+                    BatchStatus::Errored,
+                    BatchStatus::Errored,
+                ],
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn blocking_reader_closure_counts_current_and_pending() {
+    assert_reader_closure_counts_current_and_pending(true).await;
+}
+
+#[tokio::test]
+async fn nonblocking_reader_closure_counts_current_and_pending() {
+    assert_reader_closure_counts_current_and_pending(false).await;
 }

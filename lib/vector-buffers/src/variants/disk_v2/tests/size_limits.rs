@@ -545,7 +545,10 @@ async fn write_returns_error_if_reader_closes_after_wakeup() {
 
             let result = blocked_write.await;
             assert!(
-                matches!(result, Err(WriterError::ReaderClosed)),
+                matches!(
+                    result,
+                    Err(WriterError::ReaderClosed { event_count: 1, .. })
+                ),
                 "unexpected write result: {result:?}"
             );
             assert_eq!(ledger.get_total_buffer_size(), 0);

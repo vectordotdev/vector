@@ -64,13 +64,13 @@ where
                 .map_err(Into::into),
             Self::DiskV2(writer) => {
                 let mut writer = writer.lock().await;
-                let Some((item, event_count, byte_size)) = filter_disk_item(&writer, item) else {
+                let Some(item) = filter_disk_item(&writer, item) else {
                     return Ok(TryWriteOutcome::Dropped);
                 };
                 writer
                     .write_record_outcome(item)
                     .await
-                    .or_else(|e| disk_write_failed(&writer, e, event_count, byte_size))
+                    .or_else(|e| disk_write_failed(&writer, e))
             }
         }
     }
@@ -92,13 +92,13 @@ where
                 // anything arriving here is therefore expected to be persistable. Keeping
                 // the filter unconditional means a given item is treated the same at 99%
                 // full as at 100% full.
-                let Some((item, event_count, byte_size)) = filter_disk_item(&writer, item) else {
+                let Some(item) = filter_disk_item(&writer, item) else {
                     return Ok(TryWriteOutcome::Dropped);
                 };
                 writer
                     .try_write_record(item)
                     .await
-                    .or_else(|e| disk_write_failed(&writer, e, event_count, byte_size))
+                    .or_else(|e| disk_write_failed(&writer, e))
             }
         }
     }
@@ -137,8 +137,7 @@ where
     }
 }
 
-/// Removes the sub-items of `item` that a disk stage cannot encode, and returns what is left with
-/// its event count and byte size.
+/// Removes the sub-items of `item` that a disk stage cannot encode, and returns what is left.
 ///
 /// The removed sub-items, or the whole item if none are left, are reported as dropped directly via
 /// the ledger's usage handle, so they show up in the disk-v2 stage's `received` / `dropped`
@@ -147,7 +146,7 @@ where
 fn filter_disk_item<T: Bufferable>(
     writer: &disk_v2::BufferWriter<T, ProductionFilesystem>,
     item: T,
-) -> Option<(T, u64, u64)> {
+) -> Option<T> {
     let pre_count = item.event_count() as u64;
     let pre_size = item.size_of() as u64;
     let Some(item) = item.filter_unencodable() else {
@@ -155,41 +154,43 @@ fn filter_disk_item<T: Bufferable>(
         return None;
     };
     let event_count = item.event_count() as u64;
-    let byte_size = if event_count == pre_count {
-        pre_size
-    } else {
+    if event_count != pre_count {
         let byte_size = item.size_of() as u64;
         writer.track_dropped(pre_count - event_count, pre_size.saturating_sub(byte_size));
-        byte_size
-    };
-    Some((item, event_count, byte_size))
+    }
+    Some(item)
 }
 
 /// Handles a failed disk buffer write.
 ///
 /// Record-level failures that can never succeed (a record too large to encode within the max
 /// record size) are handled inside the writer and surfaced as a dropped outcome. A write that
-/// waited for a reader that is now gone loses its record, which is counted as dropped here and
-/// also reported as a dropped outcome rather than an error. The sender may be held by a component
-/// that is being removed, whose errors would still abort the topology. Any other failure -- I/O
-/// errors, serialization failures, an inconsistent writer state -- is genuinely unrecoverable.
+/// waited for a reader that is now gone loses its unwritten events, which the error carries and
+/// which are counted as dropped here. It is reported as a dropped outcome rather than an error.
+/// The sender may be held by a component that is being removed, whose errors would still abort
+/// the topology. Any other failure -- I/O errors, serialization failures, an inconsistent writer
+/// state -- is genuinely unrecoverable.
 fn disk_write_failed<T: Bufferable>(
     writer: &disk_v2::BufferWriter<T, ProductionFilesystem>,
     error: disk_v2::WriterError<T>,
-    event_count: u64,
-    byte_size: u64,
 ) -> crate::Result<TryWriteOutcome<T>> {
-    if matches!(error, disk_v2::WriterError::ReaderClosed) {
-        writer.track_dropped(event_count, byte_size);
-        warn!(
-            message =
-                "Disk buffer reader closed while a write was waiting for it. Dropping events.",
-            count = event_count,
-        );
-        Ok(TryWriteOutcome::Dropped)
-    } else {
-        error!("Disk buffer writer has encountered an unrecoverable error.");
-        Err(error.into())
+    match error {
+        disk_v2::WriterError::ReaderClosed {
+            event_count,
+            byte_size,
+        } => {
+            writer.track_dropped(event_count, byte_size);
+            warn!(
+                message =
+                    "Disk buffer reader closed while a write was waiting for it. Dropping events.",
+                count = event_count,
+            );
+            Ok(TryWriteOutcome::Dropped)
+        }
+        error => {
+            error!("Disk buffer writer has encountered an unrecoverable error.");
+            Err(error.into())
+        }
     }
 }
 
