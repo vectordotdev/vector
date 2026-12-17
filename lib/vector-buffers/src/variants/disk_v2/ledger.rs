@@ -219,6 +219,11 @@ impl ArchivedLedgerState {
         value
     }
 
+    fn rewind_reader_file_id(&self, target: u16) {
+        self.reader_current_data_file
+            .store(target, Ordering::Release);
+    }
+
     pub(super) fn get_last_reader_record_id(&self) -> u64 {
         self.reader_last_record.load(Ordering::Acquire)
     }
@@ -452,6 +457,36 @@ where
     pub(super) fn flush_reader_file_checkpoint(&self) -> io::Result<()> {
         self.flush()?;
         self.publish_cleanup_reader_file_id();
+
+        Ok(())
+    }
+
+    /// Rewinds the durable reader file checkpoint after startup recovery has validated that the
+    /// durable record checkpoint is an exact boundary in `target`.
+    ///
+    /// This is only valid before the reader/writer runtime starts, and only when no unacknowledged
+    /// reader file offset is active. The caller must validate the record checkpoint first; this
+    /// method only persists the corrected file checkpoint and the cleanup boundary.
+    pub(super) fn rewind_reader_file_checkpoint(&self, target: u16) -> io::Result<()> {
+        if self.unacked_reader_file_id_offset.load(Ordering::Acquire) != 0 {
+            return Err(io::Error::other(
+                "cannot rewind the reader file checkpoint while unacknowledged reader files exist",
+            ));
+        }
+
+        let current = self.state().get_current_reader_file_id();
+        if current == target {
+            return Ok(());
+        }
+
+        self.state().rewind_reader_file_id(target);
+        self.flush_reader_file_checkpoint()?;
+
+        debug!(
+            previous_reader_file_id = current,
+            reader_file_id = target,
+            "Rewound reader file checkpoint after validating the durable record checkpoint."
+        );
 
         Ok(())
     }

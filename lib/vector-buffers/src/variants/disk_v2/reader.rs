@@ -122,6 +122,25 @@ where
     /// writing logic of the buffer, or a record that does not use a symmetrical encoding scheme,
     /// which is also not supported.
     EmptyRecord,
+
+    /// The durable reader record checkpoint cannot be located at a reliable record boundary.
+    ///
+    /// Startup recovery only rewinds the reader file checkpoint when the durable record checkpoint
+    /// is an exact record boundary in an existing data file. Missing files, checkpoints that fall
+    /// inside a record, and checkpoints before an existing file require operator inspection rather
+    /// than a guessed recovery position.
+    #[snafu(display(
+        "cannot recover disk buffer checkpoint: reader record checkpoint {reader_last_record_id} is not a valid record boundary in data file {data_file_id} ({data_file_path}); persisted reader file {reader_file_id}, writer file {writer_file_id}, writer next record {writer_next_record_id}: {reason}"
+    ))]
+    UnrecoverableReaderCheckpoint {
+        reader_file_id: u16,
+        writer_file_id: u16,
+        reader_last_record_id: u64,
+        writer_next_record_id: u64,
+        data_file_id: u16,
+        data_file_path: String,
+        reason: String,
+    },
 }
 
 impl<T> ReaderError<T>
@@ -157,6 +176,7 @@ where
             ReaderError::Incompatible { .. } => "incompatible_record_version",
             ReaderError::PartialWrite => "partial_write",
             ReaderError::EmptyRecord => "empty_record",
+            ReaderError::UnrecoverableReaderCheckpoint { .. } => "unrecoverable_reader_checkpoint",
         }
     }
 
@@ -165,7 +185,9 @@ where
         let error_code = self.as_error_code();
 
         match self {
-            ReaderError::Io { .. } | ReaderError::EmptyRecord => None,
+            ReaderError::Io { .. }
+            | ReaderError::EmptyRecord
+            | ReaderError::UnrecoverableReaderCheckpoint { .. } => None,
             ReaderError::Deserialization { .. }
             | ReaderError::Checksum { .. }
             | ReaderError::Decode { .. }
@@ -210,6 +232,30 @@ impl<T: Bufferable> PartialEq for ReaderError<T> {
             (Self::Decode { .. }, Self::Decode { .. }) => true,
             (Self::Incompatible { reason: l_reason }, Self::Incompatible { reason: r_reason }) => {
                 l_reason == r_reason
+            }
+            (
+                Self::UnrecoverableReaderCheckpoint {
+                    reader_file_id: l_reader_file_id,
+                    writer_file_id: l_writer_file_id,
+                    reader_last_record_id: l_reader_last_record_id,
+                    data_file_id: l_data_file_id,
+                    reason: l_reason,
+                    ..
+                },
+                Self::UnrecoverableReaderCheckpoint {
+                    reader_file_id: r_reader_file_id,
+                    writer_file_id: r_writer_file_id,
+                    reader_last_record_id: r_reader_last_record_id,
+                    data_file_id: r_data_file_id,
+                    reason: r_reason,
+                    ..
+                },
+            ) => {
+                l_reader_file_id == r_reader_file_id
+                    && l_writer_file_id == r_writer_file_id
+                    && l_reader_last_record_id == r_reader_last_record_id
+                    && l_data_file_id == r_data_file_id
+                    && l_reason == r_reason
             }
             _ => core::mem::discriminant(self) == core::mem::discriminant(other),
         }
@@ -434,6 +480,7 @@ where
     data_file_record_count: u64,
     data_file_marked_record_count: u64,
     ready_to_read: bool,
+    startup_after_durable_checkpoint: bool,
     input_exhausted: bool,
     record_acks: OrderedAcknowledgements<u64, u64>,
     data_file_acks: OrderedAcknowledgements<u64, ()>,
@@ -462,6 +509,7 @@ where
             data_file_record_count: 0,
             data_file_marked_record_count: 0,
             ready_to_read: false,
+            startup_after_durable_checkpoint: false,
             input_exhausted: false,
             record_acks: OrderedAcknowledgements::from_acked(next_expected_record_id),
             data_file_acks: OrderedAcknowledgements::from_acked(0),
@@ -848,6 +896,13 @@ where
         }
     }
 
+    /// Marks the reader as starting in a file whose frames are all unread after the durable
+    /// checkpoint: either an exact preceding-file checkpoint or a same-file recovery boundary
+    /// with no acknowledged prefix.
+    pub(super) fn mark_startup_after_durable_checkpoint(&mut self) {
+        self.startup_after_durable_checkpoint = true;
+    }
+
     /// Seeks to where this reader previously left off.
     ///
     /// In cases where Vector has restarted, but the reader hasn't yet finished a file, we would
@@ -878,6 +933,21 @@ where
             last_acknowledged_record_id = ledger_last,
             "Seeking to last acknowledged record for reader."
         );
+
+        if self.startup_after_durable_checkpoint {
+            // Recovery established that the reader starts in a file whose acknowledged prefix is
+            // empty and every frame in it is unread. There are no acknowledged records to replay
+            // here. Leave leading corrupt unread frames for the normal read path to account for
+            // after initialization instead of consuming them without dropped-read accounting.
+            self.startup_after_durable_checkpoint = false;
+            self.last_reader_record_id = ledger_last;
+            self.ready_to_read = true;
+            debug!(
+                last_record_id_read = ledger_last,
+                "Reader starts after the durable checkpoint; skipping startup replay."
+            );
+            return Ok(());
+        }
 
         // We may end up in a situation where a data file hasn't yet been physically deleted but
         // we've moved on to the next data file, including acknowledging records within it. If
@@ -1266,9 +1336,17 @@ where
         };
         self.track_read(record_id, record_bytes, record_events);
 
-        let (batch, receiver) = BatchNotifier::new_with_receiver();
-        record.add_batch_notifier(batch);
-        self.finalizer.add(record_events.get(), receiver);
+        // Startup replay must not acknowledge records. `seek_to_next_record` reads
+        // already-acknowledged records only to reposition the reader, then drops them without
+        // delivering them. `track_read` already skips marker and buffer-accounting updates while
+        // `ready_to_read` is false; attaching a delivery finalizer here would still turn each
+        // replayed record into an acknowledgement that the ordered tracker credits to the next
+        // unread record. Only records that reach the normal delivery path get a finalizer.
+        if self.ready_to_read {
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            record.add_batch_notifier(batch);
+            self.finalizer.add(record_events.get(), receiver);
+        }
 
         if self.ready_to_read {
             trace!(
