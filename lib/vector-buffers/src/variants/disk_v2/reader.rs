@@ -473,7 +473,23 @@ where
     pub(super) fn ledger(&self) -> &Ledger<FS> {
         self.ledger.as_ref()
     }
+}
 
+impl<T, FS> Drop for BufferReader<T, FS>
+where
+    FS: Filesystem,
+{
+    fn drop(&mut self) {
+        self.ledger.mark_reader_closed();
+    }
+}
+
+impl<T, FS> BufferReader<T, FS>
+where
+    T: Bufferable,
+    FS: Filesystem,
+    FS::File: Unpin,
+{
     fn reset(&mut self) {
         debug_assert!(
             self.pending_read_token.is_none(),
@@ -482,6 +498,12 @@ where
         self.reader = None;
         self.bytes_read = 0;
         self.data_file_start_record_id = None;
+    }
+
+    /// Returns whether the writer has published the record, which adds its events and bytes to the
+    /// ledger before any reader is notified of it.
+    fn writer_published(&self, token: &ReadToken) -> bool {
+        token.record_id() < self.ledger.state().get_next_writer_record_id()
     }
 
     fn track_read(&mut self, record_id: u64, record_bytes: u64, event_count: NonZeroU64) {
@@ -1027,8 +1049,27 @@ where
             // its ID to bound a preceding corrupt frame. The underlying file cursor has already
             // advanced, but the frame itself remains in `RecordReader::aligned_buf`, so retain its
             // token and deliver it through the normal read path once initialization is complete.
+            //
+            // A record read before the writer has published it is retained the same way, until
+            // the writer publishes it.
             if let Some(token) = self.pending_read_token.take() {
-                break token;
+                // Read the closure flag before the writer's progress, so that everything the
+                // writer published before closing is seen.
+                let writer_done = self.ledger.is_writer_done();
+                if !self.ready_to_read || self.writer_published(&token) {
+                    break token;
+                }
+                self.pending_read_token = Some(token);
+
+                // A closed writer publishes nothing more in this session, so the record is read
+                // again once the buffer is reopened.
+                if writer_done {
+                    self.input_exhausted = true;
+                    return Ok(None);
+                }
+
+                self.ledger.wait_for_writer().await;
+                continue;
             }
 
             // If the writer has marked themselves as done, and the buffer has been emptied, then
@@ -1087,6 +1128,14 @@ where
                 {
                     self.pending_read_token = Some(token);
                     return Ok(None);
+                }
+                // The bytes of a record can reach the data file before the writer publishes the
+                // record, as `tokio::fs::File` completes a queued write before the writer resumes
+                // from waiting on it. Returning the record then would let its acknowledgement
+                // subtract bytes the ledger has not yet counted, so wait for the writer.
+                Ok(Some(token)) if self.ready_to_read && !self.writer_published(&token) => {
+                    self.pending_read_token = Some(token);
+                    continue;
                 }
                 // We got a valid record within the startup replay window, or a normal runtime
                 // record, so keep the token.

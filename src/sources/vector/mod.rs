@@ -305,6 +305,7 @@ mod test {
 
                 [keepalive]
                 max_connection_age_secs = 1
+                max_connection_age_grace_secs = 1
             "#
         );
         let source: VectorConfig = toml::from_str(&source_config).unwrap();
@@ -332,6 +333,124 @@ mod test {
         .unwrap();
 
         assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
+    async fn max_connection_age_grace_closes_open_stream() {
+        use tokio::time::{Duration, timeout};
+        use tonic::transport::Channel;
+        use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source: VectorConfig = toml::from_str(&format!(
+            "address = \"{addr}\"\n[keepalive]\nmax_connection_age_secs = 1\nmax_connection_age_grace_secs = 2"
+        ))
+        .unwrap();
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut watch = HealthClient::new(channel)
+            .watch(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(watch.message().await.unwrap().is_some());
+
+        // The GOAWAY at the age leaves the stream open; the grace then closes the connection.
+        assert!(
+            timeout(Duration::from_secs(2), watch.message())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_secs(3), watch.message())
+                .await
+                .expect("connection should close at age + grace")
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn max_connection_age_sends_goaway_and_finishes_in_flight_request() {
+        use bytes::Bytes;
+        use tokio::{
+            net::TcpStream,
+            time::{Duration, sleep, timeout},
+        };
+
+        let (_guard, addr) = test_util::addr::next_addr();
+        let source: VectorConfig = toml::from_str(&format!(
+            "address = \"{addr}\"\n[keepalive]\nmax_connection_age_secs = 1"
+        ))
+        .unwrap();
+        let (tx, _rx) = SourceSender::new_test();
+        let server = source
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(addr).await;
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (client, connection) = h2::client::handshake(tcp).await.unwrap();
+        let connection = tokio::spawn(connection);
+        let mut client = client.ready().await.unwrap();
+
+        let request = || {
+            http::Request::post(format!("http://{addr}/vector.Vector/HealthCheck"))
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .body(())
+                .unwrap()
+        };
+        // Open the request but hold back its body until the connection has passed its max age.
+        let (response, mut request_body) = client.send_request(request(), false).unwrap();
+        sleep(Duration::from_millis(1500)).await;
+
+        let error = client
+            .send_request(request(), true)
+            .expect_err("server should refuse new streams after GOAWAY");
+        assert!(error.is_go_away() && error.is_remote(), "{error:?}");
+        assert_eq!(error.reason(), Some(h2::Reason::NO_ERROR));
+
+        // An empty `HealthCheckRequest` is a bare 5-byte gRPC message header.
+        request_body
+            .send_data(Bytes::from_static(&[0; 5]), true)
+            .unwrap();
+        let mut response_body = timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_body();
+        while let Some(chunk) = response_body.data().await {
+            let chunk = chunk.unwrap();
+            response_body
+                .flow_control()
+                .release_capacity(chunk.len())
+                .unwrap();
+        }
+        let trailers = response_body.trailers().await.unwrap().unwrap();
+        assert_eq!(trailers["grpc-status"], "0");
+
+        // With no streams left, the server closes the connection cleanly.
+        drop(client);
+        timeout(Duration::from_secs(2), connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -540,79 +659,6 @@ mod tests {
             response.into_inner().status,
             proto::ServingStatus::Serving as i32
         );
-    }
-
-    #[tokio::test]
-    async fn max_connection_age_allows_client_reconnect() {
-        use tokio::time::{Duration, sleep};
-        use tonic::transport::Channel;
-
-        use crate::sources::util::grpc::test_support::{
-            max_connection_age_connection_observations,
-            reset_max_connection_age_connection_observations,
-        };
-
-        let (_guard, addr) = test_util::addr::next_addr();
-
-        let config = format!(
-            r#"
-                address = "{addr}"
-
-                [keepalive]
-                max_connection_age_secs = 1
-            "#
-        );
-        let source: VectorConfig = toml::from_str(&config).unwrap();
-
-        reset_max_connection_age_connection_observations();
-
-        let (tx, _rx) = SourceSender::new_test();
-        let server = source
-            .build(SourceContext::new_test(tx, None))
-            .await
-            .unwrap();
-        tokio::spawn(server);
-        test_util::wait_for_tcp(addr).await;
-
-        let endpoint = format!("http://{addr}");
-        let channel = Channel::from_shared(endpoint)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        let mut client = proto::Client::new(channel);
-
-        let response = client
-            .health_check(proto::HealthCheckRequest {})
-            .await
-            .unwrap();
-        assert_eq!(
-            response.into_inner().status,
-            proto::ServingStatus::Serving as i32
-        );
-        let observations_before_expiry = max_connection_age_connection_observations();
-        assert_ne!(observations_before_expiry, [] as [std::net::SocketAddr; 0]);
-
-        sleep(Duration::from_millis(1500)).await;
-
-        let response = client
-            .health_check(proto::HealthCheckRequest {})
-            .await
-            .unwrap();
-        assert_eq!(
-            response.into_inner().status,
-            proto::ServingStatus::Serving as i32
-        );
-        let observations = max_connection_age_connection_observations();
-        assert!(
-            observations.len() > observations_before_expiry.len(),
-            "expected second RPC to reconnect after max connection age elapsed, got observations: {observations:?}",
-        );
-        assert!(observations.iter().any(|peer_addr| {
-            !observations_before_expiry
-                .iter()
-                .any(|observed| observed == peer_addr)
-        }));
     }
 
     #[tokio::test]
