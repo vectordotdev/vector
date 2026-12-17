@@ -194,9 +194,9 @@ generated: components: sources: static_metrics: configuration: {
 						}
 						native_histogram: {
 							description: """
-								A Prometheus native histogram, preserving its sparse exponential bucket representation.
+								A Prometheus native histogram that preserves its sparse exponential bucket representation.
 
-								See <https://prometheus.io/docs/specs/native_histograms/>.
+								For more information, see the [Prometheus native histograms specification](https://prometheus.io/docs/specs/native_histograms/).
 								"""
 							required: true
 							type: object: options: {
@@ -206,7 +206,7 @@ generated: components: sources: static_metrics: configuration: {
 									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramCount"]
 								}
 								negative_buckets: {
-									description: "Bucket values for negative buckets."
+									description: "Counts for the populated negative buckets."
 									required:    true
 									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
 								}
@@ -216,7 +216,7 @@ generated: components: sources: static_metrics: configuration: {
 									type: array: items: type: _schemaDefinitions["vector_core::event::metric::value::NativeHistogramSpan"]
 								}
 								positive_buckets: {
-									description: "Bucket values for positive buckets."
+									description: "Counts for the populated positive buckets."
 									required:    true
 									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
 								}
@@ -226,21 +226,20 @@ generated: components: sources: static_metrics: configuration: {
 									type: array: items: type: _schemaDefinitions["vector_core::event::metric::value::NativeHistogramSpan"]
 								}
 								reset_hint: {
-									description: "Hint about whether this represents a counter reset."
+									description: "Indicates whether this histogram represents a counter reset."
 									required:    true
 									type: string: enum: {
 										gauge:   "This histogram is a gauge histogram (no reset semantics)."
 										no:      "This histogram is known not to be the first after a reset."
-										unknown: "No hint; receiver should detect resets from the data."
-										yes:     "This histogram is the first after a reset (or the very first observation)."
+										unknown: "This histogram has no reset hint. The receiver detects resets from the data."
+										yes:     "This histogram is the first after a reset, or the first observation."
 									}
 								}
 								schema: {
 									description: """
-										The resolution parameter.
+										The resolution of the exponential buckets.
 
-										Valid values are from -4 to 8 for standard exponential schemas. Higher values give finer resolution.
-										Bucket boundaries are at `(2^(2^-schema))^n` for positive buckets.
+										Valid values are -4 through 8. Higher values give finer resolution.
 										"""
 									required: true
 									type: int: {}
@@ -257,9 +256,9 @@ generated: components: sources: static_metrics: configuration: {
 								}
 								zero_threshold: {
 									description: """
-										The threshold of the "zero bucket".
+										The threshold for the zero bucket.
 
-										Observations in `[-zero_threshold, zero_threshold]` are counted in the zero bucket rather than in positive
+										Observations in `[-zero_threshold, zero_threshold]` are counted in the zero bucket instead of in the positive
 										or negative exponential buckets.
 										"""
 									required: true

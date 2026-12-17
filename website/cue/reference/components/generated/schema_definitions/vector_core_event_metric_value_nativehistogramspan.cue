@@ -7,7 +7,7 @@ _schemaDefinitions: "vector_core::event::metric::value::NativeHistogramSpan": ob
 		type: uint: {}
 	}
 	offset: {
-		description: "Gap in bucket indices from the previous span (or from zero for the first span)."
+		description: "Gap in bucket indices from the end of the previous span. For the first span, the offset is from index zero."
 		required:    true
 		type: int: {}
 	}
