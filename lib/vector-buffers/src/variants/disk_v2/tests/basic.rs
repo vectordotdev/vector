@@ -178,7 +178,10 @@ async fn reader_replays_unfinished_records_after_eof() {
         } else {
             sizes.into_iter().map(SizedRecord::new).collect()
         };
-        assert_eq!(reopen_and_drain(dir.path(), ledger).await, expected);
+        assert_eq!(
+            reopen_and_drain::<SizedRecord>(dir.path(), ledger).await,
+            expected
+        );
     }
 }
 
@@ -216,7 +219,10 @@ async fn assert_reader_close_persists_acknowledgements(hold_last: bool) {
     } else {
         vec![]
     };
-    assert_eq!(reopen_and_drain(dir.path(), ledger).await, expected);
+    assert_eq!(
+        reopen_and_drain::<SizedRecord>(dir.path(), ledger).await,
+        expected
+    );
 }
 
 #[tokio::test]
@@ -227,6 +233,43 @@ async fn reader_close_persists_acknowledgements_received_after_last_read() {
 #[tokio::test]
 async fn reader_close_replays_only_the_unreturned_record() {
     assert_reader_close_persists_acknowledgements(true).await;
+}
+
+#[tokio::test]
+async fn reader_close_replays_unreturned_record_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut writer, mut reader, ledger) = create_default_buffer_v2(dir.path()).await;
+    for events in [2, 3, 1] {
+        writer
+            .write_record(MultiEventRecord::new(events))
+            .await
+            .unwrap();
+    }
+    writer.flush().await.unwrap();
+    acknowledge(read_next_some(&mut reader).await).await;
+    reader.close(0).await.unwrap();
+    drop(reader);
+    drop(writer);
+    drop(ledger);
+
+    let (writer, mut reader, ledger) =
+        create_default_buffer_v2::<_, MultiEventRecord>(dir.path()).await;
+    let returned = read_next_some(&mut reader).await;
+    let held = read_next_some(&mut reader).await;
+    // The startup record has fewer events than `returned`, so its acknowledgement alone cannot
+    // advance the checkpoint. Ordered finalization ensures it arrives before `returned`'s.
+    acknowledge(returned).await;
+    timeout(Duration::from_secs(1), reader.close(1))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(reader);
+    drop(held);
+    drop(writer);
+    assert_eq!(
+        reopen_and_drain::<MultiEventRecord>(dir.path(), ledger).await,
+        vec![MultiEventRecord::new(1)]
+    );
 }
 
 #[tokio::test]

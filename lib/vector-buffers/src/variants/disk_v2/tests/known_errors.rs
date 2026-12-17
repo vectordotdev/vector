@@ -451,7 +451,7 @@ async fn reader_close_persists_skipped_corrupt_record_before_unreturned_record()
     drop(unreturned);
     drop(writer);
     assert_eq!(
-        reopen_and_drain(dir.path(), ledger).await,
+        reopen_and_drain::<SizedRecord>(dir.path(), ledger).await,
         vec![SizedRecord::new(34)]
     );
 }

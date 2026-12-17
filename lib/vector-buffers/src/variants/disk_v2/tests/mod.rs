@@ -10,7 +10,7 @@ use tokio::{
     io::{AsyncWriteExt, DuplexStream},
     time::timeout,
 };
-use vector_common::finalization::Finalizable as _;
+use vector_common::finalization::Finalizable;
 
 use super::{
     Buffer, BufferReader, BufferWriter, DiskBufferConfigBuilder, Filesystem, Ledger,
@@ -22,7 +22,7 @@ use crate::{
     Bufferable,
     buffer_usage_data::BufferUsageHandle,
     encoding::FixedEncodable,
-    test::{SizedRecord, acknowledge, with_temp_dir},
+    test::{acknowledge, with_temp_dir},
     variants::disk_v2::common::align16,
 };
 
@@ -443,10 +443,10 @@ where
 }
 
 /// Reopens the buffer once every other handle releases `ledger`, and returns the records it replays.
-pub(crate) async fn reopen_and_drain(
+pub(crate) async fn reopen_and_drain<R: Bufferable + Finalizable>(
     dir: &Path,
     ledger: Arc<Ledger<FilesystemUnderTest>>,
-) -> Vec<SizedRecord> {
+) -> Vec<R> {
     // The finalizer task owns the ledger until its queued notifications have drained.
     timeout(Duration::from_secs(1), async {
         while Arc::strong_count(&ledger) != 1 {
@@ -457,7 +457,7 @@ pub(crate) async fn reopen_and_drain(
     .unwrap();
     drop(ledger);
 
-    let (mut writer, mut reader, _) = create_default_buffer_v2::<_, SizedRecord>(dir).await;
+    let (mut writer, mut reader, _) = create_default_buffer_v2::<_, R>(dir).await;
     writer.close();
     let mut replayed = Vec::new();
     while let Some(mut record) = read_next(&mut reader).await {
