@@ -497,14 +497,20 @@ async fn delivers_100_metric_data_points() {
     healthcheck.await.expect("gRPC healthcheck failed");
     run_and_assert_sink_compliance(sink, stream::iter(events), &HTTP_SINK_TAGS).await;
 
-    let expected = format!("\"name\":\"{marker}_");
-    let output =
-        wait_for_output("metrics", |output| output.matches(&expected).count() >= 100).await;
-    assert_eq!(
-        output.matches(&expected).count(),
-        100,
-        "each of the 100 metric events must arrive exactly once"
-    );
+    let expected: Vec<String> = (0..100)
+        .map(|index| format!("\"name\":\"{marker}_{index}\""))
+        .collect();
+    let output = wait_for_output("metrics", |output| {
+        expected.iter().all(|name| output.contains(name))
+    })
+    .await;
+    for name in &expected {
+        assert_eq!(
+            output.matches(name.as_str()).count(),
+            1,
+            "{name} must arrive exactly once"
+        );
+    }
 }
 
 #[tokio::test]
