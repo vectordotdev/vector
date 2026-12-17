@@ -105,13 +105,16 @@ components: sources: aws_s3: components._aws & {
 			body: """
 				Set `decoding.codec` to `avro` and `decoding.avro.encoding` to
 				`object_container_file` to read one Avro OCF file per S3 object.
+				The decoder accepts top-level records and union branches containing records.
 				For an embedded schema, set `decoding.avro.schema` to an empty string
 				and `decoding.avro.strip_schema_id_prefix` to `false`.
 
 				Vector decodes blocks incrementally and emits records without buffering
 				the whole object. Custom framing and multiline aggregation do not apply
 				in this mode. `decoding.avro.max_ocf_records` still limits the number of
-				records per object.
+				records per object (100,000 by default). When Vector writes the files,
+				set the S3 sink's `batch.max_events` at or below the source's
+				`decoding.avro.max_ocf_records` to avoid retrying oversized batches.
 
 				Block decompression works within the limits of the current Rust
 				`apache-avro` crate. The reader buffers a complete decompressed block

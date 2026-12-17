@@ -1256,6 +1256,23 @@ mod tests {
                 ]))
             )
         );
+
+        let decoder = crate::decoding::format::AvroDeserializer::new(
+            None,
+            false,
+            crate::avro::AvroEncoding::ObjectContainerFile,
+            crate::avro::AvroSchemaSource::Embedded,
+        );
+        let event = decoder
+            .read_ocf(
+                std::io::Cursor::new(&bytes),
+                vector_core::config::LogNamespace::Vector,
+            )
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.as_log()["y"], Value::from(123));
     }
 
     #[test]

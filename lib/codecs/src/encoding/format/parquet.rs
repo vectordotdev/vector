@@ -98,6 +98,18 @@ pub struct ParquetSerializerConfig {
 }
 
 impl ParquetSerializerConfig {
+    /// Validates schema and compression settings without accessing the schema file.
+    ///
+    /// # Errors
+    /// Returns an error if the required schema path is missing or compression is invalid.
+    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.schema_mode != ParquetSchemaMode::AutoInfer && self.schema_file.is_none() {
+            return Err("schema_file is required unless schema_mode is auto_infer".into());
+        }
+        ParquetCodecCompression::try_from(self.compression)?;
+        Ok(())
+    }
+
     /// Resolve the Arrow schema from the configured schema source.
     fn resolve_schema(&self) -> Result<Schema, Box<dyn std::error::Error + Send + Sync>> {
         if self.schema_mode == ParquetSchemaMode::AutoInfer {

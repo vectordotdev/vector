@@ -157,6 +157,9 @@ pub struct S3SinkConfig {
     /// Supports `avro_ocf` (Avro Object Container File) and `parquet` codecs.
     /// When set, each batch of events is written as a single self-contained file in the
     /// chosen format. The top-level `compression` setting is bypassed for batch formats.
+    ///
+    /// Avro OCF supports `none`, `snappy`, and `deflate`. Parquet supports `none`,
+    /// `snappy`, `gzip`, `zstd`, and `lz4`. Both default to `snappy`.
     #[serde(default)]
     pub batch_encoding: Option<S3BatchEncoding>,
 
@@ -274,6 +277,14 @@ impl ValidatedSink for S3SinkConfig {
 
     fn validate(&self) -> crate::Result<ValidatedAwsS3> {
         self.encoding.validate()?;
+        match &self.batch_encoding {
+            Some(S3BatchEncoding::AvroOcf(config)) => {
+                config.build()?;
+            }
+            #[cfg(feature = "codecs-parquet")]
+            Some(S3BatchEncoding::Parquet(config)) => config.validate()?,
+            None => {}
+        }
         let batch_settings = self.batch.into_batcher_settings()?;
 
         let key_prefix = Template::try_from(self.key_prefix.clone())?.confine(
@@ -685,6 +696,58 @@ mod tests {
             ),
             "expected AvroOcf variant"
         );
+    }
+
+    #[cfg(feature = "codecs-parquet")]
+    #[test]
+    fn parquet_validation_does_not_read_schema_file() {
+        let mut config: S3SinkConfig = toml::from_str(
+            r#"
+            bucket = "test-bucket"
+            [encoding]
+            codec = "text"
+            [batch_encoding]
+            codec = "parquet"
+            schema_file = "deployment-schema.parquet"
+            "#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let Some(super::S3BatchEncoding::Parquet(parquet)) = &mut config.batch_encoding else {
+            panic!("expected Parquet batch encoding");
+        };
+        parquet.schema_file = Some(dir.path().join("deployment-schema.parquet"));
+        assert!(config.validate().is_ok());
+
+        let Some(super::S3BatchEncoding::Parquet(parquet)) = &mut config.batch_encoding else {
+            panic!("expected Parquet batch encoding");
+        };
+        parquet.compression = ParquetCompression::Deflate;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn avro_ocf_config_validation_checks_active_batch_encoder() {
+        let mut config: S3SinkConfig = toml::from_str(
+            r#"
+            bucket = "test-bucket"
+            [encoding]
+            codec = "text"
+            [batch_encoding]
+            codec = "avro_ocf"
+            schema = "invalid schema"
+        "#,
+        )
+        .unwrap();
+        assert!(config.validate().is_err());
+
+        let Some(super::S3BatchEncoding::AvroOcf(avro)) = &mut config.batch_encoding else {
+            panic!("expected Avro OCF encoding");
+        };
+        avro.avro.schema = r#"{"type":"record","name":"test","fields":[]}"#.into();
+        avro.compression =
+            vector_lib::codecs::encoding::format::AvroOcfCompression::Gzip { level: 1 };
+        assert!(config.validate().is_err());
     }
 
     #[test]

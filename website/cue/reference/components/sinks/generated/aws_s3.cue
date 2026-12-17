@@ -104,6 +104,9 @@ generated: components: sinks: aws_s3: configuration: {
 			Supports `avro_ocf` (Avro Object Container File) and `parquet` codecs.
 			When set, each batch of events is written as a single self-contained file in the
 			chosen format. The top-level `compression` setting is bypassed for batch formats.
+
+			Avro OCF supports `none`, `snappy`, and `deflate`. Parquet supports `none`,
+			`snappy`, `gzip`, `zstd`, and `lz4`. Both default to `snappy`.
 			"""
 		required: false
 		type: object: options: {

@@ -379,7 +379,7 @@ async fn ocf_acknowledgement_requires_successful_end_of_object() {
     }
     let object = writer.into_inner().unwrap();
 
-    for (length, count, deletes) in [(object.len(), 2, 1), (object.len() - 1, 1, 0)] {
+    for (length, count, deletes) in [(object.len(), 2, 1), (object.len() - 1, 1, 0), (0, 0, 1)] {
         let fixture = Fixture::new(vec![custom_body(&["events.avro"], None)]).await;
         Mock::given(method("GET"))
             .and(path("/synthetic/events.avro"))
@@ -398,7 +398,9 @@ async fn ocf_acknowledgement_requires_successful_end_of_object() {
             .process(&config, Some(Arc::new(TestParser)), EventStatus::Delivered)
             .await;
         assert_eq!(events.len(), count);
-        assert_eq!(events[0].as_log()["value"], 1.into());
+        if let Some(first) = events.first() {
+            assert_eq!(first.as_log()["value"], 1.into());
+        }
         assert_eq!(
             fixture.calls("AmazonSQS.DeleteMessageBatch").await.len(),
             deletes

@@ -377,7 +377,11 @@ impl AvroDeserializer {
     }
 
     fn ocf_event(value: AvroValue, log_namespace: LogNamespace) -> vector_common::Result<Event> {
-        let apache_avro::types::Value::Record(fields) = value else {
+        let value = match value {
+            AvroValue::Union(_, branch) => *branch,
+            value => value,
+        };
+        let AvroValue::Record(fields) = value else {
             return Err(vector_common::Error::from("Expected an avro Record"));
         };
 
