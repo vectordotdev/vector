@@ -217,6 +217,22 @@
 .dark .prose strong {
   color: var(--color-gray-100);
 }
+
+.prose .author-credit {
+  color: var(--color-gray-600);
+}
+.dark .prose .author-credit {
+  color: var(--color-gray-400);
+}
+.prose .author-credit a {
+  font-weight: 400;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.15em;
+}
+.prose .author-credit a:not(:hover) {
+  color: inherit;
+}
 }
 
 :root {
