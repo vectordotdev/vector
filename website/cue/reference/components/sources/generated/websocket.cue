@@ -133,13 +133,14 @@ generated: components: sources: websocket: configuration: {
 		type: object: options: {
 			data_dir: {
 				description: """
-					The base directory for the replay checkpoint.
+					The directory used to persist latest received message ID.
 
 					By default, the [global `data_dir` option][global_data_dir] is used.
-					The base directory must already exist and be writable. Vector creates a
-					subdirectory for this source.
+					Make sure the running user has write permissions to this directory.
 
-					This is only used when `persist_interval_secs` is set.
+					If this directory is specified, then Vector will attempt to create it.
+
+					This is only in effect if [`Self::persist_interval`] is defined.
 
 					[global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
 					"""
@@ -148,20 +149,17 @@ generated: components: sources: websocket: configuration: {
 			}
 			message_id_path: {
 				description: """
-					The path of the message ID in the decoded log event. Vector sends the last
-					received ID to the server when reconnecting to request replay.
+					Message ID path.
+
+					This has to be defined to read message ID from messages. Using that ID,
+					replay can be requested at reconnection and ACK messages can be sent.
 					"""
 				required: true
 				type: string: {}
 			}
 			persist_interval_secs: {
-				description: """
-					How often to save a changed replay cursor to disk, in seconds.
-
-					When set, Vector also saves the cursor on graceful shutdown. If omitted,
-					the cursor is kept in memory for reconnects and is lost on restart.
-					"""
-				required: false
+				description: "The interval for persisting latest received message ID, in seconds."
+				required:    false
 				type: uint: {}
 			}
 		}
