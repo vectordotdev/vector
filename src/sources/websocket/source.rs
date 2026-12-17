@@ -268,7 +268,7 @@ impl WebSocketSource {
                     }
                 }
 
-                ping_manager = PingManager::new(&self.config);
+                ping_manager = PingManager::new(&this.config);
             }
         }
 
