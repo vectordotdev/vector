@@ -1,4 +1,9 @@
-use std::{collections::HashMap, future::ready, num::NonZeroUsize, pin::Pin};
+use std::{
+    future::ready,
+    hash::{BuildHasher, RandomState},
+    num::NonZeroUsize,
+    pin::Pin,
+};
 use vector_lib::{ByteSizeOf, internal_event::emit};
 
 use bytes::Bytes;
@@ -26,33 +31,34 @@ pub(crate) struct CachedValue {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CachedField {
-    key: FieldKey,
+    id: FieldId,
     value: CachedValue,
 }
 
 /// A `CacheEntry` comes in two forms, depending on the `FieldMatchConfig` in use.
 ///
-/// When matching fields, a `CacheEntry` contains a vector of optional 2-tuples.
-/// Each element in the vector represents one field in the corresponding
-/// `LogEvent`. Elements in the vector will correspond 1:1 (and in order) to the
-/// fields specified in "fields.match". The tuples each store the `TypeId` for
-/// this field and the data as Bytes for the field. There is no need to store
+/// When matching fields, a `CacheEntry` contains a vector of optional
+/// `CachedValue`s. Each element in the vector represents one field in the
+/// corresponding `LogEvent`. Elements in the vector will correspond 1:1 (and in
+/// order) to the fields specified in "fields.match". Each `CachedValue` stores
+/// the `TypeId` for this field and the data as Bytes for the field. There is no need to store
 /// the field name because the elements of the vector correspond 1:1 to
 /// "fields.match", so there is never any ambiguity about what field is being
 /// referred to. If a field from "fields.match" does not show up in an incoming
 /// Event, the `CacheEntry` will have None in the correspond location in the
 /// vector.
 ///
-/// When ignoring fields, a `CacheEntry` contains a vector of 3-tuples. Each
-/// element in the vector represents one field in the corresponding `LogEvent`.
-/// The tuples will each contain the field name, `TypeId`, and data as Bytes for
-/// the corresponding field (in that order). Since the set of fields that might
-/// go into `CacheEntries` is not known at startup, we must store the field names
-/// as part of `CacheEntries`. Since Event objects store their field in alphabetic
-/// order (as they are backed by a `BTreeMap`), and we build `CacheEntries` by
-/// iterating over the fields of the incoming Events, we know that the
-/// `CacheEntries` for 2 equivalent events will always contain the fields in the
-/// same order.
+/// When ignoring fields, a `CacheEntry` contains a vector of `CachedField`s. Each
+/// element in the vector represents one field in the corresponding `LogEvent`
+/// and holds the `FieldId` of the field's path, its `TypeId`, and its data as
+/// Bytes. Since the set of fields that might go into `CacheEntries` is not known
+/// at startup, each entry must identify its fields: the `FieldId` is a 128-bit
+/// keyed hash of the path, so two different paths share an id only on a hash
+/// collision (about 1e-12 after 3e13 distinct paths). Since Event objects store
+/// their field in alphabetic order (as they are backed by a `BTreeMap`), and we
+/// build `CacheEntries` by iterating over the fields of the incoming Events, we
+/// know that the `CacheEntries` for 2 equivalent events will always contain the
+/// fields in the same order.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CacheEntry {
     Match(Vec<Option<CachedValue>>),
@@ -60,49 +66,20 @@ pub(crate) enum CacheEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct FieldId(usize);
+pub(crate) struct FieldId([u64; 2]);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum FieldKey {
-    Id(FieldId),
-    Path(OwnedTargetPath),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemoBudget {
-    Open { remaining: usize },
-    Frozen,
-}
-
-impl MemoBudget {
-    fn charge(&mut self, bytes: impl FnOnce() -> usize) -> bool {
-        let Self::Open { remaining } = *self else {
-            return false;
-        };
-
-        if let Some(remaining) = remaining.checked_sub(bytes()) {
-            *self = Self::Open { remaining };
-            true
-        } else {
-            *self = Self::Frozen;
-            false
-        }
-    }
-}
+const LRU_ENTRY_OVERHEAD_BYTES: usize = 4 * size_of::<usize>();
 
 fn name_entry_bytes(field_name: &KeyString) -> usize {
-    field_name.size_of() + size_of::<Option<FieldId>>()
-}
-
-fn path_entry_bytes(path: &OwnedTargetPath) -> usize {
-    path.size_of() + size_of::<FieldId>()
+    field_name.size_of() + size_of::<Option<FieldId>>() + LRU_ENTRY_OVERHEAD_BYTES
 }
 
 #[derive(Clone)]
 pub(crate) struct FieldIds {
-    budget: MemoBudget,
-    by_name: HashMap<KeyString, Option<FieldId>>,
-    by_path: HashMap<OwnedTargetPath, FieldId>,
+    max_bytes: usize,
+    used_bytes: usize,
+    seed: RandomState,
+    by_name: LruCache<KeyString, Option<FieldId>>,
 }
 
 impl Default for FieldIds {
@@ -114,50 +91,39 @@ impl Default for FieldIds {
 impl FieldIds {
     fn new(max_bytes: usize) -> Self {
         Self {
-            budget: MemoBudget::Open {
-                remaining: max_bytes,
-            },
-            by_name: HashMap::new(),
-            by_path: HashMap::new(),
+            max_bytes,
+            used_bytes: 0,
+            seed: RandomState::new(),
+            by_name: LruCache::unbounded(),
         }
     }
 
-    fn get(&mut self, field_name: KeyString, ignore: &[OwnedTargetPath]) -> Option<FieldKey> {
+    fn get(&mut self, field_name: KeyString, ignore: &[OwnedTargetPath]) -> Option<FieldId> {
         if let Some(&id) = self.by_name.get(&field_name) {
-            return id.map(FieldKey::Id);
+            return id;
         }
 
-        let path = field_name
+        let id = field_name
             .parse::<OwnedTargetPath>()
             .ok()
-            .filter(|parsed_field_name| !ignore.contains(parsed_field_name));
-        let known_id = path
-            .as_ref()
-            .and_then(|path| self.by_path.get(path).copied());
+            .filter(|parsed_field_name| !ignore.contains(parsed_field_name))
+            .map(|path| {
+                FieldId([
+                    self.seed.hash_one((0u8, &path)),
+                    self.seed.hash_one((1u8, &path)),
+                ])
+            });
 
-        // Closure rather than a value to avoid computing the entry size if MemoBudget is frozen
-        let entry_bytes = || {
-            name_entry_bytes(&field_name)
-                + path
-                    .as_ref()
-                    .filter(|_| known_id.is_none())
-                    .map_or(0, path_entry_bytes)
-        };
+        self.used_bytes += name_entry_bytes(&field_name);
+        self.by_name.put(field_name, id);
 
-        if !self.budget.charge(entry_bytes) {
-            return path.map(|path| known_id.map_or(FieldKey::Path(path), FieldKey::Id));
+        while self.used_bytes > self.max_bytes
+            && let Some((evicted_name, _)) = self.by_name.pop_lru()
+        {
+            self.used_bytes -= name_entry_bytes(&evicted_name);
         }
 
-        let id = known_id.or_else(|| {
-            path.map(|path| {
-                let id = FieldId(self.by_path.len());
-                self.by_path.insert(path, id);
-                id
-            })
-        });
-
-        self.by_name.insert(field_name, id);
-        id.map(FieldKey::Id)
+        id
     }
 }
 
@@ -206,8 +172,8 @@ impl FieldMatcher {
                     event_fields
                         .chain(metadata_fields)
                         .filter_map(|(field_name, value)| {
-                            ids.get(field_name, fields).map(|key| CachedField {
-                                key,
+                            ids.get(field_name, fields).map(|id| CachedField {
+                                id,
                                 value: CachedValue {
                                     type_id: type_id_for_value(value),
                                     bytes: value.coerce_to_bytes(),
@@ -282,7 +248,7 @@ mod tests {
     use super::*;
     use crate::event::{LogEvent, ObjectMap};
     use proptest::prelude::*;
-    use vrl::{event_path, path::OwnedSegment};
+    use vrl::event_path;
 
     #[test]
     fn dedupes_strings_and_bytes() {
@@ -316,73 +282,59 @@ mod tests {
         assert!(transform.transform_one(nested.into()).is_none());
     }
 
-    fn entry_bytes(field_name: &str) -> usize {
-        name_entry_bytes(&field_name.into())
-            + path_entry_bytes(&ConfigTargetPath::from(field_name).0)
-    }
-
-    fn retained_string_bytes(field_ids: &FieldIds) -> usize {
-        let name_bytes: usize = field_ids.by_name.keys().map(KeyString::len).sum();
-        let path_bytes: usize = field_ids
-            .by_path
-            .keys()
-            .flat_map(|path| &path.path.segments)
-            .map(|segment| match segment {
-                OwnedSegment::Field(field) => field.len(),
-                OwnedSegment::Index(_) => 0,
-            })
+    fn assert_accounted(field_ids: &FieldIds) {
+        let name_bytes: usize = field_ids
+            .by_name
+            .iter()
+            .map(|(name, _)| name_entry_bytes(name))
             .sum();
-        name_bytes + path_bytes
+        assert_eq!(field_ids.used_bytes, name_bytes);
+        assert!(field_ids.used_bytes <= field_ids.max_bytes);
     }
 
     #[test]
-    fn keys_new_paths_by_path_past_the_limit() {
-        let mut field_ids = FieldIds::new(entry_bytes("x.y"));
-        let b = ConfigTargetPath::from("b").0;
-        assert_eq!(
-            field_ids.get("x.y".into(), &[]),
-            Some(FieldKey::Id(FieldId(0)))
-        );
-        assert_eq!(
-            field_ids.get("\"x\".\"y\"".into(), &[]),
-            Some(FieldKey::Id(FieldId(0)))
-        );
-        assert_eq!(
-            field_ids.get("b".into(), &[]),
-            Some(FieldKey::Path(b.clone()))
-        );
-        assert_eq!(field_ids.get("b".into(), &[]), Some(FieldKey::Path(b)));
-        assert_eq!(
-            field_ids.get("x.y".into(), &[]),
-            Some(FieldKey::Id(FieldId(0)))
-        );
+    fn keeps_the_id_of_an_evicted_name() {
+        let mut field_ids = FieldIds::new(name_entry_bytes(&"x.y".into()));
+        let id = field_ids.get("x.y".into(), &[]);
+        assert!(id.is_some());
+        assert_ne!(field_ids.get("b".into(), &[]), id);
+        assert!(!field_ids.by_name.contains("x.y"));
+        assert_eq!(field_ids.get("x.y".into(), &[]), id);
+        assert_eq!(field_ids.get("\"x\".\"y\"".into(), &[]), id);
+        assert_accounted(&field_ids);
+    }
+
+    #[test]
+    fn skips_ignored_and_unparsable_field_names() {
+        let mut field_ids = FieldIds::default();
         assert_eq!(
             field_ids.get("c".into(), &[ConfigTargetPath::from("c").0]),
             None
         );
         assert_eq!(field_ids.get("\"x y".into(), &[]), None);
-        assert_eq!(field_ids.by_name.len(), 1);
-        assert_eq!(field_ids.budget, MemoBudget::Frozen);
+        assert_eq!(field_ids.by_name.len(), 2);
+        assert_accounted(&field_ids);
     }
 
     #[test]
-    fn stays_frozen_after_an_entry_that_does_not_fit() {
-        let mut field_ids = FieldIds::new(entry_bytes("x.y") + entry_bytes("b"));
+    fn counts_the_entry_overhead_of_each_name() {
+        let mut field_ids = FieldIds::new(1024);
+        for name in 'a'..='z' {
+            field_ids.get(name.to_string().as_str().into(), &[]);
+        }
+        assert!(field_ids.by_name.len() <= 1024 / 64);
+        assert_accounted(&field_ids);
+    }
+
+    #[test]
+    fn evicts_a_name_larger_than_the_budget() {
+        let mut field_ids = FieldIds::new(name_entry_bytes(&"x.y".into()));
         let long = "l".repeat(64);
-        assert_eq!(
-            field_ids.get("x.y".into(), &[]),
-            Some(FieldKey::Id(FieldId(0)))
-        );
-        assert_eq!(
-            field_ids.get(long.as_str().into(), &[]),
-            Some(FieldKey::Path(ConfigTargetPath::from(long.as_str()).0))
-        );
-        assert_eq!(
-            field_ids.get("b".into(), &[]),
-            Some(FieldKey::Path(ConfigTargetPath::from("b").0))
-        );
-        assert_eq!(field_ids.by_name.len(), 1);
-        assert_eq!(field_ids.budget, MemoBudget::Frozen);
+        let id = field_ids.get(long.as_str().into(), &[]);
+        assert!(id.is_some());
+        assert!(field_ids.by_name.is_empty());
+        assert_eq!(field_ids.used_bytes, 0);
+        assert_eq!(field_ids.get(long.as_str().into(), &[]), id);
     }
 
     #[test]
@@ -391,17 +343,15 @@ mod tests {
         let names: Vec<String> = (0..300)
             .map(|i| format!("{i:03}{}", "n".repeat(64 * 1024)))
             .collect();
-        let keys: Vec<_> = names
-            .iter()
-            .map(|name| field_ids.get(name.as_str().into(), &[]))
-            .collect();
-
-        assert!(retained_string_bytes(&field_ids) <= MAX_FIELD_MEMO_BYTES);
-        assert!(field_ids.by_name.len() < names.len());
-        assert_eq!(field_ids.budget, MemoBudget::Frozen);
-        for (name, key) in names.iter().zip(keys) {
-            assert_eq!(field_ids.get(name.as_str().into(), &[]), key);
+        for name in &names {
+            field_ids.get(name.as_str().into(), &[]);
         }
+
+        let name_bytes: usize = field_ids.by_name.iter().map(|(name, _)| name.len()).sum();
+        assert!(name_bytes <= MAX_FIELD_MEMO_BYTES);
+        assert!(field_ids.by_name.len() < names.len());
+        assert!(field_ids.by_name.contains(names.last().unwrap().as_str()));
+        assert_accounted(&field_ids);
     }
 
     fn reference_ignore_entry(
@@ -496,6 +446,8 @@ mod tests {
                 let CacheEntry::Ignore(entry) = entry else { unreachable!() };
                 prop_assert_eq!(entry.len(), expected.len());
             }
+            let FieldMatcher::Ignore { ids, .. } = &matcher else { unreachable!() };
+            assert_accounted(ids);
         }
     }
 }
