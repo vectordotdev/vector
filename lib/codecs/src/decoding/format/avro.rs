@@ -65,11 +65,10 @@ impl AvroDeserializerConfig {
     }
 
     /// Build the `AvroDeserializer` from this configuration.
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(
-        clippy::missing_errors_doc,
-        reason = "The codec API error documentation needs a separate audit."
-    )]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Avro schema cannot be parsed.
     pub fn build(&self) -> vector_common::Result<AvroDeserializer> {
         // strip_schema_id_prefix is a Confluent Schema Registry concept that applies only to
         // raw Avro datum encoding. OCF files have their own schema embedding mechanism and do
@@ -765,7 +764,7 @@ mod tests {
             .parse(Bytes::from_static(b"Obj\x01"), LogNamespace::Vector)
             .expect_err("truncated OCF payload must be rejected");
 
-        assert!(!error.to_string().is_empty());
+        assert_ne!(error.to_string(), "");
     }
 
     #[test]

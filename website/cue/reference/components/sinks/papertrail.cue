@@ -4,11 +4,11 @@ components: sinks: papertrail: {
 	title: "Papertrail"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: ["Papertrail"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -21,7 +21,7 @@ components: sinks: papertrail: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			send_buffer_bytes: enabled: true
@@ -45,7 +45,7 @@ components: sinks: papertrail: {
 						}
 						direction: "outgoing"
 						protocols: ["tcp"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -54,7 +54,7 @@ components: sinks: papertrail: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.papertrail.configuration

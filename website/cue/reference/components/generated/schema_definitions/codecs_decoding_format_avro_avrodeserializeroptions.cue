@@ -46,7 +46,9 @@ _schemaDefinitions: "codecs::decoding::format::avro::AvroDeserializerOptions": o
 			* `Fixed`
 			"""
 		required: true
-		type: string: examples: ["{ \"type\": \"record\", \"name\": \"log\", \"fields\": [{ \"name\": \"message\", \"type\": \"string\" }] }"]
+		type: string: examples: [
+			#"{ "type": "record", "name": "log", "fields": [{ "name": "message", "type": "string" }] }"#
+		]
 	}
 	schema_source: {
 		description: """

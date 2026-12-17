@@ -4,11 +4,11 @@ components: sinks: azure_blob: {
 	title: "Azure Blob Storage"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Azure"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,17 +22,17 @@ components: sinks: azure_blob: {
 				timeout_secs: 300.0
 			}
 			compression: {
-				enabled: true
-				default: "gzip"
+				enabled:    true
+				default:    "gzip"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -53,7 +53,7 @@ components: sinks: azure_blob: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -62,7 +62,7 @@ components: sinks: azure_blob: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.azure_blob.configuration
@@ -76,7 +76,7 @@ components: sinks: azure_blob: {
 	how_it_works: {
 		object_naming: {
 			title: "Object naming"
-			body:  """
+			body: """
 				By default, Vector names your blobs different based on whether or not the blobs are compressed.
 
 				Here is the format without compression:

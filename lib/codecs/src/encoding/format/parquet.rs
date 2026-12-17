@@ -79,7 +79,7 @@ pub enum ParquetSchemaMode {
 ///
 /// Either `schema_file` must be provided, or `schema_mode` must be set to `auto_infer`.
 #[configurable_component]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ParquetSerializerConfig {
     /// Path to a native Parquet schema file (`.schema`).
     ///
@@ -95,6 +95,16 @@ pub struct ParquetSerializerConfig {
     /// Controls how events with fields not present in the schema are handled.
     #[serde(default)]
     pub schema_mode: ParquetSchemaMode,
+}
+
+impl Default for ParquetSerializerConfig {
+    fn default() -> Self {
+        Self {
+            schema_file: None,
+            compression: ParquetCompression::Snappy,
+            schema_mode: ParquetSchemaMode::default(),
+        }
+    }
 }
 
 impl ParquetSerializerConfig {
@@ -216,11 +226,14 @@ pub struct ParquetSerializer {
 
 impl ParquetSerializer {
     /// Create a new `ParquetSerializer` from the given configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `schema_file` is not set (unless `schema_mode` is `auto_infer`),
+    /// cannot be read, is larger than 10 MB, or is not a valid Parquet schema; if the schema
+    /// contains binary columns, which the JSON-based encoder does not support; or if the
+    /// compression level is out of range for the selected codec.
     // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(
-        clippy::missing_errors_doc,
-        reason = "The codec API error documentation needs a separate audit."
-    )]
     #[allow(
         clippy::needless_pass_by_value,
         reason = "Keep the existing owned-argument API during the lint rollout."

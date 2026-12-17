@@ -24,7 +24,7 @@ impl Function for RemoveSecret {
         "remove_secret"
     }
 
-    fn usage(&self) -> &'static str {
+    fn description(&self) -> &'static str {
         "Removes a secret from an event."
     }
 
@@ -60,7 +60,7 @@ impl Function for RemoveSecret {
         arguments: ArgumentList,
     ) -> Compiled {
         let key = arguments.required("key");
-        Ok(RemoveSecretFn { key }.as_expr())
+        Ok(RemoveSecretFn { key }.into())
     }
 }
 

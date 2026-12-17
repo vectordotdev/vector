@@ -166,11 +166,10 @@ impl AvroSerializerConfig {
     }
 
     /// Build the `AvroSerializer` from this configuration.
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(
-        clippy::missing_errors_doc,
-        reason = "The codec API error documentation needs a separate audit."
-    )]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the schema cannot be parsed or its named schemas cannot be resolved.
     pub fn build(&self) -> Result<AvroSerializer, BuildError> {
         let schema = apache_avro::Schema::parse_str(&self.avro.schema)
             .map_err(|error| format!("Failed building Avro serializer: {error}"))?;
@@ -401,9 +400,8 @@ impl Encoder<Vec<Event>> for AvroOcfSerializer {
 mod tests {
     use bytes::{Bytes, BytesMut};
     use indoc::indoc;
-    use tokio_util::codec::Encoder as _;
     use vector_core::event::{LogEvent, Value};
-    use vrl::btreemap;
+    use vrl::objectmap;
 
     use super::*;
 
@@ -445,7 +443,7 @@ mod tests {
 
     #[test]
     fn serialize_avro_datum() {
-        let event = Event::Log(LogEvent::from(btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
             "foo" => Value::from("bar")
         }));
         let config = AvroSerializerConfig::new(schema_str());
@@ -462,8 +460,8 @@ mod tests {
     fn serialize_avro_ocf_roundtrip() {
         let schema_json = schema_str();
         let events = vec![
-            Event::Log(LogEvent::from(btreemap! { "foo" => Value::from("bar") })),
-            Event::Log(LogEvent::from(btreemap! { "foo" => Value::from("baz") })),
+            Event::Log(LogEvent::from(objectmap! { "foo" => Value::from("bar") })),
+            Event::Log(LogEvent::from(objectmap! { "foo" => Value::from("baz") })),
         ];
 
         let config = AvroOcfSerializerConfig::new(AvroSerializerOptions {
@@ -517,7 +515,7 @@ mod tests {
         // the round-trip tests and the decoder's Rabin fingerprint comparison.
         let schema_json = schema_with_doc_str();
         let events = vec![Event::Log(LogEvent::from(
-            btreemap! { "foo" => Value::from("x") },
+            objectmap! { "foo" => Value::from("x") },
         ))];
 
         let config = AvroOcfSerializerConfig::new(AvroSerializerOptions {
@@ -554,7 +552,7 @@ mod tests {
             serializer
                 .encode(
                     vec![Event::Log(LogEvent::from(
-                        btreemap! { "foo" => Value::from("compressed") },
+                        objectmap! { "foo" => Value::from("compressed") },
                     ))],
                     &mut bytes,
                 )
@@ -598,10 +596,10 @@ mod tests {
         // Verify two independently produced files don't share the same 16-byte sync marker.
         let schema_json = schema_str();
         let events1 = vec![Event::Log(LogEvent::from(
-            btreemap! { "foo" => Value::from("a") },
+            objectmap! { "foo" => Value::from("a") },
         ))];
         let events2 = vec![Event::Log(LogEvent::from(
-            btreemap! { "foo" => Value::from("b") },
+            objectmap! { "foo" => Value::from("b") },
         ))];
 
         let config = AvroOcfSerializerConfig::new(AvroSerializerOptions {
@@ -635,7 +633,7 @@ mod tests {
 
     #[test]
     fn serialize_avro_preserves_resolvable_union_branch() {
-        let event = Event::Log(LogEvent::from(btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
             "x" => Value::Array(vec![Value::from(65), Value::from(66)]),
             "y" => Value::from(123)
         }));
@@ -1004,7 +1002,7 @@ mod tests {
             }
         "#}
         .to_owned();
-        let event = Event::Log(LogEvent::from(btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
             "day" => Value::from(19_646_i64)
         }));
 
@@ -1046,7 +1044,7 @@ mod tests {
             }
         "#}
         .to_owned();
-        let event = Event::Log(LogEvent::from(btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
             "millis" => Value::from(59_820_123_i64)
         }));
 
@@ -1102,11 +1100,11 @@ mod tests {
         "#}
         .to_owned();
 
-        let event = Event::Log(LogEvent::from(btreemap! {
-            "first" => Value::Object(vrl::btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
+            "first" => Value::Object(vrl::objectmap! {
                 "date" => Value::from(20_000_i64)
             }),
-            "second" => Value::Object(vrl::btreemap! {
+            "second" => Value::Object(vrl::objectmap! {
                 "date" => Value::from(20_001_i64)
             })
         }));
@@ -1166,7 +1164,7 @@ mod tests {
             }
         "#}
         .to_owned();
-        let event = Event::Log(LogEvent::from(btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
             "millis" => Value::from(86_400_000_i64)
         }));
 
@@ -1196,7 +1194,7 @@ mod tests {
 
     #[test]
     fn ocf_preserves_resolvable_union_branch() {
-        let event = Event::Log(LogEvent::from(btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
             "x" => Value::Array(vec![Value::from(65), Value::from(66)]),
             "y" => Value::from(123)
         }));

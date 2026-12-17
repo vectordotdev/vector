@@ -24,7 +24,7 @@ generated: components: sources: http_client: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::9f3f7f58805f67ce8677a4c5"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::57fc0f97ad57921096709c64"]
 	}
 	endpoint: {
 		description: """
@@ -49,7 +49,7 @@ generated: components: sources: http_client: configuration: {
 		required: false
 		type: object: {
 			examples: [{
-				Accept: ["text/plain", "text/html"]
+				Accept:               ["text/plain", "text/html"]
 				"X-My-Custom-Header": ["a", "vector", "of", "values"]
 			}]
 			options: "*": {

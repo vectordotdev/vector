@@ -23,7 +23,7 @@ components: transforms: route: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.route.configuration

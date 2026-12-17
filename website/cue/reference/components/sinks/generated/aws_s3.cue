@@ -10,7 +10,7 @@ generated: components: sinks: aws_s3: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	acl: {
 		description: """
@@ -116,14 +116,13 @@ generated: components: sinks: aws_s3: configuration: {
 				}
 			}
 			compression: {
-				description: "Compression codec applied to OCF data blocks."
+				description: "Compression codec applied inside the encoded batch file."
 				required:    false
 				type: object: options: {
 					algorithm: {
 						description: "The compression algorithm to use for the encoded batch file."
 						required:    false
 						type: string: {
-							default: "none"
 							enum: {
 								deflate: "Uses Avro OCF Deflate compression."
 								gzip:    "Uses Gzip compression. Level must be between 1 and 9."
@@ -136,7 +135,7 @@ generated: components: sinks: aws_s3: configuration: {
 					}
 					level: {
 						description:   "Compression level (1–21). Higher values compress more but are slower."
-						relevant_when: "algorithm = \"zstd\" or algorithm = \"gzip\""
+						relevant_when: #"algorithm = "zstd" or algorithm = "gzip""#
 						required:      true
 						type: uint: {}
 					}
@@ -144,9 +143,11 @@ generated: components: sinks: aws_s3: configuration: {
 			}
 			schema: {
 				description:   "The Avro schema definition in JSON format."
-				relevant_when: "codec = \"avro_ocf\""
+				relevant_when: #"codec = "avro_ocf""#
 				required:      true
-				type: string: examples: ["{ \"type\": \"record\", \"name\": \"log\", \"fields\": [{ \"name\": \"message\", \"type\": \"string\" }] }"]
+				type: string: examples: [
+					#"{ "type": "record", "name": "log", "fields": [{ "name": "message", "type": "string" }] }"#
+				]
 			}
 			schema_file: {
 				description: """
@@ -155,13 +156,13 @@ generated: components: sinks: aws_s3: configuration: {
 					Required unless `schema_mode` is `auto_infer`. The file must contain a valid
 					Parquet message type definition.
 					"""
-				relevant_when: "codec = \"parquet\""
+				relevant_when: #"codec = "parquet""#
 				required:      false
 				type: string: {}
 			}
 			schema_mode: {
 				description:   "Controls how events with fields not present in the schema are handled."
-				relevant_when: "codec = \"parquet\""
+				relevant_when: #"codec = "parquet""#
 				required:      false
 				type: string: {
 					default: "relaxed"
@@ -239,8 +240,7 @@ generated: components: sinks: aws_s3: configuration: {
 
 			Directly comparable to the `Content-Type` HTTP header.
 
-			If not specified, the compression scheme used dictates this value.
-			When `compression` is set to `none`, the value `text/x-log` is used.
+			Defaults to `text/x-log`, or to the batch format content type when batch encoding is enabled.
 			"""
 		required: false
 		type: string: examples: ["application/gzip"]
@@ -346,7 +346,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	grant_read: {
 		description: """
@@ -357,7 +361,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	grant_read_acp: {
 		description: """
@@ -368,7 +376,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	grant_write_acp: {
 		description: """
@@ -379,7 +391,11 @@ generated: components: sinks: aws_s3: configuration: {
 			[grantee]: https://docs.aws.amazon.com/AmazonS3/latest/dev/acl-overview.html#specifying-grantee
 			"""
 		required: false
-		type: string: examples: ["79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be", "person@email.com", "http://acs.amazonaws.com/groups/global/AllUsers"]
+		type: string: examples: [
+			"79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be",
+			"person@email.com",
+			"http://acs.amazonaws.com/groups/global/AllUsers",
+		]
 	}
 	key_prefix: {
 		description: """
@@ -391,9 +407,9 @@ generated: components: sinks: aws_s3: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "date=%F"
+			default:  "date=%F"
 			examples: ["date=%F/hour=%H", "year=%Y/month=%m/day=%d", "application_id={{ application_id }}/date=%F"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	region: {
@@ -427,7 +443,7 @@ generated: components: sinks: aws_s3: configuration: {
 		type: object: options: {
 			status_codes: {
 				description:   "Retry on these specific HTTP status codes"
-				relevant_when: "type = \"custom\""
+				relevant_when: #"type = "custom""#
 				required:      true
 				type: array: items: type: uint: {}
 			}
@@ -440,19 +456,19 @@ generated: components: sinks: aws_s3: configuration: {
 						all:    "Retry on *all* errors"
 						custom: "Custom retry strategy"
 						default: """
-															Default strategy. The following error types will be retried:
-															- `TimeoutError`
-															- `DispatchFailure`
-															- `ResponseError` or `ServiceError` when:
-															  - HTTP status is 5xx
-															  - Status is 429 (Too Many Requests)
-															  - `x-amz-retry-after` header is present
-															  - HTTP status is 4xx and response body contains one of:
-															    - `"RequestTimeout"`
-															    - `"RequestExpired"`
-															    - `"ThrottlingException"`
-															- Fallback: Any unknown error variant
-															"""
+							Default strategy. The following error types will be retried:
+							- `TimeoutError`
+							- `DispatchFailure`
+							- `ResponseError` or `ServiceError` when:
+							  - HTTP status is 5xx
+							  - Status is 429 (Too Many Requests)
+							  - `x-amz-retry-after` header is present
+							  - HTTP status is 4xx and response body contains one of:
+							    - `"RequestTimeout"`
+							    - `"RequestExpired"`
+							    - `"ThrottlingException"`
+							- Fallback: Any unknown error variant
+							"""
 						none: "Don't retry any errors"
 					}
 				}
@@ -493,7 +509,7 @@ generated: components: sinks: aws_s3: configuration: {
 		required: false
 		type: string: {
 			examples: ["abcd1234"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	storage_class: {

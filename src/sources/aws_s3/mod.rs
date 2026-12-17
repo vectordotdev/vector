@@ -25,9 +25,7 @@ use crate::{
     aws::{RegionOrEndpoint, auth::AwsAuthentication, create_client, create_client_and_region},
     codecs::DecodingConfig,
     common::{s3::S3ClientBuilder, sqs::SqsClientBuilder},
-    config::{
-        ProxyConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-    },
+    config::{ProxyConfig, SourceConfig, SourceContext, SourceOutput},
     line_agg,
     serde::default_decoding,
     tls::TlsConfig,
@@ -137,9 +135,6 @@ pub struct AwsS3Config {
     ///
     /// If not specified, multiline aggregation is disabled.
     multiline: Option<MultilineConfig>,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     tls_options: Option<TlsConfig>,
 
@@ -260,8 +255,8 @@ impl SourceConfig for AwsS3Config {
 impl AwsS3Config {
     /// Build the S3 source with a custom notification parser.
     ///
-    /// Only notification parsing changes. Downloads, SQS handling, output schemas,
-    /// and `aws_s3` metadata stay the same.
+    /// Only notification parsing and the `source_type` stamped on events change.
+    /// Downloads, SQS handling, output schemas, and other `aws_s3` metadata stay the same.
     ///
     /// # Errors
     /// Returns an error if configuration is invalid or AWS client setup fails.
@@ -269,14 +264,15 @@ impl AwsS3Config {
         &self,
         cx: SourceContext,
         parser: Arc<dyn NotificationParser>,
+        source_type: &'static str,
     ) -> crate::Result<super::Source> {
-        Box::pin(self.build_source(cx, Some(parser))).await
+        Box::pin(self.build_source(cx, Some((parser, source_type)))).await
     }
 
     async fn build_source(
         &self,
         cx: SourceContext,
-        parser: Option<Arc<dyn NotificationParser>>,
+        parser: Option<(Arc<dyn NotificationParser>, &'static str)>,
     ) -> crate::Result<super::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
         let multiline_config = self.multiline.as_ref().map(TryInto::try_into).transpose()?;
@@ -286,14 +282,14 @@ impl AwsS3Config {
                     .create_sqs_ingestor(multiline_config, &cx.proxy, log_namespace)
                     .await?;
                 let ingestor = match parser {
-                    Some(parser) => ingestor.with_notification_parser(parser),
+                    Some((parser, source_type)) => {
+                        ingestor.with_notification_parser(parser, source_type)
+                    }
                     None => ingestor,
                 };
-                Ok(crate::sources::opaque_source(ingestor.run(
-                    cx,
-                    self.acknowledgements,
-                    log_namespace,
-                )))
+                Ok(crate::sources::opaque_source(
+                    ingestor.run(cx, log_namespace),
+                ))
             }
         }
     }
@@ -518,7 +514,7 @@ mod test {
         .await
         .unwrap();
 
-        assert!(data.is_empty());
+        assert_eq!(data, [] as [u8; 0]);
     }
 }
 
@@ -895,7 +891,6 @@ mod integration_tests {
                 client_concurrency: None,
                 ..Default::default()
             }),
-            acknowledgements: true.into(),
             log_namespace: Some(log_namespace),
             decoding,
             ..Default::default()
@@ -1002,7 +997,7 @@ mod integration_tests {
             s3_event.records[0].s3.object.key.clone_from(&key);
 
             // send SQS message (this is usually sent by S3 itself when an object is uploaded)
-            // This does not automatically work with localstack and the AWS SDK, so this is done manually
+            // The test doesn't configure bucket notifications, so this is done manually
             let _send_message_output = sqs_client
                 .send_message()
                 .queue_url(queue.clone())
@@ -1012,7 +1007,8 @@ mod integration_tests {
                 .unwrap();
 
             let (tx, rx) = SourceSender::new_test_finalize(status);
-            let cx = SourceContext::new_test(tx, None);
+            let mut cx = SourceContext::new_test(tx, None);
+            cx.acknowledgements = true;
             let namespace = cx.log_namespace(Some(log_namespace));
             let source = config.build(cx).await.unwrap();
             tokio::spawn(async move { source.await.unwrap() });

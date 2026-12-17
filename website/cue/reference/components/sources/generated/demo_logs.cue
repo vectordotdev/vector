@@ -16,7 +16,7 @@ generated: components: sources: demo_logs: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::9f3f7f58805f67ce8677a4c5"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::57fc0f97ad57921096709c64"]
 	}
 	format: {
 		description: "The format of the randomly generated output."
@@ -70,20 +70,20 @@ generated: components: sources: demo_logs: configuration: {
 			"""
 		required: false
 		type: float: {
-			default: 1.0
+			default:  1.0
 			examples: [1.0, 0.1, 0.01]
-			unit: "seconds"
+			unit:     "seconds"
 		}
 	}
 	lines: {
 		description:   "The list of lines to output."
-		relevant_when: "format = \"shuffle\""
+		relevant_when: #"format = "shuffle""#
 		required:      true
 		type: array: items: type: string: examples: ["line1", "line2"]
 	}
 	sequence: {
 		description:   "If `true`, each output line starts with an increasing sequence number, beginning with 0."
-		relevant_when: "format = \"shuffle\""
+		relevant_when: #"format = "shuffle""#
 		required:      false
 		type: bool: default: false
 	}
