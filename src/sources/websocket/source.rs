@@ -1,16 +1,17 @@
+use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc};
+
 use arc_swap::{ArcSwap, ArcSwapAny};
-use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
-use tokio_stream::wrappers::IntervalStream;
 use vector_lib::internal_event::{emit, register};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{Sink, Stream, StreamExt, future::OptionFuture, pin_mut, sink::SinkExt, stream};
+use futures::{Sink, Stream, StreamExt, future::OptionFuture, pin_mut, sink::SinkExt};
+use sha2::{Digest, Sha256};
 use snafu::Snafu;
 use tempfile::NamedTempFile;
 use tokio::{
-    sync::Mutex,
-    time::{self, Instant, interval},
+    sync::oneshot,
+    time::{self, Duration, Instant, interval_at},
 };
 use tokio_tungstenite::tungstenite::{
     Message, error::Error as TungsteniteError, protocol::CloseFrame,
@@ -53,6 +54,11 @@ type WebSocketStream = Pin<Box<dyn Stream<Item = Result<Message, TungsteniteErro
 const LAST_RECEIVED_MESSAGE_ID_FILE_NAME: &str = "last_received_message_id";
 pub(crate) const LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME: &str = "last_received";
 
+fn replay_uri_hash(uri: &str) -> String {
+    // A configured URI can include credentials in its query string.
+    format!("{:x}", Sha256::digest(uri.as_bytes()))
+}
+
 pub(crate) struct WebSocketSourceParams {
     pub connector: WebSocketConnector,
     pub decoder: Decoder,
@@ -66,7 +72,6 @@ pub(crate) struct WebSocketSource {
     last_received_message_id: ArcSwap<Option<String>>,
     /// Holds last received non-persisted message ID
     pending_last_received_message_id: ArcSwap<Option<String>>,
-    last_received_message_id_persist_guard: Mutex<()>,
 }
 
 #[derive(Debug, Snafu)]
@@ -106,7 +111,7 @@ impl WebSocketSource {
                 .as_ref()
                 .map(|p| p.join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME))
             {
-                let (uri, message_id) = match fs::read_to_string(&path).map(|contents| {
+                let (uri_hash, message_id) = match fs::read_to_string(&path).map(|contents| {
                     contents
                         .split_once('\n')
                         .map(|(l, r)| (l.to_string(), r.to_string()))
@@ -123,7 +128,7 @@ impl WebSocketSource {
                                 && !fs::metadata(parent).is_ok_and(|m| m.is_dir())
                             {
                                 return Err(format!(
-                                    "Message replay persistence path directory ({}) doesn't exist. This will prevent persisting last received message. Fix the `persistence_path` to ensure export works.",
+                                    "Message replay checkpoint directory ({}) doesn't exist. Check the configured replay data directory.",
                                     parent.to_str().unwrap_or(""),
                                 )
                                 .into());
@@ -140,7 +145,7 @@ impl WebSocketSource {
                         }
                     },
                 };
-                if uri == config.common.uri {
+                if uri_hash == replay_uri_hash(&config.common.uri) {
                     Some(message_id)
                 } else {
                     warn!("URI has changed and the persisted message replay file is ignored.");
@@ -155,7 +160,6 @@ impl WebSocketSource {
             params,
             last_received_message_id: ArcSwap::from_pointee(last_received_message_id),
             pending_last_received_message_id: ArcSwap::from_pointee(None),
-            last_received_message_id_persist_guard: Mutex::new(()),
         })
     }
 
@@ -170,25 +174,19 @@ impl WebSocketSource {
 
         pin_mut!(ws_sink, ws_source);
 
-        let mut persist_interval: Pin<Box<dyn Stream<Item = Instant> + Send>> = this
+        let mut persistence_tasks = tokio::task::JoinSet::new();
+        let (stop_persistence, stop_persistence_rx) = oneshot::channel();
+        if let Some(period) = this
             .config
             .replay
-            .clone()
+            .as_ref()
             .and_then(|r| r.persist_interval_secs)
             .map(NonZeroU64::get)
             .map(Duration::from_secs)
-            .map_or::<Pin<Box<dyn Stream<Item = Instant> + Send>>, _>(
-                Box::pin(stream::empty()),
-                |d| Box::pin(IntervalStream::new(interval(d))),
-            );
-
-        let mut persistence_tasks = tokio::task::JoinSet::new();
-        let persistence_task_this = Arc::clone(&this);
-        persistence_tasks.spawn(async move {
-            while persist_interval.next().await.is_some() {
-                persistence_task_this.store_last_message_id().await;
-            }
-        });
+        {
+            persistence_tasks
+                .spawn(Arc::clone(&this).persist_checkpoints(period, stop_persistence_rx));
+        }
 
         loop {
             let result = tokio::select! {
@@ -211,10 +209,6 @@ impl WebSocketSource {
             };
 
             if let Err(error) = result {
-                // Store last_message_id early, in case reconnect takes too long, or we exit early
-                // due to some unrecoverable error
-                this.store_last_message_id().await;
-
                 match error {
                     WebSocketSourceError::RemoteClosed { frame } => {
                         warn!(
@@ -272,14 +266,28 @@ impl WebSocketSource {
             }
         }
 
-        persistence_tasks.abort_all();
+        drop(stop_persistence);
+        persistence_tasks.join_next().await;
         this.store_last_message_id().await;
         Ok(())
     }
 
+    async fn persist_checkpoints(
+        self: Arc<Self>,
+        period: Duration,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        let mut interval = interval_at(Instant::now() + period, period);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                _ = interval.tick() => self.store_last_message_id().await,
+            }
+        }
+    }
+
     async fn store_last_message_id(&self) {
-        // Ensure only 1 thread is storing at a time, to prevent loss of latest ID
-        let _guard = self.last_received_message_id_persist_guard.lock().await;
         let pending_last_received_message_id =
             ArcSwapAny::load(&self.pending_last_received_message_id);
         if let Some(path) = self
@@ -300,7 +308,11 @@ impl WebSocketSource {
                     Ok(temp) => {
                         if let Err(err) = tokio::fs::write(
                             temp.path(),
-                            format!("{}\n{}", self.config.common.uri, last_message_id),
+                            format!(
+                                "{}\n{}",
+                                replay_uri_hash(&self.config.common.uri),
+                                last_message_id
+                            ),
                         )
                         .await
                         {
@@ -396,7 +408,6 @@ impl WebSocketSource {
 
                     let now = Utc::now();
 
-                    // Extract message IDs to remember the last one and to send ACKs if needed
                     let message_ids = self.extract_message_ids(events.iter());
 
                     let events_with_meta = events.into_iter().map(|mut event| {
@@ -410,11 +421,13 @@ impl WebSocketSource {
                         error!(message = "Error sending events.", %error);
                     } else {
                         // We only care about the latest message ID, because it is used to replay
-                        if let Some(last_message_id) = message_ids.last() {
-                            self.last_received_message_id
-                                .store(Arc::new(Some(last_message_id.clone())));
-                            self.pending_last_received_message_id
-                                .store(Arc::new(Some(last_message_id.clone())));
+                        if let Some(last_message_id) = message_ids.last()
+                            && self.last_received_message_id.load().as_ref().as_ref()
+                                != Some(last_message_id)
+                        {
+                            let cursor = Arc::new(Some(last_message_id.clone()));
+                            self.last_received_message_id.store(Arc::clone(&cursor));
+                            self.pending_last_received_message_id.store(cursor);
                         }
                     }
                 }
@@ -710,7 +723,7 @@ mod tests {
         config::{SourceConfig, SourceContext},
         sources::websocket::{
             config::{MessageReplayConfig, PongMessage, WebSocketConfig},
-            source::LAST_RECEIVED_MESSAGE_ID_FILE_NAME,
+            source::{LAST_RECEIVED_MESSAGE_ID_FILE_NAME, replay_uri_hash},
         },
         test_util::{
             self,
@@ -1366,7 +1379,7 @@ mod tests {
                     .join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME)
             )
             .unwrap(),
-            format!("{}\n{}", server_addr, "message2")
+            format!("{}\nmessage2", replay_uri_hash(&server_addr))
         );
     }
 
