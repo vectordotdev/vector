@@ -173,7 +173,7 @@ fn merge_schema_number_validation(
         merge_optional(&mut existing.maximum, new.maximum.as_ref());
         merge_optional(
             &mut existing.exclusive_maximum,
-            new.exclusive_minimum.as_ref(),
+            new.exclusive_maximum.as_ref(),
         );
         merge_optional(&mut existing.minimum, new.minimum.as_ref());
         merge_optional(

@@ -120,9 +120,36 @@ impl SchemaContext {
             Some("all-of") => {
                 debug!("Resolving composite schema.");
                 if let Some(Value::Array(all_of)) = schema.get("allOf") {
+                    // `required` conjoins across `allOf` members: resolve each member
+                    // against the union, so a field declared in one member is documented
+                    // as required when any member -- or the outer schema -- requires it.
+                    let mut union_required: Vec<Value> = schema
+                        .get("required")
+                        .and_then(|r| r.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    for subschema in all_of {
+                        if let Some(required) = subschema.get("required").and_then(|r| r.as_array())
+                        {
+                            for name in required {
+                                if !union_required.contains(name) {
+                                    union_required.push(name.clone());
+                                }
+                            }
+                        }
+                    }
                     let mut reduced = Value::Null;
                     for subschema in all_of {
-                        let sub_res = self.resolve_schema(subschema)?;
+                        let mut subschema = subschema.clone();
+                        if !union_required.is_empty()
+                            && let Some(subschema) = subschema.as_object_mut()
+                        {
+                            subschema.insert(
+                                "required".to_string(),
+                                Value::Array(union_required.clone()),
+                            );
+                        }
+                        let sub_res = self.resolve_schema(&subschema)?;
                         if !sub_res.is_null() {
                             nested_merge(&mut reduced, &sub_res);
                         }
@@ -417,5 +444,43 @@ mod tests {
                     .contains("Missing description for a wildcard field")
             );
         }
+    }
+
+    #[test]
+    fn all_of_member_requirements_conjoin_in_docs() {
+        let mut context = context();
+
+        // The site's member carries `required: ["key"]` while the referent's member
+        // declares the `key` field: the union makes the docs mark it required, matching
+        // the JSON Schema the conjunction produces.
+        let resolved = context
+            .resolve_schema(&json!({
+                "allOf": [
+                    true,
+                    { "type": "object", "required": ["key"] },
+                    {
+                        "type": "object",
+                        "properties": { "key": { "type": "string" }, "other": { "type": "string" } }
+                    }
+                ]
+            }))
+            .expect("the composite schema should resolve");
+
+        let key_required = resolved
+            .pointer("/type/object/options/key/required")
+            .and_then(Value::as_bool);
+        assert_eq!(
+            key_required,
+            Some(true),
+            "a field required by any allOf member is documented as required"
+        );
+        let other_required = resolved
+            .pointer("/type/object/options/other/required")
+            .and_then(Value::as_bool);
+        assert_eq!(
+            other_required,
+            Some(false),
+            "fields no member requires stay optional"
+        );
     }
 }

@@ -81,8 +81,12 @@ generated: components: transforms: log_to_metric: configuration: {
 				type: string: syntax: "template"
 			}
 			namespace: {
-				description: "Sets the namespace for the metric."
-				required:    false
+				description: """
+					A templated field.
+
+					Sets the namespace for the metric.
+					"""
+				required: false
 				type: string: syntax: "template"
 			}
 			tags: {
