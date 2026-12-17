@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use futures_util::{pending, poll};
 use indexmap::IndexMap;
 use tokio::sync::mpsc;
@@ -16,6 +16,7 @@ use vector_buffers::topology::channel::BufferSender;
 use crate::{
     config::ComponentKey,
     event::{EventArray, EventContainer},
+    utilization::UtilizationComponentSender,
 };
 
 pub enum ControlMessage {
@@ -188,6 +189,8 @@ impl Fanout {
     /// This function will send events until the provided stream finishes. It will also block on the
     /// resolution of any pending reload before proceeding with a send operation, similar to `send`.
     ///
+    /// Time spent blocked on a send is reported to `utilization` as wait time.
+    ///
     /// # Panics
     ///
     /// This method can panic if the fanout receives a control message that violates some invariant
@@ -201,6 +204,7 @@ impl Fanout {
     pub async fn send_stream(
         &mut self,
         events: impl Stream<Item = (EventArray, Instant)>,
+        utilization: UtilizationComponentSender,
     ) -> crate::Result<()> {
         tokio::pin!(events);
         // Control messages are also applied while waiting for events, so that removing or pausing a
@@ -213,9 +217,16 @@ impl Fanout {
                 open = self.recv_control_message(), if control_channel_open => {
                     control_channel_open = open;
                 }
-                item = events.next() => match item {
+                // The stream may do work without its input being ready, e.g. on a timer, so any
+                // wait ends when it is polled.
+                item = poll_fn(|cx| {
+                    utilization.stop_wait();
+                    events.as_mut().poll_next(cx)
+                }) => match item {
                     Some((event_array, send_reference)) => {
-                        self.send(event_array, Some(send_reference)).await?;
+                        utilization
+                            .wait_on(self.send(event_array, Some(send_reference)))
+                            .await?;
                     }
                     None => return Ok(()),
                 },
@@ -542,6 +553,7 @@ mod tests {
             channel::{BufferReceiver, BufferSender},
         },
     };
+    use vector_common::{gauge, internal_event::GaugeName};
     use vrl::{event_path, value::Value};
 
     use super::{ControlMessage, Fanout};
@@ -549,6 +561,7 @@ mod tests {
         config::ComponentKey,
         event::{Event, EventArray, EventContainer, LogEvent},
         test_util::{collect_ready, collect_ready_events},
+        utilization::UtilizationEmitter,
     };
 
     fn build_sender_pair(
@@ -812,8 +825,15 @@ mod tests {
 
     async fn assert_send_stream_drops_sender_while_idle(message: ControlMessage) {
         let (mut fanout, control, mut receivers) = fanout_from_senders(&[4]);
-        let mut send_stream =
-            spawn(fanout.send_stream(futures::stream::pending::<(EventArray, Instant)>()));
+        let (_, registry) = UtilizationEmitter::new();
+        let utilization = registry.add_component(
+            ComponentKey::from("test_upstream"),
+            gauge!(GaugeName::Utilization),
+        );
+        let mut send_stream = spawn(fanout.send_stream(
+            futures::stream::pending::<(EventArray, Instant)>(),
+            utilization,
+        ));
         assert_pending!(send_stream.poll());
 
         control
