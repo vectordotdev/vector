@@ -124,7 +124,7 @@ impl ValidatedSink for PapertrailConfig {
     async fn build(
         &self,
         validated: &ValidatedPapertrail,
-        _cx: SinkContext,
+        cx: SinkContext,
     ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
         let ValidatedPapertrail {
             address,
@@ -148,6 +148,7 @@ impl ValidatedSink for PapertrailConfig {
                 transformer,
                 encoder,
             },
+            cx.input_detach,
         )
     }
 }

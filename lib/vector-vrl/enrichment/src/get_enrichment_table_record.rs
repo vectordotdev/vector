@@ -183,7 +183,7 @@ impl Function for GetEnrichmentTableRecord {
             wildcard,
             enrichment_tables: registry.as_readonly(),
         }
-        .as_expr())
+        .into())
     }
 }
 

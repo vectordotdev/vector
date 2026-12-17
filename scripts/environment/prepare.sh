@@ -21,9 +21,9 @@ WASM_PACK_VERSION="0.15.0"
 CUE_VERSION="0.18.0"
 MOLD_VERSION="2.40.4"
 # Update the publisher version and archive SHA-256 together, independently of developer vdev.
-# Published by https://github.com/vectordotdev/vector/actions/runs/40552518149.
-PACKAGE_REPOSITORY_VDEV_VERSION="0.3.37"
-PACKAGE_REPOSITORY_VDEV_SHA256="43ec4b112782a51af7cefec6a28e0248dc8b8b6b8b51cca4e4d0a3c2e05e8990"
+# Published by https://github.com/vectordotdev/vector/actions/runs/48203573965.
+PACKAGE_REPOSITORY_VDEV_VERSION="0.3.51"
+PACKAGE_REPOSITORY_VDEV_SHA256="64191577f608e330910ea76cca40f3ee0225fe2ae782d84dc04ddf94a0f9c136"
 
 # The no-argument default remains workstation-safe. CI requests system-level
 # dependencies explicitly through .github/actions/setup/action.yml.

@@ -72,6 +72,15 @@ esac
 # (e.g., aarch64 native build doesn't have aarch64-linux-gnu-strip).
 command -v "$STRIP_TOOL" >/dev/null 2>&1 || STRIP_TOOL="strip"
 
+# `cargo vdev` runs this script with the environment from `.cargo/config.toml`,
+# where SOURCE_DATE_EPOCH=0 makes the vendored OpenSSL build reproducible.
+# rpmbuild would stamp that value as the package build time, so every package
+# would claim to be built in 1970 and `dnf distro-sync` would reinstall it on
+# each run. A SOURCE_DATE_EPOCH set to anything else is kept.
+if [[ "${SOURCE_DATE_EPOCH:-}" == "0" ]]; then
+  unset SOURCE_DATE_EPOCH
+fi
+
 # Perform the build.
 rpmbuild \
   --define "_topdir $RPMBUILD_DIR" \
