@@ -180,5 +180,3 @@ The merge queue runs it automatically when the paths in
 - Native span events come only from Python: Agent 7.84.6 rejects native span events from
   dd-trace-js 6.21.0.
 - APM stats are not compared.
-- Only direct Python, Node and Rust dependencies are pinned, so transitive versions can
-  change between image builds.
