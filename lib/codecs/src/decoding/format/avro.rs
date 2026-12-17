@@ -206,10 +206,10 @@ const fn default_max_ocf_records() -> usize {
 // default for most sources) will produce incomplete buffers and fail to parse.
 // Use a framer that delivers whole OCF files, such as:
 //   - `length_delimited` (if the upstream writes length-prefixed OCF blobs)
-//   - `bytes` (for sources that deliver one complete OCF per message, e.g. S3 objects)
-// Do NOT use `newline_delimited` framing with OCF encoding.
+//   - `bytes` (for sources that deliver one complete OCF per message)
+// The AWS S3 source bypasses frame decoding and calls `read_ocf` directly.
 
-/// Serializer that converts bytes to an `Event` using the Apache Avro format.
+/// Deserializer that converts bytes to an `Event` using the Apache Avro format.
 #[derive(Debug, Clone)]
 pub struct AvroDeserializer {
     schema: Option<apache_avro::Schema>,
@@ -312,10 +312,30 @@ impl AvroDeserializer {
             )));
         }
 
-        let binding = bytes.reader();
-        let reader = apache_avro::Reader::new(binding)?;
-        let embedded_schema = reader.writer_schema().clone();
+        self.read_ocf(bytes.reader(), log_namespace)?.collect()
+    }
 
+    /// Whether this decoder expects an Avro Object Container File.
+    #[must_use]
+    pub const fn is_ocf(&self) -> bool {
+        matches!(self.encoding, AvroEncoding::ObjectContainerFile)
+    }
+
+    /// Reads an OCF container incrementally, returning one event at a time.
+    ///
+    /// The frame size cap does not apply to this stream. Block allocation and
+    /// decompression are handled by the `apache-avro` reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid header or a mismatched configured schema.
+    /// The iterator stops after the first read, record limit or conversion error.
+    pub fn read_ocf<R: std::io::Read>(
+        &self,
+        input: R,
+        log_namespace: LogNamespace,
+    ) -> vector_common::Result<impl Iterator<Item = vector_common::Result<Event>> + use<R>> {
+        let mut reader = apache_avro::Reader::new(input)?;
         // Validate schema using Rabin fingerprint comparison (per Avro spec).
         // Using PartialEq on apache_avro::Schema is fragile because:
         // - Fully-qualified names may differ between user-provided JSON and the OCF's stored form
@@ -325,7 +345,7 @@ impl AvroDeserializer {
         {
             use apache_avro::rabin::Rabin;
             if provided_schema.fingerprint::<Rabin>().bytes
-                != embedded_schema.fingerprint::<Rabin>().bytes
+                != reader.writer_schema().fingerprint::<Rabin>().bytes
             {
                 return Err(vector_common::Error::from(
                     "Embedded schema fingerprint does not match provided schema",
@@ -333,43 +353,54 @@ impl AvroDeserializer {
             }
         }
 
-        let mut events = SmallVec::new();
-        for value in reader {
-            if events.len() >= self.max_ocf_records {
-                return Err(vector_common::Error::from(format!(
-                    "OCF record count exceeds configured max_ocf_records of {}",
-                    self.max_ocf_records
-                )));
+        let max_records = self.max_ocf_records;
+        let mut count = 0;
+        let mut failed = false;
+        Ok(std::iter::from_fn(move || {
+            if failed {
+                return None;
             }
-
-            let value = value?;
-            let apache_avro::types::Value::Record(fields) = value else {
-                return Err(vector_common::Error::from("Expected an avro Record"));
-            };
-
-            let mut log = LogEvent::default();
-            for (k, v) in fields {
-                log.insert(event_path!(k.as_str()), try_from(v)?);
-            }
-
-            let mut event = Event::Log(log);
-            let event = match log_namespace {
-                LogNamespace::Vector => event,
-                LogNamespace::Legacy => {
-                    if let Some(timestamp_key) = log_schema().timestamp_key_target_path() {
-                        let log = event.as_mut_log();
-                        if !log.contains(timestamp_key) {
-                            let timestamp = Utc::now();
-                            log.insert(timestamp_key, timestamp);
-                        }
-                    }
-                    event
+            let value = reader.next()?;
+            let event = (|| {
+                let value = value?;
+                if count >= max_records {
+                    return Err(vector_common::Error::from(format!(
+                        "OCF record count exceeds configured max_ocf_records of {max_records}"
+                    )));
                 }
-            };
-            events.push(event);
+                count += 1;
+                Self::ocf_event(value, log_namespace)
+            })();
+            failed = event.is_err();
+            Some(event)
+        }))
+    }
+
+    fn ocf_event(value: AvroValue, log_namespace: LogNamespace) -> vector_common::Result<Event> {
+        let apache_avro::types::Value::Record(fields) = value else {
+            return Err(vector_common::Error::from("Expected an avro Record"));
+        };
+
+        let mut log = LogEvent::default();
+        for (k, v) in fields {
+            log.insert(event_path!(k.as_str()), try_from(v)?);
         }
 
-        Ok(events)
+        let mut event = Event::Log(log);
+        let event = match log_namespace {
+            LogNamespace::Vector => event,
+            LogNamespace::Legacy => {
+                if let Some(timestamp_key) = log_schema().timestamp_key_target_path() {
+                    let log = event.as_mut_log();
+                    if !log.contains(timestamp_key) {
+                        let timestamp = Utc::now();
+                        log.insert(timestamp_key, timestamp);
+                    }
+                }
+                event
+            }
+        };
+        Ok(event)
     }
 }
 
@@ -508,6 +539,46 @@ mod tests {
             schema_source: AvroSchemaSource::Embedded,
             max_ocf_bytes,
             max_ocf_records,
+        }
+    }
+
+    #[test]
+    fn ocf_reader_streams_before_reading_the_next_block() {
+        use std::{cell::Cell, io::Cursor, rc::Rc};
+
+        let schema = get_schema();
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new()).unwrap();
+        for message in ["first", "second"] {
+            writer
+                .append_value(
+                    apache_avro::to_value(Log {
+                        message: message.into(),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            writer.flush().unwrap();
+        }
+        let bytes = writer.into_inner().unwrap();
+        let position = Rc::new(Cell::new(0));
+        let reader = Cursor::new(bytes.as_slice());
+        let reader = CountingReader(reader, position.clone());
+        let decoder = ocf_deserializer(1, 2);
+        let mut events = decoder.read_ocf(reader, LogNamespace::Vector).unwrap();
+
+        assert!(events.next().unwrap().is_ok());
+        assert!(position.get() < bytes.len());
+        assert!(events.next().unwrap().is_ok());
+        assert!(events.next().is_none());
+    }
+
+    struct CountingReader<R>(R, std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.0.read(buf)?;
+            self.1.set(self.1.get() + read);
+            Ok(read)
         }
     }
 

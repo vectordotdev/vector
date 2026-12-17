@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod notification;
+mod ocf;
 pub mod sqs;
 
 pub use notification::{
