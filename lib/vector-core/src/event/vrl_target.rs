@@ -17,6 +17,7 @@ use crate::{
     schema::Definition,
 };
 
+mod legacy_edits;
 mod metric_edits;
 
 use metric_edits::{EditKind, MetricEdits};
@@ -46,20 +47,23 @@ const METRIC_FIELDS: [&str; 7] = [
     "type",
 ];
 
-/// How metric tags are exposed to VRL or Lua.
+/// How metric tags are exposed to and accepted from VRL or Lua.
 ///
+/// The writes described below are for [`MetricEditMode::Legacy`]. With [`MetricEditMode::Atomic`],
 /// VRL accepts the same tag values in every mode: a string, `null` for a bare tag, or an array of
 /// strings and nulls.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum MetricTagMode {
     /// Tags are exposed as single strings (last value wins for multi-value
-    /// tags).
+    /// tags); writes always produce single-value tags.
     #[default]
     Single,
-    /// Tags are always exposed as arrays.
+    /// Tags are always exposed as arrays; writes always produce multi-value
+    /// tags regardless of whether the assigned value is scalar or array.
     Full,
     /// Tags are exposed using their underlying shape: single-value tags as
-    /// strings, multi-value tags as arrays.
+    /// strings, multi-value tags as arrays. Writes: scalar values produce
+    /// single-value tags; arrays of length >= 2 produce multi-value tags.
     ///
     /// A length-1 array is normalised to a single-value tag by the metric
     /// storage layer (`TagValueSet::Set` is never reduced below 2 elements),
@@ -69,6 +73,18 @@ pub enum MetricTagMode {
     Auto,
 }
 
+/// How a VRL program's edits to a metric apply.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MetricEditMode {
+    /// Each edit applies right away. An edit that the metric doesn't support is ignored or fails
+    /// on its own, and the other edits still apply.
+    #[default]
+    Legacy,
+    /// The program edits a plain object, which is checked when the program ends. Either all the
+    /// edits apply, or the program fails and none of them do.
+    Atomic,
+}
+
 /// An adapter to turn `Event`s into `vrl_lib::Target`s.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
@@ -76,13 +92,20 @@ pub enum VrlTarget {
     // `LogEvent` is essentially just a destructured `event::LogEvent`, but without the semantics
     // that `fields` must always be a `Map` variant.
     LogEvent(Value, EventMetadata),
-    // The program edits `value`, a plain object. `metric` doesn't change until `into_events`
-    // checks the edits.
+    // `MetricEditMode::Atomic`: the program edits `value`, a plain object. `metric` doesn't change
+    // until `into_events` checks the edits.
     Metric {
         metric: Metric,
         value: Value,
         tag_mode: MetricTagMode,
         edits: MetricEdits,
+    },
+    // `MetricEditMode::Legacy`: each edit changes `metric` right away, and `value` caches what the
+    // program reads.
+    LegacyMetric {
+        metric: Metric,
+        value: Value,
+        tag_mode: MetricTagMode,
     },
     Trace(Value, EventMetadata),
 }
@@ -140,7 +163,17 @@ impl Iterator for TargetIter<TraceEvent> {
 }
 
 impl VrlTarget {
+    /// Creates a target that applies metric edits with [`MetricEditMode::Legacy`].
     pub fn new(event: Event, info: &ProgramInfo, tag_mode: MetricTagMode) -> Self {
+        Self::new_with_metric_edit_mode(event, info, tag_mode, MetricEditMode::Legacy)
+    }
+
+    pub fn new_with_metric_edit_mode(
+        event: Event,
+        info: &ProgramInfo,
+        tag_mode: MetricTagMode,
+        edit_mode: MetricEditMode,
+    ) -> Self {
         match event {
             Event::Log(event) => {
                 let (value, metadata) = event.into_parts();
@@ -150,14 +183,26 @@ impl VrlTarget {
                 // We pre-generate [`Value`] types for the metric fields accessed in
                 // the event. This allows us to then return references to those
                 // values, even if the field is accessed more than once.
-                let value = precompute_metric_value(&metric, info, tag_mode);
-                let edits = MetricEdits::new(&value);
-
-                VrlTarget::Metric {
-                    metric,
-                    value,
-                    tag_mode,
-                    edits,
+                match edit_mode {
+                    MetricEditMode::Legacy => {
+                        let convertible = legacy_edits::is_convertible(&metric, info);
+                        let value = precompute_metric_value(&metric, info, tag_mode, convertible);
+                        VrlTarget::LegacyMetric {
+                            metric,
+                            value,
+                            tag_mode,
+                        }
+                    }
+                    MetricEditMode::Atomic => {
+                        let value = precompute_metric_value(&metric, info, tag_mode, false);
+                        let edits = MetricEdits::new(&value);
+                        VrlTarget::Metric {
+                            metric,
+                            value,
+                            tag_mode,
+                            edits,
+                        }
+                    }
                 }
             }
             Event::Trace(event) => {
@@ -187,7 +232,8 @@ impl VrlTarget {
     ///
     /// # Errors
     ///
-    /// Returns an error if the program changed a metric in a way that doesn't make a valid metric.
+    /// With [`MetricEditMode::Atomic`], returns an error if the program changed a metric in a way
+    /// that doesn't make a valid metric.
     pub fn into_events(self, log_namespace: LogNamespace) -> Result<TargetEvents, String> {
         Ok(match self {
             VrlTarget::LogEvent(value, metadata) => match value {
@@ -236,20 +282,25 @@ impl VrlTarget {
                 edits.apply(&mut metric, &value)?;
                 TargetEvents::One(Event::Metric(metric))
             }
+            VrlTarget::LegacyMetric { metric, .. } => TargetEvents::One(Event::Metric(metric)),
         })
     }
 
     fn metadata(&self) -> &EventMetadata {
         match self {
             VrlTarget::LogEvent(_, metadata) | VrlTarget::Trace(_, metadata) => metadata,
-            VrlTarget::Metric { metric, .. } => metric.metadata(),
+            VrlTarget::Metric { metric, .. } | VrlTarget::LegacyMetric { metric, .. } => {
+                metric.metadata()
+            }
         }
     }
 
     fn metadata_mut(&mut self) -> &mut EventMetadata {
         match self {
             VrlTarget::LogEvent(_, metadata) | VrlTarget::Trace(_, metadata) => metadata,
-            VrlTarget::Metric { metric, .. } => metric.metadata_mut(),
+            VrlTarget::Metric { metric, .. } | VrlTarget::LegacyMetric { metric, .. } => {
+                metric.metadata_mut()
+            }
         }
     }
 }
@@ -326,6 +377,11 @@ impl Target for VrlTarget {
                     object.insert(path, value);
                     Ok(())
                 }
+                VrlTarget::LegacyMetric {
+                    metric,
+                    value: cached,
+                    tag_mode,
+                } => legacy_edits::insert(metric, cached, *tag_mode, path, value),
             },
             PathPrefix::Metadata => {
                 self.metadata_mut()
@@ -343,6 +399,9 @@ impl Target for VrlTarget {
                     Ok(log.get(&target_path.path))
                 }
                 VrlTarget::Metric { value, .. } => Ok(value.get(&target_path.path)),
+                VrlTarget::LegacyMetric { value, .. } => {
+                    legacy_edits::get(&target_path.path, value)
+                }
             },
             PathPrefix::Metadata => Ok(self.metadata().value().get(&target_path.path)),
         }
@@ -377,6 +436,9 @@ impl Target for VrlTarget {
                     }
                     Ok(object.get_mut(path))
                 }
+                VrlTarget::LegacyMetric { value, .. } => {
+                    legacy_edits::get_mut(&target_path.path, value)
+                }
             },
             PathPrefix::Metadata => Ok(self.metadata_mut().value_mut().get_mut(&target_path.path)),
         }
@@ -406,6 +468,11 @@ impl Target for VrlTarget {
                     }
                     Ok(object.remove(path, compact))
                 }
+                VrlTarget::LegacyMetric {
+                    metric,
+                    value,
+                    tag_mode,
+                } => legacy_edits::remove(metric, value, *tag_mode, &target_path.path),
             },
             PathPrefix::Metadata => Ok(self
                 .metadata_mut()
@@ -417,7 +484,7 @@ impl Target for VrlTarget {
     fn event_type(&self) -> Option<&'static str> {
         Some(match self {
             VrlTarget::LogEvent(..) => "log",
-            VrlTarget::Metric { .. } => "metric",
+            VrlTarget::Metric { .. } | VrlTarget::LegacyMetric { .. } => "metric",
             VrlTarget::Trace(..) => "trace",
         })
     }
@@ -709,7 +776,15 @@ fn insert_if_wanted(
 ///
 /// This structure is partially populated based on the fields accessed by
 /// the VRL program as informed by `ProgramInfo`.
-fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: MetricTagMode) -> Value {
+///
+/// With `convertible`, reading the field of either a counter or a gauge prepares the value, so
+/// that [`MetricEditMode::Legacy`] can move it when the program changes `.type`.
+fn precompute_metric_value(
+    metric: &Metric,
+    info: &ProgramInfo,
+    tag_mode: MetricTagMode,
+    convertible: bool,
+) -> Value {
     let mut map = ObjectMap::default();
     let value_field = metric_value_field(metric.value());
     // Whether the program reads the whole value, or only some of its subfields, such as `count`
@@ -741,7 +816,7 @@ fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: Metric
         // relevant data.
         if let Some(OwnedSegment::Field(field)) = target_path.path.segments.first() {
             // Reading the field for the current type prepares the value. Fields for other types
-            // read as `null`, so they don't.
+            // read as `null`, so they don't, unless the type can be converted to them.
             if METRIC_VALUE_FIELDS.contains(&field.as_ref()) {
                 if field.as_ref() == value_field {
                     match target_path.path.segments.get(1) {
@@ -756,6 +831,8 @@ fn precompute_metric_value(metric: &Metric, info: &ProgramInfo, tag_mode: Metric
                         // An index, such as `.distribution[0]`, reads as `null`.
                         Some(_) => {}
                     }
+                } else if convertible && matches!(field.as_ref(), "counter" | "gauge") {
+                    value_full = true;
                 }
                 continue;
             }
@@ -799,6 +876,15 @@ mod test {
         metric_tags,
         metrics::AgentDDSketch,
     };
+
+    /// Builds a target that applies metric edits with `MetricEditMode::Atomic`.
+    pub(super) fn atomic_target(
+        event: Event,
+        info: &ProgramInfo,
+        tag_mode: MetricTagMode,
+    ) -> VrlTarget {
+        VrlTarget::new_with_metric_edit_mode(event, info, tag_mode, MetricEditMode::Atomic)
+    }
 
     #[test]
     fn test_field_definitions_in_message() {
@@ -937,7 +1023,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let target = VrlTarget::new(
+            let target = atomic_target(
                 Event::Log(LogEvent::from(value)),
                 &info,
                 MetricTagMode::Single,
@@ -1044,7 +1130,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let mut target = VrlTarget::new(
+            let mut target = atomic_target(
                 Event::Log(LogEvent::from(object)),
                 &info,
                 MetricTagMode::Single,
@@ -1147,7 +1233,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let mut target = VrlTarget::new(
+            let mut target = atomic_target(
                 Event::Log(LogEvent::from(object)),
                 &info,
                 MetricTagMode::Single,
@@ -1201,7 +1287,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let mut target = VrlTarget::new(
+            let mut target = atomic_target(
                 Event::Log(LogEvent::new_with_metadata(metadata.clone())),
                 &info,
                 MetricTagMode::Single,
@@ -1236,7 +1322,7 @@ mod test {
             target_queries: vec![],
             target_assignments: vec![],
         };
-        let mut target = VrlTarget::new(Event::Trace(trace), &info, MetricTagMode::Single);
+        let mut target = atomic_target(Event::Trace(trace), &info, MetricTagMode::Single);
         Target::target_insert(
             &mut target,
             &OwnedTargetPath::event_root(),
@@ -1287,7 +1373,7 @@ mod test {
             ],
             target_assignments: vec![],
         };
-        let target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
+        let target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Single);
 
         assert_eq!(
             Ok(Some(
@@ -1379,8 +1465,7 @@ mod test {
             ],
             target_assignments: vec![],
         };
-        let mut target =
-            VrlTarget::new(Event::Metric(metric.clone()), &info, MetricTagMode::Single);
+        let mut target = atomic_target(Event::Metric(metric.clone()), &info, MetricTagMode::Single);
 
         for Case {
             path,
@@ -1431,7 +1516,7 @@ mod test {
             target_queries: vec![],
             target_assignments: vec![],
         };
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Single);
         target
             .target_insert(
                 &OwnedTargetPath::event(owned_value_path!("tags")),
@@ -1459,7 +1544,7 @@ mod test {
             target_queries: vec![],
             target_assignments: vec![],
         };
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Single);
 
         // Reads and writes work like on a log event, and the object is checked when the program
         // ends.
@@ -1497,7 +1582,7 @@ mod test {
             (Event::Metric(metric), "metric"),
             (Event::Trace(TraceEvent::default()), "trace"),
         ] {
-            let target = VrlTarget::new(event, &info, MetricTagMode::Single);
+            let target = atomic_target(event, &info, MetricTagMode::Single);
             assert_eq!(target.event_type(), Some(expected));
         }
     }
@@ -1512,7 +1597,7 @@ mod test {
         };
         let type_path = OwnedTargetPath::event(owned_value_path!("type"));
 
-        let mut log = VrlTarget::new(
+        let mut log = atomic_target(
             Event::Log(LogEvent::default()),
             &info,
             MetricTagMode::Single,
@@ -1557,7 +1642,7 @@ mod test {
     }
 
     fn set_type(metric: Metric, new_type: Value) -> (VrlTarget, Result<(), String>) {
-        let mut target = VrlTarget::new(
+        let mut target = atomic_target(
             Event::Metric(metric),
             &type_program_info(),
             MetricTagMode::Single,
@@ -1726,7 +1811,7 @@ mod test {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         );
-        let mut target = VrlTarget::new(
+        let mut target = atomic_target(
             Event::Metric(metric.clone()),
             &type_program_info(),
             MetricTagMode::Single,
@@ -1753,7 +1838,7 @@ mod test {
             target_assignments: vec![],
         };
 
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Full);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Full);
 
         let value = Value::Array(vec!["a".into(), "".into(), Value::Null, "b".into()]);
         target
@@ -1802,7 +1887,7 @@ mod test {
         .with_tags(Some(metric_tags!("env" => "prod")));
 
         let info = auto_mode_program_info();
-        let target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         let tags = target
             .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
@@ -1836,7 +1921,7 @@ mod test {
         )]))));
 
         let info = auto_mode_program_info();
-        let target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         let tags = target
             .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
@@ -1875,7 +1960,7 @@ mod test {
         .with_tags(Some(MetricTags(tags)));
 
         let info = auto_mode_program_info();
-        let target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         let tags = target
             .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
@@ -1902,7 +1987,7 @@ mod test {
             MetricValue::Counter { value: 1.0 },
         );
         let info = auto_mode_program_info();
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         target
             .target_insert(
@@ -1937,7 +2022,7 @@ mod test {
             MetricValue::Counter { value: 1.0 },
         );
         let info = auto_mode_program_info();
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         target
             .target_insert(
@@ -1981,7 +2066,7 @@ mod test {
             MetricValue::Counter { value: 1.0 },
         );
         let info = auto_mode_program_info();
-        let mut first_pass = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let mut first_pass = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         first_pass
             .target_insert(
@@ -2004,7 +2089,7 @@ mod test {
             "storage layer must collapse a 1-element multi-value tag to a Single",
         );
 
-        let second_pass = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let second_pass = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
         let tags = second_pass
             .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
             .unwrap()
@@ -2039,7 +2124,7 @@ mod test {
         .with_tags(Some(MetricTags(tags)));
 
         let info = auto_mode_program_info();
-        let target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         let tags = target
             .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
@@ -2065,7 +2150,7 @@ mod test {
             MetricValue::Counter { value: 1.0 },
         );
         let info = auto_mode_program_info();
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         target
             .target_insert(
@@ -2110,7 +2195,7 @@ mod test {
         )]))));
 
         let info = auto_mode_program_info();
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         let removed = target
             .target_remove(
@@ -2146,7 +2231,7 @@ mod test {
         .with_tags(Some(MetricTags(tags)));
 
         let info = auto_mode_program_info();
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
 
         let removed = target
             .target_remove(&OwnedTargetPath::event(owned_value_path!("tags")), true)
@@ -2185,7 +2270,7 @@ mod test {
             target_queries: vec![],
             target_assignments: vec![],
         };
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Full);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Full);
 
         let removed = target
             .target_remove(
@@ -2205,7 +2290,7 @@ mod test {
             target_queries: queries.to_vec(),
             target_assignments: vec![],
         };
-        VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single)
+        atomic_target(Event::Metric(metric), &info, MetricTagMode::Single)
     }
 
     fn get(target: &VrlTarget, path: OwnedValuePath) -> Option<Value> {
@@ -2510,7 +2595,7 @@ mod test {
             ))],
             target_assignments: vec![OwnedTargetPath::event(owned_value_path!("type"))],
         };
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
+        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Single);
         assert_eq!(get(&target, owned_value_path!("counter")), None);
 
         target
@@ -2561,7 +2646,7 @@ mod test {
     ) -> (VrlTarget, Value) {
         let program = compile(source);
         let metric = Metric::new("m", MetricKind::Absolute, value).with_tags(Some(tags));
-        let mut target = VrlTarget::new(Event::Metric(metric), program.info(), tag_mode);
+        let mut target = atomic_target(Event::Metric(metric), program.info(), tag_mode);
         let result = vrl::compiler::runtime::Runtime::default()
             .resolve(&mut target, &program, &vrl::compiler::TimeZone::default())
             .unwrap();
@@ -2811,7 +2896,7 @@ mod test {
             MetricKind::Incremental,
             MetricValue::Counter { value: 1.0 },
         );
-        let mut target = VrlTarget::new(
+        let mut target = atomic_target(
             Event::Metric(metric),
             &type_program_info(),
             MetricTagMode::Single,

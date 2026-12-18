@@ -296,14 +296,21 @@ transforms:
   remap_metric_gauge_to_distribution:
     inputs: []
     type: remap
+    metric_edit_mode: atomic
     source: "     .type = \"distribution\"\n     .distribution = {\"statistic\": \"histogram\", \"samples\": [{\"value\": .gauge.value, \"rate\": 1}]}\n   "
   remap_metric_aggregated_histogram:
+    inputs: []
+    type: remap
+    metric_edit_mode: atomic
+    source: "     .aggregated_histogram.buckets = [{\"upper_limit\": 1.0, \"count\": 4}, {\"upper_limit\": 2.0, \"count\": 5}]\n     .aggregated_histogram.count = 9\n   "
+  remap_metric_aggregated_histogram_legacy:
     inputs: []
     type: remap
     source: "     .aggregated_histogram.buckets = [{\"upper_limit\": 1.0, \"count\": 4}, {\"upper_limit\": 2.0, \"count\": 5}]\n     .aggregated_histogram.count = 9\n   "
   remap_metric_invalid_edit:
     inputs: []
     type: remap
+    metric_edit_mode: atomic
     source: "     .tags.env = \"prod\"\n     .distribution.samples[0].rate = 0\n   "
   remap_function_encode_json:
     inputs: []
@@ -1239,6 +1246,26 @@ tests:
         conditions:
           - type: vrl
             source: "         .aggregated_histogram.buckets == [{\"upper_limit\": 1.0, \"count\": 4}, {\"upper_limit\": 2.0, \"count\": 5}] &&\n         .aggregated_histogram.count == 9 &&\n         .aggregated_histogram.sum == 4.5\n       "
+  - name: remap_metric_aggregated_histogram_legacy
+    input:
+      insert_at: remap_metric_aggregated_histogram_legacy
+      type: metric
+      metric:
+        name: response_time
+        kind: absolute
+        aggregated_histogram:
+          buckets:
+            - upper_limit: 1.0
+              count: 1
+            - upper_limit: 2.0
+              count: 2
+          count: 3
+          sum: 4.5
+    outputs:
+      - extract_from: remap_metric_aggregated_histogram_legacy
+        conditions:
+          - type: vrl
+            source: "         .aggregated_histogram.buckets == [{\"upper_limit\": 1.0, \"count\": 1}, {\"upper_limit\": 2.0, \"count\": 2}] &&\n         .aggregated_histogram.count == 3\n       "
   - name: remap_metric_invalid_edit
     input:
       insert_at: remap_metric_invalid_edit

@@ -1038,9 +1038,9 @@ mod tests {
     use crate::{
         config::LogNamespace,
         event::{
-            Event, TargetEvents, VrlTarget,
+            Event, TargetEvents,
             metric::{MetricSketch, StatisticKind},
-            vrl_target::test::compile,
+            vrl_target::test::{atomic_target, compile},
         },
         metric_tags,
         metrics::AgentDDSketch,
@@ -1053,7 +1053,7 @@ mod tests {
         source: &str,
     ) -> Result<Metric, String> {
         let program = compile(source);
-        let mut target = VrlTarget::new(Event::Metric(metric), program.info(), tag_mode);
+        let mut target = atomic_target(Event::Metric(metric), program.info(), tag_mode);
         vrl::compiler::runtime::Runtime::default()
             .resolve(&mut target, &program, &vrl::compiler::TimeZone::default())
             .unwrap();

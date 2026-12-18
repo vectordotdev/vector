@@ -10,7 +10,7 @@ use vector::{
     },
     transforms::{
         ErasedSyncTransform, StatefulTransform, TransformOutputsBuf,
-        remap::{AstRunner, Remap, RemapConfig},
+        remap::{AstRunner, MetricEditMode, Remap, RemapConfig},
     },
 };
 use vrl::{event_path, prelude::*};
@@ -265,9 +265,19 @@ fn benchmark_remap_huge(c: &mut Criterion) {
     group.finish();
 }
 
-// The cost of checking metric edits when the program ends: one tag on a metric with many tags, all
-// the tags of that metric, and the count of histograms with more and more buckets.
+// The cost of metric edits in each mode: one tag on a metric with many tags, and all the tags of
+// that metric. Then the count of histograms with more and more buckets, which only `atomic` edits
+// can change.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep each case next to the check that its edit applies."
+)]
 fn benchmark_remap_metrics(c: &mut Criterion) {
+    const BOTH_MODES: &[(&str, MetricEditMode)] = &[
+        ("legacy", MetricEditMode::Legacy),
+        ("atomic", MetricEditMode::Atomic),
+    ];
+    const ATOMIC: &[(&str, MetricEditMode)] = &[("atomic", MetricEditMode::Atomic)];
     let tags = (0..100)
         .map(|index| (format!("tag_{index}"), "value".to_owned()))
         .collect::<MetricTags>();
@@ -285,12 +295,14 @@ fn benchmark_remap_metrics(c: &mut Criterion) {
         (
             "set_tag".to_owned(),
             r#".tags.env = "prod""#,
+            BOTH_MODES,
             tagged.clone(),
             with_env,
         ),
         (
             "merge_tags".to_owned(),
             r#".tags = merge(object(.tags) ?? {}, {"env": "prod", "region": "us"})"#,
+            BOTH_MODES,
             tagged,
             merged,
         ),
@@ -316,17 +328,25 @@ fn benchmark_remap_metrics(c: &mut Criterion) {
         cases.push((
             format!("set_histogram_count/{size}"),
             ".aggregated_histogram.count = 2000",
+            ATOMIC,
             histogram(u64::from(size)),
             histogram(2000),
         ));
     }
 
     let mut group = c.benchmark_group("remap/metrics");
-    for (name, source, metric, expected) in cases {
-        for (config, drop_on_error) in [("default", false), ("drop_on_error", true)] {
+    for (name, source, modes, metric, expected) in cases {
+        for (config, drop_on_error, mode_name, metric_edit_mode) in
+            modes.iter().flat_map(|&(mode_name, metric_edit_mode)| {
+                [("default", false), ("drop_on_error", true)].map(|(config, drop_on_error)| {
+                    (config, drop_on_error, mode_name, metric_edit_mode)
+                })
+            })
+        {
             let (tform, _) = Remap::new_ast(
                 &RemapConfig {
                     source: Some(source.to_owned()),
+                    metric_edit_mode,
                     drop_on_error,
                     drop_on_abort: drop_on_error,
                     ..Default::default()
@@ -354,7 +374,7 @@ fn benchmark_remap_metrics(c: &mut Criterion) {
             assert_eq!(edited.value(), expected.value(), "{name}");
 
             let event = Event::Metric(metric.clone());
-            group.bench_function(format!("{name}/{config}"), |b| {
+            group.bench_function(format!("{name}/{mode_name}/{config}"), |b| {
                 b.iter_batched(
                     || event.clone(),
                     |event| run(&mut state, event),

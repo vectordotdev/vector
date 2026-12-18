@@ -100,6 +100,89 @@ components: transforms: "remap": {
 				which means that the transform has access to the whole event and no restrictions on how the event can be
 				modified.
 
+				With [metric events](\(urls.vector_metric)), VRL is much more restrictive. Below is a field-by-field
+				breakdown of VRL's access to metrics:
+
+				Field | Access | Details
+				:-----|:-------|:------------------------------
+				`type` | Read/write | You can set `type` to either `counter` or `gauge`, but only on a metric that is currently a counter or a gauge. The value and kind are kept.
+				`kind` | Read/write | You can set `kind` to either `incremental` or `absolute` but not to an arbitrary value.
+				`name` | Read/write |
+				`timestamp` | Read/write/delete | You can only assign a valid [VRL timestamp](\(urls.vrl_expressions)/#timestamp) value, not a [VRL string](\(urls.vrl_expressions)/#string).
+				`interval_ms` | Read/write/delete | You can assign it a non zero 32 byte unsigned interval
+				`namespace` | Read/write/delete |
+				`tags` | Read/write/delete | The `tags` field must be a [VRL object](\(urls.vrl_expressions)/#object) in which all keys and values are strings.
+				`counter`, `gauge` | Read | The whole object that holds the value of the metric's current type.
+				`counter.value`, `gauge.value` | Read/write | You can assign an integer or a float, but only under the metric's current type.
+				`set` | Read | `.set.values`, an array of strings.
+				`distribution` | Read | The whole object. `.distribution.statistic` is either `histogram` or `summary`.
+				`distribution.samples` | Read/write | An array of `{value, rate}` objects. You can replace the whole array, but not a single sample.
+				`aggregated_histogram` | Read | `.aggregated_histogram.buckets`, an array of `{upper_limit, count}` objects, plus `.aggregated_histogram.count` and `.aggregated_histogram.sum`. `sum` is left out when it isn't set, so it reads as `null` and `exists(.aggregated_histogram.sum)` is `false`.
+				`aggregated_summary` | Read | `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus `.aggregated_summary.count` and `.aggregated_summary.sum`.
+				`sketch` | Read | Summary statistics only: `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`.
+
+				If a program makes a metric edit that Vector can't apply, such as deleting the `name` field with `del(.name)`,
+				Vector ignores that edit, applies the rest, and doesn't throw an error. This behavior is deprecated. For migration
+				steps, see the [ignored metric edits deprecation notice](/deprecations/#remap-ignored-metric-edits).
+
+				This section and Metric Values describe the default `metric_edit_mode: legacy`. With `metric_edit_mode: atomic`,
+				a program can edit any field, and an edit that Vector can't apply is an error. See Atomic Metric Edits.
+				"""
+		}
+		metric_values: {
+			title: "Metric Values"
+			body: """
+				A metric's value is available only under the field for its current type. For example, `.gauge.value`
+				holds the value of a gauge, and `.counter` is `null` for a gauge. Reading the whole event with `.` also
+				includes the value field.
+
+				The field names in the Event Data Model table match the JSON encoding of metrics that `vector tap`
+				shows. For some metric types, these names differ from the value of `type`. For example, an aggregated
+				histogram reports `aggregated histogram` in `.type` but exposes its count at
+				`.aggregated_histogram.count`.
+
+				You can assign an integer or a float to `.counter.value` or `.gauge.value` when it matches the metric's
+				current type, for example, `.gauge.value = 100`. The value is stored as a float, so it reads back as
+				`100.0`, and integers larger than `9007199254740992` (2^53) in absolute value might be rounded.
+				Assigning anything else, such as a string, the field of another type, or a whole object like `.gauge`,
+				leaves the value unchanged and the program keeps running. To convert between counters and gauges, set
+				`.type`.
+
+				You can replace `.distribution.samples` with a new array, for example,
+				`.distribution.samples = [{"value": 2.5, "rate": 1}]`. Each sample must be an object with exactly two
+				fields, `value` (an integer or a float) and `rate` (an integer from 1 to `4294967295`). The rates must also
+				add up to at most `4294967295`. An empty array removes all samples and keeps `.distribution.statistic`. If
+				any sample is invalid, the samples don't change. Individual samples and their fields are read-only.
+
+				The other value fields are read-only. `del()` on any value field returns `null` and leaves the value
+				unchanged.
+
+				Two kinds of numbers need special handling in VRL:
+
+				* VRL floats can't represent NaN, so a NaN value reads as the string `"NaN"`. Infinities read as
+				  floats, but `encode_json` writes them as `null`.
+				* VRL integers are signed 64-bit, so a count larger than `9223372036854775807` reads as a string with
+				  the exact decimal value.
+
+				The type of a metric's value is known only at runtime, so use `float!` to assert that it's a float before
+				using it in arithmetic, for example, `float!(.gauge.value) * 100`. `float!` fails on a NaN value because
+				NaN reads as the string `"NaN"`.
+
+				`unnest` copies the rest of the event into each row. On a metric event, the rest of the event includes the
+				value. With `metric_tag_values: full`, `.tags.region` is an array, so on a distribution
+				`unnest!(.tags.region)` copies every sample into every row. If the program only needs the tags, unnest a
+				local copy instead, for example, `tag_view = {"tags": .tags}; rows = unnest!(tag_view.tags.region)`.
+
+				Counter, gauge, and sample values are floats. The `==` operator treats `123` and `123.0` as equal, but
+				`assert_eq!` doesn't, so use float literals in assertions, for example, `assert_eq!(.gauge.value, 123.0)`.
+				"""
+		}
+		atomic_metric_edits: {
+			title: "Atomic Metric Edits"
+			body: """
+				With `metric_edit_mode: atomic`, VRL checks metric edits when the program ends, and either applies all of them or
+				none.
+
 				A [metric event](\(urls.vector_metric)) is the object that `vector tap` shows, plus a `type` field. While the
 				program runs, you can read, assign, and delete its fields like a log event's. When the program ends, Vector turns
 				the object back into a metric, so it must look like this:
@@ -113,7 +196,7 @@ components: transforms: "remap": {
 				`interval_ms` | No | An integer from 1 to `4294967295`.
 				`tags` | No | An object of tags, described below.
 				`type` | No | The metric type, such as `counter` or `aggregated histogram`. Defaults to the type of the value field.
-				Value field | Yes | The value, under the field for the metric's type, such as `gauge`. See Metric Values.
+				Value field | Yes | The value, under the field for the metric's type, such as `gauge`, described below.
 
 				`null` counts as a missing field. Other fields are errors, but only the final object is checked, so a temporary
 				field is fine if you delete it before the program ends.
@@ -133,11 +216,7 @@ components: transforms: "remap": {
 				If the object isn't a valid metric, the program fails with an error that names the field, such as
 				`invalid metric at .gauge.value: expected a number or "NaN", got "abc"`, and the metric is left unchanged.
 				`remap` handles this like any other runtime error.
-				"""
-		}
-		metric_values: {
-			title: "Metric Values"
-			body: """
+
 				A metric's value is under the field for its type, such as `.gauge.value`. The fields for other types read as
 				`null`. These field names match what `vector tap` shows, so they can differ from `.type`: an aggregated histogram
 				has `.type` set to `aggregated histogram`, and its value is under `.aggregated_histogram`.
