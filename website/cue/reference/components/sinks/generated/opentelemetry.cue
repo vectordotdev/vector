@@ -148,7 +148,7 @@ generated: components: sinks: opentelemetry: configuration: {
 		description: "The transport protocol to use."
 		required:    true
 		type: string: enum: {
-			grpc: "Send OTLP logs and metrics over gRPC."
+			grpc: "Send OTLP data over gRPC."
 			http: "Send OTLP data over HTTP."
 		}
 	}
