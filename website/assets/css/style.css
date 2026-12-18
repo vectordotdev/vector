@@ -293,7 +293,7 @@
   --aa-input-border-color-alpha: 0.25;
 }
 
-/* Use the same cool gray palette for page backgrounds, cards, code samples,
+/* Use the same cool gray palette for page backgrounds, cards,
    and navigation throughout the site. */
 .dark {
   --color-dark: var(--color-zinc-900);
@@ -319,7 +319,7 @@
 .dark .prose pre,
 .dark .prose .chroma,
 .dark .has-code-controls {
-  background-color: var(--color-gray-900);
+  background-color: var(--color-black);
 }
 
 @layer components {
@@ -333,8 +333,14 @@
    the copy button alongside the code. */
 @layer prose {
 
+.prose pre,
+.prose .chroma,
 .has-code-controls {
-  @apply flex items-start rounded-md bg-black;
+  border-radius: 0.625rem;
+}
+
+.has-code-controls {
+  @apply flex items-start overflow-hidden bg-black;
 }
 
 /* Move Tailwind Typography's pre margin to the container (:where keeps .no-prose rules winning) */
