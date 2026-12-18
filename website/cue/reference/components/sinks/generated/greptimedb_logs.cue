@@ -10,7 +10,7 @@ generated: components: sinks: greptimedb_logs: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	batch: {
 		description: "Event batching behavior."
@@ -113,9 +113,7 @@ generated: components: sinks: greptimedb_logs: configuration: {
 		description: "Custom parameters to add to the query string for each HTTP request sent to GreptimeDB."
 		required:    false
 		type: object: {
-			examples: [{
-				source: "vector"
-			}]
+			examples: [{source: "vector"}]
 			options: "*": {
 				description: "A query string parameter."
 				required:    true
@@ -140,9 +138,9 @@ generated: components: sinks: greptimedb_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "greptime_identity"
+			default:  "greptime_identity"
 			examples: ["pipeline_name"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	pipeline_version: {
@@ -150,7 +148,7 @@ generated: components: sinks: greptimedb_logs: configuration: {
 		required:    false
 		type: string: {
 			examples: ["2024-06-07 06:46:23.858293"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	request: {
@@ -169,7 +167,7 @@ generated: components: sinks: greptimedb_logs: configuration: {
 		required:    true
 		type: string: {
 			examples: ["mytable"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {

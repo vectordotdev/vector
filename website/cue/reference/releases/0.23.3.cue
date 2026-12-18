@@ -17,7 +17,7 @@ releases: "0.23.3": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codec"]
 			description: """
 				Vector no longer shutsdown when `encoding.codec` is configured on a source and the
@@ -26,7 +26,7 @@ releases: "0.23.3": {
 			pr_numbers: [13737]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl stdlib"]
 			description: """
 				The `parse_groks` VRL function now correctly removes empty fields, matching the
@@ -36,7 +36,7 @@ releases: "0.23.3": {
 			pr_numbers: [13721]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codec", "elasticsearch sink"]
 			description: """
 				For the `elasticsearch` sink, the `encoding.only_fields` and

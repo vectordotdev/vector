@@ -1,6 +1,8 @@
 package metadata
 
 versions: [string, ...string] & [
+	"0.64.0",
+	"0.63.0",
 	"0.62.0",
 	"0.61.0",
 	"0.60.0",

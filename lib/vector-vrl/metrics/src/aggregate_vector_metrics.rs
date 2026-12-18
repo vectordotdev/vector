@@ -168,7 +168,7 @@ impl Function for AggregateVectorMetrics {
             key,
             tags,
         }
-        .as_expr())
+        .into())
     }
 }
 

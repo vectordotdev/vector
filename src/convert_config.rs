@@ -6,8 +6,10 @@ use std::{
 
 use clap::Parser;
 use colored::Colorize;
+use indexmap::IndexMap;
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
-use crate::config::{ConfigBuilder, Format, format};
+use crate::config::{ConfigBuilder, Format, format, loading::validate_source_acknowledgements};
 
 #[derive(Parser, Debug)]
 #[command(rename_all = "kebab-case")]
@@ -117,6 +119,28 @@ pub(crate) fn cmd(opts: &Opts) -> exitcode::ExitCode {
     }
 }
 
+#[derive(Deserialize)]
+struct ConfigSources {
+    #[serde(default)]
+    sources: IndexMap<String, SourceAcknowledgements>,
+}
+
+#[derive(Deserialize)]
+struct SourceAcknowledgements {
+    #[serde(rename = "type")]
+    source_type: Option<String>,
+    #[serde(
+        default,
+        rename = "acknowledgements",
+        deserialize_with = "field_is_present"
+    )]
+    has_acknowledgements: bool,
+}
+
+fn field_is_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
 // https://github.com/vectordotdev/vector/issues/23659
 #[allow(
     clippy::unnecessary_debug_formatting,
@@ -149,6 +173,14 @@ fn convert_config(
         println!("Converting {input_path:?} config to {output_format:?}.");
     }
     let file_contents = fs::read_to_string(input_path).map_err(|e| vec![e.to_string()])?;
+    // Check before deserializing the component configs, which can ignore unknown fields.
+    let ConfigSources { sources } = format::deserialize(&file_contents, input_format)?;
+    validate_source_acknowledgements(
+        sources
+            .iter()
+            .filter(|(_, source)| source.has_acknowledgements)
+            .map(|(name, source)| (name.as_str(), source.source_type.as_deref())),
+    )?;
     let builder: ConfigBuilder = format::deserialize(&file_contents, input_format)?;
     let config = builder.build()?;
     let output_string = format::serialize(&config, output_format).map_err(|e| vec![e])?;
@@ -226,6 +258,40 @@ fn walk_dir_and_convert(
     }
 }
 
+#[cfg(all(test, feature = "sources-datadog_agent", feature = "sinks-console"))]
+#[test]
+fn convert_config_rejects_removed_source_acknowledgements() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("input.yaml");
+    let output_path = dir.path().join("output.json");
+    fs::write(
+        &input_path,
+        "
+sources:
+  agent:
+    type: datadog_agent
+    address: 127.0.0.1:8080
+    acknowledgements: true
+sinks:
+  out:
+    type: console
+    inputs: [agent]
+    encoding:
+      codec: json
+",
+    )
+    .unwrap();
+
+    let errors = convert_config(&input_path, &output_path, Format::Json).unwrap_err();
+    assert_eq!(
+        errors,
+        [
+            "Source `agent` uses the removed `acknowledgements` setting. Set `acknowledgements.enabled` on its sinks or in the global configuration."
+        ]
+    );
+    assert!(!output_path.exists());
+}
+
 #[cfg(all(
     test,
     feature = "sources-demo_logs",
@@ -301,21 +367,20 @@ mod tests {
     #[test]
     fn convert_all_from_dir() {
         let input_path = test_data_dir();
-        let output_dir = tempdir()
-            .expect("Unable to create tempdir for config")
-            .keep();
-        walk_dir_and_convert(&input_path, &output_dir, Format::Yaml).unwrap();
+        let output_dir = tempdir().expect("Unable to create tempdir for config");
+        walk_dir_and_convert(&input_path, output_dir.path(), Format::Yaml).unwrap();
 
         let mut count: usize = 0;
         let original_config = convert_file_to_config_string(&test_data_dir().join("config_1.yaml"));
-        for entry in fs::read_dir(&output_dir).unwrap() {
+        for entry in fs::read_dir(output_dir.path()).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             if path.is_file() {
                 let extension = path.extension().unwrap().to_str().unwrap();
                 if extension == Format::Yaml.to_string() {
                     // Note that here we read the converted string directly.
-                    let converted_config = fs::read_to_string(output_dir.join(&path)).unwrap();
+                    let converted_config =
+                        fs::read_to_string(output_dir.path().join(&path)).unwrap();
                     assert_eq!(converted_config, original_config);
                     count += 1;
                 }

@@ -3,13 +3,13 @@ package metadata
 _schemaDefinitions: "core::option::Option<vector::common::http::server_auth::HttpServerAuthConfig>": object: options: {
 	password: {
 		description:   "The basic authentication password."
-		relevant_when: "strategy = \"basic\""
+		relevant_when: #"strategy = "basic""#
 		required:      true
 		type: string: examples: ["${PASSWORD}", "password"]
 	}
 	source: {
 		description:   "The VRL boolean expression."
-		relevant_when: "strategy = \"custom\""
+		relevant_when: #"strategy = "custom""#
 		required:      true
 		type: string: {}
 	}
@@ -39,13 +39,13 @@ _schemaDefinitions: "core::option::Option<vector::common::http::server_auth::Htt
 	}
 	token: {
 		description:   "The bearer token to match against incoming requests."
-		relevant_when: "strategy = \"bearer\""
+		relevant_when: #"strategy = "bearer""#
 		required:      true
 		type: string: examples: ["SECRET[backend.token]", "my-secret-token"]
 	}
 	username: {
 		description:   "The basic authentication username."
-		relevant_when: "strategy = \"basic\""
+		relevant_when: #"strategy = "basic""#
 		required:      true
 		type: string: examples: ["${USERNAME}", "username"]
 	}

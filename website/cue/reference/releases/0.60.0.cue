@@ -9,10 +9,11 @@ releases: "0.60.0": {
 		- [2 breaking changes](/releases/0.60.0/#breaking-changes)
 		- [1 security change](/releases/0.60.0/#security-changes)
 		- [2 new features](/releases/0.60.0/#new-features)
-		- [6 enhancements](/releases/0.60.0/#enhancements)
+		- [4 enhancements](/releases/0.60.0/#enhancements)
+		- [2 performance improvements](/releases/0.60.0/#performance-improvements)
 		- [10 bug fixes](/releases/0.60.0/#bug-fixes)
 
-		Upgrading to 0.60? Read the [upgrade guide](/highlights/2026-10-19-0-60-0-upgrade-guide/).
+		Upgrading to 0.60? Read the [upgrade guide](/releases/0.60.0/#upgrade-guide).
 		"""#
 
 	date: "2026-10-19"
@@ -23,7 +24,7 @@ releases: "0.60.0": {
 			description: #"""
 				Fixed the `internal_logs` source silently dropping events under high load. Events dropped when the underlying broadcast receiver lags now increment the standard `component_discarded_events_total{intentional="false"}` metric so the loss is observable.
 				"""#
-			pr_numbers: [25218]
+			pr_numbers:   [25218]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -31,7 +32,7 @@ releases: "0.60.0": {
 			description: #"""
 				Fixed a disk buffer bug that could cause Vector to read from the wrong data file after many file rotations. This occurred when a file ID calculation exceeded 65,535 and wrapped incorrectly, even if only a few buffer files existed on disk.
 				"""#
-			pr_numbers: [25539]
+			pr_numbers:   [25539]
 			contributors: ["xfocus3"]
 		},
 		{
@@ -39,7 +40,7 @@ releases: "0.60.0": {
 			description: #"""
 				The `kubernetes_logs` source no longer drops Namespace and Node labels from the Vector log namespace metadata (`%kubernetes_logs.namespace_labels` and `%kubernetes_logs.node_labels`) when `namespace_annotation_fields.namespace_labels` or `node_annotation_fields.node_labels` is set to `""`. An empty path now only suppresses the legacy event field, matching how `pod_annotation_fields` behaves.
 				"""#
-			pr_numbers: [25970]
+			pr_numbers:   [25970]
 			contributors: ["srstrickland"]
 		},
 		{
@@ -47,7 +48,7 @@ releases: "0.60.0": {
 			description: #"""
 				The VRL playground's program editor now provides autocompletion for functions, enum values, event fields and variables, along with signature help while typing function arguments and hover documentation for functions.
 				"""#
-			pr_numbers: [26545]
+			pr_numbers:   [26545]
 			contributors: ["MathieuSlt"]
 		},
 		{
@@ -55,7 +56,7 @@ releases: "0.60.0": {
 			description: #"""
 				Restored Kerberos (`sasl.mechanism: GSSAPI`) support for the `kafka` source and sink in the official `x86_64-unknown-linux-gnu` release artifacts (`.tar.gz`, `.deb`, `.rpm`). Since v0.56.0, these binaries failed with `Cyrus/libsasl2 is missing a GSSAPI module`.
 				"""#
-			pr_numbers: [26570]
+			pr_numbers:   [26570]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -63,7 +64,7 @@ releases: "0.60.0": {
 			description: #"""
 				The Avro codec now supports encoding and decoding Date and TimeMillis values.
 				"""#
-			pr_numbers: [26112]
+			pr_numbers:   [26112]
 			contributors: ["omwbennett"]
 		},
 		{
@@ -72,7 +73,7 @@ releases: "0.60.0": {
 				Reuse cached upstream schema definitions when building transforms and validating sinks,
 				reducing startup and reload overhead for topologies with shared inputs.
 				"""#
-			pr_numbers: [26587]
+			pr_numbers:   [26587]
 			contributors: ["jh7459-gh"]
 		},
 		{
@@ -85,7 +86,7 @@ releases: "0.60.0": {
 				[deprecated in 0.56.0](https://vector.dev/deprecations/).
 				Configurations that select `v1` now fail to load.
 				"""#
-			pr_numbers: [26558]
+			pr_numbers:   [26558]
 			contributors: ["pront"]
 		},
 		{
@@ -95,7 +96,7 @@ releases: "0.60.0": {
 				
 				Because the path was not previously a conffile, a file already present there is moved aside before the new conffile is unpacked and restored immediately afterwards, byte-for-byte. Upgrades therefore complete without the interactive "file created by you" conffile prompt that would otherwise break unattended `apt` and `dpkg` runs.
 				"""#
-			pr_numbers: [26600]
+			pr_numbers:   [26600]
 			contributors: ["koenserry"]
 		},
 		{
@@ -112,7 +113,7 @@ releases: "0.60.0": {
 				`version: "2"` with `database: null` fails with `unknown field 'database'`. Remove these settings
 				from the configuration.
 				"""#
-			pr_numbers: [26659]
+			pr_numbers:   [26659]
 			contributors: ["JinchengCao"]
 		},
 		{
@@ -120,7 +121,7 @@ releases: "0.60.0": {
 			description: #"""
 				The `kubernetes_logs` source now enriches events with the owning Namespace's annotations, in addition to its labels. Add `namespace_annotation_fields.namespace_annotations` to customize or suppress the output field (default: `.kubernetes.namespace_annotations`).
 				"""#
-			pr_numbers: [25970]
+			pr_numbers:   [25970]
 			contributors: ["srstrickland"]
 		},
 		{
@@ -130,7 +131,7 @@ releases: "0.60.0": {
 				This is not a new feature but a replacement for the (now deprecated) `use_otlp_decoding` flag.
 				Please see the [dedicated migration notice](https://vector.dev/deprecations/#opentelemetry-use_otlp_decoding).
 				"""#
-			pr_numbers: [26690]
+			pr_numbers:   [26690]
 			contributors: ["pront"]
 		},
 		{
@@ -139,7 +140,7 @@ releases: "0.60.0": {
 				Preserve native OTLP log event names in the `opentelemetry` source. Decoded logs expose
 				`event_name`, while OTLP decoding preserves `eventName`; no duplicate log attribute is needed.
 				"""#
-			pr_numbers: [26643]
+			pr_numbers:   [26643]
 			contributors: ["bpceee"]
 		},
 		{
@@ -147,7 +148,7 @@ releases: "0.60.0": {
 			description: #"""
 				Fixes an issue where components selected for an explicit reload remained selected for later configuration reloads. This could unnecessarily restart unchanged components and reset their in-memory state.
 				"""#
-			pr_numbers: [25911]
+			pr_numbers:   [25911]
 			contributors: ["arunpidugu"]
 		},
 		{
@@ -155,7 +156,7 @@ releases: "0.60.0": {
 			description: #"""
 				The `prometheus_remote_write` source now interprets metrics ending with _total as counters.
 				"""#
-			pr_numbers: [26100]
+			pr_numbers:   [26100]
 			contributors: ["AyseGokmen"]
 		},
 		{
@@ -163,7 +164,7 @@ releases: "0.60.0": {
 			description: #"""
 				Add `internal_metrics.include_group_tag` to the `sample` transform. When enabled, `component_discarded_events_total` includes a `group` tag showing which `group_by` group an event belonged to when it was discarded. This option is disabled by default because configurations with many group values can produce a large number of unique metric tags.
 				"""#
-			pr_numbers: [26404]
+			pr_numbers:   [26404]
 			contributors: ["arun.pidugu"]
 		},
 		{
@@ -171,16 +172,16 @@ releases: "0.60.0": {
 			description: #"""
 				Bound the `sample` transform's per-group state with the new `max_state_bytes` option, which defaults to 128 MiB and evicts the least recently used groups to prevent unbounded memory growth from high-cardinality or very large `group_by` values. Each group counts the size of its rendered `group_by` value plus a fixed per-group overhead.
 				"""#
-			pr_numbers: [26362]
+			pr_numbers:   [26362]
 			contributors: ["thomasqueirozb"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Share the default log schema definition across new events instead of allocating
 				a separate copy for each event to improve log event ingestion performance.
 				"""#
-			pr_numbers: [26712]
+			pr_numbers:   [26712]
 			contributors: ["bruceg"]
 		},
 		{
@@ -188,7 +189,7 @@ releases: "0.60.0": {
 			description: #"""
 				Vector now reports the underlying error when a source or sink task fails at runtime; previously, it only said `the task completed with an error`. That includes failures to bind a listening socket (for example `Address already in use (os error 48)`), broker subscribe and consume errors, checkpoint file errors, sink runtime errors, and sources that stop because their downstream channel closed. Vector now includes the panic payload in its logs.
 				"""#
-			pr_numbers: [26549]
+			pr_numbers:   [26549]
 			contributors: ["gwenaskell"]
 		},
 		{
@@ -196,15 +197,15 @@ releases: "0.60.0": {
 			description: #"""
 				Add `internal_metrics.include_group_tag` to the `throttle` transform. When enabled, `component_discarded_events_total` includes a `group` tag showing which `key_field` group exceeded the rate limit. This option is disabled by default because configurations with many group values increase metric cardinality.
 				"""#
-			pr_numbers: [26402]
+			pr_numbers:   [26402]
 			contributors: ["arun.pidugu"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Improve VRL performance when reading variable subpaths and event or metadata fields.
 				"""#
-			pr_numbers: [26649]
+			pr_numbers:   [26649]
 			contributors: ["gwenaskell"]
 		},
 	]
@@ -212,7 +213,9 @@ releases: "0.60.0": {
 	vrl_changelog: #"""
 		### [0.37.0 (2026-10-19)](https://github.com/vectordotdev/vrl/releases/tag/v0.37.0)
 		
-		#### Enhancements
+		<a id="enhancements" aria-hidden="true"></a>
+
+		#### Performance Improvements
 		
 		- Avoid allocating lookup paths for each event and metadata field read.
 		

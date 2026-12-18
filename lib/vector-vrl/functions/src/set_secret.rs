@@ -67,7 +67,7 @@ impl Function for SetSecret {
     ) -> Compiled {
         let key = arguments.required("key");
         let secret = arguments.required("secret");
-        Ok(SetSecretFn { key, secret }.as_expr())
+        Ok(SetSecretFn { key, secret }.into())
     }
 }
 

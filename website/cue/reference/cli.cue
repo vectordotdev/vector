@@ -10,17 +10,17 @@ _default_flags: {
 }
 
 cli: {
-	#Args: [Arg=string]: {
+	#Args: [string]~(Arg,_): {
 		description: !=""
 		required:    bool | *false
 		name:        Arg
 		type:        #ArgType
-		default?: string | [...string]
+		default?:    string | [...string]
 	}
 
 	#ArgType: "string" | "list"
 
-	#Commands: [Command=string]: {
+	#Commands: [string]~(Command,_): {
 		description:  !=""
 		name:         Command
 		example?:     string
@@ -30,7 +30,7 @@ cli: {
 		experimental: bool | *false
 	}
 
-	#Flags: [Flag=string]: {
+	#Flags: [string]~(Flag,_): {
 		flag:         "--\(Flag)"
 		description:  string
 		env_var?:     string
@@ -44,7 +44,7 @@ cli: {
 		_short: string
 	}
 
-	#Options: [Option=string]: {
+	#Options: [string]~(Option,_): {
 		option:       "--\(Option)"
 		default?:     string | int
 		description:  string
@@ -575,7 +575,7 @@ cli: {
 				default.
 				"""
 			type: string: {
-				default: null
+				default:  null
 				examples: ["/mnt/host/sys"]
 			}
 		}

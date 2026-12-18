@@ -1,0 +1,4 @@
+{{- $body := .Page.RenderString (dict "display" "block") .Inner -}}
+<ul class="my-8 grid min-w-0 list-none gap-3 p-0 [&_td:first-child_code]:break-normal [&_td:first-child_code]:whitespace-nowrap">
+  {{ partial "releases/changelog-card.html" (dict "body" $body) }}
+</ul>

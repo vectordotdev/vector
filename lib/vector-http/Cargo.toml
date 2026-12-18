@@ -25,12 +25,14 @@ tokio = { workspace = true, features = ["rt", "time"] }
 tower = { version = "0.5.2", default-features = false }
 tracing.workspace = true
 url = { version = "2.5.4", default-features = false }
+vector-common = { path = "../vector-common" }
 vector-core = { path = "../vector-core" }
 
 [target.'cfg(unix)'.dependencies]
 hyperlocal.workspace = true
 
 [dev-dependencies]
+socket2 = { workspace = true, features = ["all"] }
 tokio = { workspace = true, features = ["io-util", "macros", "test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]

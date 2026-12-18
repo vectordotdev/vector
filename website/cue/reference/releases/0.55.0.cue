@@ -38,7 +38,7 @@ releases: "0.55.0": {
 
 		## Breaking Changes
 
-		See the [0.55 upgrade guide](/highlights/2026-04-20-0-55-0-upgrade-guide/) for full details
+		See the [0.55 upgrade guide](/releases/0.55.0/#upgrade-guide) for full details
 		and migration steps. At a glance, you are affected if you:
 
 		- query or tail the Vector observability API in any way: the API has moved from
@@ -172,7 +172,7 @@ releases: "0.55.0": {
 		{
 			type: "chore"
 			description: #"""
-				If using the `azure_logs_ingestion` sink (added in Vector 0.54.0) with Client Secret credentials, add `azure_credential_kind = "client_secret_credential"` under the sink's `auth` block (alongside `azure_tenant_id`, `azure_client_id`, and `azure_client_secret`). This was previously the default, and now must be explicitly configured. See the [0.55 upgrade guide](/highlights/2026-04-20-0-55-0-upgrade-guide/) for an example.
+				If using the `azure_logs_ingestion` sink (added in Vector 0.54.0) with Client Secret credentials, add `azure_credential_kind = "client_secret_credential"` under the sink's `auth` block (alongside `azure_tenant_id`, `azure_client_id`, and `azure_client_secret`). This was previously the default, and now must be explicitly configured. See the [0.55 upgrade guide](/releases/0.55.0/#azure-logs-ingestion-credential) for an example.
 				"""#
 			contributors: ["jlaundry"]
 		},
@@ -323,7 +323,7 @@ releases: "0.55.0": {
 			description: #"""
 				The `headers` option has been removed from the `http` and `opentelemetry` sinks.
 				Use `request.headers` instead. On the `opentelemetry` sink, `request` is nested under
-				`protocol`; see the [0.55 upgrade guide](/highlights/2026-04-20-0-55-0-upgrade-guide/)
+				`protocol`; see the [0.55 upgrade guide](/releases/0.55.0/#http-headers-removed)
 				for examples. This option has been deprecated since v0.33.0.
 				"""#
 			contributors: ["thomasqueirozb"]

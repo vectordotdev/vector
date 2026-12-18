@@ -4,11 +4,11 @@ components: sinks: loki: {
 	title: "Loki"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Grafana"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -26,16 +26,16 @@ components: sinks: loki: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "snappy"
+				enabled:    true
+				default:    "snappy"
 				algorithms: ["none", "gzip", "snappy"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "logfmt", "text"]
+					enum:    ["json", "logfmt", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -57,7 +57,7 @@ components: sinks: loki: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -66,7 +66,7 @@ components: sinks: loki: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.loki.configuration

@@ -6,11 +6,11 @@ components: sources: statsd: {
 	title: "StatsD"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["aggregator"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -27,7 +27,7 @@ components: sources: statsd: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["udp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: {
@@ -46,7 +46,7 @@ components: sources: statsd: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -74,7 +74,7 @@ components: sources: statsd: {
 		}
 		timestamps: {
 			title: "Timestamps"
-			body:  """
+			body: """
 				The StatsD protocol doesn't provide support for sending metric timestamps. You may
 				notice that each parsed metric is assigned a `null` timestamp, which is a special
 				value indicating a realtime metric (i.e. not a historical metric). Normally, such

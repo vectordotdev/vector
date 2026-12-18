@@ -47,7 +47,7 @@ use crate::{
     aws::AwsTimeout,
     codecs::Decoder,
     common::backoff::ExponentialBackoff,
-    config::{SourceAcknowledgementsConfig, SourceContext},
+    config::SourceContext,
     event::{BatchNotifier, BatchStatus, EstimatedJsonEncodedSizeOf, Event, LogEvent},
     internal_events::{
         EventsReceived, S3ObjectProcessingFailed, S3ObjectProcessingSucceeded,
@@ -382,10 +382,9 @@ impl Ingestor {
     pub(super) async fn run(
         self,
         cx: SourceContext,
-        acknowledgements: SourceAcknowledgementsConfig,
         log_namespace: LogNamespace,
     ) -> Result<(), ()> {
-        let acknowledgements = cx.do_acknowledgements(acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let state = Arc::new(self.state);
         let mut handles = Vec::new();
         for _ in 0..state.client_concurrency {

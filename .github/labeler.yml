@@ -49,4 +49,8 @@
 
 "domain:external docs":
   - changed-files:
-      - any-glob-to-any-file: ["website/cue/**/*"]
+      - any-glob-to-any-file: ["website/cue/**/*", "website/content/**/*"]
+
+"domain:website":
+  - changed-files:
+      - any-glob-to-any-file: ["website/**/*"]

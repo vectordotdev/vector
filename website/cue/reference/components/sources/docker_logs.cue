@@ -4,18 +4,18 @@ components: sources: docker_logs: {
 	title: "Docker"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["daemon"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	env_vars: {
 		DOCKER_HOST: {
 			description: "The Docker host to connect to when `docker_host` configuration is absent."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["unix:///var/run/docker.sock"]
 			}
 		}
@@ -29,7 +29,7 @@ components: sources: docker_logs: {
 				- `$DOCKER_CERT_PATH/key.pem`: TLS key.
 				"""
 			type: string: {
-				default: null
+				default:  null
 				examples: ["certs/"]
 			}
 		}
@@ -37,7 +37,7 @@ components: sources: docker_logs: {
 		DOCKER_CONFIG: {
 			description: "Path to look for TLS certificates when both `tls` configuration and `DOCKER_CERT_PATH` are absent."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["certs/"]
 			}
 		}
@@ -59,8 +59,8 @@ components: sources: docker_logs: {
 					direction: "outgoing"
 					permissions: unix: group: "docker"
 					protocols: ["http"]
-					socket: "/var/run/docker.sock"
-					ssl:    "disabled"
+					socket:    "/var/run/docker.sock"
+					ssl:       "disabled"
 				}
 			}
 		}
