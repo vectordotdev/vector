@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 use async_recursion::async_recursion;
 use tokio::sync::Mutex;
@@ -220,6 +223,19 @@ impl UsageAccounting {
     }
 }
 
+type WeakDiskWriter<T> = Weak<Mutex<disk_v2::BufferWriter<T, ProductionFilesystem>>>;
+
+/// Tracks the writers of disk stages without keeping them alive.
+pub struct DiskBufferWriters<T: Bufferable>(Vec<WeakDiskWriter<T>>);
+
+impl<T: Bufferable> DiskBufferWriters<T> {
+    /// Returns whether all disk writers have been dropped.
+    #[must_use]
+    pub fn are_closed(&self) -> bool {
+        self.0.iter().all(|writer| writer.strong_count() == 0)
+    }
+}
+
 /// A buffer sender.
 ///
 /// The sender handles sending events into the buffer, as well as the behavior around handling
@@ -309,6 +325,20 @@ impl<T: Bufferable> BufferSender<T> {
     /// Configures this sender to invoke a custom instrumentation hook.
     pub fn with_custom_instrumentation(&mut self, instrumentation: impl BufferInstrumentation<T>) {
         self.custom_instrumentation = Some(Arc::new(instrumentation));
+    }
+
+    /// Tracks when all disk writers have been dropped, including writers held by sender clones.
+    #[must_use]
+    pub fn disk_writers(&self) -> DiskBufferWriters<T> {
+        let mut writers = Vec::new();
+        let mut stage = Some(self);
+        while let Some(sender) = stage {
+            if let SenderAdapter::DiskV2(writer) = &sender.base {
+                writers.push(Arc::downgrade(writer));
+            }
+            stage = sender.overflow.as_deref();
+        }
+        DiskBufferWriters(writers)
     }
 
     /// Returns the aggregate approximate usage of all disk stages in this buffer topology.

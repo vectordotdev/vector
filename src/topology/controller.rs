@@ -142,6 +142,13 @@ impl TopologyController {
                 });
                 ReloadOutcome::RolledBack
             }
+            Err(error @ ReloadError::DiskBufferWritersBusy { .. }) => {
+                warn!(%error, "Config reload rejected to preserve pending disk buffer writes. If a removed sink's buffer is full, restore its ability to deliver events before retrying.");
+                emit(VectorReloadError {
+                    reason: "disk_buffer_writers_busy",
+                });
+                ReloadOutcome::RolledBack
+            }
             Err(ReloadError::TopologyBuildFailed) => {
                 emit(VectorReloadError {
                     reason: "topology_build_failed",

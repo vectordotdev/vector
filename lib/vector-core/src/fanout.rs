@@ -383,10 +383,10 @@ impl<'a> SendGroup<'a> {
     }
 
     fn try_detach_send(&mut self, id: &ComponentKey) -> bool {
-        // TODO: A detached send that waits on a full disk buffer gives up once the removed
-        // sink's buffer reader is dropped, which happens when a sink using that buffer is added
-        // back. Its events are then lost, unless their source waits for acknowledgements and sends
-        // them again. To keep them, the disk buffer writer could hand the record back when its
+        // TODO: A detached send that waits on a full disk buffer gives up if its buffer reader
+        // is dropped. Reloads that protect a removed sink's writers instead reject a re-add
+        // until those writes can finish. To allow a handoff without losing the pending batch,
+        // the disk buffer writer could hand the record back when its
         // reader closes, and this task could return it to the fanout, keyed by `id`, after
         // dropping its sender so that the buffer's lock is released. When a sink with the same
         // `id` is added back, the fanout would send that batch to it before any new batch. If

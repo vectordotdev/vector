@@ -540,6 +540,8 @@ async fn assert_removed_sink_behind_idle_transform_ends(transform: NoopTransform
 
 struct BlockedRetiringTransform {
     topology: RunningTopology,
+    without_transform: ConfigBuilder,
+    input: SourceSender,
     hot_permits: Arc<Semaphore>,
     hot_events: mpsc::UnboundedReceiver<Event>,
     out_events: mpsc::UnboundedReceiver<Event>,
@@ -549,7 +551,7 @@ struct BlockedRetiringTransform {
 }
 
 impl BlockedRetiringTransform {
-    /// Remove a transform and both sinks while one sink is blocking its output.
+    /// Start a transform whose output to one sink is blocked.
     async fn start(buffer: BufferConfig) -> Self {
         crate::test_util::trace_init();
         let dir = tempfile::tempdir().unwrap();
@@ -577,14 +579,11 @@ impl BlockedRetiringTransform {
                 buffered_sink("transform", Arc::new(Mutex::new(Some(sink))), buffer),
             );
         }
-        let (mut topology, _) = start_topology(with_transform.build().unwrap(), false).await;
+        let (topology, _) = start_topology(with_transform.build().unwrap(), false).await;
         let messages = (0..4).map(|n| format!("event{n}")).collect::<Vec<_>>();
-        send_before_barrier(
-            &mut input,
-            &messages,
-            kept_events.flat_map(into_message_stream),
-        )
-        .await;
+        let mut kept = Box::pin(kept_events.flat_map(into_message_stream));
+        send_before_barrier(&mut input, &messages, &mut kept).await;
+        tokio::spawn(kept.for_each(|_| async {}));
 
         // `hot` has one buffer slot and no read permits. The second event reaches `out` while
         // its send to `hot` is blocked. The remaining events are already queued at the transform.
@@ -599,19 +598,10 @@ impl BlockedRetiringTransform {
             delivered_to_out.push(actual);
         }
 
-        timeout(
-            Duration::from_secs(5),
-            topology.reload_config_and_respawn(
-                without_transform.build().unwrap(),
-                ExtraContext::default(),
-            ),
-        )
-        .await
-        .expect("reload must not wait for the blocked transform")
-        .unwrap();
-        drop(input);
         Self {
             topology,
+            without_transform,
+            input,
             hot_permits,
             hot_events,
             out_events,
@@ -619,6 +609,35 @@ impl BlockedRetiringTransform {
             messages,
             _dir: dir,
         }
+    }
+
+    async fn remove(&mut self) {
+        timeout(
+            Duration::from_secs(5),
+            self.topology.reload_config_and_respawn(
+                self.without_transform.clone().build().unwrap(),
+                ExtraContext::default(),
+            ),
+        )
+        .await
+        .expect("reload must not wait for the blocked transform")
+        .unwrap();
+    }
+
+    async fn drain_outputs(&mut self) {
+        self.hot_permits.add_permits(Semaphore::MAX_PERMITS);
+        let (hot, out) = tokio::join!(
+            collect_retired_output(&mut self.hot_events, Vec::new()),
+            collect_retired_output(
+                &mut self.out_events,
+                std::mem::take(&mut self.delivered_to_out)
+            ),
+        );
+        assert_eq!(out, self.messages, "removal must not discard queued output");
+        assert_eq!(
+            hot, self.messages,
+            "the blocked branch must drain its queued events"
+        );
     }
 }
 
@@ -637,7 +656,7 @@ fn acknowledge_message(mut event: Event) -> String {
 }
 
 async fn collect_retired_output(
-    mut events: mpsc::UnboundedReceiver<Event>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
     mut messages: Vec<String>,
 ) -> Vec<String> {
     timeout(Duration::from_secs(5), async {
@@ -655,17 +674,9 @@ async fn collect_retired_output(
 }
 
 async fn assert_removed_transform_outputs_drain(buffer: BufferConfig) {
-    let test = BlockedRetiringTransform::start(buffer).await;
-    test.hot_permits.add_permits(Semaphore::MAX_PERMITS);
-    let (hot, out) = tokio::join!(
-        collect_retired_output(test.hot_events, Vec::new()),
-        collect_retired_output(test.out_events, test.delivered_to_out),
-    );
-    assert_eq!(out, test.messages, "removal must not discard queued output");
-    assert_eq!(
-        hot, test.messages,
-        "the blocked branch must drain its queued events"
-    );
+    let mut test = BlockedRetiringTransform::start(buffer).await;
+    test.remove().await;
+    test.drain_outputs().await;
     assert!(
         timeout(Duration::from_secs(5), test.topology.stop())
             .await
@@ -691,15 +702,114 @@ async fn topology_retains_removed_transform_outputs_to_memory_until_it_drains() 
 
 #[tokio::test]
 async fn topology_shutdown_stops_removed_sink_with_blocked_producer() {
-    let test = Box::pin(BlockedRetiringTransform::start(BufferConfig::Single(
+    let mut test = Box::pin(BlockedRetiringTransform::start(BufferConfig::Single(
         DISK_STAGE,
     )))
     .await;
+    test.remove().await;
     timeout(Duration::from_secs(5), test.topology.stop())
         .await
         .expect("shutdown must not hang behind a blocked retired producer");
     // Even with `hot` still blocked, the removed disk-buffered sink must close its output.
-    drop(collect_retired_output(test.out_events, Vec::new()).await);
+    drop(collect_retired_output(&mut test.out_events, Vec::new()).await);
+}
+
+#[tokio::test]
+async fn topology_rejects_readd_until_retiring_transform_drains() {
+    let mut test = Box::pin(BlockedRetiringTransform::start(BufferConfig::Single(
+        DISK_STAGE,
+    )))
+    .await;
+    test.remove().await;
+    let (sink, mut received) = unlimited_permits_sink();
+    let base = test.without_transform.clone();
+    let sink = Arc::new(Mutex::new(Some(sink)));
+    let readd = || {
+        with_out(
+            &base,
+            "in",
+            &BufferConfig::Single(DISK_STAGE),
+            Arc::clone(&sink),
+        )
+    };
+    let kept = crate::config::ComponentKey::from("kept");
+    test.topology
+        .extend_reload_set([kept.clone()].into_iter().collect());
+    let result = timeout(
+        Duration::from_secs(5),
+        test.topology
+            .reload_config_and_respawn(readd(), ExtraContext::default()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(ReloadError::DiskBufferWritersBusy { sinks }) if sinks == ["out"])
+    );
+    // Rejection leaves the old sink running, so the queued output can still reach it.
+    test.drain_outputs().await;
+    let applied = timeout(
+        Duration::from_secs(5),
+        test.topology
+            .reload_config_and_respawn(readd(), ExtraContext::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        applied.sinks.to_change.contains(&kept),
+        "busy rejection must preserve the queued reload"
+    );
+    test.input
+        .send_event(Event::Log(LogEvent::from("after re-add")))
+        .await
+        .unwrap();
+    let event = timeout(Duration::from_secs(5), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acknowledge_message(event), "after re-add");
+    assert!(
+        timeout(Duration::from_secs(5), test.topology.stop())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn topology_rollback_reconnects_upstream_to_deferred_sinks() {
+    let mut test = Box::pin(BlockedRetiringTransform::start(BufferConfig::Single(
+        DISK_STAGE,
+    )))
+    .await;
+    assert_failed_removal_rolls_back(&mut test.topology, test.without_transform, "in").await;
+    test.hot_permits.add_permits(Semaphore::MAX_PERMITS);
+    let marker = "after rollback";
+    test.input
+        .send_event(Event::Log(LogEvent::from(marker)))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let event = acknowledge_message(test.hot_events.recv().await.unwrap());
+                if event == marker {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap(),
+        marker
+    );
+    let (graceful, mut out) = tokio::join!(
+        timeout(Duration::from_secs(5), test.topology.stop()),
+        collect_retired_output(&mut test.out_events, test.delivered_to_out),
+    );
+    assert!(graceful.unwrap());
+    test.messages.push(marker.into());
+    out.sort_unstable();
+    test.messages.sort_unstable();
+    assert_eq!(out, test.messages);
 }
 
 #[tokio::test]
@@ -774,10 +884,8 @@ struct RemovedDrainingSink {
     old_permits: Arc<Semaphore>,
     old_events: mpsc::UnboundedReceiver<Event>,
     in_flight: Vec<Event>,
-    // Building `out` from its original configuration takes the sink from here.
-    old_config_sink: Arc<Mutex<Option<ShutdownSink>>>,
     // These keep the source open and the buffer directory present.
-    _input: SourceSender,
+    input: SourceSender,
     _dir: TempDir,
 }
 
@@ -815,12 +923,11 @@ impl RemovedDrainingSink {
         without_out.add_sink("kept", &[upstream], kept_sink);
 
         let (old_permits, old_sink, mut old_events) = sink_with_permits(OLD_READS);
-        let old_config_sink = Arc::new(Mutex::new(Some(old_sink)));
         let old_config = with_out(
             &without_out,
             upstream,
             &buffer,
-            Arc::clone(&old_config_sink),
+            Arc::new(Mutex::new(Some(old_sink))),
         );
         let (topology, _) = start_topology(old_config, false).await;
         let messages = (0..5).map(|n| format!("event{n}")).collect::<Vec<_>>();
@@ -849,8 +956,7 @@ impl RemovedDrainingSink {
             old_permits,
             old_events,
             in_flight,
-            old_config_sink,
-            _input: input,
+            input,
             _dir: dir,
         }
     }
@@ -1026,7 +1132,7 @@ async fn topology_keeps_draining_removed_sink_with_memory_stage_when_readded() {
 
 #[tokio::test]
 async fn topology_shutdown_waits_for_removed_disk_buffer_sink_acknowledgements() {
-    let test = Box::pin(RemovedDrainingSink::start(
+    let mut test = Box::pin(RemovedDrainingSink::start(
         None,
         BufferConfig::Single(DISK_STAGE),
     ))
@@ -1034,7 +1140,14 @@ async fn topology_shutdown_waits_for_removed_disk_buffer_sink_acknowledgements()
 
     let mut shutdown = spawn(test.topology.stop());
     assert_pending!(shutdown.poll());
-    test.old_permits.add_permits(1);
+    test.old_permits.add_permits(Semaphore::MAX_PERMITS);
+    tokio::select! {
+        biased;
+        result = &mut shutdown => panic!("shutdown completed before acknowledgements: {result}"),
+        // Either the handoff or normal EOF can end the old input. In both cases the output
+        // closes before the disk buffer finishes waiting for the acknowledgements held below.
+        _ = collect_retired_output(&mut test.old_events, Vec::new()) => {}
+    }
     assert_pending!(shutdown.poll());
     drop(test.in_flight);
 
@@ -1042,52 +1155,68 @@ async fn topology_shutdown_waits_for_removed_disk_buffer_sink_acknowledgements()
 }
 
 #[tokio::test]
-async fn topology_rollback_restores_removed_draining_disk_buffer_sink() {
+async fn topology_rollback_keeps_removed_disk_buffer_sink_running() {
     let mut test = Box::pin(RemovedDrainingSink::start_with_out(
         None,
         BufferConfig::Single(DISK_STAGE),
     ))
     .await;
 
-    // The reload removes `out` while it drains, then rolls back because a new sink is unhealthy.
-    let mut failing = test.without_out.clone();
-    failing.add_sink(
-        "unhealthy",
-        &[test.upstream],
-        basic_sink_failing_healthcheck(1).1,
-    );
-    let mut failing = failing.build().unwrap();
-    failing.healthchecks.require_healthy = true;
-    let (restored_sink, mut restored_events) = unlimited_permits_sink();
-    *test.old_config_sink.lock().unwrap() = Some(restored_sink);
-    let restored_messages = tokio::spawn(async move {
-        let mut messages = Vec::new();
-        while let Some(event) = restored_events.recv().await {
-            messages.push(into_message(event));
+    assert_failed_removal_rolls_back(&mut test.topology, test.without_out, test.upstream).await;
+    let after_rollback = "after rollback";
+    test.input
+        .send_event(Event::Log(LogEvent::from(after_rollback)))
+        .await
+        .unwrap();
+    // Wait for this event at the original sink before shutting down the source.
+    test.old_permits.add_permits(Semaphore::MAX_PERMITS);
+    let mut received = test
+        .in_flight
+        .into_iter()
+        .map(acknowledge_message)
+        .collect::<Vec<_>>();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let message = acknowledge_message(test.old_events.recv().await.unwrap());
+            if message != BARRIER {
+                let last = message == after_rollback;
+                received.push(message);
+                if last {
+                    break;
+                }
+            }
         }
-        messages
-    });
-    let reload = test
-        .topology
-        .reload_config_and_respawn(failing, ExtraContext::default());
-    assert!(matches!(
-        timeout(Duration::from_secs(5), reload).await.unwrap(),
-        Err(ReloadError::TopologyBuildFailed)
-    ));
-
-    drop(test.in_flight);
+    })
+    .await
+    .unwrap();
+    test.messages.push(after_rollback.into());
+    assert_eq!(received, test.messages);
     assert!(
         timeout(Duration::from_secs(5), test.topology.stop())
             .await
             .unwrap()
     );
-    // The restored instance reads the whole buffer again, including the events still in flight.
-    let mut received = restored_messages.await.unwrap();
-    // The barrier reaches the disk buffer only if the fanout sent it before the sink was removed.
-    if received.last().map(String::as_str) == Some(BARRIER) {
-        received.pop();
-    }
-    assert_eq!(received, test.messages);
+}
+
+async fn assert_failed_removal_rolls_back(
+    topology: &mut RunningTopology,
+    mut candidate: ConfigBuilder,
+    upstream: &str,
+) {
+    candidate.add_sink(
+        "unhealthy",
+        &[upstream],
+        basic_sink_failing_healthcheck(1).1,
+    );
+    let mut candidate = candidate.build().unwrap();
+    candidate.healthchecks.require_healthy = true;
+    let result = timeout(
+        Duration::from_secs(5),
+        topology.reload_config_and_respawn(candidate, ExtraContext::default()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(ReloadError::TopologyBuildFailed)));
 }
 
 /// Re-adds a removed disk-buffered sink while its old instance is still draining the buffer.
