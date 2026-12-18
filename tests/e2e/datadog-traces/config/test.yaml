@@ -47,3 +47,4 @@ paths:
   - "tests/e2e/datadog/mod.rs"
   - "tests/e2e/datadog/traces/**"
   - "tests/e2e/datadog-traces/**"
+  - "tests/data/trace-model/**"
