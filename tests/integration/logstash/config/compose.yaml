@@ -12,6 +12,13 @@ services:
       - /dev/null:/usr/share/logstash/pipeline/logstash.yml
       - ../../shared/data/host.docker.internal.crt:/tmp/logstash.crt
       - ../data/logstash.conf:/usr/share/logstash/pipeline/logstash.conf
+  logstash-beats:
+    image: docker.elastic.co/logstash/logstash:7.13.1
+    volumes:
+      - /dev/null:/usr/share/logstash/pipeline/logstash.yml
+      - ../../shared/data/host.docker.internal.crt:/tmp/logstash.crt
+      - ../../shared/data/host.docker.internal.key:/tmp/logstash.key
+      - ../data/logstash-beats.conf:/usr/share/logstash/pipeline/logstash.conf
 
 networks:
   default:
