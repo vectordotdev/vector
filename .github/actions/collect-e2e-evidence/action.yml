@@ -1,0 +1,84 @@
+name: Collect E2E Evidence
+description: Collect Docker volume evidence, write validation summaries, and upload the evidence artifact for an E2E test
+
+inputs:
+  service:
+    description: "E2E test service name under tests/e2e/ (e.g., opentelemetry-traces-multiservice)"
+    required: true
+  commit_sha:
+    description: "Commit SHA used in the default artifact name"
+    required: true
+  evidence_dir:
+    description: "Directory where evidence is collected (defaults to target/<service>-evidence)"
+    required: false
+    default: ""
+  artifact_name:
+    description: "Uploaded artifact name (defaults to <service>-<commit_sha>)"
+    required: false
+    default: ""
+  fallback_summary_message:
+    description: "Message appended to GITHUB_STEP_SUMMARY when no summary.md is found"
+    required: false
+    default: "E2E test did not produce a validation summary. See the failed job steps."
+  retention_days:
+    description: "Artifact retention period in days"
+    required: false
+    default: "14"
+
+runs:
+  using: composite
+  steps:
+    - name: Collect E2E evidence
+      id: collect
+      shell: bash
+      env:
+        SERVICE: ${{ inputs.service }}
+        COMMIT_SHA: ${{ inputs.commit_sha }}
+        EVIDENCE_DIR: ${{ inputs.evidence_dir }}
+        ARTIFACT_NAME: ${{ inputs.artifact_name }}
+        FALLBACK_SUMMARY_MESSAGE: ${{ inputs.fallback_summary_message }}
+      run: |
+        evidence_dir="${EVIDENCE_DIR:-target/${SERVICE}-evidence}"
+        artifact_name="${ARTIFACT_NAME:-${SERVICE}-${COMMIT_SHA}}"
+        volume_name="${SERVICE//-/_}_evidence"
+        mount_path="/output/${SERVICE}"
+
+        echo "evidence_dir=${evidence_dir}" >> "$GITHUB_OUTPUT"
+        echo "artifact_name=${artifact_name}" >> "$GITHUB_OUTPUT"
+
+        mkdir -p "${evidence_dir}"
+        git rev-parse HEAD > "${evidence_dir}/revision.txt"
+
+        for subdir in config data; do
+          src="tests/e2e/${SERVICE}/${subdir}"
+          if [ -d "${src}" ]; then
+            cp -R "${src}" "${evidence_dir}/"
+          fi
+        done
+
+        if docker volume inspect "${volume_name}" >/dev/null 2>&1; then
+          docker run --rm \
+            -v "${volume_name}:${mount_path}:ro" \
+            -v "${PWD}/${evidence_dir}:/evidence" \
+            alpine:3.20 sh -c 'if [ -d "$1" ]; then cp -R "$1"/. /evidence/; fi' _ "${mount_path}"
+        fi
+
+        shopt -s nullglob
+        summaries=()
+        if [ -f "${evidence_dir}/summary.md" ]; then
+          summaries+=("${evidence_dir}/summary.md")
+        fi
+        summaries+=("${evidence_dir}"/*/summary.md)
+        if [ "${#summaries[@]}" -gt 0 ]; then
+          cat "${summaries[@]}" >> "$GITHUB_STEP_SUMMARY"
+        elif [ -n "${FALLBACK_SUMMARY_MESSAGE}" ]; then
+          echo "${FALLBACK_SUMMARY_MESSAGE}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload E2E evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.collect.outputs.artifact_name || inputs.artifact_name || format('{0}-{1}', inputs.service, inputs.commit_sha) }}
+        path: ${{ steps.collect.outputs.evidence_dir || inputs.evidence_dir || format('target/{0}-evidence', inputs.service) }}/
+        retention-days: ${{ inputs.retention_days }}
