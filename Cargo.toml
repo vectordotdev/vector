@@ -202,6 +202,7 @@ futures = { version = "0.3.32", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.29", default-features = false }
 glob = { version = "0.3.3", default-features = false }
 hickory-proto = { version = "0.26.1", default-features = false, features = ["dnssec-ring"] }
+hickory-resolver = { version = "0.26.1", default-features = false, features = ["tokio", "system-config"] }
 http = { version = "1.0", default-features = false, features = ["std"] }
 indexmap = { version = "2.11.0", default-features = false, features = ["serde", "std"] }
 indoc = { version = "2.0.7" }
@@ -272,6 +273,7 @@ similar-asserts = "2.0.0"
 strum = { version = "0.28", features = ["derive"] }
 
 [dependencies]
+hickory-resolver.workspace = true
 jsonschema.workspace = true
 cfg-if.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
