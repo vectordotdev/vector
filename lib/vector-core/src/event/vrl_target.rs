@@ -877,7 +877,6 @@ mod test {
         metrics::AgentDDSketch,
     };
 
-    /// Builds a target that applies metric edits with `MetricEditMode::Atomic`.
     pub(super) fn atomic_target(
         event: Event,
         info: &ProgramInfo,
@@ -1023,7 +1022,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let target = atomic_target(
+            let target = VrlTarget::new(
                 Event::Log(LogEvent::from(value)),
                 &info,
                 MetricTagMode::Single,
@@ -1130,7 +1129,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let mut target = atomic_target(
+            let mut target = VrlTarget::new(
                 Event::Log(LogEvent::from(object)),
                 &info,
                 MetricTagMode::Single,
@@ -1233,7 +1232,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let mut target = atomic_target(
+            let mut target = VrlTarget::new(
                 Event::Log(LogEvent::from(object)),
                 &info,
                 MetricTagMode::Single,
@@ -1287,7 +1286,7 @@ mod test {
                 target_queries: vec![],
                 target_assignments: vec![],
             };
-            let mut target = atomic_target(
+            let mut target = VrlTarget::new(
                 Event::Log(LogEvent::new_with_metadata(metadata.clone())),
                 &info,
                 MetricTagMode::Single,
@@ -1322,7 +1321,7 @@ mod test {
             target_queries: vec![],
             target_assignments: vec![],
         };
-        let mut target = atomic_target(Event::Trace(trace), &info, MetricTagMode::Single);
+        let mut target = VrlTarget::new(Event::Trace(trace), &info, MetricTagMode::Single);
         Target::target_insert(
             &mut target,
             &OwnedTargetPath::event_root(),
@@ -1582,7 +1581,7 @@ mod test {
             (Event::Metric(metric), "metric"),
             (Event::Trace(TraceEvent::default()), "trace"),
         ] {
-            let target = atomic_target(event, &info, MetricTagMode::Single);
+            let target = VrlTarget::new(event, &info, MetricTagMode::Single);
             assert_eq!(target.event_type(), Some(expected));
         }
     }
@@ -1597,7 +1596,7 @@ mod test {
         };
         let type_path = OwnedTargetPath::event(owned_value_path!("type"));
 
-        let mut log = atomic_target(
+        let mut log = VrlTarget::new(
             Event::Log(LogEvent::default()),
             &info,
             MetricTagMode::Single,
@@ -1981,34 +1980,41 @@ mod test {
     /// program that did `.tags.env = "staging"` round-trips as `Single`-style).
     #[test]
     fn metric_auto_write_string_creates_single_tag() {
-        let metric = Metric::new(
-            "m",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.0 },
-        );
-        let info = auto_mode_program_info();
-        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
+        for edit_mode in [MetricEditMode::Legacy, MetricEditMode::Atomic] {
+            let metric = Metric::new(
+                "m",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 1.0 },
+            );
+            let info = auto_mode_program_info();
+            let mut target = VrlTarget::new_with_metric_edit_mode(
+                Event::Metric(metric),
+                &info,
+                MetricTagMode::Auto,
+                edit_mode,
+            );
 
-        target
-            .target_insert(
-                &OwnedTargetPath::event(owned_value_path!("tags", "env")),
-                Value::from("staging"),
-            )
-            .unwrap();
+            target
+                .target_insert(
+                    &OwnedTargetPath::event(owned_value_path!("tags", "env")),
+                    Value::from("staging"),
+                )
+                .unwrap();
 
-        let metric = into_metric(target);
-        let metric_tags = metric.tags().expect("tag should be set");
-        let tag_set = metric_tags
-            .iter_sets()
-            .find(|(k, _)| *k == "env")
-            .expect("env tag missing")
-            .1;
-        assert_eq!(
-            tag_set.len(),
-            1,
-            "scalar assignment must produce a 1-element set"
-        );
-        assert_eq!(tag_set.as_single(), Some("staging"));
+            let metric = into_metric(target);
+            let metric_tags = metric.tags().expect("tag should be set");
+            let tag_set = metric_tags
+                .iter_sets()
+                .find(|(k, _)| *k == "env")
+                .expect("env tag missing")
+                .1;
+            assert_eq!(
+                tag_set.len(),
+                1,
+                "scalar assignment must produce a 1-element set"
+            );
+            assert_eq!(tag_set.as_single(), Some("staging"));
+        }
     }
 
     /// Auto write: assigning an array produces a multi-value tag (the
@@ -2016,35 +2022,42 @@ mod test {
     /// every other tag).
     #[test]
     fn metric_auto_write_array_creates_multi_value_tag() {
-        let metric = Metric::new(
-            "m",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.0 },
-        );
-        let info = auto_mode_program_info();
-        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
+        for edit_mode in [MetricEditMode::Legacy, MetricEditMode::Atomic] {
+            let metric = Metric::new(
+                "m",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 1.0 },
+            );
+            let info = auto_mode_program_info();
+            let mut target = VrlTarget::new_with_metric_edit_mode(
+                Event::Metric(metric),
+                &info,
+                MetricTagMode::Auto,
+                edit_mode,
+            );
 
-        target
-            .target_insert(
-                &OwnedTargetPath::event(owned_value_path!("tags", "shard")),
-                Value::Array(vec!["a".into(), "b".into(), "c".into()]),
-            )
-            .unwrap();
+            target
+                .target_insert(
+                    &OwnedTargetPath::event(owned_value_path!("tags", "shard")),
+                    Value::Array(vec!["a".into(), "b".into(), "c".into()]),
+                )
+                .unwrap();
 
-        let metric = into_metric(target);
-        let metric_tags = metric.tags().expect("tag should be set");
-        let tag_set = metric_tags
-            .iter_sets()
-            .find(|(k, _)| *k == "shard")
-            .expect("shard tag missing")
-            .1;
-        assert_eq!(tag_set.len(), 3);
-        let collected: Vec<Option<&str>> = tag_set.iter().collect();
-        assert_eq!(
-            collected,
-            vec![Some("a"), Some("b"), Some("c")],
-            "array assignment must preserve every element"
-        );
+            let metric = into_metric(target);
+            let metric_tags = metric.tags().expect("tag should be set");
+            let tag_set = metric_tags
+                .iter_sets()
+                .find(|(k, _)| *k == "shard")
+                .expect("shard tag missing")
+                .1;
+            assert_eq!(tag_set.len(), 3);
+            let collected: Vec<Option<&str>> = tag_set.iter().collect();
+            assert_eq!(
+                collected,
+                vec![Some("a"), Some("b"), Some("c")],
+                "array assignment must preserve every element"
+            );
+        }
     }
 
     /// Auto round-trip across two passes: a length-1 array write reaches the
@@ -2060,51 +2073,63 @@ mod test {
     /// original array; the collapse is observable only across passes.
     #[test]
     fn metric_auto_one_element_array_normalises_to_scalar() {
-        let metric = Metric::new(
-            "m",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.0 },
-        );
-        let info = auto_mode_program_info();
-        let mut first_pass = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
+        for edit_mode in [MetricEditMode::Legacy, MetricEditMode::Atomic] {
+            let metric = Metric::new(
+                "m",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 1.0 },
+            );
+            let info = auto_mode_program_info();
+            let mut first_pass = VrlTarget::new_with_metric_edit_mode(
+                Event::Metric(metric),
+                &info,
+                MetricTagMode::Auto,
+                edit_mode,
+            );
 
-        first_pass
-            .target_insert(
-                &OwnedTargetPath::event(owned_value_path!("tags", "region")),
-                Value::Array(vec!["us-east-1".into()]),
-            )
-            .unwrap();
+            first_pass
+                .target_insert(
+                    &OwnedTargetPath::event(owned_value_path!("tags", "region")),
+                    Value::Array(vec!["us-east-1".into()]),
+                )
+                .unwrap();
 
-        let metric = into_metric(first_pass);
-        let tag_set = metric
-            .tags()
-            .expect("tag should be set")
-            .iter_sets()
-            .find(|(k, _)| *k == "region")
-            .expect("region tag missing")
-            .1;
-        assert_eq!(
-            tag_set.len(),
-            1,
-            "storage layer must collapse a 1-element multi-value tag to a Single",
-        );
+            let metric = into_metric(first_pass);
+            let tag_set = metric
+                .tags()
+                .expect("tag should be set")
+                .iter_sets()
+                .find(|(k, _)| *k == "region")
+                .expect("region tag missing")
+                .1;
+            assert_eq!(
+                tag_set.len(),
+                1,
+                "storage layer must collapse a 1-element multi-value tag to a Single",
+            );
 
-        let second_pass = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
-        let tags = second_pass
-            .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
-            .unwrap()
-            .unwrap()
-            .clone();
+            let second_pass = VrlTarget::new_with_metric_edit_mode(
+                Event::Metric(metric),
+                &info,
+                MetricTagMode::Auto,
+                edit_mode,
+            );
+            let tags = second_pass
+                .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
+                .unwrap()
+                .unwrap()
+                .clone();
 
-        assert_eq!(
-            tags,
-            Value::Object(ObjectMap::from([(
-                "region".into(),
-                Value::from("us-east-1"),
-            )])),
-            "a length-1 array written in one Auto pass must read back as a \
+            assert_eq!(
+                tags,
+                Value::Object(ObjectMap::from([(
+                    "region".into(),
+                    Value::from("us-east-1"),
+                )])),
+                "a length-1 array written in one Auto pass must read back as a \
              scalar on the next pass",
-        );
+            );
+        }
     }
 
     /// Auto read: an empty tag set (`len() == 0`) keeps its array shape so a
@@ -2144,35 +2169,42 @@ mod test {
     /// on the unambiguous case).
     #[test]
     fn metric_auto_write_null_creates_single_bare_tag() {
-        let metric = Metric::new(
-            "m",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.0 },
-        );
-        let info = auto_mode_program_info();
-        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
+        for edit_mode in [MetricEditMode::Legacy, MetricEditMode::Atomic] {
+            let metric = Metric::new(
+                "m",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 1.0 },
+            );
+            let info = auto_mode_program_info();
+            let mut target = VrlTarget::new_with_metric_edit_mode(
+                Event::Metric(metric),
+                &info,
+                MetricTagMode::Auto,
+                edit_mode,
+            );
 
-        target
-            .target_insert(
-                &OwnedTargetPath::event(owned_value_path!("tags", "bare")),
-                Value::Null,
-            )
-            .unwrap();
+            target
+                .target_insert(
+                    &OwnedTargetPath::event(owned_value_path!("tags", "bare")),
+                    Value::Null,
+                )
+                .unwrap();
 
-        let metric = into_metric(target);
-        let metric_tags = metric.tags().expect("tag should be set");
-        let tag_set = metric_tags
-            .iter_sets()
-            .find(|(k, _)| *k == "bare")
-            .expect("bare tag missing")
-            .1;
-        assert_eq!(tag_set.len(), 1);
-        let collected: Vec<Option<&str>> = tag_set.iter().collect();
-        assert_eq!(
-            collected,
-            vec![None],
-            "null must produce a single bare value"
-        );
+            let metric = into_metric(target);
+            let metric_tags = metric.tags().expect("tag should be set");
+            let tag_set = metric_tags
+                .iter_sets()
+                .find(|(k, _)| *k == "bare")
+                .expect("bare tag missing")
+                .1;
+            assert_eq!(tag_set.len(), 1);
+            let collected: Vec<Option<&str>> = tag_set.iter().collect();
+            assert_eq!(
+                collected,
+                vec![None],
+                "null must produce a single bare value"
+            );
+        }
     }
 
     /// `del(.tags.<field>)` must return the same shape that a read would have
@@ -2181,33 +2213,40 @@ mod test {
     #[test]
     fn metric_auto_remove_multi_value_tag_returns_array() {
         use super::super::metric::{MetricTags, TagValue, TagValueSet};
-        let metric = Metric::new(
-            "m",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.0 },
-        )
-        .with_tags(Some(MetricTags(BTreeMap::from([(
-            "shard".to_string(),
-            TagValueSet::from(vec![
-                TagValue::from("a".to_string()),
-                TagValue::from("b".to_string()),
-            ]),
-        )]))));
-
-        let info = auto_mode_program_info();
-        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Auto);
-
-        let removed = target
-            .target_remove(
-                &OwnedTargetPath::event(owned_value_path!("tags", "shard")),
-                true,
+        for edit_mode in [MetricEditMode::Legacy, MetricEditMode::Atomic] {
+            let metric = Metric::new(
+                "m",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 1.0 },
             )
-            .unwrap()
-            .expect("shard tag should be removed");
+            .with_tags(Some(MetricTags(BTreeMap::from([(
+                "shard".to_string(),
+                TagValueSet::from(vec![
+                    TagValue::from("a".to_string()),
+                    TagValue::from("b".to_string()),
+                ]),
+            )]))));
 
-        assert_eq!(removed, Value::Array(vec!["a".into(), "b".into()]));
+            let info = auto_mode_program_info();
+            let mut target = VrlTarget::new_with_metric_edit_mode(
+                Event::Metric(metric),
+                &info,
+                MetricTagMode::Auto,
+                edit_mode,
+            );
 
-        assert!(into_metric(target).tags().is_none());
+            let removed = target
+                .target_remove(
+                    &OwnedTargetPath::event(owned_value_path!("tags", "shard")),
+                    true,
+                )
+                .unwrap()
+                .expect("shard tag should be removed");
+
+            assert_eq!(removed, Value::Array(vec!["a".into(), "b".into()]));
+
+            assert!(into_metric(target).tags().is_none());
+        }
     }
 
     /// `del(.tags)` in `Auto` mode must preserve mixed single/multi shapes.

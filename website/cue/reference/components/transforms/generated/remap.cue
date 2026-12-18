@@ -67,12 +67,6 @@ generated: components: transforms: remap: configuration: {
 		description: """
 			How a program's edits to a metric apply.
 
-			With `legacy`, each edit applies right away, and an edit that the metric doesn't support is
-			ignored while the other edits still apply. With `atomic`, the edits are checked when the
-			program ends: either all of them apply, or the program fails and none of them do. `atomic`
-			also supports more edits, such as writing any value field except a sketch, and changing
-			`.type` together with the new value.
-
 			`legacy` is deprecated, and `atomic` will become the default in a future version.
 			"""
 		required: false
@@ -81,7 +75,7 @@ generated: components: transforms: remap: configuration: {
 			enum: {
 				atomic: """
 					The edits are checked when the program ends. Either all of them apply, or the program fails
-					and none of them do.
+					and none of them do. Programs can also change every metric value except a sketch.
 					"""
 				legacy: """
 					Each edit applies right away. An edit that the metric doesn't support is ignored, and the

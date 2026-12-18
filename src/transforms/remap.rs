@@ -104,12 +104,6 @@ pub struct RemapConfig {
 
     /// How a program's edits to a metric apply.
     ///
-    /// With `legacy`, each edit applies right away, and an edit that the metric doesn't support is
-    /// ignored while the other edits still apply. With `atomic`, the edits are checked when the
-    /// program ends: either all of them apply, or the program fails and none of them do. `atomic`
-    /// also supports more edits, such as writing any value field except a sketch, and changing
-    /// `.type` together with the new value.
-    ///
     /// `legacy` is deprecated, and `atomic` will become the default in a future version.
     #[serde(default)]
     pub metric_edit_mode: MetricEditMode,
@@ -189,7 +183,7 @@ pub enum MetricEditMode {
     #[default]
     Legacy,
     /// The edits are checked when the program ends. Either all of them apply, or the program fails
-    /// and none of them do.
+    /// and none of them do. Programs can also change every metric value except a sketch.
     Atomic,
 }
 
@@ -646,11 +640,9 @@ where
         // `reroute_dropped`, however, we still need to do the clone to ensure that we can forward
         // the event to the `dropped` output.
         //
-        // A metric program that uses event paths can fail, although the compiler marked it
-        // infallible: with `legacy` edits, a rejected edit can make a later expression fail, and
-        // `atomic` edits are checked when the program ends. Look at both reads and writes, because
-        // `del()` paths are recorded as reads, and skip `%` paths, which are metadata and are never
-        // rejected.
+        // A rejected metric edit can make a program that the compiler marked infallible fail at
+        // runtime. Check both path lists because `del()` paths are tracked as queries, and skip
+        // `%` paths because metadata edits are never rejected.
         let info = self.program.info();
         let forward_on_error = !self.drop_on_error || self.reroute_dropped;
         let forward_on_abort = !self.drop_on_abort || self.reroute_dropped;
@@ -678,8 +670,6 @@ where
             self.metric_tag_values.into(),
             self.metric_edit_mode.into(),
         );
-        // With `atomic` edits, edits that don't make a valid metric fail the program like any
-        // other runtime error.
         let result = self.run_vrl(runner, &mut target).and_then(|_| {
             target
                 .into_events(log_namespace)
@@ -1554,9 +1544,10 @@ mod tests {
             (MetricEditMode::Atomic, "100"),
         ] {
             let tform = remap(RemapConfig {
-                source: Some(format!(
-                    ".gauge.value = 100\nassert_eq!(.gauge.value, {read_back})"
-                )),
+                source: Some(formatdoc! {"
+                    .gauge.value = 100
+                    assert_eq!(.gauge.value, {read_back})
+                "}),
                 metric_edit_mode,
                 drop_on_error: true,
                 ..Default::default()
@@ -1581,10 +1572,10 @@ mod tests {
             (MetricEditMode::Atomic, "2"),
         ] {
             let tform = remap(RemapConfig {
-                source: Some(format!(
-                    r#".distribution.samples = [{{"value": 2, "rate": 1}}, {{"value": 4.5, "rate": 3}}]
-                    assert_eq!(.distribution.samples, [{{"value": {read_back}, "rate": 1}}, {{"value": 4.5, "rate": 3}}])"#
-                )),
+                source: Some(formatdoc! {r#"
+                    .distribution.samples = [{{"value": 2, "rate": 1}}, {{"value": 4.5, "rate": 3}}]
+                    assert_eq!(.distribution.samples, [{{"value": {read_back}, "rate": 1}}, {{"value": 4.5, "rate": 3}}])
+                "#}),
                 metric_edit_mode,
                 drop_on_error: true,
                 ..Default::default()

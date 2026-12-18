@@ -336,51 +336,47 @@ fn benchmark_remap_metrics(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("remap/metrics");
     for (name, source, modes, metric, expected) in cases {
-        for (config, drop_on_error, mode_name, metric_edit_mode) in
-            modes.iter().flat_map(|&(mode_name, metric_edit_mode)| {
-                [("default", false), ("drop_on_error", true)].map(|(config, drop_on_error)| {
-                    (config, drop_on_error, mode_name, metric_edit_mode)
-                })
-            })
-        {
-            let (tform, _) = Remap::new_ast(
-                &RemapConfig {
-                    source: Some(source.to_owned()),
-                    metric_edit_mode,
-                    drop_on_error,
-                    drop_on_abort: drop_on_error,
-                    ..Default::default()
-                },
-                &TransformContext::default(),
-            )
-            .unwrap();
-            let mut state = tform.new_state();
-            let run = |state: &mut AstRunner, event: Event| {
-                let mut outputs = TransformOutputsBuf::new_with_capacity(
-                    vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
-                    1,
-                );
-                tform.transform(state, event, &mut outputs);
-                outputs.take_primary()
-            };
+        for &(mode_name, metric_edit_mode) in modes {
+            for (config, drop_on_error) in [("default", false), ("drop_on_error", true)] {
+                let (tform, _) = Remap::new_ast(
+                    &RemapConfig {
+                        source: Some(source.to_owned()),
+                        metric_edit_mode,
+                        drop_on_error,
+                        drop_on_abort: true,
+                        ..Default::default()
+                    },
+                    &TransformContext::default(),
+                )
+                .unwrap();
+                let mut state = tform.new_state();
+                let run = |state: &mut AstRunner, event: Event| {
+                    let mut outputs = TransformOutputsBuf::new_with_capacity(
+                        vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
+                        1,
+                    );
+                    tform.transform(state, event, &mut outputs);
+                    outputs.take_primary()
+                };
 
-            // The edit must apply, or the benchmark measures an ignored write.
-            let output: Vec<_> = run(&mut state, Event::Metric(metric.clone()))
-                .into_events()
-                .collect();
-            assert_eq!(output.len(), 1, "{name}");
-            let edited = output[0].as_metric();
-            assert_eq!(edited.series(), expected.series(), "{name}");
-            assert_eq!(edited.value(), expected.value(), "{name}");
+                // The edit must apply, or the benchmark measures an ignored write.
+                let output: Vec<_> = run(&mut state, Event::Metric(metric.clone()))
+                    .into_events()
+                    .collect();
+                assert_eq!(output.len(), 1, "{name}");
+                let edited = output[0].as_metric();
+                assert_eq!(edited.series(), expected.series(), "{name}");
+                assert_eq!(edited.value(), expected.value(), "{name}");
 
-            let event = Event::Metric(metric.clone());
-            group.bench_function(format!("{name}/{mode_name}/{config}"), |b| {
-                b.iter_batched(
-                    || event.clone(),
-                    |event| run(&mut state, event),
-                    BatchSize::SmallInput,
-                );
-            });
+                let event = Event::Metric(metric.clone());
+                group.bench_function(format!("{name}/{mode_name}/{config}"), |b| {
+                    b.iter_batched(
+                        || event.clone(),
+                        |event| run(&mut state, event),
+                        BatchSize::SmallInput,
+                    );
+                });
+            }
         }
     }
     group.finish();

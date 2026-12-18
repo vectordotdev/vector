@@ -125,8 +125,8 @@ components: transforms: "remap": {
 				Vector ignores that edit, applies the rest, and doesn't throw an error. This behavior is deprecated. For migration
 				steps, see the [ignored metric edits deprecation notice](/deprecations/#remap-ignored-metric-edits).
 
-				This section and Metric Values describe the default `metric_edit_mode: legacy`. With `metric_edit_mode: atomic`,
-				a program can edit any field, and an edit that Vector can't apply is an error. See Atomic Metric Edits.
+				The table above and the writes in Metric Values are for the default `metric_edit_mode: legacy`. For
+				`metric_edit_mode: atomic`, see Atomic Metric Edits.
 				"""
 		}
 		metric_values: {
@@ -180,8 +180,8 @@ components: transforms: "remap": {
 		atomic_metric_edits: {
 			title: "Atomic Metric Edits"
 			body: """
-				With `metric_edit_mode: atomic`, VRL checks metric edits when the program ends, and either applies all of them or
-				none.
+				With `metric_edit_mode: atomic`, Vector checks the metric when the program ends, and applies either all the edits
+				or none.
 
 				A [metric event](\(urls.vector_metric)) is the object that `vector tap` shows, plus a `type` field. While the
 				program runs, you can read, assign, and delete its fields like a log event's. When the program ends, Vector turns
@@ -217,9 +217,7 @@ components: transforms: "remap": {
 				`invalid metric at .gauge.value: expected a number or "NaN", got "abc"`, and the metric is left unchanged.
 				`remap` handles this like any other runtime error.
 
-				A metric's value is under the field for its type, such as `.gauge.value`. The fields for other types read as
-				`null`. These field names match what `vector tap` shows, so they can differ from `.type`: an aggregated histogram
-				has `.type` set to `aggregated histogram`, and its value is under `.aggregated_histogram`.
+				The value field for each type looks like this:
 
 				Field | Value
 				:-----|:------------------------------
@@ -244,32 +242,11 @@ components: transforms: "remap": {
 				```
 
 				The old value field is dropped if you leave it unchanged. Between counters and gauges, setting `.type` is enough,
-				for example, `.type = "counter"`. A metric can't be changed into a sketch.
+				for example, `.type = "counter"`. The value stays at `.gauge.value` until the program ends. A metric can't be
+				changed into a sketch.
 
 				Values that you don't change keep their exact original data, including the NaN that Prometheus uses to mark
 				stale samples.
-
-				Two kinds of numbers need special handling in VRL:
-
-				* VRL floats can't represent NaN, so a NaN value reads as the string `"NaN"`. Infinities read as
-				  floats, but `encode_json` writes them as `null`.
-				* VRL integers are signed 64-bit, so a count larger than `9223372036854775807` reads as a string with
-				  the exact decimal value.
-
-				The type of a metric's value is known only at runtime, so use `float!` to assert that it's a float before
-				using it in arithmetic, for example, `float!(.gauge.value) * 100`. `float!` fails on a NaN value because
-				NaN reads as the string `"NaN"`, so check for it first:
-
-				```vrl
-				if .gauge.value != "NaN" {
-				  .gauge.value = float!(.gauge.value) * 2
-				}
-				```
-
-				`unnest` copies the rest of the event into each row. On a metric event, the rest of the event includes the
-				value. With `metric_tag_values: full`, `.tags.region` is an array, so on a distribution
-				`unnest!(.tags.region)` copies every sample into every row. If the program only needs the tags, unnest a
-				local copy instead, for example, `tag_view = {"tags": .tags}; rows = unnest!(tag_view.tags.region)`.
 
 				Counter, gauge, and sample values read as floats, but a value that the program assigned reads as assigned
 				until the program ends. For example, after `.gauge.value = 100`, `.gauge.value` reads as `100`, and the metric
