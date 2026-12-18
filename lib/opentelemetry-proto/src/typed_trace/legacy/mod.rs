@@ -187,7 +187,9 @@ pub fn hinted_legacy_to_typed(
             legacy,
             ConversionError::UnrecognizedLayout { layout },
         ))),
-        Some(TraceLayout::Datadog) | None => HintedLegacy::Skipped(legacy),
+        Some(TraceLayout::Datadog | TraceLayout::DatadogIdx) | None => {
+            HintedLegacy::Skipped(legacy)
+        }
     }
 }
 
