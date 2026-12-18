@@ -16,10 +16,12 @@ use vector_lib::{
 
 use crate::{
     SourceSender,
+    aws::is_retriable_error,
     codecs::Decoder,
     event::{BatchNotifier, BatchStatus},
     internal_events::{
-        EndpointBytesReceived, SqsMessageDeleteError, SqsMessageReceiveError, StreamClosedError,
+        EndpointBytesReceived, SqsMessageDeleteError, SqsMessageReceiveError,
+        SqsMessageReceiveRetrying, StreamClosedError,
     },
     shutdown::ShutdownSignal,
     sources::util,
@@ -117,7 +119,11 @@ impl SqsSource {
         let receive_message_output = match result {
             Ok(output) => output,
             Err(err) => {
-                emit(SqsMessageReceiveError { error: &err });
+                if is_retriable_error(&err) {
+                    emit(SqsMessageReceiveRetrying { error: &err });
+                } else {
+                    emit(SqsMessageReceiveError { error: &err });
+                }
                 return;
             }
         };
@@ -349,5 +355,58 @@ mod tests {
                     .expect("invalid timestamp")
             )
         );
+    }
+
+    // Transient receive failures are logged as warnings; anything else stays an error.
+    mod receive_error_classification {
+        use aws_sdk_sqs::{
+            operation::receive_message::ReceiveMessageError,
+            types::error::{QueueDoesNotExist, RequestThrottled},
+        };
+        use aws_smithy_runtime_api::client::{
+            orchestrator::HttpResponse,
+            result::{ConnectorError, SdkError},
+        };
+        use aws_smithy_types::{body::SdkBody, error::ErrorMetadata};
+
+        use crate::aws::is_retriable_error;
+
+        fn service_error(
+            status: u16,
+            error: ReceiveMessageError,
+        ) -> SdkError<ReceiveMessageError, HttpResponse> {
+            let raw = HttpResponse::new(status.try_into().unwrap(), SdkBody::empty());
+            SdkError::service_error(error, raw)
+        }
+
+        fn generic(code: &str) -> ReceiveMessageError {
+            ReceiveMessageError::generic(ErrorMetadata::builder().code(code).build())
+        }
+
+        #[test]
+        fn transient() {
+            let dropped = SdkError::dispatch_failure(ConnectorError::io("connection reset".into()));
+            let timeout = SdkError::timeout_error("timed out");
+            let server = service_error(500, generic("InternalError"));
+            for error in [dropped, timeout, server] {
+                assert!(is_retriable_error(&error), "{error:?}");
+            }
+        }
+
+        #[test]
+        fn not_transient() {
+            let missing = service_error(
+                400,
+                ReceiveMessageError::QueueDoesNotExist(QueueDoesNotExist::builder().build()),
+            );
+            let denied = service_error(403, generic("AccessDenied"));
+            let throttled = service_error(
+                400,
+                ReceiveMessageError::RequestThrottled(RequestThrottled::builder().build()),
+            );
+            for error in [missing, denied, throttled] {
+                assert!(!is_retriable_error(&error), "{error:?}");
+            }
+        }
     }
 }

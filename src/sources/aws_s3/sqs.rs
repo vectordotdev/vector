@@ -44,7 +44,7 @@ use vector_lib::{
 use super::{BUCKET, METADATA, OBJECT, REGION, TIMESTAMP};
 use crate::{
     SourceSender,
-    aws::AwsTimeout,
+    aws::{AwsTimeout, is_retriable_error},
     codecs::Decoder,
     common::backoff::ExponentialBackoff,
     config::SourceContext,
@@ -53,8 +53,9 @@ use crate::{
         EventsReceived, S3ObjectProcessingFailed, S3ObjectProcessingSucceeded,
         SqsMessageDeleteBatchError, SqsMessageDeletePartialError, SqsMessageDeleteSucceeded,
         SqsMessageProcessingError, SqsMessageProcessingSucceeded, SqsMessageReceiveError,
-        SqsMessageReceiveSucceeded, SqsMessageSendBatchError, SqsMessageSentPartialError,
-        SqsMessageSentSucceeded, SqsS3EventRecordInvalidEventIgnored, StreamClosedError,
+        SqsMessageReceiveRetrying, SqsMessageReceiveSucceeded, SqsMessageSendBatchError,
+        SqsMessageSentPartialError, SqsMessageSentSucceeded, SqsS3EventRecordInvalidEventIgnored,
+        StreamClosedError,
     },
     line_agg::{self, LineAgg},
     shutdown::ShutdownSignal,
@@ -482,7 +483,11 @@ impl IngestorProcess {
                 messages
             }
             Err(err) => {
-                emit(SqsMessageReceiveError { error: &err });
+                if is_retriable_error(&err) {
+                    emit(SqsMessageReceiveRetrying { error: &err });
+                } else {
+                    emit(SqsMessageReceiveError { error: &err });
+                }
                 return Err(());
             }
         };

@@ -302,6 +302,21 @@ impl<E: std::fmt::Display> InternalEvent for SqsMessageReceiveError<'_, E> {
     }
 }
 
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct SqsMessageReceiveRetrying<'a, E> {
+    pub error: &'a E,
+}
+
+impl<E: std::fmt::Display> InternalEvent for SqsMessageReceiveRetrying<'_, E> {
+    fn emit(self) {
+        warn!(
+            message = "Failed to fetch SQS events; retrying on the next poll.",
+            error = %self.error,
+            stage = error_stage::RECEIVING,
+        );
+    }
+}
+
 // AWS SQS source
 
 #[cfg(feature = "sources-aws_sqs")]
