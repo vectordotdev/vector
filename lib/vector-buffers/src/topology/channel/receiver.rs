@@ -69,6 +69,32 @@ where
 /// overflow stage adds 1.
 type StagedItem<T> = (T, usize);
 
+/// Handle that stops reading from all disk stages of a buffer and awaits release of their locks.
+///
+/// Stopping disk stages lets any in-memory stages in a chained buffer continue draining until
+/// every sender closes, while leaving unread disk records on disk for replay on reopen. Holding
+/// this handle does not keep any disk buffer lock alive.
+#[derive(Clone, Debug)]
+pub struct DiskStopHandle {
+    stages: Vec<disk_v2::DiskReaderStopHandle<ProductionFilesystem>>,
+}
+
+impl DiskStopHandle {
+    /// Stops every disk stage from yielding new records and unblocks any writers waiting for space.
+    pub fn stop(&self) {
+        for stage in &self.stages {
+            stage.stop();
+        }
+    }
+
+    /// Waits until every disk stage has dropped its ledger and released its `buffer.lock`.
+    pub async fn wait_for_release(&self) {
+        for stage in &self.stages {
+            stage.wait_for_release().await;
+        }
+    }
+}
+
 /// A buffer receiver.
 ///
 /// The receiver handles retrieving events from the buffer, regardless of the overall buffer configuration.
@@ -165,13 +191,27 @@ impl<T: Bufferable> BufferReceiver<T> {
         BufferReceiverStream::new(self)
     }
 
+    /// Returns a handle that stops all disk stages in this receiver and awaits their lock release.
+    #[must_use]
+    pub fn disk_stop_handle(&self) -> DiskStopHandle {
+        let stages = std::iter::successors(Some(self), |stage| stage.overflow.as_deref())
+            .filter_map(|stage| match &stage.base {
+                ReceiverAdapter::DiskV2(reader) => Some(reader.stop_handle()),
+                ReceiverAdapter::InMemory(_) => None,
+            })
+            .collect();
+        DiskStopHandle { stages }
+    }
+
     /// Waits for acknowledgements and persists checkpoints for all disk stages.
     ///
-    /// Call after [`Self::next`] returns `None`. Memory stages need no additional work.
+    /// Call after [`Self::next`] returns `None` (either at EOF or after [`DiskStopHandle::stop`]).
+    /// Memory stages need no additional work.
     ///
     /// # Errors
     ///
-    /// Returns an error if a disk stage has not reached EOF or its checkpoint cannot be persisted.
+    /// Returns an error if a disk stage has neither reached EOF nor been stopped, or if its
+    /// checkpoint cannot be persisted.
     pub async fn finish(&mut self) -> io::Result<()> {
         let mut receiver = Some(self);
         while let Some(stage) = receiver {
@@ -213,19 +253,29 @@ enum StreamState<T: Bufferable> {
 pub struct BufferReceiverStream<T: Bufferable> {
     state: StreamState<T>,
     recv_fut: ReusableBoxFuture<'static, (Option<StagedItem<T>>, BufferReceiver<T>)>,
+    disk_stop_handle: DiskStopHandle,
 }
 
 impl<T: Bufferable> BufferReceiverStream<T> {
     pub fn new(receiver: BufferReceiver<T>) -> Self {
+        let disk_stop_handle = receiver.disk_stop_handle();
         Self {
             state: StreamState::Idle(receiver),
             recv_fut: ReusableBoxFuture::new(make_recv_future(None)),
+            disk_stop_handle,
         }
     }
 
-    /// Finishes the receiver's acknowledgements and checkpoints after EOF.
+    /// Returns a handle that stops all disk stages in this stream and awaits their lock release.
+    #[must_use]
+    pub fn disk_stop_handle(&self) -> DiskStopHandle {
+        self.disk_stop_handle.clone()
+    }
+
+    /// Finishes the receiver's acknowledgements and checkpoints after the stream ends (either at
+    /// EOF or after [`DiskStopHandle::stop`]).
     ///
-    /// Before EOF, this is a no-op so reloads can reuse idle or pending receivers.
+    /// Before the stream ends, this is a no-op so reloads can reuse idle or pending receivers.
     ///
     /// # Errors
     ///

@@ -1,4 +1,4 @@
-use std::{io::Cursor, sync::Arc, time::Duration};
+use std::{io::Cursor, path::Path, sync::Arc, time::Duration};
 
 use fslock::LockFile;
 use futures::{StreamExt, stream};
@@ -17,6 +17,14 @@ use crate::{
     variants::disk_v2::{BufferWriter, DiskBufferConfigBuilder, Ledger, writer::RecordWriter},
 };
 
+fn assert_lock_free(dir: &Path) {
+    let mut lock = LockFile::open(&dir.join("buffer.lock")).expect("open should not fail");
+    assert!(
+        lock.try_lock().expect("try_lock should not fail"),
+        "buffer lock should be released once all buffer handles are dropped"
+    );
+}
+
 #[tokio::test]
 async fn dropping_buffer_releases_lock_without_yielding() {
     with_temp_dir(|dir| {
@@ -31,12 +39,7 @@ async fn dropping_buffer_releases_lock_without_yielding() {
 
             // No await point since the drops: background tasks have not run, so the lock must
             // already be free for the buffer to be reopened in the same process.
-            let mut lock =
-                LockFile::open(&data_dir.join("buffer.lock")).expect("open should not fail");
-            assert!(
-                lock.try_lock().expect("try_lock should not fail"),
-                "buffer lock should be released once all buffer handles are dropped"
-            );
+            assert_lock_free(&data_dir);
         }
     })
     .await;
@@ -233,6 +236,106 @@ async fn reader_close_persists_acknowledgements_received_after_last_read() {
 #[tokio::test]
 async fn reader_close_replays_only_the_unreturned_record() {
     assert_reader_close_persists_acknowledgements(true).await;
+}
+
+#[tokio::test]
+async fn stop_handle_stops_reading_and_persists_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut writer, mut reader, ledger) = create_default_buffer_v2(dir.path()).await;
+    let stop_handle = reader.stop_handle();
+    for size in [128, 129, 130] {
+        writer.write_record(SizedRecord::new(size)).await.unwrap();
+    }
+    writer.flush().await.unwrap();
+
+    let first = read_next_some(&mut reader).await;
+    assert_eq!(first, SizedRecord::new(128));
+
+    stop_handle.stop();
+    assert!(read_next(&mut reader).await.is_none());
+
+    // `finish` waits for the already-delivered record's acknowledgement and persists it without
+    // reading the remaining buffered records.
+    let mut finish = spawn(reader.finish());
+    assert_pending!(finish.poll());
+    acknowledge(first).await;
+    timeout(Duration::from_secs(1), finish)
+        .await
+        .unwrap()
+        .unwrap();
+
+    drop(reader);
+    drop(writer);
+    drop(ledger);
+
+    // Holding `stop_handle` does not keep the ledger or `buffer.lock` alive.
+    timeout(Duration::from_secs(1), stop_handle.wait_for_release())
+        .await
+        .unwrap();
+    assert_lock_free(dir.path());
+
+    let (writer, mut reader, _ledger) =
+        create_default_buffer_v2::<_, SizedRecord>(dir.path()).await;
+    drop(writer);
+    let mut replayed = Vec::new();
+    while let Some(mut record) = read_next(&mut reader).await {
+        acknowledge(record.take_finalizers()).await;
+        replayed.push(record);
+    }
+    reader.finish().await.unwrap();
+    assert_eq!(replayed, vec![SizedRecord::new(129), SizedRecord::new(130)]);
+}
+
+async fn assert_stop_handle_wakes_parked_read(advance_file: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (writer, mut reader, ledger) = create_default_buffer_v2::<_, SizedRecord>(dir.path()).await;
+    let stop_handle = reader.stop_handle();
+
+    if advance_file {
+        // Advance the reader to the next data file, which the writer has not created yet.
+        ledger.increment_acked_reader_file_id();
+        assert!(
+            !tokio::fs::try_exists(ledger.get_current_reader_data_file_path())
+                .await
+                .unwrap()
+        );
+    }
+
+    let mut pending_read = spawn(read_next(&mut reader));
+    assert_pending!(pending_read.poll());
+
+    stop_handle.stop();
+    assert!(
+        timeout(Duration::from_secs(1), pending_read)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    timeout(Duration::from_secs(1), reader.finish())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut release = spawn(stop_handle.wait_for_release());
+    assert_pending!(release.poll());
+    drop(reader);
+    assert_pending!(release.poll());
+    drop(writer);
+    assert_pending!(release.poll());
+    drop(ledger);
+
+    timeout(Duration::from_secs(1), release).await.unwrap();
+    assert_lock_free(dir.path());
+}
+
+#[tokio::test]
+async fn stop_handle_wakes_parked_read_and_waits_for_lock_release() {
+    assert_stop_handle_wakes_parked_read(false).await;
+}
+
+#[tokio::test]
+async fn stop_handle_wakes_read_waiting_for_next_data_file() {
+    assert_stop_handle_wakes_parked_read(true).await;
 }
 
 #[tokio::test]

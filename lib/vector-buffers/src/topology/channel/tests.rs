@@ -12,34 +12,20 @@ use vector_common::finalization::Finalizable as _;
 
 use crate::{
     BufferConfig, BufferType, Bufferable, MemoryBufferSize, WhenFull,
+    buffer_usage_data::BufferUsageHandle,
     test::{SizedRecord, acknowledge},
     topology::{
-        channel::{BufferReceiver, BufferSender},
+        channel::{BufferReceiver, BufferSender, limited},
         test_util::{assert_current_send_capacity, build_buffer},
     },
+    variants::disk_v2::{Buffer as DiskBuffer, DiskBufferConfigBuilder},
 };
 
 #[tokio::test]
 async fn stream_finish_waits_for_overflow_acknowledgements() {
     let dir = tempfile::tempdir().unwrap();
-    let config = BufferConfig::Chained(vec![
-        BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-            when_full: WhenFull::Overflow,
-        },
-        BufferType::DiskV2 {
-            max_size: NonZeroU64::new(268_435_488).unwrap(),
-            when_full: WhenFull::Block,
-        },
-    ]);
-    let (mut tx, rx) = config
-        .build::<SizedRecord>(
-            Some(dir.path().to_path_buf()),
-            "overflow".into(),
-            tracing::Span::none(),
-        )
-        .await
-        .unwrap();
+    let config = chained_memory_disk_config(1);
+    let (mut tx, rx) = build_sized_buffer(&config, dir.path(), "overflow").await;
     for size in [32, 64, 96] {
         tx.send(SizedRecord::new(size), None).await.unwrap();
     }
@@ -113,16 +99,7 @@ async fn stream_finish_preserves_idle_and_pending_receivers() {
 #[tokio::test]
 async fn receiver_close_holds_back_unreturned_record_from_overflow_stage() {
     let dir = tempfile::tempdir().unwrap();
-    let config = BufferConfig::Chained(vec![
-        BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-            when_full: WhenFull::Overflow,
-        },
-        BufferType::DiskV2 {
-            max_size: NonZeroU64::new(268_435_488).unwrap(),
-            when_full: WhenFull::Block,
-        },
-    ]);
+    let config = chained_memory_disk_config(1);
     let (mut tx, mut rx) = build_sized_buffer(&config, dir.path(), "overflow").await;
     // The first record fills the memory stage, so the second overflows to the disk stage.
     for size in [32, 64] {
@@ -211,6 +188,165 @@ async fn assert_close_completes_read_in_progress(write_second: bool) {
         write_second.then(|| SizedRecord::new(64))
     );
     assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn disk_stop_handle_wait_for_release_completes_immediately_for_memory_only_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = BufferConfig::Single(BufferType::Memory {
+        size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(2).unwrap()),
+        when_full: WhenFull::Block,
+    });
+    let (tx, rx) = build_sized_buffer(&config, dir.path(), "memory").await;
+    let stream = rx.into_stream();
+    let stop_handle = stream.disk_stop_handle();
+    stop_handle.stop();
+    tokio::time::timeout(Duration::from_secs(1), stop_handle.wait_for_release())
+        .await
+        .unwrap();
+    drop(stream);
+    drop(tx);
+}
+
+#[tokio::test]
+async fn disk_stop_handle_drains_memory_stage_and_preserves_unread_disk_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = chained_memory_disk_config(2);
+    let (mut tx, mut rx) = build_sized_buffer(&config, dir.path(), "chained-stop").await;
+    // First two fill the memory stage; next two overflow to disk.
+    for size in [32, 48, 64, 80] {
+        tx.send(SizedRecord::new(size), None).await.unwrap();
+    }
+    tx.flush().await.unwrap();
+
+    // Read until one disk record has been delivered, keeping its finalizer unacknowledged until
+    // `finish` runs.
+    let mut memory_received = Vec::new();
+    let disk_delivered = loop {
+        let (record, stage) = rx.next_with_stage().await.unwrap();
+        if stage == 1 {
+            break record;
+        }
+        memory_received.push(record);
+    };
+    assert_eq!(disk_delivered, SizedRecord::new(64));
+
+    let mut stream = rx.into_stream();
+    let stop_handle = stream.disk_stop_handle();
+    stop_handle.stop();
+    drop(tx);
+
+    // Every remaining memory-stage record drains to EOF; the unread disk record (80) stays on disk.
+    while let Some(record) = stream.next().await {
+        memory_received.push(record);
+    }
+    assert_eq!(
+        memory_received,
+        vec![SizedRecord::new(32), SizedRecord::new(48)]
+    );
+
+    let mut finish = spawn(stream.finish());
+    assert_pending!(finish.poll());
+    acknowledge(disk_delivered).await;
+    tokio::time::timeout(Duration::from_secs(1), finish)
+        .await
+        .unwrap()
+        .unwrap();
+
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(1), stop_handle.wait_for_release())
+        .await
+        .unwrap();
+
+    // Reopening replays only the unread disk record, without duplicating the delivered one.
+    let (tx, rx) = build_sized_buffer(&config, dir.path(), "chained-stop").await;
+    drop(tx);
+    let mut stream = rx.into_stream();
+    assert_eq!(stream.next().await, Some(SizedRecord::new(80)));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn disk_stop_handle_unblocks_full_chained_writer_so_memory_drains() {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (mem_tx, mem_rx) = limited(
+            MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
+            None,
+            None,
+        );
+        let disk_config = DiskBufferConfigBuilder::from_path(dir.path())
+            .max_buffer_size(1056)
+            .max_data_file_size(512)
+            .max_record_size(512)
+            .build()
+            .unwrap();
+        let (disk_tx, disk_rx) =
+            DiskBuffer::from_config::<_>(disk_config.clone(), BufferUsageHandle::noop())
+                .await
+                .unwrap();
+        let mut tx = BufferSender::with_overflow(
+            mem_tx.into(),
+            BufferSender::new(disk_tx.into(), WhenFull::Block),
+        );
+        let rx = BufferReceiver::with_overflow(mem_rx.into(), BufferReceiver::new(disk_rx.into()));
+        let mut stream = rx.into_stream();
+        let stop_handle = stream.disk_stop_handle();
+
+        // Fill the memory stage (1 record) and the small disk stage across two files so the next
+        // record fits in the current data file but exceeds `max_buffer_size` synchronously.
+        tx.send(SizedRecord::new(32), None).await.unwrap();
+        let disk_sizes = [300, 150];
+        for size in disk_sizes {
+            tx.send(SizedRecord::new(size), None).await.unwrap();
+        }
+        tx.flush().await.unwrap();
+
+        let mut blocked_tx = tx;
+        let mut blocked_send = spawn(async move {
+            blocked_tx.send(SizedRecord::new(100), None).await.unwrap();
+            drop(blocked_tx);
+        });
+        assert_pending!(blocked_send.poll());
+        assert!(!blocked_send.is_woken());
+
+        // Stopping the disk stage unblocks the writer so it drops its sender, letting memory reach EOF.
+        stop_handle.stop();
+        assert!(blocked_send.is_woken());
+        blocked_send.await;
+
+        assert_eq!(stream.next().await, Some(SizedRecord::new(32)));
+        assert_eq!(stream.next().await, None);
+        stream.finish().await.unwrap();
+        drop(stream);
+        stop_handle.wait_for_release().await;
+
+        // The persisted disk records replay cleanly on reopen.
+        let (disk_tx, mut disk_rx) =
+            DiskBuffer::from_config::<_>(disk_config, BufferUsageHandle::noop())
+                .await
+                .unwrap();
+        drop(disk_tx);
+        for size in disk_sizes {
+            assert_eq!(disk_rx.next().await.unwrap(), Some(SizedRecord::new(size)));
+        }
+        assert_eq!(disk_rx.next().await.unwrap(), None);
+    })
+    .await
+    .unwrap();
+}
+
+fn chained_memory_disk_config(max_events: usize) -> BufferConfig {
+    BufferConfig::Chained(vec![
+        BufferType::Memory {
+            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(max_events).unwrap()),
+            when_full: WhenFull::Overflow,
+        },
+        BufferType::DiskV2 {
+            max_size: NonZeroU64::new(268_435_488).unwrap(),
+            when_full: WhenFull::Block,
+        },
+    ])
 }
 
 async fn build_sized_buffer(
