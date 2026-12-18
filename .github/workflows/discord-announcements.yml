@@ -1,8 +1,11 @@
-name: Announce Discussions on Discord
+name: Post Announcements to Discord
 
 on:
   discussion:
     types: [created]
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -39,3 +42,33 @@ jobs:
             --data-binary "@$RUNNER_TEMP/discord-announcement.json" \
             --output /dev/null \
             "${DISCORD_WEBHOOK_URL}?wait=true"
+
+  announce-blog:
+    if: >-
+      github.repository == 'vectordotdev/vector' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # Store announced URLs on the dedicated state branch.
+    concurrency:
+      group: discord-blog-announcements
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure xmllint is available
+        run: |
+          if ! command -v xmllint > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y libxml2-utils
+          fi
+
+      - name: Announce newly published blog posts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+        run: node .github/scripts/discord-blog-announcements.js
