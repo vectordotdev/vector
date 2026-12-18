@@ -96,6 +96,15 @@ pub struct FileSinkConfig {
     #[configurable(metadata(docs::human_name = "Idle Timeout"))]
     pub idle_timeout: Duration,
 
+    /// Synchronize file data and metadata to storage when closing an idle file.
+    ///
+    /// If disabled, Vector still flushes the file and finalizes any compression
+    /// frame, but relies on filesystem writeback. Recent events can be lost
+    /// after a system crash or power loss. Shutdown and truncation closes
+    /// still synchronize open files.
+    #[serde(default = "crate::serde::default_true")]
+    pub sync_on_idle_close: bool,
+
     #[serde(flatten)]
     pub encoding: EncodingConfigWithFraming,
 
@@ -140,6 +149,7 @@ impl GenerateConfig for FileSinkConfig {
         serde_json::to_value(Self {
             path: UnconfinedTemplate::try_from("/tmp/vector-%Y-%m-%d.log").unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: crate::serde::default_true(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::default(),
             acknowledgements: AcknowledgementsConfig::default(),
@@ -230,11 +240,13 @@ impl OutFile {
         self.created_at
     }
 
-    /// Shutdowns by flushing data, writing headers, and syncing all of that
-    /// data and metadata to the filesystem.
-    async fn close(&mut self) -> Result<(), std::io::Error> {
+    /// Finalizes buffered output and optionally synchronizes data and metadata.
+    async fn close(&mut self, sync: bool) -> Result<(), std::io::Error> {
         self.shutdown().await?;
-        self.sync_all().await
+        if sync {
+            self.sync_all().await?;
+        }
+        Ok(())
     }
 }
 
@@ -310,6 +322,7 @@ pub struct FileSink {
     transformer: Transformer,
     encoder: Encoder<Framer>,
     idle_timeout: Duration,
+    sync_on_idle_close: bool,
     files: ExpiringHashMap<Bytes, OutFile>,
     compression: Compression,
     events_sent: Registered<EventsSent>,
@@ -372,6 +385,7 @@ impl FileSink {
             transformer: validated.transformer.clone(),
             encoder,
             idle_timeout: config.idle_timeout,
+            sync_on_idle_close: config.sync_on_idle_close,
             files: ExpiringHashMap::default(),
             compression: config.compression,
             events_sent: register(EventsSent::from(Output(None))),
@@ -433,7 +447,7 @@ impl FileSink {
                         // Close all the open files.
                         debug!(message = "Closing all the open files.");
                         for (path, file) in self.files.iter_mut() {
-                            if let Err(error) = file.close().await {
+                            if let Err(error) = file.close(true).await {
                                 emit(FileIoError {
                                     error,
                                     code: "failed_closing_file",
@@ -461,7 +475,7 @@ impl FileSink {
                         Some((expired_file, path)) => {
                             // We got an expired file. All we really want is to
                             // flush and close it.
-                            self.close_file(expired_file, path).await;
+                            self.close_file(expired_file, path, self.sync_on_idle_close).await;
                         }
                     }
                 }
@@ -592,14 +606,14 @@ impl FileSink {
         }
 
         if truncate && let Some((file, path)) = self.files.remove(path) {
-            self.close_file(file, path).await;
+            self.close_file(file, path, true).await;
         }
 
         truncate
     }
 
-    async fn close_file(&self, mut file: OutFile, path: Expired<Bytes>) {
-        if let Err(error) = file.close().await {
+    async fn close_file(&self, mut file: OutFile, path: Expired<Bytes>, sync: bool) {
+        if let Err(error) = file.close(sync).await {
             emit(FileIoError {
                 error,
                 code: "failed_closing_file",
@@ -822,6 +836,40 @@ mod tests {
     }
 
     #[test]
+    fn idle_close_sync_defaults_on_and_can_be_disabled() {
+        let mut config = serde_json::json!({
+            "path": "/tmp/vector-test.log",
+            "encoding": { "codec": "text" },
+        });
+        let parse = |value| serde_json::from_value::<FileSinkConfig>(value).unwrap();
+        assert!(parse(config.clone()).sync_on_idle_close);
+
+        config["sync_on_idle_close"] = false.into();
+        assert!(!parse(config).sync_on_idle_close);
+    }
+
+    #[tokio::test]
+    async fn closing_without_sync_finalizes_zstd_frame() {
+        let path = temp_file();
+        let file = File::create(&path).await.unwrap();
+        let mut output = OutFile::new(file, Compression::Zstd);
+        output.write_all(b"audit record\n").await.unwrap();
+        output.close(false).await.unwrap();
+        drop(output);
+
+        assert_eq!(lines_from_zstd_file(path), ["audit record"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn closing_without_sync_skips_unsupported_fsync() {
+        let mut output = OutFile::new(File::open("/dev/null").await.unwrap(), Compression::None);
+        output.close(false).await.unwrap();
+        let error = output.close(true).await.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
     fn validate_produces_usable_state() {
         let config = base_config("/tmp/vector-test.log");
         let _validated = config.validate().expect("validation should succeed");
@@ -840,6 +888,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.clone().try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -869,6 +918,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.clone().try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::Gzip,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -898,6 +948,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.clone().try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::Zstd,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -937,6 +988,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -1048,6 +1100,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.clone().try_into().unwrap(),
             idle_timeout: Duration::from_secs(1),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -1107,6 +1160,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.clone().try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -1140,6 +1194,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -1195,6 +1250,7 @@ mod tests {
         let config = FileSinkConfig {
             path: template.clone().try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, JsonSerializerConfig::default()).into(),
             compression: Compression::None,
             acknowledgements: AcknowledgementsConfig::default(),
@@ -1221,6 +1277,7 @@ mod tests {
         FileSinkConfig {
             path: path.try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
             acknowledgements: AcknowledgementsConfig::default(),
