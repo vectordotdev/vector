@@ -265,8 +265,8 @@ fn benchmark_remap_huge(c: &mut Criterion) {
     group.finish();
 }
 
-// The cost of checking metric edits when the program ends: one tag on a metric with many tags, and
-// the count of histograms with more and more buckets.
+// The cost of checking metric edits when the program ends: one tag on a metric with many tags, all
+// the tags of that metric, and the count of histograms with more and more buckets.
 fn benchmark_remap_metrics(c: &mut Criterion) {
     let tags = (0..100)
         .map(|index| (format!("tag_{index}"), "value".to_owned()))
@@ -279,12 +279,22 @@ fn benchmark_remap_metrics(c: &mut Criterion) {
     .with_tags(Some(tags));
     let mut with_env = tagged.clone();
     with_env.replace_tag("env".to_owned(), "prod".to_owned());
-    let mut cases = vec![(
-        "set_tag".to_owned(),
-        r#".tags.env = "prod""#,
-        tagged,
-        with_env,
-    )];
+    let mut merged = with_env.clone();
+    merged.replace_tag("region".to_owned(), "us".to_owned());
+    let mut cases = vec![
+        (
+            "set_tag".to_owned(),
+            r#".tags.env = "prod""#,
+            tagged.clone(),
+            with_env,
+        ),
+        (
+            "merge_tags".to_owned(),
+            r#".tags = merge(object(.tags) ?? {}, {"env": "prod", "region": "us"})"#,
+            tagged,
+            merged,
+        ),
+    ];
     for size in [10_u32, 30, 100, 1000] {
         let buckets: Vec<_> = (0..size)
             .map(|index| Bucket {
