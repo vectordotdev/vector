@@ -1,7 +1,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use chrono::{DateTime, Utc};
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use vector::{
     config::{DataType, TransformContext, TransformOutput},
     event::{
@@ -268,10 +271,6 @@ fn benchmark_remap_huge(c: &mut Criterion) {
 // The cost of metric edits in each mode: one tag on a metric with many tags, and all the tags of
 // that metric. Then the count of histograms with more and more buckets, which only `atomic` edits
 // can change.
-#[allow(
-    clippy::too_many_lines,
-    reason = "Keep each case next to the check that its edit applies."
-)]
 fn benchmark_remap_metrics(c: &mut Criterion) {
     const BOTH_MODES: &[(&str, MetricEditMode)] = &[
         ("legacy", MetricEditMode::Legacy),
@@ -337,47 +336,55 @@ fn benchmark_remap_metrics(c: &mut Criterion) {
     let mut group = c.benchmark_group("remap/metrics");
     for (name, source, modes, metric, expected) in cases {
         for &(mode_name, metric_edit_mode) in modes {
-            for (config, drop_on_error) in [("default", false), ("drop_on_error", true)] {
-                let (tform, _) = Remap::new_ast(
-                    &RemapConfig {
-                        source: Some(source.to_owned()),
-                        metric_edit_mode,
-                        drop_on_error,
-                        drop_on_abort: true,
-                        ..Default::default()
-                    },
-                    &TransformContext::default(),
-                )
-                .unwrap();
-                let mut state = tform.new_state();
-                let run = |state: &mut AstRunner, event: Event| {
-                    let mut outputs = TransformOutputsBuf::new_with_capacity(
-                        vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
-                        1,
-                    );
-                    tform.transform(state, event, &mut outputs);
-                    outputs.take_primary()
+            for (config_name, drop_on_error) in [("default", false), ("drop_on_error", true)] {
+                let config = RemapConfig {
+                    source: Some(source.to_owned()),
+                    metric_edit_mode,
+                    drop_on_error,
+                    drop_on_abort: true,
+                    ..Default::default()
                 };
-
-                // The edit must apply, or the benchmark measures an ignored write.
-                let output: Vec<_> = run(&mut state, Event::Metric(metric.clone()))
-                    .into_events()
-                    .collect();
-                assert_eq!(output.len(), 1, "{name}");
-                let edited = output[0].as_metric();
-                assert_eq!(edited.series(), expected.series(), "{name}");
-                assert_eq!(edited.value(), expected.value(), "{name}");
-
-                let event = Event::Metric(metric.clone());
-                group.bench_function(format!("{name}/{mode_name}/{config}"), |b| {
-                    b.iter_batched(
-                        || event.clone(),
-                        |event| run(&mut state, event),
-                        BatchSize::SmallInput,
-                    );
-                });
+                let id = format!("{name}/{mode_name}/{config_name}");
+                bench_metric_edit(&mut group, &id, &config, &metric, &expected);
             }
         }
     }
     group.finish();
+}
+
+fn bench_metric_edit(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: &str,
+    config: &RemapConfig,
+    metric: &Metric,
+    expected: &Metric,
+) {
+    let (tform, _) = Remap::new_ast(config, &TransformContext::default()).unwrap();
+    let mut state = tform.new_state();
+    let run = |state: &mut AstRunner, event: Event| {
+        let mut outputs = TransformOutputsBuf::new_with_capacity(
+            vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
+            1,
+        );
+        tform.transform(state, event, &mut outputs);
+        outputs.take_primary()
+    };
+
+    // The edit must apply, or the benchmark measures an ignored write.
+    let output: Vec<_> = run(&mut state, Event::Metric(metric.clone()))
+        .into_events()
+        .collect();
+    assert_eq!(output.len(), 1, "{id}");
+    let edited = output[0].as_metric();
+    assert_eq!(edited.series(), expected.series(), "{id}");
+    assert_eq!(edited.value(), expected.value(), "{id}");
+
+    let event = Event::Metric(metric.clone());
+    group.bench_function(id, |b| {
+        b.iter_batched(
+            || event.clone(),
+            |event| run(&mut state, event),
+            BatchSize::SmallInput,
+        );
+    });
 }

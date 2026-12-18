@@ -1413,118 +1413,121 @@ mod test {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn metric_fields() {
-        struct Case {
-            path: OwnedValuePath,
-            current: Option<Value>,
-            new: Value,
-            delete: bool,
-        }
-
         for edit_mode in [MetricEditMode::Legacy, MetricEditMode::Atomic] {
-            let metric = Metric::new(
-                "name",
-                MetricKind::Absolute,
-                MetricValue::Counter { value: 1.23 },
-            )
-            .with_tags(Some(metric_tags!("tig" => "tog")));
+            check_metric_fields(edit_mode);
+        }
+    }
 
-            let cases = vec![
-                Case {
-                    path: owned_value_path!("name"),
-                    current: Some(Value::from("name")),
-                    new: Value::from("namefoo"),
-                    delete: false,
-                },
-                Case {
-                    path: owned_value_path!("namespace"),
-                    current: None,
-                    new: "namespacefoo".into(),
-                    delete: true,
-                },
-                Case {
-                    path: owned_value_path!("timestamp"),
-                    current: None,
-                    new: Utc
-                        .with_ymd_and_hms(2020, 12, 8, 12, 0, 0)
-                        .single()
-                        .expect("invalid timestamp")
-                        .into(),
-                    delete: true,
-                },
-                Case {
-                    path: owned_value_path!("interval_ms"),
-                    current: None,
-                    new: 123_456.into(),
-                    delete: true,
-                },
-                Case {
-                    path: owned_value_path!("kind"),
-                    current: Some(Value::from("absolute")),
-                    new: "incremental".into(),
-                    delete: false,
-                },
-                Case {
-                    path: owned_value_path!("tags", "thing"),
-                    current: None,
-                    new: "footag".into(),
-                    delete: true,
-                },
-            ];
+    struct Case {
+        path: OwnedValuePath,
+        current: Option<Value>,
+        new: Value,
+        delete: bool,
+    }
 
-            let info = ProgramInfo {
-                fallible: false,
-                abortable: false,
-                target_queries: vec![
-                    OwnedTargetPath::event(owned_value_path!("name")),
-                    OwnedTargetPath::event(owned_value_path!("namespace")),
-                    OwnedTargetPath::event(owned_value_path!("timestamp")),
-                    OwnedTargetPath::event(owned_value_path!("interval_ms")),
-                    OwnedTargetPath::event(owned_value_path!("kind")),
-                ],
-                target_assignments: vec![],
-            };
-            let mut target = VrlTarget::new_with_metric_edit_mode(
-                Event::Metric(metric.clone()),
-                &info,
-                MetricTagMode::Single,
-                edit_mode,
-            );
+    fn check_metric_fields(edit_mode: MetricEditMode) {
+        let metric = Metric::new(
+            "name",
+            MetricKind::Absolute,
+            MetricValue::Counter { value: 1.23 },
+        )
+        .with_tags(Some(metric_tags!("tig" => "tog")));
 
-            for Case {
-                path,
-                current,
-                new,
-                delete,
-            } in cases
-            {
-                let path = OwnedTargetPath::event(path);
+        let cases = vec![
+            Case {
+                path: owned_value_path!("name"),
+                current: Some(Value::from("name")),
+                new: Value::from("namefoo"),
+                delete: false,
+            },
+            Case {
+                path: owned_value_path!("namespace"),
+                current: None,
+                new: "namespacefoo".into(),
+                delete: true,
+            },
+            Case {
+                path: owned_value_path!("timestamp"),
+                current: None,
+                new: Utc
+                    .with_ymd_and_hms(2020, 12, 8, 12, 0, 0)
+                    .single()
+                    .expect("invalid timestamp")
+                    .into(),
+                delete: true,
+            },
+            Case {
+                path: owned_value_path!("interval_ms"),
+                current: None,
+                new: 123_456.into(),
+                delete: true,
+            },
+            Case {
+                path: owned_value_path!("kind"),
+                current: Some(Value::from("absolute")),
+                new: "incremental".into(),
+                delete: false,
+            },
+            Case {
+                path: owned_value_path!("tags", "thing"),
+                current: None,
+                new: "footag".into(),
+                delete: true,
+            },
+        ];
 
-                assert_eq!(
-                    Ok(current),
-                    target.target_get(&path).map(Option::<&Value>::cloned)
-                );
-                assert_eq!(Ok(()), target.target_insert(&path, new.clone()));
-                assert_eq!(
-                    Ok(Some(new.clone())),
-                    target.target_get(&path).map(Option::<&Value>::cloned)
-                );
+        let info = ProgramInfo {
+            fallible: false,
+            abortable: false,
+            target_queries: vec![
+                OwnedTargetPath::event(owned_value_path!("name")),
+                OwnedTargetPath::event(owned_value_path!("namespace")),
+                OwnedTargetPath::event(owned_value_path!("timestamp")),
+                OwnedTargetPath::event(owned_value_path!("interval_ms")),
+                OwnedTargetPath::event(owned_value_path!("kind")),
+            ],
+            target_assignments: vec![],
+        };
+        let mut target = VrlTarget::new_with_metric_edit_mode(
+            Event::Metric(metric.clone()),
+            &info,
+            MetricTagMode::Single,
+            edit_mode,
+        );
 
-                if delete {
-                    assert_eq!(Ok(Some(new)), target.target_remove(&path, true));
-                    assert_eq!(
-                        Ok(None),
-                        target.target_get(&path).map(Option::<&Value>::cloned)
-                    );
-                }
-            }
+        for Case {
+            path,
+            current,
+            new,
+            delete,
+        } in cases
+        {
+            let path = OwnedTargetPath::event(path);
 
             assert_eq!(
-                into_metric(target),
-                metric.with_name("namefoo").into_incremental()
+                Ok(current),
+                target.target_get(&path).map(Option::<&Value>::cloned)
             );
+            assert_eq!(Ok(()), target.target_insert(&path, new.clone()));
+            assert_eq!(
+                Ok(Some(new.clone())),
+                target.target_get(&path).map(Option::<&Value>::cloned)
+            );
+
+            if delete {
+                assert_eq!(Ok(Some(new)), target.target_remove(&path, true));
+                assert_eq!(
+                    Ok(None),
+                    target.target_get(&path).map(Option::<&Value>::cloned)
+                );
+            }
         }
+
+        assert_eq!(
+            into_metric(target),
+            metric.with_name("namefoo").into_incremental()
+        );
     }
 
     #[test]
