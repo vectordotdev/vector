@@ -1,0 +1,16 @@
+features:
+  - ydb-integration-tests
+
+test_filter: "::ydb_topic::"
+
+env:
+  YDB_ENDPOINT: grpc://ydb:2136/local
+
+matrix:
+  # The public local-ydb image for 25.1 predates the 25.1.4.18 server release.
+  version: ["25.1.4.7", "26.2.1.16"]
+
+paths:
+  - "src/sinks/ydb_topic/**"
+  - "src/sinks/util/**"
+  - "tests/integration/ydb/**"

@@ -150,7 +150,8 @@ jobs:
             "pulsar",
             "redis",
             "splunk",
-            "webhdfs"
+            "webhdfs",
+            "ydb"
           ]
     timeout-minutes: 90
     steps:
