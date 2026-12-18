@@ -245,6 +245,10 @@ struct PrometheusExporter {
     server: Option<(Trigger, oneshot::Receiver<()>)>,
     config: PrometheusExporterConfig,
     metrics: Arc<RwLock<IndexMap<MetricRef, (Metric, MetricMetadata)>>>,
+    #[cfg(test)]
+    cutoff_captured: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    before_convert_distribution: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Accept stream that drops `_closed` after it closes its listener.
@@ -534,6 +538,10 @@ impl PrometheusExporter {
             server: None,
             config,
             metrics: Arc::new(RwLock::new(IndexMap::new())),
+            #[cfg(test)]
+            cutoff_captured: None,
+            #[cfg(test)]
+            before_convert_distribution: None,
         }
     }
 
@@ -797,11 +805,25 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
         let mut eof = false;
 
         let mut chunk = Vec::with_capacity(MAX_BATCH_EVENTS);
-        let flush_chunk = |chunk: &mut Vec<Metric>, last_flush: &mut Instant| {
+        let mut chunk_cutoff: Option<Instant> = None;
+        let flush_chunk = |chunk: &mut Vec<Metric>,
+                           chunk_cutoff: &mut Option<Instant>,
+                           last_flush: &mut Instant| {
             if chunk.is_empty() {
+                *chunk_cutoff = None;
                 return;
             }
-            let sweep_cutoff = (!flush_period.is_zero()).then(Instant::now);
+            let sweep_cutoff = if flush_period.is_zero() {
+                *chunk_cutoff = None;
+                None
+            } else {
+                let cutoff = chunk_cutoff.take().unwrap_or_else(Instant::now);
+                #[cfg(test)]
+                if let Some(notify) = &self.cutoff_captured {
+                    notify.notify_one();
+                }
+                Some(cutoff)
+            };
             let mut metrics = self.metrics.write().expect(LOCK_FAILED);
 
             // If we've exceeded our flush interval, go through all of the metrics we're
@@ -822,42 +844,54 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
             }
         };
 
-        let stage_metric =
-            |mut metric: Metric, chunk: &mut Vec<Metric>, last_flush: &mut Instant| {
-                if self.config.distributions_as_summaries
-                    && matches!(metric.value(), MetricValue::Distribution { .. })
-                    && metric_identifiers_have_no_line_breaks(
-                        &metric,
-                        self.config.default_namespace.as_deref(),
-                    )
-                {
-                    if !flush_period.is_zero() {
-                        flush_chunk(chunk, last_flush);
-                    }
-                    metric = self.convert_distribution(metric);
+        let stage_metric = |mut metric: Metric,
+                            chunk: &mut Vec<Metric>,
+                            chunk_cutoff: &mut Option<Instant>,
+                            last_flush: &mut Instant| {
+            if self.config.distributions_as_summaries
+                && matches!(metric.value(), MetricValue::Distribution { .. })
+                && metric_identifiers_have_no_line_breaks(
+                    &metric,
+                    self.config.default_namespace.as_deref(),
+                )
+            {
+                if !flush_period.is_zero() {
+                    flush_chunk(chunk, chunk_cutoff, last_flush);
+                    *chunk_cutoff = Some(Instant::now());
                 }
-                chunk.push(metric);
-                if chunk.len() >= MAX_BATCH_EVENTS {
-                    flush_chunk(chunk, last_flush);
+                #[cfg(test)]
+                if let Some(hook) = &self.before_convert_distribution {
+                    hook();
                 }
-            };
+                metric = self.convert_distribution(metric);
+            }
+            chunk.push(metric);
+            if chunk.len() >= MAX_BATCH_EVENTS {
+                flush_chunk(chunk, chunk_cutoff, last_flush);
+            }
+        };
 
         while !eof && next_batch(&mut input, &mut batch, &mut eof).await {
             for array in batch.drain(..) {
                 match array {
                     EventArray::Metrics(metric_array) => {
                         for metric in metric_array {
-                            stage_metric(metric, &mut chunk, &mut last_flush);
+                            stage_metric(metric, &mut chunk, &mut chunk_cutoff, &mut last_flush);
                         }
                     }
                     other => {
                         for event in other.into_events() {
-                            stage_metric(event.into_metric(), &mut chunk, &mut last_flush);
+                            stage_metric(
+                                event.into_metric(),
+                                &mut chunk,
+                                &mut chunk_cutoff,
+                                &mut last_flush,
+                            );
                         }
                     }
                 }
             }
-            flush_chunk(&mut chunk, &mut last_flush);
+            flush_chunk(&mut chunk, &mut chunk_cutoff, &mut last_flush);
         }
 
         // Wait for the server to close its listener before the sink finishes, because a reload
@@ -2189,7 +2223,7 @@ mod tests {
         metrics_handle: &Arc<RwLock<IndexMap<MetricRef, (Metric, MetricMetadata)>>>,
         counter_ref: &MetricRef,
         tx: &tokio::sync::mpsc::UnboundedSender<EventArray>,
-        yielded_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        cutoff_captured: &tokio::sync::Notify,
         increment: Metric,
     ) -> Instant {
         let (locked_tx, locked_rx) = oneshot::channel();
@@ -2211,14 +2245,15 @@ mod tests {
         let mut inc_array = EventArray::Metrics(vec![increment]);
         let mut inc_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut inc_array));
         tx.send(inc_array).unwrap();
-        assert_eq!(yielded_rx.recv().await, Some(()));
-        time::sleep(std::time::Duration::from_millis(20)).await;
+        // Wait until the exporter has actually sampled `sweep_cutoff` before blocking on the lock.
+        cutoff_captured.notified().await;
         assert_eq!(inc_rx.try_recv(), Err(TryRecvError::Empty));
 
         let wait_until = expires_at + std::time::Duration::from_millis(50);
         if let Some(remaining) = wait_until.checked_duration_since(Instant::now()) {
             time::sleep(remaining).await;
         }
+        assert_eq!(inc_rx.try_recv(), Err(TryRecvError::Empty));
         let release_time = Instant::now();
         release_tx.send(()).unwrap();
         scrape_thread.join().unwrap();
@@ -2229,26 +2264,25 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn flush_expiration_uses_pre_lock_cutoff_under_scrape_contention() {
-        use tokio::sync::mpsc;
+        use tokio::sync::{Notify, mpsc};
         use tokio_stream::wrappers::UnboundedReceiverStream;
 
         let (_guard, address) = next_addr();
-        let flush_period = std::time::Duration::from_millis(250);
+        let flush_period = std::time::Duration::from_millis(500);
         let config = PrometheusExporterConfig {
             address,
             tls: None,
             flush_period_secs: flush_period,
             ..Default::default()
         };
-        let sink = PrometheusExporter::new(config);
+        let cutoff_captured = Arc::new(Notify::new());
+        let mut sink = PrometheusExporter::new(config);
+        sink.cutoff_captured = Some(Arc::clone(&cutoff_captured));
         let metrics_handle = Arc::clone(&sink.metrics);
 
         let (tx, rx) = mpsc::unbounded_channel::<EventArray>();
-        let (yielded_tx, mut yielded_rx) = mpsc::unbounded_channel::<()>();
-        let input = UnboundedReceiverStream::new(rx).inspect(move |_| {
-            yielded_tx.send(()).unwrap();
-        });
-        let sink_handle = tokio::spawn(VectorSink::Stream(Box::new(sink)).run(input));
+        let sink_handle =
+            tokio::spawn(VectorSink::Stream(Box::new(sink)).run(UnboundedReceiverStream::new(rx)));
 
         let stale = Metric::new(
             "stale_metric",
@@ -2272,7 +2306,7 @@ mod tests {
         let mut init_array = EventArray::Metrics(vec![stale.clone(), make_increment(7.0)]);
         let init_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut init_array));
         tx.send(init_array).unwrap();
-        assert_eq!(yielded_rx.recv().await, Some(()));
+        cutoff_captured.notified().await;
         assert_eq!(init_rx.await, BatchStatus::Delivered);
 
         // Phase 1: An increment arrives before `flush_period` elapses, then waits behind an active
@@ -2283,7 +2317,7 @@ mod tests {
             &metrics_handle,
             &counter_ref,
             &tx,
-            &mut yielded_rx,
+            &cutoff_captured,
             make_increment(1.0),
         )
         .await;
@@ -2306,7 +2340,7 @@ mod tests {
             &metrics_handle,
             &counter_ref,
             &tx,
-            &mut yielded_rx,
+            &cutoff_captured,
             make_increment(2.0),
         )
         .await;
@@ -2318,6 +2352,91 @@ mod tests {
                 .expect("counter should survive sweep using pre-lock cutoff");
             assert_eq!(metric.value(), &MetricValue::Counter { value: 10.0 });
             assert!(metadata.expires_at >= release2 + flush_period);
+        }
+
+        drop(tx);
+        sink_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn summary_distribution_preserves_pre_conversion_cutoff_across_expiration() {
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::UnboundedReceiverStream;
+
+        let (_guard, address) = next_addr();
+        let flush_period = std::time::Duration::from_millis(250);
+        let config = PrometheusExporterConfig {
+            address,
+            tls: None,
+            distributions_as_summaries: true,
+            flush_period_secs: flush_period,
+            ..Default::default()
+        };
+        let wait_until_slot: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let hook_slot = Arc::clone(&wait_until_slot);
+        let mut sink = PrometheusExporter::new(config);
+        sink.before_convert_distribution = Some(Arc::new(move || {
+            if let Some(deadline) = hook_slot.lock().unwrap().take() {
+                if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(rem);
+                }
+            }
+        }));
+        let metrics_handle = Arc::clone(&sink.metrics);
+
+        let (tx, rx) = mpsc::unbounded_channel::<EventArray>();
+        let sink_handle =
+            tokio::spawn(VectorSink::Stream(Box::new(sink)).run(UnboundedReceiverStream::new(rx)));
+
+        let make_summary_dist = |val: f64, rate: u32| {
+            Metric::new(
+                "slow_summary",
+                MetricKind::Incremental,
+                MetricValue::Distribution {
+                    statistic: StatisticKind::Summary,
+                    samples: samples!(val => rate),
+                },
+            )
+        };
+
+        // 1. Seed the accumulated summary sketch (2 samples, sum = 20.0).
+        let mut init_array = EventArray::Metrics(vec![make_summary_dist(10.0, 2)]);
+        let init_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut init_array));
+        tx.send(init_array).unwrap();
+        assert_eq!(init_rx.await, BatchStatus::Delivered);
+
+        let expires_at = {
+            let metrics = metrics_handle.read().unwrap();
+            assert_eq!(metrics.len(), 1);
+            metrics.values().next().unwrap().1.expires_at
+        };
+
+        // 2. Simulate summary conversion crossing the series' expiration deadline on an empty
+        // chunk. Because the cutoff was captured before conversion, the existing sketch must not
+        // be swept away; the new samples (3 samples, sum = 60.0) merge into it (count=5, sum=80.0),
+        // and the deadline refreshes from post-lock time.
+        let post_expiry = expires_at + std::time::Duration::from_millis(50);
+        *wait_until_slot.lock().unwrap() = Some(post_expiry);
+
+        let mut update_array = EventArray::Metrics(vec![make_summary_dist(20.0, 3)]);
+        let update_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut update_array));
+        tx.send(update_array).unwrap();
+        assert_eq!(update_rx.await, BatchStatus::Delivered);
+
+        {
+            let metrics = metrics_handle.read().unwrap();
+            let (metric, metadata) = metrics.values().next().expect("summary should survive");
+            match metric.value() {
+                MetricValue::Sketch {
+                    sketch: crate::event::metric::MetricSketch::AgentDDSketch(sketch),
+                } => {
+                    assert_eq!(sketch.count(), 5);
+                    assert_eq!(sketch.sum(), Some(80.0));
+                }
+                other => panic!("expected Sketch, got {other:?}"),
+            }
+            assert!(metadata.expires_at >= post_expiry + flush_period);
         }
 
         drop(tx);
