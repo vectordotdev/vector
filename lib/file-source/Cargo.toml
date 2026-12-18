@@ -26,3 +26,6 @@ async-compression.workspace = true
 tokio = { workspace = true, features = ["full"] }
 quickcheck.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
