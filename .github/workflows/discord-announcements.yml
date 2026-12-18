@@ -1,4 +1,4 @@
-name: Post Announcements to Discord
+name: Post Vector Announcements
 
 on:
   discussion:
@@ -51,9 +51,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: write # Store announced URLs on the dedicated state branch.
+      contents: write # Store announced URLs on the destination's state branch.
     concurrency:
-      group: discord-blog-announcements
+      group: blog-announcements
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,14 +61,22 @@ jobs:
           persist-credentials: false
 
       - name: Ensure xmllint is available
+        id: xml
         run: |
           if ! command -v xmllint > /dev/null; then
             sudo apt-get update
             sudo apt-get install -y libxml2-utils
           fi
 
-      - name: Announce newly published blog posts
+      - name: Announce new blog posts on Discord
         env:
           GH_TOKEN: ${{ github.token }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
-        run: node .github/scripts/discord-blog-announcements.js
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+        run: node .github/scripts/blog-announcements.js discord
+
+      - name: Announce new blog posts on Slack
+        if: ${{ !cancelled() && steps.xml.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLACK_BLOG_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.SLACK_BLOG_ANNOUNCEMENTS_WEBHOOK_URL }}
+        run: node .github/scripts/blog-announcements.js slack
