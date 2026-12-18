@@ -49,12 +49,11 @@ serve: clean setup cargo-data structured-data
 .PHONY: serve-development
 serve-development:
 	hugo \
-	--buildDrafts \
 	--buildFuture \
 	--environment "development"
 	$(MAKE) highlight-vrl pagefind
 	yarn concurrently --kill-others --success first --names hugo,pagefind \
-		"hugo server --bind $(SERVER_BIND) --port $(SERVER_PORT) --buildDrafts --buildFuture --environment development" \
+		"hugo server --bind $(SERVER_BIND) --port $(SERVER_PORT) --buildFuture --environment development" \
 		"yarn pagefind:watch"
 
 # Live site
