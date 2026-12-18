@@ -192,8 +192,9 @@ components: transforms: "remap": {
 				`unnest!(.tags.region)` copies every sample into every row. If the program only needs the tags, unnest a
 				local copy instead, for example, `tag_view = {"tags": .tags}; rows = unnest!(tag_view.tags.region)`.
 
-				Counter, gauge, and sample values read as floats. The `==` operator treats `123` and `123.0` as equal, but
-				`assert_eq!` doesn't, so use float literals in assertions, for example, `assert_eq!(.gauge.value, 123.0)`.
+				Counter, gauge, and sample values read as floats, but a value that the program assigned reads as assigned
+				until the program ends. For example, after `.gauge.value = 100`, `.gauge.value` reads as `100`, and the metric
+				stores `100.0`. The `==` operator treats `100` and `100.0` as equal, but `assert_eq!` doesn't.
 				"""
 		}
 		lazy_event_mutation: {
