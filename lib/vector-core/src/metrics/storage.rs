@@ -31,7 +31,7 @@ impl<K> Storage<K> for VectorStorage {
 
 #[derive(Debug)]
 pub(super) struct Histogram {
-    buckets: Box<[(f64, AtomicU32); 26]>,
+    buckets: Box<[(f64, AtomicU32); 31]>,
     count: AtomicU64,
     sum: AtomicF64,
 }
@@ -39,7 +39,7 @@ pub(super) struct Histogram {
 impl Histogram {
     const MIN_BUCKET: f64 = 1.0 / (1 << 12) as f64; // f64::powi() is not const yet
     const MIN_BUCKET_EXP: f64 = -12.0;
-    const BUCKETS: usize = 26;
+    const BUCKETS: usize = 31;
 
     pub(crate) fn new() -> Self {
         // Box to avoid having this large array inline to the structure, blowing
@@ -47,10 +47,11 @@ impl Histogram {
         //
         // The sequence here is based on powers of two. Other sequences are more
         // suitable for different distributions but since our present use case
-        // is mostly non-negative and measures smallish latencies we cluster
-        // around but never quite get to zero with an increasingly coarse
-        // long-tail. This also lets us find the right bucket to record into using simple
-        // constant-time math operations instead of a loop-and-compare construct.
+        // is mostly non-negative and measures both small latencies and larger
+        // counts (such as events per request) we cluster around but never quite
+        // get to zero with an increasingly coarse long-tail. This also lets us
+        // find the right bucket to record into using simple constant-time math
+        // operations instead of a loop-and-compare construct.
         let buckets = Box::new([
             (2.0f64.powi(-12), AtomicU32::new(0)),
             (2.0f64.powi(-11), AtomicU32::new(0)),
@@ -77,6 +78,11 @@ impl Histogram {
             (2.0f64.powi(10), AtomicU32::new(0)),
             (2.0f64.powi(11), AtomicU32::new(0)),
             (2.0f64.powi(12), AtomicU32::new(0)),
+            (2.0f64.powi(13), AtomicU32::new(0)),
+            (2.0f64.powi(14), AtomicU32::new(0)),
+            (2.0f64.powi(15), AtomicU32::new(0)),
+            (2.0f64.powi(16), AtomicU32::new(0)),
+            (2.0f64.powi(17), AtomicU32::new(0)),
             (f64::INFINITY, AtomicU32::new(0)),
         ]);
         Self {
@@ -161,6 +167,21 @@ mod test {
             // Use relative error.
             (diff / f64::min(abs_a + abs_b, f64::MAX)) < f64::EPSILON
         }
+    }
+
+    #[test]
+    fn large_values_land_in_finite_buckets() {
+        let sut = Histogram::new();
+
+        let index = Histogram::bucket_index(5016.0);
+        assert_eq!(sut.buckets[index].0, 8192.0);
+
+        let index = Histogram::bucket_index(131_072.0);
+        assert_eq!(sut.buckets[index].0, 131_072.0);
+
+        let index = Histogram::bucket_index(131_073.0);
+        assert_eq!(index, Histogram::BUCKETS - 1);
+        assert!(sut.buckets[index].0.is_infinite());
     }
 
     #[test]
