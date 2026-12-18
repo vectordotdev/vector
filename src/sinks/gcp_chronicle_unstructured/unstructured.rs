@@ -41,16 +41,15 @@ use crate::{
             partitioner::{ChroniclePartitionKey, ChroniclePartitioner},
             sink::ChronicleSink,
         },
-        gcs_common::{
-            config::{GcsRetryLogic, healthcheck_status},
-            service::GcsResponse,
-        },
+        gcs_common::{config::healthcheck_status, service::GcsResponse},
         util::{
             BatchConfig, Compression, HttpEndpoint, RequestBuilder, SinkBatchSettings,
             TowerRequestConfig,
             encoding::{Encoder, as_tracked_write},
+            http::RetryStrategy,
             metadata::RequestMetadataBuilder,
             request_builder::{EncodeResult, RequestParts},
+            retries::RetryLogic,
             service::TowerRequestConfigDefaults,
         },
     },
@@ -384,8 +383,11 @@ impl ChronicleUnstructuredConfig {
 
         let partitioner = self.partitioner();
 
+        let retry_logic = ChronicleRetryLogic {
+            retry_unauthorized: matches!(creds, GcpAuthenticator::Credentials(_)),
+        };
         let svc = ServiceBuilder::new()
-            .settings(request, GcsRetryLogic::default())
+            .settings(request, retry_logic)
             .service(ChronicleService::new(client, base_url, creds));
 
         let request_builder = ChronicleRequestBuilder::new(self)?;
@@ -676,6 +678,30 @@ pub enum ChronicleResponseError {
     HttpError { error: HttpError },
 }
 
+#[derive(Clone)]
+struct ChronicleRetryLogic {
+    /// Only OAuth tokens are refreshed between attempts; an API key would fail again.
+    retry_unauthorized: bool,
+}
+
+impl RetryLogic for ChronicleRetryLogic {
+    type Error = ChronicleResponseError;
+    type Request = ChronicleRequest;
+    type Response = GcsResponse;
+
+    fn is_retriable_error(&self, error: &Self::Error) -> bool {
+        match error {
+            ChronicleResponseError::ServerError {
+                code: StatusCode::UNAUTHORIZED,
+            } => self.retry_unauthorized,
+            ChronicleResponseError::ServerError { code } => RetryStrategy::Default
+                .retry_action::<()>(*code)
+                .is_retryable(),
+            ChronicleResponseError::HttpError { error } => error.is_retriable(),
+        }
+    }
+}
+
 impl Service<ChronicleRequest> for ChronicleService {
     type Response = GcsResponse;
     type Error = ChronicleResponseError;
@@ -722,11 +748,95 @@ impl Service<ChronicleRequest> for ChronicleService {
 mod unit_tests {
     use std::io::Write;
 
+    use rstest::rstest;
     use tempfile::NamedTempFile;
+    use vector_lib::event::{BatchNotifier, BatchStatus, LogEvent};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     use super::*;
     use crate::test_util::{random_string, trace_init};
+
+    #[tokio::test]
+    async fn retries_transient_failures() {
+        trace_init();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with_err(|_: &wiremock::Request| {
+                io::Error::from(io::ErrorKind::ConnectionReset)
+            })
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config: ChronicleUnstructuredConfig = serde_yaml::from_str(&format!(
+            indoc! {r#"
+                endpoint: "{}"
+                customer_id: test-customer
+                log_type: "WINDOWS_DNS"
+                encoding:
+                  codec: text
+            "#},
+            server.uri()
+        ))
+        .unwrap();
+        let validated = config.validate().unwrap();
+        let tls = TlsSettings::from_options(None).unwrap();
+        let client = HttpClient::new(tls.into(), SinkContext::default().proxy()).unwrap();
+        let sink = config
+            .build_sink(
+                client,
+                validated.endpoint.clone(),
+                GcpAuthenticator::None,
+                &validated,
+            )
+            .unwrap();
+
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let event = LogEvent::from("message").with_batch_notifier(&batch);
+        drop(batch);
+        sink.run_events(vec![Event::from(event)]).await.unwrap();
+
+        assert_eq!(receiver.await, BatchStatus::Delivered);
+    }
+
+    #[rstest]
+    #[case(StatusCode::REQUEST_TIMEOUT, true)]
+    #[case(StatusCode::TOO_MANY_REQUESTS, true)]
+    #[case(StatusCode::SERVICE_UNAVAILABLE, true)]
+    #[case(StatusCode::BAD_REQUEST, false)]
+    #[case(StatusCode::FORBIDDEN, false)]
+    #[case(StatusCode::NOT_IMPLEMENTED, false)]
+    fn retries_expected_statuses(#[case] code: StatusCode, #[case] retriable: bool) {
+        let error = ChronicleResponseError::ServerError { code };
+        let logic = ChronicleRetryLogic {
+            retry_unauthorized: false,
+        };
+        assert_eq!(logic.is_retriable_error(&error), retriable);
+    }
+
+    #[rstest]
+    fn retries_unauthorized_only_with_refreshable_credentials(
+        #[values(true, false)] retry_unauthorized: bool,
+    ) {
+        let error = ChronicleResponseError::ServerError {
+            code: StatusCode::UNAUTHORIZED,
+        };
+        let logic = ChronicleRetryLogic { retry_unauthorized };
+        assert_eq!(logic.is_retriable_error(&error), retry_unauthorized);
+    }
 
     #[tokio::test]
     async fn invalid_credentials_rejected_by_oauth_server() {
