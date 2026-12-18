@@ -1,5 +1,11 @@
 use std::{
-    fmt, future::Future, io::Error as IoError, marker::Unpin, pin::Pin, task::Poll, time::Duration,
+    fmt,
+    future::Future,
+    io::{Error as IoError, IoSlice},
+    marker::Unpin,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -7,7 +13,13 @@ use futures::{SinkExt, Stream, StreamExt, future::poll_fn, stream::FusedStream};
 use stream_cancel::Tripwire;
 use tokio::{io::AsyncWrite, time::sleep};
 use tokio_util::codec::{BytesCodec, FramedWrite};
-use vector_lib::{finalization::EventStatus, internal_event::emit, json_size::JsonSize};
+use vector_lib::{
+    finalization::EventStatus,
+    internal_event::{
+        ByteSize, InternalEventHandle, Registered, SinkNetworkBytesSent, emit, register,
+    },
+    json_size::JsonSize,
+};
 
 use super::EncodedEvent;
 use crate::{
@@ -31,6 +43,54 @@ pub enum ShutdownCheck {
     Error(IoError),
     Close(&'static str),
     Alive,
+}
+
+/// Counts completed writes rather than buffered events or acknowledgements. A partial write is
+/// still network traffic when a later write/flush fails. TLS streams expose plaintext payload
+/// sizes here; record that approximation without claiming to include TLS or TCP overhead.
+struct NetworkWriter<T> {
+    inner: T,
+    bytes_sent: Registered<SinkNetworkBytesSent>,
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for NetworkWriter<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, IoError>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = result {
+            this.bytes_sent.emit(ByteSize(written));
+        }
+        result
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<Result<usize, IoError>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(written)) = result {
+            this.bytes_sent.emit(ByteSize(written));
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 #[derive(Debug)]
@@ -62,7 +122,7 @@ pub(crate) fn is_peer_shutdown_error(error: &IoError) -> bool {
 
 /// A buffered stream writer with a transport-specific peer shutdown check.
 pub struct BytesSink<T> {
-    inner: FramedWrite<T, BytesCodec>,
+    inner: FramedWrite<NetworkWriter<T>, BytesCodec>,
     shutdown_check: Box<dyn Fn(&mut T) -> ShutdownCheck + Send>,
     socket_mode: SocketMode,
     /// Whether any event has been flushed on this connection.
@@ -81,14 +141,21 @@ where
         socket_mode: SocketMode,
     ) -> Self {
         Self {
-            inner: FramedWrite::new(inner, BytesCodec::new()),
+            inner: FramedWrite::new(
+                NetworkWriter {
+                    inner,
+                    bytes_sent: register(SinkNetworkBytesSent {
+                        protocol: socket_mode.as_str().into(),
+                    }),
+                },
+                BytesCodec::new(),
+            ),
             shutdown_check: Box::new(shutdown_check),
             socket_mode,
             flushed: false,
             peer_write_closed: false,
         }
     }
-
     /// Checks whether the peer has closed the connection.
     ///
     /// End-of-stream on the read side is ambiguous: the peer either closed the connection or
@@ -99,7 +166,7 @@ where
     /// example idle) connection, so the caller reconnects instead of writing into a socket that
     /// would only answer with a reset.
     fn check_peer(&mut self) -> Result<(), IoError> {
-        match (self.shutdown_check)(self.inner.get_mut()) {
+        match (self.shutdown_check)(&mut self.inner.get_mut().inner) {
             ShutdownCheck::Error(error) => Err(error),
             ShutdownCheck::Close(_) if self.peer_write_closed => Ok(()),
             ShutdownCheck::Close(_) if !self.flushed => {
@@ -611,6 +678,9 @@ mod tests {
         assert!((counter_value("component_sent_events_total") - 2.0).abs() < f64::EPSILON);
         assert!((counter_value("component_sent_event_bytes_total") - 22.0).abs() < f64::EPSILON);
         assert!((counter_value("component_sent_bytes_total") - 14.0).abs() < f64::EPSILON);
+        // The failed connection accepted one byte before reset; the retry accepted all 14.
+        // Network accounting includes both attempts, while legacy accounting counts delivery once.
+        assert!((counter_value("component_sent_network_bytes_total") - 15.0).abs() < f64::EPSILON);
     }
 
     #[tokio::test(start_paused = true)]
@@ -831,5 +901,126 @@ mod tests {
         let mut pending = PendingBatch::new();
         pending.push(encoded(4));
         assert_eq!(pending.frames(MAX_PENDING_ITEMS).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod network_writer_tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+    use crate::test_util::{metrics::counter_value_with_tags, trace_init};
+
+    struct FailingWriter {
+        wrote: bool,
+        used_vectored: bool,
+    }
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _bufs: &[IoSlice<'_>],
+        ) -> Poll<Result<usize, IoError>> {
+            let this = self.get_mut();
+            this.used_vectored = true;
+            Pin::new(this).poll_write(cx, &[])
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<Result<usize, IoError>> {
+            let this = self.get_mut();
+            if this.wrote {
+                Poll::Ready(Err(IoError::other("connection reset")))
+            } else {
+                this.wrote = true;
+                Poll::Ready(Ok(3))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
+            Poll::Ready(Err(IoError::other("flush failed")))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), IoError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn network_writer_counts_partial_vectored_write_even_when_delivery_fails() {
+        trace_init();
+        let protocol = "network_vectored_writer_failure";
+        let mut writer = NetworkWriter {
+            inner: FailingWriter {
+                wrote: false,
+                used_vectored: false,
+            },
+            bytes_sent: register(SinkNetworkBytesSent {
+                protocol: protocol.into(),
+            }),
+        };
+        assert!(writer.is_write_vectored());
+        // Three accepted bytes span both buffers, not just the first IoSlice.
+        let buffers = [IoSlice::new(b"ab"), IoSlice::new(b"cdef")];
+        assert_eq!(writer.write_vectored(&buffers).await.unwrap(), 3);
+        assert!(writer.inner.used_vectored, "must forward vectored writes");
+        assert!(
+            writer
+                .write_vectored(&[IoSlice::new(b"def")])
+                .await
+                .is_err()
+        );
+        assert!(writer.flush().await.is_err());
+        assert_eq!(
+            counter_value_with_tags(
+                "component_sent_network_bytes_total",
+                &[("protocol", protocol)],
+            )
+            .to_bits(),
+            3.0_f64.to_bits(),
+        );
+        assert_eq!(
+            counter_value_with_tags("component_sent_bytes_total", &[("protocol", protocol)])
+                .to_bits(),
+            0.0_f64.to_bits(),
+        );
+    }
+
+    #[tokio::test]
+    async fn network_writer_counts_partial_write_even_when_delivery_fails() {
+        trace_init();
+        let protocol = "network_writer_failure";
+        let counter = || {
+            counter_value_with_tags(
+                "component_sent_network_bytes_total",
+                &[("protocol", protocol)],
+            )
+        };
+        let before = counter();
+        let mut writer = NetworkWriter {
+            inner: FailingWriter {
+                wrote: false,
+                used_vectored: false,
+            },
+            bytes_sent: register(SinkNetworkBytesSent {
+                protocol: protocol.into(),
+            }),
+        };
+        assert!(writer.write_all(b"some data").await.is_err());
+        assert!(writer.flush().await.is_err());
+        assert_eq!((counter() - before).to_bits(), 3.0_f64.to_bits());
+        assert_eq!(
+            counter_value_with_tags("component_sent_bytes_total", &[("protocol", protocol)])
+                .to_bits(),
+            0.0_f64.to_bits(),
+        );
     }
 }
