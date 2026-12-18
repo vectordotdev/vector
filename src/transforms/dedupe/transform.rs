@@ -68,7 +68,9 @@ pub(crate) enum CacheEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FieldId([u64; 2]);
 
-const LRU_ENTRY_OVERHEAD_BYTES: usize = 4 * size_of::<usize>();
+/// `LruCache` overhead per entry: its node's `prev` and `next` pointers (2), and its map's
+/// key and node pointers (2).
+const LRU_ENTRY_OVERHEAD_BYTES: usize = (2 + 2) * size_of::<usize>();
 
 fn name_entry_bytes(field_name: &KeyString) -> usize {
     field_name.size_of() + size_of::<Option<FieldId>>() + LRU_ENTRY_OVERHEAD_BYTES

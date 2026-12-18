@@ -61,6 +61,22 @@ fn dedupe(c: &mut Criterion) {
             })
             .collect(),
     );
+    let unique_names_stream = FixedLogStream::new_from_vec(
+        (0..128)
+            .map(|i| {
+                let mut fields: ObjectMap = (0..50)
+                    .map(|field| {
+                        (
+                            format!("field{i}_{field}").into(),
+                            format!("value{field}").into(),
+                        )
+                    })
+                    .collect();
+                fields.insert("message".into(), format!("event{}", i % 2).into());
+                Event::Log(LogEvent::from(fields))
+            })
+            .collect(),
+    );
     for param in &[
         // Measurement where field "message" is ignored. This field is
         // automatically added by the LogEvent construction mechanism.
@@ -145,6 +161,15 @@ fn dedupe(c: &mut Criterion) {
         Param {
             slug: "field_ignore_message_wide",
             input: wide_stream,
+            dedupe_config: DedupeConfig {
+                fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
+                cache: cache.clone(),
+                time_settings: None,
+            },
+        },
+        Param {
+            slug: "field_ignore_unique_names",
+            input: unique_names_stream,
             dedupe_config: DedupeConfig {
                 fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
                 cache,
