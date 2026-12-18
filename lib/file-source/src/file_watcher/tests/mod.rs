@@ -9,7 +9,9 @@ use bytes::{Bytes, BytesMut};
 use quickcheck::{Arbitrary, Gen};
 use tokio::{io::AsyncReadExt as _, time::Instant};
 
-use super::{EOF_READ_BACKOFF_MAX, EOF_READ_BACKOFF_MIN, FileReader, FileWatcher, is_gzipped};
+use super::{
+    Compression, EOF_READ_BACKOFF_MAX, EOF_READ_BACKOFF_MIN, FileReader, FileWatcher, is_compressed,
+};
 
 // Welcome.
 //
@@ -361,7 +363,7 @@ async fn updating_path_resets_eof_backoff() {
 }
 
 #[tokio::test]
-async fn is_gzipped_handles_one_byte_short_reads() {
+async fn is_compressed_detects_gzip_with_one_byte_reads() {
     use std::{
         io::{self, Cursor, SeekFrom},
         pin::Pin,
@@ -406,16 +408,19 @@ async fn is_gzipped_handles_one_byte_short_reads() {
         .unwrap();
 
     let mut reader = BufReader::new(OneByteReader(Cursor::new(gz.clone())));
-    assert!(is_gzipped(&mut reader).await.unwrap());
-    // Verify reader was rewound to offset 0 so no header bytes were consumed.
+    assert!(matches!(
+        is_compressed(&mut reader).await.unwrap(),
+        Some(Compression::Gzip)
+    ));
+    // Verify the probe leaves all bytes available to read.
     let mut after = Vec::new();
     reader.read_to_end(&mut after).await.unwrap();
     assert_eq!(after, gz);
 
-    // 0-byte, 1-byte (0x1f), and plain-text files return false without erroring.
+    // 0-byte, 1-byte (0x1f), and plain-text files return no compression without erroring.
     for data in [vec![], vec![0x1f], b"plain\n".to_vec()] {
         let mut r = BufReader::new(OneByteReader(Cursor::new(data.clone())));
-        assert!(!is_gzipped(&mut r).await.unwrap());
+        assert!(is_compressed(&mut r).await.unwrap().is_none());
         let mut rest = Vec::new();
         r.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, data);
