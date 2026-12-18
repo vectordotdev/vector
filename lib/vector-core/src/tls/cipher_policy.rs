@@ -352,6 +352,10 @@ impl StoredCipherPolicy {
 ///
 /// Call once, before building any TLS context. Contexts built earlier keep their ciphers.
 ///
+/// Successful registration validates the configured cipher allowlist. Whether a handshake
+/// succeeds also depends on the enabled protocol versions, certificates, and OpenSSL
+/// security settings.
+///
 /// # Errors
 ///
 /// Returns an error if OpenSSL rejects the cipher list or the ciphersuites, for example because
