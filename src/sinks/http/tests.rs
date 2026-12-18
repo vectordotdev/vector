@@ -33,6 +33,8 @@ use super::{
     batch::HttpBatchSizer,
     config::{HttpSinkConfig, validate_headers, validate_payload_wrapper},
     encoder::HttpEncoder,
+    request_builder::HttpRequestBuilder,
+    sink::PartitionKey,
 };
 use crate::{
     assert_downcast_matches,
@@ -102,6 +104,46 @@ fn http_encode_event_text() {
 
     assert_eq!(output_buffer, Vec::from("hello world\n"));
     assert_eq!(output_buffer.len(), encoded_size);
+}
+
+#[test]
+fn http_request_metadata_distinguishes_encoded_and_wire_sizes() {
+    let message = "repeated log 中文".repeat(100);
+    let cfg = default_cfg((None::<FramingConfig>, TextSerializerConfig::default()).into());
+    let encoder = HttpEncoder::new(
+        cfg.build_encoder().unwrap(),
+        cfg.encoding.transformer(),
+        String::new(),
+        String::new(),
+    );
+    let expected = format!("{message}\n");
+
+    for compression in [Compression::None, Compression::gzip_default()] {
+        let builder = HttpRequestBuilder {
+            encoder: encoder.clone(),
+            compression,
+        };
+        let partition = PartitionKey {
+            uri: "http://localhost/".into(),
+            headers: Default::default(),
+        };
+        let (_, metadata_builder, events) =
+            builder.split_input((partition, vec![Event::Log(LogEvent::from(message.clone()))]));
+        let encoded = builder.encode_events(events).unwrap();
+        let metadata = metadata_builder.build(&encoded);
+        assert_eq!(metadata.request_encoded_size(), expected.len());
+        assert_eq!(metadata.request_wire_size(), encoded.payload.len());
+
+        if compression == Compression::None {
+            assert_eq!(encoded.payload.as_ref(), expected.as_bytes());
+        } else {
+            let decoded = CappedDecoder::gzip(encoded.payload.as_ref())
+                .decompress()
+                .unwrap();
+            assert_eq!(&decoded[..], expected.as_bytes());
+            assert!(encoded.payload.len() < decoded.len());
+        }
+    }
 }
 
 #[test]

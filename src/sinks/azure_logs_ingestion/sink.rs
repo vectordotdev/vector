@@ -195,7 +195,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gzip_request_metadata_uses_wire_size() {
+    fn gzip_request_metadata_distinguishes_encoded_and_wire_sizes() {
         let builder = AzureLogsIngestionRequestBuilder {
             encoding: JsonEncoding::new(Transformer::default(), "TimeGenerated".into()),
             compression: Compression::gzip_default(),
@@ -207,11 +207,12 @@ mod tests {
         let encoded = builder.encode_events(events).unwrap();
         let metadata = metadata_builder.build(&encoded);
         let request = builder.build_request(finalizers, metadata, encoded);
-        assert_eq!(request.metadata.request_encoded_size(), request.body.len());
+        assert_eq!(request.metadata.request_wire_size(), request.body.len());
         let decoded = vector_common::decompression::CappedDecoder::gzip(request.body.as_ref())
             .decompress()
             .unwrap();
         assert!(decoded.len() > request.body.len());
+        assert_eq!(request.metadata.request_encoded_size(), decoded.len());
         let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
         assert_eq!(json.as_array().unwrap().len(), 1);
         assert_eq!(json[0]["message"], "repeated log ".repeat(100));
