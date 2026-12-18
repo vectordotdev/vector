@@ -203,6 +203,7 @@ futures-util = { version = "0.3.29", default-features = false }
 glob = { version = "0.3.3", default-features = false }
 hickory-proto = { version = "0.26.1", default-features = false, features = ["dnssec-ring"] }
 http = { version = "1.0", default-features = false, features = ["std"] }
+hyperlocal = { version = "0.9.1", default-features = false, features = ["client"] }
 indexmap = { version = "2.11.0", default-features = false, features = ["serde", "std"] }
 indoc = { version = "2.0.7" }
 inventory = { version = "0.3" }
@@ -833,7 +834,7 @@ sources-opentelemetry = [
 ]
 sources-postgresql_metrics = ["dep:postgres-openssl", "dep:tokio-postgres"]
 sources-prometheus = ["sources-prometheus_scrape", "sources-prometheus_remote_write", "sources-prometheus_pushgateway"]
-sources-prometheus_scrape = ["sinks-prometheus", "sources-utils-http-client", "vector-lib/prometheus"]
+sources-prometheus_scrape = ["sinks-prometheus", "sources-utils-http-client", "vector-lib/prometheus", "dep:hex"]
 sources-prometheus_remote_write = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-prometheus_pushgateway = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-pulsar = ["dep:pulsar"]
