@@ -1,27 +1,71 @@
 {{- $dataset := .Get "data" | default "" -}}
 {{- $contributors := index (site.Data.contributor_clouds | default dict) $dataset -}}
+{{- $avatars := eq (.Get "layout" | default "") "avatars" -}}
+{{- $sheet := false -}}
+{{- $sheetRows := 0 -}}
+{{- $sheetColumns := 0 -}}
+{{- $tiles := dict -}}
 {{- if not $contributors -}}
   {{- errorf "contributor-cloud at %s needs a nonempty dataset named %q in data/contributor_clouds" .Position $dataset -}}
 {{- end -}}
-<figure{{ with .Get "id" }} id="{{ . }}"{{ end }} class="contributor-cloud">
+{{- if $avatars -}}
+  {{- $contributors = sort $contributors "pr_count" "desc" -}}
+  {{- with index (site.Data.contributor_portrait_sheets | default dict) $dataset -}}
+    {{- $sheet = resources.Get (printf "img/contributor-clouds/%s.webp" $dataset) | fingerprint "sha256" -}}
+    {{- $sheetRows = len . -}}
+    {{- $sheetColumns = len (index . 0) -}}
+    {{- range $row, $logins := . -}}
+      {{- range $column, $login := $logins -}}
+        {{- $tiles = merge $tiles (dict $login (dict "x" (mul $column -100) "y" (mul $row -100))) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+<figure{{ with .Get "id" }} id="{{ . }}"{{ end }} class="contributor-cloud{{ if $avatars }} contributor-cloud-avatars{{ end }}">
   {{- with .Get "caption" }}
   <figcaption>{{ . }}</figcaption>
   {{- end }}
-  <ul role="list">
+  <ul role="list"{{ if $sheet }} style="--portrait-sheet-width: {{ mul $sheetColumns 100 }}%; --portrait-sheet-height: {{ mul $sheetRows 100 }}%;"{{ end }}>
     {{- range $contributors }}
       {{- $count := int .pr_count -}}
       {{- if or (not .login) (lt $count 1) -}}
         {{- errorf "contributor-cloud at %s requires a login and a positive pr_count for each contributor" $.Position -}}
       {{- end -}}
       {{- $size := "" -}}
-      {{- if ge $count 15 -}}
-        {{- $size = "largest" -}}
+      {{- if and $avatars (ge $count 50) -}}
+        {{- $size = "xx-large" -}}
+      {{- else if ge $count 15 -}}
+        {{- $size = "x-large" -}}
       {{- else if ge $count 5 -}}
         {{- $size = "large" -}}
       {{- else if ge $count 2 -}}
         {{- $size = "medium" -}}
       {{- end }}
-    <li{{ with $size }} data-size="{{ . }}"{{ end }}><a href="https://github.com/{{ .login }}">@{{ .login }}</a></li>
+    <li{{ with $size }} data-size="{{ . }}"{{ end }}>
+      {{- if $avatars }}
+        {{- $countLabel := printf "%d %s" $count (cond (eq $count 1) "pull request" "pull requests") -}}
+      <a href="https://github.com/{{ .login }}" title="@{{ .login }} · {{ $countLabel }}" aria-label="@{{ .login }} on GitHub, {{ $countLabel }} opened"
+         class="rounded-full bg-gray-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-dark dark:bg-gray-700 dark:focus-visible:outline-primary">
+        <span aria-hidden="true" class="contributor-portrait-initial absolute inset-0 place-items-center text-xs font-semibold text-gray-700 dark:text-gray-100">{{ upper (substr .login 0 1) }}</span>
+        {{- with index $tiles .login }}
+        <span class="contributor-portrait-crop">
+          <img src="{{ $sheet.RelPermalink }}" alt="" width="{{ $sheet.Width }}" height="{{ $sheet.Height }}" loading="lazy" decoding="async"
+               style="--portrait-sheet-x: {{ .x }}%; --portrait-sheet-y: {{ .y }}%;" />
+        </span>
+        {{- else }}
+          {{- $imageSize := cond (ge $count 5) 96 64 }}
+        <img src="https://github.com/{{ .login }}.png?size={{ $imageSize }}" alt="" width="48" height="48"
+             loading="lazy" decoding="async" class="object-cover" />
+        {{- end }}
+      </a>
+      {{- else }}
+      <a href="https://github.com/{{ .login }}">@{{ .login }}</a>
+      {{- end }}
+    </li>
     {{- end }}
   </ul>
 </figure>
+{{- if $avatars }}
+  {{- $script := resources.Get "js/contributor-avatar-cloud.js" | js.Build (dict "minify" true "target" "es2020") | fingerprint "sha256" }}
+<script type="module" src="{{ $script.RelPermalink }}" integrity="{{ $script.Data.Integrity }}"></script>
+{{- end }}
