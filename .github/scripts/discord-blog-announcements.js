@@ -1,6 +1,8 @@
 const { execFileSync } = require("node:child_process");
 
 const feedUrl = "https://vector.dev/blog/index.xml";
+const stateRef = "refs/heads/discord-blog-announcement-state";
+const stateFile = "discord-blog-announced.json";
 const repository = process.env.GITHUB_REPOSITORY;
 
 function githubApi(args, input) {
@@ -21,7 +23,7 @@ function graphql(query, variables) {
   return result.data;
 }
 
-function loadState(stateRef, stateFile) {
+function loadState() {
   const [owner, name] = repository.split("/");
   const data = graphql(
     `
@@ -49,7 +51,7 @@ function loadState(stateRef, stateFile) {
   return data.repository.ref?.target;
 }
 
-function saveState(stateRef, stateFile, head, announced, headline) {
+function saveState(head, announced, headline) {
   const state = JSON.stringify([...announced].sort(), null, 2) + "\n";
   // GitHub signs commits made with createCommitOnBranch.
   const data = graphql(
@@ -108,7 +110,7 @@ async function readFeed() {
   return { xml, posts };
 }
 
-function readPost(xml, { item, url }) {
+async function announce(webhook, xml, { item, url }) {
   const title = xpath(xml, `string(${item}/title)`);
   if (!title) {
     throw new Error(`The RSS entry for ${url} has no title.`);
@@ -120,30 +122,20 @@ function readPost(xml, { item, url }) {
     ["--html", "--nowarning"]
   );
   const description = Array.from(excerpt);
-  return {
-    url,
-    title: Array.from(title).slice(0, 128).join(""),
-    description: description.length > 1000 ? description.slice(0, 1000).join("") + "…" : excerpt
-  };
-}
-
-function sendWebhook(webhook, payload) {
-  return fetch(webhook, {
+  const embed = { title: Array.from(title).slice(0, 128).join(""), url };
+  if (description.length > 0) {
+    embed.description = description.length > 1000 ? description.slice(0, 1000).join("") + "…" : excerpt;
+  }
+  const response = await fetch(webhook, {
     method: "POST",
     redirect: "error",
     headers: { "Content-Type": "application/json" },
     signal: AbortSignal.timeout(30_000),
-    body: JSON.stringify(payload)
-  });
-}
-
-async function announceDiscord(webhook, { title, url, description }) {
-  webhook.searchParams.set("wait", "true");
-  const embed = description ? { title, url, description } : { title, url };
-  const response = await sendWebhook(webhook, {
-    username: "Vector Announcements",
-    allowed_mentions: { parse: [] },
-    embeds: [embed]
+    body: JSON.stringify({
+      username: "Vector Announcements",
+      allowed_mentions: { parse: [] },
+      embeds: [embed]
+    })
   });
   if (!response.ok) {
     throw new Error(`Discord returned HTTP ${response.status} for ${url}.`);
@@ -155,51 +147,14 @@ async function announceDiscord(webhook, { title, url, description }) {
   console.log(`Discord accepted ${url} (message ${id}).`);
 }
 
-function escapeSlack(text) {
-  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
-
-async function announceSlack(webhook, { title, url, description }) {
-  const link = `<${escapeSlack(url.replaceAll("|", "%7C"))}|Read on vector.dev>`;
-  const response = await sendWebhook(webhook, {
-    text: `${escapeSlack(title)}\n${link}`,
-    unfurl_links: false,
-    unfurl_media: false,
-    blocks: [
-      { type: "section", text: { type: "plain_text", text: [title, description].filter(Boolean).join("\n\n") } },
-      { type: "section", text: { type: "mrkdwn", text: link, verbatim: true } }
-    ]
-  });
-  if (!response.ok || (await response.text()).trim() !== "ok") {
-    throw new Error(`Slack did not confirm delivery for ${url} (HTTP ${response.status}).`);
-  }
-  console.log(`Slack accepted ${url}.`);
-}
-
 async function main() {
-  const destinations = {
-    discord: { name: "Discord", secret: "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL", send: announceDiscord },
-    slack: { name: "Slack", secret: "SLACK_BLOG_ANNOUNCEMENTS_WEBHOOK_URL", send: announceSlack, optional: true }
-  };
-  const destination = process.argv[2];
-  if (!Object.hasOwn(destinations, destination)) {
-    throw new Error("Expected a blog announcement destination of discord or slack.");
+  if (!process.env.DISCORD_WEBHOOK_URL) {
+    throw new Error("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL is not configured.");
   }
-  const { name, secret, send, optional } = destinations[destination];
-  const webhookUrl = process.env[secret];
-  if (!webhookUrl) {
-    const message = `${secret} is not configured.`;
-    if (optional) {
-      console.log(message);
-      return;
-    }
-    throw new Error(message);
-  }
-  const webhook = new URL(webhookUrl);
-  const stateRef = `refs/heads/${destination}-blog-announcement-state`;
-  const stateFile = `${destination}-blog-announced.json`;
+  const webhook = new URL(process.env.DISCORD_WEBHOOK_URL);
+  webhook.searchParams.set("wait", "true");
   const { xml, posts } = await readFeed();
-  const state = loadState(stateRef, stateFile);
+  const state = loadState();
 
   if (!state?.file) {
     const head = state?.oid ?? process.env.GITHUB_SHA;
@@ -207,14 +162,14 @@ async function main() {
       githubApi([`repos/${repository}/git/refs`, "--method", "POST"], { ref: stateRef, sha: head });
     }
     const baseline = new Set(posts.map(({ url }) => url));
-    saveState(stateRef, stateFile, head, baseline, `Initialize ${name} blog announcement state`);
+    saveState(head, baseline, "Initialize Discord blog announcement state");
     console.log(`Recorded ${baseline.size} existing blog posts without announcing them.`);
     return;
   }
 
   const urls = JSON.parse(state.file.object.text);
   if (!Array.isArray(urls) || urls.length === 0 || !urls.every((url) => typeof url === "string")) {
-    throw new Error(`Invalid ${name} blog announcement state.`);
+    throw new Error("Invalid Discord blog announcement state.");
   }
   const announced = new Set(urls);
   let head = state.oid;
@@ -222,9 +177,9 @@ async function main() {
     if (announced.has(post.url)) {
       continue;
     }
-    await send(webhook, readPost(xml, post));
+    await announce(webhook, xml, post);
     announced.add(post.url);
-    head = saveState(stateRef, stateFile, head, announced, `Record ${name} blog announcement`);
+    head = saveState(head, announced, "Record Discord blog announcement");
   }
 }
 
