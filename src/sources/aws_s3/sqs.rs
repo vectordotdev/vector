@@ -3,6 +3,7 @@ use std::{
     future::ready,
     num::NonZeroUsize,
     panic,
+    pin::Pin,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -30,7 +31,7 @@ use snafu::{ResultExt, Snafu};
 use tokio::{pin, select};
 use tokio_util::codec::FramedRead;
 use vector_lib::{
-    codecs::decoding::FramingError,
+    codecs::decoding::{BoxedFramingError, Deserializer as EventDeserializer, FramingError},
     config::{LegacyKey, LogNamespace, log_schema},
     configurable::configurable_component,
     event::MaybeAsLogMut,
@@ -766,61 +767,80 @@ impl IngestorProcess {
         let mut read_error = None;
         let bytes_received = self.bytes_received.clone();
         let events_received = self.events_received.clone();
-        let lines: Box<dyn Stream<Item = Bytes> + Send + Unpin> = Box::new(
-            FramedRead::new(object_reader, self.state.decoder.framer.clone())
-                .map(|res| {
-                    res.inspect(|bytes| {
-                        bytes_received.emit(ByteSize(bytes.len()));
-                    })
-                    .map_err(|err| {
-                        read_error = Some(err);
-                    })
-                    .ok()
-                })
-                .take_while(|res| ready(res.is_some()))
-                .map(|r| r.expect("validated by take_while")),
-        );
-
-        let lines: Box<dyn Stream<Item = Bytes> + Send + Unpin> = match &self.state.multiline {
-            Some(config) => Box::new(
-                LineAgg::new(
-                    lines.map(|line| ((), line, ())),
-                    line_agg::Logic::new(config.clone()),
+        let mut decode_error = None;
+        let decoder = &self.state.decoder;
+        let events: Pin<Box<dyn Stream<Item = Event> + Send>> = if let EventDeserializer::Avro(avro) =
+            &decoder.deserializer
+            && avro.is_ocf()
+        {
+            Box::pin(
+                super::ocf::stream_ocf(
+                    avro.clone(),
+                    object_reader,
+                    decoder.log_namespace,
+                    move |count| bytes_received.emit(ByteSize(count)),
                 )
-                .map(|aggregated| aggregated.line),
-            ),
-            None => lines,
-        };
+                .filter_map(|result| {
+                    ready(
+                        result
+                            .map_err(|error| {
+                                decode_error = Some(BoxedFramingError::from(error));
+                            })
+                            .ok(),
+                    )
+                }),
+            )
+        } else {
+            let lines: Box<dyn Stream<Item = Bytes> + Send + Unpin> = Box::new(
+                FramedRead::new(object_reader, self.state.decoder.framer.clone())
+                    .map(|res| {
+                        res.inspect(|bytes| {
+                            bytes_received.emit(ByteSize(bytes.len()));
+                        })
+                        .map_err(|err| {
+                            read_error = Some(err);
+                        })
+                        .ok()
+                    })
+                    .take_while(|res| ready(res.is_some()))
+                    .map(|r| r.expect("validated by take_while")),
+            );
 
-        let mut stream = lines.flat_map(|line| {
-            let events = match self.state.decoder.deserializer_parse(line) {
-                Ok((events, _events_size)) => events,
-                Err(_error) => {
-                    // Error is handled by `codecs::Decoder`, no further handling
-                    // is needed here.
-                    SmallVec::new()
-                }
+            let lines: Box<dyn Stream<Item = Bytes> + Send + Unpin> = match &self.state.multiline {
+                Some(config) => Box::new(
+                    LineAgg::new(
+                        lines.map(|line| ((), line, ())),
+                        line_agg::Logic::new(config.clone()),
+                    )
+                    .map(|aggregated| aggregated.line),
+                ),
+                None => lines,
             };
 
-            let events = events
-                .into_iter()
-                .map(|mut event: Event| {
-                    event = event.with_batch_notifier_option(&batch);
-                    if let Some(log_event) = event.maybe_as_log_mut() {
-                        handle_single_log(
-                            log_event,
-                            log_namespace,
-                            source_type,
-                            &reference,
-                            metadata.as_ref(),
-                            timestamp,
-                        );
-                    }
-                    events_received.emit(CountByteSize(1, event.estimated_json_encoded_size_of()));
-                    event
-                })
-                .collect::<Vec<Event>>();
-            futures::stream::iter(events)
+            Box::pin(lines.flat_map(|line| {
+                let events = match decoder.deserializer_parse(line) {
+                    Ok((events, _)) => events,
+                    // The decoder reports errors for non-OCF frames.
+                    Err(_) => SmallVec::new(),
+                };
+                futures::stream::iter(events)
+            }))
+        };
+
+        let mut stream = events.map(|event| {
+            let mut event = event.with_batch_notifier_option(&batch);
+            if let Some(log_event) = event.maybe_as_log_mut() {
+                handle_single_log(
+                    log_event,
+                    log_namespace,
+                    source_type,
+                    &reference,
+                    metadata.as_ref(),
+                    timestamp,
+                );
+            }
+            events_received.emit(CountByteSize(1, event.estimated_json_encoded_size_of()));
+            event
         });
 
         let send_error = match self.out.send_event_stream(&mut stream).await {
@@ -836,6 +856,7 @@ impl IngestorProcess {
         // Up above, `lines` captures `read_error`, and eventually is captured by `stream`,
         // so we explicitly drop it so that we can again utilize `read_error` below.
         drop(stream);
+        let read_error = read_error.or(decode_error);
 
         let bucket = &reference.bucket;
         let duration = download_start.elapsed();
