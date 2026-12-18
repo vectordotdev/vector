@@ -1,4 +1,5 @@
 mod config;
+mod count_aggregation;
 mod encoder;
 mod encoder_v3;
 mod normalizer;

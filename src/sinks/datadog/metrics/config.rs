@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use http::Uri;
 use tower::ServiceBuilder;
 use vector_lib::{
@@ -153,6 +155,33 @@ pub struct DatadogMetricsConfig {
     /// if you need to use the v2 endpoint.
     #[serde(default)]
     pub series_api_version: SeriesApiVersion,
+
+    /// Aggregate interval-less counters into processing-time seconds before request batching.
+    ///
+    /// Enable only on the final sink exporting to Datadog intake, after forwarding and
+    /// identity-changing processing. Leave disabled on intermediary Vector forwarding sinks.
+    ///
+    /// Disabled by default. When enabled, API COUNT timestamps represent receipt at the sink,
+    /// not source event time: late or buffered increments join the current open second. Values
+    /// with an interval (API RATE), gauges, and sketches keep their existing behavior.
+    ///
+    /// Merged COUNTs retain the first contribution's `source_type_name` and origin attribution.
+    /// This includes an absent source type. If any contribution requests no indexing, the entire
+    /// sum is no-index.
+    ///
+    /// Contributions in a bucket must have matching units; empty units count as absent.
+    /// Mismatches, including absent-versus-present units, are dropped with an error and a
+    /// dropped-event count. Their delivery finalizers are permanently rejected, which can reject
+    /// the input batch. Accepted contributions retain the first unit. Callers must preserve
+    /// compatible unit semantics across seconds.
+    ///
+    /// Pending counts use the series batch byte and event limits. Reaching a limit applies
+    /// backpressure until the second closes instead of flushing partial counts. Graceful shutdown
+    /// also waits for the open second to close, adding at most one second before the normal drain.
+    /// This in-memory aggregation does not survive a forced shutdown, and its monotonic timestamp
+    /// watermark is not persisted across restarts.
+    #[serde(default)]
+    pub aggregate_counts: bool,
 
     #[serde(default)]
     pub batch: BatchConfig<DatadogMetricsDefaultBatchSettings>,
@@ -311,6 +340,11 @@ impl DatadogMetricsConfig {
             sketches_batcher_settings,
             protocol,
             self.series_api_version,
+            self.aggregate_counts
+                .then(|| super::count_aggregation::CountAggregationConfig {
+                    default_namespace: self.default_namespace.clone().map(Arc::from),
+                    default_api_key: Some(Arc::from(dd_common.default_api_key.inner())),
+                }),
         );
 
         Ok(VectorSink::from_event_streamsink(sink))
