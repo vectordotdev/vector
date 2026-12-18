@@ -551,7 +551,6 @@ pub(super) fn metric_type_noun(field: &str) -> &'static str {
     }
 }
 
-/// Applies the changes that `check_metric_edits` returned.
 fn apply_metric_changes(metric: &mut Metric, changes: MetricChanges) {
     let MetricChanges {
         name,
@@ -638,7 +637,6 @@ fn object_from_vrl<'a>(
     }
 }
 
-/// Parses each element of an array.
 fn array_from_vrl<T>(
     value: &Value,
     parse: impl Fn(&Value) -> Result<T, MetricEditError>,
@@ -944,7 +942,6 @@ fn sample_from_vrl_value(value: &Value) -> Result<Sample, MetricEditError> {
     })
 }
 
-/// Parses the samples of a distribution.
 fn samples_from_vrl(value: &Value) -> Result<Vec<Sample>, MetricEditError> {
     let samples = array_from_vrl(value, sample_from_vrl_value)?;
     total_sample_rate(&samples).ok_or_else(|| {

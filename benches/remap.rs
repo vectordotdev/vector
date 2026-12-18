@@ -268,9 +268,7 @@ fn benchmark_remap_huge(c: &mut Criterion) {
     group.finish();
 }
 
-// The cost of metric edits in each mode: one tag on a metric with many tags, and all the tags of
-// that metric. Then the count of histograms with more and more buckets, which only `atomic` edits
-// can change.
+// Only `atomic` edits can change a histogram's count, so those cases skip `legacy`.
 fn benchmark_remap_metrics(c: &mut Criterion) {
     const BOTH_MODES: &[(&str, MetricEditMode)] = &[
         ("legacy", MetricEditMode::Legacy),

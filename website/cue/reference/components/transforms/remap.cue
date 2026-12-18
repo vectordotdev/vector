@@ -245,8 +245,9 @@ components: transforms: "remap": {
 				for example, `.type = "counter"`. The value stays at `.gauge.value` until the program ends. A metric can't be
 				changed into a sketch.
 
-				Values that you don't change keep their exact original data, including the NaN that Prometheus uses to mark
-				stale samples.
+				Fields that you don't change keep their exact original data, including the NaN that Prometheus uses to mark
+				stale samples. Changing one element of an array, such as a sample's rate, reads the whole array again, so a NaN
+				in another element becomes a plain NaN.
 
 				Counter, gauge, and sample values read as floats, but a value that the program assigned reads as assigned
 				until the program ends. For example, after `.gauge.value = 100`, `.gauge.value` reads as `100`, and the metric
