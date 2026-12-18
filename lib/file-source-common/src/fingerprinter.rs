@@ -9,7 +9,7 @@ use crc::Crc;
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{self, File},
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader},
 };
 use vector_common::compression::gzip_multiple_decoder;
 use vector_common::constants::GZIP_MAGIC;
@@ -25,22 +25,6 @@ pub struct Fingerprinter {
     strategy: FingerprintStrategy,
     max_line_length: usize,
     ignore_not_found: bool,
-    buffer: Vec<u8>,
-}
-
-trait ResizeSlice<T> {
-    /// Slice until [..`size`] and resize with default values if needed to avoid panics
-    fn resize_slice_mut(&mut self, size: usize) -> &mut [T];
-}
-
-impl ResizeSlice<u8> for Vec<u8> {
-    fn resize_slice_mut(&mut self, size: usize) -> &mut [u8] {
-        if size > self.len() {
-            self.resize_with(size, Default::default);
-        }
-
-        &mut self[..size]
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -165,13 +149,10 @@ impl Fingerprinter {
         max_line_length: usize,
         ignore_not_found: bool,
     ) -> Fingerprinter {
-        let buffer = vec![0u8; max_line_length];
-
         Fingerprinter {
             strategy,
             max_line_length,
             ignore_not_found,
-            buffer,
         }
     }
 
@@ -191,13 +172,15 @@ impl Fingerprinter {
                 ignored_header_bytes,
                 lines,
             } => {
-                let buffer = self.buffer.resize_slice_mut(self.max_line_length);
                 let mut fp = File::open(path).await?;
                 let mut reader = UncompressedReaderImpl::reader(&mut fp).await?;
 
                 skip_first_n_bytes(&mut reader, ignored_header_bytes).await?;
-                let bytes_read = fingerprinter_read_until(reader, b'\n', lines, buffer).await?;
-                let fingerprint = FINGERPRINT_CRC.checksum(&buffer[..bytes_read]);
+                // Read long lines in large chunks without keeping a `max_line_length` buffer.
+                let capacity = self.max_line_length.clamp(8 * 1024, 256 * 1024);
+                let reader = BufReader::with_capacity(capacity, reader);
+                let fingerprint =
+                    fingerprinter_checksum(reader, b'\n', lines, self.max_line_length).await?;
                 Ok(FirstLinesChecksum(fingerprint))
             }
         }
@@ -251,34 +234,36 @@ impl Fingerprinter {
     }
 }
 
-async fn fingerprinter_read_until(
-    mut r: impl AsyncRead + Unpin + Send,
+async fn fingerprinter_checksum(
+    mut r: impl AsyncBufRead + Unpin + Send,
     delim: u8,
     mut count: usize,
-    mut buf: &mut [u8],
-) -> Result<usize> {
-    let mut total_read = 0;
-    'main: while !buf.is_empty() {
-        let read = match r.read(buf).await {
-            Ok(0) => return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "EOF reached")),
-            Ok(n) => n,
+    mut max_bytes: usize,
+) -> Result<u64> {
+    let mut digest = FINGERPRINT_CRC.digest();
+    while max_bytes > 0 {
+        let buf = match r.fill_buf().await {
+            Ok([]) => return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "EOF reached")),
+            Ok(buf) => &buf[..buf.len().min(max_bytes)],
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
 
-        for (pos, &c) in buf[..read].iter().enumerate() {
+        for (pos, &c) in buf.iter().enumerate() {
             if c == delim {
                 if count <= 1 {
-                    total_read += pos + 1;
-                    break 'main;
+                    digest.update(&buf[..=pos]);
+                    return Ok(digest.finalize());
                 }
                 count -= 1;
             }
         }
-        total_read += read;
-        buf = &mut buf[read..];
+        digest.update(buf);
+        let read = buf.len();
+        r.consume(read);
+        max_bytes -= read;
     }
-    Ok(total_read)
+    Ok(digest.finalize())
 }
 
 #[cfg(test)]
@@ -695,6 +680,71 @@ mod test {
             assert!(smallest_byte_length <= magic_header_bytes.len());
             smallest_byte_length = magic_header_bytes.len();
         }
+    }
+
+    /// Fails every other read with `Interrupted`.
+    struct InterruptingReader<'a>(&'a [u8], bool);
+
+    impl tokio::io::AsyncRead for InterruptingReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.1 = !self.1;
+            if self.1 {
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::Interrupted.into()));
+            }
+            let (head, tail) = self.0.split_at(self.0.len().min(buf.remaining()));
+            buf.put_slice(head);
+            self.0 = tail;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fingerprinter_checksum() {
+        let long = format!("{}\n{}\n", "a".repeat(20_000), "b".repeat(10)).into_bytes();
+        let eof = Err(std::io::ErrorKind::UnexpectedEof);
+        // (data, lines, max_bytes, expected length of the checksummed prefix)
+        let cases: &[(&[u8], usize, usize, Result<usize, _>)] = &[
+            (b"", 1, 0, Ok(0)),
+            (b"", 1, 8, eof),
+            (b"1234567", 1, 8, eof),
+            (b"12345678\nmore", 1, 8, Ok(8)),
+            (b"a\r\nb\r\n", 1, 8, Ok(3)),
+            (b"a\nb\nc\n", 0, 8, Ok(2)),
+            (b"a\nb\nc\n", 2, 8, Ok(4)),
+            (&long, 1, 30_000, Ok(20_001)),
+            (&long, 1, 15_000, Ok(15_000)),
+            (&long, 2, 30_000, Ok(20_012)),
+        ];
+        for &(data, lines, max_bytes, expected) in cases {
+            let expected = expected.map(|len| super::FINGERPRINT_CRC.checksum(&data[..len]));
+            for capacity in [1, 7, 8192] {
+                let reader = InterruptingReader(data, false);
+                let reader = tokio::io::BufReader::with_capacity(capacity, reader);
+                let actual = super::fingerprinter_checksum(reader, b'\n', lines, max_bytes).await;
+                let msg = format!("lines={lines} max_bytes={max_bytes} capacity={capacity}");
+                assert_eq!(actual.map_err(|e| e.kind()), expected, "{msg}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fingerprinter_does_not_retain_buffer() {
+        // A buffer of `max_line_length` bytes could never be allocated here.
+        let strategy = FingerprintStrategy::FirstLinesChecksum {
+            ignored_header_bytes: 0,
+            lines: 1,
+        };
+        let mut fingerprinter = Fingerprinter::new(strategy, usize::MAX, false);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file.log");
+        fs::write(&path, b"line\n").unwrap();
+        let checksum = super::FINGERPRINT_CRC.checksum(b"line\n");
+        let expected = super::FileFingerprint::FirstLinesChecksum(checksum);
+        assert_eq!(fingerprinter.fingerprint(&path).await.unwrap(), expected);
     }
     #[derive(Clone)]
     struct NoErrors;
