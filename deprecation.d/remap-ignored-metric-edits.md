@@ -26,7 +26,8 @@ source: |
 ```
 
 Also check for edits that Vector ignores today but that will apply without an error, which can change your output.
-For example, if a metric has other tags, this assignment replaces them, leaving `env` as the only tag:
+For example, if this assignment changes the tags that VRL can see, it replaces the whole tag set, leaving `env` as
+the only tag:
 
 ```vrl
 . = merge(., {"tags": {"env": "prod"}})
