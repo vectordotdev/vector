@@ -185,9 +185,7 @@ async fn wait_for_disk_buffer_locks<'a>(
     config: &Config,
     sinks: impl Iterator<Item = &'a ComponentKey>,
 ) {
-    let dirs = sinks
-        .flat_map(|key| disk_buffer_directories(config, key))
-        .collect::<HashSet<_>>();
+    let dirs = disk_buffer_directories_of(config, sinks);
     // The waits run together, so the reload waits at most one timeout in total.
     future::join_all(dirs.into_iter().map(|dir| async move {
         if !wait_for_disk_buffer_lock_release(&dir, DISK_BUFFER_LOCK_RELEASE_TIMEOUT).await {
@@ -618,13 +616,13 @@ impl RunningTopology {
     async fn stop_draining_sinks_for_rollback(&mut self, diff: &ConfigDiff) {
         // Same-key replacements detach old sinks before trying the candidate. Stop their
         // readers before reopening their buffers on rollback.
-        let restored_dirs = diff
-            .sinks
-            .to_add
-            .iter()
-            .chain(&diff.enrichment_tables.sinks.to_add)
-            .flat_map(|key| disk_buffer_directories(&self.config, key))
-            .collect();
+        let restored_dirs = disk_buffer_directories_of(
+            &self.config,
+            diff.sinks
+                .to_add
+                .iter()
+                .chain(&diff.enrichment_tables.sinks.to_add),
+        );
         let busy = self.wait_for_draining_writers(&restored_dirs).await;
         if !busy.is_empty() {
             warn!(sinks = ?busy, "Stopping old disk buffer readers with writes pending to restore the previous config.");
@@ -1867,33 +1865,28 @@ fn sink_buffer(config: &Config, sink_key: &ComponentKey) -> Option<BufferConfig>
 
 /// Returns the disk buffer directories of the sinks that building `diff` opens or reuses.
 fn needed_disk_buffer_directories(diff: &ConfigDiff, config: &Config) -> HashSet<PathBuf> {
-    diff.sinks
-        .changed_and_added()
-        .chain(diff.enrichment_tables.sinks.changed_and_added())
+    disk_buffer_directories_of(
+        config,
+        diff.sinks
+            .changed_and_added()
+            .chain(diff.enrichment_tables.sinks.changed_and_added()),
+    )
+}
+
+fn disk_buffer_directories_of<'a>(
+    config: &Config,
+    sinks: impl Iterator<Item = &'a ComponentKey>,
+) -> HashSet<PathBuf> {
+    sinks
         .flat_map(|key| disk_buffer_directories(config, key))
         .collect()
 }
 
 fn disk_buffer_directories(config: &Config, sink_key: &ComponentKey) -> Vec<PathBuf> {
-    config
-        .sink(sink_key)
-        .map(|sink| disk_buffer_directories_for_buffer(config, sink_key, &sink.buffer))
-        .or_else(|| {
-            enrichment_table_sink_buffer(config, sink_key)
-                .map(|buffer| disk_buffer_directories_for_buffer(config, sink_key, &buffer))
-        })
-        .unwrap_or_default()
-}
-
-fn disk_buffer_directories_for_buffer(
-    config: &Config,
-    sink_key: &ComponentKey,
-    buffer: &BufferConfig,
-) -> Vec<PathBuf> {
     let global_data_dir = config.global.data_dir.clone();
-    buffer
-        .stages()
-        .iter()
+    sink_buffer(config, sink_key)
+        .into_iter()
+        .flat_map(|buffer| buffer.stages().to_vec())
         .filter_map(|stage| stage.disk_usage(global_data_dir.clone(), sink_key))
         .map(|usage| usage.data_dir().to_path_buf())
         .collect()
