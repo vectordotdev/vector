@@ -26,10 +26,23 @@ source: |
 ```
 
 Also check for edits that Vector ignores today but that will apply without an error, which can change your output.
-For example, this assignment replaces all existing tags, leaving `env` as the only tag:
+For example, if this assignment changes the tags that VRL can see, it replaces the whole tag set, leaving `env` as
+the only tag:
 
 ```vrl
 . = merge(., {"tags": {"env": "prod"}})
 ```
 
 To keep the other tags, use `.tags.env = "prod"` instead.
+
+To switch to the new behavior now, set `metric_edit_mode` to `atomic`:
+
+```yaml
+transforms:
+  my_remap:
+    type: remap
+    inputs: ["my_source"]
+    metric_edit_mode: atomic
+    source: |
+      .tags.env = "prod"
+```

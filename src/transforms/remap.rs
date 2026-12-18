@@ -96,8 +96,17 @@ pub struct RemapConfig {
     /// arrays. Writes follow the same convention -- assigning a string or null produces a
     /// single tag, assigning an array produces a multi-value tag. This preserves the
     /// underlying shape of metrics that mix single- and multi-value tags.
+    ///
+    /// With `metric_edit_mode` set to `atomic`, writes work the same way in every mode: assigning
+    /// a string or null produces a single tag, and assigning an array produces a multi-value tag.
     #[serde(default)]
     pub metric_tag_values: MetricTagValues,
+
+    /// How a program's edits to a metric apply.
+    ///
+    /// `legacy` is deprecated, and `atomic` will become the default in a future version.
+    #[serde(default)]
+    pub metric_edit_mode: MetricEditMode,
 
     /// The name of the timezone to apply to timestamp conversions that do not contain an explicit
     /// time zone.
@@ -164,6 +173,29 @@ pub struct RemapConfig {
     pub cache: Mutex<Vec<(CacheKey, std::result::Result<CacheValue, String>)>>,
 }
 
+/// How the `remap` transform applies a program's edits to a metric.
+#[configurable_component]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricEditMode {
+    /// Each edit applies right away. An edit that the metric doesn't support is ignored, and the
+    /// other edits still apply.
+    #[default]
+    Legacy,
+    /// The edits are checked when the program ends. Either all of them apply, or the program fails
+    /// and none of them do. Programs can also change every metric value except a sketch.
+    Atomic,
+}
+
+impl From<MetricEditMode> for vector_lib::event::MetricEditMode {
+    fn from(mode: MetricEditMode) -> Self {
+        match mode {
+            MetricEditMode::Legacy => Self::Legacy,
+            MetricEditMode::Atomic => Self::Atomic,
+        }
+    }
+}
+
 impl Clone for RemapConfig {
     fn clone(&self) -> Self {
         Self {
@@ -171,6 +203,7 @@ impl Clone for RemapConfig {
             file: self.file.clone(),
             files: self.files.clone(),
             metric_tag_values: self.metric_tag_values,
+            metric_edit_mode: self.metric_edit_mode,
             timezone: self.timezone,
             drop_on_error: self.drop_on_error,
             drop_on_abort: self.drop_on_abort,
@@ -435,6 +468,7 @@ where
     reroute_dropped: bool,
     runner: std::marker::PhantomData<fn() -> Runner>,
     metric_tag_values: MetricTagValues,
+    metric_edit_mode: MetricEditMode,
 }
 
 pub trait VrlRunner: Default {
@@ -508,6 +542,7 @@ where
                 reroute_dropped: config.reroute_dropped,
                 runner: std::marker::PhantomData,
                 metric_tag_values: config.metric_tag_values,
+                metric_edit_mode: config.metric_edit_mode,
             },
             warnings,
         ))
@@ -629,17 +664,24 @@ where
             .maybe_as_log()
             .map_or(LogNamespace::Legacy, LogEvent::namespace);
 
-        let mut target = VrlTarget::new(event, self.program.info(), self.metric_tag_values.into());
-        let result = self.run_vrl(runner, &mut target);
+        let mut target = VrlTarget::new_with_metric_edit_mode(
+            event,
+            self.program.info(),
+            self.metric_tag_values.into(),
+            self.metric_edit_mode.into(),
+        );
+        let result = self.run_vrl(runner, &mut target).and_then(|_| {
+            target
+                .into_events(log_namespace)
+                .map_err(|error| Terminate::Error(error.into()))
+        });
 
         match result {
-            Ok(_) => match target.into_events(log_namespace) {
-                TargetEvents::One(event) => push_default(event, output),
-                TargetEvents::Logs(events) => events.for_each(|event| push_default(event, output)),
-                TargetEvents::Traces(events) => {
-                    events.for_each(|event| push_default(event, output));
-                }
-            },
+            Ok(TargetEvents::One(event)) => push_default(event, output),
+            Ok(TargetEvents::Logs(events)) => events.for_each(|event| push_default(event, output)),
+            Ok(TargetEvents::Traces(events)) => {
+                events.for_each(|event| push_default(event, output));
+            }
             Err(Terminate::Interrupted) => {
                 emit(RemapMappingError {
                     error: ExpressionError::Interrupted.to_string(),
@@ -1494,60 +1536,70 @@ mod tests {
 
     #[test]
     fn check_remap_metric_value_write() {
-        // An integer is stored as a float. `assert_eq!` tells `100` apart from `100.0`, unlike
-        // `==`, so it fails if the next read sees the assigned integer instead of the stored value.
-        let tform = remap(RemapConfig {
-            source: Some(
-                indoc! {r"
+        // An integer is stored as a float. With `legacy` edits, the program reads back the stored
+        // float right away. With `atomic` edits, it reads back the integer that it wrote until it
+        // ends. `assert_eq!` tells `100` apart from `100.0`, unlike `==`.
+        for (metric_edit_mode, read_back) in [
+            (MetricEditMode::Legacy, "100.0"),
+            (MetricEditMode::Atomic, "100"),
+        ] {
+            let tform = remap(RemapConfig {
+                source: Some(formatdoc! {"
                     .gauge.value = 100
-                    assert_eq!(.gauge.value, 100.0)
-                "}
-                .to_string(),
-            ),
-            drop_on_error: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut state = tform.new_state();
-        let result = transform_one(&tform, &mut state, gauge(0.5)).unwrap();
-        assert_eq!(
-            result.as_metric().value(),
-            &MetricValue::Gauge { value: 100.0 }
-        );
+                    assert_eq!(.gauge.value, {read_back})
+                "}),
+                metric_edit_mode,
+                drop_on_error: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut state = tform.new_state();
+            let result = transform_one(&tform, &mut state, gauge(0.5)).unwrap();
+            assert_eq!(
+                result.as_metric().value(),
+                &MetricValue::Gauge { value: 100.0 },
+                "{metric_edit_mode:?}"
+            );
+        }
     }
 
     #[test]
     fn check_remap_metric_value_samples_write() {
-        // Use `assert_eq!` to distinguish integers from floats.
-        let tform = remap(RemapConfig {
-            source: Some(
-                indoc! {r#"
-                    .distribution.samples = [{"value": 2, "rate": 1}, {"value": 4.5, "rate": 3}]
-                    assert_eq!(.distribution.samples, [{"value": 2.0, "rate": 1}, {"value": 4.5, "rate": 3}])
-                "#}
-                .to_string(),
-            ),
-            drop_on_error: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let distribution = Event::Metric(Metric::new(
-            "observations",
-            MetricKind::Incremental,
-            MetricValue::Distribution {
-                samples: vector_lib::samples![1.0 => 1],
-                statistic: StatisticKind::Summary,
-            },
-        ));
-        let mut state = tform.new_state();
-        let result = transform_one(&tform, &mut state, distribution).unwrap();
-        assert_eq!(
-            result.as_metric().value(),
-            &MetricValue::Distribution {
-                samples: vector_lib::samples![2.0 => 1, 4.5 => 3],
-                statistic: StatisticKind::Summary,
-            }
-        );
+        // Sample values are stored as floats. With `legacy` edits, the program reads them back
+        // right away. With `atomic` edits, it reads back what it wrote until it ends.
+        for (metric_edit_mode, read_back) in [
+            (MetricEditMode::Legacy, "2.0"),
+            (MetricEditMode::Atomic, "2"),
+        ] {
+            let tform = remap(RemapConfig {
+                source: Some(formatdoc! {r#"
+                    .distribution.samples = [{{"value": 2, "rate": 1}}, {{"value": 4.5, "rate": 3}}]
+                    assert_eq!(.distribution.samples, [{{"value": {read_back}, "rate": 1}}, {{"value": 4.5, "rate": 3}}])
+                "#}),
+                metric_edit_mode,
+                drop_on_error: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let distribution = Event::Metric(Metric::new(
+                "observations",
+                MetricKind::Incremental,
+                MetricValue::Distribution {
+                    samples: vector_lib::samples![1.0 => 1],
+                    statistic: StatisticKind::Summary,
+                },
+            ));
+            let mut state = tform.new_state();
+            let result = transform_one(&tform, &mut state, distribution).unwrap();
+            assert_eq!(
+                result.as_metric().value(),
+                &MetricValue::Distribution {
+                    samples: vector_lib::samples![2.0 => 1, 4.5 => 3],
+                    statistic: StatisticKind::Summary,
+                },
+                "{metric_edit_mode:?}"
+            );
+        }
     }
 
     #[test]
@@ -1654,53 +1706,75 @@ mod tests {
 
     #[test]
     fn check_remap_metric_type() {
-        let conf = RemapConfig {
-            source: Some(
-                r#"if ends_with(string!(.name), "_count") { .type = "counter" }"#.to_string(),
-            ),
-            drop_on_error: true,
-            ..Default::default()
-        };
-        let tform = remap(conf).unwrap();
-        let mut tform_state = tform.new_state();
-
         let distribution = MetricValue::Distribution {
             samples: vector_lib::samples![1.0 => 1],
             statistic: StatisticKind::Histogram,
         };
-        let cases = [
-            (
-                "requests_count",
-                MetricValue::Gauge { value: 4.5 },
-                MetricValue::Counter { value: 4.5 },
-            ),
-            (
-                "queue_depth",
-                MetricValue::Gauge { value: 4.5 },
-                MetricValue::Gauge { value: 4.5 },
-            ),
-            // Unsupported conversions are ignored rather than failing the program, so the metric
-            // passes through unchanged instead of being dropped.
-            ("latency_count", distribution.clone(), distribution),
-        ];
+        // A distribution can't be read as a counter. With `legacy` edits, the change is ignored
+        // and the metric passes through unchanged. With `atomic` edits, the program fails, and
+        // `drop_on_error` drops the metric.
+        for (metric_edit_mode, converted_distribution) in [
+            (MetricEditMode::Legacy, Some(distribution.clone())),
+            (MetricEditMode::Atomic, None),
+        ] {
+            let conf = RemapConfig {
+                source: Some(
+                    r#"if ends_with(string!(.name), "_count") { .type = "counter" }"#.to_string(),
+                ),
+                metric_edit_mode,
+                drop_on_error: true,
+                ..Default::default()
+            };
+            let tform = remap(conf).unwrap();
+            let mut tform_state = tform.new_state();
 
-        for (name, value, expected) in cases {
-            let metric = Event::Metric(Metric::new(name, MetricKind::Absolute, value));
-            let result = transform_one(&tform, &mut tform_state, metric).unwrap();
-            let metric = result.as_metric();
-            assert_eq!(metric.value(), &expected, "{name}");
-            assert_eq!(metric.kind(), MetricKind::Absolute, "{name}");
+            let cases = [
+                (
+                    "requests_count",
+                    MetricValue::Gauge { value: 4.5 },
+                    Some(MetricValue::Counter { value: 4.5 }),
+                ),
+                (
+                    "queue_depth",
+                    MetricValue::Gauge { value: 4.5 },
+                    Some(MetricValue::Gauge { value: 4.5 }),
+                ),
+                (
+                    "latency_count",
+                    distribution.clone(),
+                    converted_distribution,
+                ),
+            ];
+
+            for (name, value, expected) in cases {
+                let metric = Event::Metric(Metric::new(name, MetricKind::Absolute, value));
+                let result =
+                    transform_one(&tform, &mut tform_state, metric).map(Event::into_metric);
+                assert_eq!(
+                    result.as_ref().map(Metric::value),
+                    expected.as_ref(),
+                    "{metric_edit_mode:?} {name}"
+                );
+                if let Some(metric) = result {
+                    assert_eq!(metric.kind(), MetricKind::Absolute, "{name}");
+                }
+            }
         }
     }
 
-    /// The metric rejects the string assigned to `.gauge.value`, so `upcase` fails although the
-    /// compiler considers the program infallible. The tag edits before it must not reach the output.
+    /// A gauge's value can't be a string, so the program fails, although the compiler considers it
+    /// infallible. With `legacy` edits, the metric rejects the string, so `upcase` fails. With
+    /// `atomic` edits, `upcase` reads the string, and the program fails when it ends. The tag and
+    /// metadata edits before it must not reach the output.
     const REJECTED_METRIC_WRITE: &str = r#"
         .tags.env = "prod"
         del(.tags.region)
+        %note = "x"
         .gauge.value = "abc"
         .tags.shout = upcase(.gauge.value)
     "#;
+
+    const METRIC_EDIT_MODES: [MetricEditMode; 2] = [MetricEditMode::Legacy, MetricEditMode::Atomic];
 
     fn gauge_with_region() -> Event {
         Event::Metric(
@@ -1715,60 +1789,79 @@ mod tests {
 
     #[test]
     fn remap_metric_rejected_write_forwards_original() {
-        let tform = remap(RemapConfig {
-            source: Some(REJECTED_METRIC_WRITE.to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-        let mut tform_state = tform.new_state();
+        for metric_edit_mode in METRIC_EDIT_MODES {
+            let tform = remap(RemapConfig {
+                source: Some(REJECTED_METRIC_WRITE.to_string()),
+                metric_edit_mode,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut tform_state = tform.new_state();
 
-        // Two events in a row: the transform keeps running after the first error.
-        for _ in 0..2 {
-            let original = gauge_with_region();
-            let result = transform_one(&tform, &mut tform_state, original.clone()).unwrap();
-            assert_eq!(result, original);
+            // Two events in a row: the transform keeps running after the first error.
+            for _ in 0..2 {
+                let original = gauge_with_region();
+                let result = transform_one(&tform, &mut tform_state, original.clone()).unwrap();
+                assert_eq!(result, original, "{metric_edit_mode:?}");
+            }
         }
     }
 
     #[test]
     fn remap_metric_rejected_write_reroutes_original() {
-        let tform = remap(RemapConfig {
-            source: Some(REJECTED_METRIC_WRITE.to_string()),
-            drop_on_error: true,
-            reroute_dropped: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut tform_state = tform.new_state();
+        for metric_edit_mode in METRIC_EDIT_MODES {
+            let tform = remap(RemapConfig {
+                source: Some(REJECTED_METRIC_WRITE.to_string()),
+                metric_edit_mode,
+                drop_on_error: true,
+                reroute_dropped: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut tform_state = tform.new_state();
 
-        let original = gauge_with_region();
-        let dropped = transform_one_fallible(&tform, &mut tform_state, original.clone())
-            .expect_err("the event should go to the dropped output");
-        // Rerouting adds `metadata.dropped.*` tags, so check the original tags one by one.
-        let tags = dropped
-            .as_metric()
-            .tags()
-            .expect("the metric should keep its tags");
-        assert_eq!(tags.get("region"), Some("us"));
-        assert!(!tags.contains_key("env"));
-        assert!(!tags.contains_key("shout"));
-        assert_eq!(dropped.as_metric().value(), original.as_metric().value());
+            let original = gauge_with_region();
+            let dropped = transform_one_fallible(&tform, &mut tform_state, original.clone())
+                .expect_err("the event should go to the dropped output");
+            // Rerouting adds `metadata.dropped.*` tags, so check the original tags one by one.
+            let tags = dropped
+                .as_metric()
+                .tags()
+                .expect("the metric should keep its tags");
+            assert_eq!(tags.get("region"), Some("us"), "{metric_edit_mode:?}");
+            assert!(!tags.contains_key("env"), "{metric_edit_mode:?}");
+            assert!(!tags.contains_key("shout"), "{metric_edit_mode:?}");
+            assert_eq!(
+                dropped.metadata().value().get(&owned_value_path!("note")),
+                None,
+                "{metric_edit_mode:?}"
+            );
+            assert_eq!(
+                dropped.as_metric().value(),
+                original.as_metric().value(),
+                "{metric_edit_mode:?}"
+            );
+        }
     }
 
     #[test]
     fn remap_metric_rejected_write_drops_event() {
-        let tform = remap(RemapConfig {
-            source: Some(REJECTED_METRIC_WRITE.to_string()),
-            drop_on_error: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut tform_state = tform.new_state();
+        for metric_edit_mode in METRIC_EDIT_MODES {
+            let tform = remap(RemapConfig {
+                source: Some(REJECTED_METRIC_WRITE.to_string()),
+                metric_edit_mode,
+                drop_on_error: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut tform_state = tform.new_state();
 
-        assert_eq!(
-            transform_one(&tform, &mut tform_state, gauge_with_region()),
-            None
-        );
+            assert_eq!(
+                transform_one(&tform, &mut tform_state, gauge_with_region()),
+                None,
+                "{metric_edit_mode:?}"
+            );
+        }
     }
 
     #[test]
@@ -2766,42 +2859,61 @@ mod tests {
             (true, false, 0, 0, 1.0, 1.0),
             (true, true, 0, 1, 0.0, 0.0),
         ];
-        for (drop_on_error, reroute_dropped, primary, dropped, errors, discarded) in cases {
-            controller.reset();
-            let transform = remap(RemapConfig {
-                source: Some("parse_json!(.message)".to_owned()),
-                drop_on_error,
-                reroute_dropped,
-                ..Default::default()
-            })
-            .unwrap();
-            let mut state = transform.new_state();
-
-            let output = collect_outputs(
-                &transform,
-                &mut state,
+        // A program that fails while it runs, and `atomic` metric edits that fail when the
+        // program ends.
+        let gauge = Event::Metric(Metric::new(
+            "queue_depth",
+            MetricKind::Absolute,
+            MetricValue::Gauge { value: 42.0 },
+        ));
+        let programs = [
+            (
+                "parse_json!(.message)",
                 Event::from(LogEvent::from("not json")),
-            );
-            let case =
-                format!("drop_on_error: {drop_on_error}, reroute_dropped: {reroute_dropped}");
-            assert_eq!(output.primary.len(), primary, "{case}");
-            assert_eq!(
-                output.named.get(DROPPED).map_or(0, OutputBuffer::len),
-                dropped,
-                "{case}"
-            );
+                MetricEditMode::Legacy,
+            ),
+            (
+                r#".tags.env = "prod"; .gauge.value = "abc""#,
+                gauge,
+                MetricEditMode::Atomic,
+            ),
+        ];
+        for (source, event, metric_edit_mode) in programs {
+            for (drop_on_error, reroute_dropped, primary, dropped, errors, discarded) in cases {
+                controller.reset();
+                let transform = remap(RemapConfig {
+                    source: Some(source.to_owned()),
+                    metric_edit_mode,
+                    drop_on_error,
+                    reroute_dropped,
+                    ..Default::default()
+                })
+                .unwrap();
+                let mut state = transform.new_state();
 
-            let metrics = controller.capture_metrics();
-            assert_eq!(
-                counter_total(&metrics, "component_errors_total"),
-                errors,
-                "{case}"
-            );
-            assert_eq!(
-                counter_total(&metrics, "component_discarded_events_total"),
-                discarded,
-                "{case}"
-            );
+                let output = collect_outputs(&transform, &mut state, event.clone());
+                let case = format!(
+                    "{source}, drop_on_error: {drop_on_error}, reroute_dropped: {reroute_dropped}"
+                );
+                assert_eq!(output.primary.len(), primary, "{case}");
+                assert_eq!(
+                    output.named.get(DROPPED).map_or(0, OutputBuffer::len),
+                    dropped,
+                    "{case}"
+                );
+
+                let metrics = controller.capture_metrics();
+                assert_eq!(
+                    counter_total(&metrics, "component_errors_total"),
+                    errors,
+                    "{case}"
+                );
+                assert_eq!(
+                    counter_total(&metrics, "component_discarded_events_total"),
+                    discarded,
+                    "{case}"
+                );
+            }
         }
     }
 }

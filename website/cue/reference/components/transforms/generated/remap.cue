@@ -63,6 +63,27 @@ generated: components: transforms: remap: configuration: {
 		required_one_of_group: "program"
 		type: array: items: type: string: {}
 	}
+	metric_edit_mode: {
+		description: """
+			How a program's edits to a metric apply.
+
+			`legacy` is deprecated, and `atomic` will become the default in a future version.
+			"""
+		required: false
+		type: string: {
+			default: "legacy"
+			enum: {
+				atomic: """
+					The edits are checked when the program ends. Either all of them apply, or the program fails
+					and none of them do. Programs can also change every metric value except a sketch.
+					"""
+				legacy: """
+					Each edit applies right away. An edit that the metric doesn't support is ignored, and the
+					other edits still apply.
+					"""
+			}
+		}
+	}
 	metric_tag_values: {
 		description: """
 			When set to `single`, metric tag values are exposed as single strings, the
@@ -76,6 +97,9 @@ generated: components: transforms: remap: configuration: {
 			arrays. Writes follow the same convention -- assigning a string or null produces a
 			single tag, assigning an array produces a multi-value tag. This preserves the
 			underlying shape of metrics that mix single- and multi-value tags.
+
+			With `metric_edit_mode` set to `atomic`, writes work the same way in every mode: assigning
+			a string or null produces a single tag, and assigning an array produces a multi-value tag.
 			"""
 		required: false
 		type: string: {
