@@ -11,11 +11,11 @@ use vrl::value::{ObjectMap, Value};
 use super::{
     METRIC_FIELDS, METRIC_VALUE_FIELDS, MetricTagMode, insert_metric_field, metric_field_name,
     metric_value_field, metric_value_subfields_to_vrl_value, metric_value_to_vrl_value,
-    tag_to_vrl_value,
+    tag_to_vrl_value, tag_value_from_vrl, total_sample_rate,
 };
 use crate::event::{
     Metric, MetricKind, MetricValue,
-    metric::{Bucket, MetricTags, Quantile, Sample, StatisticKind, TagValue, TagValueSet},
+    metric::{Bucket, MetricTags, Quantile, Sample, StatisticKind, TagValueSet},
 };
 
 /// What a program changed in the object of a metric.
@@ -727,15 +727,6 @@ fn tag_value_set_from_vrl(value: &Value) -> Result<TagValueSet, MetricEditError>
     }
 }
 
-fn tag_value_from_vrl(value: &Value) -> Option<TagValue> {
-    match value {
-        Value::Null => Some(TagValue::Bare),
-        value => value
-            .to_str_lossy()
-            .map(|value| TagValue::Value(value.into_owned())),
-    }
-}
-
 /// Returns the value field of the type that `.type` names. A type can be named as it reads, such
 /// as `aggregated histogram`, or by its value field, such as `aggregated_histogram`.
 fn metric_type_from_vrl(value: &Value) -> Result<&'static str, MetricEditError> {
@@ -956,13 +947,9 @@ fn sample_from_vrl_value(value: &Value) -> Result<Sample, MetricEditError> {
 /// Parses the samples of a distribution.
 fn samples_from_vrl(value: &Value) -> Result<Vec<Sample>, MetricEditError> {
     let samples = array_from_vrl(value, sample_from_vrl_value)?;
-    // Statistics add up the rates as a `u32`, so the total must fit too.
-    samples
-        .iter()
-        .try_fold(0_u32, |total, sample| total.checked_add(sample.rate))
-        .ok_or_else(|| {
-            MetricEditError::new("the sample rates must add up to at most 4294967295")
-        })?;
+    total_sample_rate(&samples).ok_or_else(|| {
+        MetricEditError::new("the sample rates must add up to at most 4294967295")
+    })?;
     Ok(samples)
 }
 

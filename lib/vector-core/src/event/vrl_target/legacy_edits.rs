@@ -14,7 +14,8 @@ use vrl::{compiler::ProgramInfo, value::Value};
 
 use super::{
     METRIC_VALUE_FIELDS, MetricTagMode, metric_float_to_vrl_value, metric_tags_to_vrl_value,
-    metric_value_field, metric_value_to_vrl_value, sample_to_vrl_value, tag_value_set_to_vrl_value,
+    metric_value_field, metric_value_to_vrl_value, sample_to_vrl_value, tag_value_from_vrl,
+    tag_value_set_to_vrl_value, total_sample_rate,
 };
 use crate::event::{
     Metric, MetricKind, MetricValue,
@@ -254,14 +255,7 @@ fn set_metric_tag_values(
 
         let tag_values = values
             .iter()
-            .filter_map(|value| match value {
-                Value::Bytes(bytes) => {
-                    Some(TagValue::Value(String::from_utf8_lossy(bytes).to_string()))
-                }
-                Value::String(string) => Some(TagValue::Value(string.to_string())),
-                Value::Null => Some(TagValue::Bare),
-                _ => None,
-            })
+            .filter_map(tag_value_from_vrl)
             .collect::<Vec<_>>();
 
         metric.set_multi_value_tag(name, tag_values);
@@ -331,10 +325,7 @@ fn set_metric_value(
                 .iter()
                 .map(sample_from_vrl_value)
                 .collect::<Result<Vec<_>, _>>()?;
-            // Statistics add up the rates as a `u32`, so the total must fit too.
-            new_samples
-                .iter()
-                .try_fold(0_u32, |total, sample| total.checked_add(sample.rate))
+            total_sample_rate(&new_samples)
                 .ok_or("the sample rates must add up to at most 4294967295")?;
             cached.insert(
                 path,
@@ -415,7 +406,6 @@ enum MetricPathError<'a> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Utc, offset::TimeZone};
     use lookup::{OwnedValuePath, owned_value_path};
     use similar_asserts::assert_eq;
     use vrl::objectmap;
@@ -429,138 +419,6 @@ mod tests {
         metric_tags,
         metrics::AgentDDSketch,
     };
-
-    #[test]
-    fn metric_fields() {
-        struct Case {
-            path: OwnedValuePath,
-            current: Option<Value>,
-            new: Value,
-            delete: bool,
-        }
-
-        let metric = Metric::new(
-            "name",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.23 },
-        )
-        .with_tags(Some(metric_tags!("tig" => "tog")));
-
-        let cases = vec![
-            Case {
-                path: owned_value_path!("name"),
-                current: Some(Value::from("name")),
-                new: Value::from("namefoo"),
-                delete: false,
-            },
-            Case {
-                path: owned_value_path!("namespace"),
-                current: None,
-                new: "namespacefoo".into(),
-                delete: true,
-            },
-            Case {
-                path: owned_value_path!("timestamp"),
-                current: None,
-                new: Utc
-                    .with_ymd_and_hms(2020, 12, 8, 12, 0, 0)
-                    .single()
-                    .expect("invalid timestamp")
-                    .into(),
-                delete: true,
-            },
-            Case {
-                path: owned_value_path!("interval_ms"),
-                current: None,
-                new: 123_456.into(),
-                delete: true,
-            },
-            Case {
-                path: owned_value_path!("kind"),
-                current: Some(Value::from("absolute")),
-                new: "incremental".into(),
-                delete: false,
-            },
-            Case {
-                path: owned_value_path!("tags", "thing"),
-                current: None,
-                new: "footag".into(),
-                delete: true,
-            },
-        ];
-
-        let info = ProgramInfo {
-            fallible: false,
-            abortable: false,
-            target_queries: vec![
-                OwnedTargetPath::event(owned_value_path!("name")),
-                OwnedTargetPath::event(owned_value_path!("namespace")),
-                OwnedTargetPath::event(owned_value_path!("timestamp")),
-                OwnedTargetPath::event(owned_value_path!("interval_ms")),
-                OwnedTargetPath::event(owned_value_path!("kind")),
-            ],
-            target_assignments: vec![],
-        };
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
-
-        for Case {
-            path,
-            current,
-            new,
-            delete,
-        } in cases
-        {
-            let path = OwnedTargetPath::event(path);
-
-            assert_eq!(
-                Ok(current),
-                target.target_get(&path).map(Option::<&Value>::cloned)
-            );
-            assert_eq!(Ok(()), target.target_insert(&path, new.clone()));
-            assert_eq!(
-                Ok(Some(new.clone())),
-                target.target_get(&path).map(Option::<&Value>::cloned)
-            );
-
-            if delete {
-                assert_eq!(Ok(Some(new)), target.target_remove(&path, true));
-                assert_eq!(
-                    Ok(None),
-                    target.target_get(&path).map(Option::<&Value>::cloned)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn metric_set_tags() {
-        let metric = Metric::new(
-            "name",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.23 },
-        )
-        .with_tags(Some(metric_tags!("tig" => "tog")));
-
-        let info = ProgramInfo {
-            fallible: false,
-            abortable: false,
-            target_queries: vec![],
-            target_assignments: vec![],
-        };
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single);
-        let _result = target.target_insert(
-            &OwnedTargetPath::event(owned_value_path!("tags")),
-            Value::Object(ObjectMap::from([("a".into(), "b".into())])),
-        );
-
-        match target {
-            VrlTarget::LegacyMetric { metric, .. } => {
-                assert!(metric.tags().is_some());
-                assert_eq!(metric.tags().unwrap(), &crate::metric_tags!("a" => "b"));
-            }
-            _ => panic!("must be a metric"),
-        }
-    }
 
     #[test]
     fn metric_invalid_paths() {
@@ -835,51 +693,6 @@ mod tests {
             into_metric(target).value(),
             &MetricValue::Counter { value: 1.0 }
         );
-    }
-
-    #[test]
-    fn test_metric_insert_get_multi_value_tag() {
-        let metric = Metric::new(
-            "name",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.23 },
-        );
-        let info = ProgramInfo {
-            fallible: false,
-            abortable: false,
-            target_queries: vec![],
-            target_assignments: vec![],
-        };
-
-        let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Full);
-
-        let value = Value::Array(vec!["a".into(), "".into(), Value::Null, "b".into()]);
-        target
-            .target_insert(
-                &OwnedTargetPath::event(owned_value_path!("tags", "foo")),
-                value,
-            )
-            .unwrap();
-
-        let vrl_tags_value = target
-            .target_get(&OwnedTargetPath::event(owned_value_path!("tags")))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(
-            vrl_tags_value,
-            &Value::Object(ObjectMap::from([(
-                "foo".into(),
-                Value::Array(vec!["a".into(), "".into(), Value::Null, "b".into()])
-            )]))
-        );
-
-        let VrlTarget::LegacyMetric { metric, .. } = target else {
-            unreachable!()
-        };
-
-        // get single value (should be the last one)
-        assert_eq!(metric.tag_value("foo"), Some("b".into()));
     }
 
     fn metric_target_with_queries(value: MetricValue, queries: &[OwnedTargetPath]) -> VrlTarget {
