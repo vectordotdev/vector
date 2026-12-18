@@ -99,6 +99,12 @@ pub enum ConfigurationError {
     /// Credentials provided were incomplete
     #[snafu(display("Username and password must be either both or neither provided."))]
     IncompleteCredentials,
+    /// Proxy configuration is not usable for MQTT
+    #[snafu(display("Invalid MQTT proxy configuration: {reason}"))]
+    InvalidProxy {
+        /// Why the proxy configuration was rejected
+        reason: String,
+    },
 }
 
 #[derive(Clone)]
