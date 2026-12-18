@@ -1592,6 +1592,11 @@ fn get_source_config_with_headers(
             address: grpc_addr,
             tls: Option::default(),
             keepalive: GrpcKeepaliveConfig::default(),
+            headers: vec![
+                "X-Custom-Exact".to_string(),
+                "x-glob-*".to_string(),
+                "AbsentHeader".to_string(),
+            ],
         },
         http: HttpConfig {
             address: http_addr,
@@ -1983,6 +1988,310 @@ async fn http_headers_traces_preserve_otlp_true() {
     .await;
 }
 
+fn attach_test_grpc_metadata<T>(mut request: Request<T>) -> Request<T> {
+    request
+        .metadata_mut()
+        .insert("x-custom-exact", "exact-val".parse().unwrap());
+    request
+        .metadata_mut()
+        .insert("x-glob-tenant", "acme".parse().unwrap());
+    request
+}
+
+#[tokio::test]
+async fn grpc_headers_logs_preserve_otlp_false() {
+    assert_source_compliance(&SOURCE_TAGS, async {
+        let (_guard_0, grpc_addr) = next_addr();
+        let (_guard_1, http_addr) = next_addr();
+
+        let source = get_source_config_with_headers(grpc_addr, http_addr, false);
+        let schema_definitions = source
+            .outputs(LogNamespace::Legacy)
+            .remove(0)
+            .schema_definition(true);
+
+        let (sender, logs_output, _) = new_source(EventStatus::Delivered, LOGS.to_string());
+        let server = source
+            .build(SourceContext::new_test(sender, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(grpc_addr).await;
+
+        let mut client = LogsServiceClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .unwrap();
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: None,
+                scope_logs: vec![ScopeLogs {
+                    scope: None,
+                    log_records: vec![LogRecord {
+                        time_unix_nano: 1,
+                        observed_time_unix_nano: 2,
+                        severity_number: 9,
+                        severity_text: "info".into(),
+                        event_name: String::new(),
+                        body: Some(AnyValue {
+                            value: Some(StringValue("log body".into())),
+                        }),
+                        attributes: vec![],
+                        dropped_attributes_count: 0,
+                        flags: 4,
+                        trace_id: str_into_hex_bytes("4ac52aadf321c2e531db005df08792f5"),
+                        span_id: str_into_hex_bytes("0b9e4bda2a55530d"),
+                    }],
+                    schema_url: "v1".into(),
+                }],
+                schema_url: "v1".into(),
+            }],
+        };
+        client
+            .export(attach_test_grpc_metadata(Request::new(req)))
+            .await
+            .expect("Failed to send gRPC log to OpenTelemetry source.");
+
+        let mut output = test_util::collect_ready(logs_output);
+        assert_eq!(output.len(), 1);
+        let actual_event = output.pop().unwrap();
+        schema_definitions
+            .unwrap()
+            .assert_valid_for_event(&actual_event);
+        let expect_vec = vec_into_btmap(vec![
+            ("AbsentHeader", Value::Null),
+            ("X-Custom-Exact", "exact-val".into()),
+            ("x-glob-tenant", "acme".into()),
+            ("message", "log body".into()),
+            ("trace_id", "4ac52aadf321c2e531db005df08792f5".into()),
+            ("span_id", "0b9e4bda2a55530d".into()),
+            ("severity_number", 9.into()),
+            ("severity_text", "info".into()),
+            ("flags", 4.into()),
+            ("dropped_attributes_count", 0.into()),
+            ("timestamp", Utc.timestamp_nanos(1).into()),
+            ("observed_timestamp", Utc.timestamp_nanos(2).into()),
+            ("source_type", "opentelemetry".into()),
+        ]);
+        let mut expect_event = Event::from(LogEvent::from(expect_vec));
+        expect_event.set_upstream_id(Arc::new(OutputId {
+            component: "test".into(),
+            port: Some("logs".into()),
+        }));
+        assert_eq!(actual_event, expect_event);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn grpc_headers_logs_preserve_otlp_true() {
+    assert_source_compliance(&SOURCE_TAGS, async {
+        let (_guard_0, grpc_addr) = next_addr();
+        let (_guard_1, http_addr) = next_addr();
+
+        let source = get_source_config_with_headers(grpc_addr, http_addr, true);
+        let (sender, logs_output, _) = new_source(EventStatus::Delivered, LOGS.to_string());
+        let server = source
+            .build(SourceContext::new_test(sender, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(grpc_addr).await;
+
+        let mut client = LogsServiceClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .unwrap();
+        client
+            .export(attach_test_grpc_metadata(create_test_logs_request()))
+            .await
+            .expect("Failed to send gRPC log to OpenTelemetry source.");
+
+        let mut output = test_util::collect_ready(logs_output);
+        assert_eq!(output.len(), 1);
+        let actual_event = output.pop().unwrap();
+        let log = actual_event.as_log();
+        assert_eq!(log["AbsentHeader"], Value::Null);
+        assert_eq!(log["X-Custom-Exact"], "exact-val".into());
+        assert_eq!(log["\"x-glob-tenant\""], "acme".into());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn grpc_headers_metrics_preserve_otlp_false() {
+    assert_source_compliance(&SOURCE_TAGS, async {
+        let (_guard_0, grpc_addr) = next_addr();
+        let (_guard_1, http_addr) = next_addr();
+
+        let source = get_source_config_with_headers(grpc_addr, http_addr, false);
+        let (sender, metrics_output, _) = new_source(EventStatus::Delivered, METRICS.to_string());
+        let server = source
+            .build(SourceContext::new_test(sender, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(grpc_addr).await;
+
+        let mut client = MetricsServiceClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .unwrap();
+        client
+            .export(attach_test_grpc_metadata(Request::new(
+                create_test_metrics_request(),
+            )))
+            .await
+            .expect("Failed to send gRPC metrics to OpenTelemetry source.");
+
+        let mut events = test_util::collect_ready(metrics_output);
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
+        let headers = event
+            .as_metric()
+            .metadata()
+            .value()
+            .get(path!("opentelemetry", "headers"))
+            .unwrap();
+        assert_eq!(headers.get(path!("AbsentHeader")), Some(&Value::Null));
+        assert_eq!(
+            headers.get(path!("X-Custom-Exact")),
+            Some(&value!("exact-val"))
+        );
+        assert_eq!(headers.get(path!("x-glob-tenant")), Some(&value!("acme")));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn grpc_headers_metrics_preserve_otlp_true() {
+    assert_source_compliance(&SOURCE_TAGS, async {
+        let (_guard_0, grpc_addr) = next_addr();
+        let (_guard_1, http_addr) = next_addr();
+
+        let source = get_source_config_with_headers(grpc_addr, http_addr, true);
+        let (sender, metrics_output, _) = new_source(EventStatus::Delivered, METRICS.to_string());
+        let server = source
+            .build(SourceContext::new_test(sender, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(grpc_addr).await;
+
+        let mut client = MetricsServiceClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .unwrap();
+        client
+            .export(attach_test_grpc_metadata(Request::new(
+                create_test_metrics_request(),
+            )))
+            .await
+            .expect("Failed to send gRPC metrics to OpenTelemetry source.");
+
+        let mut events = test_util::collect_ready(metrics_output);
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
+        let log = event.as_log();
+        assert_eq!(log["AbsentHeader"], Value::Null);
+        assert_eq!(log["X-Custom-Exact"], "exact-val".into());
+        assert_eq!(log["\"x-glob-tenant\""], "acme".into());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn grpc_headers_traces_preserve_otlp_false() {
+    assert_source_compliance(&SOURCE_TAGS, async {
+        let (_guard_0, grpc_addr) = next_addr();
+        let (_guard_1, http_addr) = next_addr();
+
+        let source = get_source_config_with_headers(grpc_addr, http_addr, false);
+        let (sender, traces_output, _) = new_source(EventStatus::Delivered, TRACES.to_string());
+        let server = source
+            .build(SourceContext::new_test(sender, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(grpc_addr).await;
+
+        let mut client = TraceServiceClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .unwrap();
+        client
+            .export(attach_test_grpc_metadata(Request::new(
+                create_test_traces_request(),
+            )))
+            .await
+            .expect("Failed to send gRPC traces to OpenTelemetry source.");
+
+        let mut events = test_util::collect_ready(traces_output);
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
+        let headers = event
+            .as_trace()
+            .metadata()
+            .value()
+            .get(path!("opentelemetry", "headers"))
+            .unwrap();
+        assert_eq!(headers.get(path!("AbsentHeader")), Some(&Value::Null));
+        assert_eq!(
+            headers.get(path!("X-Custom-Exact")),
+            Some(&value!("exact-val"))
+        );
+        assert_eq!(headers.get(path!("x-glob-tenant")), Some(&value!("acme")));
+        assert_eq!(
+            event.metadata().trace_layout(),
+            Some(TraceLayout::OtelFlattened)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn grpc_headers_traces_preserve_otlp_true() {
+    assert_source_compliance(&SOURCE_TAGS, async {
+        let (_guard_0, grpc_addr) = next_addr();
+        let (_guard_1, http_addr) = next_addr();
+
+        let source = get_source_config_with_headers(grpc_addr, http_addr, true);
+        let (sender, traces_output, _) = new_source(EventStatus::Delivered, TRACES.to_string());
+        let server = source
+            .build(SourceContext::new_test(sender, None))
+            .await
+            .unwrap();
+        tokio::spawn(server);
+        test_util::wait_for_tcp(grpc_addr).await;
+
+        let mut client = TraceServiceClient::connect(format!("http://{grpc_addr}"))
+            .await
+            .unwrap();
+        client
+            .export(attach_test_grpc_metadata(Request::new(
+                create_test_traces_request(),
+            )))
+            .await
+            .expect("Failed to send gRPC traces to OpenTelemetry source.");
+
+        let mut events = test_util::collect_ready(traces_output);
+        assert_eq!(events.len(), 1);
+        let event = events.pop().unwrap();
+        let headers = event
+            .as_trace()
+            .metadata()
+            .value()
+            .get(path!("opentelemetry", "headers"))
+            .unwrap();
+        assert_eq!(headers.get(path!("AbsentHeader")), Some(&Value::Null));
+        assert_eq!(
+            headers.get(path!("X-Custom-Exact")),
+            Some(&value!("exact-val"))
+        );
+        assert_eq!(headers.get(path!("x-glob-tenant")), Some(&value!("acme")));
+        assert_eq!(
+            event.metadata().trace_layout(),
+            Some(TraceLayout::OtlpResourceSpans)
+        );
+    })
+    .await;
+}
+
 async fn assert_grpc_trace_layout_marker(preserve_otlp: bool) {
     assert_source_compliance(&SOURCE_TAGS, async {
         let env = build_otlp_test_env_with(TRACES, None, preserve_otlp).await;
@@ -2040,6 +2349,7 @@ async fn build_otlp_test_env_with(
             address: grpc_addr,
             tls: Option::default(),
             keepalive: GrpcKeepaliveConfig::default(),
+            headers: Vec::default(),
         },
         http: HttpConfig {
             address: http_addr,
@@ -2147,6 +2457,7 @@ async fn http_logs_preserve_otlp_emits_metric() {
             address: grpc_addr,
             tls: Option::default(),
             keepalive: GrpcKeepaliveConfig::default(),
+            headers: Vec::default(),
         },
         http: HttpConfig {
             address: http_addr,
@@ -2387,6 +2698,7 @@ mod otlp_decoding_config_tests {
                 address: "0.0.0.0:4317".parse().unwrap(),
                 tls: None,
                 keepalive: GrpcKeepaliveConfig::default(),
+                headers: vec![],
             },
             http: HttpConfig {
                 address: "0.0.0.0:4318".parse().unwrap(),
@@ -2436,6 +2748,7 @@ mod otlp_decoding_config_tests {
                 address: "0.0.0.0:4317".parse().unwrap(),
                 tls: None,
                 keepalive: GrpcKeepaliveConfig::default(),
+                headers: vec![],
             },
             http: HttpConfig {
                 address: "0.0.0.0:4318".parse().unwrap(),
@@ -2482,6 +2795,7 @@ mod otlp_decoding_config_tests {
                 address: "0.0.0.0:4317".parse().unwrap(),
                 tls: None,
                 keepalive: GrpcKeepaliveConfig::default(),
+                headers: vec![],
             },
             http: HttpConfig {
                 address: "0.0.0.0:4318".parse().unwrap(),

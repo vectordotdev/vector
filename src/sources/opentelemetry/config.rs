@@ -260,6 +260,23 @@ pub struct GrpcConfig {
 
     #[serde(default)]
     pub keepalive: GrpcKeepaliveConfig,
+
+    /// A list of gRPC metadata headers to include in the event.
+    ///
+    /// Accepts the wildcard (`*`) character for metadata keys matching a specified pattern.
+    /// Since gRPC metadata keys are normalized to lowercase on the wire, wildcard patterns
+    /// such as `x-*` should use lowercase characters; exact names match case-insensitively.
+    ///
+    /// Specifying `"*"` includes all gRPC metadata headers in the event.
+    ///
+    /// For log events in legacy namespace mode, headers are not included if a field with a conflicting name exists.
+    /// For metrics and traces, headers are always added to event metadata.
+    #[serde(default)]
+    #[configurable(metadata(docs::examples = "user-agent"))]
+    #[configurable(metadata(docs::examples = "x-my-custom-header"))]
+    #[configurable(metadata(docs::examples = "x-*"))]
+    #[configurable(metadata(docs::examples = "*"))]
+    pub headers: Vec<String>,
 }
 
 fn example_grpc_config() -> GrpcConfig {
@@ -267,6 +284,7 @@ fn example_grpc_config() -> GrpcConfig {
         address: "0.0.0.0:4317".parse().unwrap(),
         tls: None,
         keepalive: GrpcKeepaliveConfig::default(),
+        headers: vec![],
     }
 }
 
@@ -413,48 +431,21 @@ impl OpentelemetryConfig {
         let logs_deserializer = self.get_signal_deserializer(OtlpSignalType::Logs)?;
         let metrics_deserializer = self.get_signal_deserializer(OtlpSignalType::Metrics)?;
         let traces_deserializer = self.get_signal_deserializer(OtlpSignalType::Traces)?;
-
-        // Compression negotiation (gzip, zstd) is handled centrally by
-        // `DecompressionAndMetricsLayer` in `sources::util::grpc`, so these
-        // services deliberately do not call `.accept_compressed(..)`.
-        let log_service = LogsServiceServer::new(Service {
-            pipeline: cx.out.clone(),
+        let grpc_routes = self.build_grpc_routes(
+            &cx.out,
             acknowledgements,
             log_namespace,
-            events_received: events_received.clone(),
-            deserializer: logs_deserializer.clone(),
-        })
-        .max_decoding_message_size(max_decompressed_size_bytes());
-
-        let metrics_service = MetricsServiceServer::new(Service {
-            pipeline: cx.out.clone(),
-            acknowledgements,
-            log_namespace,
-            events_received: events_received.clone(),
-            deserializer: metrics_deserializer.clone(),
-        })
-        .max_decoding_message_size(max_decompressed_size_bytes());
-
-        let trace_service = TraceServiceServer::new(Service {
-            pipeline: cx.out.clone(),
-            acknowledgements,
-            log_namespace,
-            events_received: events_received.clone(),
-            deserializer: traces_deserializer.clone(),
-        })
-        .max_decoding_message_size(max_decompressed_size_bytes());
-
-        let mut builder = RoutesBuilder::default();
-        builder
-            .add_service(log_service)
-            .add_service(metrics_service)
-            .add_service(trace_service);
+            &events_received,
+            logs_deserializer.clone(),
+            metrics_deserializer.clone(),
+            traces_deserializer.clone(),
+        )?;
 
         let grpc_source = run_grpc_server_with_routes(
             self.grpc.address,
             grpc_tls_settings,
             grpc_tls_reloader,
-            builder.routes(),
+            grpc_routes,
             self.grpc.keepalive.clone(),
             cx.shutdown.clone(),
             request_control.grpc_layer(grpc_error_response),
@@ -495,6 +486,66 @@ impl OpentelemetryConfig {
         });
 
         Ok(join(grpc_source, http_source).map(|_| Ok(())).boxed())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Each signal uses its own optional OTLP deserializer alongside shared source context."
+    )]
+    fn build_grpc_routes(
+        &self,
+        out: &crate::SourceSender,
+        acknowledgements: bool,
+        log_namespace: LogNamespace,
+        events_received: &vector_lib::internal_event::Registered<EventsReceived>,
+        logs_deserializer: Option<OtlpDeserializer>,
+        metrics_deserializer: Option<OtlpDeserializer>,
+        traces_deserializer: Option<OtlpDeserializer>,
+    ) -> crate::Result<tonic::service::Routes> {
+        let grpc_headers = std::sync::Arc::<[_]>::from(build_param_matcher(&remove_duplicates(
+            self.grpc.headers.clone(),
+            "headers",
+        ))?);
+
+        // Compression negotiation (gzip, zstd) is handled centrally by
+        // `DecompressionAndMetricsLayer` in `sources::util::grpc`, so these
+        // services deliberately do not call `.accept_compressed(..)`.
+        let log_service = LogsServiceServer::new(Service {
+            pipeline: out.clone(),
+            acknowledgements,
+            log_namespace,
+            events_received: events_received.clone(),
+            deserializer: logs_deserializer,
+            headers: std::sync::Arc::clone(&grpc_headers),
+        })
+        .max_decoding_message_size(max_decompressed_size_bytes());
+
+        let metrics_service = MetricsServiceServer::new(Service {
+            pipeline: out.clone(),
+            acknowledgements,
+            log_namespace,
+            events_received: events_received.clone(),
+            deserializer: metrics_deserializer,
+            headers: std::sync::Arc::clone(&grpc_headers),
+        })
+        .max_decoding_message_size(max_decompressed_size_bytes());
+
+        let trace_service = TraceServiceServer::new(Service {
+            pipeline: out.clone(),
+            acknowledgements,
+            log_namespace,
+            events_received: events_received.clone(),
+            deserializer: traces_deserializer,
+            headers: grpc_headers,
+        })
+        .max_decoding_message_size(max_decompressed_size_bytes());
+
+        let mut builder = RoutesBuilder::default();
+        builder
+            .add_service(log_service)
+            .add_service(metrics_service)
+            .add_service(trace_service);
+        Ok(builder.routes())
     }
 }
 
