@@ -1,12 +1,32 @@
-use std::{convert::TryFrom, iter::zip};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::TryFrom,
+    io,
+    iter::zip,
+    net::Ipv4Addr,
+    time::Duration,
+};
 
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
 use vector_common::sensitive_string::SensitiveString;
-use vector_lib::lookup::PathPrefix;
+use vector_lib::{
+    event::{BatchNotifier, BatchStatus, BatchStatusReceiver, Event},
+    lookup::PathPrefix,
+};
 use vrl::event_path;
 
 use crate::{
     codecs::Transformer,
-    config::ProxyConfig,
+    config::{ProxyConfig, SinkConfig, SinkContext},
     event::{LogEvent, Metric, MetricKind, MetricValue, ObjectMap, Value},
     sinks::{
         elasticsearch::{
@@ -27,6 +47,218 @@ fn parse_template(input: &str) -> Template {
 // `bulk.action` / `bulk.version` are unconfined templates.
 fn parse_unconfined(input: &str) -> UnconfinedTemplate {
     UnconfinedTemplate::try_from(input).unwrap()
+}
+
+const ENDPOINT_COUNT: usize = 2;
+type RetryReply = oneshot::Sender<Result<Response<Full<Bytes>>, io::Error>>;
+type BulkRequest = (usize, Bytes, RetryReply);
+
+fn retry_bulk_message(body: &[u8]) -> String {
+    let mut lines = std::str::from_utf8(body).unwrap().lines();
+    let _action = lines.next().unwrap();
+    let document: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert!(
+        lines.next().is_none(),
+        "each bulk request must contain one event"
+    );
+    document["message"].as_str().unwrap().to_owned()
+}
+
+// Hold all replies until both endpoints are at capacity. A sink-wide limit
+// of just `per_endpoint` would stall here even with two healthy endpoints.
+async fn receive_bulk_round(
+    requests: &mut mpsc::UnboundedReceiver<BulkRequest>,
+    per_endpoint: usize,
+) -> BTreeMap<String, (Bytes, RetryReply)> {
+    let mut in_flight = [0; ENDPOINT_COUNT];
+    let mut round = BTreeMap::new();
+    for _ in 0..per_endpoint * ENDPOINT_COUNT {
+        let (endpoint, body, reply) = requests.recv().await.unwrap();
+        in_flight[endpoint] += 1;
+        let message = retry_bulk_message(&body);
+        assert!(
+            round.insert(message, (body, reply)).is_none(),
+            "concurrent duplicate batch"
+        );
+    }
+    assert_eq!(in_flight, [per_endpoint; ENDPOINT_COUNT]);
+    round
+}
+
+async fn assert_retry_backpressure(
+    requests: &mut mpsc::UnboundedReceiver<BulkRequest>,
+    per_endpoint: usize,
+    expected: &BTreeSet<String>,
+    acknowledgements: &mut BTreeMap<String, BatchStatusReceiver>,
+) {
+    let mut round = receive_bulk_round(requests, per_endpoint).await;
+    let original_bodies = round
+        .iter()
+        .map(|(message, (body, _))| (message.clone(), body.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut stalled = Vec::new();
+
+    for failure in 0..4 {
+        for receiver in acknowledgements.values_mut() {
+            assert_eq!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+        }
+        for (_, reply) in round.into_values() {
+            let response = match failure {
+                0 => Ok(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::default())
+                    .unwrap()),
+                1 => Ok(Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .body(Full::default())
+                    .unwrap()),
+                2 => Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "synthetic downstream transport failure",
+                )),
+                _ => {
+                    // Keep the response channels open until the client times out.
+                    stalled.push(reply);
+                    continue;
+                }
+            };
+            reply.send(response).unwrap();
+        }
+
+        // Backoff frees endpoint slots, but no new batch may replace an
+        // unfinished one, even if its retry goes to a different endpoint.
+        round = receive_bulk_round(requests, per_endpoint).await;
+        for (message, (body, _)) in &round {
+            assert_eq!(
+                original_bodies.get(message),
+                Some(body),
+                "expected only the original batches while retrying"
+            );
+        }
+    }
+
+    // Finish the retries, then fill both healthy endpoints with fresh batches.
+    let mut delivered = BTreeSet::new();
+    loop {
+        for (message, (_, reply)) in round {
+            assert_eq!(
+                acknowledgements.get_mut(&message).unwrap().try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            );
+            assert!(delivered.insert(message), "duplicate event delivery");
+            reply
+                .send(Ok(Response::new(Full::new(Bytes::from_static(
+                    br#"{"errors":false}"#,
+                )))))
+                .unwrap();
+        }
+        if delivered.len() == expected.len() {
+            break;
+        }
+        round = receive_bulk_round(requests, per_endpoint).await;
+    }
+    for reply in stalled {
+        // The client may have already discarded the timed-out connection.
+        drop(reply.send(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "discarding timed-out synthetic request",
+        ))));
+    }
+    assert_eq!(&delivered, expected);
+}
+
+#[tokio::test]
+async fn fixed_concurrency_bounds_pending_retries_across_endpoints() {
+    for concurrency in [1, 2] {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (requests_tx, mut requests) = mpsc::unbounded_channel::<BulkRequest>();
+            let mut servers = JoinSet::new();
+            let mut endpoints = Vec::new();
+            for endpoint in 0..ENDPOINT_COUNT {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                endpoints.push(format!("http://{}", listener.local_addr().unwrap()));
+                let requests_tx = requests_tx.clone();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let requests_tx = requests_tx.clone();
+                    async move {
+                        assert_eq!(request.uri().path(), "/_bulk");
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        let (reply, response) = oneshot::channel();
+                        requests_tx.send((endpoint, body, reply)).unwrap();
+                        response.await.unwrap()
+                    }
+                });
+                servers.spawn(async move {
+                    let mut connections = JoinSet::new();
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let service = service.clone();
+                        connections.spawn(async move {
+                            if let Err(error) = http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await
+                            {
+                                debug!(message = "Test Elasticsearch connection closed.", %error);
+                            }
+                        });
+                    }
+                });
+            }
+            drop(requests_tx);
+
+            let config: ElasticsearchConfig = serde_yaml::from_str(&format!(
+                r"
+                endpoints: {endpoints:?}
+                api_version: v8
+                compression: none
+                acknowledgements:
+                  enabled: true
+                batch:
+                  max_events: 1
+                request:
+                  concurrency: {concurrency}
+                  timeout_secs: 5
+                  retry_initial_backoff_secs: 1
+                  retry_max_duration_secs: 1
+                  retry_jitter_mode: None
+                "
+            ))
+            .unwrap();
+            let (sink, _healthcheck) = config.build(SinkContext::default()).await.unwrap();
+
+            let expected = (0..2 * ENDPOINT_COUNT * concurrency)
+                .map(|id| format!("retry-backpressure-{id}"))
+                .collect::<BTreeSet<_>>();
+            let mut acknowledgements = BTreeMap::new();
+            let events = expected
+                .iter()
+                .map(|message| {
+                    let (batch, receiver) = BatchNotifier::new_with_receiver();
+                    let event =
+                        Event::from(LogEvent::from(message.as_str()).with_batch_notifier(&batch));
+                    acknowledgements.insert(message.clone(), receiver);
+                    event
+                })
+                .collect::<Vec<_>>();
+
+            let downstream = assert_retry_backpressure(
+                &mut requests,
+                concurrency,
+                &expected,
+                &mut acknowledgements,
+            );
+            let (result, ()) = futures::join!(sink.run_events(events), downstream);
+            result.unwrap();
+            for receiver in acknowledgements.values_mut() {
+                assert_eq!(receiver.try_recv(), Ok(BatchStatus::Delivered));
+            }
+        })
+        .await
+        .expect("Elasticsearch retry/backpressure test did not complete");
+    }
 }
 
 #[tokio::test]
