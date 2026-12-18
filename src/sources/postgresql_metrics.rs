@@ -99,6 +99,8 @@ enum BuildError {
 enum ConnectError {
     #[snafu(display("failed to create tls connector: {}", source))]
     TlsFailed { source: ErrorStack },
+    #[snafu(display("failed to apply tls cipher policy: {}", source))]
+    CipherPolicyFailed { source: vector_lib::tls::TlsError },
     #[snafu(display("failed to connect ({}): {}", endpoint, source))]
     ConnectionFailed { source: PgError, endpoint: String },
     #[snafu(display("failed to get PostgreSQL version ({}): {}", endpoint, source))]
@@ -300,6 +302,7 @@ impl PostgresqlClient {
         let client = if let Some(tls_config) = &self.tls_config {
             let mut builder =
                 SslConnector::builder(SslMethod::tls_client()).context(TlsFailedSnafu)?;
+            vector_lib::tls::apply_cipher_policy(&mut builder).context(CipherPolicyFailedSnafu)?;
             builder
                 .set_ca_file(tls_config.ca_file.clone())
                 .context(TlsFailedSnafu)?;
