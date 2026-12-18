@@ -801,63 +801,58 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
             if chunk.is_empty() {
                 return;
             }
+            let sweep_cutoff = (!flush_period.is_zero()).then(Instant::now);
             let mut metrics = self.metrics.write().expect(LOCK_FAILED);
-            let now = Instant::now();
 
             // If we've exceeded our flush interval, go through all of the metrics we're
             // currently tracking and remove any which have exceeded the flush interval in
             // terms of not having been updated within that long of a time.
             //
             // A zero flush period means expiration is disabled, so we skip sweeping entirely.
-            if !flush_period.is_zero() && now.saturating_duration_since(*last_flush) > flush_period
+            if let Some(sweep_cutoff) = sweep_cutoff
+                && sweep_cutoff.saturating_duration_since(*last_flush) > flush_period
             {
-                *last_flush = now;
-                metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(now));
+                *last_flush = sweep_cutoff;
+                metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(sweep_cutoff));
             }
 
+            let now = Instant::now();
             for metric in chunk.drain(..) {
                 self.record_metric(&mut metrics, metric, now);
             }
         };
 
+        let stage_metric =
+            |mut metric: Metric, chunk: &mut Vec<Metric>, last_flush: &mut Instant| {
+                if self.config.distributions_as_summaries
+                    && matches!(metric.value(), MetricValue::Distribution { .. })
+                    && metric_identifiers_have_no_line_breaks(
+                        &metric,
+                        self.config.default_namespace.as_deref(),
+                    )
+                {
+                    if !flush_period.is_zero() {
+                        flush_chunk(chunk, last_flush);
+                    }
+                    metric = self.convert_distribution(metric);
+                }
+                chunk.push(metric);
+                if chunk.len() >= MAX_BATCH_EVENTS {
+                    flush_chunk(chunk, last_flush);
+                }
+            };
+
         while !eof && next_batch(&mut input, &mut batch, &mut eof).await {
             for array in batch.drain(..) {
                 match array {
                     EventArray::Metrics(metric_array) => {
-                        for mut metric in metric_array {
-                            if self.config.distributions_as_summaries
-                                && matches!(metric.value(), MetricValue::Distribution { .. })
-                                && metric_identifiers_have_no_line_breaks(
-                                    &metric,
-                                    self.config.default_namespace.as_deref(),
-                                )
-                            {
-                                flush_chunk(&mut chunk, &mut last_flush);
-                                metric = self.convert_distribution(metric);
-                            }
-                            chunk.push(metric);
-                            if chunk.len() >= MAX_BATCH_EVENTS {
-                                flush_chunk(&mut chunk, &mut last_flush);
-                            }
+                        for metric in metric_array {
+                            stage_metric(metric, &mut chunk, &mut last_flush);
                         }
                     }
                     other => {
                         for event in other.into_events() {
-                            let mut metric = event.into_metric();
-                            if self.config.distributions_as_summaries
-                                && matches!(metric.value(), MetricValue::Distribution { .. })
-                                && metric_identifiers_have_no_line_breaks(
-                                    &metric,
-                                    self.config.default_namespace.as_deref(),
-                                )
-                            {
-                                flush_chunk(&mut chunk, &mut last_flush);
-                                metric = self.convert_distribution(metric);
-                            }
-                            chunk.push(metric);
-                            if chunk.len() >= MAX_BATCH_EVENTS {
-                                flush_chunk(&mut chunk, &mut last_flush);
-                            }
+                            stage_metric(event.into_metric(), &mut chunk, &mut last_flush);
                         }
                     }
                 }
@@ -2188,6 +2183,213 @@ mod tests {
 
         drop(tx);
         sink_handle.await.unwrap().unwrap();
+    }
+
+    async fn send_while_scrape_holds_lock(
+        metrics_handle: &Arc<RwLock<IndexMap<MetricRef, (Metric, MetricMetadata)>>>,
+        counter_ref: &MetricRef,
+        tx: &tokio::sync::mpsc::UnboundedSender<EventArray>,
+        yielded_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        increment: Metric,
+    ) -> Instant {
+        let (locked_tx, locked_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scrape_metrics = Arc::clone(metrics_handle);
+        let scrape_counter_ref = counter_ref.clone();
+        let scrape_thread = std::thread::spawn(move || {
+            let guard = scrape_metrics.read().unwrap();
+            let expires_at = guard
+                .get(&scrape_counter_ref)
+                .expect("counter should exist")
+                .1
+                .expires_at;
+            locked_tx.send(expires_at).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let expires_at = locked_rx.await.unwrap();
+
+        let mut inc_array = EventArray::Metrics(vec![increment]);
+        let mut inc_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut inc_array));
+        tx.send(inc_array).unwrap();
+        assert_eq!(yielded_rx.recv().await, Some(()));
+        time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(inc_rx.try_recv(), Err(TryRecvError::Empty));
+
+        let wait_until = expires_at + std::time::Duration::from_millis(50);
+        if let Some(remaining) = wait_until.checked_duration_since(Instant::now()) {
+            time::sleep(remaining).await;
+        }
+        let release_time = Instant::now();
+        release_tx.send(()).unwrap();
+        scrape_thread.join().unwrap();
+
+        assert_eq!(inc_rx.await, BatchStatus::Delivered);
+        release_time
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_expiration_uses_pre_lock_cutoff_under_scrape_contention() {
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::UnboundedReceiverStream;
+
+        let (_guard, address) = next_addr();
+        let flush_period = std::time::Duration::from_millis(250);
+        let config = PrometheusExporterConfig {
+            address,
+            tls: None,
+            flush_period_secs: flush_period,
+            ..Default::default()
+        };
+        let sink = PrometheusExporter::new(config);
+        let metrics_handle = Arc::clone(&sink.metrics);
+
+        let (tx, rx) = mpsc::unbounded_channel::<EventArray>();
+        let (yielded_tx, mut yielded_rx) = mpsc::unbounded_channel::<()>();
+        let input = UnboundedReceiverStream::new(rx).inspect(move |_| {
+            yielded_tx.send(()).unwrap();
+        });
+        let sink_handle = tokio::spawn(VectorSink::Stream(Box::new(sink)).run(input));
+
+        let stale = Metric::new(
+            "stale_metric",
+            MetricKind::Absolute,
+            MetricValue::Gauge { value: 1.0 },
+        );
+        let counter_ref = MetricRef::from_metric(&Metric::new(
+            "contended_counter",
+            MetricKind::Absolute,
+            MetricValue::Counter { value: 0.0 },
+        ));
+        let make_increment = |value: f64| {
+            Metric::new(
+                "contended_counter",
+                MetricKind::Incremental,
+                MetricValue::Counter { value },
+            )
+        };
+
+        // Record initial counter = 7 alongside a metric that will later become stale.
+        let mut init_array = EventArray::Metrics(vec![stale.clone(), make_increment(7.0)]);
+        let init_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut init_array));
+        tx.send(init_array).unwrap();
+        assert_eq!(yielded_rx.recv().await, Some(()));
+        assert_eq!(init_rx.await, BatchStatus::Delivered);
+
+        // Phase 1: An increment arrives before `flush_period` elapses, then waits behind an active
+        // scrape until past the series' expiration deadline. Because the pre-lock cutoff is within
+        // `flush_period`, the sweep is skipped, the counter increments 7 -> 8 (not reset to 1),
+        // and its deadline refreshes from post-lock time rather than losing the scrape wait.
+        let release1 = send_while_scrape_holds_lock(
+            &metrics_handle,
+            &counter_ref,
+            &tx,
+            &mut yielded_rx,
+            make_increment(1.0),
+        )
+        .await;
+        {
+            let metrics_after = metrics_handle.read().unwrap();
+            let (metric, metadata) = metrics_after
+                .get(&counter_ref)
+                .expect("counter should survive scrape contention");
+            assert_eq!(metric.value(), &MetricValue::Counter { value: 8.0 });
+            assert!(metadata.expires_at >= release1 + flush_period);
+            assert!(metrics_after.contains_key(&MetricRef::from_metric(&stale)));
+        }
+
+        // Phase 2: Now `last_flush` is older than `flush_period` and `stale_metric` is already
+        // expired, while `contended_counter` has a fresh deadline from Phase 1. A second increment
+        // arrives before `contended_counter` expires and waits behind another scrape until past
+        // its deadline. The sweep runs with the pre-lock cutoff, removing `stale_metric` while
+        // preserving `contended_counter` (8 -> 10) and refreshing its deadline from post-lock time.
+        let release2 = send_while_scrape_holds_lock(
+            &metrics_handle,
+            &counter_ref,
+            &tx,
+            &mut yielded_rx,
+            make_increment(2.0),
+        )
+        .await;
+        {
+            let metrics_after = metrics_handle.read().unwrap();
+            assert!(!metrics_after.contains_key(&MetricRef::from_metric(&stale)));
+            let (metric, metadata) = metrics_after
+                .get(&counter_ref)
+                .expect("counter should survive sweep using pre-lock cutoff");
+            assert_eq!(metric.value(), &MetricValue::Counter { value: 10.0 });
+            assert!(metadata.expires_at >= release2 + flush_period);
+        }
+
+        drop(tx);
+        sink_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn summary_distributions_batch_in_single_lock_when_expiration_disabled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_guard, address) = next_addr();
+        let config = PrometheusExporterConfig {
+            address,
+            tls: None,
+            distributions_as_summaries: true,
+            flush_period_secs: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        let sink = PrometheusExporter::new(config);
+        let metrics_handle = Arc::clone(&sink.metrics);
+
+        let batch: Vec<Metric> = (0..MAX_BATCH_EVENTS)
+            .map(|idx| {
+                Metric::new(
+                    format!("summary_batch_{idx}"),
+                    MetricKind::Incremental,
+                    MetricValue::Distribution {
+                        statistic: StatisticKind::Summary,
+                        samples: samples!(1.0 => 1, 2.0 => 2, 3.0 => 1),
+                    },
+                )
+            })
+            .collect();
+        let mut array = EventArray::Metrics(batch);
+        let mut rx = BatchNotifier::apply_to(std::slice::from_mut(&mut array));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let partial_seen = Arc::new(AtomicBool::new(false));
+        let reader_metrics = Arc::clone(&metrics_handle);
+        let reader_done = Arc::clone(&done);
+        let reader_partial = Arc::clone(&partial_seen);
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(Ordering::Acquire) {
+                let len = reader_metrics.read().unwrap().len();
+                if len > 0 && len < MAX_BATCH_EVENTS {
+                    reader_partial.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        VectorSink::Stream(Box::new(sink))
+            .run(stream::iter(vec![array]))
+            .await
+            .unwrap();
+
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        assert_eq!(rx.try_recv(), Ok(BatchStatus::Delivered));
+        assert!(
+            !partial_seen.load(Ordering::Acquire),
+            "all {MAX_BATCH_EVENTS} summary distributions should commit in one write lock when expiration is disabled"
+        );
+        let metrics_after = metrics_handle.read().unwrap();
+        assert_eq!(metrics_after.len(), MAX_BATCH_EVENTS);
+        assert!(
+            metrics_after
+                .values()
+                .all(|(metric, _)| matches!(metric.value(), MetricValue::Sketch { .. }))
+        );
     }
 }
 
