@@ -1,41 +1,33 @@
-use std::{convert::TryInto, future, path::PathBuf, time::Duration};
+use std::{convert::TryInto, path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use chrono::Utc;
-use futures::{FutureExt, Stream, StreamExt, TryFutureExt};
+use futures::{Stream, StreamExt};
 use regex::bytes::Regex;
 use serde_with::serde_as;
 use snafu::{ResultExt, Snafu};
-use tokio::sync::oneshot;
-use tracing::{Instrument, Span};
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     codecs::{BytesDeserializer, BytesDeserializerConfig},
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
-    file_source::{
-        file_server::{FileServer, Line, calculate_ignore_before},
-        paths_provider::{Glob, MatchOptions},
-    },
-    file_source_common::{
-        Checkpointer, FileFingerprint, FingerprintStrategy, Fingerprinter, ReadFrom, ReadFromConfig,
-    },
-    finalizer::OrderedFinalizer,
+    file_source::file_server::{CheckpointBarrier, Line},
+    file_source_common::{FingerprintStrategy, ReadFrom, ReadFromConfig},
     internal_event::emit,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
 };
 use vrl::value::{Kind, Value};
 
-use super::util::{EncodingConfig, MultilineConfig};
+use super::util::{
+    EncodingConfig, MultilineConfig,
+    file_server::{FileServerOptions, build_file_source_with_stream},
+};
 use crate::{
     SourceSender,
     config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
     encoding_transcode::{Decoder, Encoder},
-    event::{BatchNotifier, BatchStatus, LogEvent},
-    internal_events::{
-        FileBytesReceived, FileEventsReceived, FileInternalMetricsConfig, FileOpen,
-        FileSourceInternalEventsEmitter, StreamClosedError,
-    },
+    event::LogEvent,
+    internal_events::{FileEventsReceived, FileInternalMetricsConfig},
     line_agg::{self, LineAgg},
     shutdown::ShutdownSignal,
 };
@@ -340,12 +332,6 @@ impl From<FingerprintConfig> for FingerprintStrategy {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct FinalizerEntry {
-    pub(crate) file_id: FileFingerprint,
-    pub(crate) offset: u64,
-}
-
 impl Default for FileConfig {
     fn default() -> Self {
         Self {
@@ -393,27 +379,18 @@ impl SourceConfig for FileConfig {
             // source are only global, name can be used for subdir
             .resolve_and_make_data_subdir(self.data_dir.as_ref(), cx.key.id())?;
 
-        if let Some(ref config) = self.multiline {
-            let _: line_agg::Config = config.try_into()?;
-        }
-
-        if let Some(ref indicator) = self.message_start_indicator {
-            Regex::new(indicator)
-                .with_context(|_| InvalidMessageStartIndicatorSnafu { indicator })?;
-        }
-
         let acknowledgements = cx.acknowledgements;
 
         let log_namespace = cx.log_namespace(self.log_namespace);
 
-        Ok(file_source(
+        file_source(
             self,
             data_dir,
             cx.shutdown,
             cx.out,
             acknowledgements,
             log_namespace,
-        ))
+        )
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -467,81 +444,51 @@ impl SourceConfig for FileConfig {
     }
 }
 
+/// Builds the `file` source.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if an include or exclude glob pattern is invalid.
-#[allow(
-    clippy::too_many_lines,
-    reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
-)]
+/// Returns an error if `include` is empty, a glob pattern is invalid, or the
+/// multiline or `message_start_indicator` configuration is invalid.
 pub fn file_source(
     config: &FileConfig,
     data_dir: PathBuf,
     shutdown: ShutdownSignal,
-    mut out: SourceSender,
+    out: SourceSender,
     acknowledgements: bool,
     log_namespace: LogNamespace,
-) -> super::Source {
-    // the include option must be specified but also must contain at least one entry.
-    if config.include.is_empty() {
-        let error = "`include` configuration option must contain at least one file pattern.";
-        error!(message = error, internal_log_rate_limit = false);
-        return Box::pin(future::ready(Err(error.into())));
-    }
-
-    let exclude_patterns = config
-        .exclude
-        .iter()
-        .map(|path_buf| path_buf.iter().collect::<std::path::PathBuf>())
-        .collect::<Vec<PathBuf>>();
-    let ignore_before = calculate_ignore_before(config.ignore_older_secs);
-    let glob_minimum_cooldown = config.glob_minimum_cooldown_ms;
+) -> crate::Result<super::Source> {
     let (ignore_checkpoints, read_from) = reconcile_position_options(
         config.start_at_beginning,
         config.ignore_checkpoints,
         Some(config.read_from),
     );
-
-    let emitter = FileSourceInternalEventsEmitter {
-        include_file_metric_tag: config.internal_metrics.include_file_tag,
-    };
-
-    let paths_provider = Glob::new(
-        &config.include,
-        &exclude_patterns,
-        MatchOptions::default(),
-        emitter.clone(),
-    )
-    .expect("invalid glob patterns");
-
     let encoding_charset = config.encoding.clone().map(|e| e.charset);
-
     // if file encoding is specified, need to convert the line delimiter (present as utf8)
     // to the specified encoding, so that delimiter-based line splitting can work properly
-    let line_delimiter_as_bytes = match encoding_charset {
+    let line_delimiter = match encoding_charset {
         Some(e) => Encoder::new(e).encode_from_utf8(&config.line_delimiter),
         None => Bytes::from(config.line_delimiter.clone()),
     };
+    let include_file_metric_tag = config.internal_metrics.include_file_tag;
 
-    let checkpointer = Checkpointer::new(&data_dir);
-    let strategy = config.fingerprint.clone().into();
-
-    let file_server = FileServer {
-        paths_provider,
-        max_read_bytes: config.max_read_bytes,
+    let options = FileServerOptions {
+        include: config.include.clone(),
+        exclude: config.exclude.clone(),
         ignore_checkpoints,
         read_from,
-        ignore_before,
+        ignore_older_secs: config.ignore_older_secs,
         max_line_bytes: config.max_line_bytes,
-        line_delimiter: line_delimiter_as_bytes,
-        data_dir,
-        glob_minimum_cooldown,
-        fingerprinter: Fingerprinter::new(strategy, config.max_line_bytes, config.ignore_not_found),
+        fingerprint_max_bytes: config.max_line_bytes,
+        max_read_bytes: config.max_read_bytes,
+        glob_minimum_cooldown: config.glob_minimum_cooldown_ms,
+        fingerprint: config.fingerprint.clone().into(),
+        ignore_not_found: config.ignore_not_found,
         oldest_first: config.oldest_first,
-        remove_after: config.remove_after_secs.map(Duration::from_secs),
-        emitter,
+        remove_after_secs: config.remove_after_secs,
+        line_delimiter,
         rotate_wait: config.rotate_wait,
+        include_file_metric_tag,
     };
 
     let event_metadata = EventMetadata {
@@ -555,57 +502,29 @@ pub fn file_source(
         offset_key: config.offset_key.clone().and_then(|k| k.path),
     };
 
-    let include = config.include.clone();
-    let exclude = config.exclude.clone();
-    let multiline_config = config.multiline.clone();
-    let message_start_indicator = config.message_start_indicator.clone();
-    let multi_line_timeout = config.multi_line_timeout;
+    let line_agg_config: Option<line_agg::Config> =
+        if let Some(ref multiline_config) = config.multiline {
+            Some(multiline_config.try_into()?)
+        } else if let Some(ref indicator) = config.message_start_indicator {
+            let regex = Regex::new(indicator)
+                .with_context(|_| InvalidMessageStartIndicatorSnafu { indicator })?;
+            Some(line_agg::Config::for_legacy(
+                regex,
+                config.multi_line_timeout,
+            ))
+        } else {
+            None
+        };
 
-    let (finalizer, shutdown_checkpointer) = if acknowledgements {
-        // The shutdown sent in to the finalizer is the global
-        // shutdown handle used to tell it to stop accepting new batch
-        // statuses and just wait for the remaining acks to come in.
-        let (finalizer, mut ack_stream) = OrderedFinalizer::<FinalizerEntry>::new(None);
-
-        // We set up a separate shutdown signal to tie together the
-        // finalizer and the checkpoint writer task in the file
-        // server, to make it continue to write out updated
-        // checkpoints until all the acks have come in.
-        let (send_shutdown, shutdown2) = oneshot::channel::<()>();
-        let checkpoints = checkpointer.view();
-        crate::spawn_in_current_span(async move {
-            while let Some((status, entry)) = ack_stream.next().await {
-                if status == BatchStatus::Delivered {
-                    checkpoints.update(entry.file_id, entry.offset);
-                }
-            }
-            send_shutdown.send(())
-        });
-        (Some(finalizer), shutdown2.map(|_| ()).boxed())
-    } else {
-        // When not dealing with end-to-end acknowledgements, just
-        // clone the global shutdown to stop the checkpoint writer.
-        (None, shutdown.clone().map(|_| ()).boxed())
-    };
-
-    let checkpoints = checkpointer.view();
-    let include_file_metric_tag = config.internal_metrics.include_file_tag;
-    crate::sources::opaque_source(async move {
-        info!(message = "Starting file server.", include = ?include, exclude = ?exclude);
-
-        let mut encoding_decoder = encoding_charset.map(Decoder::new);
-
-        // sizing here is just a guess
-        let (tx, rx) = futures::channel::mpsc::channel::<Vec<Line>>(2);
-        let rx = rx
-            .map(futures::stream::iter)
-            .flatten()
-            .map(move |mut line| {
-                emit(FileBytesReceived {
-                    byte_size: line.text.len(),
-                    file: &line.filename,
-                    include_file_metric_tag,
-                });
+    build_file_source_with_stream(
+        options,
+        data_dir,
+        shutdown,
+        out,
+        acknowledgements,
+        move |rx| {
+            let mut encoding_decoder = encoding_charset.map(Decoder::new);
+            let rx = rx.map(move |mut line| {
                 // transcode each line from the file's encoding charset to utf8
                 line.text = match encoding_decoder.as_mut() {
                     Some(d) => d.decode_to_utf8(&line.text),
@@ -614,79 +533,23 @@ pub fn file_source(
                 line
             });
 
-        let messages: Box<dyn Stream<Item = Line> + Send + std::marker::Unpin> =
-            if let Some(ref multiline_config) = multiline_config {
-                wrap_with_line_agg(
-                    rx,
-                    multiline_config.try_into().unwrap(), // validated in build
-                )
-            } else if let Some(msi) = message_start_indicator {
-                wrap_with_line_agg(
-                    rx,
-                    line_agg::Config::for_legacy(
-                        Regex::new(&msi).unwrap(), // validated in build
-                        multi_line_timeout,
-                    ),
-                )
+            if let Some(config) = line_agg_config {
+                wrap_with_line_agg(rx, config)
             } else {
                 Box::new(rx)
-            };
-
-        // Once file server ends this will run until it has finished processing remaining
-        // logs in the queue.
-        let span = Span::current();
-        let mut messages = messages.map(move |line| {
-            let mut event = create_event(
+            }
+        },
+        move |line| {
+            Some(create_event(
                 line.text,
                 line.start_offset,
                 &line.filename,
                 &event_metadata,
                 log_namespace,
                 include_file_metric_tag,
-            );
-
-            if let Some(finalizer) = &finalizer {
-                let (batch, receiver) = BatchNotifier::new_with_receiver();
-                event = event.with_batch_notifier(&batch);
-                let entry = FinalizerEntry {
-                    file_id: line.file_id,
-                    offset: line.end_offset,
-                };
-                // checkpoints.update will be called from ack_stream's thread
-                finalizer.add(entry, receiver);
-            } else {
-                checkpoints.update(line.file_id, line.end_offset);
-            }
-            event
-        });
-        tokio::spawn(async move {
-            if let Ok(()) = out
-                .send_event_stream(&mut messages)
-                .instrument(span.or_current())
-                .await
-            {
-                debug!("Finished sending.");
-            } else {
-                let (count, _) = messages.size_hint();
-                emit(StreamClosedError { count });
-            }
-        });
-
-        let span = info_span!("file_server");
-        tokio::task::spawn_blocking(move || {
-            let _enter = span.enter();
-            let rt = tokio::runtime::Handle::current();
-            let result =
-                rt.block_on(file_server.run(tx, shutdown, shutdown_checkpointer, checkpointer));
-            emit(FileOpen { count: 0 });
-            // Panic if we encounter any error originating from the file server.
-            // We're at the `spawn_blocking` call, the panic will be caught and
-            // passed to the `JoinHandle` error, similar to the usual threads.
-            result.expect("file server exited with an error");
-        })
-        .map_err(|error| error!(message="File server unexpectedly stopped.", %error, internal_log_rate_limit = false))
-        .await
-    })
+            ))
+        },
+    )
 }
 
 /// Emit deprecation warning if the old option is used, and take it into account when determining
@@ -714,34 +577,52 @@ fn reconcile_position_options(
     }
 }
 
+struct LineAggContext {
+    filename: String,
+    start_offset: u64,
+    end_offset: u64,
+    checkpoint_barrier: CheckpointBarrier,
+}
+
+fn same_line_generation(buffered: &LineAggContext, incoming: &LineAggContext) -> bool {
+    buffered.filename == incoming.filename
+        && buffered
+            .checkpoint_barrier
+            .same_generation(&incoming.checkpoint_barrier)
+}
+
 fn wrap_with_line_agg(
     rx: impl Stream<Item = Line> + Send + std::marker::Unpin + 'static,
     config: line_agg::Config,
 ) -> Box<dyn Stream<Item = Line> + Send + std::marker::Unpin + 'static> {
-    let logic = line_agg::Logic::new(config);
+    let logic = line_agg::Logic::new(config).with_same_context(same_line_generation);
     Box::new(
         LineAgg::new(
             rx.map(|line| {
                 (
-                    line.filename,
+                    line.file_id,
                     line.text,
-                    (line.file_id, line.start_offset, line.end_offset),
+                    LineAggContext {
+                        filename: line.filename,
+                        start_offset: line.start_offset,
+                        end_offset: line.end_offset,
+                        checkpoint_barrier: line.checkpoint_barrier,
+                    },
                 )
             }),
             logic,
         )
         .map(|aggregated| {
-            let (file_id, start_offset, initial_end) = aggregated.initial_context;
+            let initial = aggregated.initial_context;
             Line {
                 text: aggregated.line,
-                filename: aggregated.source,
-                file_id,
-                start_offset,
+                filename: initial.filename,
+                file_id: aggregated.source,
+                start_offset: initial.start_offset,
                 end_offset: aggregated
                     .last_context
-                    .map_or(initial_end, |(_, _, lastline_end_offset)| {
-                        lastline_end_offset
-                    }),
+                    .map_or(initial.end_offset, |last| last.end_offset),
+                checkpoint_barrier: initial.checkpoint_barrier,
             }
         }),
     )
@@ -836,7 +717,7 @@ mod tests {
     use similar_asserts::assert_eq;
     use tempfile::tempdir;
     use tokio::time::{Duration, sleep, timeout};
-    use vector_lib::schema::Definition;
+    use vector_lib::{file_source_common::FileFingerprint, schema::Definition};
     use vrl::{value, value::kind::Collection};
 
     use super::*;
@@ -854,6 +735,79 @@ mod tests {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<FileConfig>();
+    }
+
+    #[tokio::test]
+    async fn file_build_rejects_invalid_globs_empty_include_and_invalid_multiline() {
+        let dir = tempdir().unwrap();
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_include = file::FileConfig {
+            include: vec![dir.path().join("[bad.log")],
+            ..test_default_file_config(&dir)
+        };
+        let error = invalid_include
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("invalid include glob must fail build");
+        assert!(error.to_string().contains("[bad.log"), "{error}");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_exclude = file::FileConfig {
+            include: vec![dir.path().join("*.log")],
+            exclude: vec![dir.path().join("[unclosed.log")],
+            ..test_default_file_config(&dir)
+        };
+        let error = invalid_exclude
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("invalid exclude glob must fail build");
+        assert!(error.to_string().contains("[unclosed.log"), "{error}");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let empty_include = file::FileConfig {
+            include: Vec::new(),
+            ..test_default_file_config(&dir)
+        };
+        let error = empty_include
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .err()
+            .expect("empty include must fail build");
+        assert!(error.to_string().contains("`include`"), "{error}");
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_multiline = file::FileConfig {
+            include: vec![dir.path().join("*.log")],
+            multiline: Some(MultilineConfig {
+                start_pattern: "[unclosed".to_owned(),
+                condition_pattern: ".*".to_owned(),
+                mode: line_agg::Mode::ContinueThrough,
+                timeout_ms: Duration::from_millis(25),
+            }),
+            ..test_default_file_config(&dir)
+        };
+        assert!(
+            invalid_multiline
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .is_err()
+        );
+
+        let (tx, _rx) = SourceSender::new_test();
+        let invalid_indicator = file::FileConfig {
+            include: vec![dir.path().join("*.log")],
+            message_start_indicator: Some("[unclosed".to_owned()),
+            ..test_default_file_config(&dir)
+        };
+        assert!(
+            invalid_indicator
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .is_err()
+        );
     }
 
     fn test_default_file_config(dir: &tempfile::TempDir) -> file::FileConfig {
@@ -2114,6 +2068,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrap_with_line_agg_separates_watcher_generations_and_keeps_barriers() {
+        let file_id = FileFingerprint::DevInode(1, 1);
+        let retired_barrier = CheckpointBarrier::new();
+        retired_barrier.block();
+        let replacement_barrier = CheckpointBarrier::new();
+
+        let config = line_agg::Config {
+            start_pattern: Regex::new("^START").unwrap(),
+            condition_pattern: Regex::new("^  ").unwrap(),
+            mode: line_agg::Mode::ContinueThrough,
+            timeout: Duration::from_secs(60),
+        };
+
+        let input = futures::stream::iter([
+            Line {
+                text: Bytes::from_static(b"START old"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 0,
+                end_offset: 10,
+                checkpoint_barrier: retired_barrier.clone(),
+            },
+            Line {
+                text: Bytes::from_static(b"  replacement-cont"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 0,
+                end_offset: 19,
+                checkpoint_barrier: replacement_barrier.clone(),
+            },
+            Line {
+                text: Bytes::from_static(b"START new"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 19,
+                end_offset: 29,
+                checkpoint_barrier: replacement_barrier.clone(),
+            },
+            Line {
+                text: Bytes::from_static(b"  new-cont"),
+                filename: "/var/log/app.log".to_owned(),
+                file_id,
+                start_offset: 29,
+                end_offset: 40,
+                checkpoint_barrier: replacement_barrier.clone(),
+            },
+        ]);
+
+        let output = wrap_with_line_agg(input, config).collect::<Vec<_>>().await;
+        assert_eq!(output.len(), 3);
+
+        assert_eq!(output[0].text, Bytes::from_static(b"START old"));
+        assert_eq!(output[0].end_offset, 10);
+        assert!(
+            output[0]
+                .checkpoint_barrier
+                .same_generation(&retired_barrier)
+        );
+        assert!(output[0].checkpoint_barrier.is_blocked());
+
+        assert_eq!(output[1].text, Bytes::from_static(b"  replacement-cont"));
+        assert_eq!(output[1].end_offset, 19);
+        assert!(
+            output[1]
+                .checkpoint_barrier
+                .same_generation(&replacement_barrier)
+        );
+        assert!(!output[1].checkpoint_barrier.is_blocked());
+
+        assert_eq!(output[2].text, Bytes::from_static(b"START new\n  new-cont"));
+        assert_eq!(output[2].start_offset, 19);
+        assert_eq!(output[2].end_offset, 40);
+        assert!(
+            output[2]
+                .checkpoint_barrier
+                .same_generation(&replacement_barrier)
+        );
+        assert!(!output[2].checkpoint_barrier.is_blocked());
+    }
+
+    #[tokio::test]
     async fn test_fair_reads() {
         let dir = tempdir().unwrap();
         let config = file::FileConfig {
@@ -2543,14 +2578,9 @@ mod tests {
             let data_dir = config.data_dir.clone().unwrap();
             let acks = !matches!(acking_mode, NoAcks);
 
-            let source = tokio::spawn(file::file_source(
-                config,
-                data_dir,
-                shutdown,
-                tx,
-                acks,
-                log_namespace,
-            ));
+            let source_fut = file::file_source(config, data_dir, shutdown, tx, acks, log_namespace)
+                .expect("valid file source config");
+            let source = tokio::spawn(source_fut);
 
             let result = if let Some(counter) = event_counter {
                 // Relay mode: a background task forwards events and increments
