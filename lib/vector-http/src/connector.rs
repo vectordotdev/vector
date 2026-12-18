@@ -30,7 +30,7 @@ use vector_core::{
 };
 
 #[cfg(unix)]
-use hyperlocal::UnixConnector as LocalUnixConnector;
+use hyperlocal::UnixConnector;
 
 use crate::{ConnectionOptions, jittered_duration};
 
@@ -109,7 +109,7 @@ pub(crate) struct RoutePlanner {
 #[cfg(unix)]
 const SCHEME_HELP: &str = "destination URI scheme must be http, https or unix";
 #[cfg(not(unix))]
-const SCHEME_HELP: &str = "destination URI scheme must be http, https";
+const SCHEME_HELP: &str = "destination URI scheme must be http or https";
 
 impl RoutePlanner {
     pub(crate) fn new(config: &ProxyConfig) -> Result<Self, BoxError> {
@@ -224,9 +224,6 @@ pub(crate) enum Route {
 
 type BaseConnector = HttpsConnector<HttpConnector>;
 
-#[cfg(unix)]
-type UnixConnector = HttpsConnector<LocalUnixConnector>;
-
 /// ALPN protocols offered to a TLS forward (non-`CONNECT`) proxy.
 #[derive(Clone, Copy)]
 pub(crate) enum ForwardProxyAlpn {
@@ -241,8 +238,6 @@ pub(crate) struct HttpProxyConnector {
     direct: BaseConnector,
     forward_proxy: BaseConnector,
     connect_proxy: BaseConnector,
-    #[cfg(unix)]
-    unix_connector: UnixConnector,
     destination_tls: SslConnector,
     tls_settings: Option<TlsSettings>,
     routes: Arc<RoutePlanner>,
@@ -272,15 +267,10 @@ impl HttpProxyConnector {
         };
         let destination_tls = tls_connector_builder(&tls)?.build();
 
-        #[cfg(unix)]
-        let unix_connector = unix_https_connector(&tls, true, true)?;
-
         Ok(Self {
             direct,
             forward_proxy,
             connect_proxy,
-            #[cfg(unix)]
-            unix_connector,
             destination_tls,
             tls_settings,
             routes,
@@ -371,15 +361,12 @@ impl Service<Uri> for HttpProxyConnector {
         let max_connection_age = self.max_connection_age;
         let connect_timeout = self.connect_timeout;
 
-        #[cfg(unix)]
-        let mut unix_connector = self.unix_connector.clone();
-
         Box::pin(async move {
             let connect = async move {
                 match route? {
                     #[cfg(unix)]
                     Route::Unix { destination } => {
-                        unix_connector.call(destination).await.map(BoxedIo::new)
+                        Ok(BoxedIo::new(UnixConnector.call(destination).await?))
                     }
                     Route::Direct { destination } => {
                         direct.call(destination).await.map(BoxedIo::new)
@@ -422,28 +409,6 @@ impl Service<Uri> for HttpProxyConnector {
             })
         })
     }
-}
-
-#[cfg(unix)]
-fn unix_https_connector(
-    tls: &MaybeTlsSettings,
-    skip_server_name: bool,
-    http1_alpn: bool,
-) -> Result<UnixConnector, BoxError> {
-    let unix_http = LocalUnixConnector;
-    let mut tls_builder = tls_connector_builder(tls)?;
-    if http1_alpn {
-        tls_builder.set_alpn_protos(HTTP1_ALPN)?;
-    }
-    let mut https = HttpsConnector::with_connector(unix_http, tls_builder)?;
-    let settings = tls.tls().cloned();
-    https.set_callback(move |configuration, _uri| {
-        if let Some(settings) = &settings {
-            settings.apply_connect_configuration(configuration, skip_server_name)?;
-        }
-        Ok(())
-    });
-    Ok(https)
 }
 
 fn https_connector(
@@ -832,6 +797,23 @@ mod tests {
         let (proxy, authorization) = proxy_route(&config, "https://example.com/");
         assert_eq!(proxy, "https://2.3.4.5:9876/");
         assert!(authorization.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_sockets_bypass_the_proxy() {
+        let config = ProxyConfig {
+            http: Some("http://1.2.3.4:5678".into()),
+            https: Some("https://2.3.4.5:9876".into()),
+            ..Default::default()
+        };
+
+        let destination: Uri = UnixUri::new("/tmp/vector.sock", "/metrics").into();
+        let route = RoutePlanner::new(&config)
+            .unwrap()
+            .route(&destination)
+            .unwrap();
+        assert!(matches!(route, Route::Unix { .. }));
     }
 
     #[test]

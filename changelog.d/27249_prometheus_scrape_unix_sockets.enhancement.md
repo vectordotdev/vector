@@ -1,4 +1,4 @@
-The `prometheus_scrape` source can now scrape metrics from Unix sockets.
-To use this feature, one must provide the path to the Unix socket, and you can also provide the path in the URI (i.e., `/metrics`).
+The `prometheus_scrape` source can now scrape metrics from Unix sockets over HTTP. An `endpoints`
+entry with `socket_path` scrapes that socket, and its optional `metrics_path` defaults to `/metrics`.
 
 authors: weriomat

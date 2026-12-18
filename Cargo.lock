@@ -13395,7 +13395,6 @@ dependencies = [
  "http-serde",
  "hyper",
  "hyper-util",
- "hyperlocal",
  "indexmap 2.14.2",
  "indoc",
  "inventory",
