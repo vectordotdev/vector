@@ -16,7 +16,6 @@ use vector_lib::{
     stream::DriverResponse,
 };
 
-use super::config::OnConflict;
 use crate::{
     internal_events::EndpointBytesSent,
     sinks::prelude::{RequestMetadataBuilder, RetryLogic},
@@ -45,6 +44,21 @@ impl RetryLogic for PostgresRetryLogic {
             sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut
         )
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OnConflict {
+    Error,
+
+    DoNothing,
+
+    DoUpdate {
+        primary_keys: String,
+
+        update_columns: String,
+
+        order_columns: String,
+    },
 }
 
 #[derive(Clone)]
@@ -161,20 +175,41 @@ impl Service<PostgresRequest> for PostgresService {
                 .collect::<Result<Vec<_>, _>>()
                 .context(VectorCommonSnafu)?;
 
-            let conflict_clause = match service.on_conflict {
+            let (alias_table, select_clause_head, select_clause_tail) = match &service.on_conflict {
+                OnConflict::DoUpdate {
+                    primary_keys,
+                    order_columns,
+                    ..
+                } => (
+                    " AS vector_postgres_target",
+                    format!(" DISTINCT ON ({primary_keys})"),
+                    format!(" ORDER BY {order_columns}"),
+                ),
+                _ => ("", String::new(), String::new()),
+            };
+
+            let conflict_clause = match &service.on_conflict {
                 OnConflict::Error => "",
                 OnConflict::DoNothing => " ON CONFLICT DO NOTHING",
+                OnConflict::DoUpdate {
+                    primary_keys,
+                    update_columns,
+                    ..
+                } => &format!(" ON CONFLICT ({primary_keys}) DO UPDATE SET {update_columns}"),
             };
 
             let result = sqlx::query(&format!(
-                "INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, $1){conflict_clause}"
+                "INSERT INTO {table}{alias_table} SELECT{select_clause_head} * FROM jsonb_populate_recordset(NULL::{table}, $1){select_clause_tail}{conflict_clause}"
             ))
             .bind(Json(serialized_values))
             .execute(&service.connection_pool)
             .await
             .context(PostgresSnafu)?;
 
-            if service.on_conflict == OnConflict::DoNothing {
+            if matches!(
+                service.on_conflict,
+                OnConflict::DoNothing | OnConflict::DoUpdate { .. }
+            ) {
                 let inserted = usize::try_from(result.rows_affected()).unwrap_or(usize::MAX);
                 let skipped = event_count.saturating_sub(inserted);
                 if skipped > 0 {

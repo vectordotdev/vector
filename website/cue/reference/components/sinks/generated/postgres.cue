@@ -30,6 +30,63 @@ generated: components: sinks: postgres: configuration: {
 		required: false
 		type:     _schemaDefinitions["vector::sinks::util::batch::BatchConfig<vector::sinks::util::batch::RealtimeSizeBasedDefaultBatchSettings>"]
 	}
+	do_update_option: {
+		description: "DoUpdate-specific options"
+		required:    false
+		type: object: options: {
+			order_columns: {
+				description: """
+					Column(s) to use to determine the order events should be ordered
+					when upserting.
+					"""
+				required: true
+				type: array: items: type: object: options: "*": {
+					description: "Direction to order the column in."
+					required:    true
+					type: string: enum: {
+						ascending: """
+																						Order the column in ascending order.
+
+																						This is the default.
+																						"""
+						descending: "Order the column in descending order."
+					}
+				}
+			}
+			primary_keys: {
+				description: """
+					Column(s) part of the table's primary key.
+
+					This parameter is vulnerable to SQL injection attacks as it
+					is used directly in an SQL query and cannot be injected as a
+					parameter to a prepared statement. Only use trusted inputs/values
+					for this field.
+
+					**Note**: If a column name needs to be quoted, you must place
+					double quotes around the column name here.
+					"""
+				required: true
+				type: string: {}
+			}
+			update_columns: {
+				description: """
+					Column(s) to update when an insert conflicts with a table's
+					primary key.
+
+					This parameter is vulnerable to SQL injection attacks as it
+					is used directly in an SQL query and cannot be injected as a
+					parameter to a prepared statement. Only use trusted inputs/values
+					for this field.
+
+					**Note**: If a column name needs to be quoted, you must place
+					double quotes around the column name here.
+					ex: "\\"column name\\""
+					"""
+				required: true
+				type: string: {}
+			}
+		}
+	}
 	endpoint: {
 		description: """
 			The PostgreSQL server connection string. It can contain the username and password.
@@ -54,7 +111,27 @@ generated: components: sinks: postgres: configuration: {
 					PostgreSQL rejects this statement on a table that has a `DEFERRABLE` unique or exclusion
 					constraint, even when no row conflicts. Keep the default for such tables.
 					"""
-				error: "Fail the whole batch when any row conflicts with an existing row."
+				do_update: """
+					Upserts rows on conflict with an existing row and insert the rest of the batch.
+
+					When an event's insert conflicts with a table's primary key,
+					an update will be performed instead of an insert.
+
+					**Note**: This only handles **primary key conflicts**. Other
+					constraint violations when inserting will cause an error and
+					fail the entire batch.
+
+					**Note**: If multiple events in a single batch will update the
+					same row, only the first event will be used to update the row
+					base on your upsert.order_column(s). To handle this behavior
+					yourself, use a *dedupe* transform long enough for the sink's
+					batch size.
+					"""
+				error: """
+					Fail the whole batch when any row conflicts with an existing row.
+
+					This is the default.
+					"""
 			}
 		}
 	}
