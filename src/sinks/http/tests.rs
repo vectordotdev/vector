@@ -127,8 +127,11 @@ fn http_request_metadata_distinguishes_encoded_and_wire_sizes() {
             uri: "http://localhost/".into(),
             headers: Default::default(),
         };
-        let (_, metadata_builder, events) =
-            builder.split_input((partition, vec![Event::Log(LogEvent::from(message.clone()))]));
+        let RequestParts {
+            request_metadata_builder: metadata_builder,
+            events,
+            ..
+        } = builder.split_input((partition, vec![Event::Log(LogEvent::from(message.clone()))]));
         let encoded = builder.encode_events(events).unwrap();
         let metadata = metadata_builder.build(&encoded);
         assert_eq!(metadata.request_encoded_size(), expected.len());

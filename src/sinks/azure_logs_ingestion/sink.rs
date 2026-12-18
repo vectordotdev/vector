@@ -203,10 +203,15 @@ mod tests {
         let events = vec![Event::Log(crate::event::LogEvent::from(
             "repeated log ".repeat(100),
         ))];
-        let (finalizers, metadata_builder, events) = builder.split_input(events);
+        let RequestParts {
+            metadata,
+            request_metadata_builder,
+            events,
+            finalizers,
+        } = builder.split_input(events);
         let encoded = builder.encode_events(events).unwrap();
-        let metadata = metadata_builder.build(&encoded);
-        let request = builder.build_request(finalizers, metadata, encoded);
+        let request_metadata = request_metadata_builder.build(&encoded);
+        let request = builder.build_request(metadata, finalizers, request_metadata, encoded);
         assert_eq!(request.metadata.request_wire_size(), request.body.len());
         let decoded = vector_common::decompression::CappedDecoder::gzip(request.body.as_ref())
             .decompress()
