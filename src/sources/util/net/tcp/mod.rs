@@ -35,7 +35,7 @@ use vector_lib::{
 use vrl::value::ObjectMap;
 
 use self::request_limiter::RequestLimiter;
-use super::SocketListenAddr;
+use super::{SocketListenAddr, shared_listenfd};
 use crate::{
     config::SourceContext,
     internal_events::{
@@ -51,13 +51,27 @@ use crate::{
 
 pub const MAX_IN_FLIGHT_EVENTS_TARGET: usize = 100_000;
 
+fn take_systemd_tcp_listener(
+    offset: usize,
+    listenfd: &mut ListenFd,
+) -> crate::Result<MaybeTlsListener> {
+    match listenfd.take_tcp_listener(offset)? {
+        Some(listener) => {
+            listener.set_nonblocking(true)?;
+            TcpListener::from_std(listener)
+                .map(Into::into)
+                .map_err(Into::into)
+        }
+        None => Err(io::Error::new(io::ErrorKind::AddrInUse, "systemd fd already consumed").into()),
+    }
+}
+
 ///
 /// # Errors
 ///
 /// Returns an error if the address cannot be bound or the inherited listener cannot be configured.
 pub async fn try_bind_tcp_listener(
     addr: SocketListenAddr,
-    mut listenfd: ListenFd,
     tls: &MaybeTlsSettings,
     tls_reloader: Option<TlsAcceptorReloader>,
     allowlist: Option<Vec<IpNet>>,
@@ -67,17 +81,12 @@ pub async fn try_bind_tcp_listener(
             .bind_reloadable(&addr, tls_reloader)
             .await
             .map_err(Into::into),
-        SocketListenAddr::SystemdFd(offset) => match listenfd.take_tcp_listener(offset)? {
-            Some(listener) => {
-                listener.set_nonblocking(true)?;
-                TcpListener::from_std(listener)
-                    .map(Into::into)
-                    .map_err(Into::into)
-            }
-            None => {
-                Err(io::Error::new(io::ErrorKind::AddrInUse, "systemd fd already consumed").into())
-            }
-        },
+        SocketListenAddr::SystemdFd(offset) => {
+            let mut listenfd = shared_listenfd()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            take_systemd_tcp_listener(offset, &mut listenfd)
+        }
     }
     .map(|listener| listener.with_allowlist(allowlist))
 }
@@ -149,8 +158,7 @@ where
         log_namespace: LogNamespace,
     ) -> crate::Result<crate::sources::Source> {
         Ok(Box::pin(async move {
-            let listenfd = ListenFd::from_env();
-            let listener = try_bind_tcp_listener(addr, listenfd, &tls, tls_reloader, allowlist)
+            let listener = try_bind_tcp_listener(addr, &tls, tls_reloader, allowlist)
                 .await
                 .map_err(|error| {
                     emit(SocketBindError {
