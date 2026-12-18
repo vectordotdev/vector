@@ -119,12 +119,14 @@ impl MetricEdits {
             (Some(field), None) => self.fill(field, metric, tag_mode, object),
             (None, None) => {}
         }
-        // Deleting a path that doesn't exist changes nothing. Deleting a tag still removes it, even
-        // if the program can't see it, such as a bare tag in `single` mode.
-        if matches!(kind, EditKind::Delete)
-            && !(tag.is_some() && path.segments.len() == 2)
-            && !object.contains(path)
-        {
+        // Deleting a path that doesn't exist changes nothing. Deleting a tag, or `.tags`, still
+        // removes it, even if the program can't see it, such as a bare tag in `single` mode.
+        let deletes_tags = match (field, tag) {
+            (_, Some(_)) => path.segments.len() == 2,
+            (Some("tags"), None) => path.segments.len() == 1,
+            _ => false,
+        };
+        if matches!(kind, EditKind::Delete) && !deletes_tags && !object.contains(path) {
             return;
         }
         self.changed = true;
@@ -794,11 +796,14 @@ fn metric_value_from_vrl(
                 _ => (None, None, None),
             };
             let subfields = subfields(&["buckets", "count", "sum"])?;
+            let buckets = subfields.required("buckets", buckets, buckets_from_vrl)?;
+            let count = subfields.required("count", count, count_from_vrl)?;
+            if !(subfields.unchanged("buckets") && subfields.unchanged("count")) {
+                check_histogram_count(&buckets, count)?;
+            }
             Ok(MetricValue::AggregatedHistogram {
-                buckets: subfields.required("buckets", buckets, |buckets| {
-                    array_from_vrl(buckets, bucket_from_vrl)
-                })?,
-                count: subfields.required("count", count, count_from_vrl)?,
+                buckets,
+                count,
                 sum: subfields.optional("sum", sum, number_from_vrl)?,
             })
         }
@@ -958,6 +963,53 @@ fn statistic_from_vrl(value: &Value) -> Result<StatisticKind, MetricEditError> {
         Some(_) => Err(wrong_value(EXPECTED, value)),
         None => Err(wrong_type(EXPECTED, value)),
     }
+}
+
+/// Parses the buckets of a histogram. Prometheus adds up the buckets in order, so their upper limits
+/// must increase.
+fn buckets_from_vrl(value: &Value) -> Result<Vec<Bucket>, MetricEditError> {
+    let buckets = array_from_vrl(value, bucket_from_vrl)?;
+    let mut previous = None;
+    for (bucket, index) in buckets.iter().zip(0..) {
+        let upper_limit = bucket.upper_limit;
+        if upper_limit.is_nan() || previous.is_some_and(|previous| previous >= upper_limit) {
+            let expected = previous.map_or_else(
+                || "a number".to_owned(),
+                |previous| format!("a number above {previous}"),
+            );
+            return Err(
+                MetricEditError::new(format!("expected {expected}, got {upper_limit}"))
+                    .in_field("upper_limit")
+                    .in_index(index),
+            );
+        }
+        previous = Some(upper_limit);
+    }
+    Ok(buckets)
+}
+
+/// Checks the count of a histogram against its buckets, like the OTLP encoder. With a `+Inf` bucket,
+/// the buckets hold every observation. Otherwise, the count also holds the observations above the
+/// last bucket.
+fn check_histogram_count(buckets: &[Bucket], count: u64) -> Result<(), MetricEditError> {
+    let total = buckets
+        .iter()
+        .try_fold(0_u64, |total, bucket| total.checked_add(bucket.count))
+        .ok_or_else(|| {
+            MetricEditError::new("the bucket counts must add up to at most 18446744073709551615")
+                .in_field("buckets")
+        })?;
+    let has_inf_bucket = buckets
+        .last()
+        .is_some_and(|bucket| bucket.upper_limit == f64::INFINITY);
+    let error = if has_inf_bucket && count != total {
+        format!("expected {total}, the sum of the bucket counts, got {count}")
+    } else if count < total {
+        format!("expected at least {total}, the sum of the bucket counts, got {count}")
+    } else {
+        return Ok(());
+    };
+    Err(MetricEditError::new(error).in_field("count"))
 }
 
 fn bucket_from_vrl(value: &Value) -> Result<Bucket, MetricEditError> {
@@ -1462,6 +1514,11 @@ mod tests {
                 flag_only.clone().with_name("renamed"),
             ),
             ("del(.tags.host, compact: true); . = .", flag_only.clone()),
+            // Deleting `.tags` removes every tag, even when the program can't see `.tags`.
+            (
+                "del(.tags.host, compact: true); del(.tags)",
+                metric.clone().with_tags(None),
+            ),
             (
                 r#"del(.tags.host, compact: true); . = {"name": "renamed", "kind": "absolute", "gauge": {"value": 42.0}}"#,
                 flag_only.with_name("renamed"),
@@ -1473,6 +1530,64 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn metric_edits_check_histograms() {
+        let histogram = |buckets, count| {
+            gauge().with_value(MetricValue::AggregatedHistogram {
+                buckets,
+                count,
+                sum: Some(5.0),
+            })
+        };
+        let finite = histogram(crate::buckets![1.0 => 1, 2.0 => 2], 3);
+        let with_inf = histogram(crate::buckets![1.0 => 1, f64::INFINITY => 2], 3);
+        // Data that doesn't follow the rules passes through when the program doesn't change it.
+        let short_count = histogram(crate::buckets![1.0 => 1, 2.0 => 2], 1);
+        assert_edits(vec![
+            (
+                finite.clone(),
+                ".aggregated_histogram.count = 1",
+                Err(
+                    ".aggregated_histogram.count: expected at least 3, the sum of the bucket counts, got 1",
+                ),
+            ),
+            // The count can be above the sum without a `+Inf` bucket.
+            (
+                finite.clone(),
+                ".aggregated_histogram.count = 10",
+                Ok(histogram(crate::buckets![1.0 => 1, 2.0 => 2], 10)),
+            ),
+            (
+                finite.clone(),
+                ".aggregated_histogram.buckets[1].count = 5; .aggregated_histogram.count = 6",
+                Ok(histogram(crate::buckets![1.0 => 1, 2.0 => 5], 6)),
+            ),
+            (
+                with_inf,
+                ".aggregated_histogram.count = 4",
+                Err(".aggregated_histogram.count: expected 3, the sum of the bucket counts, got 4"),
+            ),
+            (
+                finite.clone(),
+                ".aggregated_histogram.buckets[0].upper_limit = 3",
+                Err(
+                    ".aggregated_histogram.buckets[1].upper_limit: expected a number above 3, got 2",
+                ),
+            ),
+            (
+                finite,
+                r#".aggregated_histogram.buckets[0].upper_limit = "NaN""#,
+                Err(".aggregated_histogram.buckets[0].upper_limit: expected a number, got NaN"),
+            ),
+            (short_count.clone(), ". = .", Ok(short_count.clone())),
+            (
+                short_count.clone(),
+                ".aggregated_histogram.sum = 5",
+                Ok(short_count),
+            ),
+        ]);
     }
 
     #[test]
@@ -1579,6 +1694,25 @@ mod tests {
                         .iter()
                         .try_fold(0_u32, |total, sample| total.checked_add(sample.rate))
                         .is_none()
+            }
+            MetricValue::AggregatedHistogram { buckets, count, .. } => {
+                let total = buckets
+                    .iter()
+                    .try_fold(0_u64, |total, bucket| total.checked_add(bucket.count));
+                let has_inf_bucket = buckets
+                    .last()
+                    .is_some_and(|bucket| bucket.upper_limit == f64::INFINITY);
+                buckets
+                    .windows(2)
+                    .any(|pair| pair[0].upper_limit >= pair[1].upper_limit)
+                    || buckets.iter().any(|bucket| bucket.upper_limit.is_nan())
+                    || total.is_none_or(|total| {
+                        if has_inf_bucket {
+                            *count != total
+                        } else {
+                            *count < total
+                        }
+                    })
             }
             MetricValue::AggregatedSummary { quantiles, .. } => quantiles
                 .iter()
