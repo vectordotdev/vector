@@ -1,6 +1,6 @@
 
-¡
-integration.prototest"…
+‹
+integration.prototest"ï
 Integration
 time (Rtime
 count (Rcount
@@ -8,4 +8,8 @@
 percentile (R
 percentile
 message (	Rmessage
-user (	Ruser
+user (	Ruser0
+nested (2.test.Integration.NestedRnested6
+Nested
+host (	Rhost
+attempt (Rattempt

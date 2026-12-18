@@ -4,13 +4,12 @@ use prost::{Message, encoding::encoded_len_varint};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use tokio_util::codec::Encoder;
-use vector_lib::config;
 use vector_lib::event::{EventStatus, Finalizable};
 use vector_lib::internal_event::{ComponentEventsDropped, UNINTENTIONAL};
 use vector_lib::request_metadata::RequestMetadata;
 
 use super::proto::google::cloud::bigquery::storage::v1 as proto;
-use super::service::BigqueryRequest;
+use super::service::{BigqueryRequest, BigqueryRow};
 use crate::event::{Event, EventFinalizers};
 use crate::sinks::util::IncrementalRequestBuilder;
 use crate::sinks::util::metadata::RequestMetadataBuilder;
@@ -59,6 +58,33 @@ fn find_external_type_reference(
     None
 }
 
+/// Rewrites references to the root message and its nested types so they resolve without the
+/// message's package or enclosing messages.
+///
+/// BigQuery only receives the root `DescriptorProto` and resolves it as if it were a top-level
+/// message in a file without a package. For example, a `.pkg.Root.Nested` must become `.Root.Nested`.
+fn strip_type_name_prefix(descriptor: &mut prost_types::DescriptorProto, root_full_name: &str) {
+    let old_root = format!(".{root_full_name}");
+    let new_root = format!(".{}", descriptor.name());
+    if old_root == new_root {
+        return;
+    }
+    let mut pending = vec![descriptor];
+    while let Some(message) = pending.pop() {
+        for field in &mut message.field {
+            if let Some(rest) = field
+                .type_name
+                .as_deref()
+                .and_then(|type_name| type_name.strip_prefix(&old_root))
+                .filter(|rest| rest.is_empty() || rest.starts_with('.'))
+            {
+                field.type_name = Some(format!("{new_root}{rest}"));
+            }
+        }
+        pending.extend(&mut message.nested_type);
+    }
+}
+
 impl From<vector_common::Error> for BigqueryRequestBuilderError {
     fn from(error: vector_common::Error) -> Self {
         BigqueryRequestBuilderError::ProtobufEncoding {
@@ -71,6 +97,7 @@ impl From<vector_common::Error> for BigqueryRequestBuilderError {
 pub(super) struct BigqueryRequestMetadata {
     request_metadata: RequestMetadata,
     finalizers: EventFinalizers,
+    rows: Vec<BigqueryRow>,
 }
 
 pub(super) struct BigqueryRequestBuilder {
@@ -87,7 +114,7 @@ impl BigqueryRequestBuilder {
         protobuf_serializer: ProtobufSerializer,
         write_stream: String,
     ) -> Result<Self, BigqueryRequestBuilderError> {
-        let descriptor_proto = protobuf_serializer.descriptor_proto().clone();
+        let mut descriptor_proto = protobuf_serializer.descriptor_proto().clone();
         let root_full_name = protobuf_serializer.message_full_name();
 
         // The Storage Write API expects rows with proto2 semantics, especially for default values.
@@ -104,6 +131,9 @@ impl BigqueryRequestBuilder {
                 type_name,
             });
         }
+
+        // Because the entire proto is self-contained, we can rewrite the roots.
+        strip_type_name_prefix(&mut descriptor_proto, root_full_name);
         let proto_schema = proto::ProtoSchema {
             proto_descriptor: Some(descriptor_proto),
         };
@@ -140,22 +170,29 @@ impl BigqueryRequestBuilder {
         })
     }
 
-    fn build_proto_data(
+    /// Builds the request metadata and payload for a chunk of rows.
+    fn finish_chunk(
         &self,
+        rows: Vec<BigqueryRow>,
         serialized_rows: Vec<Bytes>,
-    ) -> (NonZeroUsize, proto::append_rows_request::ProtoData) {
+    ) -> (
+        BigqueryRequestMetadata,
+        proto::append_rows_request::ProtoData,
+    ) {
         let proto_data = proto::append_rows_request::ProtoData {
             writer_schema: Some(self.proto_schema.clone()),
             rows: Some(proto::ProtoRows { serialized_rows }),
         };
         let size = NonZeroUsize::new(proto_data.encoded_len())
             .expect("encoded payload can never be empty");
-        (size, proto_data)
+        let (finalizers, metadata) = BigqueryRow::merged(&rows);
+        let metadata = BigqueryRequestMetadata {
+            request_metadata: metadata.with_request_size(size),
+            finalizers,
+            rows,
+        };
+        (metadata, proto_data)
     }
-}
-
-fn empty_chunk_metadata() -> RequestMetadataBuilder {
-    RequestMetadataBuilder::new(0, 0, config::telemetry().create_request_count_byte_size())
 }
 
 /// Marks an event as rejected so acknowledging sources don't treat it as delivered.
@@ -177,9 +214,7 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
         let max_serialized_rows_len =
             MAX_BATCH_PAYLOAD_SIZE - self.request_overhead - LENGTH_PREFIX_BUFFER;
         let mut results = vec![];
-        let mut event_finalizers = EventFinalizers::DEFAULT;
-        let mut chunk_metadata = empty_chunk_metadata();
-
+        let mut rows = vec![];
         let mut serialized_rows: Vec<Bytes> = vec![];
         let mut serialized_rows_len = 0;
         for mut event in input {
@@ -210,35 +245,25 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
 
             if row_framed_size + serialized_rows_len > max_serialized_rows_len {
                 // Adding this event would overflow the current chunk so flush it first.
-                let (size, proto_data) = self.build_proto_data(serialized_rows);
-                results.push(Ok((
-                    BigqueryRequestMetadata {
-                        finalizers: event_finalizers,
-                        request_metadata: chunk_metadata.with_request_size(size),
-                    },
-                    proto_data,
+                results.push(Ok(self.finish_chunk(
+                    std::mem::take(&mut rows),
+                    std::mem::take(&mut serialized_rows),
                 )));
-                event_finalizers = EventFinalizers::DEFAULT;
-                chunk_metadata = empty_chunk_metadata();
                 serialized_rows_len = 0;
-                serialized_rows = vec![];
             }
-            chunk_metadata.merge(event_metadata);
-            event_finalizers.merge(finalizers);
+            // Keeping each row's finalizers and metadata costs an allocation per event, but lets
+            // rows BigQuery reports errors for be rejected individually.
+            rows.push(BigqueryRow {
+                finalizers,
+                metadata: event_metadata,
+            });
             serialized_rows_len += row_framed_size;
             serialized_rows.push(bytes.freeze());
         }
 
         // flush the final chunk if there are any events left.
         if !serialized_rows.is_empty() {
-            let (size, proto_data) = self.build_proto_data(serialized_rows);
-            results.push(Ok((
-                BigqueryRequestMetadata {
-                    finalizers: event_finalizers,
-                    request_metadata: chunk_metadata.with_request_size(size),
-                },
-                proto_data,
-            )));
+            results.push(Ok(self.finish_chunk(rows, serialized_rows)));
         }
         results
     }
@@ -257,6 +282,7 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
             request,
             metadata: metadata.request_metadata,
             finalizers: metadata.finalizers,
+            rows: metadata.rows.into(),
             uncompressed_size,
         }
     }

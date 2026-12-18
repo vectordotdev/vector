@@ -61,6 +61,13 @@ fn event_generator(index: usize) -> Event {
         ),
         ("message".into(), Value::from(random_string(64))),
         ("user".into(), Value::from("Bob".to_string())),
+        (
+            "nested".into(),
+            Value::Object(BTreeMap::from([
+                ("host".into(), Value::from("vector-0")),
+                ("attempt".into(), Value::Integer(1)),
+            ])),
+        ),
     ]));
     Event::Log(LogEvent::from_parts(value, EventMetadata::default()))
 }
@@ -92,6 +99,8 @@ async fn create_sink() -> VectorSink {
         {auth_line}
         encoding.protobuf.desc_file = {desc_file_toml}
         encoding.protobuf.message_type = "test.Integration"
+        # Fail the test instead of retrying forever if BigQuery doesn't accept the rows.
+        request.retry_attempts = 2
     "#};
     let (bigquery_config, cx) =
         crate::sinks::util::test::load_sink::<BigqueryConfig>(&config).unwrap();
