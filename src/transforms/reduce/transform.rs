@@ -1047,4 +1047,19 @@ mod test {
         }))
         .await;
     }
+
+    #[test]
+    fn strategy_on_field_with_dot_is_applied_once_per_event() {
+        let path = parse_target_path("\"a.b\"").unwrap();
+        let strategies = IndexMap::from([(path.clone(), MergeStrategy::Concat)]);
+
+        let mut state = ReduceState::new();
+        for _ in 0..3 {
+            let event = LogEvent::from(Value::from(btreemap! {"a.b" => "x"}));
+            state.add_event(&event, &strategies);
+        }
+
+        let output = state.flush();
+        assert_eq!(output.get(&path), Some(&Value::Bytes("x x x".into())));
+    }
 }
