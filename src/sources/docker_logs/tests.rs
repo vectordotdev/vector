@@ -853,6 +853,42 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn log_longer_than_16kb_vector_namespace() {
+        trace_init();
+        let schema_definitions = DockerLogsConfig::default()
+            .outputs(LogNamespace::Vector)
+            .first()
+            .unwrap()
+            .schema_definition
+            .clone();
+
+        assert_source_compliance(&SOURCE_TAGS, async {
+            let message = "0".repeat(20 * 1024);
+            let name = "vector_test_log_longer_than_16kb_namespaced";
+
+            let out = source_with(&[name], None, Some(true)).await;
+
+            let docker = docker(None, None).unwrap();
+
+            let id = container_log_n(1, name, None, message.as_str(), &docker).await;
+            let events = collect_n(out, 1).await;
+            container_remove(&id, &docker).await;
+
+            schema_definitions
+                .unwrap()
+                .assert_valid_for_event(&events[0]);
+            let actual = events[0]
+                .as_log()
+                .get(event_path!())
+                .unwrap()
+                .to_string_lossy();
+            assert_eq!(actual.len(), message.len());
+            assert_eq!(actual, message);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn merge_multiline_vector_namespace() {
         assert_source_compliance(&SOURCE_TAGS, async {
             trace_init();

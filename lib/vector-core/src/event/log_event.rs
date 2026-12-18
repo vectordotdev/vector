@@ -514,10 +514,8 @@ impl LogEvent {
     }
 
     /// Merge all fields specified at `fields` from `incoming` to `current`.
-    /// Note that `fields` containing dots and other special characters will be treated as a single segment.
-    pub fn merge(&mut self, mut incoming: LogEvent, fields: &[impl AsRef<str>]) {
-        for field in fields {
-            let field_path = event_path!(field.as_ref());
+    pub fn merge(&mut self, mut incoming: LogEvent, fields: &[OwnedTargetPath]) {
+        for field_path in fields {
             let Some(incoming_val) = incoming.remove(field_path) else {
                 continue;
             };
@@ -845,7 +843,7 @@ impl tracing::field::Visit for LogEvent {
 mod test {
     use lookup::event_path;
     use uuid::Version;
-    use vrl::{btreemap, value};
+    use vrl::{btreemap, owned_event_path, value};
 
     use super::*;
     use crate::test_util::open_fixture;
@@ -1090,10 +1088,10 @@ mod test {
         // Only the ones listed will be merged from the `incoming` event
         // to the `current`.
         let fields_to_merge = vec![
-            "merge".to_string(),
-            "merge_a".to_string(),
-            "merge_b".to_string(),
-            "merge_c".to_string(),
+            owned_event_path!("merge"),
+            owned_event_path!("merge_a"),
+            owned_event_path!("merge_b"),
+            owned_event_path!("merge_c"),
         ];
 
         let current = {
