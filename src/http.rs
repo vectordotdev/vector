@@ -414,14 +414,22 @@ fn classify_accept_error(error: &TlsError) -> AcceptErrorAction {
         std::io::ErrorKind::ConnectionRefused
         | std::io::ErrorKind::ConnectionAborted
         | std::io::ErrorKind::ConnectionReset => AcceptErrorAction::Skip,
-        _ => match source.raw_os_error() {
-            #[cfg(unix)]
-            Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP) => {
-                AcceptErrorAction::Fatal
-            }
-            _ => AcceptErrorAction::Backoff,
-        },
+        _ if is_unusable_listener_error(source) => AcceptErrorAction::Fatal,
+        _ => AcceptErrorAction::Backoff,
     }
+}
+
+#[cfg(unix)]
+fn is_unusable_listener_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(not(unix))]
+const fn is_unusable_listener_error(_error: &std::io::Error) -> bool {
+    false
 }
 
 /// Serves HTTP/1.1 and HTTP/2 (prior knowledge or ALPN) on the connections from `incoming`
