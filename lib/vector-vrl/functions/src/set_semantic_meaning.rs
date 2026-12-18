@@ -37,7 +37,7 @@ impl Function for SetSemanticMeaning {
         "set_semantic_meaning"
     }
 
-    fn usage(&self) -> &'static str {
+    fn description(&self) -> &'static str {
         indoc! {"Sets a semantic meaning for an event."}
     }
 
@@ -52,6 +52,10 @@ impl Function for SetSemanticMeaning {
 
     fn category(&self) -> &'static str {
         Category::Event.as_ref()
+    }
+
+    fn warn_on_unused_result(&self) -> bool {
+        false
     }
 
     fn return_kind(&self) -> u16 {
@@ -134,7 +138,7 @@ impl Function for SetSemanticMeaning {
                 labels: vec![
                     Label::primary("cannot assign semantic meaning to non-existing field", span),
                     Label::context(
-                        format!("field \".{}\" is not known to exist for all events", &path),
+                        format!("field \".{path}\" is not known to exist for all events"),
                         span,
                     ),
                 ],
@@ -154,16 +158,10 @@ impl Function for SetSemanticMeaning {
                     message: "semantic meaning referencing two different fields".to_owned(),
                     labels: vec![
                         Label::primary(
-                            format!(
-                                "semantic meaning \"{}\" must reference a single field",
-                                &meaning
-                            ),
+                            format!("semantic meaning \"{meaning}\" must reference a single field"),
                             span,
                         ),
-                        Label::context(
-                            format!("already referencing field \".{}\"", &duplicate),
-                            span,
-                        ),
+                        Label::context(format!("already referencing field \".{duplicate}\""), span),
                     ],
                     notes: vec![],
                 };
@@ -174,7 +172,7 @@ impl Function for SetSemanticMeaning {
             list.insert(meaning, path);
         }
 
-        Ok(SetSemanticMeaningFn.as_expr())
+        Ok(SetSemanticMeaningFn.into())
     }
 }
 
@@ -188,5 +186,43 @@ impl FunctionExpression for SetSemanticMeaningFn {
 
     fn type_def(&self, _: &TypeState) -> TypeDef {
         TypeDef::null().infallible().impure()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vrl::{
+        compiler::{CompileConfig, compile_with_state},
+        owned_value_path,
+    };
+
+    use super::*;
+
+    #[test]
+    fn standalone_call_registers_meaning_without_unused_result_warning() {
+        let source = indoc! {r#"
+            .foo = 1
+            set_semantic_meaning(.foo, "bar")
+            .foo
+        "#};
+        let mut config = CompileConfig::default();
+        config.set_custom(MeaningList::default());
+        let result = compile_with_state(
+            source,
+            &[Box::new(SetSemanticMeaning)],
+            &TypeState::default(),
+            config,
+        )
+        .unwrap();
+
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(
+            result
+                .config
+                .get_custom::<MeaningList>()
+                .unwrap()
+                .get("bar"),
+            Some(&OwnedTargetPath::event(owned_value_path!("foo"))),
+        );
     }
 }

@@ -8,7 +8,7 @@ _schemaDefinitions: "core::option::Option<vector::sources::util::multiline_confi
 			This setting must be configured in conjunction with `mode`.
 			"""
 		required: true
-		type: string: examples: ["^[\\s]+", "\\\\$", "^(INFO|ERROR) ", ";$"]
+		type: string: examples: [#"^[\s]+"#, #"\\$"#, "^(INFO|ERROR) ", ";$"]
 	}
 	mode: {
 		description: """
@@ -47,7 +47,7 @@ _schemaDefinitions: "core::option::Option<vector::sources::util::multiline_confi
 	start_pattern: {
 		description: "Regular expression pattern that is used to match the start of a new message."
 		required:    true
-		type: string: examples: ["^[\\s]+", "\\\\$", "^(INFO|ERROR) ", ";$"]
+		type: string: examples: [#"^[\s]+"#, #"\\$"#, "^(INFO|ERROR) ", ";$"]
 	}
 	timeout_ms: {
 		description: """
@@ -58,7 +58,7 @@ _schemaDefinitions: "core::option::Option<vector::sources::util::multiline_confi
 		required: true
 		type: uint: {
 			examples: [1000, 600000]
-			unit: "milliseconds"
+			unit:     "milliseconds"
 		}
 	}
 }

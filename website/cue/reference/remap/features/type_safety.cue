@@ -12,7 +12,7 @@ remap: features: type_safety: {
 
 	characteristics: {
 		progressive: {
-			title:       "Progressive type safety"
+			title: "Progressive type safety"
 			description: """
 				VRL's type-safety is _progressive_, meaning it will implement type-safety for any value for which it
 				knows the type. Because observability data can be quite unpredictable, it's not always known which
@@ -20,7 +20,7 @@ remap: features: type_safety: {
 				evaluated, type information is built up and used at compile-time to enforce type-safety. Let's look
 				at an example:
 
-				```coffee
+				```vrl
 				.foo # any
 				.foo = downcase!(.foo) # string
 				.foo = upcase(.foo) # string
@@ -39,7 +39,7 @@ remap: features: type_safety: {
 				To avoid error handling for argument errors, you can specify the types of your fields at the top
 				of your VRL script:
 
-				```coffee
+				```vrl
 				.foo = string!(.foo) # string
 
 				.foo = downcase(.foo) # string

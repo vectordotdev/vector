@@ -6,7 +6,7 @@ use vrl::{event_path, value::Value};
 
 use super::{config::*, error::*, parser::*, xml_parser::*};
 use crate::{
-    config::{SourceAcknowledgementsConfig, SourceConfig},
+    config::SourceConfig,
     test_util::components::{SOURCE_TAGS, run_and_assert_source_compliance},
 };
 
@@ -29,7 +29,6 @@ fn create_test_config() -> WindowsEventLogConfig {
         events_per_second: 0,
         max_event_data_length: 0,
         checkpoint_interval_secs: 5,
-        acknowledgements: SourceAcknowledgementsConfig::default(),
         render_message: false,
     }
 }
@@ -1194,103 +1193,12 @@ mod fault_tolerance_tests {
 
 #[cfg(test)]
 mod acknowledgement_tests {
-    use indoc::indoc;
-
     use super::*;
-    use crate::config::{SourceAcknowledgementsConfig, SourceConfig};
-
-    #[test]
-    fn test_acknowledgements_config_default_disabled() {
-        let config = WindowsEventLogConfig::default();
-        // Acknowledgements should be disabled by default
-        assert!(
-            !config.acknowledgements.enabled(),
-            "Acknowledgements should be disabled by default"
-        );
-    }
-
-    #[test]
-    fn test_acknowledgements_config_enabled() {
-        let mut config = create_test_config();
-        config.acknowledgements = SourceAcknowledgementsConfig::from(true);
-        assert!(
-            config.acknowledgements.enabled(),
-            "Acknowledgements should be enabled when configured"
-        );
-    }
+    use crate::config::SourceConfig;
 
     #[test]
     fn test_can_acknowledge_returns_true() {
-        let config = WindowsEventLogConfig::default();
-        assert!(
-            config.can_acknowledge(),
-            "can_acknowledge() should return true to support acknowledgements"
-        );
-    }
-
-    #[test]
-    fn test_acknowledgements_config_serialization() {
-        // Test that acknowledgements config serializes correctly
-        let config = WindowsEventLogConfig {
-            acknowledgements: SourceAcknowledgementsConfig::from(true),
-            ..Default::default()
-        };
-
-        let serialized = serde_json::to_string(&config).expect("serialization should succeed");
-        assert!(
-            serialized.contains("acknowledgements"),
-            "Serialized config should contain acknowledgements field"
-        );
-
-        // Test deserialization
-        let deserialized: WindowsEventLogConfig =
-            serde_json::from_str(&serialized).expect("deserialization should succeed");
-        assert!(
-            deserialized.acknowledgements.enabled(),
-            "Acknowledgements should be enabled after deserialization"
-        );
-    }
-
-    #[test]
-    fn test_acknowledgements_toml_parsing() {
-        // Test parsing from YAML with acknowledgements enabled
-        let yaml_with_acks = indoc! {r"
-            channels:
-              - System
-            acknowledgements: true
-        "};
-        let config: WindowsEventLogConfig =
-            serde_yaml::from_str(yaml_with_acks).expect("YAML parsing should succeed");
-        assert!(
-            config.acknowledgements.enabled(),
-            "Acknowledgements should be enabled from YAML"
-        );
-
-        // Test parsing with acknowledgements as struct
-        let yaml_with_acks_struct = indoc! {r"
-            channels:
-              - System
-            acknowledgements:
-              enabled: true
-        "};
-        let config: WindowsEventLogConfig =
-            serde_yaml::from_str(yaml_with_acks_struct).expect("YAML parsing should succeed");
-        assert!(
-            config.acknowledgements.enabled(),
-            "Acknowledgements should be enabled from YAML struct"
-        );
-
-        // Test parsing without acknowledgements (default)
-        let yaml_without_acks = indoc! {r"
-            channels:
-              - System
-        "};
-        let config: WindowsEventLogConfig =
-            serde_yaml::from_str(yaml_without_acks).expect("YAML parsing should succeed");
-        assert!(
-            !config.acknowledgements.enabled(),
-            "Acknowledgements should be disabled by default"
-        );
+        assert!(WindowsEventLogConfig::default().can_acknowledge());
     }
 }
 

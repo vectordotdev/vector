@@ -10,7 +10,7 @@ env:
   BIGQUERY_EMULATOR_ADDRESS: http://bigquery-emulator:9060
 
 matrix:
-  version: [latest]
+  version: ["594.0.0"]
 
 # changes to these files/paths will invoke the integration test in CI
 # expressions are evaluated using https://github.com/micromatch/picomatch

@@ -1,5 +1,5 @@
 remap: concepts: function: {
-	title:       "Function"
+	title: "Function"
 	description: """
 		Like most languages, VRL includes [functions](\(urls.vrl_functions)) that represent named
 		procedures designed to accomplish specific tasks. Functions are the highest-level construct
@@ -9,7 +9,7 @@ remap: concepts: function: {
 
 	characteristics: {
 		fallibility: {
-			title:       "Fallibility"
+			title: "Fallibility"
 			description: """
 				Some VRL functions are *fallible*, meaning that they can error. Any potential errors
 				thrown by fallible functions must be handled, a requirement enforced at compile

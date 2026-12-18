@@ -5,6 +5,7 @@ use crate::sinks::{
     prelude::*,
     util::http::HttpRequest,
 };
+use vector_lib::internal_event::emit;
 
 pub(super) struct LogsSinkSetting {
     pub dbname: ConfinedTemplate,
@@ -55,7 +56,7 @@ where
                 batcher_settings.timeout,
                 |_| batcher_settings.as_byte_size_config(),
             )
-            .filter_map(|(key, batch)| async move { key.map(move |k| (k, batch)) })
+            .filter_map(|result| async move { result.ok() })
             .request_builder(
                 default_request_builder_concurrency_limit(),
                 self.request_builder,
@@ -63,7 +64,7 @@ where
             .filter_map(|request| async {
                 match request {
                     Err(error) => {
-                        emit!(SinkRequestBuildError { error });
+                        emit(SinkRequestBuildError { error });
                         None
                     }
                     Ok(req) => Some(req),

@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use vector_lib::internal_event::emit;
 
 use bytes::Bytes;
 use pulsar::{
@@ -17,6 +18,7 @@ use crate::{
 
 #[derive(Clone)]
 pub(super) struct PulsarRequest {
+    pub(super) finalizers: EventFinalizers,
     pub body: Bytes,
     pub metadata: PulsarMetadata,
     pub request_metadata: RequestMetadata,
@@ -43,7 +45,7 @@ impl DriverResponse for PulsarResponse {
 
 impl Finalizable for PulsarRequest {
     fn take_finalizers(&mut self) -> EventFinalizers {
-        std::mem::take(&mut self.metadata.finalizers)
+        std::mem::take(&mut self.finalizers)
     }
 }
 
@@ -141,15 +143,15 @@ impl<Exe: Executor> Service<PulsarRequest> for PulsarService<Exe> {
                             .into_events_estimated_json_encoded_byte_size(),
                     }),
                     Err(e) => {
-                        emit!(PulsarSendingError {
+                        emit(PulsarSendingError {
                             error: Box::new(PulsarError::Custom("failed to send".to_string())),
-                            count: 1
+                            count: 1,
                         });
                         Err(e)
                     }
                 },
                 Err(e) => {
-                    emit!(PulsarSendingError {
+                    emit(PulsarSendingError {
                         error: Box::new(PulsarError::Custom("failed to send".to_string())),
                         count: 1,
                     });

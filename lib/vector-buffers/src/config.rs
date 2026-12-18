@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use snafu::{ResultExt, Snafu};
-use tracing::Span;
+use tracing::{Span, warn};
 use vector_common::{config::ComponentKey, finalization::Finalizable};
 use vector_config::configurable_component;
 
@@ -205,15 +205,17 @@ impl DiskUsage {
 #[serde(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryBufferSize {
-    /// The maximum number of events allowed in the buffer.
-    MaxEvents(#[serde(default = "memory_buffer_default_max_events")] NonZeroUsize),
-
+    // Try max_size before the default max_events form so an explicit byte limit is coerced.
     // Doc string is duplicated here as a workaround due to a name collision with the `max_size`
     // field with the DiskV2 variant of `BufferType`.
     /// The maximum allowed amount of allocated memory the buffer can hold.
     ///
     /// If `type = "disk"` then must be at least ~256 megabytes (268435488 bytes).
     MaxSize(#[configurable(metadata(docs::type_unit = "bytes"))] NonZeroUsize),
+
+    /// The maximum number of events allowed in the buffer.
+    #[configurable(metadata(serde::optional_tag = "max_events"))]
+    MaxEvents(#[serde(default = "memory_buffer_default_max_events")] NonZeroUsize),
 }
 
 /// A specific type of buffer stage.
@@ -397,6 +399,20 @@ impl BufferConfig {
         }
     }
 
+    fn has_nonstandard_overflow(&self) -> bool {
+        let stages = self.stages();
+        let overflows = stages.iter().any(|stage| match stage {
+            BufferType::Memory { when_full, .. } | BufferType::DiskV2 { when_full, .. } => {
+                *when_full == WhenFull::Overflow
+            }
+        });
+        overflows
+            && !matches!(
+                stages,
+                [BufferType::Memory { .. }, BufferType::DiskV2 { .. }]
+            )
+    }
+
     /// Builds the buffer components represented by this configuration.
     ///
     /// The caller gets back a `Sink` and `Stream` implementation that represent a way to push items
@@ -418,6 +434,16 @@ impl BufferConfig {
     where
         T: Bufferable + Clone + Finalizable,
     {
+        if self.has_nonstandard_overflow() {
+            warn!(
+                %buffer_id,
+                stage_count = self.stages().len(),
+                "This buffer layout is deprecated. The only supported layout is memory -> disk. \
+                 Please refer to this github discussion for more information: \
+                 https://github.com/vectordotdev/vector/discussions/27607"
+            );
+        }
+
         let mut builder = TopologyBuilder::default();
 
         for stage in self.stages() {
@@ -449,6 +475,38 @@ mod test {
         assert_eq!(config.stages().len(), expected_stages.len());
         for (actual, expected) in config.stages().iter().zip(expected_stages) {
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn nonstandard_overflow_topologies() {
+        let memory = |when_full| BufferType::Memory {
+            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
+            when_full,
+        };
+        let disk = |when_full| BufferType::DiskV2 {
+            max_size: NonZeroU64::new(268_435_488).unwrap(),
+            when_full,
+        };
+        let memory_overflow = memory(WhenFull::Overflow);
+        let memory_block = memory(WhenFull::Block);
+        let disk_overflow = disk(WhenFull::Overflow);
+        let disk_block = disk(WhenFull::Block);
+
+        assert!(!BufferConfig::Single(memory_block).has_nonstandard_overflow());
+        assert!(!BufferConfig::Single(disk_block).has_nonstandard_overflow());
+        assert!(BufferConfig::Single(memory_overflow).has_nonstandard_overflow());
+
+        for (stages, expected) in [
+            (vec![memory_overflow, disk_block], false),
+            (vec![memory_overflow, disk(WhenFull::DropNewest)], false),
+            (vec![memory_overflow, memory_block], true),
+            (vec![disk_overflow, memory_block], true),
+            (vec![disk_overflow, disk_block], true),
+            (vec![memory_overflow, memory_overflow, disk_block], true),
+        ] {
+            let config = BufferConfig::Chained(stages);
+            assert_eq!(config.has_nonstandard_overflow(), expected, "{config:?}");
         }
     }
 

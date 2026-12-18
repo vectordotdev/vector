@@ -264,6 +264,8 @@ where
     writer_notify: Notify,
     // Tracks when writer has fully shutdown.
     writer_done: AtomicBool,
+    // Tracks when the reader has been dropped, after which a writer waiting for space never wakes.
+    reader_closed: AtomicBool,
     // Number of pending record acknowledgements that have yeet to be consumed by the reader.
     pending_acks: AtomicU64,
     // The file ID offset of the reader past the acknowledged reader file ID.
@@ -596,6 +598,18 @@ where
         self.writer_done.load(Ordering::Acquire)
     }
 
+    /// Marks the reader as closed and wakes a writer waiting for it, so that the writer can fail
+    /// instead of waiting for space the reader will never free.
+    pub fn mark_reader_closed(&self) {
+        self.reader_closed.store(true, Ordering::Release);
+        self.notify_reader_waiters();
+    }
+
+    /// Returns `true` if the reader was marked as closed.
+    pub fn is_reader_closed(&self) -> bool {
+        self.reader_closed.load(Ordering::Acquire)
+    }
+
     /// Increments the pending acknowledgement counter by the given amount.
     pub fn increment_pending_acks(&self, amount: u64) {
         self.pending_acks.fetch_add(amount, Ordering::AcqRel);
@@ -643,11 +657,11 @@ where
         let new_reader_file_id = self.state().increment_reader_file_id();
 
         // We ignore the return value because when the value is already zero, we don't want to do an
-        // update, so we return `None`, which causes `fetch_update` to return `Err`.  It's not
+        // update, so we return `None`, which causes `try_update` to return `Err`.  It's not
         // really an error, we just wanted to avoid the extra atomic compare/exchange.
         //
         // Basically, this call is actually infallible for our purposes.
-        let result = self.unacked_reader_file_id_offset.fetch_update(
+        let result = self.unacked_reader_file_id_offset.try_update(
             Ordering::Release,
             Ordering::Relaxed,
             |n| {
@@ -669,16 +683,11 @@ where
     /// receives `true` is responsible for flushing the necessary files.
     pub fn should_flush(&self) -> bool {
         let last_flush = self.last_flush.load();
-        if last_flush.elapsed() > self.config.flush_interval
+        last_flush.elapsed() > self.config.flush_interval
             && self
                 .last_flush
                 .compare_exchange(last_flush, Instant::now())
                 .is_ok()
-        {
-            return true;
-        }
-
-        false
     }
 
     /// Flushes the memory-mapped file backing the ledger to disk.
@@ -836,6 +845,7 @@ where
             reader_notify: Notify::new(),
             writer_notify: Notify::new(),
             writer_done: AtomicBool::new(false),
+            reader_closed: AtomicBool::new(false),
             pending_acks: AtomicU64::new(0),
             unacked_reader_file_id_offset: AtomicU16::new(0),
             data_file_cleanup: DataFileCleanupState::new(cleanup_reader_file_id),
@@ -856,13 +866,21 @@ where
         Ok(ledger)
     }
 
+    /// Spawns the task that applies reader acknowledgements to the ledger.
+    ///
+    /// The task holds only a weak reference so that dropping the last buffer handle releases the
+    /// ledger, and its lock file, immediately instead of whenever the task next gets polled.
     #[must_use]
-    pub(super) fn spawn_finalizer(self: Arc<Self>) -> OrderedFinalizer<u64> {
+    pub(super) fn spawn_finalizer(self: &Arc<Self>) -> OrderedFinalizer<u64> {
         let (finalizer, mut stream) = OrderedFinalizer::new(None);
+        let ledger = Arc::downgrade(self);
         vector_common::spawn_in_current_span(async move {
             while let Some((_status, amount)) = stream.next().await {
-                self.increment_pending_acks(amount);
-                self.notify_writer_waiters();
+                let Some(ledger) = ledger.upgrade() else {
+                    break;
+                };
+                ledger.increment_pending_acks(amount);
+                ledger.notify_writer_waiters();
             }
         });
         finalizer

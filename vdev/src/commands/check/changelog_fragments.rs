@@ -111,7 +111,7 @@ fn has_added_deprecation_announcement(repo_root: &Path, merge_base: &str) -> Res
 
     let notices = deprecation::read_all(repo_root)?;
     let current = CargoToml::load_from(&repo_root.join("Cargo.toml"))?;
-    let current = Version::parse(&current.package.version)?;
+    let current = Version::parse(&current.workspace.package.version)?;
     // Release pages match the full version, with development suffixes removed.
     let release = Version::new(current.major, current.minor, current.patch);
     let has_announcement = notices.active.iter().any(|notice| {
@@ -354,6 +354,23 @@ mod tests {
     }
 
     #[test]
+    fn validates_perf_fragment_without_breaking_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let filename = "websocket_batching.perf.md";
+        let path = tmp.path().join(filename);
+        let fragment_type = validate_filename(filename).unwrap();
+        std::fs::write(
+            &path,
+            "Reduced CPU usage in the websocket source.\n\nauthors: alice\n",
+        )
+        .unwrap();
+        validate_contents(&path, filename, fragment_type).unwrap();
+
+        std::fs::write(&path, "Reduced CPU usage in the websocket source.\n").unwrap();
+        assert!(validate_contents(&path, filename, fragment_type).is_err());
+    }
+
+    #[test]
     fn valid_breaking_fragments() {
         for (title, migration) in [
             (
@@ -383,6 +400,7 @@ mod tests {
             "Not Valid!",
             "vrl-changelog",
             "vector-changelog",
+            "performance-improvements",
             "bug-fixes",
             "upgrade-guide-bug-fixes",
         ] {

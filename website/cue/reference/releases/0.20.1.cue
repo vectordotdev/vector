@@ -16,7 +16,7 @@ releases: "0.20.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["unit tests"]
 			description: """
 				Unit tests no longer panic when `extract_from` or `no_outputs_from` has an invalid input.
@@ -24,7 +24,7 @@ releases: "0.20.1": {
 			pr_numbers: [11340]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["unit tests"]
 			description: """
 				Unit tests no longer output warnings for unconsumed outputs.
@@ -32,7 +32,7 @@ releases: "0.20.1": {
 			pr_numbers: [11345]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source", "observability"]
 			description: """
 				The `socket` source `component_received_events_total`, `component_received_event_bytes_total` metrics were corrected.
@@ -40,7 +40,7 @@ releases: "0.20.1": {
 			pr_numbers: [11490]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffer"]
 			description: """
 				Configuring a sink buffer with a value of `0` for `max_events` or `max_size` now returns a boot time error rather than panicking.
@@ -48,7 +48,7 @@ releases: "0.20.1": {
 			pr_numbers: [11829]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffer"]
 			description: """
 				When using `buffer.on_full` of `drop_newest`, buffers were dropping events before they were actually
@@ -57,7 +57,7 @@ releases: "0.20.1": {
 			pr_numbers: [11832, 11988]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source"]
 			description: """
 				Previously idle connections would cause the `socket` source to cease processing due to Vector's rate
