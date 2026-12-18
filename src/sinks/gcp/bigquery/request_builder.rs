@@ -3,16 +3,19 @@ use bytes::{Bytes, BytesMut};
 use prost::{Message, encoding::encoded_len_varint};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use tokio_util::codec::Encoder;
-use vector_lib::event::{EventStatus, Finalizable};
-use vector_lib::internal_event::{ComponentEventsDropped, UNINTENTIONAL};
+use vector_lib::event::Finalizable;
+use vector_lib::internal_event::{ComponentEventsDropped, UNINTENTIONAL, emit};
 use vector_lib::request_metadata::RequestMetadata;
+use vector_lib::sink::PreparationError;
 
 use super::proto::google::cloud::bigquery::storage::v1 as proto;
 use super::service::{BigqueryRequest, BigqueryRow};
 use crate::event::{Event, EventFinalizers};
 use crate::sinks::util::IncrementalRequestBuilder;
 use crate::sinks::util::metadata::RequestMetadataBuilder;
+use crate::sinks::util::request_builder::{EncodedChunk, IncrementalPayloads};
 
 // 10MB maximum request size:
 // https://cloud.google.com/bigquery/docs/reference/storage/rpc/google.cloud.bigquery.storage.v1#appendrowsrequest
@@ -96,9 +99,14 @@ impl From<vector_common::Error> for BigqueryRequestBuilderError {
 #[derive(Default)]
 pub(super) struct BigqueryRequestMetadata {
     request_metadata: RequestMetadata,
-    finalizers: EventFinalizers,
     rows: Vec<BigqueryRow>,
 }
+
+type Chunk = EncodedChunk<
+    BigqueryRequestMetadata,
+    proto::append_rows_request::ProtoData,
+    BigqueryRequestBuilderError,
+>;
 
 pub(super) struct BigqueryRequestBuilder {
     protobuf_serializer: ProtobufSerializer,
@@ -171,14 +179,7 @@ impl BigqueryRequestBuilder {
     }
 
     /// Builds the request metadata and payload for a chunk of rows.
-    fn finish_chunk(
-        &self,
-        rows: Vec<BigqueryRow>,
-        serialized_rows: Vec<Bytes>,
-    ) -> (
-        BigqueryRequestMetadata,
-        proto::append_rows_request::ProtoData,
-    ) {
+    fn finish_chunk(&self, rows: Vec<BigqueryRow>, serialized_rows: Vec<Bytes>) -> Chunk {
         let proto_data = proto::append_rows_request::ProtoData {
             writer_schema: Some(self.proto_schema.clone()),
             rows: Some(proto::ProtoRows { serialized_rows }),
@@ -188,17 +189,26 @@ impl BigqueryRequestBuilder {
         let (finalizers, metadata) = BigqueryRow::merged(&rows);
         let metadata = BigqueryRequestMetadata {
             request_metadata: metadata.with_request_size(size),
-            finalizers,
             rows,
         };
-        (metadata, proto_data)
+        EncodedChunk {
+            result: Ok((metadata, proto_data)),
+            finalizers,
+        }
     }
 }
 
-/// Marks an event as rejected so acknowledging sources don't treat it as delivered.
-fn reject_event(finalizers: &EventFinalizers, reason: &'static str) {
-    finalizers.update_status(EventStatus::Rejected);
-    emit!(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
+/// A chunk for an event that can't be sent. It will be finalized as `Rejected`.
+fn rejected_event(
+    finalizers: EventFinalizers,
+    reason: &'static str,
+    error: BigqueryRequestBuilderError,
+) -> Chunk {
+    emit(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
+    EncodedChunk {
+        result: Err(PreparationError::Permanent(error)),
+        finalizers,
+    }
 }
 
 impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
@@ -210,7 +220,7 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
     fn encode_events_incremental(
         &mut self,
         input: Vec<Event>,
-    ) -> Vec<Result<(Self::Metadata, Self::Payload), Self::Error>> {
+    ) -> IncrementalPayloads<Self::Metadata, Self::Payload, Self::Error> {
         let max_serialized_rows_len =
             MAX_BATCH_PAYLOAD_SIZE - self.request_overhead - LENGTH_PREFIX_BUFFER;
         let mut results = vec![];
@@ -222,10 +232,13 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
             let event_metadata = RequestMetadataBuilder::from_event(&event);
             let mut bytes = BytesMut::new();
             if let Err(e) = self.protobuf_serializer.encode(event, &mut bytes) {
-                reject_event(&finalizers, "Failed to encode event.");
-                results.push(Err(BigqueryRequestBuilderError::ProtobufEncoding {
-                    message: format!("{e}"),
-                }));
+                results.push(rejected_event(
+                    finalizers,
+                    "Failed to encode event.",
+                    BigqueryRequestBuilderError::ProtobufEncoding {
+                        message: format!("{e}"),
+                    },
+                ));
                 continue;
             }
 
@@ -234,21 +247,24 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
             let row_framed_size = bytes.len() + 1 + encoded_len_varint(bytes.len() as u64);
             if row_framed_size > max_serialized_rows_len {
                 // A single event that exceeds the limit cannot be sent in any request, reject it immediately.
-                reject_event(&finalizers, "Event is too large to send.");
-                results.push(Err(BigqueryRequestBuilderError::ProtobufEncoding {
-                    message: format!(
-                        "Event ({row_framed_size} bytes including proto framing) exceeds the maximum allowed serialized rows size ({max_serialized_rows_len} bytes).",
-                    ),
-                }));
+                results.push(rejected_event(
+                    finalizers,
+                    "Event is too large to send.",
+                    BigqueryRequestBuilderError::ProtobufEncoding {
+                        message: format!(
+                            "Event ({row_framed_size} bytes including proto framing) exceeds the maximum allowed serialized rows size ({max_serialized_rows_len} bytes).",
+                        ),
+                    },
+                ));
                 continue;
             }
 
             if row_framed_size + serialized_rows_len > max_serialized_rows_len {
                 // Adding this event would overflow the current chunk so flush it first.
-                results.push(Ok(self.finish_chunk(
+                results.push(self.finish_chunk(
                     std::mem::take(&mut rows),
                     std::mem::take(&mut serialized_rows),
-                )));
+                ));
                 serialized_rows_len = 0;
             }
             // Keeping each row's finalizers and metadata costs an allocation per event, but lets
@@ -263,12 +279,17 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
 
         // flush the final chunk if there are any events left.
         if !serialized_rows.is_empty() {
-            results.push(Ok(self.finish_chunk(rows, serialized_rows)));
+            results.push(self.finish_chunk(rows, serialized_rows));
         }
         results
     }
 
-    fn build_request(&mut self, metadata: Self::Metadata, payload: Self::Payload) -> Self::Request {
+    fn build_request(
+        &mut self,
+        metadata: Self::Metadata,
+        finalizers: EventFinalizers,
+        payload: Self::Payload,
+    ) -> Self::Request {
         let request = proto::AppendRowsRequest {
             write_stream: self.write_stream.clone(),
             offset: None, // not supported by _default stream
@@ -281,8 +302,9 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
         BigqueryRequest {
             request,
             metadata: metadata.request_metadata,
-            finalizers: metadata.finalizers,
+            finalizers,
             rows: metadata.rows.into(),
+            flagged: Arc::default(),
             uncompressed_size,
         }
     }
@@ -291,9 +313,8 @@ impl IncrementalRequestBuilder<Vec<Event>> for BigqueryRequestBuilder {
 #[cfg(test)]
 mod test {
     use crate::codecs::encoding::{ProtobufSerializerConfig, ProtobufSerializerOptions};
-    use crate::event::{Event, EventMetadata, LogEvent, Value};
+    use crate::event::{Event, EventMetadata, LogEvent, ObjectMap, Value};
     use bytes::{BufMut, Bytes, BytesMut};
-    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     use super::{BigqueryRequestBuilder, MAX_BATCH_PAYLOAD_SIZE};
@@ -303,7 +324,7 @@ mod test {
 
     fn make_oversized_event() -> Event {
         Event::Log(LogEvent::from_parts(
-            Value::Object(BTreeMap::from([(
+            Value::Object(ObjectMap::from([(
                 "email".into(),
                 Value::Bytes(Bytes::from_static(OVERSIZED_PAYLOAD)),
             )])),
@@ -347,7 +368,7 @@ mod test {
         let events = (0..128)
             .map(|_| {
                 Event::Log(LogEvent::from_parts(
-                    Value::Object(BTreeMap::from([
+                    Value::Object(ObjectMap::from([
                         ("name".into(), Value::Bytes(Bytes::from("hello world"))),
                         ("email".into(), Value::Bytes(data.clone().into())),
                     ])),
@@ -356,7 +377,7 @@ mod test {
             })
             .collect();
         let results = request_builder.encode_events_incremental(events);
-        assert!(results.iter().all(std::result::Result::is_ok));
+        assert!(results.iter().all(|chunk| chunk.result.is_ok()));
         assert!(results.len() > 1);
     }
 
@@ -365,14 +386,14 @@ mod test {
         let mut request_builder = make_request_builder();
         let results = request_builder.encode_events_incremental(vec![make_oversized_event()]);
         assert_eq!(results.len(), 1);
-        assert!(results[0].is_err());
+        assert!(results[0].result.is_err());
     }
 
     #[test]
     fn oversized_event_mixed_with_normal_event() {
         let mut request_builder = make_request_builder();
         let normal_event = Event::Log(LogEvent::from_parts(
-            Value::Object(BTreeMap::from([(
+            Value::Object(ObjectMap::from([(
                 "name".into(),
                 Value::Bytes(Bytes::from("hello")),
             )])),
@@ -380,7 +401,13 @@ mod test {
         ));
         let results =
             request_builder.encode_events_incremental(vec![normal_event, make_oversized_event()]);
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
-        assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+        assert_eq!(
+            results.iter().filter(|chunk| chunk.result.is_ok()).count(),
+            1
+        );
+        assert_eq!(
+            results.iter().filter(|chunk| chunk.result.is_err()).count(),
+            1
+        );
     }
 }

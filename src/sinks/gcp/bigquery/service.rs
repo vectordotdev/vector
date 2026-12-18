@@ -10,6 +10,7 @@ use tonic::metadata::{Ascii, MetadataValue};
 use tonic::{Request, Status};
 use tower::Service;
 use vector_http::{GrpcTransport, HttpError};
+use vector_lib::internal_event::emit;
 use vector_lib::{
     event::EventStatus,
     request_metadata::{GroupedCountByteSize, MetaDescriptive, RequestMetadata},
@@ -119,17 +120,34 @@ impl BigqueryRow {
     }
 }
 
-/// Rejects the rows BigQuery reported errors for, so acknowledging sources don't redeliver them.
+/// Rows removed from a request because BigQuery reported errors for them.
 ///
-/// `Rejected` takes precedence over the status the driver later applies to the whole request.
-fn reject_flagged_rows(rows: &[BigqueryRow], flagged: &BTreeSet<usize>, reason: String) {
-    for row in flagged.iter().filter_map(|index| rows.get(*index)) {
-        row.finalizers.update_status(EventStatus::Rejected);
+/// Their final status is decided once the outcome of the other rows is known. Rejecting them right away
+/// would make a batch notifier they share with the other rows report `Rejected`, even if the other
+/// rows later fail transiently and should be redelivered.
+#[derive(Clone, Debug, Default)]
+pub(super) struct FlaggedRows {
+    finalizers: EventFinalizers,
+    /// Number of rows, tracked separately because an event can have any number of finalizers.
+    count: usize,
+    reasons: Vec<String>,
+}
+
+impl FlaggedRows {
+    /// Rejects the rows, once the other rows were delivered.
+    ///
+    /// `Rejected` takes precedence over the `Delivered` status the driver later applies to the
+    /// whole request.
+    fn reject(&self) {
+        if self.count == 0 {
+            return;
+        }
+        self.finalizers.update_status(EventStatus::Rejected);
+        emit(GcpBigqueryRowsRejectedError {
+            reason: self.reasons.join("; "),
+            count: self.count,
+        });
     }
-    emit!(GcpBigqueryRowsRejectedError {
-        reason,
-        count: flagged.len(),
-    });
 }
 
 #[derive(Clone)]
@@ -138,12 +156,14 @@ pub(super) struct BigqueryRequest {
     pub metadata: RequestMetadata,
     pub finalizers: EventFinalizers,
     pub rows: Arc<[BigqueryRow]>,
+    /// Rows earlier attempts removed because BigQuery reported errors for them.
+    pub flagged: Arc<FlaggedRows>,
     pub uncompressed_size: usize,
 }
 
 impl BigqueryRequest {
     /// Returns the request without the rows at the `flagged` indices.
-    fn without_rows(mut self, flagged: &BTreeSet<usize>) -> Self {
+    fn without_rows(mut self, flagged: &BTreeSet<usize>, reason: &str) -> Self {
         let Some(proto::append_rows_request::Rows::ProtoRows(proto_data)) = &mut self.request.rows
         else {
             debug_assert!(false, "requests are always built with proto rows");
@@ -152,21 +172,26 @@ impl BigqueryRequest {
         let proto_rows = proto_data.rows.get_or_insert_default();
         let serialized_rows = std::mem::take(&mut proto_rows.serialized_rows);
         debug_assert_eq!(serialized_rows.len(), self.rows.len());
-        let (rows, serialized_rows): (Vec<_>, Vec<_>) = self
-            .rows
-            .iter()
-            .cloned()
-            .zip(serialized_rows)
-            .enumerate()
-            .filter(|(index, _)| !flagged.contains(index))
-            .map(|(_, row)| row)
-            .unzip();
-        proto_rows.serialized_rows = serialized_rows;
+        let mut set_aside = FlaggedRows::clone(&self.flagged);
+        let mut rows = Vec::with_capacity(self.rows.len());
+        let mut kept_serialized_rows = Vec::with_capacity(self.rows.len());
+        for (index, (row, serialized_row)) in self.rows.iter().zip(serialized_rows).enumerate() {
+            if flagged.contains(&index) {
+                set_aside.finalizers.merge(row.finalizers.clone());
+                set_aside.count += 1;
+            } else {
+                rows.push(row.clone());
+                kept_serialized_rows.push(serialized_row);
+            }
+        }
+        set_aside.reasons.push(reason.to_owned());
+        proto_rows.serialized_rows = kept_serialized_rows;
 
         let size = NonZeroUsize::new(proto_data.encoded_len()).unwrap_or(NonZeroUsize::MIN);
         let (_, metadata) = BigqueryRow::merged(&rows);
         self.metadata = metadata.with_request_size(size);
         self.rows = rows.into();
+        self.flagged = Arc::new(set_aside);
         self.uncompressed_size = self.request.encoded_len();
         self
     }
@@ -196,6 +221,8 @@ pub(super) struct BigqueryResponse {
     request_uncompressed_size: usize,
     /// The rows of the request this responds to.
     rows: Arc<[BigqueryRow]>,
+    /// Rows removed because BigQuery reported errors for them.
+    flagged: Arc<FlaggedRows>,
 }
 
 impl BigqueryResponse {
@@ -206,6 +233,7 @@ impl BigqueryResponse {
             request_byte_size: vector_lib::config::telemetry().create_request_count_byte_size(),
             request_uncompressed_size: 0,
             rows: Vec::new().into(),
+            flagged: Arc::default(),
         }
     }
 
@@ -382,13 +410,12 @@ impl RetryLogic for BigqueryRetryLogic {
     }
 
     fn should_retry_response(&self, response: &Self::Response) -> RetryAction<Self::Request> {
-        // When rows are flagged, BigQuery appends none of the batch, so reject the flagged rows and
-        // retry the others.
+        // When rows are flagged, BigQuery appends none of the batch, so set the flagged rows aside
+        // and retry the others.
         if let Some(flagged) = response.partially_flagged_rows() {
             let reason = response.error_summary();
             return RetryAction::RetryPartial(Box::new(move |request: BigqueryRequest| {
-                reject_flagged_rows(&request.rows, &flagged, reason.clone());
-                request.without_rows(&flagged)
+                request.without_rows(&flagged, &reason)
             }));
         }
 
@@ -450,6 +477,7 @@ impl Service<BigqueryRequest> for BigqueryService {
         let request_byte_size = metadata.into_events_estimated_json_encoded_byte_size();
         let request_uncompressed_size = request.uncompressed_size;
         let rows = Arc::clone(&request.rows);
+        let flagged = Arc::clone(&request.flagged);
 
         let mut client = self.service.clone();
         let auth = self.auth.clone();
@@ -467,6 +495,7 @@ impl Service<BigqueryRequest> for BigqueryService {
                         request_byte_size,
                         request_uncompressed_size,
                         rows,
+                        flagged,
                     })
                 }
                 None => Err(BigqueryServiceError::ResponseStreamClosed),
@@ -516,24 +545,27 @@ where
         Box::pin(async move {
             match future.await {
                 Ok(mut response) => {
-                    if let Some(flagged) = response.partially_flagged_rows() {
-                        // Retries ran out before the rows BigQuery didn't flag could be retried.
-                        // Reject the flagged rows and report the others as errored so they can be
-                        // redelivered.
+                    if response.partially_flagged_rows().is_some() {
+                        // Retries ran out before the rows BigQuery didn't flag could be retried, so
+                        // report every row, including flagged ones, as errored.
                         let reason = response.error_summary();
-                        reject_flagged_rows(&response.rows, &flagged, reason.clone());
-                        emit!(GcpBigqueryRetriesExhaustedError {
-                            reason,
-                            count: response.rows.len() - flagged.len(),
-                        });
                         response.body = None;
-                    } else if response.event_status() == EventStatus::Errored {
-                        // The retry layer only returns an `Errored` response once a transient
-                        // error in the response body has exhausted its retries.
-                        emit!(GcpBigqueryRetriesExhaustedError {
-                            reason: response.error_summary(),
-                            count: response.rows.len(),
-                        });
+                        emit(GcpBigqueryRetriesExhaustedError { reason, count });
+                    } else {
+                        match response.event_status() {
+                            // The flagged rows can be rejected now that the others were delivered.
+                            EventStatus::Delivered => response.flagged.reject(),
+                            // The retry layer only returns an `Errored` response once a transient
+                            // error has exhausted its retries. Every row, including flagged ones,
+                            // is reported as errored so acknowledging sources can redeliver the
+                            // batch.
+                            EventStatus::Errored => emit(GcpBigqueryRetriesExhaustedError {
+                                reason: response.error_summary(),
+                                count,
+                            }),
+                            // The driver rejects and counts every row, including flagged ones.
+                            _ => {}
+                        }
                     }
                     Ok(response)
                 }
@@ -543,7 +575,7 @@ where
                         .downcast_ref::<BigqueryServiceError>()
                         .is_none_or(BigqueryServiceError::is_retryable);
                     if retriable {
-                        emit!(GcpBigqueryRetriesExhaustedError {
+                        emit(GcpBigqueryRetriesExhaustedError {
                             reason: error.to_string(),
                             count,
                         });
@@ -570,13 +602,17 @@ mod test {
     use tower::Service;
     use vector_lib::request_metadata::RequestMetadata;
 
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventArray, LogEvent};
+    use vector_lib::event::{
+        BatchNotifier, BatchStatus, EventArray, LogEvent, MetricValue, ObjectMap,
+    };
+    use vector_lib::metrics::Controller;
 
     use super::{
         BigqueryRequest, BigqueryService, EventFinalizers, GrpcTransport, Transport, proto,
     };
     use crate::config::SinkConfig;
     use crate::sinks::gcp::bigquery::BigqueryConfig;
+    use crate::test_util::components::init_test;
 
     /// How the fake server handles `AppendRows` calls.
     enum AppendRows {
@@ -767,6 +803,73 @@ mod test {
         }
     }
 
+    fn row_error(index: i64) -> proto::AppendRowsResponse {
+        proto::AppendRowsResponse {
+            row_errors: vec![proto::RowError {
+                index,
+                code: proto::row_error::RowErrorCode::FieldsError as i32,
+                message: "bad row".to_owned(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn body_error(code: tonic::Code) -> proto::AppendRowsResponse {
+        proto::AppendRowsResponse {
+            response: Some(proto::append_rows_response::Response::Error(
+                super::super::proto::google::rpc::Status {
+                    code: code as i32,
+                    message: "bad request".to_owned(),
+                    details: Vec::new(),
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn serialized_rows(request: &proto::AppendRowsRequest) -> Vec<bytes::Bytes> {
+        match &request.rows {
+            Some(proto::append_rows_request::Rows::ProtoRows(data)) => {
+                data.rows.clone().unwrap().serialized_rows
+            }
+            _ => panic!("request has no proto rows"),
+        }
+    }
+
+    /// Asserts the sink sent the three rows, then retried only the rows BigQuery didn't flag
+    /// (all but row 1).
+    fn assert_retried_unflagged_rows(run: &SinkRun) {
+        assert_eq!(run.calls, 2);
+        let first = serialized_rows(&run.requests[0]);
+        assert_eq!(first.len(), 3);
+        assert_eq!(
+            serialized_rows(&run.requests[1]),
+            [first[0].clone(), first[2].clone()]
+        );
+    }
+
+    /// The total of `component_discarded_events_total` across its series.
+    fn discarded_events() -> f64 {
+        Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .iter()
+            .filter(|metric| metric.name() == "component_discarded_events_total")
+            .map(|metric| match metric.value() {
+                MetricValue::Counter { value } => *value,
+                value => panic!("unexpected metric value {value:?}"),
+            })
+            .sum()
+    }
+
+    /// Which batch notifiers the events are attached to.
+    enum Notifiers {
+        /// Each event has its own notifier.
+        PerEvent,
+        /// All events share one notifier, as when they come from one upstream request.
+        Shared,
+    }
+
     struct SinkRun {
         statuses: Vec<BatchStatus>,
         calls: usize,
@@ -776,13 +879,14 @@ mod test {
     async fn run_sink(
         append_rows: AppendRows,
         retry_attempts: usize,
-        respond: impl Fn(usize) -> proto::AppendRowsResponse + Send + 'static,
+        notifiers: Notifiers,
+        respond: impl Fn(usize) -> Result<proto::AppendRowsResponse, Status> + Send + 'static,
     ) -> SinkRun {
         let mut server = start_server(append_rows).await;
         let responder = tokio::spawn(async move {
             let mut requests = vec![];
             while let Some((request, responder)) = server.receiver.recv().await {
-                _ = responder.send(Ok(respond(requests.len())));
+                _ = responder.send(respond(requests.len()));
                 requests.push(request);
             }
             requests
@@ -810,15 +914,26 @@ mod test {
 
         let mut events = vec![];
         let mut receivers = vec![];
+        let shared = matches!(notifiers, Notifiers::Shared).then(BatchNotifier::new_with_receiver);
         for count in 0..3_i64 {
-            let (batch, receiver) = BatchNotifier::new_with_receiver();
-            let event = LogEvent::from(BTreeMap::from([
+            let batch = if let Some((batch, _)) = &shared {
+                BatchNotifier::clone(batch)
+            } else {
+                let (batch, receiver) = BatchNotifier::new_with_receiver();
+                receivers.push(receiver);
+                batch
+            };
+            let event = LogEvent::from(ObjectMap::from([
                 ("time".into(), 0.into()),
                 ("count".into(), count.into()),
                 ("message".into(), "hello".into()),
             ]))
             .with_batch_notifier(&batch);
             events.push(EventArray::from(event));
+        }
+        if let Some((batch, receiver)) = shared {
+            // The batch completes once every reference to its notifier is dropped.
+            drop(batch);
             receivers.push(receiver);
         }
         sink.run(futures::stream::iter(events)).await.unwrap();
@@ -843,7 +958,8 @@ mod test {
         let run = run_sink(
             AppendRows::Fail(Status::invalid_argument("bad rows")),
             3,
-            |_| append_result(),
+            Notifiers::PerEvent,
+            |_| Ok(append_result()),
         )
         .await;
         assert_eq!(run.statuses, [BatchStatus::Rejected; 3]);
@@ -855,7 +971,8 @@ mod test {
         let run = run_sink(
             AppendRows::Fail(Status::unavailable("try again")),
             1,
-            |_| append_result(),
+            Notifiers::PerEvent,
+            |_| Ok(append_result()),
         )
         .await;
         // Exhausted retries should not be reported as rejected so acknowledging sources can
@@ -867,24 +984,25 @@ mod test {
     /// A server-side stream reset is retried like other transport failures.
     #[tokio::test]
     async fn server_stream_reset_then_success_is_delivered() {
-        let run = run_sink(AppendRows::PanicOnFirstCall, 2, |_| append_result()).await;
+        let run = run_sink(AppendRows::PanicOnFirstCall, 2, Notifiers::PerEvent, |_| {
+            Ok(append_result())
+        })
+        .await;
         assert_eq!(run.statuses, [BatchStatus::Delivered; 3]);
         assert_eq!(run.calls, 2);
     }
 
     #[tokio::test]
     async fn flagged_row_is_rejected_and_valid_rows_are_delivered() {
-        let run = run_sink(AppendRows::Forward, 1, |call| match call {
-            0 => proto::AppendRowsResponse {
-                row_errors: vec![proto::RowError {
-                    index: 1,
-                    code: proto::row_error::RowErrorCode::FieldsError as i32,
-                    message: "bad row".to_owned(),
-                }],
-                ..Default::default()
+        let run = run_sink(
+            AppendRows::Forward,
+            1,
+            Notifiers::PerEvent,
+            |call| match call {
+                0 => Ok(row_error(1)),
+                _ => Ok(append_result()),
             },
-            _ => append_result(),
-        })
+        )
         .await;
         assert_eq!(
             run.statuses,
@@ -894,16 +1012,69 @@ mod test {
                 BatchStatus::Delivered
             ]
         );
-        let rows = |request: &proto::AppendRowsRequest| match &request.rows {
-            Some(proto::append_rows_request::Rows::ProtoRows(data)) => {
-                data.rows.clone().unwrap().serialized_rows
-            }
-            _ => panic!("request has no proto rows"),
-        };
-        assert_eq!(run.requests.len(), 2);
-        let first = rows(&run.requests[0]);
-        assert_eq!(first.len(), 3);
-        assert_eq!(rows(&run.requests[1]), [first[0].clone(), first[2].clone()]);
+        assert_retried_unflagged_rows(&run);
+    }
+
+    /// When the rows share a notifier and the retry of the valid rows fails transiently, the batch
+    /// must stay retryable even though BigQuery flagged one of its rows.
+    #[tokio::test]
+    async fn shared_batch_is_errored_when_retry_after_flagged_row_fails() {
+        let run = run_sink(
+            AppendRows::Forward,
+            1,
+            Notifiers::Shared,
+            |call| match call {
+                0 => Ok(row_error(1)),
+                _ => Err(Status::unavailable("try again")),
+            },
+        )
+        .await;
+        assert_retried_unflagged_rows(&run);
+        assert_eq!(run.statuses, [BatchStatus::Errored]);
+    }
+
+    /// When no retries are left for the rows BigQuery didn't flag, the batch must stay retryable
+    /// even though BigQuery flagged one of its rows.
+    #[tokio::test]
+    async fn shared_batch_is_errored_when_no_retries_are_left_after_flagged_row() {
+        init_test();
+        Controller::get().unwrap().reset();
+        let run = run_sink(AppendRows::Forward, 0, Notifiers::Shared, |_| {
+            Ok(row_error(1))
+        })
+        .await;
+        assert_eq!(run.calls, 1);
+        assert_eq!(run.statuses, [BatchStatus::Errored]);
+        assert_eq!(discarded_events(), 3.0);
+    }
+
+    /// A flagged row is counted as discarded once when the retry of the other rows fails, whether
+    /// the retry fails with an RPC error or a permanent error in the response.
+    #[tokio::test]
+    async fn flagged_rows_are_discarded_once_when_retry_fails() {
+        init_test();
+        for (retry_response, status) in [
+            (Err(Status::unavailable("try again")), BatchStatus::Errored),
+            (
+                Ok(body_error(tonic::Code::InvalidArgument)),
+                BatchStatus::Rejected,
+            ),
+        ] {
+            Controller::get().unwrap().reset();
+            let run = run_sink(
+                AppendRows::Forward,
+                1,
+                Notifiers::PerEvent,
+                move |call| match call {
+                    0 => Ok(row_error(1)),
+                    _ => retry_response.clone(),
+                },
+            )
+            .await;
+            assert_retried_unflagged_rows(&run);
+            assert_eq!(run.statuses, [status; 3]);
+            assert_eq!(discarded_events(), 3.0);
+        }
     }
 
     #[tokio::test]
@@ -931,6 +1102,7 @@ mod test {
                     metadata: RequestMetadata::default(),
                     finalizers: EventFinalizers::default(),
                     rows: Vec::new().into(),
+                    flagged: Arc::default(),
                     uncompressed_size: 1,
                 })
                 .await

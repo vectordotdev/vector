@@ -3,6 +3,7 @@ use futures_util::{
     StreamExt,
     stream::{self, BoxStream},
 };
+use vector_lib::internal_event::emit;
 use vector_lib::sink::StreamSink;
 use vector_lib::stream::BatcherSettings;
 
@@ -27,7 +28,7 @@ impl BigquerySink {
             .filter_map(|request| async move {
                 match request {
                     Err(error) => {
-                        emit!(SinkRequestBuildError { error });
+                        emit(SinkRequestBuildError { error });
                         None
                     }
                     Ok(req) => Some(req),

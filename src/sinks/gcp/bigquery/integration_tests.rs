@@ -1,9 +1,8 @@
 use chrono::Utc;
 use indoc::formatdoc;
 use regex::Regex;
-use std::collections::BTreeMap;
 use vector_common::finalization::BatchStatus;
-use vector_lib::event::{BatchNotifier, Event, EventMetadata, LogEvent, Value};
+use vector_lib::event::{BatchNotifier, Event, EventMetadata, LogEvent, ObjectMap, Value};
 use vector_lib::sink::VectorSink;
 
 use crate::config::SinkConfig;
@@ -53,7 +52,7 @@ impl SinkParams {
 /// An event generator that can be used with `generate_events_with_stream`
 fn event_generator(index: usize) -> Event {
     let now = Utc::now();
-    let value = Value::Object(BTreeMap::from([
+    let value = Value::Object(ObjectMap::from([
         ("time".into(), Value::Timestamp(now)),
         (
             "count".into(),
@@ -63,7 +62,7 @@ fn event_generator(index: usize) -> Event {
         ("user".into(), Value::from("Bob".to_string())),
         (
             "nested".into(),
-            Value::Object(BTreeMap::from([
+            Value::Object(ObjectMap::from([
                 ("host".into(), Value::from("vector-0")),
                 ("attempt".into(), Value::Integer(1)),
             ])),
