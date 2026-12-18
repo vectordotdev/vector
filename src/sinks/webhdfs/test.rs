@@ -23,7 +23,7 @@ use crate::{
 fn default_config(encoding: EncodingConfigWithFraming) -> WebHdfsConfig {
     WebHdfsConfig {
         root: "/tmp/".to_string(),
-        prefix: "%F/".to_string(),
+        prefix: "%F/".try_into().unwrap(),
         endpoint: HttpEndpoint::parse("http://127.0.0.1:9870").unwrap(),
         encoding,
         compression: Compression::gzip_default(),
@@ -185,7 +185,7 @@ mod retry_tests {
 
         config.endpoint = HttpEndpoint::parse(&server.uri()).unwrap();
         config.root = "/".to_string();
-        config.prefix = "retry_tests/".to_string();
+        config.prefix = "retry_tests/".try_into().unwrap();
         config.compression = Compression::None;
         config.batch.max_events = Some(3);
         config.batch.timeout_secs = Some(1.0);
