@@ -4,7 +4,10 @@ use bytes::BytesMut;
 use serde::Serialize;
 use tokio_util::codec::Encoder as _;
 use vector_lib::{
-    EstimatedJsonEncodedSizeOf, codecs::Transformer, config::telemetry, internal_event::emit,
+    EstimatedJsonEncodedSizeOf,
+    codecs::{Transformer, encoding::Serializer},
+    config::telemetry,
+    internal_event::emit,
     request_metadata::GroupedCountByteSize,
 };
 
@@ -17,6 +20,9 @@ use crate::{
 
 #[derive(Serialize, Debug)]
 pub enum HecEvent<'a> {
+    /// `json` codec output, serialized straight into the HEC payload.
+    #[serde(rename = "event")]
+    Log(LogEvent),
     #[serde(rename = "event")]
     Json(serde_json::Value),
     #[serde(rename = "event")]
@@ -88,7 +94,9 @@ impl Encoder<Vec<HecProcessedEvent>> for HecLogsEncoder {
                     }
                     EndpointTarget::Event => {
                         let serializer = encoder.serializer();
-                        let hec_event = if serializer.supports_json() {
+                        let hec_event = if let Serializer::Json(_) = serializer {
+                            HecEvent::Log(event.into_log())
+                        } else if serializer.supports_json() {
                             HecEvent::Json(
                                 serializer
                                     .to_json_value(event)
