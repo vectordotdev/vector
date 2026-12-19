@@ -33,7 +33,9 @@ use vector_lib::{
 
 #[cfg(feature = "aws-core")]
 use crate::aws::AwsAuthentication;
-use crate::internal_events::{HttpServerRequestReceived, HttpServerResponseSent};
+use crate::internal_events::{
+    HttpServerAcceptError, HttpServerRequestReceived, HttpServerResponseSent,
+};
 
 pub mod status {
     pub const FORBIDDEN: u16 = 403;
@@ -378,6 +380,58 @@ where
     }
 }
 
+/// How long `serve` waits before accepting again after an accept error that is not specific to
+/// one connection.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
+/// What `serve` does after a failed accept, based on whose problem the error is.
+///
+/// Errors caused by one peer are skipped: the listener is fine and pausing would let a single
+/// bad or rejected peer delay every other client. Errors caused by a local resource shortage
+/// back off: the next accept would fail the same way (on `EMFILE` the pending connection stays
+/// in the backlog), so retrying at once would spin. Errors on the listening socket itself are
+/// fatal, since retrying would only hide a listener that accepts nothing.
+///
+/// TLS handshake errors never reach this point: the handshake runs in the connection task.
+#[derive(Debug, Eq, PartialEq)]
+enum AcceptErrorAction {
+    /// The error concerns a single connection: accept the next one right away.
+    Skip,
+    /// The error is likely temporary (e.g. too many open files): wait, then accept again.
+    Backoff,
+    /// The listening socket is unusable: retrying cannot succeed.
+    Fatal,
+}
+
+fn classify_accept_error(error: &TlsError) -> AcceptErrorAction {
+    let source = match error {
+        TlsError::IncomingListener { source } => source,
+        // The peer was rejected by the listener's IP allowlist.
+        TlsError::Connect { .. } => return AcceptErrorAction::Skip,
+        _ => return AcceptErrorAction::Backoff,
+    };
+    match source.kind() {
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset => AcceptErrorAction::Skip,
+        _ if is_unusable_listener_error(source) => AcceptErrorAction::Fatal,
+        _ => AcceptErrorAction::Backoff,
+    }
+}
+
+#[cfg(unix)]
+fn is_unusable_listener_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(not(unix))]
+const fn is_unusable_listener_error(_error: &std::io::Error) -> bool {
+    false
+}
+
 /// Serves HTTP/1.1 and HTTP/2 (prior knowledge or ALPN) on the connections from `incoming`
 /// (usually `MaybeTlsListener::accept_stream`) until `shutdown` resolves, then drops `incoming`
 /// and waits for the open connections to finish.
@@ -388,10 +442,15 @@ where
 /// HTTP/1 has no header read timeout. HTTP/2 has no limit on concurrent streams and accepts a
 /// 16 MiB header list.
 ///
+/// Accept errors do not stop the server. Errors that concern a single connection (refused,
+/// aborted, reset, or rejected by the listener's IP allowlist) are skipped. Other errors, such as running out of file descriptors, pause
+/// accepting for one second (`ACCEPT_ERROR_BACKOFF`) so that the server does not spin while the
+/// condition lasts. `shutdown` still interrupts this pause.
+///
 /// # Errors
 ///
-/// Returns an error if accepting a connection fails. Connections that are already open keep
-/// running.
+/// Returns an error if the listening socket itself is unusable (for example `EBADF` or
+/// `ENOTSOCK`), since retrying cannot succeed. Connections that are already open keep running.
 pub async fn serve<I, F, S, B>(
     incoming: I,
     shutdown: impl Future<Output = ()>,
@@ -423,7 +482,24 @@ where
 
             () = &mut shutdown => break,
             stream = incoming.next() => match stream {
-                Some(stream) => stream?,
+                Some(Ok(stream)) => stream,
+                Some(Err(error)) => {
+                    emit(HttpServerAcceptError { error: &error });
+                    match classify_accept_error(&error) {
+                        AcceptErrorAction::Skip => continue,
+                        AcceptErrorAction::Fatal => return Err(error),
+                        AcceptErrorAction::Backoff => {
+                            // On `EMFILE` the pending connection stays in the backlog and the
+                            // next accept fails at once, so retrying without a pause would spin.
+                            tokio::select! {
+                                biased;
+
+                                () = &mut shutdown => break,
+                                () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                            }
+                        }
+                    }
+                }
                 None => break,
             },
         };
@@ -810,5 +886,128 @@ mod tests {
             .unwrap();
         let response = client.send(req).await.unwrap();
         assert_eq!(response.headers().get("Connection"), None);
+    }
+
+    #[cfg(unix)]
+    fn accept_error(error: std::io::Error) -> Result<MaybeTlsIncomingStream<TcpStream>, TlsError> {
+        Err(TlsError::IncomingListener { source: error })
+    }
+
+    #[cfg(unix)]
+    type OkService = tower::util::ServiceFn<
+        fn(Request<Incoming>) -> std::future::Ready<Result<Response<String>, Infallible>>,
+    >;
+
+    #[cfg(unix)]
+    fn ok_service(_conn: &MaybeTlsIncomingStream<TcpStream>) -> OkService {
+        tower::service_fn(|_req| std::future::ready(Ok(Response::new(String::new()))))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_accept_errors() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+        ] {
+            let error = TlsError::IncomingListener {
+                source: kind.into(),
+            };
+            assert_eq!(classify_accept_error(&error), AcceptErrorAction::Skip);
+        }
+
+        let rejected_origin = TlsError::Connect {
+            source: ErrorKind::ConnectionRefused.into(),
+        };
+        assert_eq!(
+            classify_accept_error(&rejected_origin),
+            AcceptErrorAction::Skip
+        );
+
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            let error = TlsError::IncomingListener {
+                source: Error::from_raw_os_error(code),
+            };
+            assert_eq!(classify_accept_error(&error), AcceptErrorAction::Backoff);
+        }
+
+        for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL, libc::EOPNOTSUPP] {
+            let error = TlsError::IncomingListener {
+                source: Error::from_raw_os_error(code),
+            };
+            assert_eq!(classify_accept_error(&error), AcceptErrorAction::Fatal);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn serve_keeps_running_after_accept_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_guard, addr) = next_addr();
+        let listener = MaybeTlsSettings::Raw(()).bind(&addr).await.unwrap();
+        let incoming = futures::stream::iter([
+            accept_error(std::io::ErrorKind::ConnectionAborted.into()),
+            accept_error(std::io::Error::from_raw_os_error(libc::EMFILE)),
+        ])
+        .chain(listener.accept_stream());
+
+        let start = Instant::now();
+        let server = tokio::spawn(serve(incoming, std::future::pending(), ok_service));
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        // The connection is only accepted once the backoff after `EMFILE` has elapsed.
+        assert!(start.elapsed() >= ACCEPT_ERROR_BACKOFF);
+        assert!(!server.is_finished());
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn serve_shutdown_interrupts_accept_backoff() {
+        let incoming = futures::stream::iter([accept_error(std::io::Error::from_raw_os_error(
+            libc::EMFILE,
+        ))])
+        .chain(futures::stream::pending());
+        let (trigger, tripwire) = tokio::sync::oneshot::channel::<()>();
+
+        let start = Instant::now();
+        let server = tokio::spawn(serve(
+            incoming,
+            async move {
+                _ = tripwire.await;
+            },
+            ok_service,
+        ));
+
+        // Let the server consume the error and start its backoff.
+        tokio::time::sleep(ACCEPT_ERROR_BACKOFF / 10).await;
+        trigger.send(()).unwrap();
+
+        server.await.unwrap().unwrap();
+        assert!(start.elapsed() < ACCEPT_ERROR_BACKOFF);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_stops_when_listener_is_unusable() {
+        let incoming =
+            futures::stream::iter([accept_error(std::io::Error::from_raw_os_error(libc::EBADF))])
+                .chain(futures::stream::pending());
+
+        let result = serve(incoming, std::future::pending(), ok_service).await;
+
+        assert!(matches!(result, Err(TlsError::IncomingListener { .. })));
     }
 }

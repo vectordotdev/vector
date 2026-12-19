@@ -183,3 +183,27 @@ impl InternalEvent for HttpInternalError<'_> {
         .increment(1);
     }
 }
+
+#[derive(Debug, NamedInternalEvent)]
+pub struct HttpServerAcceptError<'a, E> {
+    pub error: &'a E,
+}
+
+impl<E: std::fmt::Display> InternalEvent for HttpServerAcceptError<'_, E> {
+    fn emit(self) {
+        error!(
+            message = "Failed to accept incoming connection.",
+            error = %self.error,
+            error_code = "connection_accept",
+            error_type = error_type::CONNECTION_FAILED,
+            stage = error_stage::RECEIVING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "connection_accept",
+            "error_type" => error_type::CONNECTION_FAILED,
+            "stage" => error_stage::RECEIVING,
+        )
+        .increment(1);
+    }
+}
