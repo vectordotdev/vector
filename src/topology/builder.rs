@@ -27,7 +27,7 @@ use vector_lib::{
             builder::TopologyBuilder,
             channel::{
                 BufferChannelKind, BufferReceiver, BufferSender, ChannelMetricMetadata,
-                LimitedReceiver,
+                DiskStopHandle, LimitedReceiver,
             },
         },
     },
@@ -141,6 +141,7 @@ struct Builder<'a> {
     inputs: HashMap<ComponentKey, (BufferSender<EventArray>, Inputs<OutputId>)>,
     healthchecks: HashMap<ComponentKey, Task>,
     detach_triggers: HashMap<ComponentKey, Trigger>,
+    disk_stop_handles: HashMap<ComponentKey, DiskStopHandle>,
     extra_context: ExtraContext,
     utilization_emitter: Option<UtilizationEmitter>,
     utilization_registry: UtilizationRegistry,
@@ -174,6 +175,7 @@ impl<'a> Builder<'a> {
             inputs: HashMap::new(),
             healthchecks: HashMap::new(),
             detach_triggers: HashMap::new(),
+            disk_stop_handles: HashMap::new(),
             extra_context,
             utilization_emitter: emitter,
             utilization_registry: registry,
@@ -205,6 +207,7 @@ impl<'a> Builder<'a> {
                 shutdown_coordinator: self.shutdown_coordinator,
                 source_shutdown_guards: self.source_shutdown_guards,
                 detach_triggers: self.detach_triggers,
+                disk_stop_handles: self.disk_stop_handles,
                 metrics_storage: METRICS_STORAGE.clone(),
                 utilization: self
                     .utilization_emitter
@@ -704,6 +707,13 @@ impl<'a> Builder<'a> {
             }
         };
 
+        let disk_stop_handle = rx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("Sink buffer receiver must be present when building sink.")
+            .disk_stop_handle();
+
         let (trigger, tripwire) = Tripwire::new();
 
         let cx = SinkContext {
@@ -823,6 +833,7 @@ impl<'a> Builder<'a> {
         self.healthchecks.insert(key.clone(), healthcheck_task);
         self.tasks.insert(key.clone(), task);
         self.detach_triggers.insert(key.clone(), trigger);
+        self.disk_stop_handles.insert(key.clone(), disk_stop_handle);
     }
 
     fn build_transform(
@@ -1120,6 +1131,7 @@ pub struct TopologyPieces {
     /// always observable by then.
     pub(crate) source_shutdown_guards: HashMap<ComponentKey, ShutdownSignal>,
     pub(crate) detach_triggers: HashMap<ComponentKey, Trigger>,
+    pub(crate) disk_stop_handles: HashMap<ComponentKey, DiskStopHandle>,
     pub(crate) metrics_storage: MetricsStorage,
     pub(crate) utilization: Option<(UtilizationEmitter, UtilizationRegistry)>,
 }
