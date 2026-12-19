@@ -30,6 +30,22 @@ pub(super) struct HttpEncoder {
 }
 
 impl HttpEncoder {
+    /// Whether this encoder serializes with the `otlp` codec.
+    #[cfg_attr(not(feature = "codecs-opentelemetry"), expect(clippy::unused_self))]
+    pub(super) const fn is_otlp(&self) -> bool {
+        #[cfg(feature = "codecs-opentelemetry")]
+        {
+            matches!(
+                self.encoder.serializer(),
+                vector_lib::codecs::encoding::Serializer::Otlp(_)
+            )
+        }
+        #[cfg(not(feature = "codecs-opentelemetry"))]
+        {
+            false
+        }
+    }
+
     /// Creates a new `HttpEncoder`.
     pub(super) const fn new(
         encoder: Encoder<Framer>,
@@ -72,18 +88,35 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
 
         let mut events = events.into_iter().map(|mut event| {
             self.transformer.transform(&mut event);
-            byte_size.add_event(&event, event.estimated_json_encoded_size_of());
             event
         });
+        // An OTLP trace whose spans were all rejected encodes to nothing, and the codec
+        // already counted its spans as discarded. Other codecs can also write zero bytes
+        // without reporting a discard, so they stay in the sent count.
+        let skip_empty_otlp = cfg!(feature = "typed-trace") && self.is_otlp();
         encoder
             .encode_batch_with(n_events, |encoder| {
                 if self.group_native_otlp_logs {
+                    // Adjacent native logs share one request, so the output of a single
+                    // event is not measured here and every event counts as sent.
+                    let events = events.inspect(|event| {
+                        byte_size.add_event(event, event.estimated_json_encoded_size_of());
+                    });
                     encoder.encode_batch_into(events, &mut body)
                 } else {
-                    events.try_for_each(|event| encoder.encode_into(event, &mut body))
+                    events.try_for_each(|event| {
+                        let json_size = event.estimated_json_encoded_size_of();
+                        let tags = byte_size.event_tags(&event);
+                        let body_len = body.len();
+                        encoder.encode_into(event, &mut body)?;
+                        if !skip_empty_otlp || body.len() > body_len {
+                            byte_size.add_event_tags(tags, json_size);
+                        }
+                        Ok(())
+                    })
                 }
             })
-            .map_err(|_| io::Error::other("unable to encode event"))?;
+            .map_err(io::Error::other)?;
 
         match (self.encoder.serializer(), self.encoder.framer()) {
             (Json(_), NewlineDelimited(_)) if !body.is_empty() => {

@@ -133,7 +133,9 @@ pub trait RequestBuilder<Input> {
     ) -> Self::Request;
 }
 
-fn encode_to_writer<T, E: From<io::Error>>(
+/// Encodes into `writer`, classifying writer failures as transient and encoding failures
+/// as permanent.
+pub(crate) fn encode_to_writer<T, E: From<io::Error>>(
     encoder: &impl Encoder<T>,
     events: T,
     writer: &mut dyn io::Write,
