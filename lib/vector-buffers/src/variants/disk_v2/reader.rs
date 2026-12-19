@@ -3,13 +3,16 @@ use std::{
     io::{self, ErrorKind},
     marker::PhantomData,
     num::NonZeroU64,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use crc32fast::Hasher;
 use rkyv::{AlignedVec, archived_root};
 use snafu::{ResultExt, Snafu};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    sync::watch,
+};
 use vector_common::{finalization::BatchNotifier, finalizer::OrderedFinalizer};
 
 use super::{
@@ -419,6 +422,59 @@ where
     }
 }
 
+/// Handle that stops a [`BufferReader`] from reading further records and awaits release of its
+/// buffer lock.
+///
+/// Holding this handle does not keep the underlying [`Ledger`] or its lock file alive.
+pub struct DiskReaderStopHandle<FS>
+where
+    FS: Filesystem,
+{
+    ledger: Weak<Ledger<FS>>,
+    lock_released: watch::Receiver<()>,
+}
+
+impl<FS> Clone for DiskReaderStopHandle<FS>
+where
+    FS: Filesystem,
+{
+    fn clone(&self) -> Self {
+        Self {
+            ledger: Weak::clone(&self.ledger),
+            lock_released: self.lock_released.clone(),
+        }
+    }
+}
+
+impl<FS> fmt::Debug for DiskReaderStopHandle<FS>
+where
+    FS: Filesystem,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiskReaderStopHandle")
+            .field("alive", &(self.ledger.strong_count() > 0))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<FS> DiskReaderStopHandle<FS>
+where
+    FS: Filesystem,
+{
+    /// Stops the reader from yielding new records and unblocks any writer waiting for space.
+    pub fn stop(&self) {
+        if let Some(ledger) = self.ledger.upgrade() {
+            ledger.mark_reader_closed();
+        }
+    }
+
+    /// Waits until the buffer's ledger and `buffer.lock` have been dropped.
+    pub async fn wait_for_release(&self) {
+        let mut rx = self.lock_released.clone();
+        while rx.changed().await.is_ok() {}
+    }
+}
+
 /// Reads records from the buffer.
 #[derive(Debug)]
 pub struct BufferReader<T, FS>
@@ -472,6 +528,15 @@ where
 
     pub(super) fn ledger(&self) -> &Ledger<FS> {
         self.ledger.as_ref()
+    }
+
+    /// Returns a handle that can stop this reader early and wait for its buffer lock to release.
+    #[must_use]
+    pub fn stop_handle(&self) -> DiskReaderStopHandle<FS> {
+        DiskReaderStopHandle {
+            ledger: Arc::downgrade(&self.ledger),
+            lock_released: self.ledger.subscribe_lock_release(),
+        }
     }
 }
 
@@ -816,11 +881,14 @@ where
     }
 
     /// Ensures this reader is ready to attempt reading the next record.
+    ///
+    /// Returns `Ok(false)` if the reader was stopped while waiting for the writer to create the
+    /// next data file.
     #[cfg_attr(test, instrument(skip(self), level = "debug"))]
-    async fn ensure_ready_for_read(&mut self) -> io::Result<()> {
+    async fn ensure_ready_for_read(&mut self) -> io::Result<bool> {
         // We have nothing to do if we already have a data file open.
         if self.reader.is_some() {
-            return Ok(());
+            return Ok(true);
         }
 
         // Try to open the current reader data file.  This might not _yet_ exist, in which case
@@ -842,6 +910,9 @@ where
                         if reader_file_id == writer_file_id
                             || reader_file_id == self.ledger.get_next_writer_file_id()
                         {
+                            if self.ready_to_read && self.ledger.is_reader_closed() {
+                                return Ok(false);
+                            }
                             debug!(
                                 data_file_path = data_file_path.to_string_lossy().as_ref(),
                                 "Data file does not yet exist. Waiting for writer to create."
@@ -863,7 +934,7 @@ where
             );
 
             self.reader = Some(RecordReader::new(data_file));
-            return Ok(());
+            return Ok(true);
         }
     }
 
@@ -912,7 +983,11 @@ where
         // Once the reader/writer file IDs are identical, we fall back to the slow path.
         while self.ledger.get_current_reader_file_id() != self.ledger.get_current_writer_file_id() {
             let data_file_path = self.ledger.get_current_reader_data_file_path();
-            self.ensure_ready_for_read().await.context(IoSnafu)?;
+            let ready = self.ensure_ready_for_read().await.context(IoSnafu)?;
+            debug_assert!(
+                ready,
+                "reader cannot be stopped before startup seek completes"
+            );
             let data_file_mmap = self
                 .ledger
                 .filesystem()
@@ -1024,8 +1099,10 @@ where
     /// Reads a record.
     ///
     /// If the writer is closed and all readable records have been returned, `None` is returned.
+    /// After [`DiskReaderStopHandle::stop`], `None` is returned without reading further records.
     /// Otherwise, reads the next record or waits until the next record is available.
-    /// After EOF, call [`Self::finish`] to wait for acknowledgements and persist the reader checkpoint.
+    /// After EOF or stop, call [`Self::finish`] to wait for acknowledgements and persist the reader
+    /// checkpoint.
     ///
     /// # Errors
     ///
@@ -1047,6 +1124,10 @@ where
             self.handle_pending_acknowledgements(force_check_pending_data_files)
                 .context(IoSnafu)?;
             force_check_pending_data_files = false;
+
+            if self.ready_to_read && self.ledger.is_reader_closed() {
+                return Ok(None);
+            }
 
             // Startup can read one valid frame beyond the durable reader checkpoint while using
             // its ID to bound a preceding corrupt frame. The underlying file cursor has already
@@ -1096,7 +1177,9 @@ where
                 }
             }
 
-            self.ensure_ready_for_read().await.context(IoSnafu)?;
+            if !self.ensure_ready_for_read().await.context(IoSnafu)? {
+                return Ok(None);
+            }
 
             let (reader_file_id, writer_file_id) = self.ledger.get_current_reader_writer_file_id();
 
@@ -1240,7 +1323,13 @@ where
         };
 
         // We got a read token, so our record is present in the reader, and now we can actually read
-        // it out and return it.
+        // it out and return it. If the reader was stopped while reading the frame, retain the token
+        // so the unread record is not decoded or delivered.
+        if self.ready_to_read && self.ledger.is_reader_closed() {
+            self.pending_read_token = Some(token);
+            return Ok(None);
+        }
+
         let record_id = token.record_id();
         let record_bytes = token.record_bytes() as u64;
 
@@ -1302,24 +1391,28 @@ where
         Ok(Some(record))
     }
 
-    /// Waits for outstanding acknowledgements and persists the reader checkpoint after EOF.
+    /// Waits for outstanding acknowledgements and persists the reader checkpoint after EOF or
+    /// after an early stop via [`DiskReaderStopHandle::stop`].
     ///
     /// Drain [`Self::next`] first. Downstream consumers must finalize the returned records.
     /// Cancellation leaves uncheckpointed records available for replay.
     ///
     /// # Errors
     ///
-    /// Returns an error if input has not reached EOF or checkpoint persistence fails.
+    /// Returns an error if input has neither reached EOF nor been stopped, or if checkpoint
+    /// persistence fails.
     pub async fn finish(&mut self) -> io::Result<()> {
-        if !self.input_exhausted {
-            return Err(io::Error::new(
+        if self.input_exhausted {
+            self.persist_checkpoint_when(|ledger| ledger.get_total_buffer_size() == 0)
+                .await
+        } else if self.ledger.is_reader_closed() {
+            self.close(0).await
+        } else {
+            Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "cannot finish a disk buffer before input EOF",
-            ));
+                "cannot finish a disk buffer before input EOF or stop",
+            ))
         }
-
-        self.persist_checkpoint_when(|ledger| ledger.get_total_buffer_size() == 0)
-            .await
     }
 
     /// Waits for acknowledgements of the records already read and persists the reader checkpoint.
