@@ -456,6 +456,35 @@ impl RunningTopology {
         diff: &ConfigDiff,
         new_config: &Config,
     ) -> HashMap<ComponentKey, BuiltBuffer> {
+        let removed_sinks = diff
+            .sinks
+            .to_remove
+            .iter()
+            .chain(diff.enrichment_tables.sinks.to_remove.iter())
+            .collect::<Vec<_>>();
+
+        // Disconnect removed sinks from any changing or removed upstream producers before
+        // `remove_outputs` drops those producers' control channels. Otherwise an old upstream that
+        // stalls draining into a sibling sink's full reused buffer keeps holding the removed sink's
+        // input sender until `spawn_diff`, deadlocking any reload that waits for the removed sink
+        // to shut down. These producers' outputs are removed before `remove_inputs` runs below, so
+        // it does not send a second `Remove` (which `Fanout::remove` would reject with a panic).
+        for key in &removed_sinks {
+            let old_inputs = self.config.inputs_for_node(key).expect("node exists");
+            for input in old_inputs {
+                if producer_destroyed(diff, &input.component)
+                    && let Some(output) = self.outputs.get_mut(input)
+                {
+                    debug!(
+                        component_id = %key,
+                        fanout_id = %input,
+                        "Removing sink input from changing upstream fanout."
+                    );
+                    _ = output.send(ControlMessage::Remove((*key).clone()));
+                }
+            }
+        }
+
         // First, we shutdown any changed/removed sources. This ensures that we can allow downstream
         // components to terminate naturally by virtue of the flow of events stopping.
         if diff.sources.any_changed_or_removed()
@@ -657,12 +686,6 @@ impl RunningTopology {
             .collect::<HashSet<_>>();
 
         // First, we remove any inputs to removed sinks so they can naturally shut down.
-        let removed_sinks = diff
-            .sinks
-            .to_remove
-            .iter()
-            .chain(diff.enrichment_tables.sinks.to_remove.iter())
-            .collect::<Vec<_>>();
         for key in &removed_sinks {
             debug!(component_id = %key, "Removing sink.");
 
@@ -1523,6 +1546,17 @@ impl RunningTopology {
     }
 }
 
+/// Returns whether this reload destroys `key`'s fanout, because the producer is changing or being
+/// removed.
+fn producer_destroyed(diff: &ConfigDiff, key: &ComponentKey) -> bool {
+    diff.sources.to_change.contains(key)
+        || diff.sources.to_remove.contains(key)
+        || diff.transforms.to_change.contains(key)
+        || diff.transforms.to_remove.contains(key)
+        || diff.enrichment_tables.sources.to_change.contains(key)
+        || diff.enrichment_tables.sources.to_remove.contains(key)
+}
+
 /// Returns the subset of `output_ids` whose upstream fanout was replaced during this reload and so
 /// must be reattached to the still-running downstream consumer.
 ///
@@ -1531,14 +1565,6 @@ impl RunningTopology {
 /// source removed while a regular source with the same key was added, or a transform removed while
 /// a source with the same key was added).
 fn get_changed_outputs(diff: &ConfigDiff, output_ids: &Inputs<OutputId>) -> Vec<OutputId> {
-    let producer_destroyed = |key: &ComponentKey| {
-        diff.sources.to_change.contains(key)
-            || diff.sources.to_remove.contains(key)
-            || diff.transforms.to_change.contains(key)
-            || diff.transforms.to_remove.contains(key)
-            || diff.enrichment_tables.sources.to_change.contains(key)
-            || diff.enrichment_tables.sources.to_remove.contains(key)
-    };
     let producer_recreated = |key: &ComponentKey| {
         diff.sources.to_change.contains(key)
             || diff.sources.to_add.contains(key)
@@ -1550,7 +1576,7 @@ fn get_changed_outputs(diff: &ConfigDiff, output_ids: &Inputs<OutputId>) -> Vec<
 
     output_ids
         .iter()
-        .filter(|id| producer_destroyed(&id.component) && producer_recreated(&id.component))
+        .filter(|id| producer_destroyed(diff, &id.component) && producer_recreated(&id.component))
         .cloned()
         .collect()
 }
