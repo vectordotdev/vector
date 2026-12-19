@@ -14,7 +14,10 @@ use tokio::{
 };
 use tracing::Instrument;
 use vector_lib::{
-    buffers::{BufferConfig, topology::channel::BufferSender},
+    buffers::{
+        BufferConfig,
+        topology::channel::{BufferSender, DiskStopHandle},
+    },
     extra_context::ExtraContext,
     gauge,
     internal_event::GaugeName,
@@ -37,11 +40,14 @@ use super::{
 };
 use crate::{
     config::{
-        ComponentKey, Config, ConfigDiff, HealthcheckOptions, Inputs, OutputId, Resource,
-        enrichment_table_sinks,
+        ComponentKey, Config, ConfigDiff, HealthcheckOptions, Inputs, OutputId,
+        RemovedDiskBufferBehavior, Resource, enrichment_table_sinks,
     },
     event::EventArray,
-    internal_events::{TopologyDiskBufferRemoved, TopologyDiskBufferReplacementUnreferenced},
+    internal_events::{
+        RemovedDiskBufferAction, TopologyDiskBufferRemoved,
+        TopologyDiskBufferReplacementUnreferenced,
+    },
     shutdown::SourceShutdownCoordinator,
     signal::ShutdownError,
 };
@@ -72,6 +78,7 @@ pub struct RunningTopology {
     tasks: HashMap<ComponentKey, TaskHandle>,
     shutdown_coordinator: SourceShutdownCoordinator,
     detach_triggers: HashMap<ComponentKey, DisabledTrigger>,
+    disk_stop_handles: HashMap<ComponentKey, DiskStopHandle>,
     pub(crate) config: Config,
     pub(crate) abort_tx: mpsc::UnboundedSender<ShutdownError>,
     watch: (WatchTx, WatchRx),
@@ -98,6 +105,7 @@ impl RunningTopology {
             component_type_names: HashMap::new(),
             shutdown_coordinator: SourceShutdownCoordinator::default(),
             detach_triggers: HashMap::new(),
+            disk_stop_handles: HashMap::new(),
             source_tasks: HashMap::new(),
             tasks: HashMap::new(),
             abort_tx,
@@ -680,15 +688,38 @@ impl RunningTopology {
             .cloned()
             .collect::<HashSet<_>>();
 
+        let mut stopped_disk_handles: HashMap<ComponentKey, DiskStopHandle> = if matches!(
+            self.config.global.removed_disk_buffer_behavior(),
+            RemovedDiskBufferBehavior::Stop
+        ) {
+            removed_sinks
+                .iter()
+                .filter(|key| {
+                    sink_buffer(&self.config, key).is_some_and(|buffer| buffer.has_disk_stage())
+                })
+                .map(|key| {
+                    let handle = self
+                        .disk_stop_handles
+                        .remove(*key)
+                        .expect("removed disk-buffered sink must have a disk stop handle");
+                    ((*key).clone(), handle)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         let wait_for_sinks = conflicting_sinks
             .chain(reuse_buffers.iter().cloned())
             .chain(changed_disk_buffer_sinks.iter().cloned())
+            .chain(stopped_disk_handles.keys().cloned())
             .collect::<HashSet<_>>();
 
         // First, we remove any inputs to removed sinks so they can naturally shut down.
         for key in &removed_sinks {
             debug!(component_id = %key, "Removing sink.");
 
+            let stop_handle = stopped_disk_handles.get(*key);
             if sink_buffer(&self.config, key).is_some_and(|buffer| buffer.has_disk_stage()) {
                 let usage = self
                     .inputs
@@ -696,14 +727,20 @@ impl RunningTopology {
                     .expect("removed sink input must exist")
                     .disk_usage_snapshot();
                 let buffer_dirs = disk_buffer_directories(&self.config, key);
-                let drain_in_background = !wait_for_sinks.contains(*key);
+                let action = if stop_handle.is_some() {
+                    RemovedDiskBufferAction::Stop
+                } else if wait_for_sinks.contains(*key) {
+                    RemovedDiskBufferAction::DrainOnReload
+                } else {
+                    RemovedDiskBufferAction::DrainInBackground
+                };
                 match usage {
                     Some(usage) if usage.event_count > 0 || usage.byte_size > 0 => {
                         emit(TopologyDiskBufferRemoved {
                             component_id: key,
                             buffer_dirs: &buffer_dirs,
                             usage: Some(usage),
-                            drain_in_background,
+                            action,
                         });
                     }
                     None => {
@@ -711,11 +748,15 @@ impl RunningTopology {
                             component_id: key,
                             buffer_dirs: &buffer_dirs,
                             usage: None,
-                            drain_in_background,
+                            action,
                         });
                     }
                     Some(_) => {}
                 }
+            }
+
+            if let Some(stop_handle) = stop_handle {
+                stop_handle.stop();
             }
 
             self.remove_inputs(key, diff, new_config);
@@ -802,6 +843,9 @@ impl RunningTopology {
                 previous.await.unwrap().unwrap();
             } else {
                 drop(previous); // detach and forget
+            }
+            if let Some(stop_handle) = stopped_disk_handles.remove(*key) {
+                stop_handle.wait_for_release().await;
             }
         }
 
@@ -1082,6 +1126,10 @@ impl RunningTopology {
             .detach_triggers
             .remove(key)
             .map(|trigger| self.detach_triggers.insert(key.clone(), trigger.into()));
+        new_pieces
+            .disk_stop_handles
+            .remove(key)
+            .map(|handle| self.disk_stop_handles.insert(key.clone(), handle));
     }
 
     fn remove_outputs(&mut self, key: &ComponentKey) {
@@ -1091,6 +1139,7 @@ impl RunningTopology {
     fn remove_inputs(&mut self, key: &ComponentKey, diff: &ConfigDiff, new_config: &Config) {
         self.inputs.remove(key);
         self.detach_triggers.remove(key);
+        self.disk_stop_handles.remove(key);
 
         let old_inputs = self.config.inputs_for_node(key).expect("node exists");
         let new_inputs = new_config
