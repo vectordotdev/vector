@@ -236,6 +236,17 @@ mod test {
             MaybeTls::Tls(tls) => tls.clone(),
             MaybeTls::Raw(()) => unreachable!(),
         };
+
+        // A partial rotation can expose the new certificate before its matching key. Reject that
+        // pair without disturbing the acceptor that is already serving connections.
+        let mismatched_settings = server_settings(&crt_b, &key_a);
+        let mismatched_tls = match &mismatched_settings {
+            MaybeTls::Tls(tls) => tls.clone(),
+            MaybeTls::Raw(()) => unreachable!(),
+        };
+        assert!(reloader.reload(&mismatched_tls).is_err());
+        assert_eq!(served_common_name(local_addr).await, "old.example");
+
         reloader.reload(&tls_b).unwrap();
 
         // ...and a new connection is served the rotated certificate.
