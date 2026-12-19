@@ -120,6 +120,27 @@ pub fn compress_distribution(samples: &mut Vec<Sample>) -> Vec<Sample> {
     result
 }
 
+#[cfg(any(
+    test,
+    feature = "sinks-datadog_metrics",
+    feature = "sinks-greptimedb_metrics",
+    feature = "sinks-influxdb",
+    feature = "sinks-prometheus"
+))]
+pub(crate) fn reject_native_histogram(metric: &mut vector_lib::event::Metric) -> bool {
+    use vector_lib::event::{EventStatus, Finalizable};
+
+    if matches!(metric.value(), MetricValue::NativeHistogram(_)) {
+        vector_lib::internal_event::emit(crate::internal_events::NativeHistogramUnsupportedError);
+        metric
+            .take_finalizers()
+            .update_status(EventStatus::Rejected);
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use itertools::Itertools;
@@ -264,6 +285,22 @@ mod tests {
         }
 
         rebuffer::<State>(events)
+    }
+
+    #[test]
+    fn native_histogram_rejection_finalizes_as_rejected() {
+        let value = MetricValue::try_from(vector_lib::event::proto::MetricValue::NativeHistogram(
+            Box::default(),
+        ))
+        .unwrap();
+        let mut metric = Metric::new("native", Absolute, value);
+        let (batch, mut receiver) = vector_lib::event::BatchNotifier::new_with_receiver();
+        metric.add_finalizer(vector_lib::event::EventFinalizer::new(batch));
+        assert!(reject_native_histogram(&mut metric));
+        assert_eq!(
+            receiver.try_recv(),
+            Ok(vector_lib::event::BatchStatus::Rejected)
+        );
     }
 
     #[test]

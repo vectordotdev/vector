@@ -67,8 +67,15 @@ generated: components: transforms: aggregate: configuration: {
 								counter:              "A `counter` metric."
 								distribution:         "A `distribution` metric."
 								gauge:                "A `gauge` metric."
-								set:                  "A `set` metric."
-								sketch:               "A `sketch` metric."
+								native_histogram: """
+									A `native_histogram` metric.
+
+									Native histograms from Remote Write are absolute metrics. The default `auto` mode and
+									`latest` mode keep the latest sample per series in each interval; `sum` passes them through
+									unchanged. Native histogram merging is not supported.
+									"""
+								set:    "A `set` metric."
+								sketch: "A `sketch` metric."
 							}
 							examples: ["distribution", "sketch"]
 						}

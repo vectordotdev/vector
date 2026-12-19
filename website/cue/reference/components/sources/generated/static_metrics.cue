@@ -192,6 +192,80 @@ generated: components: sources: static_metrics: configuration: {
 								type: float: {}
 							}
 						}
+						native_histogram: {
+							description: """
+								A Prometheus native histogram that preserves its sparse exponential bucket representation.
+
+								For more information, see the [Prometheus native histograms specification](https://prometheus.io/docs/specs/native_histograms/).
+								"""
+							required: true
+							type: object: options: {
+								count: {
+									description: "The total number of observations."
+									required:    true
+									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramCount"]
+								}
+								negative_buckets: {
+									description: "Counts for the populated negative buckets."
+									required:    true
+									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
+								}
+								negative_spans: {
+									description: "Spans of populated negative buckets."
+									required:    true
+									type: array: items: type: _schemaDefinitions["vector_core::event::metric::value::NativeHistogramSpan"]
+								}
+								positive_buckets: {
+									description: "Counts for the populated positive buckets."
+									required:    true
+									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramBuckets"]
+								}
+								positive_spans: {
+									description: "Spans of populated positive buckets."
+									required:    true
+									type: array: items: type: _schemaDefinitions["vector_core::event::metric::value::NativeHistogramSpan"]
+								}
+								reset_hint: {
+									description: "Indicates whether this histogram represents a counter reset."
+									required:    true
+									type: string: enum: {
+										gauge:   "This histogram is a gauge histogram (no reset semantics)."
+										no:      "This histogram is known not to be the first after a reset."
+										unknown: "This histogram has no reset hint. The receiver detects resets from the data."
+										yes:     "This histogram is the first after a reset, or the first observation."
+									}
+								}
+								schema: {
+									description: """
+										The resolution of the exponential buckets.
+
+										Valid values are -4 through 8. Higher values give finer resolution.
+										"""
+									required: true
+									type: int: {}
+								}
+								sum: {
+									description: "The sum of all observations."
+									required:    true
+									type: float: {}
+								}
+								zero_count: {
+									description: "Count of observations in the zero bucket."
+									required:    true
+									type:        _schemaDefinitions["vector_core::event::metric::value::NativeHistogramCount"]
+								}
+								zero_threshold: {
+									description: """
+										The threshold for the zero bucket.
+
+										Observations in `[-zero_threshold, zero_threshold]` are counted in the zero bucket instead of in the positive
+										or negative exponential buckets.
+										"""
+									required: true
+									type: float: {}
+								}
+							}
+						}
 						set: {
 							description: "A set of (unordered) unique values for a key."
 							required:    true

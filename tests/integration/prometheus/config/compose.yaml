@@ -22,6 +22,23 @@ services:
     volumes:
       - ../data/prometheus.yaml:/etc/vector/prometheus.yaml:ro
 
+  prometheus-native-sender:
+    image: docker.io/prom/prometheus:v3.2.1
+    command:
+      - --config.file=/etc/vector/prometheus.yaml
+      - --web.enable-remote-write-receiver
+      - --enable-feature=native-histograms
+    volumes:
+      - ../data/native-sender.yaml:/etc/vector/prometheus.yaml:ro
+  prometheus-native-receiver:
+    image: docker.io/prom/prometheus:v3.2.1
+    command:
+      - --config.file=/etc/vector/prometheus.yaml
+      - --web.enable-remote-write-receiver
+      - --enable-feature=native-histograms
+    volumes:
+      - ../data/native-receiver.yaml:/etc/vector/prometheus.yaml:ro
+
 networks:
   default:
     name: ${VECTOR_NETWORK}

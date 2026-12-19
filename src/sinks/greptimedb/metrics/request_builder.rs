@@ -75,6 +75,9 @@ pub(super) fn metric_to_insert_request(
 
     // fields
     match metric.value() {
+        MetricValue::NativeHistogram(_) => {
+            unreachable!("native histograms are rejected during normalization")
+        }
         MetricValue::Counter { value } | MetricValue::Gauge { value } => {
             encode_f64_value(
                 if options.use_new_naming {

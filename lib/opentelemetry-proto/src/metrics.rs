@@ -603,6 +603,9 @@ impl OTLPDataConverter {
                 count,
                 sum,
             } => self.aggregated_summary(quantiles, count, sum),
+            MetricValue::NativeHistogram(_) => {
+                Err("OTLP serializer does not support native histogram metric values".into())
+            }
             MetricValue::Set { .. } => {
                 Err("OTLP serializer does not support Set (statsd-style) metric values".into())
             }

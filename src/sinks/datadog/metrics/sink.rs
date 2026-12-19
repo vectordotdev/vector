@@ -52,6 +52,7 @@ impl Partitioner for DatadogMetricsTypePartitioner {
     ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
         let series = DatadogMetricsEndpoint::Series(self.series_api_version);
         let endpoint = match item.data().value() {
+            MetricValue::NativeHistogram(_) => unreachable!("native histograms are rejected during normalization"),
             MetricValue::Counter { .. }
             | MetricValue::Gauge { .. }
             | MetricValue::Set { .. }
