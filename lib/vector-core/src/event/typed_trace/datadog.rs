@@ -46,6 +46,17 @@ impl DatadogEventContext {
         self.agent.take().map(|agent| *agent)
     }
 
+    /// Returns the tracer-payload context.
+    #[must_use]
+    pub fn tracer(&self) -> &DatadogTracerContext {
+        &self.tracer
+    }
+
+    /// Returns a mutable tracer-payload context.
+    pub fn tracer_mut(&mut self) -> &mut DatadogTracerContext {
+        &mut self.tracer
+    }
+
     /// Returns the chunk context if present.
     #[must_use]
     pub fn chunk(&self) -> Option<&DatadogChunkContext> {

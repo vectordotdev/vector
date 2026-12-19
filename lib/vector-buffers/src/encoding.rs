@@ -25,6 +25,17 @@ impl AsMetadata for () {
     }
 }
 
+/// The error returned by [`Bufferable::encode_recoverable`](crate::Bufferable::encode_recoverable).
+#[derive(Debug)]
+pub enum EncodeFailure<T, E> {
+    /// The value needs `required_len` bytes when encoded, more than the buffer can hold. The value
+    /// is handed back intact.
+    TooLarge { value: T, required_len: usize },
+
+    /// Any other encoding error.
+    Other(E),
+}
+
 /// An object that can encode and decode itself to and from a buffer.
 ///
 /// # Metadata
