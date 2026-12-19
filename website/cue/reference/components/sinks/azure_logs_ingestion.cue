@@ -32,10 +32,10 @@ components: sinks: azure_logs_ingestion: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true

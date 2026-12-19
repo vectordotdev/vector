@@ -1,6 +1,7 @@
 //! Unit tests for the `http` sink.
 
 use std::{
+    collections::BTreeMap,
     future::ready,
     sync::{Arc, atomic},
 };
@@ -125,26 +126,26 @@ fn http_request_metadata_distinguishes_encoded_and_wire_sizes() {
         };
         let partition = PartitionKey {
             uri: "http://localhost/".into(),
-            headers: Default::default(),
+            headers: BTreeMap::default(),
         };
         let RequestParts {
             request_metadata_builder: metadata_builder,
             events,
             ..
         } = builder.split_input((partition, vec![Event::Log(LogEvent::from(message.clone()))]));
-        let encoded = builder.encode_events(events).unwrap();
-        let metadata = metadata_builder.build(&encoded);
+        let output = builder.encode_events(events).unwrap();
+        let metadata = metadata_builder.build(&output);
         assert_eq!(metadata.request_encoded_size(), expected.len());
-        assert_eq!(metadata.request_wire_size(), encoded.payload.len());
+        assert_eq!(metadata.request_wire_size(), output.payload.len());
 
         if compression == Compression::None {
-            assert_eq!(encoded.payload.as_ref(), expected.as_bytes());
+            assert_eq!(output.payload.as_ref(), expected.as_bytes());
         } else {
-            let decoded = CappedDecoder::gzip(encoded.payload.as_ref())
+            let decoded = CappedDecoder::gzip(output.payload.as_ref())
                 .decompress()
                 .unwrap();
             assert_eq!(&decoded[..], expected.as_bytes());
-            assert!(encoded.payload.len() < decoded.len());
+            assert!(output.payload.len() < decoded.len());
         }
     }
 }
