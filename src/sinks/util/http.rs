@@ -556,7 +556,7 @@ where
         #[cfg(feature = "aws-core")]
         let sig_v4_config = self.sig_v4_config.clone();
         let metadata = std::mem::take(request.metadata_mut());
-        let raw_byte_size = metadata.request_encoded_size();
+        let raw_byte_size = metadata.request_wire_size();
         let events_byte_size = metadata.into_events_estimated_json_encoded_byte_size();
 
         Box::pin(async move {
@@ -722,6 +722,27 @@ mod tests {
             RequestMetadata::default(),
             (),
         )
+    }
+
+    #[tokio::test]
+    async fn response_reports_wire_size() {
+        let uri = spawn_blackhole_http_server(|request| async move {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "events");
+            Ok::<_, Infallible>(Response::new(Full::default()))
+        })
+        .await;
+        let request = HttpRequest::new(
+            Bytes::from_static(b"events"),
+            EventFinalizers::default(),
+            RequestMetadata::new(1, 64, 64, 6, GroupedCountByteSize::default()),
+            (),
+        );
+        let response = HttpService::new(client(), request_builder(&uri))
+            .call(request)
+            .await
+            .unwrap();
+        assert_eq!(response.bytes_sent(), Some(6));
     }
 
     #[tokio::test]

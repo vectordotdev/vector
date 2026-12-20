@@ -221,6 +221,62 @@ async fn correct_gzip_request() {
     assert_correct_request(Compression::gzip_default()).await;
 }
 
+#[tokio::test]
+async fn gzip_response_reports_wire_size() {
+    use std::io::Write;
+
+    use super::service::{AzureLogsIngestionRequest, AzureLogsIngestionService, request_path};
+    use crate::{config::ProxyConfig, http::HttpClient, tls::MaybeTlsSettings};
+
+    let uncompressed = "repeated log ".repeat(100);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(uncompressed.as_bytes()).unwrap();
+    let body = Bytes::from(encoder.finish().unwrap());
+    let wire_size = body.len();
+    assert!(wire_size < uncompressed.len());
+
+    let endpoint = spawn_blackhole_http_server(move |request| async move {
+        assert_eq!(request.headers()["content-encoding"], "gzip");
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), wire_size);
+        Ok(Response::builder()
+            .status(204)
+            .body(Full::default())
+            .unwrap())
+    })
+    .await;
+    let client = HttpClient::new(
+        MaybeTlsSettings::from_config(None, false).unwrap(),
+        &ProxyConfig::default(),
+    )
+    .unwrap();
+    let mut service = AzureLogsIngestionService::new(
+        client,
+        endpoint,
+        request_path("dcr-test", "Custom-UnitTest").unwrap(),
+        std::sync::Arc::new(create_mock_credential()),
+        "mock-scope".into(),
+    )
+    .unwrap();
+    let response = service
+        .call(AzureLogsIngestionRequest {
+            body,
+            compression: Compression::gzip_default(),
+            finalizers: EventFinalizers::default(),
+            metadata: RequestMetadata::new(
+                1,
+                uncompressed.len(),
+                uncompressed.len(),
+                wire_size,
+                GroupedCountByteSize::default(),
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.event_status(), EventStatus::Delivered);
+    assert_eq!(response.bytes_sent(), Some(wire_size));
+}
+
 async fn assert_correct_request(compression: Compression) {
     let credential = std::sync::Arc::new(create_mock_credential());
 

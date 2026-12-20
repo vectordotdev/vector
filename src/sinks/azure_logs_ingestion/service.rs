@@ -209,7 +209,7 @@ impl Service<AzureLogsIngestionRequest> for AzureLogsIngestionService {
                 .await?;
             Ok(AzureLogsIngestionResponse {
                 http_status: response.status(),
-                raw_byte_size: request.metadata.request_encoded_size(),
+                raw_byte_size: request.metadata.request_wire_size(),
                 events_byte_size: request
                     .metadata
                     .into_events_estimated_json_encoded_byte_size(),
