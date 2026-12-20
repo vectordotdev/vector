@@ -7,8 +7,8 @@ use vector_lib::configurable::{
     Configurable, GenerateError, Metadata, ToValue,
     attributes::CustomAttribute,
     schema::{
-        SchemaGenerator, SchemaObject, apply_metadata, generate_one_of_schema,
-        generate_struct_schema, get_or_generate_schema,
+        Schema, SchemaGenerator, SchemaObject, apply_metadata, generate_enum_schema,
+        generate_one_of_schema, generate_struct_schema,
     },
 };
 
@@ -63,9 +63,7 @@ impl Configurable for AzureLogsIngestionCompression {
         Compression::metadata()
     }
 
-    fn generate_schema(
-        generator: &RefCell<SchemaGenerator>,
-    ) -> Result<SchemaObject, GenerateError> {
+    fn generate_schema(_: &RefCell<SchemaGenerator>) -> Result<SchemaObject, GenerateError> {
         // First, we'll create the string-only subschemas for each algorithm, and wrap those up
         // within a one-of schema.
         let mut string_metadata = Metadata::with_description("Compression algorithm.");
@@ -79,23 +77,35 @@ impl Configurable for AzureLogsIngestionCompression {
         );
 
         let mut all_string_oneof_subschema =
-            generate_one_of_schema(&[none_string_subschema, gzip_string_subschema]);
+            generate_one_of_schema(&[none_string_subschema.clone(), gzip_string_subschema.clone()]);
         apply_metadata(&mut all_string_oneof_subschema, string_metadata);
 
-        let compression_level_schema =
-            get_or_generate_schema(&CompressionLevel::as_configurable_ref(), generator, None)?;
+        // In the object form, only gzip accepts a level, and its numeric range
+        // is narrower than the shared compression level schema's zstd range.
+        let levels = ["none", "fast", "best", "default"]
+            .into_iter()
+            .map(Value::from)
+            .chain((0..=Compression::gzip_default().max_compression_level_val()).map(Value::from))
+            .collect();
+        let mut compression_level_schema = generate_enum_schema(levels);
+        apply_metadata(&mut compression_level_schema, CompressionLevel::metadata());
 
-        let mut required = BTreeSet::new();
-        required.insert(ALGORITHM_NAME.to_string());
-
-        let mut properties = IndexMap::new();
-        properties.insert(
-            ALGORITHM_NAME.to_string(),
-            all_string_oneof_subschema.clone(),
+        let required = BTreeSet::from([ALGORITHM_NAME.to_string()]);
+        let none_subschema = generate_struct_schema(
+            IndexMap::from([(ALGORITHM_NAME.to_string(), none_string_subschema)]),
+            required.clone(),
+            Some(Box::new(Schema::Bool(false))),
         );
-        properties.insert(LEVEL_NAME.to_string(), compression_level_schema);
+        let gzip_subschema = generate_struct_schema(
+            IndexMap::from([
+                (ALGORITHM_NAME.to_string(), gzip_string_subschema),
+                (LEVEL_NAME.to_string(), compression_level_schema),
+            ]),
+            required,
+            Some(Box::new(Schema::Bool(false))),
+        );
 
-        let mut full_subschema = generate_struct_schema(properties, required, None);
+        let mut full_subschema = generate_one_of_schema(&[none_subschema, gzip_subschema]);
         let mut full_metadata =
             Metadata::with_description("Compression algorithm and compression level.");
         full_metadata.add_custom_attribute(CustomAttribute::flag("docs::hidden"));
@@ -152,6 +162,52 @@ mod tests {
                 serde_json::from_value::<AzureLogsIngestionCompression>(serialized).unwrap(),
                 compression
             );
+        }
+    }
+
+    #[test]
+    fn schema_matches_supported_compression_and_levels() {
+        use vector_lib::configurable::schema::generate_root_schema;
+
+        let schema =
+            serde_json::to_value(generate_root_schema::<AzureLogsIngestionCompression>().unwrap())
+                .unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let valid = [
+            serde_json::json!("none"),
+            serde_json::json!("gzip"),
+            serde_json::json!({"algorithm": "none"}),
+            serde_json::json!({"algorithm": "gzip"}),
+            serde_json::json!({"algorithm": "gzip", "level": "none"}),
+            serde_json::json!({"algorithm": "gzip", "level": "fast"}),
+            serde_json::json!({"algorithm": "gzip", "level": "default"}),
+            serde_json::json!({"algorithm": "gzip", "level": "best"}),
+        ];
+        for value in valid
+            .into_iter()
+            .chain((0..=9).map(|level| serde_json::json!({"algorithm": "gzip", "level": level})))
+        {
+            assert!(validator.is_valid(&value), "schema rejected {value}");
+            assert!(serde_json::from_value::<AzureLogsIngestionCompression>(value).is_ok());
+        }
+
+        let invalid = [
+            serde_json::json!("zstd"),
+            serde_json::json!("GZIP"),
+            serde_json::json!({"algorithm": "none", "level": "none"}),
+            serde_json::json!({"algorithm": "none", "level": 0}),
+            serde_json::json!({"algorithm": "gzip", "level": -1}),
+            serde_json::json!({"algorithm": "gzip", "level": "unknown"}),
+            serde_json::json!({"algorithm": "gzip", "level": null}),
+            serde_json::json!({"algorithm": "gzip", "extra": true}),
+            serde_json::json!({"level": 1}),
+        ];
+        for value in invalid
+            .into_iter()
+            .chain((10..=21).map(|level| serde_json::json!({"algorithm": "gzip", "level": level})))
+        {
+            assert!(!validator.is_valid(&value), "schema accepted {value}");
+            assert!(serde_json::from_value::<AzureLogsIngestionCompression>(value).is_err());
         }
     }
 
