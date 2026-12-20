@@ -81,6 +81,21 @@ where
     }
 }
 
+/// The [log group class][log_group_class] of a log group, set when Vector creates it.
+///
+/// [log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
+#[configurable_component]
+#[derive(Clone, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogGroupClass {
+    /// Standard log group class with the full set of CloudWatch Logs features.
+    #[default]
+    Standard,
+
+    /// Infrequent Access log group class with a lower ingestion cost and a reduced feature set.
+    InfrequentAccess,
+}
+
 /// Configuration for the `aws_cloudwatch_logs` sink.
 #[configurable_component(sink(
     "aws_cloudwatch_logs",
@@ -157,7 +172,7 @@ pub struct CloudwatchLogsSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -180,6 +195,16 @@ pub struct CloudwatchLogsSinkConfig {
 
     #[serde(flatten)]
     pub confinement: ConfinementConfig,
+
+    /// The [log group class][log_group_class] of the target log group.
+    ///
+    /// Only applies when Vector creates the log group, i.e. when `create_missing_group` is `true`.
+    ///
+    /// Defaults to `standard` when creating the group without this optional configuration.
+    ///
+    /// [log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
+    #[serde(default)]
+    pub log_group_class: Option<LogGroupClass>,
 }
 
 impl CloudwatchLogsSinkConfig {
@@ -310,6 +335,7 @@ fn default_config(encoding: EncodingConfig) -> CloudwatchLogsSinkConfig {
         kms_key: None,
         tags: None,
         confinement: ConfinementConfig::default(),
+        log_group_class: None,
     }
 }
 
@@ -386,6 +412,18 @@ mod tests {
         let (name, value) = validated.headers.iter().next().unwrap();
         assert_eq!(name.inner(), "x-custom-header");
         assert_eq!(value, "custom-value");
+    }
+
+    #[test]
+    fn rejects_invalid_log_group_class() {
+        let mut config = serde_json::to_value(super::default_config(
+            JsonSerializerConfig::default().into(),
+        ))
+        .unwrap();
+        config["log_group_class"] = "gibberish".into();
+        let error = serde_json::from_value::<CloudwatchLogsSinkConfig>(config)
+            .expect_err("invalid log group class should be rejected");
+        assert!(error.to_string().contains("gibberish"), "{error}");
     }
 
     #[test]

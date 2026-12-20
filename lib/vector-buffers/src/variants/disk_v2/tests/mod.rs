@@ -2,12 +2,15 @@ use std::{
     io::{self, Cursor},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use tokio::{
     fs::OpenOptions,
     io::{AsyncWriteExt, DuplexStream},
+    time::timeout,
 };
+use vector_common::finalization::Finalizable;
 
 use super::{
     Buffer, BufferReader, BufferWriter, DiskBufferConfigBuilder, Filesystem, Ledger,
@@ -16,8 +19,11 @@ use super::{
     record::RECORD_HEADER_LEN,
 };
 use crate::{
-    Bufferable, buffer_usage_data::BufferUsageHandle, encoding::FixedEncodable,
-    test::with_temp_dir, variants::disk_v2::common::align16,
+    Bufferable,
+    buffer_usage_data::BufferUsageHandle,
+    encoding::FixedEncodable,
+    test::{acknowledge, with_temp_dir},
+    variants::disk_v2::common::align16,
 };
 
 type FilesystemUnderTest = ProductionFilesystem;
@@ -31,6 +37,7 @@ mod known_errors;
 mod model;
 mod record;
 mod size_limits;
+mod split_records;
 
 #[expect(
     clippy::unused_async_trait_impl,
@@ -278,6 +285,7 @@ pub(crate) async fn create_buffer_v2_with_data_file_count_limit<P, R>(
     BufferWriter<R, FilesystemUnderTest>,
     BufferReader<R, FilesystemUnderTest>,
     Arc<Ledger<FilesystemUnderTest>>,
+    BufferUsageHandle,
 )
 where
     P: AsRef<Path>,
@@ -308,10 +316,10 @@ where
         .build()
         .expect("creating buffer should not fail");
     let usage_handle = BufferUsageHandle::noop();
-
-    Buffer::from_config_inner(config, usage_handle)
+    let (writer, reader, ledger) = Buffer::from_config_inner(config, usage_handle.clone())
         .await
-        .expect("should not fail to create buffer")
+        .expect("should not fail to create buffer");
+    (writer, reader, ledger, usage_handle)
 }
 
 /// Creates a disk v2 buffer with the specified maximum record size, but returns a handle to the
@@ -432,6 +440,32 @@ where
     read_next(reader)
         .await
         .expect("read should produce a record")
+}
+
+/// Reopens the buffer once every other handle releases `ledger`, and returns the records it replays.
+pub(crate) async fn reopen_and_drain<R: Bufferable + Finalizable>(
+    dir: &Path,
+    ledger: Arc<Ledger<FilesystemUnderTest>>,
+) -> Vec<R> {
+    // The finalizer task owns the ledger until its queued notifications have drained.
+    timeout(Duration::from_secs(1), async {
+        while Arc::strong_count(&ledger) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(ledger);
+
+    let (mut writer, mut reader, _) = create_default_buffer_v2::<_, R>(dir).await;
+    writer.close();
+    let mut replayed = Vec::new();
+    while let Some(mut record) = read_next(&mut reader).await {
+        acknowledge(record.take_finalizers()).await;
+        replayed.push(record);
+    }
+    reader.finish().await.unwrap();
+    replayed
 }
 
 pub(crate) async fn set_file_length<P: AsRef<Path>>(

@@ -26,24 +26,24 @@ configuration: {
 				"""
 			required: false
 			warnings: ["Deprecated, please use `expire_metrics_secs` instead."]
-			group: "global_options"
+			group:    "global_options"
 			type: object: options: {
 				secs: {
 					required:    false
 					description: "The whole number of seconds after which to expire metrics."
 					type: uint: {
-						default: null
+						default:  null
 						examples: [60]
-						unit: "seconds"
+						unit:     "seconds"
 					}
 				}
 				nanos: {
 					required:    false
 					description: "The fractional number of seconds after which to expire metrics."
 					type: uint: {
-						default: null
+						default:  null
 						examples: [0]
-						unit: "nanoseconds"
+						unit:     "nanoseconds"
 					}
 				}
 			}

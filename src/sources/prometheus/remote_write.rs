@@ -12,9 +12,7 @@ use super::parser;
 
 use crate::{
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
-    config::{
-        GenerateConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-    },
+    config::{GenerateConfig, SourceConfig, SourceContext, SourceOutput},
     event::Event,
     http::KeepaliveConfig,
     internal_events::PrometheusRemoteWriteParseError,
@@ -64,9 +62,6 @@ pub struct PrometheusRemoteWriteConfig {
     #[serde(default)]
     metadata_conflict_strategy: MetadataConflictStrategy,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     #[serde(default)]
     keepalive: KeepaliveConfig,
 
@@ -88,7 +83,6 @@ impl PrometheusRemoteWriteConfig {
             tls: None,
             auth: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: false.into(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         }
@@ -107,7 +101,6 @@ impl GenerateConfig for PrometheusRemoteWriteConfig {
             tls: None,
             auth: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         })
@@ -131,9 +124,9 @@ impl SourceConfig for PrometheusRemoteWriteConfig {
             StatusCode::OK,
             true,
             self.tls.as_ref(),
+            None,
             self.auth.as_ref(),
             cx,
-            self.acknowledgements,
             self.keepalive.clone(),
         )
     }
@@ -250,7 +243,6 @@ mod test {
             auth: None,
             tls: tls.clone(),
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -447,7 +439,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -520,7 +511,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: true,
         };
@@ -591,7 +581,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -676,7 +665,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -729,7 +717,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -769,7 +756,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -803,7 +789,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: true,
         };
@@ -843,7 +828,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::Ignore,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -884,7 +868,6 @@ mod test {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::Reject,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };
@@ -939,7 +922,6 @@ mod integration_tests {
             auth: None,
             tls: None,
             metadata_conflict_strategy: MetadataConflictStrategy::default(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             keepalive: KeepaliveConfig::default(),
             skip_nan_values: false,
         };

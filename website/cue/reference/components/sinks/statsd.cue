@@ -25,7 +25,7 @@ components: sinks: statsd: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp", "udp", "unix"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}

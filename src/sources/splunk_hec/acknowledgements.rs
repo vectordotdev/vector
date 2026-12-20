@@ -80,15 +80,6 @@ impl Default for HecAcknowledgementsConfig {
     }
 }
 
-impl From<bool> for HecAcknowledgementsConfig {
-    fn from(enabled: bool) -> Self {
-        Self {
-            enabled: Some(enabled),
-            ..Default::default()
-        }
-    }
-}
-
 pub(super) struct IndexerAcknowledgement {
     max_pending_acks: u64,
     max_pending_acks_per_channel: u64,
