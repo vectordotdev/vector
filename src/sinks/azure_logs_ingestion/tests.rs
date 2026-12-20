@@ -222,7 +222,7 @@ async fn correct_gzip_request() {
 }
 
 #[tokio::test]
-async fn gzip_response_reports_wire_size() {
+async fn gzip_response_reports_uncompressed_size() {
     use std::io::Write;
 
     use super::service::{AzureLogsIngestionRequest, AzureLogsIngestionService, request_path};
@@ -274,7 +274,7 @@ async fn gzip_response_reports_wire_size() {
         .await
         .unwrap();
     assert_eq!(response.event_status(), EventStatus::Delivered);
-    assert_eq!(response.bytes_sent(), Some(wire_size));
+    assert_eq!(response.bytes_sent(), Some(uncompressed.len()));
 }
 
 async fn assert_correct_request(compression: Compression) {
