@@ -1,0 +1,107 @@
+# Stream the changes in a rolling JSON window as individual events.
+# Run with: vector --config config/examples/http_watch_changes.yaml
+#
+# Loading this pipeline contacts tools.tensorust.com hourly to read a public
+# LinkedIn jobs watch. Replace us-software-jobs with nasa-posts for Instagram
+# or with a public watch ID. Use only public IDs, never a pass or secret.
+# For personal/internal use. Commercial redistribution requires a separate
+# license and audience reporting: https://tools.tensorust.com/commercial
+sources:
+  watch_window:
+    type: http_client
+    endpoint: "https://tools.tensorust.com/watches/us-software-jobs?format=json"
+    scrape_interval_secs: 3600
+    scrape_timeout_secs: 30
+    headers:
+      DNT: ["1"]
+    decoding:
+      codec: json
+
+transforms:
+  watch_records:
+    type: remap
+    inputs: [watch_window]
+    drop_on_error: true
+    source: |
+      watch = string!(.id)
+      observed = string!(.observed_at)
+      product = string!(.product)
+      rows = []
+      # Emit a distinct coverage record for each sample, even a quiet one.
+      # A stale or truncated response must not look like an unchanged feed.
+      stale = bool!(.stale)
+      truncated = bool!(.truncated)
+      status = {
+        "type": "coverage",
+        "id": observed,
+        "watch_id": watch,
+        "product": product,
+        "observed_at": observed,
+        "cursor": int!(.cursor),
+        "stale": stale,
+        "truncated": truncated,
+        "cap_reached": bool!(.cap_reached),
+        "summary": object!(.summary)
+      }
+      if !stale {
+        # The API returns the latest observation first.
+        for_each(array!(.events)) -> |_, event| {
+          if event.initial == false && is_string(event.id) {
+            event.watch_id = watch
+            event.product = product
+            event.type = "change"
+            rows = push(rows, event)
+          }
+        }
+      }
+      . = push(rows, status)
+
+  # Use the event ID, not the item ID. A single job can change salary twice.
+  # Cache covers the 500-event window plus hourly status records. After a
+  # restart a sink can deduplicate again by (watch_id, type, id).
+  watch_unique:
+    type: dedupe
+    inputs: [watch_records]
+    fields:
+      match: [watch_id, type, id, stale, truncated]
+    cache:
+      num_events: 1024
+
+sinks:
+  watch_json:
+    type: console
+    inputs: [watch_unique]
+    encoding:
+      codec: json
+
+tests:
+  - name: Skip baseline and preserve an edit to the same item
+    input:
+      insert_at: watch_records
+      type: vrl
+      source: |
+        . = {"id":"jobs","product":"linkedin-jobs","observed_at":"t1","summary":{},"cursor":2,
+             "stale":false,"truncated":false,"cap_reached":true,"events":[
+             {"id":"e2","item":{"id":"job1"},"kind":"updated","initial":false},
+             {"id":"e1","item":{"id":"job1"},"kind":"new","initial":true}]}
+    outputs:
+      - extract_from: watch_unique
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.watch_id, "jobs")
+              assert!(.id == "e2" || .type == "coverage")
+  - name: Emit coverage only when stale
+    input:
+      insert_at: watch_records
+      type: vrl
+      source: |
+        . = {"id":"posts","product":"instagram-posts","observed_at":"t2","summary":{},"cursor":1,
+             "stale":true,"truncated":true,"cap_reached":false,"events":[{"id":"e3","initial":false}]}
+    outputs:
+      - extract_from: watch_unique
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.type, "coverage")
+              assert!(.truncated == true && .stale == true)
