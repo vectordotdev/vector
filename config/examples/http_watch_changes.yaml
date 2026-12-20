@@ -56,9 +56,10 @@ transforms:
       }
       . = push(rows, status)
 
-  # Use the event ID, not the item ID. A single job can change salary twice.
-  # Cache covers the 500-event window plus hourly status records. After a
-  # restart a sink can deduplicate again by (watch_id, type, id).
+  # A single job can change salary twice. Deduplicate changes by event ID.
+  # The cache covers the 500-event window plus hourly status records. For
+  # replay after a restart, key changes by (watch_id, type, id). For coverage,
+  # include stale and truncated too, since the observation time may repeat.
   watch_unique:
     type: dedupe
     inputs: [watch_records]
@@ -86,11 +87,20 @@ tests:
              {"id":"e1","item":{"id":"job1"},"kind":"new","initial":true}]}
     outputs:
       - extract_from: watch_unique
+        expected_event_count: 2
         conditions:
           - type: vrl
             source: |
               assert_eq!(.watch_id, "jobs")
-              assert!(.id == "e2" || .type == "coverage")
+              assert_eq!(.type, "change")
+              assert_eq!(.id, "e2")
+              assert_eq!(.kind, "updated")
+          - type: vrl
+            source: |
+              assert_eq!(.watch_id, "jobs")
+              assert_eq!(.type, "coverage")
+              assert_eq!(.id, "t1")
+              assert!(.stale == false && .truncated == false)
   - name: Emit coverage only when stale
     input:
       insert_at: watch_records
@@ -100,8 +110,11 @@ tests:
              "stale":true,"truncated":true,"cap_reached":false,"events":[{"id":"e3","initial":false}]}
     outputs:
       - extract_from: watch_unique
+        expected_event_count: 1
         conditions:
           - type: vrl
             source: |
+              assert_eq!(.watch_id, "posts")
               assert_eq!(.type, "coverage")
+              assert_eq!(.id, "t2")
               assert!(.truncated == true && .stale == true)
