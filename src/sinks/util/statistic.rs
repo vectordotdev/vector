@@ -25,7 +25,7 @@ impl DistributionStatistic {
     ///
     /// # Panics
     ///
-    /// Panics if cumulative sample rates overflow or a quantile selects beyond the histogram.
+    /// Panics if a quantile selects beyond the histogram.
     #[must_use]
     pub fn from_samples(source: &[Sample], quantiles: &[f64]) -> Option<Self> {
         let mut bins = source
@@ -59,12 +59,18 @@ impl DistributionStatistic {
                     .map(|sample| sample.value * f64::from(sample.rate))
                     .sum::<f64>();
 
-                for i in 1..bins.len() {
-                    bins[i].rate += bins[i - 1].rate;
-                }
+                // The rates can add up past `u32::MAX`, so count them as a `u64`.
+                let mut count = 0;
+                let bins = bins
+                    .iter()
+                    .map(|sample| {
+                        count += u64::from(sample.rate);
+                        (sample.value, count)
+                    })
+                    .collect::<Vec<_>>();
 
-                let count = bins.last().unwrap().rate;
-                let avg = sum / f64::from(count);
+                #[expect(clippy::cast_precision_loss, reason = "A count above 2^53 can round.")]
+                let avg = sum / count as f64;
 
                 let median = find_quantile(&bins, 0.5);
                 let quantiles = quantiles
@@ -78,7 +84,7 @@ impl DistributionStatistic {
                     median,
                     avg,
                     sum,
-                    count: u64::from(count),
+                    count,
                     quantiles,
                 }
             }),
@@ -86,33 +92,34 @@ impl DistributionStatistic {
     }
 }
 
-/// `bins` is a cumulative histogram
+/// `bins` is a cumulative histogram of values and counts.
 /// We are using R-3 (without choosing the even integer in the case of a tie),
 /// it might be preferable to use a more common function, such as R-7.
 ///
 /// List of quantile functions:
 /// <https://en.wikipedia.org/wiki/Quantile#Estimating_quantiles_from_a_sample>
-fn find_quantile(bins: &[Sample], p: f64) -> f64 {
-    let count = bins.last().expect("bins is empty").rate;
+fn find_quantile(bins: &[(f64, u64)], p: f64) -> f64 {
+    let count = bins.last().expect("bins is empty").1;
     // https://github.com/vectordotdev/vector/issues/23659
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
         reason = "Preserve rounded index conversion."
     )]
-    let index = (p * f64::from(count)).round() as u32;
+    let index = (p * count as f64).round() as u64;
     find_sample(bins, index)
 }
 
-/// `bins` is a cumulative histogram
+/// `bins` is a cumulative histogram of values and counts.
 /// Return the i-th smallest value,
 /// i starts from 1 (i == 1 mean the smallest value).
 /// i == 0 is equivalent to i == 1.
-fn find_sample(bins: &[Sample], i: u32) -> f64 {
-    let index = match bins.binary_search_by_key(&i, |sample| sample.rate) {
+fn find_sample(bins: &[(f64, u64)], i: u64) -> f64 {
+    let index = match bins.binary_search_by_key(&i, |&(_, count)| count) {
         Ok(index) | Err(index) => index,
     };
-    bins[index].value
+    bins[index].0
 }
 
 /// Validates that quantiles lie within the unit interval.
@@ -236,6 +243,24 @@ mod test {
                     (0.29, 2.0),
                     (0.24, 1.0)
                 ],
+            }
+        );
+
+        // the rates add up past u32::MAX
+        assert_eq!(
+            DistributionStatistic::from_samples(
+                &samples(&[(1.0, u32::MAX), (2.0, u32::MAX)]),
+                &[0.25, 0.75],
+            )
+            .unwrap(),
+            DistributionStatistic {
+                min: 1.0,
+                max: 2.0,
+                median: 1.0,
+                avg: 1.5,
+                sum: 3.0 * f64::from(u32::MAX),
+                count: 2 * u64::from(u32::MAX),
+                quantiles: vec![(0.25, 1.0), (0.75, 2.0)],
             }
         );
     }
