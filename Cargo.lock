@@ -5394,7 +5394,6 @@ dependencies = [
  "heim-common",
  "heim-cpu",
  "heim-disk",
- "heim-host",
  "heim-memory",
  "heim-net",
  "heim-runtime",
@@ -5449,23 +5448,6 @@ dependencies = [
  "libc",
  "mach2",
  "widestring 0.4.3",
- "winapi",
-]
-
-[[package]]
-name = "heim-host"
-version = "0.1.0-rc.1"
-source = "git+https://github.com/vectordotdev/heim.git?branch=update-deps#b62e0420231552ef079e86ecff1e6b98def6a553"
-dependencies = [
- "cfg-if",
- "heim-common",
- "heim-runtime",
- "lazy_static",
- "libc",
- "log",
- "mach2",
- "ntapi 0.3.7",
- "platforms",
  "winapi",
 ]
 
@@ -8867,12 +8849,6 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
-
-[[package]]
-name = "platforms"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "989d43012e2ca1c4a02507c67282691a0a3207f9dc67cec596b43fe925b3d325"
 
 [[package]]
 name = "plotters"
