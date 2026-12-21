@@ -1,5 +1,6 @@
-Fixed the v2 disk buffer writer clearing its internal write buffer when a flush write fails.
-Buffered records are now preserved across failed writes instead of being silently dropped or causing
-subsequent flushes to falsely succeed.
+Fixed disk buffers (`type: disk`) discarding buffered events when handing a write batch off to
+the underlying file fails (for example, when surfacing an error from a previously queued write).
+Unwritten events are now retained instead of being dropped or allowing a subsequent flush to
+falsely succeed without retrying the write.
 
 authors: armleth
