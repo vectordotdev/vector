@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc};
+use std::{borrow::Cow, fs, io::Write, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc};
 
 use arc_swap::{ArcSwap, ArcSwapAny};
 use vector_lib::internal_event::{emit, register};
@@ -268,7 +268,7 @@ impl WebSocketSource {
 
         drop(stop_persistence);
         persistence_tasks.join_next().await;
-        this.store_last_message_id().await;
+        this.store_last_message_id();
         Ok(())
     }
 
@@ -282,12 +282,12 @@ impl WebSocketSource {
             tokio::select! {
                 biased;
                 _ = &mut stop => break,
-                _ = interval.tick() => self.store_last_message_id().await,
+                _ = interval.tick() => self.store_last_message_id(),
             }
         }
     }
 
-    async fn store_last_message_id(&self) {
+    fn store_last_message_id(&self) {
         let pending_last_received_message_id =
             ArcSwapAny::load(&self.pending_last_received_message_id);
         if let Some(path) = self
@@ -304,32 +304,30 @@ impl WebSocketSource {
                     parent = ".".into();
                 }
 
-                match NamedTempFile::new_in(parent) {
-                    Ok(temp) => {
-                        if let Err(err) = tokio::fs::write(
-                            temp.path(),
+                if let Err(err) = NamedTempFile::new_in(parent)
+                    .and_then(|mut temp| {
+                        temp.write_all(
                             format!(
                                 "{}\n{}",
                                 replay_uri_hash(&self.config.common.uri),
                                 last_message_id
-                            ),
-                        )
-                        .await
-                        {
-                            error!(message = "Persisting last received message id failed.", %err);
-                            return;
-                        }
-                        if let Err(err) = temp.persist(path) {
-                            error!(message = "Persisting last received message id failed.", %err);
-                        } else {
-                            self.pending_last_received_message_id
-                                .compare_and_swap(pending_last_received_message_id, Arc::new(None));
-                        }
-                    }
-                    Err(err) => warn!(
-                        message = "Persisting last received message id failed. Couldn't open temporary file.", %err
-                    ),
+                            )
+                            .as_bytes(),
+                        )?;
+                        Ok(temp.into_parts())
+                    })
+                    .and_then(|(tempf, temp_path)| {
+                        tempf.sync_all()?;
+                        Ok((tempf, temp_path))
+                    })
+                    .and_then(|(_, temp_path)| fs::rename(temp_path, path))
+                {
+                    error!(message = "Persisting last received message id failed.", %err);
+                    return;
                 }
+
+                self.pending_last_received_message_id
+                    .compare_and_swap(pending_last_received_message_id, Arc::new(None));
             }
         }
     }
