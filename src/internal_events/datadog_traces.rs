@@ -112,7 +112,7 @@ impl DatadogTracesConversionError<'_> {
             ),
             TraceConversionIssue::MalformedField { field } => (
                 "legacy_layout_error",
-                "A legacy field had the wrong type, so its default was used.",
+                "A legacy field was malformed; its default was used or the item was dropped.",
                 field.to_owned(),
             ),
             TraceConversionIssue::UnmappedField { key } => (
