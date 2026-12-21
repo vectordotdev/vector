@@ -15,7 +15,7 @@ use tokio::{
 };
 use tokio_test::{assert_pending, task::spawn};
 use vector_lib::{
-    buffers::{BufferConfig, BufferType, WhenFull},
+    buffers::{BufferConfig, WhenFull},
     config::{AcknowledgementsConfig, Input},
     configurable::configurable_component,
     event::{Event, LogEvent},
@@ -173,10 +173,10 @@ fn disk_buffered_sink(input: &str, sink: ShutdownSink) -> SinkOuter<String> {
             sink: Arc::new(Mutex::new(Some(sink))),
         },
     );
-    sink.buffer = BufferConfig::Single(BufferType::DiskV2 {
+    sink.buffer = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
     sink
 }
 
@@ -349,10 +349,10 @@ async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_outpu
         serde_yaml::from_str::<RouteConfig>("route: { hot: 'true', cold: 'false' }").unwrap(),
     );
     let mut hot = SinkOuter::new(vec![String::from("split.hot")], hot_sink);
-    hot.buffer = BufferConfig::Single(BufferType::Memory {
+    hot.buffer = BufferConfig::Memory {
         size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
         when_full: WhenFull::Block,
-    });
+    };
     base.add_sink_outer("hot", hot);
     let held = HeldShutdownChannels::default();
     let with_sink = |max_size: u64| {
@@ -408,10 +408,10 @@ impl HeldShutdownChannels {
         let (eof, eof_rx) = oneshot::channel();
         self.0.borrow_mut().push((finalizers_rx, eof_rx));
         let mut sink = disk_buffered_sink(input, ShutdownSink::HoldFinalizers { finalizers, eof });
-        sink.buffer = BufferConfig::Single(BufferType::DiskV2 {
+        sink.buffer = BufferConfig::DiskV2 {
             max_size: NonZeroU64::new(max_size).unwrap(),
             when_full: WhenFull::Block,
-        });
+        };
         sink
     }
 }

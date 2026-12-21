@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_with::serde_as;
 use stream_cancel::Tripwire;
 use vector_lib::{
-    buffers::{BufferConfig, BufferType},
+    buffers::BufferConfig,
     config::{AcknowledgementsConfig, GlobalOptions, Input},
     configurable::{
         Configurable, GenerateError, Metadata, NamedComponent,
@@ -164,11 +164,8 @@ where
 
     pub fn resources(&self, id: &ComponentKey) -> Vec<Resource> {
         let mut resources = self.inner.resources();
-        for stage in self.buffer.stages() {
-            match stage {
-                BufferType::Memory { .. } => {}
-                BufferType::DiskV2 { .. } => resources.push(Resource::DiskBuffer(id.to_string())),
-            }
+        if self.buffer.has_disk_stage() {
+            resources.push(Resource::DiskBuffer(id.to_string()));
         }
         resources
     }

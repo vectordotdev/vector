@@ -13,7 +13,7 @@ extern crate tracing;
 mod buffer_usage_data;
 
 pub mod config;
-pub use config::{BufferConfig, BufferType, MemoryBufferSize};
+pub use config::{BufferConfig, DiskBufferSize, MemoryBufferSize};
 use encoding::{Encodable, EncodeFailure};
 pub(crate) use vector_common::Result;
 use vector_config::configurable_component;
@@ -64,25 +64,11 @@ pub enum WhenFull {
     /// highest priority, and it is preferable to temporarily lose events rather than cause a
     /// slowdown in the acceptance/consumption of events.
     DropNewest,
-
-    /// Overflows to the next stage in the buffer topology.
-    ///
-    /// If the current buffer stage is full, attempt to send this event to the next buffer stage.
-    /// That stage may also be configured overflow, and so on, but ultimately the last stage in a
-    /// buffer topology must use one of the other handling behaviors. This means that next stage may
-    /// potentially be able to buffer the event, but it may also block or drop the event.
-    ///
-    /// This mode can only be used when two or more buffer stages are configured.
-    #[configurable(metadata(docs::hidden))]
-    Overflow,
 }
 
 #[cfg(test)]
 impl Arbitrary for WhenFull {
     fn arbitrary(g: &mut Gen) -> Self {
-        // TODO: We explicitly avoid generating "overflow" as a possible value because nothing yet
-        // supports handling it, and will be defaulted to using "block" if they encounter
-        // "overflow".  Thus, there's no reason to emit it here... yet.
         if bool::arbitrary(g) {
             WhenFull::Block
         } else {
@@ -166,24 +152,6 @@ pub trait Bufferable: InMemoryBufferable + Encodable + GroupedFinalizable {
             None
         }
     }
-
-    /// Returns whether every sub-item can be persisted by a backend with wire-format
-    /// constraints, without consuming or modifying the item.
-    ///
-    /// This is the non-destructive counterpart to [`Bufferable::filter_unencodable`], and
-    /// exists so routing policy can be decided *before* any filtering happens. In
-    /// particular `WhenFull::Overflow` needs to know that an item can never reach disk, so
-    /// it can hand the item to the overflow stage intact rather than pruning sub-items for
-    /// a write that would not have succeeded at any buffer occupancy.
-    ///
-    /// The default returns `true`, which is correct for any type without format limits.
-    /// Implementors overriding [`Bufferable::filter_unencodable`] must override this too,
-    /// and the two must agree: this returns `false` exactly when `filter_unencodable` would
-    /// drop at least one sub-item.
-    fn is_fully_encodable(&self) -> bool {
-        true
-    }
-
     /// Encodes this item like [`Encodable::encode`], but hands it back if it does not fit in the
     /// buffer.
     ///

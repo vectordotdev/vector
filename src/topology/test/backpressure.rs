@@ -5,7 +5,7 @@ use std::sync::{
 
 use tokio::time::Duration;
 use vector_lib::{
-    buffers::{BufferConfig, BufferType, MemoryBufferSize, WhenFull},
+    buffers::{BufferConfig, MemoryBufferSize, WhenFull},
     config::MEMORY_BUFFER_DEFAULT_MAX_EVENTS,
 };
 
@@ -107,10 +107,10 @@ async fn buffer_drop_fan_out() {
         vec!["in".to_string()],
         backpressure_sink(events_to_sink / 2),
     );
-    sink_outer.buffer = BufferConfig::Single(BufferType::Memory {
+    sink_outer.buffer = BufferConfig::Memory {
         size: MemoryBufferSize::MaxEvents(MEMORY_BUFFER_DEFAULT_MAX_EVENTS),
         when_full: WhenFull::DropNewest,
-    });
+    };
     config.add_sink_outer("out2", sink_outer);
 
     let (_topology, _) = start_topology(config.build().unwrap(), false).await;

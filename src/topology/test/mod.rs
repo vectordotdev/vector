@@ -12,7 +12,7 @@ use tokio::{
     time::{Duration, sleep},
 };
 use vector_lib::{
-    buffers::{BufferConfig, BufferType, WhenFull},
+    buffers::{BufferConfig, WhenFull},
     config::{ComponentKey, OutputId},
     extra_context::ExtraContext,
     source_sender::SourceSenderItem,
@@ -1011,10 +1011,10 @@ async fn topology_disk_buffer_flushes_on_idle() {
         vec![String::from("in1"), String::from("t1")],
         sink1,
     );
-    sink1_outer.buffer = BufferConfig::Single(BufferType::DiskV2 {
+    sink1_outer.buffer = BufferConfig::DiskV2 {
         max_size: std::num::NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::DropNewest,
-    });
+    };
     config.add_sink_outer("out1", sink1_outer);
 
     let (topology, _) = start_topology(config.build().unwrap(), false).await;

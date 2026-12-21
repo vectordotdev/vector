@@ -1566,8 +1566,7 @@ fn disk_buffer_directories(config: &Config, sink_key: &ComponentKey) -> Vec<Path
     let global_data_dir = config.global.data_dir.clone();
     sink_buffer(config, sink_key)
         .into_iter()
-        .flat_map(|buffer| buffer.stages().to_vec())
-        .filter_map(|stage| stage.disk_usage(global_data_dir.clone(), sink_key))
+        .filter_map(|buffer| buffer.disk_usage(global_data_dir.clone(), sink_key))
         .map(|usage| usage.data_dir().to_path_buf())
         .collect()
 }

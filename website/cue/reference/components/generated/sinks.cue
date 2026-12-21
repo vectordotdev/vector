@@ -5,13 +5,10 @@ generated: components: sinks: configuration: {
 		description: """
 			Configures the buffering behavior for this sink.
 
-			More information about the individual buffer types, and buffer behavior, can be found in the
-			[Buffering Model][buffering_model] section.
-
-			[buffering_model]: /docs/architecture/buffering-model/
+			Use a memory buffer, a disk buffer, or a memory buffer that overflows to disk. See the [Buffering Model](/docs/architecture/buffering-model/) for details.
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::vector_buffers::config::BufferType::6c60e9549d874ce4350c077a"]
+		type:     _schemaDefinitions["derived::45c6e05e280e3b52295ecafe"]
 	}
 	graph: {
 		description: """

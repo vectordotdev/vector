@@ -308,12 +308,6 @@ impl Encodable for EventArray {
 }
 
 impl Bufferable for EventArray {
-    /// Reuses the same budget walk as the encode-time gate, so the routing decision and
-    /// the eventual encode can never disagree about what is persistable.
-    fn is_fully_encodable(&self) -> bool {
-        check_event_array_nesting_cost(self).is_ok()
-    }
-
     /// Prost checks the buffer size before writing anything, so on failure the protobuf array is
     /// still whole and can be converted back.
     fn encode_recoverable<B>(

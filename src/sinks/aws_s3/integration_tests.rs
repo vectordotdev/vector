@@ -61,7 +61,7 @@ use tokio_stream::StreamExt;
 use vector_common::decompression::CappedDecoder;
 use vector_lib::extra_context::ExtraContext;
 use vector_lib::{
-    buffers::{BufferConfig, BufferType, WhenFull},
+    buffers::{BufferConfig, WhenFull},
     codecs::{TextSerializerConfig, encoding::FramingConfig},
     config::{ComponentKey, proxy::ProxyConfig},
     event::{BatchNotifier, BatchStatus, BatchStatusReceiver, Event, EventArray, LogEvent},
@@ -600,17 +600,17 @@ async fn s3_disk_buffer_reload_delivers_all_events() {
     old_config.add_sink("out", &["in"], s3_config);
 
     let sink_key = ComponentKey::from("out");
-    old_config.sinks[&sink_key].buffer = BufferConfig::Single(BufferType::DiskV2 {
+    old_config.sinks[&sink_key].buffer = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
 
     // Clone config before building so we can create the reload config.
     let mut new_config = old_config.clone();
-    new_config.sinks[&sink_key].buffer = BufferConfig::Single(BufferType::DiskV2 {
+    new_config.sinks[&sink_key].buffer = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(536_870_912).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
 
     // 1. Start topology with initial disk buffer config.
     let (mut topology, _crash) = start_topology(old_config.build().unwrap(), false).await;
