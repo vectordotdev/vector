@@ -20,11 +20,14 @@ generated: components: transforms: lua: configuration: {
 					"""
 				required: false
 				type: string: {
-					examples: ["""
-						function (emit)
-						\t-- Custom Lua code here
-						end
-						""", "init"]
+					examples: [
+						"""
+							function (emit)
+							\t-- Custom Lua code here
+							end
+							""",
+						"init",
+					]
 					syntax: "lua"
 				}
 			}
@@ -40,15 +43,18 @@ generated: components: transforms: lua: configuration: {
 					"""
 				required: true
 				type: string: {
-					examples: ["""
-						function (event, emit)
-						\tevent.log.field = "value" -- set value of a field
-						\tevent.log.another_field = nil -- remove field
-						\tevent.log.first, event.log.second = nil, event.log.first -- rename field
-						\t-- Very important! Emit the processed event.
-						\temit(event)
-						end
-						""", "process"]
+					examples: [
+						"""
+							function (event, emit)
+							\tevent.log.field = "value" -- set value of a field
+							\tevent.log.another_field = nil -- remove field
+							\tevent.log.first, event.log.second = nil, event.log.first -- rename field
+							\t-- Very important! Emit the processed event.
+							\temit(event)
+							end
+							""",
+						"process",
+					]
 					syntax: "lua"
 				}
 			}
@@ -63,11 +69,14 @@ generated: components: transforms: lua: configuration: {
 					"""
 				required: false
 				type: string: {
-					examples: ["""
-						function (emit)
-						\t-- Custom Lua code here
-						end
-						""", "shutdown"]
+					examples: [
+						"""
+							function (emit)
+							\t-- Custom Lua code here
+							end
+							""",
+						"shutdown",
+					]
 					syntax: "lua"
 				}
 			}
@@ -117,38 +126,41 @@ generated: components: transforms: lua: configuration: {
 			"""
 		required: false
 		type: string: {
-			examples: ["""
-				function init()
-				\tcount = 0
-				end
+			examples: [
+				"""
+					function init()
+					\tcount = 0
+					end
 
-				function process()
-				\tcount = count + 1
-				end
+					function process()
+					\tcount = count + 1
+					end
 
-				function timer_handler(emit)
-				\temit(make_counter(counter))
-				\tcounter = 0
-				end
+					function timer_handler(emit)
+					\temit(make_counter(counter))
+					\tcounter = 0
+					end
 
-				function shutdown(emit)
-				\temit(make_counter(counter))
-				end
+					function shutdown(emit)
+					\temit(make_counter(counter))
+					end
 
-				function make_counter(value)
-				\treturn metric = {
-				\t\tname = "event_counter",
-				\t\tkind = "incremental",
-				\t\ttimestamp = os.date("!*t"),
-				\t\tcounter = {
-				\t\t\tvalue = value
-				\t\t}
-				 \t}
-				end
-				""", """
-				-- external file with hooks and timers defined
-				require('custom_module')
-				"""]
+					function make_counter(value)
+					\treturn metric = {
+					\t\tname = "event_counter",
+					\t\tkind = "incremental",
+					\t\ttimestamp = os.date("!*t"),
+					\t\tcounter = {
+					\t\t\tvalue = value
+					\t\t}
+					 \t}
+					end
+					""",
+				"""
+					-- external file with hooks and timers defined
+					require('custom_module')
+					""",
+			]
 			syntax: "lua"
 		}
 	}
@@ -187,11 +199,14 @@ generated: components: transforms: lua: configuration: {
 			"""
 		required: true
 		type: string: enum: {
-			"1": """
-				Lua transform API version 1.
+			"1": {
+				deprecated: true
+				description: """
+					Lua transform API version 1.
 
-				This version is deprecated and will be removed in a future version.
-				"""
+					This version is deprecated and will be removed in a future version.
+					"""
+			}
 			"2": "Lua transform API version 2."
 		}
 	}

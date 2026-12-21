@@ -14,7 +14,7 @@ releases: "0.34.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The Datadog Metrics sink was reverted back to using the Datadog Metrics v1 endpoints
@@ -24,7 +24,7 @@ releases: "0.34.1": {
 			pr_numbers: [19148, 19138]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["loki sink"]
 			description: """
 				The Loki sink again correctly sets the `Content-Encoding` header on requests to

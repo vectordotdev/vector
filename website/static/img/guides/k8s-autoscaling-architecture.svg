@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="vector-autoscaling-architecture" viewBox="0 0 1040 648" width="1040" height="648" role="img" aria-labelledby="vector-autoscaling-title vector-autoscaling-desc">
+  <title id="vector-autoscaling-title">Vector autoscaling experiment architecture</title>
+  <desc id="vector-autoscaling-desc">Lading sends HTTP POST requests to the NGINX Ingress Controller, which routes them to available Vector pods. The pods send events over TCP to a consumer that discards them. The expanded Vector pod has an HTTP server source, an Apache Common Log Format regex transform, and a TCP socket sink.</desc>
+  <style>
+    .vector-autoscaling-architecture {
+      --box: #ffffff;
+      --accent: rgba(var(--primary-rgb, 40, 217, 242), 0.14);
+      --detail: #edf2f9;
+      --border: #a5b6cb;
+      --edge: #556b88;
+      --text: var(--dark, #15253d);
+      --muted: #465a75;
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    }
+    .dark .vector-autoscaling-architecture {
+      --box: #1d293b;
+      --accent: rgba(var(--primary-rgb, 40, 217, 242), 0.16);
+      --detail: #182438;
+      --border: #667d9c;
+      --edge: #a5b9d1;
+      --text: #f0f5fc;
+      --muted: #c2d1e3;
+    }
+    .vector-autoscaling-architecture .node { fill: var(--box); stroke: var(--border); stroke-width: 1.5; }
+    .vector-autoscaling-architecture .accent { fill: var(--accent); }
+    .vector-autoscaling-architecture .detail { fill: var(--detail); }
+    .vector-autoscaling-architecture .edge { fill: none; stroke: var(--edge); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .vector-autoscaling-architecture .arrow { fill: var(--edge); }
+    .vector-autoscaling-architecture .label { fill: var(--text); font-size: 19px; font-weight: 650; }
+    .vector-autoscaling-architecture .sub { fill: var(--muted); font-size: 15px; }
+    .vector-autoscaling-architecture .mono { font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 15px; }
+  </style>
+  <defs>
+    <marker id="vector-autoscaling-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="arrow" d="M 0,0 L 10,5 L 0,10 Z"/>
+    </marker>
+  </defs>
+
+  <rect class="node detail" x="646" y="175" width="366" height="439" rx="16"/>
+
+  <g class="edge">
+    <path d="M 297 107 V 176" marker-end="url(#vector-autoscaling-arrow)"/>
+    <path d="M 297 251 V 315 M 111 315 H 487"/>
+    <path d="M 111 315 V 343" marker-end="url(#vector-autoscaling-arrow)"/>
+    <path d="M 297 315 V 343" marker-end="url(#vector-autoscaling-arrow)"/>
+    <path d="M 487 315 V 343" marker-end="url(#vector-autoscaling-arrow)"/>
+    <path d="M 111 399 V 459 H 487 V 399"/>
+    <path d="M 297 399 V 546" marker-end="url(#vector-autoscaling-arrow)"/>
+    <path d="M 542 371 H 593 V 265 H 646" stroke-dasharray="5 5"/>
+    <path d="M 829 349 V 394" marker-end="url(#vector-autoscaling-arrow)"/>
+    <path d="M 829 459 V 504" marker-end="url(#vector-autoscaling-arrow)"/>
+  </g>
+
+  <rect class="node" x="65" y="32" width="464" height="75" rx="12"/>
+  <rect class="node accent" x="65" y="176" width="464" height="75" rx="12"/>
+  <rect class="node" x="56" y="343" width="110" height="56" rx="10"/>
+  <rect class="node" x="242" y="343" width="110" height="56" rx="10"/>
+  <rect class="node" x="432" y="343" width="110" height="56" rx="10"/>
+  <circle class="node" cx="392" cy="371" r="18"/>
+  <rect class="node" x="119" y="546" width="356" height="72" rx="12"/>
+
+  <rect class="node" x="673" y="293" width="312" height="56" rx="10"/>
+  <rect class="node" x="673" y="394" width="312" height="65" rx="10"/>
+  <rect class="node" x="673" y="504" width="312" height="56" rx="10"/>
+
+  <g text-anchor="middle">
+    <text class="label" x="297" y="62">lading pod</text>
+    <text class="sub" x="297" y="86">(100 parallel connections, 55 MiB/s)</text>
+    <text class="label" x="297" y="207">NGINX Ingress Controller</text>
+    <text class="sub" x="297" y="231">(L7 round-robin per request)</text>
+    <text class="label" x="111" y="378">Vector</text>
+    <text class="label" x="297" y="378">Vector</text>
+    <text class="label" x="392" y="376">…</text>
+    <text class="label" x="487" y="378">Vector</text>
+    <text class="label" x="297" y="575">consumer pod</text>
+    <text class="sub" x="297" y="598">(socat -u, drains to /dev/null)</text>
+
+    <text class="label" x="829" y="222">Vector pod configuration</text>
+    <text class="sub" x="829" y="248">1 vCPU · 2 GiB each</text>
+    <text class="sub mono" x="829" y="327">source: http_server :9000</text>
+    <text class="sub mono" x="829" y="421">transform: parse_regex!()</text>
+    <text class="sub" x="829" y="443">(Apache Common Log Format)</text>
+    <text class="sub mono" x="829" y="538">sink: socket (TCP)</text>
+  </g>
+
+  <g class="sub">
+    <text x="315" y="137">HTTP POST</text>
+    <text class="mono" x="315" y="159">ingress-nginx ClusterIP :80</text>
+    <text x="315" y="277">distributes requests</text>
+    <text x="315" y="298">across available pods</text>
+    <text x="315" y="500">TCP consumer service</text>
+  </g>
+</svg>

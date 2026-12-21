@@ -3,8 +3,6 @@ use std::{collections::HashMap, path::PathBuf};
 use vector_config::component::GenerateConfig;
 use vector_lib::configurable::configurable_component;
 
-use crate::config::SourceAcknowledgementsConfig;
-
 // Validation constants
 const MAX_CHANNEL_NAME_LENGTH: usize = 256;
 const MAX_XPATH_QUERY_LENGTH: usize = 4096;
@@ -179,19 +177,6 @@ pub struct WindowsEventLogConfig {
     /// do not need rendered messages and want to eliminate the DLL loads entirely.
     #[serde(default = "default_render_message")]
     pub render_message: bool,
-
-    /// Controls how acknowledgements are handled for this source.
-    ///
-    /// When enabled, the source will wait for downstream sinks to acknowledge
-    /// receipt of events before updating checkpoints. This provides exactly-once
-    /// delivery guarantees at the cost of potential duplicate events on restart
-    /// if acknowledgements are pending.
-    ///
-    /// When disabled (default), checkpoints are updated immediately after reading
-    /// events, which may result in data loss if Vector crashes before events are
-    /// delivered to sinks.
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub acknowledgements: SourceAcknowledgementsConfig,
 }
 
 /// Event data formatting options for custom field type conversion.
@@ -282,7 +267,6 @@ impl Default for WindowsEventLogConfig {
             max_event_data_length: default_max_event_data_length(),
             checkpoint_interval_secs: default_checkpoint_interval_secs(),
             render_message: default_render_message(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
         }
     }
 }
@@ -670,7 +654,6 @@ mod tests {
             max_event_data_length: 0,
             checkpoint_interval_secs: 5,
             render_message: true,
-            acknowledgements: SourceAcknowledgementsConfig::from(true),
         };
 
         // Should serialize and deserialize without errors

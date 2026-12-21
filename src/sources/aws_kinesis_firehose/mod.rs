@@ -1,8 +1,6 @@
-use std::{convert::Infallible, fmt, net::SocketAddr, time::Duration};
+use std::{fmt, net::SocketAddr, time::Duration};
 
 use futures::FutureExt;
-use hyper::{Server, service::make_service_fn};
-use tokio::net::TcpStream;
 use tower::ServiceBuilder;
 use tracing::Span;
 use vector_lib::{
@@ -11,17 +9,13 @@ use vector_lib::{
     configurable::configurable_component,
     lookup::owned_value_path,
     sensitive_string::SensitiveString,
-    tls::MaybeTlsIncomingStream,
 };
 use vrl::value::{Kind, kind::Collection};
 
 use crate::{
     codecs::DecodingConfig,
-    config::{
-        GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext,
-        SourceOutput,
-    },
-    http::{KeepaliveConfig, MaxConnectionAgeLayer, build_http_trace_layer},
+    config::{GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
+    http::{KeepaliveConfig, MaxConnectionAgeLayer, build_http_trace_layer, serve},
     serde::{default_decoding, default_framing_message_based},
     sources::http_server::{build_param_matcher, remove_duplicates},
     tls::{MaybeTlsSettings, TlsEnableableConfig},
@@ -86,9 +80,6 @@ pub struct AwsKinesisFirehoseConfig {
 
     #[serde(default = "default_decoding")]
     decoding: DeserializerConfig,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -162,7 +153,7 @@ impl SourceConfig for AwsKinesisFirehoseConfig {
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
 
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         if self.access_key.is_some() {
             warn!("DEPRECATION `access_key`, use `access_keys` instead.");
@@ -201,25 +192,24 @@ impl SourceConfig for AwsKinesisFirehoseConfig {
         let shutdown = cx.shutdown;
         Ok(Box::pin(async move {
             let span = Span::current();
-            let make_svc = make_service_fn(move |conn: &MaybeTlsIncomingStream<TcpStream>| {
-                let svc = ServiceBuilder::new()
-                    .layer(build_http_trace_layer(span.clone()))
-                    .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
-                        MaxConnectionAgeLayer::new(
-                            Duration::from_secs(secs),
-                            keepalive_settings.max_connection_age_jitter_factor,
-                            conn.peer_addr(),
-                        )
-                    }))
-                    .service(warp::service(svc.clone()));
-                futures_util::future::ok::<_, Infallible>(svc)
-            });
-
-            Server::builder(hyper::server::accept::from_stream(listener.accept_stream()))
-                .serve(make_svc)
-                .with_graceful_shutdown(shutdown.map(|_| ()))
-                .await
-                .inspect_err(|err| error!("An error occurred: {err:?}."))?;
+            serve(
+                listener.accept_stream(),
+                shutdown.map(|_| ()),
+                move |conn| {
+                    ServiceBuilder::new()
+                        .layer(build_http_trace_layer(span.clone()))
+                        .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
+                            MaxConnectionAgeLayer::new(
+                                Duration::from_secs(secs),
+                                keepalive_settings.max_connection_age_jitter_factor,
+                                conn.peer_addr(),
+                            )
+                        }))
+                        .service(warp::service(svc.clone()))
+                },
+            )
+            .await
+            .inspect_err(|err| error!("An error occurred: {err:?}."))?;
 
             Ok(())
         }))
@@ -285,7 +275,6 @@ impl GenerateConfig for AwsKinesisFirehoseConfig {
             record_compression: Compression::default(),
             framing: default_framing_message_based(),
             decoding: default_decoding(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             keepalive: KeepaliveConfig::default(),
             common_attributes: vec![],
@@ -384,7 +373,8 @@ mod tests {
         let status = if delivered { Delivered } else { Rejected };
         let (sender, recv) = SourceSender::new_test_finalize(status);
         let (port_guard, address) = next_addr();
-        let cx = SourceContext::new_test(sender, None);
+        let mut cx = SourceContext::new_test(sender, None);
+        cx.acknowledgements = true;
         tokio::spawn(async move {
             AwsKinesisFirehoseConfig {
                 address,
@@ -395,7 +385,6 @@ mod tests {
                 record_compression,
                 framing: default_framing_message_based(),
                 decoding: default_decoding(),
-                acknowledgements: true.into(),
                 log_namespace: Some(log_namespace),
                 keepalive: KeepaliveConfig::default(),
                 common_attributes,

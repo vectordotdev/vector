@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use vector_lib::internal_event::{emit, register};
 
 use chrono::{DateTime, Utc};
 use futures::{
@@ -98,6 +99,8 @@ enum BuildError {
 enum ConnectError {
     #[snafu(display("failed to create tls connector: {}", source))]
     TlsFailed { source: ErrorStack },
+    #[snafu(display("failed to apply tls cipher policy: {}", source))]
+    CipherPolicyFailed { source: vector_lib::tls::TlsError },
     #[snafu(display("failed to connect ({}): {}", endpoint, source))]
     ConnectionFailed { source: PgError, endpoint: String },
     #[snafu(display("failed to get PostgreSQL version ({}): {}", endpoint, source))]
@@ -237,16 +240,16 @@ impl SourceConfig for PostgresqlMetricsConfig {
             while interval.next().await.is_some() {
                 let start = Instant::now();
                 let metrics = join_all(sources.iter_mut().map(PostgresqlMetrics::collect)).await;
-                emit!(CollectionCompleted {
+                emit(CollectionCompleted {
                     start,
-                    end: Instant::now()
+                    end: Instant::now(),
                 });
 
                 let metrics: Vec<Metric> = metrics.into_iter().flatten().collect();
                 let count = metrics.len();
 
                 if let Err(error) = cx.out.send_batch(metrics).await {
-                    emit!(StreamClosedError { count });
+                    emit(StreamClosedError { count });
                     return Err(error);
                 }
             }
@@ -299,6 +302,7 @@ impl PostgresqlClient {
         let client = if let Some(tls_config) = &self.tls_config {
             let mut builder =
                 SslConnector::builder(SslMethod::tls_client()).context(TlsFailedSnafu)?;
+            vector_lib::tls::apply_cipher_policy(&mut builder).context(CipherPolicyFailedSnafu)?;
             builder
                 .set_ca_file(tls_config.ca_file.clone())
                 .context(TlsFailedSnafu)?;
@@ -547,7 +551,7 @@ impl PostgresqlMetrics {
             namespace,
             tags,
             datname_filter,
-            events_received: register!(EventsReceived),
+            events_received: register(EventsReceived),
         })
     }
 
@@ -557,7 +561,7 @@ impl PostgresqlMetrics {
                 iter::once(self.create_metric("up", gauge!(1.0), tags!(self.tags))).chain(metrics),
             ),
             Err(error) => {
-                emit!(PostgresqlMetricsCollectError {
+                emit(PostgresqlMetricsCollectError {
                     error,
                     endpoint: &self.endpoint,
                 });
@@ -596,7 +600,7 @@ impl PostgresqlMetrics {
                                 res.2 + size,
                             )
                         });
-                emit!(EndpointBytesReceived {
+                emit(EndpointBytesReceived {
                     byte_size: received_byte_size,
                     protocol: "tcp",
                     endpoint: &self.endpoint,
@@ -889,7 +893,7 @@ impl PostgresqlMetrics {
 struct RowReader(usize);
 
 impl RowReader {
-    pub fn read<'a, T: FromSql<'a> + ByteSizeOf>(
+    fn read<'a, T: FromSql<'a> + ByteSizeOf>(
         &mut self,
         row: &'a Row,
         key: &'static str,
@@ -899,7 +903,7 @@ impl RowReader {
         Ok(value)
     }
 
-    pub const fn into_inner(self) -> usize {
+    const fn into_inner(self) -> usize {
         self.0
     }
 }
@@ -1198,7 +1202,7 @@ mod integration_tests {
             let metric = event.into_metric();
 
             if let Some(db) = metric.tags().unwrap().get("db") {
-                assert!(db == "template1");
+                assert_eq!(db, "template1");
             }
         }
     }

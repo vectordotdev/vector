@@ -9,59 +9,34 @@ pub fn is_default<E: Default + PartialEq>(e: &E) -> bool {
     e == &E::default()
 }
 
-/// Enables deserializing from a value that could be a bool or a struct.
-///
-/// Example:
-/// healthcheck: bool
-/// healthcheck.enabled: bool
-/// Both are accepted.
-///
-/// For `Configurable` fields, use the qualified `crate::serde::bool_or_struct` path
-/// (or the `vector_core` / `vector_lib` re-export) so schema generation recognizes both forms.
-/// Flattened fields remain object-only.
+/// Deserializes a configuration object and rejects positional sequences.
 ///
 /// # Errors
 ///
-/// Returns the error from deserializing the underlying struct.
-pub fn bool_or_struct<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+/// Returns an error if the input is not a map or the underlying type cannot be deserialized.
+pub fn object_only<'de, T, D>(deserializer: D) -> Result<T, D::Error>
 where
-    T: Deserialize<'de> + From<bool> + Configurable,
+    T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    struct BoolOrStruct<T>(PhantomData<fn() -> T>);
+    struct Object<T>(PhantomData<fn() -> T>);
 
-    impl<'de, T> de::Visitor<'de> for BoolOrStruct<T>
-    where
-        T: Deserialize<'de> + From<bool> + Configurable,
-    {
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
         type Value = T;
 
         fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("bool or map")
-        }
-
-        fn visit_bool<E>(self, value: bool) -> Result<T, E>
-        where
-            E: de::Error,
-        {
-            // Already-deprecated types retain their existing migration guidance.
-            if !T::metadata().deprecated() {
-                tracing::warn!(
-                    "DEPRECATED: Boolean shorthand for an object-valued configuration option. Use the object form instead. See https://vector.dev/deprecations/ for migration instructions."
-                );
-            }
-            Ok(value.into())
+            formatter.write_str("a configuration object")
         }
 
         fn visit_map<M>(self, map: M) -> Result<T, M::Error>
         where
             M: de::MapAccess<'de>,
         {
-            Deserialize::deserialize(de::value::MapAccessDeserializer::new(map))
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
         }
     }
 
-    deserializer.deserialize_any(BoolOrStruct(PhantomData))
+    deserializer.deserialize_map(Object(PhantomData))
 }
 
 /// One ASCII character, represented as a string in configuration and a byte in codecs.
@@ -113,9 +88,8 @@ impl<'de> Deserialize<'de> for AsciiChar {
 
 #[cfg(test)]
 mod tests {
-    use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
-    use vector_config::{Configurable, configurable_component, schema::generate_root_schema};
+    use vector_config::{configurable_component, schema::generate_root_schema};
 
     use super::AsciiChar;
 
@@ -173,162 +147,5 @@ mod tests {
         assert_eq!(property["maxLength"], 1);
         assert_eq!(property["pattern"], r"^[\x00-\x7F]$");
         assert_eq!(property["_metadata"]["serde::string_only"], true);
-    }
-
-    /// Options accepting a boolean shorthand while retaining other defaults.
-    #[derive(Clone, Debug, Deserialize, Serialize, Configurable)]
-    #[configurable(deprecated)]
-    #[serde(default)]
-    struct Options {
-        /// Whether the option is enabled.
-        enabled: bool,
-        /// Timeout in seconds.
-        timeout: u64,
-    }
-
-    impl Default for Options {
-        fn default() -> Self {
-            Self {
-                enabled: true,
-                timeout: 10,
-            }
-        }
-    }
-
-    impl From<bool> for Options {
-        fn from(enabled: bool) -> Self {
-            Self {
-                enabled,
-                ..Self::default()
-            }
-        }
-    }
-
-    /// Configuration using the existing boolean-or-struct deserializer.
-    #[derive(Debug, Deserialize, Serialize, Configurable)]
-    struct BoolOrStructConfig {
-        /// Configurable options.
-        #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-        options: Options,
-    }
-
-    #[test]
-    fn bool_or_struct_preserves_serde_contract() {
-        struct Case {
-            name: &'static str,
-            input: Value,
-            expected: Option<Value>,
-        }
-
-        for case in [
-            Case {
-                name: "false keeps other defaults",
-                input: json!({"options": false}),
-                expected: Some(json!({"enabled": false, "timeout": 10})),
-            },
-            Case {
-                name: "true keeps other defaults",
-                input: json!({"options": true}),
-                expected: Some(json!({"enabled": true, "timeout": 10})),
-            },
-            Case {
-                name: "struct sets both fields",
-                input: json!({"options": {"enabled": false, "timeout": 7}}),
-                expected: Some(json!({"enabled": false, "timeout": 7})),
-            },
-            Case {
-                name: "partial struct retains defaults",
-                input: json!({"options": {"timeout": 7}}),
-                expected: Some(json!({"enabled": true, "timeout": 7})),
-            },
-            Case {
-                name: "missing field retains defaults",
-                input: json!({}),
-                expected: Some(json!({"enabled": true, "timeout": 10})),
-            },
-            Case {
-                name: "integer",
-                input: json!({"options": 1}),
-                expected: None,
-            },
-            Case {
-                name: "float",
-                input: json!({"options": 1.5}),
-                expected: None,
-            },
-            Case {
-                name: "boolean-looking string",
-                input: json!({"options": "false"}),
-                expected: None,
-            },
-            Case {
-                name: "arbitrary string",
-                input: json!({"options": "invalid"}),
-                expected: None,
-            },
-            Case {
-                name: "null",
-                input: json!({"options": null}),
-                expected: None,
-            },
-            Case {
-                name: "array",
-                input: json!({"options": [false]}),
-                expected: None,
-            },
-        ] {
-            let result = serde_json::from_value::<BoolOrStructConfig>(case.input);
-            if let Some(expected) = case.expected {
-                let config = result.unwrap_or_else(|error| panic!("{}: {error}", case.name));
-                let serialized = serde_json::to_value(config).unwrap();
-                assert_eq!(serialized, json!({"options": expected}), "{}", case.name);
-                let roundtrip: BoolOrStructConfig =
-                    serde_json::from_value(serialized.clone()).unwrap();
-                assert_eq!(
-                    serde_json::to_value(roundtrip).unwrap(),
-                    serialized,
-                    "{}",
-                    case.name
-                );
-            } else {
-                assert!(result.is_err(), "{}: {result:?}", case.name);
-            }
-        }
-    }
-
-    #[test]
-    fn schema_preserves_both_forms_defaults_and_deprecation() {
-        let schema =
-            serde_json::to_value(generate_root_schema::<BoolOrStructConfig>().unwrap()).unwrap();
-        let options = &schema["properties"]["options"];
-        assert_eq!(options["default"], json!({"enabled": true, "timeout": 10}));
-        let shared = options
-            .get("$ref")
-            .and_then(Value::as_str)
-            .map_or(options, |reference| {
-                schema
-                    .pointer(reference.strip_prefix('#').unwrap())
-                    .unwrap()
-            });
-        assert_eq!(shared["_metadata"]["docs::enum_tagging"], "untagged");
-        assert_eq!(shared["deprecated"], true);
-
-        let variants = shared["oneOf"].as_array().unwrap();
-        let types = variants
-            .iter()
-            .map(|variant| {
-                let resolved =
-                    variant
-                        .get("$ref")
-                        .and_then(Value::as_str)
-                        .map_or(variant, |reference| {
-                            schema
-                                .pointer(reference.strip_prefix('#').unwrap())
-                                .unwrap()
-                        });
-                resolved["type"].as_str().unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(types, ["boolean", "object"]);
     }
 }

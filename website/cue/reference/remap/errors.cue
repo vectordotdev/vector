@@ -14,7 +14,7 @@ remap: {
 		examples?: [remap.#Example, ...remap.#Example]
 	}
 
-	errors: [Code=string]: #Error & {
+	errors: [string]~(Code,_): #Error & {
 		code: strconv.ParseInt(Code, 0, 16)
 	}
 

@@ -13,7 +13,7 @@ releases: "0.25.1": {
 		"""
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector now loads configurations using environment variables outside of string values
@@ -22,7 +22,7 @@ releases: "0.25.1": {
 			pr_numbers: [15081]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector now loads multi-file configurations using the global `timezone` configuration
@@ -31,7 +31,7 @@ releases: "0.25.1": {
 			pr_numbers: [15077]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				The `prometheus_remote_write` sink now allows the configuration `auth.bearer` to be provided again.
@@ -43,8 +43,17 @@ releases: "0.25.1": {
 	commits: [
 		{sha: "8f43b656d23b013f4da07ddc8422b2140fb56ec9", date: "2022-11-03 00:36:09 UTC", description: "fix link to journalctl discussion", pr_number: 15070, scopes: [], type: "docs", breaking_change: false, author: "Jim Rollenhagen", files_count: 1, insertions_count: 1, deletions_count: 1},
 		{sha: "4f6a2a84c9093bc65a546b063e9d5914b4165492", date: "2022-11-03 01:55:23 UTC", description: "Add known issues for 0.25.0 release", pr_number: 15076, scopes: ["releasing"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 10, deletions_count: 1},
-		{sha: "2cafbde09e753abb89af3d3c3416c4e4bdd9466c", date: "2022-11-03 05:54:17 UTC"
-			description: "Revert config secrets scanning", pr_number: 15081, scopes: ["config"], type: "fix", breaking_change: false, author: "Jesse Szwedko", files_count: 14, insertions_count: 105, deletions_count: 387
+		{sha:              "2cafbde09e753abb89af3d3c3416c4e4bdd9466c"
+			date:             "2022-11-03 05:54:17 UTC"
+			description:      "Revert config secrets scanning"
+			pr_number:        15081
+			scopes:           ["config"]
+			type:             "fix"
+			breaking_change:  false
+			author:           "Jesse Szwedko"
+			files_count:      14
+			insertions_count: 105
+			deletions_count:  387
 		},
 		{sha: "3d55887042bbc2ecae9ca0c0bf220f39f1c5b462", date: "2022-11-03 13:05:06 UTC", description: "Fix merging of configured timezones", pr_number: 15077, scopes: ["config"], type: "fix", breaking_change: false, author: "Bruce Guenter", files_count: 6, insertions_count: 82, deletions_count: 15},
 		{sha: "296a65099fd3399f7aa0f6e597ff77be997063d0", date: "2022-11-05 05:47:58 UTC", description: "Add another known issue for prometheus remote write source", pr_number: 15122, scopes: ["releasing"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 4, deletions_count: 0},

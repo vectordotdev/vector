@@ -33,6 +33,10 @@ impl GenerateConfig for MmdbConfig {
 }
 
 impl EnrichmentTableConfig for MmdbConfig {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Preserve the async trait interface and when its body runs"
+    )]
     async fn build(
         &self,
         _: &crate::config::GlobalOptions,
@@ -174,7 +178,7 @@ impl Table for Mmdb {
     fn needs_reload(&self) -> bool {
         matches!(fs::metadata(&self.config.path)
             .and_then(|metadata| metadata.modified()),
-            Ok(modified) if modified > self.last_modified)
+            Ok(modified) if modified != self.last_modified)
     }
 }
 
@@ -186,9 +190,40 @@ impl std::fmt::Debug for Mmdb {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use vrl::value::Value;
 
     use super::*;
+
+    #[test]
+    fn needs_reload_on_mtime_change_in_either_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.mmdb");
+        fs::copy("tests/data/GeoIP2-City-Test.mmdb", &path).unwrap();
+
+        let table = Mmdb::new(MmdbConfig { path: path.clone() }).unwrap();
+        assert!(!table.needs_reload());
+
+        let set_mtime = |time: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(time))
+                .unwrap();
+        };
+        let loaded = table.last_modified;
+
+        // wall clock stepped backwards before the file was rewritten
+        set_mtime(loaded - Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded + Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded);
+        assert!(!table.needs_reload());
+    }
 
     #[test]
     fn city_partial_lookup() {

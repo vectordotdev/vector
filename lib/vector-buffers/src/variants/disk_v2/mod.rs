@@ -127,6 +127,9 @@
 //! As the reader emits records, we cannot yet consider them fully processed until they are
 //! acknowledged. The acknowledgement process is tied into the normal acknowledgement machinery, and
 //! the reader collects and processes those acknowledgements incrementally as reads occur.
+//! Input EOF means every readable record has been returned, even if acknowledgements are still
+//! outstanding. After downstream consumers finish, [`BufferReader::finish`] processes the remaining
+//! acknowledgements and persists the reader checkpoint.
 //!
 //! When all records from a data file have been fully acknowledged, the data file is scheduled for
 //! deletion. We only delete entire data files, rather than truncating them piecemeal, which reduces
@@ -240,6 +243,12 @@ where
     WriterSeekFailed { source: WriterError<T> },
 }
 
+/// The writer and reader halves of a disk buffer.
+type BufferParts<T, FS> = (BufferWriter<T, FS>, BufferReader<T, FS>);
+
+/// The writer and reader halves of a disk buffer, plus the ledger they share.
+type BufferPartsWithLedger<T, FS> = (BufferWriter<T, FS>, BufferReader<T, FS>, Arc<Ledger<FS>>);
+
 /// Helper type for creating a disk buffer.
 pub struct Buffer<T> {
     _t: PhantomData<T>,
@@ -253,7 +262,7 @@ where
     pub(crate) async fn from_config_inner<FS>(
         config: DiskBufferConfig<FS>,
         usage_handle: BufferUsageHandle,
-    ) -> Result<(BufferWriter<T, FS>, BufferReader<T, FS>, Arc<Ledger<FS>>), BufferError<T>>
+    ) -> Result<BufferPartsWithLedger<T, FS>, BufferError<T>>
     where
         FS: Filesystem + fmt::Debug + Clone + 'static,
         FS::File: Unpin,
@@ -269,7 +278,7 @@ where
             .await
             .context(WriterSeekFailedSnafu)?;
 
-        let finalizer = Arc::clone(&ledger).spawn_finalizer();
+        let finalizer = ledger.spawn_finalizer();
 
         let mut reader = BufferReader::new(Arc::clone(&ledger), finalizer);
         let mut unread_buffer_size = reader
@@ -335,7 +344,7 @@ where
     pub async fn from_config<FS>(
         config: DiskBufferConfig<FS>,
         usage_handle: BufferUsageHandle,
-    ) -> Result<(BufferWriter<T, FS>, BufferReader<T, FS>), BufferError<T>>
+    ) -> Result<BufferParts<T, FS>, BufferError<T>>
     where
         FS: Filesystem + fmt::Debug + Clone + 'static,
         FS::File: Unpin,

@@ -34,7 +34,7 @@ _schemaDefinitions: "codecs::encoding::format::csv::CsvSerializerOptions": objec
 			To use this, `double_quotes` needs to be disabled as well; otherwise, this setting is ignored.
 			"""
 		required: false
-		type: ascii_char: default: "\""
+		type: ascii_char: default: #"""#
 	}
 	fields: {
 		description: """
@@ -52,7 +52,7 @@ _schemaDefinitions: "codecs::encoding::format::csv::CsvSerializerOptions": objec
 	quote: {
 		description: "The quote character to use when writing CSV."
 		required:    false
-		type: ascii_char: default: "\""
+		type: ascii_char: default: #"""#
 	}
 	quote_style: {
 		description: "The quoting style to use when writing CSV data."

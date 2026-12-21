@@ -10,7 +10,7 @@ generated: components: sinks: aws_sns: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Configuration of the authentication strategy for interacting with AWS services."
@@ -80,6 +80,9 @@ generated: components: sinks: aws_sns: configuration: {
 	topic_arn: {
 		description: "The ARN of the Amazon SNS topic to which messages are sent."
 		required:    true
-		type: string: examples: ["arn:aws:sns:us-east-2:123456789012:MyTopic", "arn:aws:sns:us-east-2:123456789012:FifoTopic.fifo"]
+		type: string: examples: [
+			"arn:aws:sns:us-east-2:123456789012:MyTopic",
+			"arn:aws:sns:us-east-2:123456789012:FifoTopic.fifo",
+		]
 	}
 }

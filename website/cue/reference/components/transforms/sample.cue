@@ -19,7 +19,7 @@ components: transforms: sample: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.sample.configuration
