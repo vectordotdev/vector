@@ -1,23 +1,25 @@
-use serde::{Deserialize, Deserializer, de};
+use serde_with::{TryFromInto, serde_as};
 use vector_lib::configurable::configurable_component;
 
 use crate::sinks::util::{Compression, buffer::compression::CompressionLevel};
 
 /// Compression configuration.
-#[configurable_component(no_deser)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[serde(from = "CompressionConfig", into = "CompressionConfig")]
-pub enum AzureLogsIngestionCompression {
-    /// No compression.
-    #[default]
-    None,
-    /// Gzip compression.
-    Gzip(CompressionLevel),
+#[serde_as]
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AzureLogsIngestionCompression(
+    #[serde_as(deserialize_as = "TryFromInto<Compression>")] CompressionConfig,
+);
+
+impl Default for AzureLogsIngestionCompression {
+    fn default() -> Self {
+        Self(CompressionConfig::Algorithm(CompressionAlgorithm::None))
+    }
 }
 
 /// Compression algorithm, with an optional level in the object form.
 #[configurable_component]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(untagged)]
 enum CompressionConfig {
     Algorithm(CompressionAlgorithm),
@@ -27,7 +29,7 @@ enum CompressionConfig {
 
 /// Compression algorithm.
 #[configurable_component]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum CompressionAlgorithm {
     /// No compression.
@@ -41,7 +43,7 @@ enum CompressionAlgorithm {
 
 /// Compression algorithm and compression level.
 #[configurable_component]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(tag = "algorithm", rename_all = "snake_case", deny_unknown_fields)]
 enum CompressionOptions {
     /// No compression.
@@ -57,7 +59,7 @@ enum CompressionOptions {
 
 /// Gzip compression level, as a preset or an integer in 0..=9.
 #[configurable_component]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum GzipLevel {
     /// Disable compression within the gzip stream.
@@ -86,49 +88,53 @@ impl From<CompressionLevel> for GzipLevel {
     }
 }
 
-impl From<AzureLogsIngestionCompression> for CompressionConfig {
-    fn from(compression: AzureLogsIngestionCompression) -> Self {
-        match compression {
-            AzureLogsIngestionCompression::None => Self::Algorithm(CompressionAlgorithm::None),
-            AzureLogsIngestionCompression::Gzip(CompressionLevel::Default) => {
-                Self::Algorithm(CompressionAlgorithm::Gzip)
-            }
-            AzureLogsIngestionCompression::Gzip(level) => Self::Options(CompressionOptions::Gzip {
-                level: level.into(),
-            }),
+impl From<GzipLevel> for CompressionLevel {
+    fn from(level: GzipLevel) -> Self {
+        match level {
+            GzipLevel::None => Self::None,
+            GzipLevel::Default => Self::Default,
+            GzipLevel::Best => Self::Best,
+            GzipLevel::Fast => Self::Fast,
+            GzipLevel::Numeric(level) => Self::Val(level),
         }
     }
 }
 
-impl From<AzureLogsIngestionCompression> for Compression {
-    fn from(compression: AzureLogsIngestionCompression) -> Self {
+impl TryFrom<Compression> for CompressionConfig {
+    type Error = &'static str;
+
+    fn try_from(compression: Compression) -> Result<Self, Self::Error> {
         match compression {
-            AzureLogsIngestionCompression::None => Self::None,
-            AzureLogsIngestionCompression::Gzip(level) => Self::Gzip(level),
+            Compression::None => Ok(Self::Algorithm(CompressionAlgorithm::None)),
+            Compression::Gzip(CompressionLevel::Default) => {
+                Ok(Self::Algorithm(CompressionAlgorithm::Gzip))
+            }
+            Compression::Gzip(level) => Ok(Self::Options(CompressionOptions::Gzip {
+                level: level.into(),
+            })),
+            _ => Err("Azure Logs Ingestion supports only none or gzip compression"),
         }
     }
 }
 
 impl TryFrom<Compression> for AzureLogsIngestionCompression {
-    type Error = String;
+    type Error = &'static str;
 
     fn try_from(compression: Compression) -> Result<Self, Self::Error> {
-        match compression {
-            Compression::None => Ok(Self::None),
-            Compression::Gzip(level) => Ok(Self::Gzip(level)),
-            _ => Err("Azure Logs Ingestion supports only none or gzip compression".to_string()),
-        }
+        CompressionConfig::try_from(compression).map(Self)
     }
 }
 
-impl<'de> Deserialize<'de> for AzureLogsIngestionCompression {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Compression::deserialize(deserializer)?
-            .try_into()
-            .map_err(de::Error::custom)
+impl From<AzureLogsIngestionCompression> for Compression {
+    fn from(compression: AzureLogsIngestionCompression) -> Self {
+        match compression.0 {
+            CompressionConfig::Algorithm(CompressionAlgorithm::None)
+            | CompressionConfig::Options(CompressionOptions::None {}) => Self::None,
+            CompressionConfig::Algorithm(CompressionAlgorithm::Gzip) => Self::gzip_default(),
+            CompressionConfig::Options(CompressionOptions::Gzip { level }) => {
+                Self::Gzip(level.into())
+            }
+        }
     }
 }
 

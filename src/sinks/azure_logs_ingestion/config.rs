@@ -123,7 +123,7 @@ impl Default for AzureLogsIngestionConfig {
             token_scope: default_scope(),
             timestamp_field: default_timestamp_field(),
             encoding: Transformer::default(),
-            compression: AzureLogsIngestionCompression::None,
+            compression: AzureLogsIngestionCompression::default(),
             batch: BatchConfig::default(),
             request: TowerRequestConfig::default(),
             tls: None,
