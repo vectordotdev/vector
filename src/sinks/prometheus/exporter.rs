@@ -250,6 +250,8 @@ struct PrometheusExporter {
     #[cfg(test)]
     before_convert_distribution: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    on_record_histogram: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 
@@ -545,6 +547,8 @@ impl PrometheusExporter {
             #[cfg(test)]
             before_convert_distribution: None,
             #[cfg(test)]
+            on_record_histogram: None,
+            #[cfg(test)]
             clock: None,
         }
     }
@@ -655,6 +659,15 @@ impl PrometheusExporter {
         now: Instant,
     ) -> Option<usize> {
         let finalizers = metric.take_finalizers();
+        #[cfg(test)]
+        if let Some(hook) = &self.on_record_histogram
+            && matches!(
+                metric.value(),
+                MetricValue::Distribution { .. } | MetricValue::AggregatedHistogram { .. }
+            )
+        {
+            hook();
+        }
 
         if !metric_identifiers_have_no_line_breaks(
             &metric,
@@ -854,17 +867,44 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
                 metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(sweep_cutoff));
             }
 
-            let now = self.now();
+            let mut now = self.now();
             if flush_period.is_zero() {
                 for metric in chunk.drain(..) {
                     self.record_metric(&mut metrics, metric, now);
                 }
                 return;
             }
-            let touched: Vec<usize> = chunk
-                .drain(..)
-                .filter_map(|metric| self.record_metric(&mut metrics, metric, now))
-                .collect();
+            // A scrape holding the lock must not expire metrics that were already waiting for it.
+            let lock_wait = sweep_cutoff.map_or(Duration::ZERO, |cutoff| {
+                now.saturating_duration_since(cutoff)
+            });
+            let mut touched = Vec::with_capacity(chunk.len());
+            let mut after_heavy = false;
+            for metric in chunk.drain(..) {
+                // Recording a histogram can be slow enough to make another sweep due, so recheck
+                // before the next metric is merged into a series that has expired meanwhile.
+                if after_heavy {
+                    let mid = self.now();
+                    let cutoff = mid.checked_sub(lock_wait).unwrap_or(mid);
+                    if cutoff.saturating_duration_since(*last_flush) > flush_period {
+                        // Refresh what this chunk already recorded so that it survives the sweep,
+                        // and forget those indices because `retain` shifts them.
+                        for index in touched.drain(..) {
+                            if let Some((_, (_, metadata))) = metrics.get_index_mut(index) {
+                                metadata.refresh_at(mid);
+                            }
+                        }
+                        *last_flush = cutoff;
+                        metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(cutoff));
+                        now = mid;
+                    }
+                }
+                after_heavy = matches!(
+                    metric.value(),
+                    MetricValue::Distribution { .. } | MetricValue::AggregatedHistogram { .. }
+                );
+                touched.extend(self.record_metric(&mut metrics, metric, now));
+            }
             // Recording can be slow (histogram conversion, sample merging), so restart TTLs from
             // when the chunk finished rather than from when it started.
             let done = self.now();
@@ -2260,7 +2300,7 @@ mod tests {
         tx: &tokio::sync::mpsc::UnboundedSender<EventArray>,
         cutoff_captured: &tokio::sync::Notify,
         clock: &std::sync::Mutex<Instant>,
-        increment: Metric,
+        chunk: Vec<Metric>,
     ) -> Instant {
         let (locked_tx, locked_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2278,7 +2318,7 @@ mod tests {
         });
         let expires_at = locked_rx.await.unwrap();
 
-        let mut inc_array = EventArray::Metrics(vec![increment]);
+        let mut inc_array = EventArray::Metrics(chunk);
         let mut inc_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut inc_array));
         tx.send(inc_array).unwrap();
         // Wait until the exporter has actually sampled `sweep_cutoff` before blocking on the lock.
@@ -2359,7 +2399,7 @@ mod tests {
             &tx,
             &cutoff_captured,
             &clock,
-            make_increment(1.0),
+            vec![make_increment(1.0)],
         )
         .await;
         {
@@ -2383,7 +2423,7 @@ mod tests {
             &tx,
             &cutoff_captured,
             &clock,
-            make_increment(2.0),
+            vec![make_increment(2.0)],
         )
         .await;
         {
@@ -2395,6 +2435,31 @@ mod tests {
             assert_eq!(metric.value(), &MetricValue::Counter { value: 10.0 });
             assert!(metadata.expires_at >= release2 + flush_period);
         }
+
+        // Phase 3: A histogram ahead of the counter triggers a mid-chunk recheck. The scrape wait
+        // must not count towards it, so the counter still survives (10 -> 13).
+        let histogram = Metric::new(
+            "histogram",
+            MetricKind::Incremental,
+            MetricValue::Distribution {
+                statistic: StatisticKind::Histogram,
+                samples: samples!(1.0 => 1),
+            },
+        );
+        send_while_scrape_holds_lock(
+            &metrics_handle,
+            &counter_ref,
+            &tx,
+            &cutoff_captured,
+            &clock,
+            vec![histogram, make_increment(3.0)],
+        )
+        .await;
+        let value = metrics_handle.read().unwrap()[&counter_ref]
+            .0
+            .value()
+            .clone();
+        assert_eq!(value, MetricValue::Counter { value: 13.0 });
 
         drop(tx);
         sink_handle.await.unwrap().unwrap();
@@ -2415,14 +2480,16 @@ mod tests {
             flush_period_secs: flush_period,
             ..Default::default()
         };
-        let wait_until_slot: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let hook_slot = Arc::clone(&wait_until_slot);
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let advance_to: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let mut sink = PrometheusExporter::new(config);
+        let sink_clock = Arc::clone(&clock);
+        sink.clock = Some(Arc::new(move || *sink_clock.lock().unwrap()));
+        let hook_clock = Arc::clone(&clock);
+        let hook_advance = Arc::clone(&advance_to);
         sink.before_convert_distribution = Some(Arc::new(move || {
-            if let Some(deadline) = hook_slot.lock().unwrap().take() {
-                if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(rem);
-                }
+            if let Some(target) = hook_advance.lock().unwrap().take() {
+                *hook_clock.lock().unwrap() = target;
             }
         }));
         let metrics_handle = Arc::clone(&sink.metrics);
@@ -2447,6 +2514,8 @@ mod tests {
         let init_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut init_array));
         tx.send(init_array).unwrap();
         assert_eq!(init_rx.await, BatchStatus::Delivered);
+        // Delivery is reported mid-chunk; wait for the chunk to release the lock.
+        drop(metrics_handle.read().unwrap());
 
         let expires_at = {
             let metrics = metrics_handle.read().unwrap();
@@ -2459,7 +2528,7 @@ mod tests {
         // be swept away; the new samples (3 samples, sum = 60.0) merge into it (count=5, sum=80.0),
         // and the deadline refreshes from post-lock time.
         let post_expiry = expires_at + std::time::Duration::from_millis(50);
-        *wait_until_slot.lock().unwrap() = Some(post_expiry);
+        *advance_to.lock().unwrap() = Some(post_expiry);
 
         let mut update_array = EventArray::Metrics(vec![make_summary_dist(20.0, 3)]);
         let update_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut update_array));
@@ -2538,6 +2607,8 @@ mod tests {
         let init_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut init_array));
         tx.send(init_array).unwrap();
         assert_eq!(init_rx.await, BatchStatus::Delivered);
+        // Delivery is reported mid-chunk; wait for the chunk to release the lock.
+        drop(metrics_handle.read().unwrap());
 
         // The counter idles for most of its window. Converting the summary then crosses its
         // deadline and the sweep interval, so the counter's next increment must start from zero.
@@ -2555,8 +2626,128 @@ mod tests {
                 MetricKind::Absolute,
                 MetricValue::Counter { value: 0.0 },
             ));
-            let (metric, _) = metrics.get(&counter_ref).expect("counter should be re-created");
+            let (metric, _) = metrics
+                .get(&counter_ref)
+                .expect("counter should be re-created");
             assert_eq!(metric.value(), &MetricValue::Counter { value: 1.0 });
+        }
+
+        drop(tx);
+        sink_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_histogram_resweeps_before_later_metrics_in_chunk() {
+        let distribution = || MetricValue::Distribution {
+            statistic: StatisticKind::Histogram,
+            samples: samples!(1.0 => 1),
+        };
+        let aggregated = MetricValue::AggregatedHistogram {
+            buckets: buckets!(1.0 => 1),
+            count: 1,
+            sum: Some(1.0),
+        };
+
+        // First conversion, in-place merge into an existing histogram, and pre-aggregated input.
+        assert_resweep_after_slow_histogram(distribution(), false).await;
+        assert_resweep_after_slow_histogram(distribution(), true).await;
+        assert_resweep_after_slow_histogram(aggregated, false).await;
+    }
+
+    async fn assert_resweep_after_slow_histogram(value: MetricValue, seed_histogram: bool) {
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::UnboundedReceiverStream;
+
+        let (_guard, address) = next_addr();
+        let millis = std::time::Duration::from_millis;
+        let flush_period = millis(500);
+        let config = PrometheusExporterConfig {
+            address,
+            tls: None,
+            flush_period_secs: flush_period,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let clock = Arc::new(Mutex::new(start));
+        let slow_steps = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = PrometheusExporter::new(config);
+        let sink_clock = Arc::clone(&clock);
+        sink.clock = Some(Arc::new(move || *sink_clock.lock().unwrap()));
+        let hook_clock = Arc::clone(&clock);
+        let hook_steps = Arc::clone(&slow_steps);
+        sink.on_record_histogram = Some(Arc::new(move || {
+            if let Some(step) = hook_steps.lock().unwrap().pop() {
+                *hook_clock.lock().unwrap() += step;
+            }
+        }));
+        let metrics_handle = Arc::clone(&sink.metrics);
+
+        let (tx, rx) = mpsc::unbounded_channel::<EventArray>();
+        let sink_handle =
+            tokio::spawn(VectorSink::Stream(Box::new(sink)).run(UnboundedReceiverStream::new(rx)));
+        let send_chunk = async |metrics: Vec<Metric>| {
+            let mut array = EventArray::Metrics(metrics);
+            let done = BatchNotifier::apply_to(std::slice::from_mut(&mut array));
+            tx.send(array).unwrap();
+            assert_eq!(done.await, BatchStatus::Delivered);
+            // Delivery is reported mid-chunk; wait for the chunk to release the lock.
+            drop(metrics_handle.read().unwrap());
+        };
+
+        let counter = |name: &str, value: f64| {
+            Metric::new(
+                name.to_owned(),
+                MetricKind::Incremental,
+                MetricValue::Counter { value },
+            )
+        };
+        let histogram = || Metric::new("slow_histogram", MetricKind::Incremental, value.clone());
+
+        let mut seed = vec![counter("idle", 5.0)];
+        if seed_histogram {
+            seed.push(histogram());
+        }
+        send_chunk(seed).await;
+        *clock.lock().unwrap() = start + millis(300);
+        send_chunk(vec![counter("early", 5.0), counter("bystander", 5.0)]).await;
+
+        // The first histogram moves the clock from 400ms to 600ms, past both the sweep interval
+        // and the deadline of `idle`. The second one moves it on to 650ms.
+        *clock.lock().unwrap() = start + millis(400);
+        *slow_steps.lock().unwrap() = vec![millis(50), millis(200)];
+        send_chunk(vec![
+            counter("early", 1.0),
+            histogram(),
+            counter("idle", 1.0),
+            histogram(),
+        ])
+        .await;
+        assert_eq!(*clock.lock().unwrap(), start + millis(650));
+
+        {
+            let metrics = metrics_handle.read().unwrap();
+            let entry = |name: &str| {
+                let (metric, metadata) = metrics
+                    .get(&MetricRef::from_metric(&counter(name, 0.0)))
+                    .expect("counter should exist");
+                (metric.value().clone(), metadata.expires_at - start)
+            };
+            // Recorded before the slow histogram: survives with a TTL from after it.
+            assert_eq!(
+                entry("early"),
+                (MetricValue::Counter { value: 6.0 }, millis(1100))
+            );
+            // Expired during the slow histogram: swept, so its next increment starts from zero.
+            assert_eq!(
+                entry("idle"),
+                (MetricValue::Counter { value: 1.0 }, millis(1150))
+            );
+            // Not in the chunk: indices shifted by the sweep must not refresh it.
+            assert_eq!(
+                entry("bystander"),
+                (MetricValue::Counter { value: 5.0 }, millis(800))
+            );
         }
 
         drop(tx);
