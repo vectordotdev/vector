@@ -14,7 +14,6 @@ use crate::event::{ObjectMap, TraceEvent, Value};
 const MEASURED_KEY: &str = "_dd.measured";
 #[cfg(not(feature = "typed-trace"))]
 const PARTIAL_VERSION_KEY: &str = "_dd.partial_version";
-#[cfg(not(feature = "typed-trace"))]
 const TAG_STATUS_CODE: &str = "http.status_code";
 #[cfg(not(feature = "typed-trace"))]
 const TAG_SYNTHETICS: &str = "synthetics";
@@ -89,24 +88,33 @@ impl AggregationKey {
     }
 }
 
-/// Typed encoding puts numeric attributes in `metrics`. The Agent checks `metrics` before `meta`.
+/// Typed encoding puts numeric attributes in `metrics`. The Agent checks `metrics` before `meta`
+/// and falls back from `http.status_code` to `http.response.status_code`.
 #[cfg(feature = "typed-trace")]
 fn wire_status_code(span: &super::super::dd_proto::Span) -> u32 {
-    const KEY: &str = "http.status_code";
-    match span.metrics.get(KEY) {
+    wire_status_code_for_key(span, TAG_STATUS_CODE)
+        .or_else(|| wire_status_code_for_key(span, "http.response.status_code"))
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "typed-trace")]
+fn wire_status_code_for_key(span: &super::super::dd_proto::Span, key: &str) -> Option<u32> {
+    if let Some(code) = span.metrics.get(key) {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "The range is checked; fractional codes truncate like the Agent's conversion."
         )]
-        Some(code) if (0.0..=f64::from(u32::MAX)).contains(code) => *code as u32,
-        Some(_) => 0,
-        None => span
-            .meta
-            .get(KEY)
-            .and_then(|code| code.parse().ok())
-            .unwrap_or(0),
+        return Some(if (0.0..=f64::from(u32::MAX)).contains(code) {
+            *code as u32
+        } else {
+            0
+        });
     }
+    span.meta
+        .get(key)
+        .and_then(|code| code.parse::<i64>().ok())
+        .map(|code| u32::try_from(code).unwrap_or(0))
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -559,35 +567,81 @@ mod typed_status_code {
     use super::wire_status_code;
     use crate::sinks::datadog::traces::dd_proto;
 
-    fn status_code(meta: Option<&str>, metric: Option<f64>) -> u32 {
+    fn status_code(key: &str, meta: Option<&str>, metric: Option<f64>) -> u32 {
         let mut span = dd_proto::Span::default();
         if let Some(code) = meta {
-            span.meta
-                .insert("http.status_code".to_owned(), code.to_owned());
+            span.meta.insert(key.to_owned(), code.to_owned());
         }
         if let Some(code) = metric {
-            span.metrics.insert("http.status_code".to_owned(), code);
+            span.metrics.insert(key.to_owned(), code);
         }
         wire_status_code(&span)
     }
 
     #[test]
     fn reads_a_string_status_code_from_meta() {
-        assert_eq!(status_code(Some("500"), None), 500);
+        for key in ["http.status_code", "http.response.status_code"] {
+            assert_eq!(status_code(key, Some("500"), None), 500, "{key}");
+        }
     }
 
     #[test]
     fn reads_a_numeric_status_code_from_metrics() {
-        assert_eq!(status_code(None, Some(404.0)), 404);
+        for key in ["http.status_code", "http.response.status_code"] {
+            assert_eq!(status_code(key, None, Some(404.0)), 404, "{key}");
+        }
     }
 
     #[test]
     fn metrics_status_code_wins_over_meta() {
-        assert_eq!(status_code(Some("500"), Some(200.0)), 200);
+        for key in ["http.status_code", "http.response.status_code"] {
+            assert_eq!(status_code(key, Some("500"), Some(200.0)), 200, "{key}");
+        }
     }
 
     #[test]
     fn out_of_range_metric_status_code_is_zero() {
-        assert_eq!(status_code(None, Some(-1.0)), 0);
+        for key in ["http.status_code", "http.response.status_code"] {
+            assert_eq!(status_code(key, None, Some(-1.0)), 0, "{key}");
+        }
+    }
+
+    #[test]
+    fn legacy_status_code_key_wins_over_otel_fallback() {
+        let mut span = dd_proto::Span::default();
+        span.meta
+            .insert("http.status_code".to_owned(), "200".to_owned());
+        span.metrics
+            .insert("http.response.status_code".to_owned(), 500.0);
+        assert_eq!(wire_status_code(&span), 200);
+    }
+
+    #[test]
+    fn unparseable_legacy_status_code_falls_back_to_otel_key() {
+        let mut span = dd_proto::Span::default();
+        span.meta
+            .insert("http.status_code".to_owned(), "not-a-number".to_owned());
+        span.metrics
+            .insert("http.response.status_code".to_owned(), 503.0);
+        assert_eq!(wire_status_code(&span), 503);
+    }
+
+    #[test]
+    fn out_of_range_legacy_metric_status_code_does_not_fall_back() {
+        let mut span = dd_proto::Span::default();
+        span.metrics.insert("http.status_code".to_owned(), -1.0);
+        span.metrics
+            .insert("http.response.status_code".to_owned(), 200.0);
+        assert_eq!(wire_status_code(&span), 0);
+    }
+
+    #[test]
+    fn out_of_range_legacy_meta_status_code_does_not_fall_back() {
+        let mut span = dd_proto::Span::default();
+        span.meta
+            .insert("http.status_code".to_owned(), "-1".to_owned());
+        span.metrics
+            .insert("http.response.status_code".to_owned(), 200.0);
+        assert_eq!(wire_status_code(&span), 0);
     }
 }
