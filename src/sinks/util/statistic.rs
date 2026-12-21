@@ -107,8 +107,12 @@ fn find_quantile(bins: &[(f64, u64)], p: f64) -> f64 {
         clippy::cast_precision_loss,
         reason = "Preserve rounded index conversion."
     )]
-    // A count above 2^53 can round up as a float.
-    let index = ((p * count as f64).round() as u64).min(count);
+    // A count above 2^53 can round either way as a float, so the last rank is the count itself.
+    let index = if p >= 1.0 {
+        count
+    } else {
+        ((p * count as f64).round() as u64).min(count)
+    };
     find_sample(bins, index)
 }
 
@@ -267,9 +271,14 @@ mod test {
     }
 
     #[test]
-    fn quantile_doesnt_panic_on_a_large_count() {
-        let count = (1 << 53) + 3;
-        assert_eq!(find_quantile(&[(1.0, 1), (2.0, count)], 1.0), 2.0);
+    fn last_quantile_of_a_large_count() {
+        // the count rounds up as a float
+        assert_eq!(find_quantile(&[(1.0, 1), (2.0, (1 << 53) + 3)], 1.0), 2.0);
+        // the count rounds down as a float
+        assert_eq!(
+            find_quantile(&[(1.0, 1 << 53), (2.0, (1 << 53) + 1)], 1.0),
+            2.0
+        );
     }
 
     #[test]
