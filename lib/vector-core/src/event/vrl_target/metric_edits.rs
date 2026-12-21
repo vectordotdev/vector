@@ -753,7 +753,7 @@ fn metric_value_from_vrl(
     let new = parse_metric_value(field, value, original)?;
     // A value that breaks the rules can only pass through unchanged.
     if let Err(error) = check_consistency(&new)
-        && original != Some(&new)
+        && original.is_none_or(|original| !same_metric_value(original, &new))
     {
         return Err(error);
     }
@@ -1065,9 +1065,9 @@ fn check_histogram(buckets: &[Bucket], count: u64) -> Result<(), MetricEditError
     Err(MetricEditError::new(error).in_field("count"))
 }
 
-/// Without observations, the sum is 0. A NaN sum is left to the sinks.
+/// Without observations, the sum is 0.
 fn check_sum(count: u64, sum: f64) -> Result<(), MetricEditError> {
-    if count == 0 && sum != 0.0 && !sum.is_nan() {
+    if count == 0 && sum != 0.0 {
         return Err(
             MetricEditError::new(format!("expected 0 when the count is 0, got {sum}"))
                 .in_field("sum"),
@@ -1095,6 +1095,33 @@ fn check_quantiles(quantiles: &[Quantile]) -> Result<(), MetricEditError> {
         );
     }
     Ok(())
+}
+
+/// Compares two values like `==`, except that floats are compared bit for bit.
+fn same_metric_value(a: &MetricValue, b: &MetricValue) -> bool {
+    a == b && float_bits(a) == float_bits(b)
+}
+
+/// The bits of the floats in a value, in order, which tell NaNs apart.
+fn float_bits(value: &MetricValue) -> Vec<u64> {
+    let floats: Vec<f64> = match value {
+        MetricValue::Counter { value } | MetricValue::Gauge { value } => vec![*value],
+        MetricValue::Set { .. } | MetricValue::Sketch { .. } => vec![],
+        MetricValue::Distribution { samples, .. } => {
+            samples.iter().map(|sample| sample.value).collect()
+        }
+        MetricValue::AggregatedHistogram { buckets, sum, .. } => buckets
+            .iter()
+            .map(|bucket| bucket.upper_limit)
+            .chain(*sum)
+            .collect(),
+        MetricValue::AggregatedSummary { quantiles, sum, .. } => quantiles
+            .iter()
+            .flat_map(|quantile| [quantile.quantile, quantile.value])
+            .chain([*sum])
+            .collect(),
+    };
+    floats.into_iter().map(f64::to_bits).collect()
 }
 
 /// Compares two values like `==`, except that floats are compared bit for bit, so that `-0.0`
@@ -1172,28 +1199,6 @@ mod tests {
             MetricValue::Gauge { value: 42.0 },
         )
         .with_tags(Some(metric_tags!("env" => "prod")))
-    }
-
-    /// The bits of the floats in a value, in order, which tell NaNs apart.
-    fn float_bits(value: &MetricValue) -> Vec<u64> {
-        let floats: Vec<f64> = match value {
-            MetricValue::Counter { value } | MetricValue::Gauge { value } => vec![*value],
-            MetricValue::Set { .. } | MetricValue::Sketch { .. } => vec![],
-            MetricValue::Distribution { samples, .. } => {
-                samples.iter().map(|sample| sample.value).collect()
-            }
-            MetricValue::AggregatedHistogram { buckets, sum, .. } => buckets
-                .iter()
-                .map(|bucket| bucket.upper_limit)
-                .chain(*sum)
-                .collect(),
-            MetricValue::AggregatedSummary { quantiles, sum, .. } => quantiles
-                .iter()
-                .flat_map(|quantile| [quantile.quantile, quantile.value])
-                .chain([*sum])
-                .collect(),
-        };
-        floats.into_iter().map(f64::to_bits).collect()
     }
 
     /// Whether two metrics are the same bit for bit. Metric equality treats all NaNs, and floats one
@@ -1608,6 +1613,7 @@ mod tests {
         };
         let finite = histogram(crate::buckets![1.0 => 1, 2.0 => 2], 3);
         let with_inf = histogram(crate::buckets![1.0 => 1, f64::INFINITY => 2], 3);
+        let close = histogram(crate::buckets![1.0 => 1, 1.0_f64.next_up() => 2], 3);
         // Data that doesn't follow the rules passes through when the program doesn't change it.
         let short_count = histogram(crate::buckets![1.0 => 1, 2.0 => 2], 1);
         assert_edits(vec![
@@ -1646,8 +1652,16 @@ mod tests {
                 r#".aggregated_histogram.buckets[0].upper_limit = "NaN""#,
                 Err(".aggregated_histogram.buckets[0].upper_limit: expected a number, got NaN"),
             ),
+            // `==` treats floats one ULP apart as equal, but this edit still changes the value.
             (
-                finite,
+                close,
+                ".aggregated_histogram.buckets[1].upper_limit = 1",
+                Err(
+                    ".aggregated_histogram.buckets[1].upper_limit: expected a number above 1, got 1",
+                ),
+            ),
+            (
+                finite.clone(),
                 ".aggregated_histogram.buckets = []; .aggregated_histogram.count = 0",
                 Err(".aggregated_histogram.sum: expected 0 when the count is 0, got 5"),
             ),
@@ -1658,12 +1672,13 @@ mod tests {
                 Ok(short_count.clone()),
             ),
             (
-                short_count,
+                short_count.clone(),
                 ".aggregated_histogram.sum = 6",
                 Err(
                     ".aggregated_histogram.count: expected at least 3, the sum of the bucket counts, got 1",
                 ),
             ),
+            (short_count, ".aggregated_histogram.count = 3", Ok(finite)),
         ]);
     }
 
@@ -1764,7 +1779,7 @@ mod tests {
             None,
         );
         // `Arbitrary` makes values that new values can't have.
-        let breaks_sum = |count, sum: f64| count == 0 && sum != 0.0 && !sum.is_nan();
+        let breaks_sum = |count, sum: f64| count == 0 && sum != 0.0;
         let breaks_rules = match &value {
             MetricValue::Distribution { samples, .. } => {
                 samples.iter().any(|sample| sample.rate == 0)
