@@ -1,6 +1,7 @@
 use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc};
 
 use arc_swap::{ArcSwap, ArcSwapAny};
+use url::form_urlencoded;
 use vector_lib::internal_event::{emit, register};
 
 use bytes::Bytes;
@@ -531,11 +532,25 @@ impl WebSocketSource {
                 .as_ref() // Arc<T> -> &T
                 .as_ref() // &Option<T> -> Option<&T>
                 .and_then(|last_received_message_id| {
-                    let mut new_uri = url::Url::parse(&self.config.common.uri).ok()?;
-                    new_uri.query_pairs_mut().append_pair(
+                    let (uri, query, fragment) = {
+                        let (before_fragment, fragment) = match self.config.common.uri.split_once('#') {
+                            Some((new_uri, fragment)) => (new_uri.to_string(), Some(fragment.to_string())),
+                            None => (self.config.common.uri.clone(), None)
+                        };
+                        let (uri, query) = match before_fragment.split_once('?') {
+                            Some((new_uri, query)) => (new_uri.to_string(), query.to_string()),
+                            None => (before_fragment, String::default())
+                        };
+                        (uri, query, fragment)
+                    };
+                    let query = form_urlencoded::Serializer::new(query).append_pair(
                         LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME,
-                        last_received_message_id,
-                    );
+                        last_received_message_id).finish();
+                    let new_uri = if let Some(fragment) = fragment {
+                        format!("{uri}?{query}#{fragment}")
+                    } else {
+                        format!("{uri}?{query}")
+                    };
                     let new_uri = WebSocketConnector::parse_uri(new_uri.as_str())
                         .inspect_err(|err| {
                             warn!(message = "Sending last_received message ID to the server failed.", %err);
