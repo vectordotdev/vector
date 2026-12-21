@@ -487,7 +487,7 @@ async fn test_buffer_metrics_overflow_block() {
 }
 
 #[tokio::test]
-async fn in_memory_drop_newest_errors_on_disconnected_receiver() {
+async fn in_memory_drop_newest_drops_unintentionally_on_disconnected_receiver() {
     let handle = BufferUsageHandle::noop();
     let (mut tx, rx) = TopologyBuilder::<SizedRecord>::standalone_memory_test(
         NonZeroUsize::new(2).unwrap(),
@@ -501,15 +501,12 @@ async fn in_memory_drop_newest_errors_on_disconnected_receiver() {
     let mut record = SizedRecord::new(32);
     record.add_batch_notifier(batch);
 
-    let err = tx
-        .send(record, None)
-        .await
-        .expect_err("send must fail once receiver is dropped");
-    assert!(err.to_string().contains("receiver disconnected"), "{err}");
+    tx.send(record, None).await.unwrap();
     assert_eq!(receiver.await, BatchStatus::Errored);
 
     let snapshot = handle.snapshot();
-    assert_eq!(0, snapshot.received_event_count);
+    assert_eq!(1, snapshot.received_event_count);
+    assert_eq!(1, snapshot.dropped_event_count);
     assert_eq!(0, snapshot.dropped_event_count_intentional);
 }
 
@@ -533,11 +530,12 @@ async fn in_memory_block_marks_finalizer_errored_on_disconnected_receiver() {
         .await
         .expect_err("send must fail once receiver is dropped");
     assert!(err.to_string().contains("receiver disconnected"), "{err}");
+    assert!(!format!("{err:?}").contains("SizedRecord"), "{err:?}");
     assert_eq!(receiver.await, BatchStatus::Errored);
 }
 
 #[tokio::test]
-async fn in_memory_overflow_to_disk_errors_on_disconnected_receiver() {
+async fn in_memory_overflow_to_disk_drops_without_overflowing_on_disconnected_receiver() {
     let dir = tempfile::tempdir().unwrap();
     let config = BufferConfig::Chained(vec![
         BufferType::Memory {
@@ -556,11 +554,7 @@ async fn in_memory_overflow_to_disk_errors_on_disconnected_receiver() {
     let mut record = SizedRecord::new(32);
     record.add_batch_notifier(batch);
 
-    let err = tx
-        .send(record, None)
-        .await
-        .expect_err("overflow send must fail once receiver is dropped");
-    assert!(err.to_string().contains("receiver disconnected"), "{err}");
+    tx.send(record, None).await.unwrap();
     assert_eq!(receiver.await, BatchStatus::Errored);
     assert_eq!(tx.disk_usage_snapshot().unwrap().event_count, 0);
 }
