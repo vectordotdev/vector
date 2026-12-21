@@ -16,10 +16,7 @@ test("homepage renders the React globe and diagram and links to VRL", async ({ p
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Vector Remap Language");
 });
 
-test("the homepage is visible in the system theme before Alpine loads", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.emulateMedia({ colorScheme: "dark" });
-
+async function withAlpineDelayed(page: Page, url: string, check: () => Promise<void>) {
   let releaseApp!: () => void;
   const appReady = new Promise<void>((resolve) => {
     releaseApp = resolve;
@@ -30,15 +27,65 @@ test("the homepage is visible in the system theme before Alpine loads", async ({
   });
 
   try {
-    await page.goto("/", { waitUntil: "commit" });
-    await expect(page.locator("html")).toHaveClass(/\bdark\b/);
-    await expect(page.getByRole("heading", { name: "Take control of your observability data" })).toBeVisible();
-    await expect(page.locator("#mobile-menu")).toBeHidden();
+    await page.goto(url, { waitUntil: "commit" });
+    await check();
     expect(await page.evaluate(() => document.readyState)).not.toBe("complete");
   } finally {
     releaseApp();
   }
   await page.waitForLoadState();
+}
+
+test("the homepage is visible in the system theme before Alpine loads", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "dark" });
+
+  await withAlpineDelayed(page, "/", async () => {
+    await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+    await expect(page.getByRole("heading", { name: "Take control of your observability data" })).toBeVisible();
+    await expect(page.locator("#mobile-menu")).toBeHidden();
+  });
+});
+
+test("Quickstart shows only the default instructions before Alpine loads", async ({ page }) => {
+  const tabs = page.locator(".tabs").first();
+  const script = tabs.locator("div[x-show]").filter({ hasText: "sh.vector.dev" });
+  const docker = tabs.locator("div[x-show]").filter({ hasText: "docker pull" });
+
+  await withAlpineDelayed(page, quickstart, async () => {
+    await expect(script).toBeVisible();
+    await expect(docker).toBeAttached();
+    await expect(docker).toBeHidden();
+  });
+
+  await tabs.getByText("Docker", { exact: true }).click();
+  await expect(docker).toBeVisible();
+  await expect(script).toBeHidden();
+});
+
+test("component docs show only the default configuration before Alpine loads", async ({ page }) => {
+  const content = page.getByRole("main", { name: "Main documentation content" });
+  const configs = content.locator("div[x-data]").filter({
+    has: page.getByRole("heading", { name: "Example configurations", exact: true })
+  });
+  const collapsedExamples = content.locator('div[x-data="{ open: false }"] > div[x-show="open"]');
+
+  await withAlpineDelayed(page, remap, async () => {
+    await expect(configs.locator("pre")).toHaveCount(6);
+    await expect(configs.locator("pre:visible")).toHaveCount(1);
+    await expect(configs.locator("pre:visible code")).toHaveAttribute("data-lang", "yaml");
+    await expect(collapsedExamples.first()).toBeAttached();
+    await expect(collapsedExamples.and(page.locator(":visible"))).toHaveCount(0);
+  });
+
+  await configs.getByRole("button", { name: "Advanced", exact: true }).click();
+  await configs.getByRole("button", { name: "JSON", exact: true }).click();
+  await expect(configs.locator("pre:visible")).toHaveCount(1);
+  await expect(configs.locator("pre:visible")).toContainText('"type": "remap"');
+
+  const fieldExample = collapsedExamples.first();
+  await fieldExample.locator("..").locator("a.cursor-pointer").click();
+  await expect(fieldExample).toBeVisible();
 });
 
 test("the homepage globe moves only in view while motion is allowed", async ({ page }) => {
