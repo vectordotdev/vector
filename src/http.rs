@@ -35,8 +35,6 @@ use vector_lib::{
 use crate::aws::AwsAuthentication;
 use crate::internal_events::{HttpServerRequestReceived, HttpServerResponseSent};
 
-pub(crate) type BearerSecret = crate::secrets::RefreshableSecret<http::HeaderValue>;
-
 #[cfg_attr(
     not(feature = "sinks-http"),
     allow(
@@ -57,16 +55,6 @@ impl BearerToken {
             Self::Live(secret) => secret.value().await,
         }
     }
-}
-
-pub(crate) fn prepare_bearer_header(token: &SensitiveString) -> crate::Result<http::HeaderValue> {
-    let mut headers = http::HeaderMap::new();
-    headers.typed_insert(Authorization::bearer(token.inner())?);
-    let mut header = headers
-        .remove(http::header::AUTHORIZATION)
-        .expect("typed authorization inserts a header");
-    header.set_sensitive(true);
-    Ok(header)
 }
 
 pub mod status {

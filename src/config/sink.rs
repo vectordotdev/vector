@@ -20,14 +20,14 @@ use vector_lib::{
 use vector_vrl_metrics::MetricsStorage;
 
 use super::{
-    ComponentKey, DynValidatedSink, ProxyConfig, Resource, dot_graph::GraphConfig, schema,
+    ComponentKey, DynValidatedSink, ProxyConfig, Resource,
+    dot_graph::GraphConfig,
+    loading::{SecretBindings, SecretGeneration},
+    schema,
 };
 use vector_lib::extra_context::ExtraContext;
 
-use crate::{
-    http::BearerSecret,
-    sinks::{Healthcheck, util::UriSerde},
-};
+use crate::sinks::{Healthcheck, util::UriSerde};
 
 pub type BoxedSink = Box<dyn SinkConfig>;
 
@@ -119,9 +119,10 @@ where
     #[debug(skip)]
     pub(crate) validated: Option<Arc<dyn Any + Send + Sync>>,
 
+    /// Identifies the secret backends this sink bound during configuration loading.
     #[serde(skip)]
     #[debug(skip)]
-    pub(crate) bearer_secret: Option<BearerSecret>,
+    pub(crate) secret_generation: Option<SecretGeneration>,
 }
 
 impl<T> SinkOuter<T>
@@ -143,8 +144,7 @@ where
     ///
     /// Panics if the validated state is missing because the sink was not validated during
     /// config compilation, or if its type does not match the sink's expected validated state type.
-    pub async fn build(&self, mut cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
-        cx.bearer_secret.clone_from(&self.bearer_secret);
+    pub async fn build(&self, cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
         let validated = self
             .validated
             .as_ref()
@@ -167,7 +167,7 @@ where
             measure_cpu_usage: false,
             graph: GraphConfig::default(),
             validated: None,
-            bearer_secret: None,
+            secret_generation: None,
         }
     }
 
@@ -229,7 +229,7 @@ where
             measure_cpu_usage: self.measure_cpu_usage,
             graph: self.graph,
             validated: self.validated,
-            bearer_secret: self.bearer_secret,
+            secret_generation: self.secret_generation,
         }
     }
 }
@@ -310,6 +310,15 @@ pub trait SinkConfig:
     /// Gets the input configuration for this sink.
     fn input(&self) -> Input;
 
+    /// Binds the fields that support runtime secret refresh after deserialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a secret cannot be prepared for the sink.
+    fn bind_secrets(&mut self, _secrets: &mut SecretBindings<'_>) -> crate::Result<()> {
+        Ok(())
+    }
+
     /// Gets the files to watch to trigger reload
     fn files_to_watch(&self) -> Vec<&PathBuf> {
         Vec::new()
@@ -365,8 +374,6 @@ pub struct SinkContext {
     /// retrying against a destination that is being reconfigured. `None` when the sink is not
     /// run by a topology.
     pub input_detach: Option<Tripwire>,
-
-    pub(crate) bearer_secret: Option<BearerSecret>,
 }
 
 impl Default for SinkContext {
@@ -387,7 +394,6 @@ impl Default for SinkContext {
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: ExtraContext::default(),
             input_detach: None,
-            bearer_secret: None,
         }
     }
 }

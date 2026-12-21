@@ -717,7 +717,6 @@ impl<'a> Builder<'a> {
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: self.extra_context.clone(),
             input_detach: Some(tripwire.clone()),
-            bearer_secret: None,
         };
 
         // Registered inside the component span so that the counter picks up its tags.

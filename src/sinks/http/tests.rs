@@ -72,6 +72,7 @@ fn default_cfg(encoding: EncodingConfigWithFraming) -> HttpSinkConfig {
         uri: crate::template::UriTemplate::default(),
         method: super::config::HttpMethod::default(),
         auth: Option::default(),
+        bearer_secret: None,
         compression: Compression::default(),
         encoding,
         payload_prefix: String::default(),
@@ -1328,6 +1329,17 @@ fn refreshable_bearer_config(addr: std::net::SocketAddr, path: &std::path::Path)
                 "batch": {"max_events": 1},
                 "auth": {"strategy": "bearer", "token": "SECRET[local.token]"},
             },
+            "legacy_otlp": {
+                "type": "opentelemetry",
+                "inputs": ["demo"],
+                "protocol": {
+                    "type": "http",
+                    "uri": format!("http://{addr}/legacy/v1/logs"),
+                    "encoding": {"codec": "otlp"},
+                    "batch": {"max_events": 1},
+                    "auth": {"strategy": "bearer", "token": "SECRET[local.token]"},
+                },
+            },
             "static": {
                 "type": "http",
                 "inputs": ["demo"],
@@ -1349,7 +1361,7 @@ fn refreshable_bearer_config(addr: std::net::SocketAddr, path: &std::path::Path)
 
 #[cfg(all(unix, feature = "sources-demo_logs", feature = "sinks-opentelemetry"))]
 #[tokio::test]
-async fn refreshable_bearer_secret_is_shared_by_http_and_otlp() {
+async fn refreshable_bearer_secret_rotates_for_http_and_otlp() {
     let (_port, addr) = next_addr();
     let (mut requests, trigger, server) = build_test_server(addr);
     let server = tokio::spawn(server);
@@ -1385,12 +1397,14 @@ async fn refreshable_bearer_secret_is_shared_by_http_and_otlp() {
     .await
     .unwrap();
 
-    let http = config.sink(&"http".into()).unwrap();
-    let otlp = config.sink(&"otlp".into()).unwrap();
-    let shared = http.bearer_secret.as_ref().expect("live HTTP token");
-    assert_eq!(otlp.bearer_secret.as_ref(), Some(shared));
     for name in ["static", "embedded"] {
-        assert!(config.sink(&name.into()).unwrap().bearer_secret.is_none());
+        assert!(
+            config
+                .sink(&name.into())
+                .unwrap()
+                .secret_generation
+                .is_none()
+        );
     }
 
     let refreshed = crate::config::load_from_str_with_secrets(
@@ -1405,48 +1419,53 @@ async fn refreshable_bearer_secret_is_shared_by_http_and_otlp() {
         crate::config::ConfigDiff::new(&config, &refreshed, std::collections::HashSet::new());
     assert_eq!(
         diff.sinks.to_change,
-        std::collections::HashSet::from(["http".into(), "otlp".into()])
+        std::collections::HashSet::from(["http".into(), "otlp".into(), "legacy_otlp".into()])
     );
 
-    let (http, _) = http.build(SinkContext::default()).await.unwrap();
-    let (otlp, _) = otlp.build(SinkContext::default()).await.unwrap();
-    let (mut http_tx, http_rx) = futures::channel::mpsc::channel(1);
-    let (mut otlp_tx, otlp_rx) = futures::channel::mpsc::channel(1);
-    let http_task = tokio::spawn(http.run(http_rx));
-    let otlp_task = tokio::spawn(otlp.run(otlp_rx));
-    let subscription = shared.subscribe();
+    let mut senders = Vec::new();
+    let mut tasks = Vec::new();
+    for (name, path) in [
+        ("http", "/http"),
+        ("otlp", "/v1/logs"),
+        ("legacy_otlp", "/legacy/v1/logs"),
+    ] {
+        let sink = config.sink(&name.into()).unwrap();
+        let (sink, _) = sink.build(SinkContext::default()).await.unwrap();
+        let (sender, receiver) = futures::channel::mpsc::channel(1);
+        senders.push((path, sender));
+        tasks.push(tokio::spawn(sink.run(receiver)));
+    }
 
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         for token in ["Bearer old-token", "Bearer new-token"] {
-            http_tx
-                .try_send(Event::Log(LogEvent::from("http")).into())
-                .unwrap();
-            otlp_tx
-                .try_send(Event::Log(LogEvent::from("otlp")).into())
-                .unwrap();
-            let mut paths = Vec::new();
-            for _ in 0..2 {
-                let (request, _) = requests.next().await.unwrap();
-                assert_eq!(request.headers[http::header::AUTHORIZATION], token);
-                paths.push(request.uri.path().to_owned());
-            }
-            paths.sort_unstable();
-            assert_eq!(paths, ["/http", "/v1/logs"]);
-
-            if token == "Bearer old-token" {
-                write_token("new-token", expires_at - chrono::TimeDelta::minutes(5));
-                while subscription.value().await.unwrap() != "Bearer new-token" {
+            for (path, sender) in &mut senders {
+                loop {
+                    sender
+                        .try_send(Event::Log(LogEvent::from("test")).into())
+                        .unwrap();
+                    let (request, _) = requests.next().await.unwrap();
+                    assert_eq!(request.uri.path(), *path);
+                    let header = &request.headers[http::header::AUTHORIZATION];
+                    if header == token {
+                        break;
+                    }
+                    assert_eq!(token, "Bearer new-token");
+                    assert_eq!(header, "Bearer old-token");
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
+            }
+            if token == "Bearer old-token" {
+                write_token("new-token", expires_at - chrono::TimeDelta::minutes(5));
             }
         }
     })
     .await
     .unwrap();
 
-    drop((http_tx, otlp_tx));
-    http_task.await.unwrap().unwrap();
-    otlp_task.await.unwrap().unwrap();
+    drop(senders);
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
     drop(trigger);
     server.await.unwrap().unwrap();
 }

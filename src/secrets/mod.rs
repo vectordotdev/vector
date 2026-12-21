@@ -24,7 +24,9 @@ mod file;
 mod refresh;
 mod test;
 
-pub(crate) use refresh::{RefreshableSecret, SecretSubscription, SecretValue};
+#[doc(hidden)]
+pub use refresh::RefreshableSecret;
+pub(crate) use refresh::{SecretSubscription, SecretValue};
 
 ///	Configuration options to retrieve secrets from external backend in order to avoid storing secrets in plaintext
 /// in Vector config. Multiple backends can be configured. Use `SECRET[<backend_name>.<secret_key>]` to tell Vector to retrieve the secret. This placeholder is replaced by the secret

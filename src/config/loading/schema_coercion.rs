@@ -176,7 +176,7 @@ impl<'a> ValueCoercer<'a> {
             .tree
             .as_mut()
             .and_then(|tree| tree.at_path_mut(&self.path))
-            && matches!(node, ConfigNode::Scalar(values) if values.len() > 1 && values.iter().any(Value::is_string))
+            && matches!(node, ConfigNode::Scalar { values, .. } if values.len() > 1 && values.iter().any(Value::is_string))
         {
             let mut scalar_coercer = Self::new(self.schema);
             scalar_coercer.path.clone_from(&self.path);

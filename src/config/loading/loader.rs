@@ -5,7 +5,6 @@ use std::{
 };
 
 use serde_json::Value;
-use vector_lib::config::ComponentKey;
 
 use super::{
     ConfigPath, Format, component_name,
@@ -19,7 +18,7 @@ use super::{
 
 /// Provides a hint to the loading system of the type of components that should be found
 /// when traversing an explicitly named directory.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ComponentHint {
     Source,
     Transform,
@@ -122,31 +121,30 @@ impl ParsedInputs {
         }
     }
 
-    /// Find the original token reference before substitution erases its provenance.
-    pub(super) fn bearer_secret_references(
-        &self,
-        values: &HashMap<String, String>,
-    ) -> HashMap<ComponentKey, String> {
-        let mut references = HashMap::new();
-        for batch in self.inputs.iter().flatten() {
-            let Ok(tree) = &batch.tree else { continue };
-            let sinks = match batch.scope {
-                ConfigScope::Root => tree.get("sinks"),
-                ConfigScope::Component(ComponentHint::Sink) => Some(tree),
-                ConfigScope::Component(_) => None,
-            };
-            if let Some(ConfigNode::Object(sinks)) = sinks {
-                for (id, sink) in sinks {
-                    let id = ComponentKey::from(id.clone());
-                    if let Some(reference) = bearer_secret_reference(sink, values) {
-                        references.insert(id, reference);
-                    } else {
-                        references.remove(&id);
-                    }
-                }
+    pub(super) fn remember_secret_references(&mut self) {
+        for batch in self.inputs.iter_mut().flatten() {
+            if let Ok(tree) = &mut batch.tree {
+                tree.remember_secret_references(secret::whole_reference);
             }
         }
-        references
+    }
+
+    /// Returns the original fields of the surviving component definitions.
+    /// Component directory entries replace whole definitions at batch boundaries.
+    pub(super) fn component_nodes(&self, hint: ComponentHint) -> HashMap<&str, &ConfigNode> {
+        let mut components = HashMap::new();
+        for batch in self.inputs.iter().flatten() {
+            let Ok(tree) = &batch.tree else { continue };
+            let nodes = match batch.scope {
+                ConfigScope::Root => tree.get(hint.as_component_field()),
+                ConfigScope::Component(scope) if scope == hint => Some(tree),
+                ConfigScope::Component(_) => None,
+            };
+            if let Some(ConfigNode::Object(nodes)) = nodes {
+                components.extend(nodes.iter().map(|(id, node)| (id.as_str(), node)));
+            }
+        }
+        components
     }
 
     pub(crate) fn substitute_secrets(&mut self, secrets: &HashMap<String, String>) {
@@ -207,32 +205,6 @@ impl ParsedInputs {
             Err(errors)
         }
     }
-}
-
-fn bearer_secret_reference(sink: &ConfigNode, values: &HashMap<String, String>) -> Option<String> {
-    let resolve = |node: &ConfigNode, field: &str| {
-        secret::interpolate(node.get(field)?.as_str()?, values).ok()
-    };
-    let transport = match resolve(sink, "type")?.as_str() {
-        "http" => sink,
-        "opentelemetry" => match sink.get("protocol")? {
-            protocol @ ConfigNode::Object(_)
-                if resolve(protocol, "type").as_deref() == Some("http") =>
-            {
-                protocol
-            }
-            _ if resolve(sink, "protocol").as_deref() == Some("http") => sink,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let auth = transport.get("auth")?;
-    if resolve(auth, "strategy").as_deref() != Some("bearer") {
-        return None;
-    }
-    let token = auth.get("token")?.as_str()?;
-    let captures = COLLECTOR.captures(token)?;
-    (captures.get(0)?.as_str() == token).then(|| format!("{}.{}", &captures[1], &captures[2]))
 }
 
 fn resolve_batch(

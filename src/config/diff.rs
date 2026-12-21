@@ -27,7 +27,7 @@ impl ConfigDiff {
             .to_change
             .extend(old.sinks.iter().filter_map(|(key, sink)| {
                 let replacement = new.sinks.get(key)?;
-                (sink.bearer_secret != replacement.bearer_secret).then(|| key.clone())
+                (sink.secret_generation != replacement.secret_generation).then(|| key.clone())
             }));
         ConfigDiff {
             sources: Difference::new(&old.sources, &new.sources, &components_to_reload),

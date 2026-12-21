@@ -75,7 +75,7 @@ impl<T> Snapshot<T> {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RefreshableSecret<T>(Arc<RefreshState<T>>);
+pub struct RefreshableSecret<T>(Arc<RefreshState<T>>);
 
 impl<T> PartialEq for RefreshableSecret<T> {
     fn eq(&self, other: &Self) -> bool {

@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 use aws_config::meta::region::ProvideRegion;
 #[cfg(feature = "aws-core")]
 use aws_types::region::Region;
+use headers::{Authorization, HeaderMapExt};
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header::AUTHORIZATION};
 use vector_http::empty_body;
 use vector_lib::codecs::{
@@ -14,7 +15,7 @@ use vector_lib::codecs::{
 };
 #[cfg(feature = "aws-core")]
 use vector_lib::config::proxy::ProxyConfig;
-use vector_lib::serde::AsciiChar;
+use vector_lib::{sensitive_string::SensitiveString, serde::AsciiChar};
 
 use super::{
     encoder::HttpEncoder,
@@ -28,8 +29,12 @@ use crate::aws::AwsAuthentication;
 use crate::sinks::util::http::SigV4Config;
 use crate::{
     codecs::{EncodingConfigWithFraming, SinkType},
-    config::ValidatedSink,
-    http::{Auth, BearerToken, HttpClient, MaybeAuth, prepare_bearer_header},
+    config::{
+        ValidatedSink,
+        loading::{SecretBindings, SecretFormat},
+    },
+    http::{Auth, BearerToken, HttpClient, MaybeAuth},
+    secrets::RefreshableSecret,
     sinks::{
         prelude::*,
         util::{
@@ -46,7 +51,7 @@ const CONTENT_TYPE_JSON: &str = "application/json";
 
 /// Configuration for the `http` sink.
 #[configurable_component(sink("http", "Deliver observability event data to an HTTP server."))]
-#[derive(Clone, Debug)]
+#[derive(Clone, derive_more::Debug)]
 #[serde(deny_unknown_fields)]
 pub struct HttpSinkConfig {
     /// The full URI to make HTTP requests to.
@@ -60,6 +65,11 @@ pub struct HttpSinkConfig {
     pub method: HttpMethod,
 
     pub auth: Option<Auth>,
+
+    #[serde(skip)]
+    #[debug(skip)]
+    #[doc(hidden)]
+    pub bearer_secret: Option<RefreshableSecret<HeaderValue>>,
 
     #[serde(default)]
     pub compression: Compression,
@@ -281,6 +291,15 @@ pub(super) fn validate_payload_wrapper(
 #[async_trait]
 #[typetag::serde(name = "http")]
 impl SinkConfig for HttpSinkConfig {
+    fn bind_secrets(&mut self, secrets: &mut SecretBindings<'_>) -> crate::Result<()> {
+        if matches!(self.auth, Some(Auth::Bearer { .. })) {
+            self.bearer_secret = secrets
+                .bind::<BearerHeader>(&["auth", "token"])
+                .map_err(|error| format!("auth.token: {error}"))?;
+        }
+        Ok(())
+    }
+
     fn confinement_config(&self) -> Option<&crate::template::ConfinementConfig> {
         Some(&self.confinement)
     }
@@ -304,6 +323,22 @@ impl SinkConfig for HttpSinkConfig {
 
     fn acknowledgements(&self) -> &AcknowledgementsConfig {
         &self.acknowledgements
+    }
+}
+
+struct BearerHeader;
+
+impl SecretFormat for BearerHeader {
+    type Value = HeaderValue;
+
+    fn prepare(value: &SensitiveString) -> crate::Result<Self::Value> {
+        let mut headers = http::HeaderMap::new();
+        headers.typed_insert(Authorization::bearer(value.inner())?);
+        let mut header = headers
+            .remove(http::header::AUTHORIZATION)
+            .expect("typed authorization inserts a header");
+        header.set_sensitive(true);
+        Ok(header)
     }
 }
 
@@ -520,12 +555,12 @@ impl HttpSinkConfig {
         } = validated;
 
         let client = self.build_http_client(&cx)?;
-        let bearer = match (&self.auth, &cx.bearer_secret) {
+        let bearer = match (&self.auth, &self.bearer_secret) {
             (Some(Auth::Bearer { .. }), Some(secret)) => {
                 Some(BearerToken::Live(secret.subscribe()))
             }
             (Some(Auth::Bearer { token }), None) => {
-                prepare_bearer_header(token).ok().map(BearerToken::Fixed)
+                BearerHeader::prepare(token).ok().map(BearerToken::Fixed)
             }
             _ => None,
         };
@@ -642,6 +677,7 @@ mod tests {
                     Transformer::default(),
                 ),
                 auth: None,
+                bearer_secret: None,
                 compression: Compression::default(),
                 batch: BatchConfig::default(),
                 request: RequestConfig::default(),

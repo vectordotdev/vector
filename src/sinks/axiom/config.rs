@@ -227,6 +227,7 @@ impl AxiomConfig {
             auth: Some(HttpAuthConfig::Bearer {
                 token: self.token.clone(),
             }),
+            bearer_secret: None,
             method: HttpMethod::Post,
             tls: self.tls.clone(),
             request,
