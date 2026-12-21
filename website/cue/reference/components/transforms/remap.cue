@@ -183,8 +183,9 @@ components: transforms: "remap": {
 				With `metric_edit_mode: atomic`, Vector checks the metric when the program ends, and applies either all the edits
 				or none.
 
-				A [metric event](\(urls.vector_metric)) is the object that `vector tap` shows, plus a `type` field. While the
-				program runs, you can read, assign, and delete its fields like a log event's. When the program ends, Vector turns
+				A [metric event](\(urls.vector_metric)) is the object that `vector tap` shows, plus a `type` field, with the tags
+				shaped by `metric_tag_values`. While the program runs, you can read, assign, and delete its fields like a log
+				event's. When the program ends, Vector turns
 				the object back into a metric, so it must look like this:
 
 				Field | Required | Value
@@ -193,7 +194,7 @@ components: transforms: "remap": {
 				`kind` | Yes | `absolute` or `incremental`.
 				`namespace` | No | A string.
 				`timestamp` | No | A [VRL timestamp](\(urls.vrl_expressions)/#timestamp).
-				`interval_ms` | No | An integer from 1 to `4294967295`.
+				`interval_ms` | No | An integer from 1 to `4294967295`. A float is truncated.
 				`tags` | No | An object of tags, described below.
 				`type` | No | The metric type, such as `counter` or `aggregated histogram`. Defaults to the type of the value field.
 				Value field | Yes | The value, under the field for the metric's type, such as `gauge`, described below.
@@ -205,8 +206,8 @@ components: transforms: "remap": {
 
 				* `.tags.env = "prod"` sets one tag and keeps the others, and `del(.tags.env)` removes it.
 				* `.tags = {"env": "prod"}` replaces all tags.
-				* `. = merge(., {"name": "x"})` keeps the tags. Assigning `.` changes the tags only if the new object has
-				  different ones.
+				* `. = merge(., {"name": "x"})` keeps the tags. Assigning `.` changes the tags only if they end up different
+				  from the ones that the program read.
 				* A tag value is a string, `null` for a bare tag, or an array for a tag with several values. You can write any of
 				  these whatever `metric_tag_values` is set to.
 
@@ -228,11 +229,12 @@ components: transforms: "remap": {
 				`aggregated_summary` | `{"quantiles": [{"quantile": number, "value": number}], "count": count, "sum": number}`. Each quantile is from 0 to 1 and appears only once. If `count` is 0, `sum` must be 0.
 				`sketch` | Read-only summary statistics: `count`, `min`, `max`, `sum`, and `avg`.
 
-				A number is an integer, a float, or `"NaN"`. A count is a non-negative integer. A value that the program doesn't
-				change passes through as it is, even if it breaks these rules.
+				A number is an integer, a float, or `"NaN"`. A count is a non-negative integer, or a string with its decimal value,
+				which is how counts above `9223372036854775807` read. A value that the program doesn't change passes through as
+				it is, even if it breaks these rules.
 
-				You can change any value except a sketch, for example, `.gauge.value = 100`. Counter, gauge, and sample values
-				are stored as floats, so integers above `9007199254740992` (2^53) might be rounded.
+				You can change any value except a sketch, for example, `.gauge.value = 100`. The value reads as `100` until the
+				program ends, and the metric stores `100.0`.
 
 				To change the type, set `.type` and write the new value field. For example, this turns a gauge into a
 				distribution:
@@ -249,10 +251,6 @@ components: transforms: "remap": {
 				Fields that you don't change keep their exact original data, including the NaN that Prometheus uses to mark
 				stale samples. Changing one element of an array, such as a sample's rate, reads the whole array again, so a NaN
 				in another element becomes a plain NaN.
-
-				Counter, gauge, and sample values read as floats, but a value that the program assigned reads as assigned
-				until the program ends. For example, after `.gauge.value = 100`, `.gauge.value` reads as `100`, and the metric
-				stores `100.0`. The `==` operator treats `100` and `100.0` as equal, but `assert_eq!` doesn't.
 				"""
 		}
 		lazy_event_mutation: {

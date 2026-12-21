@@ -415,6 +415,9 @@ mod tests {
         event::{
             MetricKind,
             metric::{MetricSketch, StatisticKind},
+            vrl_target::test::{
+                distribution_with_samples, get, into_metric, sample, type_program_info,
+            },
         },
         metric_tags,
         metrics::AgentDDSketch,
@@ -501,20 +504,6 @@ mod tests {
         );
     }
 
-    /// A program that sets `.type` and reads the value of either type afterwards.
-    fn type_program_info() -> ProgramInfo {
-        ProgramInfo {
-            fallible: false,
-            abortable: false,
-            target_queries: vec![
-                OwnedTargetPath::event(owned_value_path!("type")),
-                OwnedTargetPath::event(owned_value_path!("counter", "value")),
-                OwnedTargetPath::event(owned_value_path!("gauge", "value")),
-            ],
-            target_assignments: vec![OwnedTargetPath::event(owned_value_path!("type"))],
-        }
-    }
-
     fn set_type(metric: Metric, new_type: Value) -> (VrlTarget, Result<(), String>) {
         let mut target = VrlTarget::new(
             Event::Metric(metric),
@@ -524,16 +513,6 @@ mod tests {
         let result =
             target.target_insert(&OwnedTargetPath::event(owned_value_path!("type")), new_type);
         (target, result)
-    }
-
-    fn into_metric(target: VrlTarget) -> Metric {
-        match target
-            .into_events(LogNamespace::Legacy)
-            .expect("legacy metric edits are applied right away")
-        {
-            TargetEvents::One(Event::Metric(metric)) => metric,
-            _ => panic!("must be a metric"),
-        }
     }
 
     #[test]
@@ -706,13 +685,6 @@ mod tests {
         VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Single)
     }
 
-    fn get(target: &VrlTarget, path: OwnedValuePath) -> Option<Value> {
-        target
-            .target_get(&OwnedTargetPath::event(path))
-            .unwrap()
-            .cloned()
-    }
-
     #[test]
     fn metric_value_conversion_reading_only_new_type() {
         let metric = Metric::new("m", MetricKind::Absolute, MetricValue::Gauge { value: 3.0 });
@@ -738,13 +710,6 @@ mod tests {
             get(&target, owned_value_path!("counter", "value")),
             Some(Value::from(3.0))
         );
-    }
-
-    fn distribution_with_samples() -> MetricValue {
-        MetricValue::Distribution {
-            samples: crate::samples![1.0 => 1, 2.0 => 1, 3.0 => 1],
-            statistic: StatisticKind::Histogram,
-        }
     }
 
     #[test]
@@ -914,10 +879,6 @@ mod tests {
             into_metric(target).value(),
             &MetricValue::Counter { value: 5.0 }
         );
-    }
-
-    fn sample(value: impl Into<Value>, rate: impl Into<Value>) -> Value {
-        Value::from(objectmap! { "value" => value.into(), "rate" => rate.into() })
     }
 
     #[test]

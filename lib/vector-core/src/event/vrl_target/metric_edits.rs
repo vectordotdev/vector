@@ -1,17 +1,23 @@
 //! Metric edits: what a program changed in the object of a metric, the checks when the program
 //! ends, and the changes to the metric.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZero};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    fmt,
+    num::NonZero,
+};
 
 use chrono::{DateTime, Utc};
 use lookup::{OwnedTargetPath, OwnedValuePath, lookup_v2::OwnedSegment};
+use ordered_float::OrderedFloat;
 use smallvec::SmallVec;
 use vrl::value::{ObjectMap, Value};
 
 use super::{
-    METRIC_FIELDS, METRIC_VALUE_FIELDS, MetricTagMode, insert_metric_field, metric_field_name,
-    metric_value_field, metric_value_subfields_to_vrl_value, metric_value_to_vrl_value,
-    tag_to_vrl_value, tag_value_from_vrl, total_sample_rate,
+    METRIC_VALUE_FIELDS, MetricTagMode, insert_metric_field, metric_field_name, metric_value_field,
+    metric_value_subfields_to_vrl_value, metric_value_to_vrl_value, tag_to_vrl_value,
+    tag_value_from_vrl, total_sample_rate,
 };
 use crate::event::{
     Metric, MetricKind, MetricValue,
@@ -21,7 +27,7 @@ use crate::event::{
 /// What a program changed in the object of a metric.
 ///
 /// The object is built lazily, so a field that it doesn't have might be one that the program
-/// never read. Only a field in `fields` can be missing because the program deleted it.
+/// never read. Only a field that the program changed can be missing because it deleted it.
 #[derive(Clone, Debug, Default)]
 pub struct MetricEdits {
     /// Whether the program assigned or deleted anything in the event, including fields that
@@ -30,10 +36,11 @@ pub struct MetricEdits {
     /// The top-level fields other than `tags` that the program assigned or deleted.
     fields: SmallVec<[&'static str; 4]>,
     tags: TagEdits,
-    /// Whether the object got all the tags that the program sees, when it was built or since. After
-    /// that, the tags aren't filled again, so that `.tags` stays deleted, for example by
-    /// `del(.tags.host, compact: true)` on the last tag.
+    /// Whether the object has every tag that the program sees. The tags aren't filled again after
+    /// that, so that deleted tags stay deleted.
     tags_filled: bool,
+    /// Whether the program replaced or deleted `.`. Nothing is filled in from the metric after that.
+    root_replaced: bool,
 }
 
 /// What a program changed in the tags of a metric.
@@ -47,7 +54,7 @@ enum TagEdits {
     Unchanged,
     /// The program assigned or deleted these tags by name. The other tags stay as they are.
     Keys(Vec<String>),
-    /// The program assigned or deleted `.tags`, or assigned `.` with different tags.
+    /// The program assigned or deleted `.tags`.
     All,
 }
 
@@ -75,10 +82,15 @@ impl MetricEdits {
 
     /// Checks the final object, and applies the changes to the metric. A program that only reads
     /// leaves the metric as it is.
-    pub(super) fn apply(&self, metric: &mut Metric, object: &Value) -> Result<(), String> {
+    pub(super) fn apply(
+        &self,
+        metric: &mut Metric,
+        object: &Value,
+        tag_mode: MetricTagMode,
+    ) -> Result<(), String> {
         if self.changed {
-            let changes =
-                check_metric_edits(metric, object, self).map_err(|error| error.to_string())?;
+            let changes = check_metric_edits(metric, object, self, tag_mode)
+                .map_err(|error| error.to_string())?;
             apply_metric_changes(metric, changes);
         }
         Ok(())
@@ -99,7 +111,7 @@ impl MetricEdits {
         let Some(OwnedSegment::Field(field)) = path.segments.first() else {
             // An index at the top level, such as `.[0] = 1`, replaces the object with an array.
             if matches!(kind, EditKind::Assign) || object.contains(path) {
-                self.record_root(None, metric, tag_mode, object);
+                self.record_root();
             }
             return;
         };
@@ -144,39 +156,15 @@ impl MetricEdits {
         }
     }
 
-    /// Records that the program replaces `.` with `new`, before it does. `None` stands for any
-    /// other change to `.`, such as deleting it.
-    ///
-    /// Every field changes. The tags change only if `new` has other tags than the ones that the
-    /// program sees, so that `. = merge(., {"name": "x"})` keeps the tags that `single` mode
-    /// doesn't show.
-    pub(super) fn record_root(
-        &mut self,
-        new: Option<&Value>,
-        metric: &Metric,
-        tag_mode: MetricTagMode,
-        object: &mut Value,
-    ) {
+    /// Records that the program replaces or deletes `.`.
+    pub(super) fn record_root(&mut self) {
         self.changed = true;
-        for field in METRIC_FIELDS.into_iter().chain(METRIC_VALUE_FIELDS) {
-            if field != "tags" && !self.fields.contains(&field) {
-                self.fields.push(field);
-            }
-        }
-        if let Some(new) = new {
-            self.fill("tags", metric, tag_mode, object);
-            let old_tags = object.as_object().and_then(|object| object.get("tags"));
-            let new_tags = new.as_object().and_then(|new| new.get("tags"));
-            let unchanged = match (old_tags, new_tags) {
-                (Some(old), Some(new)) => same_value(old, new),
-                (None, None) => true,
-                _ => false,
-            };
-            if unchanged {
-                return;
-            }
-        }
-        self.tags = TagEdits::All;
+        self.root_replaced = true;
+    }
+
+    /// Whether the program assigned or deleted a top-level field other than `tags`.
+    fn changed(&self, field: &str) -> bool {
+        self.root_replaced || self.fields.contains(&field)
     }
 
     /// Fills in a field from the metric, so that the object holds the whole field as the program
@@ -195,7 +183,7 @@ impl MetricEdits {
         let Value::Object(object) = object else {
             return;
         };
-        if self.fields.contains(&field) {
+        if self.changed(field) {
             return;
         }
         // A value field might hold only the subfields that the program read, so it's filled again.
@@ -216,7 +204,7 @@ impl MetricEdits {
         tag_mode: MetricTagMode,
         object: &mut Value,
     ) {
-        if self.tags_filled {
+        if self.tags_filled || self.root_replaced {
             return;
         }
         let edited: &[String] = match &self.tags {
@@ -227,8 +215,6 @@ impl MetricEdits {
         let (Value::Object(object), Some(tags)) = (object, metric.tags()) else {
             return;
         };
-        // An edit to one tag looks up only that tag, so its cost doesn't grow with the number of
-        // tags.
         let only = if let Some(name) = only {
             let Some(values) = tags.0.get(name) else {
                 return;
@@ -347,6 +333,7 @@ fn check_metric_edits(
     metric: &Metric,
     object: &Value,
     edits: &MetricEdits,
+    tag_mode: MetricTagMode,
 ) -> Result<MetricChanges, MetricEditError> {
     let object = object
         .as_object()
@@ -358,7 +345,7 @@ fn check_metric_edits(
     {
         return Err(MetricEditError::new("unknown field").in_field(field));
     }
-    let changed = |field: &'static str| edits.fields.contains(&field);
+    let changed = |field: &'static str| edits.changed(field);
     Ok(MetricChanges {
         name: changed("name")
             .then(|| required(object, "name", string_from_vrl))
@@ -375,29 +362,78 @@ fn check_metric_edits(
         interval_ms: changed("interval_ms")
             .then(|| optional(object, "interval_ms", interval_ms_from_vrl))
             .transpose()?,
-        tags: check_tag_edits(object, &edits.tags)?,
+        tags: check_tag_edits(metric, object, edits, tag_mode)?,
         value: check_metric_value(metric, object, edits)?,
     })
 }
 
 /// Reads the tags that the program changed: the ones that it named, or all of them.
-fn check_tag_edits(object: &ObjectMap, edits: &TagEdits) -> Result<TagChanges, MetricEditError> {
-    Ok(match edits {
-        TagEdits::Unchanged => TagChanges::Unchanged,
-        TagEdits::Keys(names) => {
-            let tags = object.get("tags").and_then(Value::as_object);
-            let changes = names.iter().map(|name| {
-                let value = tags.and_then(|tags| tags.get(name.as_str()));
-                let values = value
-                    .map(tag_value_set_from_vrl)
-                    .transpose()
-                    .map_err(|error| error.in_field(name).in_field("tags"))?;
-                Ok((name.clone(), values))
-            });
-            TagChanges::Keys(changes.collect::<Result<_, _>>()?)
+///
+/// After the program replaces `.`, the tags change as a whole only if the other tags aren't the
+/// ones that it read, so that `. = merge(., {"name": "x"})` keeps the tags that `single` mode
+/// doesn't show.
+fn check_tag_edits(
+    metric: &Metric,
+    object: &ObjectMap,
+    edits: &MetricEdits,
+    tag_mode: MetricTagMode,
+) -> Result<TagChanges, MetricEditError> {
+    let names: &[String] = match &edits.tags {
+        TagEdits::Keys(names) => names,
+        TagEdits::Unchanged | TagEdits::All => &[],
+    };
+    if matches!(edits.tags, TagEdits::All)
+        || (edits.root_replaced && !same_other_tags(metric, object, names, tag_mode))
+    {
+        return Ok(TagChanges::All(
+            optional(object, "tags", metric_tags_from_vrl)?.flatten(),
+        ));
+    }
+    if names.is_empty() {
+        return Ok(TagChanges::Unchanged);
+    }
+    let tags = object.get("tags").and_then(Value::as_object);
+    let changes = names.iter().map(|name| {
+        let value = tags.and_then(|tags| tags.get(name.as_str()));
+        let values = value
+            .map(tag_value_set_from_vrl)
+            .transpose()
+            .map_err(|error| error.in_field(name).in_field("tags"))?;
+        Ok((name.clone(), values))
+    });
+    Ok(TagChanges::Keys(changes.collect::<Result<_, _>>()?))
+}
+
+/// Whether the object has the tags that the program read, apart from `names`. A missing `.tags`
+/// has no tags.
+fn same_other_tags(
+    metric: &Metric,
+    object: &ObjectMap,
+    names: &[String],
+    tag_mode: MetricTagMode,
+) -> bool {
+    let other = |name: &str| !names.iter().any(|edited| edited == name);
+    let empty = ObjectMap::new();
+    let tags = match object.get("tags").filter(|tags| !tags.is_null()) {
+        None => &empty,
+        Some(Value::Object(tags)) => tags,
+        Some(_) => return false,
+    };
+    let mut new = tags.iter().filter(|(name, _)| other(name));
+    let mut read = metric
+        .tags()
+        .into_iter()
+        .flat_map(MetricTags::iter_sets)
+        .filter(|(name, _)| other(name))
+        .filter_map(|(name, values)| Some((name, tag_to_vrl_value(values, tag_mode)?)));
+    loop {
+        match (new.next(), read.next()) {
+            (None, None) => return true,
+            (Some((name, value)), Some((read_name, read_value)))
+                if name.as_str() == read_name && same_value(value, &read_value) => {}
+            _ => return false,
         }
-        TagEdits::All => TagChanges::All(optional(object, "tags", metric_tags_from_vrl)?.flatten()),
-    })
+    }
 }
 
 /// Reads the type and the value, if the program changed either. Returns `None` if the value stays
@@ -409,7 +445,7 @@ fn check_metric_value(
 ) -> Result<Option<MetricValue>, MetricEditError> {
     let original = metric.value();
     let original_field = metric_value_field(original);
-    let changed = |field: &'static str| edits.fields.contains(&field);
+    let changed = |field: &'static str| edits.changed(field);
     let get = |field: &str| object.get(field).filter(|value| !value.is_null());
     // A value field that the program didn't change is there if the metric has it, even if the
     // object doesn't, because the program never read it.
@@ -541,7 +577,7 @@ fn extra_value_field(type_field: &str, field: &str, hint: &str) -> MetricEditErr
 }
 
 /// Names a metric type, given by its value field, with an article, for error messages.
-pub(super) fn metric_type_noun(field: &str) -> &'static str {
+fn metric_type_noun(field: &str) -> &'static str {
     match field {
         "counter" => "a counter",
         "gauge" => "a gauge",
@@ -752,10 +788,8 @@ fn metric_value_from_vrl(
 ) -> Result<MetricValue, MetricEditError> {
     let new = parse_metric_value(field, value, original)?;
     // A value that breaks the rules can only pass through unchanged.
-    if let Err(error) = check_consistency(&new)
-        && original.is_none_or(|original| !same_metric_value(original, &new))
-    {
-        return Err(error);
+    if original.is_none_or(|original| !same_metric_value(original, &new)) {
+        check_consistency(&new)?;
     }
     Ok(new)
 }
@@ -799,7 +833,7 @@ fn parse_metric_value(
             let subfields = subfields(&["samples", "statistic"])?;
             Ok(MetricValue::Distribution {
                 samples: subfields.required("samples", samples, |samples| {
-                    array_from_vrl(samples, sample_from_vrl_value)
+                    array_from_vrl(samples, sample_from_vrl)
                 })?,
                 statistic: subfields.required("statistic", statistic, statistic_from_vrl)?,
             })
@@ -943,13 +977,9 @@ fn count_from_vrl(value: &Value) -> Result<u64, MetricEditError> {
     count.ok_or_else(|| wrong_value(EXPECTED, value))
 }
 
-/// Parses a sample, which must have exactly a `value` and a `rate`.
-///
-/// The rate must be an integer of at least 1. A rate of 0 would be skipped by statistics but
-/// written as `@inf` by the StatsD encoder.
 const SAMPLE_RATE: &str = "an integer from 1 to 4294967295";
 
-fn sample_from_vrl_value(value: &Value) -> Result<Sample, MetricEditError> {
+fn sample_from_vrl(value: &Value) -> Result<Sample, MetricEditError> {
     let sample = object_from_vrl(value, &["value", "rate"])?;
     Ok(Sample {
         value: required(sample, "value", number_from_vrl)?,
@@ -1015,6 +1045,7 @@ fn check_consistency(value: &MetricValue) -> Result<(), MetricEditError> {
     }
 }
 
+/// A rate of 0 would be skipped by statistics but written as `@inf` by the StatsD encoder.
 fn check_samples(samples: &[Sample]) -> Result<(), MetricEditError> {
     if let Some((_, index)) = samples.iter().zip(0..).find(|(sample, _)| sample.rate == 0) {
         return Err(
@@ -1077,22 +1108,19 @@ fn check_sum(count: u64, sum: f64) -> Result<(), MetricEditError> {
 }
 
 fn check_quantiles(quantiles: &[Quantile]) -> Result<(), MetricEditError> {
-    let mut seen = Vec::with_capacity(quantiles.len());
+    let mut seen = HashSet::with_capacity(quantiles.len());
     for (quantile, index) in quantiles.iter().zip(0..) {
         let quantile = quantile.quantile;
-        let expected = if !(0.0..=1.0).contains(&quantile) {
-            "a number from 0 to 1"
-        } else if seen.contains(&quantile) {
-            "a number other than the previous quantiles"
+        let reason = if !(0.0..=1.0).contains(&quantile) {
+            format!("expected a number from 0 to 1, got {quantile}")
+        } else if !seen.insert(OrderedFloat(quantile)) {
+            format!("duplicate quantile {quantile}")
         } else {
-            seen.push(quantile);
             continue;
         };
-        return Err(
-            MetricEditError::new(format!("expected {expected}, got {quantile}"))
-                .in_field("quantile")
-                .in_index(index),
-        );
+        return Err(MetricEditError::new(reason)
+            .in_field("quantile")
+            .in_index(index));
     }
     Ok(())
 }
@@ -1231,7 +1259,6 @@ mod tests {
 
     #[test]
     fn metric_edit_errors_name_the_field() {
-        // The examples in the docs.
         assert_edits(vec![
             (
                 gauge(),
@@ -1304,7 +1331,7 @@ mod tests {
             ),
             (with_namespace.clone(), ".namespace = null", Ok(gauge())),
             (with_namespace, "del(.namespace)", Ok(gauge())),
-            // A float is truncated, as before.
+            // A float is truncated.
             (
                 gauge(),
                 ".interval_ms = 1.9",
@@ -1358,11 +1385,6 @@ mod tests {
         assert_edits(vec![
             (
                 gauge(),
-                r#".gauge.value = 43; .type = "counter""#,
-                Ok(counter(43.0)),
-            ),
-            (
-                gauge(),
                 r#".type = "counter"; .counter.value = 1"#,
                 Ok(counter(1.0)),
             ),
@@ -1379,11 +1401,40 @@ mod tests {
                     statistic: StatisticKind::Histogram,
                 })),
             ),
+            // The value stays at `.gauge.value` until the program ends.
+            (
+                gauge(),
+                r#".type = "counter"; .gauge.value = 7"#,
+                Ok(counter(7.0)),
+            ),
+            (
+                gauge(),
+                r#".type = "distribution""#,
+                Err(
+                    ".distribution: required field is missing, a gauge value can't be read as a distribution",
+                ),
+            ),
             (
                 gauge(),
                 r#".type = "sketch""#,
                 Err(".type: a gauge can't be changed to a sketch"),
             ),
+            (
+                gauge(),
+                r#".type = "Counter""#,
+                Err(
+                    r#".type: expected "counter", "gauge", "set", "distribution", "aggregated_histogram", "aggregated_summary", or "sketch", got "Counter""#,
+                ),
+            ),
+            (
+                gauge(),
+                ".type = 1",
+                Err(
+                    r#".type: expected "counter", "gauge", "set", "distribution", "aggregated_histogram", "aggregated_summary", or "sketch", got integer"#,
+                ),
+            ),
+            // A missing type is read from the only value field.
+            (gauge(), ".type = null", Ok(gauge())),
             // Another name of the same type changes nothing.
             (sketch(), r#".type = "sketch""#, Ok(sketch())),
             (
@@ -1459,31 +1510,31 @@ mod tests {
             (
                 summary,
                 ".aggregated_summary.quantiles[1].quantile = 0.5",
-                Err(
-                    ".aggregated_summary.quantiles[1].quantile: expected a number other than the previous quantiles, got 0.5",
-                ),
+                Err(".aggregated_summary.quantiles[1].quantile: duplicate quantile 0.5"),
             ),
         ]);
     }
 
-    #[test]
-    fn metric_tag_edits_in_single_mode() {
-        // The program reads `{"env": "b", "host": "h1"}`.
-        let metric = gauge().with_tags(Some(metric_tags!(
+    /// A metric whose tags the program reads as `{"env": "b", "host": "h1"}` in `single` mode.
+    fn tagged() -> Metric {
+        gauge().with_tags(Some(metric_tags!(
             "env" => "a",
             "env" => "b",
             "flag" => None::<String>,
             "host" => "h1",
-        )));
-        let with_tags = |tags| metric.clone().with_tags(Some(tags));
+        )))
+    }
+
+    #[test]
+    fn metric_tag_edits_in_single_mode() {
+        let with_tags = |tags| Ok(tagged().with_tags(Some(tags)));
         let service = gauge().with_tags(Some(metric_tags!(
             "service" => "api",
             "flag" => None::<String>,
         )));
-
-        for (metric, source, expected) in [
+        assert_edits(vec![
             (
-                &metric,
+                tagged(),
                 r#".tags.host = "h2""#,
                 with_tags(metric_tags!(
                     "env" => "a",
@@ -1493,79 +1544,91 @@ mod tests {
                 )),
             ),
             (
-                &metric,
+                tagged(),
                 r#".tags.env = "b""#,
                 with_tags(metric_tags!("env" => "b", "flag" => None::<String>, "host" => "h1")),
             ),
             (
-                &metric,
+                tagged(),
                 r#".tags = {"host": "h2"}"#,
                 with_tags(metric_tags!("host" => "h2")),
             ),
             (
-                &metric,
+                tagged(),
                 ".tags = .tags",
                 with_tags(metric_tags!("env" => "b", "host" => "h1")),
             ),
             (
-                &service,
+                service,
                 r#".tags = {"service": .tags.service}"#,
-                gauge().with_tags(Some(metric_tags!("service" => "api"))),
+                Ok(gauge().with_tags(Some(metric_tags!("service" => "api")))),
             ),
             (
-                &metric,
+                tagged(),
                 "del(.tags.flag)",
                 with_tags(metric_tags!("env" => "a", "env" => "b", "host" => "h1")),
             ),
             // Deleting a path that doesn't exist changes nothing.
-            (&metric, "del(.[0])", metric.clone()),
-            (&metric, "del(.tags[0])", metric.clone()),
+            (tagged(), "del(.[0])", Ok(tagged())),
+            (tagged(), "del(.tags[0])", Ok(tagged())),
             // The old tags don't come back.
             (
-                &metric,
+                tagged(),
                 r#"del(.tags); .tags.env = "prod""#,
                 with_tags(metric_tags!("env" => "prod")),
             ),
-            // Assigning `.` keeps the tags when the new object has the tags that the program sees.
             (
-                &metric,
-                r#".tags.env = "prod"; . = merge(., {"name": "x"})"#,
-                with_tags(metric_tags!("env" => "prod", "flag" => None::<String>, "host" => "h1"))
-                    .with_name("x"),
-            ),
-            (
-                &metric,
-                r#". = merge(., {"tags": {"env": "prod"}})"#,
-                with_tags(metric_tags!("env" => "prod")),
-            ),
-            // An edit to one tag fills in only that tag, but `.` is compared with all the tags.
-            (
-                &metric,
-                r#".tags.env = "prod"; . = {"name": "requests", "kind": "absolute", "gauge": {"value": 42.0}, "tags": {"env": "prod"}}"#,
-                with_tags(metric_tags!("env" => "prod")),
-            ),
-            (
-                &metric,
+                tagged(),
                 r#".tags.env = "prod"; .tags = {"env": "prod"}"#,
                 with_tags(metric_tags!("env" => "prod")),
             ),
             (
-                &metric,
+                tagged(),
                 "del(.tags.env, compact: true)",
                 with_tags(metric_tags!("flag" => None::<String>, "host" => "h1")),
             ),
+        ]);
+    }
+
+    #[test]
+    fn metric_tag_edits_by_assigning_the_root() {
+        // Assigning `.` replaces the tags only if they end up different from the ones that the
+        // program read.
+        let with_tags = |tags| Ok(tagged().with_tags(Some(tags)));
+        assert_edits(vec![
             (
-                &metric,
-                r#"del(.tags.missing); . = merge(., {"name": "x"})"#,
-                metric.clone().with_name("x"),
+                tagged(),
+                r#".tags.env = "prod"; . = merge(., {"name": "x"})"#,
+                with_tags(metric_tags!("env" => "prod", "flag" => None::<String>, "host" => "h1"))
+                    .map(|metric| metric.with_name("x")),
             ),
-        ] {
-            assert_eq!(
-                edit_metric(metric.clone(), MetricTagMode::Single, source),
-                Ok(expected),
-                "{source}"
-            );
-        }
+            (
+                tagged(),
+                r#"del(.tags.missing); . = merge(., {"name": "x"})"#,
+                Ok(tagged().with_name("x")),
+            ),
+            (
+                tagged(),
+                r#". = merge(., {"tags": {"env": "prod"}})"#,
+                with_tags(metric_tags!("env" => "prod")),
+            ),
+            (
+                tagged(),
+                r#".tags.env = "prod"; . = {"name": "requests", "kind": "absolute", "gauge": {"value": 42.0}, "tags": {"env": "prod"}}"#,
+                with_tags(metric_tags!("env" => "prod")),
+            ),
+            (tagged(), "saved = .; . = null; . = saved", Ok(tagged())),
+            (
+                tagged(),
+                r#".tags.host = "h2"; saved = .; . = null; . = saved"#,
+                with_tags(metric_tags!(
+                    "env" => "a",
+                    "env" => "b",
+                    "flag" => None::<String>,
+                    "host" => "h2",
+                )),
+            ),
+        ]);
     }
 
     #[test]
@@ -1575,31 +1638,22 @@ mod tests {
             "host" => "h1",
             "flag" => None::<String>,
         )));
-        let flag_only = metric
-            .clone()
-            .with_tags(Some(metric_tags!("flag" => None::<String>)));
-        for (source, expected) in [
+        assert_edits(vec![
             (
+                metric.clone(),
                 r#"del(.tags.host, compact: true); . = merge(., {"name": "renamed"})"#,
-                flag_only.clone().with_name("renamed"),
+                Ok(metric
+                    .clone()
+                    .with_tags(Some(metric_tags!("flag" => None::<String>)))
+                    .with_name("renamed")),
             ),
-            ("del(.tags.host, compact: true); . = .", flag_only.clone()),
             // Deleting `.tags` removes every tag, even when the program can't see `.tags`.
             (
+                metric.clone(),
                 "del(.tags.host, compact: true); del(.tags)",
-                metric.clone().with_tags(None),
+                Ok(metric.with_tags(None)),
             ),
-            (
-                r#"del(.tags.host, compact: true); . = {"name": "renamed", "kind": "absolute", "gauge": {"value": 42.0}}"#,
-                flag_only.with_name("renamed"),
-            ),
-        ] {
-            assert_eq!(
-                edit_metric(metric.clone(), MetricTagMode::Single, source),
-                Ok(expected),
-                "{source}"
-            );
-        }
+        ]);
     }
 
     #[test]
@@ -1778,58 +1832,12 @@ mod tests {
             &metric_value_to_vrl_value(&value),
             None,
         );
-        // `Arbitrary` makes values that new values can't have.
-        let breaks_sum = |count, sum: f64| count == 0 && sum != 0.0;
-        let breaks_rules = match &value {
-            MetricValue::Distribution { samples, .. } => {
-                samples.iter().any(|sample| sample.rate == 0)
-                    || samples
-                        .iter()
-                        .try_fold(0_u32, |total, sample| total.checked_add(sample.rate))
-                        .is_none()
-            }
-            MetricValue::AggregatedHistogram {
-                buckets,
-                count,
-                sum,
-            } => {
-                let total = buckets
-                    .iter()
-                    .try_fold(0_u64, |total, bucket| total.checked_add(bucket.count));
-                let has_inf_bucket = buckets
-                    .last()
-                    .is_some_and(|bucket| bucket.upper_limit == f64::INFINITY);
-                buckets
-                    .windows(2)
-                    .any(|pair| pair[0].upper_limit >= pair[1].upper_limit)
-                    || buckets.iter().any(|bucket| bucket.upper_limit.is_nan())
-                    || total.is_none_or(|total| {
-                        if has_inf_bucket {
-                            *count != total
-                        } else {
-                            *count < total
-                        }
-                    })
-                    || breaks_sum(*count, sum.unwrap_or(0.0))
-            }
-            MetricValue::AggregatedSummary {
-                quantiles,
-                count,
-                sum,
-            } => {
-                quantiles.iter().enumerate().any(|(index, quantile)| {
-                    !(0.0..=1.0).contains(&quantile.quantile)
-                        || quantiles[..index]
-                            .iter()
-                            .any(|previous| previous.quantile == quantile.quantile)
-                }) || breaks_sum(*count, *sum)
-            }
-            _ => false,
-        };
-        TestResult::from_bool(match parsed {
-            Err(_) => breaks_rules,
+        TestResult::from_bool(match (check_consistency(&value), parsed) {
+            // `Arbitrary` makes values that break the rules for new values.
+            (Err(_), parsed) => parsed.is_err(),
+            (Ok(()), Err(_)) => false,
             // NaNs become plain NaNs.
-            Ok(parsed) => {
+            (Ok(()), Ok(parsed)) => {
                 let expected: Vec<_> = float_bits(&value)
                     .into_iter()
                     .map(|bits| {
@@ -1840,9 +1848,7 @@ mod tests {
                         }
                     })
                     .collect();
-                !breaks_rules
-                    && format!("{parsed:?}") == format!("{value:?}")
-                    && float_bits(&parsed) == expected
+                format!("{parsed:?}") == format!("{value:?}") && float_bits(&parsed) == expected
             }
         })
     }

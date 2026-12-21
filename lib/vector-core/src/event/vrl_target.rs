@@ -38,7 +38,7 @@ const METRIC_VALUE_FIELDS: [&str; 7] = [
     "sketch",
 ];
 
-/// The other fields of a metric, in the order that edits to them are checked.
+/// The other fields of a metric.
 const METRIC_FIELDS: [&str; 7] = [
     "name",
     "kind",
@@ -78,8 +78,8 @@ pub enum MetricTagMode {
 /// How a VRL program's edits to a metric apply.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum MetricEditMode {
-    /// Each edit applies right away. An edit that the metric doesn't support is ignored or fails
-    /// on its own, and the other edits still apply.
+    /// Each edit applies right away. An edit that the metric doesn't support is ignored, and the
+    /// other edits still apply.
     #[default]
     Legacy,
     /// The program edits a plain object, which is checked when the program ends. Either all the
@@ -278,10 +278,10 @@ impl VrlTarget {
             VrlTarget::Metric {
                 mut metric,
                 value,
+                tag_mode,
                 edits,
-                ..
             } => {
-                edits.apply(&mut metric, &value)?;
+                edits.apply(&mut metric, &value, tag_mode)?;
                 TargetEvents::One(Event::Metric(metric))
             }
             VrlTarget::LegacyMetric { metric, .. } => TargetEvents::One(Event::Metric(metric)),
@@ -372,7 +372,7 @@ impl Target for VrlTarget {
                     edits,
                 } => {
                     if path.is_root() {
-                        edits.record_root(Some(&value), metric, *tag_mode, object);
+                        edits.record_root();
                     } else {
                         edits.record(path, EditKind::Assign, metric, *tag_mode, object);
                     }
@@ -432,7 +432,7 @@ impl Target for VrlTarget {
                         for field in METRIC_FIELDS.into_iter().chain(METRIC_VALUE_FIELDS) {
                             edits.fill(field, metric, *tag_mode, object);
                         }
-                        edits.record_root(None, metric, *tag_mode, object);
+                        edits.record_root();
                     } else {
                         edits.record(path, EditKind::Assign, metric, *tag_mode, object);
                     }
@@ -464,7 +464,7 @@ impl Target for VrlTarget {
                 } => {
                     let path = &target_path.path;
                     if path.is_root() {
-                        edits.record_root(None, metric, *tag_mode, object);
+                        edits.record_root();
                     } else {
                         edits.record(path, EditKind::Delete, metric, *tag_mode, object);
                     }
@@ -886,7 +886,7 @@ mod test {
     use similar_asserts::assert_eq;
     use vrl::{btreemap, event_path, objectmap, value::kind::Index};
 
-    use super::{metric_edits::metric_type_noun, *};
+    use super::*;
     use crate::{
         event::{
             MetricKind,
@@ -1664,7 +1664,7 @@ mod test {
     }
 
     /// A program that sets `.type` and reads the value of either type afterwards.
-    fn type_program_info() -> ProgramInfo {
+    pub(super) fn type_program_info() -> ProgramInfo {
         ProgramInfo {
             fallible: false,
             abortable: false,
@@ -1688,7 +1688,7 @@ mod test {
         (target, result)
     }
 
-    fn into_metric(target: VrlTarget) -> Metric {
+    pub(super) fn into_metric(target: VrlTarget) -> Metric {
         match target.into_events(LogNamespace::Legacy).unwrap() {
             TargetEvents::One(Event::Metric(metric)) => metric,
             _ => panic!("must be a metric"),
@@ -1746,118 +1746,6 @@ mod test {
                 assert_eq!(metric.tag_value("host"), Some("a".into()));
             }
         }
-    }
-
-    #[test]
-    fn metric_set_type_fails_for_invalid_types() {
-        let types = r#""counter", "gauge", "set", "distribution", "aggregated_histogram", "aggregated_summary", or "sketch""#;
-        for (new_type, error) in [
-            (
-                Value::from("distribution"),
-                ".distribution: required field is missing, a gauge value can't be read as a distribution"
-                    .to_owned(),
-            ),
-            (
-                Value::from("Counter"),
-                format!(r#".type: expected {types}, got "Counter""#),
-            ),
-            (Value::from(""), format!(r#".type: expected {types}, got """#)),
-            (Value::from(1), format!(".type: expected {types}, got integer")),
-        ] {
-            let metric = Metric::new(
-                "name",
-                MetricKind::Absolute,
-                MetricValue::Gauge { value: 1.0 },
-            );
-            let (target, result) = set_type(metric, new_type.clone());
-            // The program reads what it wrote, and the type is checked when it ends.
-            assert_eq!(result, Ok(()));
-            assert_eq!(
-                target.target_get(&OwnedTargetPath::event(owned_value_path!("type"))),
-                Ok(Some(&new_type))
-            );
-            assert_eq!(
-                target.into_events(LogNamespace::Legacy).err(),
-                Some(format!("invalid metric at {error}")),
-                "{new_type:?}"
-            );
-        }
-
-        // A missing type is read from the only value field, so a `null` type changes nothing.
-        let metric = Metric::new(
-            "name",
-            MetricKind::Absolute,
-            MetricValue::Gauge { value: 1.0 },
-        );
-        let (target, result) = set_type(metric.clone(), Value::Null);
-        assert_eq!(result, Ok(()));
-        assert_eq!(into_metric(target), metric);
-    }
-
-    #[test]
-    fn metric_set_type_needs_a_value_of_the_new_type() {
-        let values = [
-            MetricValue::Set {
-                values: ["a".to_owned()].into(),
-            },
-            MetricValue::Distribution {
-                samples: crate::samples![1.0 => 1],
-                statistic: StatisticKind::Histogram,
-            },
-            MetricValue::AggregatedHistogram {
-                buckets: crate::buckets![1.0 => 1],
-                count: 1,
-                sum: Some(1.0),
-            },
-            MetricValue::AggregatedSummary {
-                quantiles: crate::quantiles![0.5 => 1.0],
-                count: 1,
-                sum: 1.0,
-            },
-            MetricValue::Sketch {
-                sketch: MetricSketch::AgentDDSketch(AgentDDSketch::with_agent_defaults()),
-            },
-        ];
-
-        for value in values {
-            let noun = metric_type_noun(metric_value_field(&value));
-            let metric = Metric::new("name", MetricKind::Absolute, value.clone());
-
-            // Naming the type that the metric already has changes nothing.
-            let (target, result) = set_type(metric.clone(), value.as_name().into());
-            assert_eq!(result, Ok(()));
-            assert_eq!(into_metric(target), metric);
-
-            for new_type in ["counter", "gauge"] {
-                let (target, _) = set_type(metric.clone(), new_type.into());
-                assert_eq!(
-                    target.into_events(LogNamespace::Legacy).err(),
-                    Some(format!(
-                        "invalid metric at .{new_type}: required field is missing, {noun} value can't be read as a {new_type}"
-                    ))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn metric_delete_type_reads_the_type_from_the_value() {
-        let metric = Metric::new(
-            "name",
-            MetricKind::Absolute,
-            MetricValue::Counter { value: 1.0 },
-        );
-        let mut target = atomic_target(
-            Event::Metric(metric.clone()),
-            &type_program_info(),
-            MetricTagMode::Single,
-        );
-
-        assert_eq!(
-            target.target_remove(&OwnedTargetPath::event(owned_value_path!("type")), true),
-            Ok(Some(Value::from("counter")))
-        );
-        assert_eq!(into_metric(target), metric);
     }
 
     #[test]
@@ -2376,7 +2264,7 @@ mod test {
         atomic_target(Event::Metric(metric), &info, MetricTagMode::Single)
     }
 
-    fn get(target: &VrlTarget, path: OwnedValuePath) -> Option<Value> {
+    pub(super) fn get(target: &VrlTarget, path: OwnedValuePath) -> Option<Value> {
         target
             .target_get(&OwnedTargetPath::event(path))
             .unwrap()
@@ -2665,36 +2553,6 @@ mod test {
         assert_eq!(value.get(&owned_value_path!("distribution")), None);
     }
 
-    #[test]
-    fn metric_value_conversion_reading_only_new_type() {
-        // The value moves to the field of the new type only when the program ends, so the field of
-        // the new type reads as `null` before and after `.type` changes.
-        let metric = Metric::new("m", MetricKind::Absolute, MetricValue::Gauge { value: 3.0 });
-        let info = ProgramInfo {
-            fallible: false,
-            abortable: false,
-            target_queries: vec![OwnedTargetPath::event(owned_value_path!(
-                "counter", "value"
-            ))],
-            target_assignments: vec![OwnedTargetPath::event(owned_value_path!("type"))],
-        };
-        let mut target = atomic_target(Event::Metric(metric), &info, MetricTagMode::Single);
-        assert_eq!(get(&target, owned_value_path!("counter")), None);
-
-        target
-            .target_insert(
-                &OwnedTargetPath::event(owned_value_path!("type")),
-                "counter".into(),
-            )
-            .unwrap();
-
-        assert_eq!(get(&target, owned_value_path!("counter", "value")), None);
-        assert_eq!(
-            into_metric(target).value(),
-            &MetricValue::Counter { value: 3.0 }
-        );
-    }
-
     fn cached_field(target: &VrlTarget, field: &str) -> Option<Value> {
         let VrlTarget::Metric { value, .. } = target else {
             panic!("must be a metric");
@@ -2704,7 +2562,7 @@ mod test {
             .cloned()
     }
 
-    fn distribution_with_samples() -> MetricValue {
+    pub(super) fn distribution_with_samples() -> MetricValue {
         MetricValue::Distribution {
             samples: crate::samples![1.0 => 1, 2.0 => 1, 3.0 => 1],
             statistic: StatisticKind::Histogram,
@@ -3001,7 +2859,7 @@ mod test {
         assert_eq!(metric.kind(), MetricKind::Incremental);
     }
 
-    fn sample(value: impl Into<Value>, rate: impl Into<Value>) -> Value {
+    pub(super) fn sample(value: impl Into<Value>, rate: impl Into<Value>) -> Value {
         Value::from(objectmap! { "value" => value.into(), "rate" => rate.into() })
     }
 
