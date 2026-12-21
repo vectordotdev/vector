@@ -322,6 +322,14 @@ impl TransformOutputsBuf {
         std::mem::take(self.primary_buffer.as_mut().expect("no default output"))
     }
 
+    /// Returns `true` if no output has events buffered.
+    pub fn is_empty(&self) -> bool {
+        self.primary_buffer
+            .iter()
+            .chain(self.named_buffers.values())
+            .all(OutputBuffer::is_empty)
+    }
+
     pub fn take_all_named(&mut self) -> HashMap<String, OutputBuffer> {
         std::mem::take(&mut self.named_buffers)
     }

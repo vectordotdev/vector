@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
-    future::ready,
+    future::{poll_fn, ready},
     num::NonZeroUsize,
+    pin::pin,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -9,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use futures::{FutureExt, StreamExt, TryStreamExt, future::Either, stream::FuturesOrdered};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt, future::Either, stream::FuturesOrdered};
 use futures_util::stream::FuturesUnordered;
 use metrics::Counter;
 use stream_cancel::{StreamExt as StreamCancelExt, Trigger, Tripwire};
@@ -52,6 +53,7 @@ use vector_vrl_metrics::MetricsStorage;
 use super::{
     BuiltBuffer, ConfigDiff,
     fanout::{self, Fanout},
+    offload::Offloaded,
     schema,
     task::{Task, TaskOutput, TaskResult},
 };
@@ -910,7 +912,7 @@ impl<'a> Builder<'a> {
         } = node;
         let input_type = input_details.data_type();
 
-        let (mut fanout, control) = Fanout::new(key.clone());
+        let (fanout, control) = Fanout::new(key.clone());
 
         let sender = self
             .utilization_registry
@@ -927,12 +929,6 @@ impl<'a> Builder<'a> {
                     events.estimated_json_encoded_size_of(),
                 ));
             });
-        let events_sent = register(EventsSent::from(internal_event::Output(None)));
-        let output_id = Arc::new(OutputId {
-            component: key.clone(),
-            port: None,
-        });
-        let latency_recorder = LatencyRecorder::new(self.config.global.latency_ewma_alpha);
 
         // Task transforms can only write to the default output, so only a single schema def map is needed
         let schema_definition_map = outputs
@@ -945,35 +941,31 @@ impl<'a> Builder<'a> {
             .map(|(key, value)| (key, Arc::new(value)))
             .collect();
 
+        let output = TaskTransformOutput {
+            fanout,
+            output_id: Arc::new(OutputId {
+                component: key.clone(),
+                port: None,
+            }),
+            schema_definition_map,
+            latency_recorder: LatencyRecorder::new(self.config.global.latency_ewma_alpha),
+            events_sent: register(EventsSent::from(internal_event::Output(None))),
+        };
+
         // The stream is built inside the task so that helper tasks spawned by
         // `transform()` inherit the component's CPU counter.
         let transform = async move {
-            let stream = t
-                .transform(Box::pin(filtered))
-                .map(move |mut events| {
-                    for event in events.iter_events_mut() {
-                        update_runtime_schema_definition(event, &output_id, &schema_definition_map);
-                    }
-                    let now = Instant::now();
-                    latency_recorder.on_send(&mut events, now);
-                    (events, now)
-                })
-                .inspect(move |(events, _): &(EventArray, Instant)| {
-                    events_sent.emit(CountByteSize(
-                        events.len(),
-                        events.estimated_json_encoded_size_of(),
-                    ));
-                });
             debug!("Task transform starting.");
 
-            match fanout.send_stream(stream, output_sender).await {
+            let stream = t.transform(Box::pin(filtered));
+            match run_task_transform(stream, output, output_sender).await {
                 Ok(()) => {
                     debug!("Task transform finished normally.");
                     Ok(TaskOutput::Transform)
                 }
                 Err(e) => {
                     debug!("Task transform finished with an error.");
-                    Err(TaskError::wrapped(e))
+                    Err(e)
                 }
             }
         };
@@ -986,6 +978,101 @@ impl<'a> Builder<'a> {
         let task = Task::new(key, typetag, transform);
 
         (task, outputs)
+    }
+}
+
+/// Output side of a task transform, which [`run_task_transform`] may move to its own task.
+struct TaskTransformOutput {
+    fanout: Fanout,
+    output_id: Arc<OutputId>,
+    schema_definition_map: HashMap<OutputId, Arc<Definition>>,
+    latency_recorder: LatencyRecorder,
+    events_sent: Registered<EventsSent>,
+}
+
+impl TaskTransformOutput {
+    async fn send(&mut self, mut events: EventArray) -> crate::Result<()> {
+        for event in events.iter_events_mut() {
+            update_runtime_schema_definition(event, &self.output_id, &self.schema_definition_map);
+        }
+        let now = Instant::now();
+        self.latency_recorder.on_send(&mut events, now);
+        self.events_sent.emit(CountByteSize(
+            events.len(),
+            events.estimated_json_encoded_size_of(),
+        ));
+        self.fanout.send(events, Some(now)).await
+    }
+}
+
+/// Sends the arrays of a task transform's output stream.
+///
+/// When the stream already has its next array ready, the current one is sent from its own task,
+/// as in [`Runner::run_inline`].
+async fn run_task_transform(
+    stream: impl Stream<Item = EventArray> + Send,
+    output: TaskTransformOutput,
+    utilization: UtilizationComponentSender,
+) -> Result<(), TaskError> {
+    let mut stream = pin!(stream.fuse());
+    // `None` while a send runs on its own task, which hands it back.
+    let mut output = Some(output);
+    let mut sending: Option<Offloaded<crate::Result<TaskTransformOutput>>> = None;
+    let mut next_events = None;
+    // Control messages are also applied while waiting for events, so that removing or pausing a
+    // sink drops its sender even if no further events arrive.
+    let mut control_channel_open = true;
+    loop {
+        let events = if let Some(events) = next_events.take() {
+            events
+        } else {
+            tokio::select! {
+                biased;
+
+                open = output
+                    .as_mut()
+                    .expect("no send in flight while waiting for events")
+                    .fanout
+                    .recv_control_message(), if control_channel_open => {
+                    control_channel_open = open;
+                    continue;
+                }
+                // The stream may do work without its input being ready, e.g. on a timer, so any
+                // wait ends when it is polled.
+                events = poll_fn(|cx| {
+                    utilization.stop_wait();
+                    stream.as_mut().poll_next(cx)
+                }) => match events {
+                    Some(events) => events,
+                    None => return Ok(()),
+                },
+            }
+        };
+
+        // Polling the stream runs the transform, so this overlaps with the previous send.
+        next_events = stream.next().now_or_never().flatten();
+
+        if let Some(send) = sending.take() {
+            let sent_output = utilization
+                .wait_on(send)
+                .await
+                .map_err(TaskError::from)?
+                .map_err(TaskError::wrapped)?;
+            output = Some(sent_output);
+        }
+        let mut current = output.take().expect("previous send completed");
+
+        if next_events.is_some() {
+            sending = Some(
+                Offloaded::spawn(async move { current.send(events).await.map(|()| current) }).await,
+            );
+        } else {
+            utilization
+                .wait_on(current.send(events))
+                .await
+                .map_err(TaskError::wrapped)?;
+            output = Some(current);
+        }
     }
 }
 
@@ -1293,10 +1380,23 @@ struct Runner {
     transform: Arc<dyn ErasedSyncTransform>,
     input_rx: Option<BufferReceiver<EventArray>>,
     input_type: DataType,
-    outputs: TransformOutputs,
+    output: RunnerOutput,
     timer_tx: UtilizationComponentSender,
-    latency_recorder: LatencyRecorder,
     events_received: Registered<EventsReceived>,
+}
+
+/// Output side of a [`Runner`], which `run_inline` may move to its own task.
+struct RunnerOutput {
+    outputs: TransformOutputs,
+    latency_recorder: LatencyRecorder,
+}
+
+impl RunnerOutput {
+    async fn send(&mut self, outputs_buf: &mut TransformOutputsBuf) -> crate::Result<()> {
+        let now = Instant::now();
+        outputs_buf.for_each_array_mut(|array| self.latency_recorder.on_send(array, now));
+        self.outputs.send(outputs_buf).await
+    }
 }
 
 impl Runner {
@@ -1312,9 +1412,11 @@ impl Runner {
             transform,
             input_rx: Some(input_rx),
             input_type,
-            outputs,
+            output: RunnerOutput {
+                outputs,
+                latency_recorder,
+            },
             timer_tx,
-            latency_recorder,
             events_received: register(EventsReceived),
         }
     }
@@ -1330,44 +1432,106 @@ impl Runner {
 
     async fn send_outputs(&mut self, outputs_buf: &mut TransformOutputsBuf) -> crate::Result<()> {
         self.timer_tx.try_send_start_wait();
-        let now = Instant::now();
-        outputs_buf.for_each_array_mut(|array| self.latency_recorder.on_send(array, now));
-        self.outputs.send(outputs_buf).await
+        self.output.send(outputs_buf).await
     }
 
-    async fn run_inline(mut self) -> TaskResult {
+    /// Runs the transform on this task, one input array at a time.
+    ///
+    /// When the next input array is already available, the outputs are sent from their own task
+    /// while the transform processes it, so that sending doesn't hold back the transform. At most
+    /// one send runs at a time, which keeps outputs in order and propagates backpressure.
+    /// Otherwise the outputs are sent from this task, which would wait for input anyway.
+    async fn run_inline(self) -> TaskResult {
         // 128 is an arbitrary, smallish constant
         const INLINE_BATCH_SIZE: usize = 128;
 
-        let mut outputs_buf = self.outputs.new_buf_with_capacity(INLINE_BATCH_SIZE);
-        let mut executor = Arc::clone(&self.transform).create_executor();
+        let Self {
+            transform,
+            input_rx,
+            input_type,
+            output,
+            timer_tx,
+            events_received,
+        } = self;
 
-        let mut input_rx = self
-            .input_rx
-            .take()
+        let mut outputs_buf = output.outputs.new_buf_with_capacity(INLINE_BATCH_SIZE);
+        let mut spare_buf = None;
+        let mut executor = transform.create_executor();
+
+        let mut input_rx = input_rx
             .expect("can't run runner twice")
             .into_stream()
-            .filter(move |events| ready(filter_events_type(events, self.input_type)));
+            .filter(move |events| ready(filter_events_type(events, input_type)))
+            .fuse();
 
-        self.timer_tx.try_send_start_wait();
+        // `None` while a send runs on its own task, which hands it back with the buffer it sent.
+        let mut output = Some(output);
+        let mut sending: Option<Offloaded<crate::Result<(RunnerOutput, TransformOutputsBuf)>>> =
+            None;
+        let mut next_events = None;
         let mut control_channels_open = true;
-        loop {
-            tokio::select! {
-                biased;
 
-                open = self.outputs.recv_control_message(), if control_channels_open => {
-                    control_channels_open = open;
+        timer_tx.try_send_start_wait();
+        loop {
+            let events = if let Some(events) = next_events.take() {
+                events
+            } else {
+                tokio::select! {
+                    biased;
+
+                    open = output
+                        .as_mut()
+                        .expect("no send in flight while waiting for input")
+                        .outputs
+                        .recv_control_message(), if control_channels_open => {
+                        control_channels_open = open;
+                        continue;
+                    }
+                    events = input_rx.next() => {
+                        let Some(events) = events else {
+                            break;
+                        };
+                        timer_tx.try_send_stop_wait();
+                        events
+                    }
                 }
-                events = input_rx.next() => {
-                    let Some(events) = events else {
-                        break;
-                    };
-                    self.on_events_received(&events);
-                    executor.transform_all(events, &mut outputs_buf);
-                    self.send_outputs(&mut outputs_buf)
-                        .await
-                        .map_err(TaskError::wrapped)?;
-                }
+            };
+            events_received.emit(CountByteSize(
+                events.len(),
+                events.estimated_json_encoded_size_of(),
+            ));
+            executor.transform_all(events, &mut outputs_buf);
+
+            if let Some(send) = sending.take() {
+                let (sent_output, sent_buf) = timer_tx
+                    .wait_on(send)
+                    .await
+                    .map_err(TaskError::from)?
+                    .map_err(TaskError::wrapped)?;
+                output = Some(sent_output);
+                spare_buf = Some(sent_buf);
+            }
+            let mut current = output.take().expect("previous send completed");
+
+            next_events = input_rx.next().now_or_never().flatten();
+            if next_events.is_some() && !outputs_buf.is_empty() {
+                let mut buf = spare_buf
+                    .take()
+                    .unwrap_or_else(|| current.outputs.new_buf_with_capacity(INLINE_BATCH_SIZE));
+                std::mem::swap(&mut buf, &mut outputs_buf);
+                sending = Some(
+                    Offloaded::spawn(async move {
+                        current.send(&mut buf).await.map(|()| (current, buf))
+                    })
+                    .await,
+                );
+            } else {
+                timer_tx.try_send_start_wait();
+                current
+                    .send(&mut outputs_buf)
+                    .await
+                    .map_err(TaskError::wrapped)?;
+                output = Some(current);
             }
         }
 
@@ -1406,7 +1570,7 @@ impl Runner {
                 }
 
                 // Disabled once input ends, so that the `else` branch can end the loop.
-                open = self.outputs.recv_control_message(), if control_channels_open && !shutting_down => {
+                open = self.output.outputs.recv_control_message(), if control_channels_open && !shutting_down => {
                     control_channels_open = open;
                 }
 
@@ -1419,7 +1583,7 @@ impl Runner {
                         }
 
                         let transform_template = Arc::clone(&self.transform);
-                        let mut outputs_buf = self.outputs.new_buf_with_capacity(len);
+                        let mut outputs_buf = self.output.outputs.new_buf_with_capacity(len);
                         let task = spawn_timed(async move {
                             transform_template.transform_batch(input_arrays, &mut outputs_buf);
                             outputs_buf
