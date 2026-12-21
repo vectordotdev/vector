@@ -329,7 +329,8 @@ impl DatadogMetricsConfig {
             endpoint_configuration,
             self.default_namespace.clone(),
             self.series_api_version,
-        );
+        )
+        .with_normalized_series_tags(self.aggregate_counts);
 
         let protocol = HttpEndpoint::parse(&Self::metrics_base_endpoint(
             dd_common.endpoint.as_deref(),

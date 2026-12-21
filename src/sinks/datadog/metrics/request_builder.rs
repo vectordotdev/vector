@@ -127,6 +127,14 @@ pub(super) struct DatadogMetricsRequestBuilder {
 }
 
 impl DatadogMetricsRequestBuilder {
+    pub(super) fn with_normalized_series_tags(mut self, enabled: bool) -> Self {
+        match &mut self.series_encoder {
+            EncoderKind::V2(encoder) => encoder.set_normalize_series_tags(enabled),
+            EncoderKind::V3(encoder) => encoder.set_normalize_series_tags(enabled),
+        }
+        self
+    }
+
     pub(super) fn new(
         endpoint_configuration: DatadogMetricsEndpointConfiguration,
         default_namespace: Option<String>,

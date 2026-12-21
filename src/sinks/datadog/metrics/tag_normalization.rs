@@ -5,6 +5,17 @@ use regex::Regex;
 static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{L}$").unwrap());
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Nd}$").unwrap());
 
+pub(super) fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut tags: Vec<_> = tags
+        .into_iter()
+        .map(|tag| normalize_tag(&tag))
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    tags
+}
+
 fn matches_category(value: char, category: &Regex) -> bool {
     let mut encoded = [0; 4];
     category.is_match(value.encode_utf8(&mut encoded))

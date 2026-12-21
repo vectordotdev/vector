@@ -39,6 +39,7 @@ use crate::sinks::util::{
 /// [`finish`]: DatadogMetricsV3Encoder::finish
 pub(super) struct DatadogMetricsV3Encoder {
     default_namespace: Option<Arc<str>>,
+    normalize_series_tags: bool,
     uncompressed_limit: usize,
     compressed_limit: usize,
     log_schema: &'static LogSchema,
@@ -49,10 +50,15 @@ pub(super) struct DatadogMetricsV3Encoder {
 }
 
 impl DatadogMetricsV3Encoder {
+    pub(super) const fn set_normalize_series_tags(&mut self, enabled: bool) {
+        self.normalize_series_tags = enabled;
+    }
+
     pub(super) fn new(endpoint: DatadogMetricsEndpoint, default_namespace: Option<String>) -> Self {
         let limits = endpoint.payload_limits();
         Self {
             default_namespace: default_namespace.map(Arc::from),
+            normalize_series_tags: false,
             uncompressed_limit: limits.uncompressed,
             compressed_limit: limits.compressed,
             log_schema: log_schema(),
@@ -99,6 +105,7 @@ impl DatadogMetricsV3Encoder {
             &self.default_namespace,
             self.log_schema,
             self.origin_product_value,
+            self.normalize_series_tags,
         )
         .map_err(|error| (error, metric.take_finalizers()))?;
         self.pending.push(metric);
@@ -205,6 +212,7 @@ fn encode_metric_to_v3(
     default_namespace: &Option<Arc<str>>,
     log_schema: &LogSchema,
     origin_product_value: u32,
+    normalize_series_tags: bool,
 ) -> Result<(), EncoderError> {
     // Mirrors V2's `series_to_proto_message`: a Counter with an interval is sent as a
     // per-second-scaled Rate, not a raw Count.
@@ -253,6 +261,11 @@ fn encode_metric_to_v3(
         resources,
         source_type_name,
     } = split_series_tags(metric, log_schema);
+    let tags = if normalize_series_tags {
+        super::tag_normalization::normalize_tags(tags)
+    } else {
+        tags
+    };
 
     let resources: Vec<(&str, &str)> = resources
         .iter()
@@ -647,6 +660,7 @@ mod tests {
             &None,
             log_schema(),
             *ORIGIN_PRODUCT_VALUE,
+            false,
         )
         .unwrap();
         let encoded = writer.finalize().unwrap();
@@ -684,6 +698,7 @@ mod tests {
             &None,
             log_schema(),
             *ORIGIN_PRODUCT_VALUE,
+            false,
         )
         .unwrap();
         let encoded = writer.finalize().unwrap();

@@ -23,7 +23,7 @@ use super::encoder::{
     ORIGIN_PRODUCT_VALUE, SeriesTags, generate_origin_metadata, get_namespaced_name,
     split_series_tags,
 };
-use super::tag_normalization::normalize_tag;
+use super::tag_normalization::normalize_tags;
 use crate::{
     common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX,
     internal_events::DatadogMetricsEncodingError,
@@ -90,15 +90,8 @@ impl CountBucket {
             mut resources,
             ..
         } = split_series_tags(&metric, log_schema());
-        // Compare the intake's standard tag form without changing reserved-tag roles or the
-        // representative's wire values. The direct sink does not enable arbitrary tag values.
-        let mut tags: Vec<_> = tags
-            .iter()
-            .map(|tag| normalize_tag(tag))
-            .filter(|tag| !tag.is_empty())
-            .collect();
-        tags.sort_unstable();
-        tags.dedup();
+        // The COUNT encoder uses this same standard tag form after extracting reserved roles.
+        let tags = normalize_tags(tags);
         // Forwarding decoders select the last host/device resource. Canonicalize earlier values
         // without changing that selection or discarding resources.
         resources.sort_by(|left, right| {
@@ -391,6 +384,42 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn oversized_raw_tag_alias_does_not_poison_a_valid_count() {
+        let oversized = metric_tags!("env" => "x".repeat(5_242_881));
+        let valid = metric_tags!("env" => "x".repeat(196));
+        for reverse in [false, true] {
+            let tags = if reverse {
+                [&valid, &oversized]
+            } else {
+                [&oversized, &valid]
+            };
+            let (notifier, receiver) = BatchNotifier::new_with_receiver();
+            let input = tags
+                .into_iter()
+                .zip([3.0, 5.0])
+                .map(|(tags, value)| {
+                    count(value)
+                        .with_tags(Some(tags.clone()))
+                        .with_batch_notifier(&notifier)
+                })
+                .collect::<Vec<_>>();
+            drop(notifier);
+            let settings = BatcherSettings {
+                size_limit: 16 * 1_024 * 1_024,
+                ..limits()
+            };
+            let output: Vec<_> = aggregate_counts_at(stream::iter(input), settings, start())
+                .collect()
+                .await;
+            assert_eq!(output.len(), 1);
+            assert_wire_count_metadata(&output[0], false, "", [0; 3]);
+            output[0].metadata().update_status(EventStatus::Delivered);
+            drop(output);
+            assert_eq!(receiver.await, BatchStatus::Delivered);
+        }
+    }
+
     #[test]
     fn encoded_name_aliases_share_a_count_bucket() {
         let mut bucket = CountBucket::default();
@@ -509,6 +538,7 @@ mod tests {
     fn encoded_v2_series(metric: &Metric) -> ddmetric_proto::metric_payload::MetricSeries {
         let mut encoder =
             DatadogMetricsEncoder::new(DatadogMetricsEndpoint::Series(SeriesApiVersion::V2), None);
+        encoder.set_normalize_series_tags(true);
         assert!(encoder.try_encode(metric.clone()).unwrap().is_none());
         let (result, processed) = encoder.finish().unwrap();
         assert_eq!(processed.len(), 1);
@@ -564,6 +594,7 @@ mod tests {
             DatadogMetricsEndpoint::Series(SeriesApiVersion::V3),
             None,
         );
+        encoder.set_normalize_series_tags(true);
         assert!(encoder.try_encode(metric.clone()).unwrap().is_none());
         let (result, processed) = encoder.finish().unwrap();
         assert_eq!(processed.len(), 1);
