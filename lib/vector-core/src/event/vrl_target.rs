@@ -278,10 +278,10 @@ impl VrlTarget {
             VrlTarget::Metric {
                 mut metric,
                 value,
-                tag_mode,
                 edits,
+                ..
             } => {
-                edits.apply(&mut metric, &value, tag_mode)?;
+                edits.apply(&mut metric, &value)?;
                 TargetEvents::One(Event::Metric(metric))
             }
             VrlTarget::LegacyMetric { metric, .. } => TargetEvents::One(Event::Metric(metric)),
@@ -372,7 +372,7 @@ impl Target for VrlTarget {
                     edits,
                 } => {
                     if path.is_root() {
-                        edits.record_root();
+                        edits.record_root(Some(&value), metric, *tag_mode, object);
                     } else {
                         edits.record(path, EditKind::Assign, metric, *tag_mode, object);
                     }
@@ -432,7 +432,7 @@ impl Target for VrlTarget {
                         for field in METRIC_FIELDS.into_iter().chain(METRIC_VALUE_FIELDS) {
                             edits.fill(field, metric, *tag_mode, object);
                         }
-                        edits.record_root();
+                        edits.record_root(None, metric, *tag_mode, object);
                     } else {
                         edits.record(path, EditKind::Assign, metric, *tag_mode, object);
                     }
@@ -464,7 +464,7 @@ impl Target for VrlTarget {
                 } => {
                     let path = &target_path.path;
                     if path.is_root() {
-                        edits.record_root();
+                        edits.record_root(None, metric, *tag_mode, object);
                     } else {
                         edits.record(path, EditKind::Delete, metric, *tag_mode, object);
                     }

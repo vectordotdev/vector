@@ -206,13 +206,14 @@ components: transforms: "remap": {
 
 				* `.tags.env = "prod"` sets one tag and keeps the others, and `del(.tags.env)` removes it.
 				* `.tags = {"env": "prod"}` replaces all tags.
-				* `. = merge(., {"name": "x"})` keeps the tags. Assigning `.` changes the tags only if they end up different
-				  from the ones that the program read.
+				* `. = merge(., {"name": "x"})` keeps the tags. Assigning `.` replaces the tags only if the new tags differ
+				  from the ones that the program sees just before.
 				* A tag value is a string, `null` for a bare tag, or an array for a tag with several values. You can write any of
 				  these whatever `metric_tag_values` is set to.
 
 				With `metric_tag_values: single`, the program doesn't see bare tags or every value of a multi-value tag, so
-				`.tags = .tags` loses them. Use `auto` or `full` to keep them.
+				`.tags = .tags` loses them. So does assigning `.` an object with other tags, such as a copy of `.` saved before
+				a tag edit. Use `auto` or `full` to keep them.
 
 				If the object isn't a valid metric, the program fails with an error that names the field, such as
 				`invalid metric at .gauge.value: expected a number or "NaN", got "abc"`, and the metric is left unchanged.
@@ -225,13 +226,14 @@ components: transforms: "remap": {
 				`counter`, `gauge` | `{"value": number}`
 				`set` | `{"values": [string]}`
 				`distribution` | `{"samples": [{"value": number, "rate": integer}], "statistic": "histogram" or "summary"}`. Each rate is at least 1, and the rates add up to at most `4294967295`.
-				`aggregated_histogram` | `{"buckets": [{"upper_limit": number, "count": count}], "count": count, "sum": number}`. `sum` is optional, and reads as `null` when it isn't set. Upper limits must increase. `count` must be at least the sum of the bucket counts, or equal to it if the last upper limit is `Infinity`. If `count` is 0, `sum` must be 0.
+				`aggregated_histogram` | `{"buckets": [{"upper_limit": number, "count": count}], "count": count, "sum": number}`. `sum` is optional, and reads as `null` when it isn't set. Upper limits must increase. `count` must be at least the sum of the bucket counts, or equal to it if a bucket's upper limit is `Infinity`. If `count` is 0, `sum` must be 0.
 				`aggregated_summary` | `{"quantiles": [{"quantile": number, "value": number}], "count": count, "sum": number}`. Each quantile is from 0 to 1 and appears only once. If `count` is 0, `sum` must be 0.
 				`sketch` | Read-only summary statistics: `count`, `min`, `max`, `sum`, and `avg`.
 
 				A number is an integer, a float, or `"NaN"`. A count is a non-negative integer, or a string with its decimal value,
-				which is how counts above `9223372036854775807` read. A value that the program doesn't change passes through as
-				it is, even if it breaks these rules.
+				which is how counts above `9223372036854775807` read. A rule is checked only if the program changes a field that
+				it depends on, so `del(.aggregated_histogram.sum)` doesn't check the buckets. A field changes if it doesn't read
+				as it did, so writing `5` over `5.0` is a change.
 
 				You can change any value except a sketch, for example, `.gauge.value = 100`. The value reads as `100` until the
 				program ends, and the metric stores `100.0`.
