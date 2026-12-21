@@ -3,9 +3,12 @@ use std::{sync::Arc, time::Instant};
 use async_recursion::async_recursion;
 use tokio::sync::Mutex;
 use tracing::Span;
-use vector_common::internal_event::{InternalEventHandle, Registered, register};
+use vector_common::{
+    finalization::EventStatus,
+    internal_event::{InternalEventHandle, Registered, register},
+};
 
-use super::limited_queue::LimitedSender;
+use super::limited_queue::{LimitedSender, TrySendError};
 use crate::{
     BufferInstrumentation, Bufferable, WhenFull,
     buffer_usage_data::BufferUsageHandle,
@@ -61,7 +64,10 @@ where
                 .send(item)
                 .await
                 .map(|()| TryWriteOutcome::Written)
-                .map_err(Into::into),
+                .map_err(|mut e| {
+                    e.0.take_finalizers().update_status(EventStatus::Errored);
+                    e.into()
+                }),
             Self::DiskV2(writer) => {
                 let mut writer = writer.lock().await;
                 let Some(item) = filter_disk_item(&writer, item) else {
@@ -77,10 +83,14 @@ where
 
     pub(crate) async fn try_send(&mut self, item: T) -> crate::Result<TryWriteOutcome<T>> {
         match self {
-            Self::InMemory(tx) => tx
-                .try_send(item)
-                .map(|()| TryWriteOutcome::Written)
-                .or_else(|e| Ok(TryWriteOutcome::Full(e.into_inner()))),
+            Self::InMemory(tx) => match tx.try_send(item) {
+                Ok(()) => Ok(TryWriteOutcome::Written),
+                Err(TrySendError::InsufficientCapacity(item)) => Ok(TryWriteOutcome::Full(item)),
+                Err(TrySendError::Disconnected(mut item)) => {
+                    item.take_finalizers().update_status(EventStatus::Errored);
+                    Err(TrySendError::Disconnected(item).into())
+                }
+            },
             Self::DiskV2(writer) => {
                 let mut writer = writer.lock().await;
 
