@@ -1,11 +1,15 @@
 name: "Datadog Short-Lived Token"
-description: "Federate a short-lived Datadog token via dd-sts-action and export DD_API_KEY (and DD_APP_KEY when available) to the job environment."
+description: "Federate a short-lived Datadog API key via Datadog Workload Identity Federation (or dd-sts when a policy is set) and export DD_API_KEY (and DD_APP_KEY when available) to the job environment."
 
 inputs:
+  org-uuid:
+    required: false
+    default: ""
+    description: "Datadog org UUID for the Workload Identity Federation intake mapping. Used when `policy` is empty."
   policy:
     required: false
-    default: public-vectordotdev-vector
-    description: "dd-sts policy to federate against."
+    default: ""
+    description: "dd-sts policy to federate against. Set it only when an app key is needed; otherwise Workload Identity Federation is used."
   fail-on-error:
     required: false
     default: "false"
@@ -27,12 +31,21 @@ runs:
           echo "available=false" >> "$GITHUB_OUTPUT"
         fi
 
-    # Best effort by default so a dd-sts outage doesn't block jobs that only use
-    # Datadog for reporting. With `fail-on-error`, the job fails here, next to
-    # the dd-sts error output.
+    # Best effort by default so a federation outage doesn't block jobs that only
+    # use Datadog for reporting. With `fail-on-error`, the job fails here, next to
+    # the federation error output.
+    - name: Federate Datadog API key
+      id: wif
+      if: ${{ steps.oidc.outputs.available == 'true' && inputs.policy == '' }}
+      continue-on-error: ${{ inputs.fail-on-error != 'true' }}
+      uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
+      with:
+        org_uuid: ${{ inputs.org-uuid }}
+
+    # dd-sts stays for callers that need an app key, which WIF intake doesn't issue.
     - name: Federate Datadog token
       id: dd-sts
-      if: ${{ steps.oidc.outputs.available == 'true' }}
+      if: ${{ steps.oidc.outputs.available == 'true' && inputs.policy != '' }}
       continue-on-error: ${{ inputs.fail-on-error != 'true' }}
       uses: DataDog/dd-sts-action@2e8187910199bd93129520183c093e19aa585c75
       with:
@@ -41,14 +54,14 @@ runs:
     - name: Export Datadog credentials to environment
       shell: bash
       env:
-        DD_STS_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+        DD_STS_API_KEY: ${{ steps.wif.outputs.api_key || steps.dd-sts.outputs.api_key }}
         DD_STS_APP_KEY: ${{ steps.dd-sts.outputs.app_key }}
-        DD_STS_OUTCOME: ${{ steps.dd-sts.outcome }}
+        DD_STS_OUTCOME: ${{ inputs.policy == '' && steps.wif.outcome || steps.dd-sts.outcome }}
         FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
         POLICY: ${{ inputs.policy }}
       run: |
         if [ "${DD_STS_OUTCOME}" = "failure" ]; then
-          echo "::warning title=Datadog token federation failed::dd-sts could not federate a token for policy '${POLICY}'; continuing without Datadog credentials. See the 'Federate Datadog token' step for details."
+          echo "::warning title=Datadog token federation failed::Could not federate a token (dd-sts policy: '${POLICY:-none, WIF intake}'); continuing without Datadog credentials. See the federation step for details."
         fi
         if [ -n "${DD_STS_API_KEY}" ]; then
           validated=false
