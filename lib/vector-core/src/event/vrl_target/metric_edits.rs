@@ -744,9 +744,25 @@ fn metric_type_from_vrl(value: &Value) -> Result<&'static str, MetricEditError> 
 }
 
 /// Parses a value field. `original` is the metric's value when `value` comes from the field of the
-/// metric's type. Then each subfield that's the same as the program read it keeps its original
-/// data, such as the exact bits of a NaN, and only the changed subfields are parsed and checked.
+/// metric's type.
 fn metric_value_from_vrl(
+    field: &str,
+    value: &Value,
+    original: Option<&MetricValue>,
+) -> Result<MetricValue, MetricEditError> {
+    let new = parse_metric_value(field, value, original)?;
+    // A value that breaks the rules can only pass through unchanged.
+    if let Err(error) = check_consistency(&new)
+        && original != Some(&new)
+    {
+        return Err(error);
+    }
+    Ok(new)
+}
+
+/// Each subfield that's the same as the program read it keeps its original data, such as the exact
+/// bits of a NaN, and only the changed subfields are parsed.
+fn parse_metric_value(
     field: &str,
     value: &Value,
     original: Option<&MetricValue>,
@@ -782,7 +798,9 @@ fn metric_value_from_vrl(
             };
             let subfields = subfields(&["samples", "statistic"])?;
             Ok(MetricValue::Distribution {
-                samples: subfields.required("samples", samples, samples_from_vrl)?,
+                samples: subfields.required("samples", samples, |samples| {
+                    array_from_vrl(samples, sample_from_vrl_value)
+                })?,
                 statistic: subfields.required("statistic", statistic, statistic_from_vrl)?,
             })
         }
@@ -796,14 +814,11 @@ fn metric_value_from_vrl(
                 _ => (None, None, None),
             };
             let subfields = subfields(&["buckets", "count", "sum"])?;
-            let buckets = subfields.required("buckets", buckets, buckets_from_vrl)?;
-            let count = subfields.required("count", count, count_from_vrl)?;
-            if !(subfields.unchanged("buckets") && subfields.unchanged("count")) {
-                check_histogram_count(&buckets, count)?;
-            }
             Ok(MetricValue::AggregatedHistogram {
-                buckets,
-                count,
+                buckets: subfields.required("buckets", buckets, |buckets| {
+                    array_from_vrl(buckets, bucket_from_vrl)
+                })?,
+                count: subfields.required("count", count, count_from_vrl)?,
                 sum: subfields.optional("sum", sum, number_from_vrl)?,
             })
         }
@@ -932,27 +947,19 @@ fn count_from_vrl(value: &Value) -> Result<u64, MetricEditError> {
 ///
 /// The rate must be an integer of at least 1. A rate of 0 would be skipped by statistics but
 /// written as `@inf` by the StatsD encoder.
+const SAMPLE_RATE: &str = "an integer from 1 to 4294967295";
+
 fn sample_from_vrl_value(value: &Value) -> Result<Sample, MetricEditError> {
-    const EXPECTED_RATE: &str = "an integer from 1 to 4294967295";
     let sample = object_from_vrl(value, &["value", "rate"])?;
     Ok(Sample {
         value: required(sample, "value", number_from_vrl)?,
         rate: required(sample, "rate", |rate| match rate {
-            Value::Integer(integer) => u32::try_from(*integer)
-                .ok()
-                .filter(|rate| *rate > 0)
-                .ok_or_else(|| wrong_value(EXPECTED_RATE, rate)),
-            rate => Err(wrong_type(EXPECTED_RATE, rate)),
+            Value::Integer(integer) => {
+                u32::try_from(*integer).map_err(|_| wrong_value(SAMPLE_RATE, rate))
+            }
+            rate => Err(wrong_type(SAMPLE_RATE, rate)),
         })?,
     })
-}
-
-fn samples_from_vrl(value: &Value) -> Result<Vec<Sample>, MetricEditError> {
-    let samples = array_from_vrl(value, sample_from_vrl_value)?;
-    total_sample_rate(&samples).ok_or_else(|| {
-        MetricEditError::new("the sample rates must add up to at most 4294967295")
-    })?;
-    Ok(samples)
 }
 
 fn statistic_from_vrl(value: &Value) -> Result<StatisticKind, MetricEditError> {
@@ -963,53 +970,6 @@ fn statistic_from_vrl(value: &Value) -> Result<StatisticKind, MetricEditError> {
         Some(_) => Err(wrong_value(EXPECTED, value)),
         None => Err(wrong_type(EXPECTED, value)),
     }
-}
-
-/// Parses the buckets of a histogram. Prometheus adds up the buckets in order, so their upper limits
-/// must increase.
-fn buckets_from_vrl(value: &Value) -> Result<Vec<Bucket>, MetricEditError> {
-    let buckets = array_from_vrl(value, bucket_from_vrl)?;
-    let mut previous = None;
-    for (bucket, index) in buckets.iter().zip(0..) {
-        let upper_limit = bucket.upper_limit;
-        if upper_limit.is_nan() || previous.is_some_and(|previous| previous >= upper_limit) {
-            let expected = previous.map_or_else(
-                || "a number".to_owned(),
-                |previous| format!("a number above {previous}"),
-            );
-            return Err(
-                MetricEditError::new(format!("expected {expected}, got {upper_limit}"))
-                    .in_field("upper_limit")
-                    .in_index(index),
-            );
-        }
-        previous = Some(upper_limit);
-    }
-    Ok(buckets)
-}
-
-/// Checks the count of a histogram against its buckets, like the OTLP encoder. With a `+Inf` bucket,
-/// the buckets hold every observation. Otherwise, the count also holds the observations above the
-/// last bucket.
-fn check_histogram_count(buckets: &[Bucket], count: u64) -> Result<(), MetricEditError> {
-    let total = buckets
-        .iter()
-        .try_fold(0_u64, |total, bucket| total.checked_add(bucket.count))
-        .ok_or_else(|| {
-            MetricEditError::new("the bucket counts must add up to at most 18446744073709551615")
-                .in_field("buckets")
-        })?;
-    let has_inf_bucket = buckets
-        .last()
-        .is_some_and(|bucket| bucket.upper_limit == f64::INFINITY);
-    let error = if has_inf_bucket && count != total {
-        format!("expected {total}, the sum of the bucket counts, got {count}")
-    } else if count < total {
-        format!("expected at least {total}, the sum of the bucket counts, got {count}")
-    } else {
-        return Ok(());
-    };
-    Err(MetricEditError::new(error).in_field("count"))
 }
 
 fn bucket_from_vrl(value: &Value) -> Result<Bucket, MetricEditError> {
@@ -1023,13 +983,118 @@ fn bucket_from_vrl(value: &Value) -> Result<Bucket, MetricEditError> {
 fn quantile_from_vrl(value: &Value) -> Result<Quantile, MetricEditError> {
     let quantile = object_from_vrl(value, &["quantile", "value"])?;
     Ok(Quantile {
-        quantile: required(quantile, "quantile", |value| {
-            Some(number_from_vrl(value)?)
-                .filter(|quantile| (0.0..=1.0).contains(quantile))
-                .ok_or_else(|| wrong_value("a number from 0 to 1", value))
-        })?,
+        quantile: required(quantile, "quantile", number_from_vrl)?,
         value: required(quantile, "value", number_from_vrl)?,
     })
+}
+
+/// Checks that a value is consistent with itself. Limits of one sink, such as OTLP rejecting a NaN
+/// sum, stay in its encoder.
+fn check_consistency(value: &MetricValue) -> Result<(), MetricEditError> {
+    match value {
+        MetricValue::Distribution { samples, .. } => {
+            check_samples(samples).map_err(|error| error.in_field("samples"))
+        }
+        MetricValue::AggregatedHistogram {
+            buckets,
+            count,
+            sum,
+        } => {
+            check_histogram(buckets, *count)?;
+            check_sum(*count, sum.unwrap_or(0.0))
+        }
+        MetricValue::AggregatedSummary {
+            quantiles,
+            count,
+            sum,
+        } => {
+            check_quantiles(quantiles).map_err(|error| error.in_field("quantiles"))?;
+            check_sum(*count, *sum)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_samples(samples: &[Sample]) -> Result<(), MetricEditError> {
+    if let Some((_, index)) = samples.iter().zip(0..).find(|(sample, _)| sample.rate == 0) {
+        return Err(
+            MetricEditError::new(format!("expected {SAMPLE_RATE}, got 0"))
+                .in_field("rate")
+                .in_index(index),
+        );
+    }
+    total_sample_rate(samples)
+        .map(drop)
+        .ok_or_else(|| MetricEditError::new("the sample rates must add up to at most 4294967295"))
+}
+
+fn check_histogram(buckets: &[Bucket], count: u64) -> Result<(), MetricEditError> {
+    // Prometheus adds up the buckets in order.
+    let mut previous = None;
+    for (bucket, index) in buckets.iter().zip(0..) {
+        let upper_limit = bucket.upper_limit;
+        if upper_limit.is_nan() || previous.is_some_and(|previous| previous >= upper_limit) {
+            let expected = previous.map_or_else(
+                || "a number".to_owned(),
+                |previous| format!("a number above {previous}"),
+            );
+            return Err(
+                MetricEditError::new(format!("expected {expected}, got {upper_limit}"))
+                    .in_field("upper_limit")
+                    .in_index(index)
+                    .in_field("buckets"),
+            );
+        }
+        previous = Some(upper_limit);
+    }
+    let total = buckets
+        .iter()
+        .try_fold(0_u64, |total, bucket| total.checked_add(bucket.count))
+        .ok_or_else(|| {
+            MetricEditError::new("the bucket counts must add up to at most 18446744073709551615")
+                .in_field("buckets")
+        })?;
+    // Without a `+Inf` bucket, the count also holds the observations above the last bucket.
+    let error = if previous == Some(f64::INFINITY) && count != total {
+        format!("expected {total}, the sum of the bucket counts, got {count}")
+    } else if count < total {
+        format!("expected at least {total}, the sum of the bucket counts, got {count}")
+    } else {
+        return Ok(());
+    };
+    Err(MetricEditError::new(error).in_field("count"))
+}
+
+/// Without observations, the sum is 0. A NaN sum is left to the sinks.
+fn check_sum(count: u64, sum: f64) -> Result<(), MetricEditError> {
+    if count == 0 && sum != 0.0 && !sum.is_nan() {
+        return Err(
+            MetricEditError::new(format!("expected 0 when the count is 0, got {sum}"))
+                .in_field("sum"),
+        );
+    }
+    Ok(())
+}
+
+fn check_quantiles(quantiles: &[Quantile]) -> Result<(), MetricEditError> {
+    let mut seen = Vec::with_capacity(quantiles.len());
+    for (quantile, index) in quantiles.iter().zip(0..) {
+        let quantile = quantile.quantile;
+        let expected = if !(0.0..=1.0).contains(&quantile) {
+            "a number from 0 to 1"
+        } else if seen.contains(&quantile) {
+            "a number other than the previous quantiles"
+        } else {
+            seen.push(quantile);
+            continue;
+        };
+        return Err(
+            MetricEditError::new(format!("expected {expected}, got {quantile}"))
+                .in_field("quantile")
+                .in_index(index),
+        );
+    }
+    Ok(())
 }
 
 /// Compares two values like `==`, except that floats are compared bit for bit, so that `-0.0`
@@ -1349,13 +1414,11 @@ mod tests {
             statistic: StatisticKind::Histogram,
         });
         // A summary from a source that doesn't check its quantiles.
-        let summary = |count| {
-            gauge().with_value(MetricValue::AggregatedSummary {
-                quantiles: crate::quantiles![0.5 => 2.0, 1.5 => 3.0],
-                count,
-                sum: 9.0,
-            })
-        };
+        let summary = gauge().with_value(MetricValue::AggregatedSummary {
+            quantiles: crate::quantiles![0.5 => 2.0, 1.5 => 3.0],
+            count: 4,
+            sum: 9.0,
+        });
         assert_edits(vec![
             // A program can read part of a value and change another part.
             (
@@ -1380,17 +1443,19 @@ mod tests {
                 ".distribution.samples[0].rate = 4294967293",
                 Err(".distribution.samples: the sample rates must add up to at most 4294967295"),
             ),
-            // Values that didn't change aren't checked again, but each element of a changed array is.
+            // A changed value is checked as a whole.
             (
-                summary(4),
+                summary.clone(),
                 ".aggregated_summary.count = 100",
-                Ok(summary(100)),
-            ),
-            (
-                summary(4),
-                ".aggregated_summary.quantiles[0].value = 1",
                 Err(
                     ".aggregated_summary.quantiles[1].quantile: expected a number from 0 to 1, got 1.5",
+                ),
+            ),
+            (
+                summary,
+                ".aggregated_summary.quantiles[1].quantile = 0.5",
+                Err(
+                    ".aggregated_summary.quantiles[1].quantile: expected a number other than the previous quantiles, got 0.5",
                 ),
             ),
         ]);
@@ -1577,15 +1642,27 @@ mod tests {
                 ),
             ),
             (
-                finite,
+                finite.clone(),
                 r#".aggregated_histogram.buckets[0].upper_limit = "NaN""#,
                 Err(".aggregated_histogram.buckets[0].upper_limit: expected a number, got NaN"),
+            ),
+            (
+                finite,
+                ".aggregated_histogram.buckets = []; .aggregated_histogram.count = 0",
+                Err(".aggregated_histogram.sum: expected 0 when the count is 0, got 5"),
             ),
             (short_count.clone(), ". = .", Ok(short_count.clone())),
             (
                 short_count.clone(),
                 ".aggregated_histogram.sum = 5",
-                Ok(short_count),
+                Ok(short_count.clone()),
+            ),
+            (
+                short_count,
+                ".aggregated_histogram.sum = 6",
+                Err(
+                    ".aggregated_histogram.count: expected at least 3, the sum of the bucket counts, got 1",
+                ),
             ),
         ]);
     }
@@ -1687,6 +1764,7 @@ mod tests {
             None,
         );
         // `Arbitrary` makes values that new values can't have.
+        let breaks_sum = |count, sum: f64| count == 0 && sum != 0.0 && !sum.is_nan();
         let breaks_rules = match &value {
             MetricValue::Distribution { samples, .. } => {
                 samples.iter().any(|sample| sample.rate == 0)
@@ -1695,7 +1773,11 @@ mod tests {
                         .try_fold(0_u32, |total, sample| total.checked_add(sample.rate))
                         .is_none()
             }
-            MetricValue::AggregatedHistogram { buckets, count, .. } => {
+            MetricValue::AggregatedHistogram {
+                buckets,
+                count,
+                sum,
+            } => {
                 let total = buckets
                     .iter()
                     .try_fold(0_u64, |total, bucket| total.checked_add(bucket.count));
@@ -1713,10 +1795,20 @@ mod tests {
                             *count < total
                         }
                     })
+                    || breaks_sum(*count, sum.unwrap_or(0.0))
             }
-            MetricValue::AggregatedSummary { quantiles, .. } => quantiles
-                .iter()
-                .any(|quantile| !(0.0..=1.0).contains(&quantile.quantile)),
+            MetricValue::AggregatedSummary {
+                quantiles,
+                count,
+                sum,
+            } => {
+                quantiles.iter().enumerate().any(|(index, quantile)| {
+                    !(0.0..=1.0).contains(&quantile.quantile)
+                        || quantiles[..index]
+                            .iter()
+                            .any(|previous| previous.quantile == quantile.quantile)
+                }) || breaks_sum(*count, *sum)
+            }
             _ => false,
         };
         TestResult::from_bool(match parsed {

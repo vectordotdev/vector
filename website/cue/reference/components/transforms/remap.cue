@@ -224,11 +224,12 @@ components: transforms: "remap": {
 				`counter`, `gauge` | `{"value": number}`
 				`set` | `{"values": [string]}`
 				`distribution` | `{"samples": [{"value": number, "rate": integer}], "statistic": "histogram" or "summary"}`. Each rate is at least 1, and the rates add up to at most `4294967295`.
-				`aggregated_histogram` | `{"buckets": [{"upper_limit": number, "count": count}], "count": count, "sum": number}`. `sum` is optional, and reads as `null` when it isn't set. Upper limits must increase. `count` must be at least the sum of the bucket counts, or equal to it if the last upper limit is `Infinity`.
-				`aggregated_summary` | `{"quantiles": [{"quantile": number, "value": number}], "count": count, "sum": number}`. Each quantile is from 0 to 1.
+				`aggregated_histogram` | `{"buckets": [{"upper_limit": number, "count": count}], "count": count, "sum": number}`. `sum` is optional, and reads as `null` when it isn't set. Upper limits must increase. `count` must be at least the sum of the bucket counts, or equal to it if the last upper limit is `Infinity`. If `count` is 0, `sum` must be 0.
+				`aggregated_summary` | `{"quantiles": [{"quantile": number, "value": number}], "count": count, "sum": number}`. Each quantile is from 0 to 1 and appears only once. If `count` is 0, `sum` must be 0.
 				`sketch` | Read-only summary statistics: `count`, `min`, `max`, `sum`, and `avg`.
 
-				A number is an integer, a float, or `"NaN"`. A count is a non-negative integer.
+				A number is an integer, a float, or `"NaN"`. A count is a non-negative integer. A value that the program doesn't
+				change passes through as it is, even if it breaks these rules.
 
 				You can change any value except a sketch, for example, `.gauge.value = 100`. Counter, gauge, and sample values
 				are stored as floats, so integers above `9007199254740992` (2^53) might be rounded.
