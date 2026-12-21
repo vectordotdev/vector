@@ -328,7 +328,8 @@ impl WebSocketSource {
                         .await?;
                     Ok((tempf, temp_path))
                 })
-                .and_then(async |(tempf, temp_path)| {
+                .and_then(async |(mut tempf, temp_path)| {
+                    tempf.flush().await?;
                     tempf.sync_all().await?;
                     Ok((tempf, temp_path))
                 })
