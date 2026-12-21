@@ -12,6 +12,13 @@ generated: components: transforms: reduce: configuration: {
 
 			This option has no effect when `group_by` is empty, because all events then belong to a
 			single group that one task reduces. The maximum value is `128`.
+
+			When `expire_after_ms` and `end_every_period_ms` are at least 100 milliseconds, events
+			reach their task in batches, so an event can arrive up to 5 milliseconds later than with a
+			single task. Near either timeout, this can change which events end up in a group: for
+			example, with `expire_after_ms: 100` and `flush_period_ms: 1`, an event arriving 98
+			milliseconds after the previous one of its group can still start a new group. Below 100
+			milliseconds, events are sent to their task without batching.
 			"""
 		required: false
 		type: uint: default: 1

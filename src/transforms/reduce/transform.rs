@@ -1086,6 +1086,39 @@ mod test {
         .await;
     }
 
+    /// With a timing window under `MIN_BATCHED_WINDOW`, the router sends a partial batch to its
+    /// shard while the input is still open, instead of waiting for `MAX_BATCH_DELAY`.
+    #[tokio::test(start_paused = true)]
+    async fn sharded_short_window_sends_partial_batches() {
+        for window in ["expire_after_ms: 50", "end_every_period_ms: 50"] {
+            let config = serde_yaml::from_str::<ReduceConfig>(&format!(
+                "group_by: [id]\nconcurrency: 2\nmax_events: 1\n{window}"
+            ))
+            .unwrap();
+            let reduce = Reduce::new(
+                &config,
+                &TableRegistry::default(),
+                &MetricsStorage::default(),
+            )
+            .unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            let mut out = Box::new(ShardedReduce::new(reduce, config.concurrency))
+                .transform(ReceiverStream::new(rx).boxed());
+
+            let mut event = LogEvent::default();
+            event.insert(event_path!("id"), 1);
+            tx.send(event.into()).await.unwrap();
+
+            // `max_events: 1` makes the shard emit the event as soon as it gets it. The paused
+            // clock reaches this timeout before `MAX_BATCH_DELAY`, so a batching router misses it.
+            let output = tokio::time::timeout(MAX_BATCH_DELAY / 2, out.next()).await;
+            assert!(
+                output.is_ok(),
+                "{window}: the partial batch waited for its batch delay"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn sharded_flushes_every_group_on_shutdown() {
         let reduce_config = serde_yaml::from_str::<ReduceConfig>(indoc! {"
