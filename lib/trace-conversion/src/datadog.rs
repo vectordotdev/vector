@@ -124,8 +124,12 @@ fn convert_chunk(
     let Some(map) = legacy.value().as_object() else {
         return Vec::new();
     };
-    let (incoming, span_mechanisms) = incoming_spans(map, reporter);
-    let resolved = resolve_trace_ids(incoming, reporter);
+    let IncomingChunkSpans {
+        spans: incoming,
+        mechanisms: span_mechanisms,
+        tagged_by_low,
+    } = incoming_spans(map, reporter);
+    let resolved = resolve_trace_ids(incoming, &tagged_by_low, reporter);
     let groups = partition_first_seen(resolved);
     let mut envelope = ChunkEnvelope::from_event(legacy, map);
     if let Some(chunk) = envelope.datadog.chunk_mut() {
@@ -213,25 +217,39 @@ impl ChunkEnvelope {
     }
 }
 
+struct IncomingChunkSpans {
+    spans: Vec<IncomingSpan>,
+    mechanisms: Vec<u32>,
+    tagged_by_low: HashMap<u64, HashSet<u128>>,
+}
+
 fn incoming_spans(
     map: &ObjectMap,
     reporter: &mut impl TraceConversionReporter,
-) -> (Vec<IncomingSpan>, Vec<u32>) {
+) -> IncomingChunkSpans {
     let mut mechanisms = Vec::new();
+    let mut tagged_by_low: HashMap<u64, HashSet<u128>> = HashMap::new();
     let spans = map
         .get("spans")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|value| IncomingSpan::from_value(value, &mut mechanisms, reporter))
+        .filter_map(|value| {
+            IncomingSpan::from_value(value, &mut mechanisms, &mut tagged_by_low, reporter)
+        })
         .collect();
-    (spans, mechanisms)
+    IncomingChunkSpans {
+        spans,
+        mechanisms,
+        tagged_by_low,
+    }
 }
 
 impl IncomingSpan {
     fn from_value(
         value: &Value,
         mechanisms: &mut Vec<u32>,
+        tagged_by_low: &mut HashMap<u64, HashSet<u128>>,
         reporter: &mut impl TraceConversionReporter,
     ) -> Option<Self> {
         let span = value.as_object()?;
@@ -243,6 +261,10 @@ impl IncomingSpan {
             return None;
         };
         meta.remove(TID_TAG);
+        if let Some(high) = high {
+            let combined = (u128::from(high) << 64) | u128::from(low);
+            tagged_by_low.entry(low).or_default().insert(combined);
+        }
 
         let span_id = SpanId::new(integer_id(span.get("span_id")).unwrap_or(0))
             .map_err(|error| {
@@ -313,27 +335,16 @@ fn high_from_tid(meta: &ObjectMap) -> Result<Option<u64>, ()> {
 
 fn resolve_trace_ids(
     spans: Vec<IncomingSpan>,
+    tagged_by_low: &HashMap<u64, HashSet<u128>>,
     reporter: &mut impl TraceConversionReporter,
 ) -> Vec<(TraceId, IncomingSpan)> {
-    let tagged_by_low = tagged_ids_by_low(&spans);
     spans
         .into_iter()
         .filter_map(|incoming| {
-            let trace_id = assign_trace_id(&incoming, &tagged_by_low, reporter)?;
+            let trace_id = assign_trace_id(&incoming, tagged_by_low, reporter)?;
             Some((trace_id, incoming))
         })
         .collect()
-}
-
-fn tagged_ids_by_low(spans: &[IncomingSpan]) -> HashMap<u64, HashSet<u128>> {
-    let mut tagged: HashMap<u64, HashSet<u128>> = HashMap::new();
-    for span in spans {
-        if let Some(high) = span.high {
-            let combined = (u128::from(high) << 64) | u128::from(span.low);
-            tagged.entry(span.low).or_default().insert(combined);
-        }
-    }
-    tagged
 }
 
 fn assign_trace_id(
@@ -1064,6 +1075,23 @@ mod tests {
     }
 
     #[test]
+    fn untagged_siblings_inherit_tid_from_dropped_zero_span_id() {
+        let dropped = with_tid(datadog_span("api", 42, 0, "dropped"), 0x7b);
+        let sibling = datadog_span("api", 42, 7, "child");
+        let legacy = from_datadog_chunk(vec![dropped, sibling]);
+        let (typed, counts) = converted(&legacy);
+        assert_eq!(counts.rejected_spans, 1);
+        assert_eq!(counts.malformed_fields, 0);
+        assert_eq!(typed.len(), 1);
+        assert_eq!(
+            typed[0].trace_id(),
+            TraceId::from_datadog(42, 0x7b).unwrap()
+        );
+        assert_eq!(typed[0].spans().len(), 1);
+        assert_eq!(typed[0].spans()[0].span_id.get(), 7);
+    }
+
+    #[test]
     fn drops_untagged_when_siblings_reconstruct_to_multiple_ids() {
         let a = with_tid(datadog_span("api", 7, 1, "a"), 1);
         let b = with_tid(datadog_span("api", 7, 2, "b"), 2);
@@ -1073,6 +1101,21 @@ mod tests {
         assert_eq!(typed.len(), 2);
         assert_eq!(typed.iter().map(|e| e.spans().len()).sum::<usize>(), 2);
         assert_eq!(counts.malformed_fields, 1);
+    }
+
+    #[test]
+    fn dropped_zero_span_id_tid_still_marks_untagged_sibling_ambiguous() {
+        let dropped = with_tid(datadog_span("api", 7, 0, "dropped"), 1);
+        let tagged = with_tid(datadog_span("api", 7, 1, "tagged"), 2);
+        let untagged = datadog_span("api", 7, 2, "untagged");
+        let legacy = from_datadog_chunk(vec![dropped, tagged, untagged]);
+        let (typed, counts) = converted(&legacy);
+        assert_eq!(counts.rejected_spans, 1);
+        assert_eq!(counts.malformed_fields, 1);
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0].trace_id(), TraceId::from_datadog(7, 2).unwrap());
+        assert_eq!(typed[0].spans().len(), 1);
+        assert_eq!(typed[0].spans()[0].span_id.get(), 1);
     }
 
     #[test]
