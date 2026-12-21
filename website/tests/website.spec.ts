@@ -16,6 +16,71 @@ test("homepage renders the React globe and diagram and links to VRL", async ({ p
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Vector Remap Language");
 });
 
+test("the homepage is visible in the system theme before Alpine loads", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "dark" });
+
+  let releaseApp!: () => void;
+  const appReady = new Promise<void>((resolve) => {
+    releaseApp = resolve;
+  });
+  await page.route("**/js/app.*.js", async (route) => {
+    await appReady;
+    await route.continue();
+  });
+
+  try {
+    await page.goto("/", { waitUntil: "commit" });
+    await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+    await expect(page.getByRole("heading", { name: "Take control of your observability data" })).toBeVisible();
+    await expect(page.locator("#mobile-menu")).toBeHidden();
+    expect(await page.evaluate(() => document.readyState)).not.toBe("complete");
+  } finally {
+    releaseApp();
+  }
+  await page.waitForLoadState();
+});
+
+test("the homepage globe moves only in view while motion is allowed", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  const globe = page.locator("#globe");
+  const marker = globe.locator("circle.marker").first();
+  const position = () => marker.getAttribute("cx");
+  const remainsStill = () =>
+    marker.evaluate(
+      (element) =>
+        new Promise<boolean>((resolve) => {
+          const observer = new MutationObserver(() => {
+            clearTimeout(timeout);
+            observer.disconnect();
+            resolve(false);
+          });
+          const timeout = setTimeout(() => {
+            observer.disconnect();
+            resolve(true);
+          }, 150);
+          observer.observe(element, { attributes: true, attributeFilter: ["cx"] });
+        })
+    );
+
+  await expect(globe).toHaveAttribute("data-dd-excluded-activity-mutations", "");
+  await globe.scrollIntoViewIfNeeded();
+  expect(await remainsStill()).toBe(true);
+  const stillPosition = await position();
+
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await expect.poll(position).not.toBe(stillPosition);
+
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+  await expect(globe).not.toBeInViewport();
+  await expect.poll(remainsStill).toBe(true);
+
+  const pausedPosition = await position();
+  await globe.scrollIntoViewIfNeeded();
+  await expect.poll(position).not.toBe(pausedPosition);
+});
+
 test("theme changes the rendered colors and persists across reloads and pages", async ({ page }) => {
   await page.goto(quickstart);
   const body = page.locator("body");
