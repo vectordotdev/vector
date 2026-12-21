@@ -1,15 +1,21 @@
-use std::{borrow::Cow, fs, io::Write, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc};
+use std::{borrow::Cow, fs, num::NonZeroU64, path::PathBuf, pin::Pin, sync::Arc};
 
 use arc_swap::{ArcSwap, ArcSwapAny};
 use vector_lib::internal_event::{emit, register};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{Sink, Stream, StreamExt, future::OptionFuture, pin_mut, sink::SinkExt};
+use futures::{
+    Sink, Stream, StreamExt, TryFutureExt,
+    future::{self, OptionFuture},
+    pin_mut,
+    sink::SinkExt,
+};
 use sha2::{Digest, Sha256};
 use snafu::Snafu;
 use tempfile::NamedTempFile;
 use tokio::{
+    io::AsyncWriteExt,
     sync::oneshot,
     time::{self, Duration, Instant, interval_at},
 };
@@ -268,7 +274,7 @@ impl WebSocketSource {
 
         drop(stop_persistence);
         persistence_tasks.join_next().await;
-        this.store_last_message_id();
+        this.store_last_message_id().await;
         Ok(())
     }
 
@@ -282,12 +288,12 @@ impl WebSocketSource {
             tokio::select! {
                 biased;
                 _ = &mut stop => break,
-                _ = interval.tick() => self.store_last_message_id(),
+                _ = interval.tick() => self.store_last_message_id().await,
             }
         }
     }
 
-    fn store_last_message_id(&self) {
+    async fn store_last_message_id(&self) {
         let pending_last_received_message_id =
             ArcSwapAny::load(&self.pending_last_received_message_id);
         if let Some(path) = self
@@ -304,23 +310,30 @@ impl WebSocketSource {
                     parent = ".".into();
                 }
 
-                if let Err(err) = NamedTempFile::new_in(parent)
-                    .and_then(|mut temp| {
-                        temp.write_all(
+                if let Err(err) = future::ready(
+                    NamedTempFile::new_in(parent)
+                        .map(NamedTempFile::into_parts)
+                        .map(|(tempf, temp_path)| (tokio::fs::File::from_std(tempf), temp_path)),
+                )
+                .and_then(async |(mut tempf, temp_path)| {
+                    tempf
+                        .write_all(
                             format!(
                                 "{}\n{}",
                                 replay_uri_hash(&self.config.common.uri),
                                 last_message_id
                             )
                             .as_bytes(),
-                        )?;
-                        Ok(temp.into_parts())
-                    })
-                    .and_then(|(tempf, temp_path)| {
-                        tempf.sync_all()?;
-                        Ok((tempf, temp_path))
-                    })
-                    .and_then(|(_, temp_path)| fs::rename(temp_path, path))
+                        )
+                        .await?;
+                    Ok((tempf, temp_path))
+                })
+                .and_then(async |(tempf, temp_path)| {
+                    tempf.sync_all().await?;
+                    Ok((tempf, temp_path))
+                })
+                .and_then(async |(_, temp_path)| tokio::fs::rename(temp_path, path).await)
+                .await
                 {
                     error!(message = "Persisting last received message id failed.", %err);
                     return;
