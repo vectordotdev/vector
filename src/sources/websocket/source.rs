@@ -732,7 +732,7 @@ mod tests {
     use tokio::{
         net::TcpListener,
         pin,
-        time::{Duration, sleep},
+        time::{Duration, sleep, timeout},
     };
     use tokio_tungstenite::{
         accept_async, accept_hdr_async,
@@ -756,7 +756,8 @@ mod tests {
             self,
             addr::next_addr,
             components::{
-                SOURCE_TAGS, run_and_assert_source_compliance, run_and_assert_source_error,
+                SOURCE_TAGS, run_and_assert_source_compliance, run_and_assert_source_compliance_n,
+                run_and_assert_source_error,
             },
         },
     };
@@ -1410,43 +1411,61 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn websocket_ignores_persisted_last_received_message_if_uri_changes() {
-        let server_addr = start_reconnect_server_with_last_received().await;
-        let mut config = make_config(&server_addr);
-        let temp_dir = TempDir::new().unwrap();
-        config.replay = Some(MessageReplayConfig {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let original_uri = format!("ws://{addr}/original");
+        let changed_uri = format!("ws://{addr}/changed");
+
+        let data_dir = TempDir::new().unwrap();
+        let source_dir = data_dir.path().join("default");
+        std::fs::create_dir(&source_dir).unwrap();
+        std::fs::write(
+            source_dir.join(LAST_RECEIVED_MESSAGE_ID_FILE_NAME),
+            format!("{}\nmessage1", replay_uri_hash(&original_uri)),
+        )
+        .unwrap();
+
+        let replay = MessageReplayConfig {
             message_id_path: ".".into(),
-            data_dir: temp_dir.path().to_owned().into(),
-            persist_interval_secs: NonZeroU64::new(1),
-        });
+            data_dir: Some(data_dir.path().to_owned()),
+            persist_interval_secs: NonZeroU64::new(3600),
+        };
 
-        let events =
-            run_and_assert_source_compliance(config.clone(), Duration::from_secs(2), &SOURCE_TAGS)
-                .await;
+        for (uri, expected_target) in [
+            (&original_uri, "/original?last_received=message1"),
+            (&changed_uri, "/changed"),
+        ] {
+            let mut config = make_config(uri);
+            config.replay = Some(replay.clone());
+            let serve = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket =
+                    accept_hdr_async(stream, |request: &Request, response: Response| {
+                        assert_eq!(
+                            request.uri().path_and_query().unwrap().as_str(),
+                            expected_target,
+                        );
+                        Ok(response)
+                    })
+                    .await
+                    .unwrap();
+                websocket.send(Message::text("message2")).await.unwrap();
+                // Keep the connection open until the source has received the event.
+                websocket
+            };
 
-        assert!(!events.is_empty(), "No events received from source");
-        assert_eq!(events.len(), 2);
-
-        // Now that we have some events, we will send last_received query param
-        // The configured server will reject intial connection with last_received query param
-        run_and_assert_source_error(config, Duration::from_secs(2), &SOURCE_TAGS).await;
-
-        let server_addr = start_reconnect_server_with_last_received().await;
-        let mut config = make_config(&server_addr);
-        config.replay = Some(MessageReplayConfig {
-            message_id_path: ".".into(),
-            data_dir: temp_dir.path().to_owned().into(),
-            persist_interval_secs: NonZeroU64::new(1),
-        });
-
-        // Another run but with exactly same events. URI has changed though, meaning we should get
-        // the same events as on first connection
-        let events =
-            run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
-
-        assert!(!events.is_empty(), "No events received from source");
-        assert_eq!(events.len(), 2);
+            let (events, _connection) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    run_and_assert_source_compliance_n(config, 1, &SOURCE_TAGS),
+                    serve,
+                )
+            })
+            .await
+            .expect("source did not receive a message");
+            assert_eq!(events[0].as_log()["message"], "message2".into());
+        }
     }
 
     #[cfg(feature = "sinks-websocket_server")]
