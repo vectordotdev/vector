@@ -18,8 +18,8 @@ use vector_core::event::{
     typed_trace::{
         AttrValue, Attributes, DatadogAgentEnvelope, DatadogChunkContext, DatadogEventContext,
         DatadogSpanContext, DroppedCount, IdField, InvalidIdError, OtlpSpanFlags, Resource,
-        SamplingPriority, Span, SpanEvent, SpanId, SpanLink, SpanStatus, TraceConversionIssue,
-        TraceConversionReporter, TraceEvent, TraceId, TraceState,
+        SamplingPriority, Span, SpanEvent, SpanId, SpanKind, SpanLink, SpanStatus,
+        TraceConversionIssue, TraceConversionReporter, TraceEvent, TraceId, TraceState,
     },
 };
 use vrl::path::PathPrefix;
@@ -27,6 +27,7 @@ use vrl::value::{KeyString, ObjectMap, Value};
 
 const TID_TAG: &str = "_dd.p.tid";
 const DM_TAG: &str = "_dd.p.dm";
+const SPAN_KIND: &str = "span.kind";
 const ERROR_MESSAGE: &str = "error.message";
 const CONTAINER_ID: &str = "container.id";
 const TELEMETRY_SDK_LANGUAGE: &str = "telemetry.sdk.language";
@@ -279,7 +280,7 @@ impl IncomingSpan {
             low,
             high,
             service: string_field(span, "service").unwrap_or_default(),
-            span: span_from_datadog_fields(span_id, span, &meta, reporter),
+            span: span_from_datadog_fields(span_id, span, meta, reporter),
         })
     }
 }
@@ -287,11 +288,12 @@ impl IncomingSpan {
 fn span_from_datadog_fields(
     span_id: SpanId,
     map: &ObjectMap,
-    meta: &ObjectMap,
+    mut meta: ObjectMap,
     reporter: &mut impl TraceConversionReporter,
 ) -> Span {
+    let kind = lift_span_kind(&mut meta);
     let error = integer_id(map.get("error")).unwrap_or(0);
-    let error_message = string_field(meta, ERROR_MESSAGE).unwrap_or_default();
+    let error_message = string_field(&meta, ERROR_MESSAGE).unwrap_or_default();
     let status = if error == 0 {
         SpanStatus::Unset
     } else {
@@ -299,11 +301,12 @@ fn span_from_datadog_fields(
     };
 
     let (attributes, dropped_attributes_count) =
-        merge_meta_metrics(meta, map.get("metrics"), reporter);
+        merge_meta_metrics(&meta, map.get("metrics"), reporter);
     let (events, dropped_events_count) = span_events(map.get("span_events"), reporter);
     let (links, dropped_links_count) = span_links(map.get("span_links"), reporter);
     Span {
         parent_span_id: SpanId::new(integer_id(map.get("parent_id")).unwrap_or(0)).ok(),
+        kind,
         start_time: timestamp_field(map, "start").unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
         duration: duration_field(map.get("duration")),
         status,
@@ -320,6 +323,23 @@ fn span_from_datadog_fields(
         dropped_links_count,
         ..Span::new(span_id, string_field(map, "name").unwrap_or_default())
     }
+}
+
+fn lift_span_kind(meta: &mut ObjectMap) -> SpanKind {
+    let kind = meta
+        .get(SPAN_KIND)
+        .and_then(|value| match value.to_string_lossy().as_ref() {
+            "internal" => Some(SpanKind::Internal),
+            "server" => Some(SpanKind::Server),
+            "client" => Some(SpanKind::Client),
+            "producer" => Some(SpanKind::Producer),
+            "consumer" => Some(SpanKind::Consumer),
+            _ => None,
+        });
+    kind.map_or(SpanKind::Unspecified, |kind| {
+        meta.remove(SPAN_KIND);
+        kind
+    })
 }
 
 fn high_from_tid(meta: &ObjectMap) -> Result<Option<u64>, ()> {
@@ -1116,6 +1136,60 @@ mod tests {
         assert_eq!(typed[0].trace_id(), TraceId::from_datadog(7, 2).unwrap());
         assert_eq!(typed[0].spans().len(), 1);
         assert_eq!(typed[0].spans()[0].span_id.get(), 1);
+    }
+
+    #[test]
+    fn lifts_recognized_meta_span_kind_and_consumes_entry() {
+        for (wire, expected) in [
+            ("internal", SpanKind::Internal),
+            ("server", SpanKind::Server),
+            ("client", SpanKind::Client),
+            ("producer", SpanKind::Producer),
+            ("consumer", SpanKind::Consumer),
+        ] {
+            let span = with_service_meta(datadog_span("api", 1, 10, "root"), "span.kind", wire);
+            let typed = typed_from(&from_datadog_chunk(vec![span]));
+            let span = &typed[0].spans()[0];
+            assert_eq!(span.kind, expected, "span.kind = {wire}");
+            assert!(
+                span.attributes.get("span.kind").is_none(),
+                "span.kind = {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_unrecognized_meta_span_kind_as_attribute() {
+        for wire in ["Server", "custom", ""] {
+            let span = with_service_meta(datadog_span("api", 1, 10, "root"), "span.kind", wire);
+            let typed = typed_from(&from_datadog_chunk(vec![span]));
+            let span = &typed[0].spans()[0];
+            assert_eq!(span.kind, SpanKind::Unspecified, "span.kind = {wire}");
+            assert_eq!(
+                span.attributes.get("span.kind"),
+                Some(&AttrValue::String(wire.into())),
+                "span.kind = {wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn lifts_meta_span_kind_before_merging_colliding_metric() {
+        let mut span = with_service_meta(datadog_span("api", 1, 10, "root"), "span.kind", "server");
+        object_mut(&mut span).insert(
+            "metrics".into(),
+            Value::Object(ObjectMap::from([(
+                "span.kind".into(),
+                Value::Float(NotNan::new(1.0).unwrap()),
+            )])),
+        );
+        let typed = typed_from(&from_datadog_chunk(vec![span]));
+        let span = &typed[0].spans()[0];
+        assert_eq!(span.kind, SpanKind::Server);
+        assert_eq!(
+            span.attributes.get("span.kind"),
+            Some(&AttrValue::Float(1.0))
+        );
     }
 
     #[test]
