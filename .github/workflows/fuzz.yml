@@ -3,6 +3,7 @@ name: Fuzz native events
 on:
   pull_request:
     paths:
+      - ".github/actions/setup/action.yml"
       - ".github/workflows/fuzz.yml"
       - ".cargo/**"
       - "Cargo.toml"
@@ -10,6 +11,7 @@ on:
       - "rust-toolchain.toml"
       - "fuzz/**"
       - "lib/**"
+      - "scripts/environment/**"
   schedule:
     - cron: "23 5 * * *"
   workflow_dispatch:
@@ -34,14 +36,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
-          rust: true
+          cargo-fuzz: true
           protoc: true
           mold: false
           vdev: false
-      - name: Install fuzzing tools
-        run: |
-          rustup toolchain install nightly --profile minimal
-          cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Fuzz native event decoding
         run: |
           mkdir -p fuzz/corpus/native_event

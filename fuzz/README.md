@@ -4,11 +4,10 @@ The `native_event` target passes arbitrary bytes through `NativeDeserializer`,
 covering protobuf decoding and conversion into Vector log, metric, and trace
 events. Decode errors are expected; panics and sanitizer failures are bugs.
 
-Install a nightly Rust toolchain and `cargo-fuzz`:
+Install nightly Rust and `cargo-fuzz` through the repository setup script:
 
 ```sh
-rustup toolchain install nightly --profile minimal
-cargo install cargo-fuzz --version 0.13.2 --locked
+bash scripts/environment/prepare.sh --modules=cargo-fuzz
 ```
 
 From the repository root, run a bounded session. Disable the production release
