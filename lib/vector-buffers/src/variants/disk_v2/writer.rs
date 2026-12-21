@@ -433,12 +433,13 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
             return Ok(());
         }
 
-        let result = self.inner.write_all(&self.buf[..]).await;
+        self.inner.write_all(&self.buf[..]).await?;
         let events = mem::take(&mut self.unflushed_events) as u64;
         let bytes = self.buf.len() as u64;
         self.buf.clear();
+        self.track_handed_off(events, bytes);
 
-        result.map(|()| self.track_handed_off(events, bytes))
+        Ok(())
     }
 
     fn track_handed_off(&mut self, events: u64, bytes: u64) {
@@ -2267,5 +2268,94 @@ where
 {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{self, ErrorKind},
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::io::AsyncWrite;
+
+    use super::{FlushResult, TrackingBufWriter};
+
+    struct FailingWriter {
+        remaining_failures: usize,
+        error_kind: ErrorKind,
+        written: Vec<u8>,
+    }
+
+    impl FailingWriter {
+        fn new(remaining_failures: usize, error_kind: ErrorKind) -> Self {
+            Self {
+                remaining_failures,
+                error_kind,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.remaining_failures > 0 {
+                this.remaining_failures -= 1;
+                return Poll::Ready(Err(io::Error::new(this.error_kind, "injected write error")));
+            }
+            this.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_buffered_preserves_buffer_after_transient_error() {
+        let mut writer =
+            TrackingBufWriter::with_capacity(64, FailingWriter::new(1, ErrorKind::StorageFull));
+        let payload = b"record-a";
+
+        writer.write(5, payload).await.unwrap();
+
+        let err = writer.flush().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::StorageFull);
+        assert_eq!(writer.get_ref().written, b"");
+
+        let flushed = writer.flush().await.unwrap();
+        assert_eq!(
+            flushed,
+            Some(FlushResult {
+                events_flushed: 5,
+                bytes_flushed: payload.len() as u64,
+            })
+        );
+        assert_eq!(writer.get_ref().written, payload);
+        assert_eq!(writer.flush().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn write_buffered_keeps_returning_error_on_subsequent_flush() {
+        let mut writer =
+            TrackingBufWriter::with_capacity(64, FailingWriter::new(usize::MAX, ErrorKind::Other));
+
+        writer.write(3, b"record-b").await.unwrap();
+
+        assert_eq!(writer.flush().await.unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(writer.flush().await.unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(writer.get_ref().written, b"");
     }
 }
