@@ -23,6 +23,7 @@ use super::encoder::{
     ORIGIN_PRODUCT_VALUE, SeriesTags, generate_origin_metadata, get_namespaced_name,
     split_series_tags,
 };
+use super::tag_normalization::normalize_tag;
 use crate::{
     common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX,
     internal_events::DatadogMetricsEncodingError,
@@ -89,6 +90,15 @@ impl CountBucket {
             mut resources,
             ..
         } = split_series_tags(&metric, log_schema());
+        // Compare the intake's standard tag form without changing reserved-tag roles or the
+        // representative's wire values. The direct sink does not enable arbitrary tag values.
+        let mut tags: Vec<_> = tags
+            .iter()
+            .map(|tag| normalize_tag(tag))
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        tags.sort_unstable();
+        tags.dedup();
         // Forwarding decoders select the last host/device resource. Canonicalize earlier values
         // without changing that selection or discarding resources.
         resources.sort_by(|left, right| {
@@ -323,6 +333,41 @@ mod tests {
             MetricKind::Incremental,
             MetricValue::Counter { value },
         )
+    }
+
+    #[test]
+    fn intake_normalized_tag_aliases_share_one_count_bucket() {
+        for (first, second) in [
+            (metric_tags!("env" => "Prod"), metric_tags!("env" => "prod")),
+            (
+                metric_tags!("Zone@Name" => "West__A"),
+                metric_tags!("zone_name" => "west_a"),
+            ),
+            (
+                metric_tags!("env" => format!("{}a", "x".repeat(196))),
+                metric_tags!("env" => format!("{}b", "x".repeat(196))),
+            ),
+        ] {
+            for reverse in [false, true] {
+                let inputs = if reverse {
+                    [&second, &first]
+                } else {
+                    [&first, &second]
+                };
+                let mut bucket = CountBucket::default();
+                for (tags, value) in inputs.into_iter().zip([3.0, 5.0]) {
+                    bucket.push(count(value).with_tags(Some(tags.clone())), start());
+                }
+                let output: Vec<_> = bucket.drain().collect();
+                assert_eq!(
+                    output.len(),
+                    1,
+                    "backend-equivalent tags must share a bucket"
+                );
+                assert_eq!(output[0].tags(), Some(inputs[0]));
+                assert_wire_count_metadata(&output[0], false, "", [0; 3]);
+            }
+        }
     }
 
     #[test]
