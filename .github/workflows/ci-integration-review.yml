@@ -147,7 +147,8 @@ jobs:
             "pulsar",
             "redis",
             "splunk",
-            "webhdfs"
+            "webhdfs",
+            "ydb"
           ]
     steps:
       - name: Evaluate run condition
