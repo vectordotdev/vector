@@ -12,7 +12,4 @@ Merged COUNTs retain the first `source_type_name`, origin attribution, and unit.
 no-index requests apply to the entire sum. Mismatched units reject the conflicting contribution;
 empty and missing units are equivalent.
 
-Keep COUNTs and RATEs with different encoded intervals separate during counter collapse,
-including when `aggregate_counts` is disabled. Preserve interval-bearing gauge ordering.
-
 authors: harrisonchin2523

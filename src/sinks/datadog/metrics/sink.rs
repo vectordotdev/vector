@@ -26,7 +26,6 @@ use super::{
     count_aggregation::{
         CountAggregationConfig, aggregate_counts, is_count, retained_finalizer_bytes,
     },
-    encoder::encode_interval,
     normalizer::DatadogMetricsNormalizer,
     request_builder::DatadogMetricsRequestBuilder,
     service::DatadogMetricsRequest,
@@ -260,10 +259,6 @@ fn sort_and_collapse_counters_by_series_and_timestamp(
     aggregate_counts_enabled: bool,
 ) -> Vec<Metric> {
     let now_ts = Utc::now().timestamp();
-    let counter_interval = |metric: &Metric| match metric.value() {
-        MetricValue::Counter { .. } => encode_interval(metric),
-        _ => None,
-    };
 
     // Sort by series and timestamp which is required for the below dedupe to behave as desired.
     // This also tends to compress better than a random ordering by 2-3x (JSON encoded, deflate algorithm).
@@ -272,13 +267,11 @@ fn sort_and_collapse_counters_by_series_and_timestamp(
         (
             a.value().as_name(),
             a.series(),
-            counter_interval(a),
             a.timestamp().map_or(now_ts, |dt| dt.timestamp()),
         )
             .cmp(&(
                 b.value().as_name(),
                 b.series(),
-                counter_interval(b),
                 b.timestamp().map_or(now_ts, |dt| dt.timestamp()),
             ))
     });
@@ -293,7 +286,7 @@ fn sort_and_collapse_counters_by_series_and_timestamp(
         if aggregate_counts_enabled && left.interval_ms().is_none() {
             return false;
         }
-        if left.series() != right.series() || counter_interval(left) != counter_interval(right) {
+        if left.series() != right.series() {
             return false;
         }
 
@@ -630,67 +623,21 @@ mod tests {
     }
 
     #[test]
-    fn collapse_does_not_reorder_gauges_by_interval() {
+    fn disabled_aggregation_preserves_legacy_mixed_interval_collapse() {
+        // Preserve the current base behavior; RATE interval correctness is reviewed separately.
         let timestamp = Utc::now();
-        let input = vec![
-            create_gauge("requests", 3.0)
-                .with_timestamp(Some(timestamp))
-                .with_interval_ms(NonZeroU32::new(2_000)),
-            create_gauge("requests", 5.0)
-                .with_timestamp(Some(timestamp))
-                .with_interval_ms(NonZeroU32::new(1_000)),
-        ];
-        let output = sort_and_collapse_counters_by_series_and_timestamp(input.clone(), false);
-        assert_eq!(output, input);
-    }
-
-    #[test]
-    fn collapse_keeps_counts_and_encoded_rate_intervals_separate() {
-        for (input, expected, interval_divisor, modes) in [
-            (
-                vec![(0, 3.0), (1_000, 10.0), (2_000, 20.0), (0, 4.0)],
-                [(None, 7.0), (Some(1_000), 10.0), (Some(2_000), 20.0)],
-                1,
-                &[false][..],
-            ),
-            (
-                vec![
-                    (0, 3.0),
-                    (1_000, 10.0),
-                    (1_100, 20.0),
-                    (1_500, 30.0),
-                    (1_900, 40.0),
-                    (2_000, 50.0),
-                ],
-                [(None, 3.0), (Some(1), 100.0), (Some(2), 50.0)],
-                1_000,
-                &[false, true][..],
-            ),
-        ] {
-            let timestamp = Utc::now();
-            let input: Vec<_> = input
-                .into_iter()
-                .map(|(interval, value)| {
-                    create_counter("requests", value)
-                        .with_timestamp(Some(timestamp))
-                        .with_interval_ms(NonZeroU32::new(interval))
-                })
-                .collect();
-            for &enabled in modes {
-                let output =
-                    sort_and_collapse_counters_by_series_and_timestamp(input.clone(), enabled);
-                assert_eq!(output.len(), expected.len());
-                for (metric, (interval, value)) in output.iter().zip(expected) {
-                    assert_eq!(
-                        metric
-                            .interval_ms()
-                            .map(|interval| interval.get() / interval_divisor),
-                        interval
-                    );
-                    assert_eq!(metric.value(), &MetricValue::Counter { value });
-                }
-            }
-        }
+        let input = [None, NonZeroU32::new(1_000), NonZeroU32::new(2_000)]
+            .into_iter()
+            .map(|interval| {
+                create_counter("requests", 3.0)
+                    .with_timestamp(Some(timestamp))
+                    .with_interval_ms(interval)
+            })
+            .collect();
+        let output = sort_and_collapse_counters_by_series_and_timestamp(input, false);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].value(), &MetricValue::Counter { value: 9.0 });
+        assert_eq!(output[0].timestamp(), Some(timestamp));
     }
 
     #[tokio::test(start_paused = true)]
