@@ -1,0 +1,58 @@
+name: Fuzz native events
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/fuzz.yml"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "fuzz/**"
+      - "lib/**"
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native-event:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Fuzz builds do not need the production release profile's fat LTO.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          rust: true
+          protoc: true
+          mold: false
+          vdev: false
+      - name: Install fuzzing tools
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Fuzz native event decoding
+        run: |
+          mkdir -p fuzz/corpus/native_event
+          cargo +nightly fuzz run native_event \
+            fuzz/corpus/native_event fuzz/seeds/native_event -- \
+            -max_total_time=60 -max_len=65536 -timeout=10
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-event-fuzz-artifacts
+          path: fuzz/artifacts/native_event/
+          if-no-files-found: ignore
+          retention-days: 7
