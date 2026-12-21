@@ -19,6 +19,7 @@ use vector_lib::{
 
 use super::{
     config::{DatadogMetricsEndpoint, SeriesApiVersion},
+    encoder::encode_interval,
     normalizer::DatadogMetricsNormalizer,
     request_builder::DatadogMetricsRequestBuilder,
     service::DatadogMetricsRequest,
@@ -212,7 +213,7 @@ where
     }
 }
 
-/// Collapses counters by series and timestamp, leaving all other metrics unmodified.
+/// Collapses counters by series, encoded interval, and timestamp, leaving other metrics unmodified.
 /// The return value is sorted by metric series, which is desirable for compression. A sorted vector
 /// tends to compress better than a random ordering by 2-3x (JSON encoded, deflate algorithm).
 ///
@@ -220,29 +221,35 @@ where
 /// If needed, we can trade space for time by using a `HashMap`, which would be O(n) time and O(n) space.
 fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) -> Vec<Metric> {
     let now_ts = Utc::now().timestamp();
+    let counter_interval = |metric: &Metric| match metric.value() {
+        MetricValue::Counter { .. } => encode_interval(metric),
+        _ => None,
+    };
 
-    // Sort by series and timestamp which is required for the below dedupe to behave as desired.
+    // Sort by series, interval, and timestamp so compatible counters are adjacent.
     // This also tends to compress better than a random ordering by 2-3x (JSON encoded, deflate algorithm).
     // Note that `sort_unstable_by_key` would be simpler but results in lifetime errors without cloning.
     metrics.sort_unstable_by(|a, b| {
         (
             a.value().as_name(),
             a.series(),
+            counter_interval(a),
             a.timestamp().map_or(now_ts, |dt| dt.timestamp()),
         )
             .cmp(&(
                 b.value().as_name(),
                 b.series(),
+                counter_interval(b),
                 b.timestamp().map_or(now_ts, |dt| dt.timestamp()),
             ))
     });
 
-    // Aggregate counters that share the same series and timestamp.
+    // Aggregate counters that share the same series, encoded interval, and timestamp.
     // While `coalesce` is semantically more fitting here than `dedupe_by`, we opt for the latter because
     // they share the same functionality and `dedupe_by`'s implementation is more optimized, doing the
     // operation in place.
     metrics.dedup_by(|left, right| {
-        if left.series() != right.series() {
+        if left.series() != right.series() || counter_interval(left) != counter_interval(right) {
             return false;
         }
 
@@ -276,7 +283,7 @@ fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) 
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, time::Duration};
+    use std::{collections::HashSet, num::NonZeroU32, time::Duration};
 
     use chrono::{DateTime, Utc};
     use proptest::prelude::*;
@@ -316,6 +323,69 @@ mod tests {
 
     fn create_gauge(name: &str, value: f64) -> Metric {
         Metric::new(name, MetricKind::Incremental, MetricValue::Gauge { value })
+    }
+
+    #[test]
+    fn collapse_keeps_counts_and_encoded_rate_intervals_separate() {
+        for (input, expected) in [
+            (
+                vec![(0, 3.0), (1_000, 10.0), (2_000, 20.0), (0, 4.0)],
+                vec![(None, 7.0), (Some(1), 10.0), (Some(2), 20.0)],
+            ),
+            (
+                vec![(1_000, 10.0), (2_000, 20.0), (1_000, 30.0)],
+                vec![(Some(1), 40.0), (Some(2), 20.0)],
+            ),
+            (
+                vec![
+                    (1_000, 10.0),
+                    (2_000, 50.0),
+                    (1_100, 20.0),
+                    (1_500, 30.0),
+                    (1_900, 40.0),
+                ],
+                vec![(Some(1), 100.0), (Some(2), 50.0)],
+            ),
+        ] {
+            let timestamp = Utc::now();
+            let input = input
+                .into_iter()
+                .map(|(interval, value)| {
+                    create_counter("requests", value)
+                        .with_timestamp(Some(timestamp))
+                        .with_interval_ms(NonZeroU32::new(interval))
+                })
+                .collect();
+            let output = sort_and_collapse_counters_by_series_and_timestamp(input);
+            let actual: Vec<_> = output
+                .iter()
+                .map(|metric| {
+                    let MetricValue::Counter { value } = metric.value() else {
+                        unreachable!()
+                    };
+                    (
+                        metric.interval_ms().map(|interval| interval.get() / 1_000),
+                        *value,
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn collapse_does_not_reorder_gauges_by_interval() {
+        let timestamp = Utc::now();
+        let input = vec![
+            create_gauge("requests", 3.0)
+                .with_timestamp(Some(timestamp))
+                .with_interval_ms(NonZeroU32::new(2_000)),
+            create_gauge("requests", 5.0)
+                .with_timestamp(Some(timestamp))
+                .with_interval_ms(NonZeroU32::new(1_000)),
+        ];
+        let output = sort_and_collapse_counters_by_series_and_timestamp(input.clone());
+        assert_eq!(output, input);
     }
 
     #[test]
