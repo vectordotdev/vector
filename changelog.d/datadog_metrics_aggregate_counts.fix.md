@@ -1,18 +1,18 @@
-Add an opt-in `aggregate_counts` setting to the `datadog_metrics` sink to combine
-interval-less counters before request batching and avoid colliding COUNT points
-across batches. COUNT timestamps use receipt-time seconds when enabled; other
-metric types retain their existing behavior.
+Add an opt-in `aggregate_counts` setting for a dedicated input of untimestamped,
+incremental, interval-less COUNTs at final Datadog egress. Combine contributions
+before request batching using receipt-time seconds and standard intake tag normalization.
+Unsupported metric types and timestamped COUNTs are rejected with an error and dropped-event
+count; their input batch can be permanently rejected. Keep other traffic on a separate sink.
 
-Merged COUNTs retain the first contribution's `source_type_name` and origin attribution.
-If any contribution requests no indexing, the combined COUNT requests no indexing.
+Pending COUNT state is bounded and backpressures at the configured limits. A backwards clock
+correction holds emission until UTC catches up, including during graceful shutdown. Shared
+upstream sources can propagate backpressure between routes; strict isolation needs separate ingress.
 
-Use aggregation only at final Datadog egress.
-
-Within each bucket, mismatched units
-reject the conflicting contribution with an error and dropped-event count; its input
-batch can be rejected. Empty and missing units are equivalent.
+Merged COUNTs retain the first `source_type_name`, origin attribution, and unit. Accepted
+no-index requests apply to the entire sum. Mismatched units reject the conflicting contribution;
+empty and missing units are equivalent.
 
 Keep COUNTs and RATEs with different encoded intervals separate during counter collapse,
-including when `aggregate_counts` is disabled.
+including when `aggregate_counts` is disabled. Preserve interval-bearing gauge ordering.
 
 authors: harrisonchin2523

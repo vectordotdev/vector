@@ -190,10 +190,9 @@ impl CountBucket {
 
 /// Emit each COUNT series at most once per processing-time second, before size-based batching.
 ///
-/// Each bucket samples UTC while retaining a watermark for emitted COUNTs. Source timestamps,
-/// including absent, late, or future timestamps, do not reopen emitted seconds. This is an opt-in
-/// receipt-time policy, not event-time aggregation. The watermark is process-local; forced
-/// termination and backward clock changes spanning restarts need separate durability guarantees.
+/// Only untimestamped incremental COUNTs are accepted. When UTC moves backwards, the open
+/// bucket waits for its second to close again, applying the configured memory limits meanwhile.
+/// The watermark is process-local; forced termination and restarts need separate guarantees.
 pub(super) fn aggregate_counts(
     input: impl Stream<Item = Metric> + Send,
     limits: BatcherSettings,
@@ -203,7 +202,7 @@ pub(super) fn aggregate_counts(
 }
 
 /// Panics if subsecond nanoseconds exceed one second or timestamps exceed Chrono's range.
-fn aggregate_counts_with_clock(
+pub(super) fn aggregate_counts_with_clock(
     input: impl Stream<Item = Metric> + Send,
     limits: BatcherSettings,
     config: CountAggregationConfig,
@@ -223,6 +222,14 @@ fn aggregate_counts_with_clock(
                 // A continuously ready source must not keep the current second open forever.
                 biased;
                 () = sleep_until(deadline) => {
+                    let now = clock();
+                    let wall_timestamp = now - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
+                    if !bucket.metrics.is_empty() && wall_timestamp <= timestamp {
+                        // A clock rollback must not continually push subsequent COUNTs into the
+                        // future. Keep the bounded bucket until UTC has closed its window.
+                        deadline = next_second_deadline(now);
+                        continue;
+                    }
                     if !bucket.metrics.is_empty() {
                         last_emitted_timestamp = Some(timestamp);
                     }
@@ -232,8 +239,6 @@ fn aggregate_counts_with_clock(
                     if input_done {
                         break;
                     }
-                    let now = clock();
-                    let wall_timestamp = now - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
                     // Empty windows need no protection after a clock correction.
                     timestamp = last_emitted_timestamp.map_or(wall_timestamp, |last| {
                         wall_timestamp.max(last + TimeDelta::seconds(1))
@@ -242,11 +247,27 @@ fn aggregate_counts_with_clock(
                 }
                 metric = input.next(), if !input_done && !bucket.is_full(limits) => {
                     match metric {
-                        Some(metric) if is_count(&metric) => {
+                        Some(metric) if is_count(&metric) && metric.timestamp().is_none() => {
+                            if bucket.metrics.is_empty() {
+                                let now = clock();
+                                let wall_timestamp = now - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
+                                timestamp = last_emitted_timestamp.map_or(wall_timestamp, |last| {
+                                    wall_timestamp.max(last + TimeDelta::seconds(1))
+                                });
+                                deadline = next_second_deadline(now);
+                            }
                             bucket.push(metric, timestamp);
                             tokio::task::consume_budget().await;
                         }
-                        Some(metric) => yield metric,
+                        Some(metric) => {
+                            metric.metadata().update_status(EventStatus::Rejected);
+                            emit(DatadogMetricsEncodingError {
+                                reason: "COUNT aggregation requires untimestamped incremental interval-less counters.",
+                                error_code: "unsupported_count_input",
+                                dropped_events: 1,
+                            });
+                            tokio::task::consume_budget().await;
+                        }
                         None if bucket.metrics.is_empty() => break,
                         // Wait for the second to close before normal shutdown. A sequential
                         // same-pod restart must not export a second partial COUNT for this second.
@@ -869,6 +890,96 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn sustained_clock_rollback_holds_counts_until_utc_catches_up() {
+        let clock = Arc::new(Mutex::new(start()));
+        let current = Arc::clone(&clock);
+        let (sender, input) = mpsc::unbounded();
+        let mut settings = limits();
+        settings.item_limit = 2;
+        let mut output = Box::pin(aggregate_counts_with_clock(
+            input,
+            settings,
+            CountAggregationConfig::default(),
+            move || *current.lock().unwrap(),
+        ));
+        sender.unbounded_send(count(2.0)).unwrap();
+        assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(1);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            output.next().await,
+            Some(count(2.0).with_timestamp(Some(start())))
+        );
+
+        *clock.lock().unwrap() = start() - TimeDelta::minutes(15);
+        for value in [3.0, 5.0, 7.0] {
+            sender.unbounded_send(count(value)).unwrap();
+        }
+        drop(sender);
+        assert!(output.next().now_or_never().is_none());
+        for second in 1..=3 {
+            *clock.lock().unwrap() = start() - TimeDelta::minutes(15) + TimeDelta::seconds(second);
+            advance(Duration::from_secs(1)).await;
+            assert!(
+                output.next().now_or_never().is_none(),
+                "rollback must not emit future COUNTs"
+            );
+        }
+
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(1);
+        advance(Duration::from_secs(1)).await;
+        assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(2);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            output.next().await,
+            Some(count(8.0).with_timestamp(Some(start() + TimeDelta::seconds(1))))
+        );
+        assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(3);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            output.next().await,
+            Some(count(7.0).with_timestamp(Some(start() + TimeDelta::seconds(2))))
+        );
+        assert_eq!(output.next().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dedicated_count_input_rejects_timestamped_and_non_count_metrics() {
+        let inputs = [
+            count(3.0).with_timestamp(Some(start() - TimeDelta::seconds(10))),
+            count(3.0).with_timestamp(Some(start() + TimeDelta::seconds(10))),
+            count(3.0).with_interval_ms(NonZeroU32::new(1)),
+            Metric::new(
+                "absolute",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 3.0 },
+            ),
+            Metric::new(
+                "gauge",
+                MetricKind::Absolute,
+                MetricValue::Gauge { value: 3.0 },
+            ),
+        ];
+        for metric in inputs {
+            let (notifier, receiver) = BatchNotifier::new_with_receiver();
+            let input = metric.with_batch_notifier(&notifier);
+            drop(notifier);
+            let before = Instant::now();
+            let output: Vec<_> = aggregate_counts_at(stream::iter([input]), limits(), start())
+                .collect()
+                .await;
+            assert!(
+                output.is_empty(),
+                "unsupported COUNT inputs must be rejected"
+            );
+            assert_eq!(receiver.await, BatchStatus::Rejected);
+            assert_eq!(Instant::now(), before);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn forward_clock_correction_refreshes_the_next_count_second() {
         let clock = Arc::new(Mutex::new(start()));
         let current = Arc::clone(&clock);
@@ -881,6 +992,7 @@ mod tests {
         ));
         sender.unbounded_send(count(2.0)).unwrap();
         assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(1);
         advance(Duration::from_secs(1)).await;
         assert_eq!(output.next().await.unwrap().timestamp(), Some(start()));
 
@@ -889,23 +1001,13 @@ mod tests {
         assert!(output.next().now_or_never().is_none());
         advance(Duration::from_millis(249)).await;
         assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(3_601);
         advance(Duration::from_millis(1)).await;
         assert_eq!(
             output.next().await.unwrap().timestamp(),
             Some(start() + TimeDelta::hours(1))
         );
-
-        *clock.lock().unwrap() = start() - TimeDelta::seconds(30) + TimeDelta::milliseconds(250);
-        sender.unbounded_send(count(4.0)).unwrap();
         drop(sender);
-        assert!(output.next().now_or_never().is_none());
-        advance(Duration::from_millis(749)).await;
-        assert!(output.next().now_or_never().is_none());
-        advance(Duration::from_millis(1)).await;
-        assert_eq!(
-            output.next().await.unwrap().timestamp(),
-            Some(start() + TimeDelta::seconds(3_601))
-        );
         assert_eq!(output.next().await, None);
     }
 
@@ -927,6 +1029,7 @@ mod tests {
 
         sender.unbounded_send(count(3.0)).unwrap();
         assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(1);
         advance(Duration::from_secs(1)).await;
         assert_eq!(
             output.next().await,
@@ -937,6 +1040,7 @@ mod tests {
         sender.unbounded_send(count(4.0)).unwrap();
         drop(sender);
         assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(2);
         advance(Duration::from_secs(1)).await;
         assert_eq!(
             output.next().await,
@@ -946,7 +1050,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn backward_clock_correction_does_not_reopen_a_count_second() {
+    async fn backward_clock_correction_holds_eof_until_utc_closes_the_window() {
         let clock = Arc::new(Mutex::new(start()));
         let current = Arc::clone(&clock);
         let (sender, input) = mpsc::unbounded();
@@ -958,6 +1062,7 @@ mod tests {
         ));
         sender.unbounded_send(count(2.0)).unwrap();
         assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(1);
         advance(Duration::from_secs(1)).await;
         assert_eq!(output.next().await.unwrap().timestamp(), Some(start()));
 
@@ -965,12 +1070,16 @@ mod tests {
         sender.unbounded_send(count(3.0)).unwrap();
         drop(sender);
         assert!(output.next().now_or_never().is_none());
-        advance(Duration::from_millis(749)).await;
+        advance(Duration::from_millis(750)).await;
         assert!(output.next().now_or_never().is_none());
-        advance(Duration::from_millis(1)).await;
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(1);
+        advance(Duration::from_secs(1)).await;
+        assert!(output.next().now_or_never().is_none());
+        *clock.lock().unwrap() = start() + TimeDelta::seconds(2);
+        advance(Duration::from_secs(1)).await;
         assert_eq!(
-            output.next().await.unwrap().timestamp(),
-            Some(start() + TimeDelta::seconds(1))
+            output.next().await,
+            Some(count(3.0).with_timestamp(Some(start() + TimeDelta::seconds(1))))
         );
         assert_eq!(output.next().await, None);
     }
@@ -1063,30 +1172,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn source_timestamps_do_not_reopen_closed_seconds() {
+    async fn timestamped_count_replay_is_rejected_in_later_seconds() {
         let (sender, input) = mpsc::unbounded();
         let mut output = Box::pin(aggregate_counts_at(input, limits(), start()));
-        let late = start() - TimeDelta::seconds(10);
-        sender
-            .unbounded_send(count(2.0).with_timestamp(Some(late)))
-            .unwrap();
-        assert!(output.next().now_or_never().is_none());
-        advance(Duration::from_secs(1)).await;
-        assert_eq!(
-            output.next().await,
-            Some(count(2.0).with_timestamp(Some(start())))
-        );
-
-        sender
-            .unbounded_send(count(3.0).with_timestamp(Some(late)))
-            .unwrap();
+        for _ in 0..2 {
+            let (notifier, receiver) = BatchNotifier::new_with_receiver();
+            sender
+                .unbounded_send(
+                    count(3.0)
+                        .with_timestamp(Some(start() - TimeDelta::seconds(10)))
+                        .with_batch_notifier(&notifier),
+                )
+                .unwrap();
+            drop(notifier);
+            assert!(output.next().now_or_never().is_none());
+            assert_eq!(receiver.await, BatchStatus::Rejected);
+            advance(Duration::from_secs(2)).await;
+        }
         drop(sender);
-        assert!(output.next().now_or_never().is_none());
-        advance(Duration::from_secs(1)).await;
-        assert_eq!(
-            output.next().await,
-            Some(count(3.0).with_timestamp(Some(start() + TimeDelta::seconds(1))))
-        );
         assert_eq!(output.next().await, None);
     }
 
@@ -1219,7 +1322,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn rates_and_other_metric_types_pass_through_unchanged() {
+    async fn rates_and_other_metric_types_are_rejected() {
         let timestamp = start() - TimeDelta::seconds(20);
         let input = vec![
             count(3.0).with_interval_ms(NonZeroU32::new(1_000)),
@@ -1255,7 +1358,7 @@ mod tests {
         let output: Vec<_> = aggregate_counts_at(stream::iter(input.clone()), limits(), start())
             .collect()
             .await;
-        assert_eq!(output, input);
+        assert_eq!(output, [] as [Metric; 0]);
         assert_eq!(Instant::now(), before);
     }
 }

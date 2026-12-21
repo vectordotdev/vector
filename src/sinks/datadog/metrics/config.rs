@@ -156,30 +156,34 @@ pub struct DatadogMetricsConfig {
     #[serde(default)]
     pub series_api_version: SeriesApiVersion,
 
-    /// Aggregate interval-less counters into processing-time seconds before request batching.
+    /// Aggregate a dedicated input of untimestamped incremental COUNTs before request batching.
     ///
-    /// Enable only on the final sink exporting to Datadog intake, after forwarding and
-    /// identity-changing processing. Leave disabled on intermediary Vector forwarding sinks.
+    /// Disabled by default. Enable only on the final sink exporting directly to Datadog intake,
+    /// after identity-changing processing. This uses the intake's standard tag normalization;
+    /// intermediary sinks and proxies enabling arbitrary tag values are unsupported.
     ///
-    /// Disabled by default. When enabled, API COUNT timestamps represent receipt at the sink,
-    /// not source event time: late or buffered increments join the current open second. Values
-    /// with an interval (API RATE), gauges, and sketches keep their existing behavior.
+    /// When enabled, only incremental counters without an interval or timestamp are accepted.
+    /// Other metric types, absolute counters, RATEs, and explicitly timestamped COUNTs are dropped
+    /// with an error and permanently rejected delivery finalizers. Send them to another sink with
+    /// this option disabled so timestamps and normal batching are preserved. Choose that sink's
+    /// batch timeout for its remaining traffic. Rejection can reject the entire upstream input batch.
     ///
-    /// Merged COUNTs retain the first contribution's `source_type_name` and origin attribution.
-    /// This includes an absent source type. If any contribution requests no indexing, the entire
-    /// sum is no-index.
-    ///
-    /// Contributions in a bucket must have matching units; empty units count as absent.
-    /// Mismatches, including absent-versus-present units, are dropped with an error and a
-    /// dropped-event count. Their delivery finalizers are permanently rejected, which can reject
-    /// the input batch. Accepted contributions retain the first unit. Callers must preserve
-    /// compatible unit semantics across seconds.
+    /// COUNT timestamps represent receipt at this sink. Merged COUNTs retain the first
+    /// contribution's `source_type_name` and origin attribution, including an absent source type.
+    /// If any accepted contribution requests no indexing, the entire sum is no-index. Units in
+    /// one bucket must match; empty units count as absent. Unit mismatches are rejected with an
+    /// error and dropped-event count. Callers must preserve compatible units across seconds.
     ///
     /// Pending counts use the series batch byte and event limits. Reaching a limit applies
-    /// backpressure until the second closes instead of flushing partial counts. Graceful shutdown
-    /// also waits for the open second to close, adding at most one second before the normal drain.
-    /// This in-memory aggregation does not survive a forced shutdown, and its monotonic timestamp
-    /// watermark is not persisted across restarts.
+    /// backpressure rather than flushing partial counts. Use independent COUNT ingress and
+    /// appropriate buffers when other metric traffic requires latency isolation: branches of a
+    /// shared source can still propagate backpressure to one another.
+    ///
+    /// A backwards wall-clock correction holds pending COUNTs until UTC closes their next
+    /// unexported second. This can delay emission and graceful shutdown by the rollback gap;
+    /// the memory limits still apply. Otherwise shutdown waits at most one second before the
+    /// normal drain. This in-memory state and its watermark do not survive forced shutdowns or
+    /// restarts, which require separate durability guarantees.
     #[serde(default)]
     pub aggregate_counts: bool,
 
