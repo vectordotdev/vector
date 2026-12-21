@@ -578,7 +578,7 @@
                   {{ template "config-toggler" (dict "size" 4) }}
                 </span>
 
-                <div x-show="open">
+                <div x-cloak x-show="open">
                   {{ range . }}
                     <div class="overflow-x-scroll">
                       <span class="font-mono text-sm">
@@ -1758,7 +1758,7 @@
       {{ template "config-toggler" (dict "size" 4) }}
     </span>
 
-    <div x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
+    <div x-cloak x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
       {{ $lexer := "" }}
       {{ with $.syntax }}{{ $lexer = index $codeLexers . }}{{ end }}
       {{ range .examples }}
@@ -1784,7 +1784,7 @@
       {{ template "config-toggler" (dict "size" 4) }}
     </span>
 
-    <div x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
+    <div x-cloak x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
       {{ highlight $json "json" "" }}
     </div>
   </div>
