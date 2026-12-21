@@ -1,5 +1,5 @@
 use std::collections::{HashMap, hash_map::Entry};
-use vector_lib::internal_event::{Count, InternalEventHandle, Registered, emit};
+use vector_lib::internal_event::{Count, InternalEventHandle, emit};
 
 use chrono::{DateTime, Utc};
 use vector_lib::event::{
@@ -12,7 +12,7 @@ use super::config::{EventTimeConfig, LateEventsStrategy, MetricType, MissingTime
 use super::transform::{Aggregate, BucketKey, MetricEntry};
 use crate::{
     event::{Event, EventMetadata},
-    internal_events::{AggregateEventDropped, AggregateFlushed, AggregateUpdateFailed},
+    internal_events::{AggregateEventDropped, AggregateFlushed},
 };
 
 impl Aggregate {
@@ -184,18 +184,16 @@ impl Aggregate {
 
         match mode {
             AggregationMode::Auto => {
-                let bucket = self.event_time_buckets.entry(bucket_key).or_default();
                 match data.kind {
                     MetricKind::Incremental => {
-                        Self::record_sum_in_map(
-                            bucket,
-                            series,
-                            data,
-                            metadata,
-                            &self.updates_failed,
-                        );
+                        self.record_sum_in_map(bucket_key, series, data, metadata);
                     }
-                    MetricKind::Absolute => match bucket.entry(series) {
+                    MetricKind::Absolute => match self
+                        .event_time_buckets
+                        .entry(bucket_key)
+                        .or_default()
+                        .entry(series)
+                    {
                         Entry::Vacant(entry) => {
                             entry.insert((data, metadata));
                         }
@@ -217,8 +215,7 @@ impl Aggregate {
                 }
             }
             AggregationMode::Sum => {
-                let bucket = self.event_time_buckets.entry(bucket_key).or_default();
-                Self::record_sum_in_map(bucket, series, data, metadata, &self.updates_failed);
+                self.record_sum_in_map(bucket_key, series, data, metadata);
             }
             AggregationMode::Latest | AggregationMode::Diff => {
                 // `data.kind == Absolute` is guaranteed by `will_be_stored`.
@@ -233,19 +230,10 @@ impl Aggregate {
                 }
             }
             AggregationMode::Count => {
-                let bucket = self.event_time_buckets.entry(bucket_key).or_default();
-                Self::record_count_in_map(bucket, series, data, metadata, &self.updates_failed);
+                self.record_count_in_map(bucket_key, series, data, metadata);
             }
             AggregationMode::Max | AggregationMode::Min => {
-                let bucket = self.event_time_buckets.entry(bucket_key).or_default();
-                Self::record_comparison_in_map(
-                    bucket,
-                    series,
-                    data,
-                    metadata,
-                    mode,
-                    &self.updates_failed,
-                );
+                self.record_comparison_in_map(bucket_key, series, data, metadata, mode);
             }
             AggregationMode::Mean | AggregationMode::Stdev => {
                 // `will_be_stored` has already guaranteed Absolute + Gauge.
@@ -305,12 +293,13 @@ impl Aggregate {
     }
 
     fn record_sum_in_map(
-        map: &mut HashMap<MetricSeries, MetricEntry>,
+        &mut self,
+        bucket_key: BucketKey,
         series: MetricSeries,
         data: MetricData,
         metadata: EventMetadata,
-        updates_failed: &Registered<AggregateUpdateFailed>,
     ) {
+        let map = self.event_time_buckets.entry(bucket_key).or_default();
         match data.kind {
             MetricKind::Incremental => match map.entry(series) {
                 Entry::Occupied(mut entry) => {
@@ -322,7 +311,7 @@ impl Aggregate {
                     if updated {
                         existing.1.merge(metadata);
                     } else {
-                        updates_failed.emit(Count(1));
+                        self.updates_failed.emit(Count(1));
                         Self::replace_entry(existing, data, metadata);
                     }
                 }
@@ -335,12 +324,13 @@ impl Aggregate {
     }
 
     fn record_count_in_map(
-        map: &mut HashMap<MetricSeries, MetricEntry>,
+        &mut self,
+        bucket_key: BucketKey,
         series: MetricSeries,
         mut data: MetricData,
         metadata: EventMetadata,
-        updates_failed: &Registered<AggregateUpdateFailed>,
     ) {
+        let map = self.event_time_buckets.entry(bucket_key).or_default();
         let mut count_data = data.clone();
         let existing = map.entry(series).or_insert_with(|| {
             *data.value_mut() = MetricValue::Counter { value: 0f64 };
@@ -352,18 +342,19 @@ impl Aggregate {
         // kind must not gate the update or mixed-kind series get undercounted.
         existing.1.merge(metadata);
         if !existing.0.update(&count_data) {
-            updates_failed.emit(Count(1));
+            self.updates_failed.emit(Count(1));
         }
     }
 
     fn record_comparison_in_map(
-        map: &mut HashMap<MetricSeries, MetricEntry>,
+        &mut self,
+        bucket_key: BucketKey,
         series: MetricSeries,
         data: MetricData,
         metadata: EventMetadata,
         mode: AggregationMode,
-        updates_failed: &Registered<AggregateUpdateFailed>,
     ) {
+        let map = self.event_time_buckets.entry(bucket_key).or_default();
         match data.kind {
             MetricKind::Incremental => (),
             MetricKind::Absolute => match map.entry(series) {
@@ -398,7 +389,7 @@ impl Aggregate {
                             existing.1.merge(metadata);
                         }
                     } else {
-                        updates_failed.emit(Count(1));
+                        self.updates_failed.emit(Count(1));
                         Self::replace_entry(existing, data, metadata);
                     }
                 }
