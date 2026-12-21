@@ -19,38 +19,60 @@ jobs:
       actions: read
       pull-requests: write
     steps:
-      # The check run uploads this artifact only when docs are stale and the fix could not be pushed.
-      # Every other failure (build errors, push succeeded, runs that never started) has nothing to say.
-      - name: Check for PR metadata
-        id: metadata
+      - name: Comment on PR when docs are stale
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
+            const repository = context.repo;
+            const run = context.payload.workflow_run;
+
+            // The artifact signals stale docs. The run and PR records identify the target.
             const { data } = await github.rest.actions.listWorkflowRunArtifacts({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              run_id: context.payload.workflow_run.id,
+              ...repository,
+              run_id: run.id,
               name: 'vrl-docs-check-pr',
             });
-            core.setOutput('found', data.total_count > 0 ? 'true' : 'false');
+            if (!data.artifacts.some(artifact => !artifact.expired)) {
+              return;
+            }
 
-      - name: Download PR metadata
-        if: steps.metadata.outputs.found == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: vrl-docs-check-pr
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ github.token }}
+            const headRepository = run.head_repository;
+            if (!headRepository?.id || !run.head_branch || !run.head_sha) {
+              core.info('Skipping docs reminder because the run lacks a source repository, branch, or commit.');
+              return;
+            }
 
-      - name: Comment on PR
-        if: steps.metadata.outputs.found == 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          script: |
-            const fs = require('fs');
-            const prNumber = parseInt(fs.readFileSync('pr-number', 'utf8').trim(), 10);
-            if (isNaN(prNumber)) {
-              core.setFailed('Invalid PR number');
+            let candidates = run.pull_requests ?? [];
+            if (candidates.length === 0 && headRepository.owner?.login) {
+              // GitHub can omit pull_requests for forks. Count closed PRs too, since one
+              // of them may have been open when the run was created.
+              const branchPullRequests = await github.paginate(github.rest.pulls.list, {
+                ...repository,
+                head: `${headRepository.owner.login}:${run.head_branch}`,
+                state: 'all',
+                per_page: 100,
+              });
+              candidates = branchPullRequests.filter(pr => pr.created_at <= run.created_at);
+            }
+
+            if (candidates.length !== 1) {
+              core.info('Skipping docs reminder because the triggering PR could not be identified uniquely.');
+              return;
+            }
+
+            const prNumber = candidates[0].number;
+            const { data: pullRequest } = await github.rest.pulls.get({
+              ...repository,
+              pull_number: prNumber,
+            });
+            if (
+              pullRequest.state !== 'open' ||
+              pullRequest.base.repo.id !== context.payload.repository.id ||
+              pullRequest.head.repo?.id !== headRepository.id ||
+              pullRequest.head.ref !== run.head_branch ||
+              pullRequest.head.sha !== run.head_sha
+            ) {
+              core.info('Skipping docs reminder because the PR is closed or its source differs from the run.');
               return;
             }
 
@@ -58,22 +80,19 @@ jobs:
             const body = marker + '\nThe `docs/generated/` folder is out of date but I was unable to push the fix automatically.\n\nPlease run the following and commit the result:\n\n```\nmake generate-vector-vrl-docs\n```';
 
             const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              ...repository,
               issue_number: prNumber,
             });
             const existing = comments.find(c => c.body.startsWith(marker));
             if (existing) {
               await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                ...repository,
                 comment_id: existing.id,
                 body,
               });
             } else {
               await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                ...repository,
                 issue_number: prNumber,
                 body,
               });
