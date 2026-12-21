@@ -25,6 +25,7 @@ use crate::{
 pub(super) struct HttpSinkRequestBuilder {
     method: HttpMethod,
     auth: Option<Auth>,
+    prepared_bearer: bool,
     static_headers: Vec<(HeaderName, HeaderValue)>,
     content_type: Option<String>,
     content_encoding: Option<String>,
@@ -38,6 +39,7 @@ impl HttpSinkRequestBuilder {
     pub(super) const fn new(
         method: HttpMethod,
         auth: Option<Auth>,
+        prepared_bearer: bool,
         static_headers: Vec<(HeaderName, HeaderValue)>,
         content_type: Option<String>,
         content_encoding: Option<String>,
@@ -45,6 +47,7 @@ impl HttpSinkRequestBuilder {
         Self {
             method,
             auth,
+            prepared_bearer,
             static_headers,
             content_type,
             content_encoding,
@@ -60,6 +63,9 @@ impl HttpServiceRequestBuilder<PartitionKey> for HttpSinkRequestBuilder {
         let metadata = request.get_additional_metadata();
         let uri_serde = UriSerde::from_str(&metadata.uri)?;
 
+        if self.prepared_bearer && uri_serde.auth.is_some() {
+            return Err("Two authorization credentials was provided.".into());
+        }
         let auth = self.auth.choose_one(&uri_serde.auth)?;
 
         let method: Method = self.method.into();

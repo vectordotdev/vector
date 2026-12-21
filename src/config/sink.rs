@@ -24,7 +24,10 @@ use super::{
 };
 use vector_lib::extra_context::ExtraContext;
 
-use crate::sinks::{Healthcheck, util::UriSerde};
+use crate::{
+    http::BearerSecret,
+    sinks::{Healthcheck, util::UriSerde},
+};
 
 pub type BoxedSink = Box<dyn SinkConfig>;
 
@@ -115,6 +118,10 @@ where
     #[serde(skip)]
     #[debug(skip)]
     pub(crate) validated: Option<Arc<dyn Any + Send + Sync>>,
+
+    #[serde(skip)]
+    #[debug(skip)]
+    pub(crate) bearer_secret: Option<BearerSecret>,
 }
 
 impl<T> SinkOuter<T>
@@ -136,7 +143,8 @@ where
     ///
     /// Panics if the validated state is missing because the sink was not validated during
     /// config compilation, or if its type does not match the sink's expected validated state type.
-    pub async fn build(&self, cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
+    pub async fn build(&self, mut cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
+        cx.bearer_secret.clone_from(&self.bearer_secret);
         let validated = self
             .validated
             .as_ref()
@@ -159,6 +167,7 @@ where
             measure_cpu_usage: false,
             graph: GraphConfig::default(),
             validated: None,
+            bearer_secret: None,
         }
     }
 
@@ -220,6 +229,7 @@ where
             measure_cpu_usage: self.measure_cpu_usage,
             graph: self.graph,
             validated: self.validated,
+            bearer_secret: self.bearer_secret,
         }
     }
 }
@@ -355,6 +365,8 @@ pub struct SinkContext {
     /// retrying against a destination that is being reconfigured. `None` when the sink is not
     /// run by a topology.
     pub input_detach: Option<Tripwire>,
+
+    pub(crate) bearer_secret: Option<BearerSecret>,
 }
 
 impl Default for SinkContext {
@@ -375,6 +387,7 @@ impl Default for SinkContext {
             app_name_slug: crate::get_slugified_app_name(),
             extra_context: ExtraContext::default(),
             input_detach: None,
+            bearer_secret: None,
         }
     }
 }

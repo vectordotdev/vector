@@ -35,6 +35,40 @@ use vector_lib::{
 use crate::aws::AwsAuthentication;
 use crate::internal_events::{HttpServerRequestReceived, HttpServerResponseSent};
 
+pub(crate) type BearerSecret = crate::secrets::RefreshableSecret<http::HeaderValue>;
+
+#[cfg_attr(
+    not(feature = "sinks-http"),
+    allow(
+        dead_code,
+        reason = "Only the HTTP sink constructs prepared bearer tokens."
+    )
+)]
+#[derive(Clone, Debug)]
+pub(crate) enum BearerToken {
+    Fixed(http::HeaderValue),
+    Live(crate::secrets::SecretSubscription<http::HeaderValue>),
+}
+
+impl BearerToken {
+    pub(crate) async fn header(&self) -> crate::Result<http::HeaderValue> {
+        match self {
+            Self::Fixed(header) => Ok(header.clone()),
+            Self::Live(secret) => secret.value().await,
+        }
+    }
+}
+
+pub(crate) fn prepare_bearer_header(token: &SensitiveString) -> crate::Result<http::HeaderValue> {
+    let mut headers = http::HeaderMap::new();
+    headers.typed_insert(Authorization::bearer(token.inner())?);
+    let mut header = headers
+        .remove(http::header::AUTHORIZATION)
+        .expect("typed authorization inserts a header");
+    header.set_sensitive(true);
+    Ok(header)
+}
+
 pub mod status {
     pub const FORBIDDEN: u16 = 403;
     pub const NOT_FOUND: u16 = 404;

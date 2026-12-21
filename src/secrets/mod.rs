@@ -14,7 +14,17 @@ mod aws_secrets_manager;
 mod directory;
 mod exec;
 mod file;
+#[cfg_attr(
+    not(feature = "sinks-http"),
+    allow(
+        dead_code,
+        reason = "Runtime secret refresh is consumed by the HTTP sink."
+    )
+)]
+mod refresh;
 mod test;
+
+pub(crate) use refresh::{RefreshableSecret, SecretSubscription, SecretValue};
 
 ///	Configuration options to retrieve secrets from external backend in order to avoid storing secrets in plaintext
 /// in Vector config. Multiple backends can be configured. Use `SECRET[<backend_name>.<secret_key>]` to tell Vector to retrieve the secret. This placeholder is replaced by the secret
@@ -48,8 +58,9 @@ mod test;
 ///
 /// If an error occurred while reading the file or retrieving the secrets, Vector logs the error and exits.
 ///
-/// Secrets are loaded when Vector starts or if Vector receives a `SIGHUP` signal triggering its
-/// configuration reload process.
+/// Secrets are loaded at startup and on configuration reload. An exec response for a whole-value
+/// `SECRET[...]` reference in an HTTP or OTLP/HTTP bearer token can include optional RFC 3339
+/// `refresh_at` and `expires_at` timestamps. Vector refreshes those tokens at runtime.
 #[allow(clippy::large_enum_variant)]
 #[configurable_component]
 #[derive(Clone, Debug)]
@@ -85,6 +96,24 @@ impl vector_lib::configurable::NamedComponent for SecretBackends {
             #[cfg(feature = "secrets-aws_secrets_manager")]
             Self::AwsSecretsManager(config) => config.get_component_name(),
             Self::Test(config) => config.get_component_name(),
+        }
+    }
+}
+
+impl SecretBackends {
+    pub(crate) async fn retrieve_values(
+        &mut self,
+        keys: HashSet<String>,
+        signal_rx: &mut signal::SignalRx,
+    ) -> crate::Result<HashMap<String, SecretValue>> {
+        match self {
+            Self::Exec(backend) => backend.retrieve_values(keys, signal_rx).await,
+            _ => Ok(self
+                .retrieve(keys, signal_rx)
+                .await?
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect()),
         }
     }
 }

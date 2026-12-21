@@ -231,15 +231,18 @@ pub(crate) async fn load_builder_from_prepared_with_secrets(
     allow_empty: bool,
 ) -> Result<ConfigBuilder, Vec<String>> {
     let secrets_backends_loader = SecretBackendLoader::default().load_prepared(&inputs)?;
-    let secrets = secrets_backends_loader
-        .retrieve_secrets(signal_handler)
+    let mut secrets = secrets_backends_loader
+        .resolve(signal_handler)
         .await
         .map_err(|e| vec![e])?;
 
-    inputs.substitute_secrets(&secrets);
-    ConfigBuilderLoader::default()
+    let references = inputs.bearer_secret_references(&secrets.values);
+    inputs.substitute_secrets(&secrets.values);
+    let mut builder = ConfigBuilderLoader::default()
         .allow_empty(allow_empty)
-        .load_prepared(&inputs)
+        .load_prepared(&inputs)?;
+    secrets.bind_bearer(references, &mut builder, signal_handler)?;
+    Ok(builder)
 }
 
 /// Loads a `Config` from a string in the given format, resolving `SECRET[...]` placeholders from

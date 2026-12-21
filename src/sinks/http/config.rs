@@ -17,8 +17,10 @@ use vector_lib::config::proxy::ProxyConfig;
 use vector_lib::serde::AsciiChar;
 
 use super::{
-    encoder::HttpEncoder, request_builder::HttpRequestBuilder, service::HttpSinkRequestBuilder,
-    sink::HttpSink,
+    encoder::HttpEncoder,
+    request_builder::HttpRequestBuilder,
+    service::HttpSinkRequestBuilder,
+    sink::{HttpSink, PartitionKey},
 };
 #[cfg(feature = "aws-core")]
 use crate::aws::AwsAuthentication;
@@ -27,7 +29,7 @@ use crate::sinks::util::http::SigV4Config;
 use crate::{
     codecs::{EncodingConfigWithFraming, SinkType},
     config::ValidatedSink,
-    http::{Auth, HttpClient, MaybeAuth},
+    http::{Auth, BearerToken, HttpClient, MaybeAuth, prepare_bearer_header},
     sinks::{
         prelude::*,
         util::{
@@ -179,12 +181,21 @@ impl GenerateConfig for HttpSinkConfig {
     }
 }
 
-async fn healthcheck(uri: UriSerde, auth: Option<Auth>, client: HttpClient) -> crate::Result<()> {
+async fn healthcheck(
+    uri: UriSerde,
+    auth: Option<Auth>,
+    bearer: Option<BearerToken>,
+    client: HttpClient,
+) -> crate::Result<()> {
     let auth = auth.choose_one(&uri.auth)?;
     let uri = uri.with_default_parts();
     let mut request = Request::head(uri.uri).body(empty_body())?;
 
-    if let Some(auth) = auth {
+    if let Some(bearer) = bearer {
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, bearer.header().await?);
+    } else if let Some(auth) = auth {
         auth.apply(&mut request);
     }
 
@@ -441,17 +452,55 @@ impl ValidatedSink for HttpSinkConfig {
 }
 
 impl HttpSinkConfig {
+    #[cfg_attr(
+        not(feature = "aws-core"),
+        allow(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "AWS authentication needs asynchronous credential resolution."
+        )
+    )]
+    async fn build_http_service(
+        &self,
+        client: HttpClient,
+        request_builder: HttpSinkRequestBuilder,
+        bearer: Option<BearerToken>,
+    ) -> crate::Result<HttpService<HttpSinkRequestBuilder, PartitionKey>> {
+        Ok(match &self.auth {
+            #[cfg(feature = "aws-core")]
+            Some(Auth::Aws { auth, service }) => {
+                let default_region = crate::aws::region_provider(&ProxyConfig::default(), None)?
+                    .region()
+                    .await;
+                let region = (match &auth {
+                    AwsAuthentication::AccessKey { region, .. }
+                    | AwsAuthentication::Role { region, .. }
+                    | AwsAuthentication::Default { region, .. } => region.clone(),
+                    AwsAuthentication::File { .. } => None,
+                })
+                .map_or(default_region, |r| Some(Region::new(r)))
+                .expect("Region must be specified");
+
+                HttpService::new_with_sig_v4(
+                    client,
+                    request_builder,
+                    SigV4Config {
+                        shared_credentials_provider: auth
+                            .credentials_provider(region.clone(), &ProxyConfig::default(), None)
+                            .await?,
+                        region: region.clone(),
+                        service: service.clone(),
+                    },
+                )
+            }
+            _ => HttpService::new_with_bearer(client, request_builder, bearer),
+        })
+    }
+
     /// Builds the sink from the validated state. Confinement of the URI and
     /// templated headers happens here (not in `validate`) because the
     /// `component_name` threaded from the `opentelemetry`/`axiom` delegations
     /// must appear in per-template security warnings.
-    #[cfg_attr(
-        not(feature = "aws-core"),
-        expect(
-            clippy::unused_async,
-            reason = "AWS credential resolution requires await when aws-core is enabled."
-        )
-    )]
     pub(crate) async fn build_from_validated(
         &self,
         validated: &ValidatedHttp,
@@ -471,11 +520,24 @@ impl HttpSinkConfig {
         } = validated;
 
         let client = self.build_http_client(&cx)?;
+        let bearer = match (&self.auth, &cx.bearer_secret) {
+            (Some(Auth::Bearer { .. }), Some(secret)) => {
+                Some(BearerToken::Live(secret.subscribe()))
+            }
+            (Some(Auth::Bearer { token }), None) => {
+                prepare_bearer_header(token).ok().map(BearerToken::Fixed)
+            }
+            _ => None,
+        };
 
         let healthcheck = match cx.healthcheck.uri {
-            Some(healthcheck_uri) => {
-                healthcheck(healthcheck_uri, self.auth.clone(), client.clone()).boxed()
-            }
+            Some(healthcheck_uri) => healthcheck(
+                healthcheck_uri,
+                self.auth.clone(),
+                bearer.clone(),
+                client.clone(),
+            )
+            .boxed(),
             None => future::ok(()).boxed(),
         };
 
@@ -495,41 +557,20 @@ impl HttpSinkConfig {
 
         let http_sink_request_builder = HttpSinkRequestBuilder::new(
             self.method,
-            self.auth.clone(),
+            if bearer.is_some() {
+                None
+            } else {
+                self.auth.clone()
+            },
+            bearer.is_some(),
             converted_static_headers.clone(),
             content_type.clone(),
             content_encoding.clone(),
         );
 
-        let service = match &self.auth {
-            #[cfg(feature = "aws-core")]
-            Some(Auth::Aws { auth, service }) => {
-                let default_region = crate::aws::region_provider(&ProxyConfig::default(), None)?
-                    .region()
-                    .await;
-                let region = (match &auth {
-                    AwsAuthentication::AccessKey { region, .. }
-                    | AwsAuthentication::Role { region, .. }
-                    | AwsAuthentication::Default { region, .. } => region.clone(),
-                    AwsAuthentication::File { .. } => None,
-                })
-                .map_or(default_region, |r| Some(Region::new(r)))
-                .expect("Region must be specified");
-
-                HttpService::new_with_sig_v4(
-                    client,
-                    http_sink_request_builder,
-                    SigV4Config {
-                        shared_credentials_provider: auth
-                            .credentials_provider(region.clone(), &ProxyConfig::default(), None)
-                            .await?,
-                        region: region.clone(),
-                        service: service.clone(),
-                    },
-                )
-            }
-            _ => HttpService::new(client, http_sink_request_builder),
-        };
+        let service = self
+            .build_http_service(client, http_sink_request_builder, bearer)
+            .await?;
 
         let service = ServiceBuilder::new()
             .settings(

@@ -1,24 +1,23 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use futures::TryFutureExt;
 use indexmap::IndexMap;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use vector_lib::config::ComponentKey;
 
 use crate::{
-    config::{
-        SecretBackend,
-        loading::{
-            deserialize_config_map,
-            loader::{ConfigLoader, ConfigScope, LoadMode, ParsedInputs},
-            representation::ConfigMap,
-        },
+    config::loading::{
+        deserialize_config_map,
+        loader::{ConfigLoader, ConfigScope, LoadMode, ParsedInputs},
+        representation::ConfigMap,
     },
-    secrets::SecretBackends,
+    http::{BearerSecret, prepare_bearer_header},
+    secrets::{SecretBackends, SecretValue},
     signal,
 };
 
@@ -41,6 +40,50 @@ pub(super) const SECRET_KEY: &str = "secret";
 pub(crate) struct SecretBackendOuter {
     #[serde(default)]
     pub(crate) secret: IndexMap<ComponentKey, SecretBackends>,
+}
+
+#[derive(Default)]
+pub(super) struct ResolvedSecrets {
+    pub(super) values: HashMap<String, String>,
+    refreshable: HashMap<String, RefreshableValue>,
+}
+
+struct RefreshableValue {
+    backend: Arc<Mutex<SecretBackends>>,
+    key: String,
+    initial: SecretValue,
+}
+
+impl ResolvedSecrets {
+    pub(super) fn bind_bearer(
+        &mut self,
+        references: HashMap<ComponentKey, String>,
+        config: &mut crate::config::ConfigBuilder,
+        signals: &signal::SignalHandler,
+    ) -> Result<(), Vec<String>> {
+        let mut bound: HashMap<String, BearerSecret> = HashMap::new();
+        for (sink, reference) in references {
+            if let Some(value) = self.refreshable.remove(&reference) {
+                let secret = BearerSecret::new(
+                    value.backend,
+                    value.key,
+                    signals.clone_tx(),
+                    &value.initial,
+                    prepare_bearer_header,
+                )
+                .map_err(|error| {
+                    vec![format!("Sink {sink} has an invalid bearer secret: {error}")]
+                })?;
+                bound.insert(reference.clone(), secret);
+            }
+            if let Some(secret) = bound.get(&reference)
+                && let Some(sink) = config.sinks.get_mut(&sink)
+            {
+                sink.bearer_secret = Some(secret.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Loader for secrets backends.
@@ -114,25 +157,31 @@ impl SecretBackendLoader {
         Ok(self)
     }
 
-    /// Retrieve secrets from backends.
-    /// Returns an empty `HashMap` if there are no secrets to retrieve.
+    #[cfg(test)]
     pub(crate) async fn retrieve_secrets(
-        mut self,
+        self,
         signal_handler: &mut signal::SignalHandler,
     ) -> Result<HashMap<String, String>, String> {
+        Ok(self.resolve(signal_handler).await?.values)
+    }
+
+    pub(super) async fn resolve(
+        mut self,
+        signal_handler: &signal::SignalHandler,
+    ) -> Result<ResolvedSecrets, String> {
         if self.secret_keys.is_empty() {
             debug!(message = "No secret placeholder found, skipping secret resolution.");
-            return Ok(HashMap::new());
+            return Ok(ResolvedSecrets::default());
         }
 
         debug!(message = "Secret placeholders found, retrieving secrets from configured backends.");
-        let mut secrets: HashMap<String, String> = HashMap::new();
+        let mut secrets = ResolvedSecrets::default();
         let mut signal_rx = signal_handler.subscribe();
 
-        for (backend_name, keys) in &self.secret_keys {
-            let backend = self
+        for (backend_name, keys) in self.secret_keys {
+            let mut backend = self
                 .backends
-                .get_mut(&ComponentKey::from(backend_name.clone()))
+                .shift_remove(&ComponentKey::from(backend_name.clone()))
                 .ok_or_else(|| {
                     format!(
                         "Backend \"{backend_name}\" is required for secret retrieval but was not found in config."
@@ -141,15 +190,29 @@ impl SecretBackendLoader {
 
             debug!(message = "Retrieving secrets from a backend.", backend = ?backend_name, keys = ?keys);
             let backend_secrets = backend
-                .retrieve(keys.clone(), &mut signal_rx)
+                .retrieve_values(keys, &mut signal_rx)
                 .map_err(|e| {
                     format!("Error while retrieving secret from backend \"{backend_name}\": {e}.")
                 })
                 .await?;
 
-            for (k, v) in backend_secrets {
-                trace!(message = "Successfully retrieved a secret.", backend = ?backend_name, key = ?k);
-                secrets.insert(format!("{backend_name}.{k}"), v);
+            let backend = Arc::new(Mutex::new(backend));
+            for (key, initial) in backend_secrets {
+                trace!(message = "Successfully retrieved a secret.", backend = ?backend_name, ?key);
+                let reference = format!("{backend_name}.{key}");
+                secrets
+                    .values
+                    .insert(reference.clone(), initial.value.inner().to_owned());
+                if initial.refresh_at.is_some() || initial.expires_at.is_some() {
+                    secrets.refreshable.insert(
+                        reference,
+                        RefreshableValue {
+                            backend: Arc::clone(&backend),
+                            key,
+                            initial,
+                        },
+                    );
+                }
             }
         }
 

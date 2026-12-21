@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde_json::Value;
+use vector_lib::config::ComponentKey;
 
 use super::{
     ConfigPath, Format, component_name,
@@ -121,6 +122,33 @@ impl ParsedInputs {
         }
     }
 
+    /// Find the original token reference before substitution erases its provenance.
+    pub(super) fn bearer_secret_references(
+        &self,
+        values: &HashMap<String, String>,
+    ) -> HashMap<ComponentKey, String> {
+        let mut references = HashMap::new();
+        for batch in self.inputs.iter().flatten() {
+            let Ok(tree) = &batch.tree else { continue };
+            let sinks = match batch.scope {
+                ConfigScope::Root => tree.get("sinks"),
+                ConfigScope::Component(ComponentHint::Sink) => Some(tree),
+                ConfigScope::Component(_) => None,
+            };
+            if let Some(ConfigNode::Object(sinks)) = sinks {
+                for (id, sink) in sinks {
+                    let id = ComponentKey::from(id.clone());
+                    if let Some(reference) = bearer_secret_reference(sink, values) {
+                        references.insert(id, reference);
+                    } else {
+                        references.remove(&id);
+                    }
+                }
+            }
+        }
+        references
+    }
+
     pub(crate) fn substitute_secrets(&mut self, secrets: &HashMap<String, String>) {
         if self.secrets_substituted {
             return;
@@ -179,6 +207,32 @@ impl ParsedInputs {
             Err(errors)
         }
     }
+}
+
+fn bearer_secret_reference(sink: &ConfigNode, values: &HashMap<String, String>) -> Option<String> {
+    let resolve = |node: &ConfigNode, field: &str| {
+        secret::interpolate(node.get(field)?.as_str()?, values).ok()
+    };
+    let transport = match resolve(sink, "type")?.as_str() {
+        "http" => sink,
+        "opentelemetry" => match sink.get("protocol")? {
+            protocol @ ConfigNode::Object(_)
+                if resolve(protocol, "type").as_deref() == Some("http") =>
+            {
+                protocol
+            }
+            _ if resolve(sink, "protocol").as_deref() == Some("http") => sink,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let auth = transport.get("auth")?;
+    if resolve(auth, "strategy").as_deref() != Some("bearer") {
+        return None;
+    }
+    let token = auth.get("token")?.as_str()?;
+    let captures = COLLECTOR.captures(token)?;
+    (captures.get(0)?.as_str() == token).then(|| format!("{}.{}", &captures[1], &captures[2]))
 }
 
 fn resolve_batch(

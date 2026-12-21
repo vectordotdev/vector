@@ -44,6 +44,20 @@ impl ConfigNode {
         }
     }
 
+    pub(super) fn get(&self, key: &str) -> Option<&Self> {
+        match self {
+            Self::Object(fields) => fields.get(key),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Scalar(values) => values.last().and_then(Value::as_str),
+            _ => None,
+        }
+    }
+
     pub(super) fn into_fields(self) -> IndexMap<String, Self> {
         match self {
             Self::Object(fields) => fields,

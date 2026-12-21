@@ -22,10 +22,17 @@ impl ConfigDiff {
 
     #[must_use]
     pub fn new(old: &Config, new: &Config, components_to_reload: HashSet<ComponentKey>) -> Self {
+        let mut sinks = Difference::new(&old.sinks, &new.sinks, &components_to_reload);
+        sinks
+            .to_change
+            .extend(old.sinks.iter().filter_map(|(key, sink)| {
+                let replacement = new.sinks.get(key)?;
+                (sink.bearer_secret != replacement.bearer_secret).then(|| key.clone())
+            }));
         ConfigDiff {
             sources: Difference::new(&old.sources, &new.sources, &components_to_reload),
             transforms: Difference::new(&old.transforms, &new.transforms, &components_to_reload),
-            sinks: Difference::new(&old.sinks, &new.sinks, &components_to_reload),
+            sinks,
             enrichment_tables: EnrichmentTableDiff::new(
                 &old.enrichment_tables,
                 &new.enrichment_tables,

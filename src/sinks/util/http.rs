@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     event::Event,
-    http::HttpClient,
+    http::{BearerToken, HttpClient},
     internal_events::{EndpointBytesSent, SinkRequestBuildError},
     sinks::prelude::*,
 };
@@ -479,10 +479,15 @@ impl DriverResponse for HttpResponse {
 #[derive(Clone)]
 pub struct HttpService<B, T: Send> {
     client: HttpClient,
-    request_builder: Arc<B>,
+    request: Arc<HttpRequestBuilder<B>>,
     #[cfg(feature = "aws-core")]
     sig_v4_config: Option<Arc<SigV4Config>>,
     _phantom: PhantomData<fn() -> T>,
+}
+
+struct HttpRequestBuilder<B> {
+    builder: B,
+    bearer: Option<BearerToken>,
 }
 
 impl<B, T> HttpService<B, T>
@@ -491,9 +496,17 @@ where
     T: Send + 'static,
 {
     pub fn new(client: HttpClient, request_builder: B) -> Self {
+        Self::new_with_bearer(client, request_builder, None)
+    }
+
+    pub(in crate::sinks) fn new_with_bearer(
+        client: HttpClient,
+        builder: B,
+        bearer: Option<BearerToken>,
+    ) -> Self {
         Self {
             client,
-            request_builder: Arc::new(request_builder),
+            request: Arc::new(HttpRequestBuilder { builder, bearer }),
             #[cfg(feature = "aws-core")]
             sig_v4_config: None,
             _phantom: PhantomData,
@@ -551,7 +564,7 @@ where
     }
 
     fn call(&mut self, mut request: HttpRequest<T>) -> Self::Future {
-        let request_builder = Arc::clone(&self.request_builder);
+        let request_builder = Arc::clone(&self.request);
         let client = self.client.clone();
         #[cfg(feature = "aws-core")]
         let sig_v4_config = self.sig_v4_config.clone();
@@ -560,12 +573,17 @@ where
         let events_byte_size = metadata.into_events_estimated_json_encoded_byte_size();
 
         Box::pin(async move {
-            let request = request_builder
+            let mut request = request_builder
+                .builder
                 .build(request)
                 .inspect_err(|error| {
                     emit(SinkRequestBuildError { error });
                 })
                 .map_err(HttpError::from)?;
+            if let Some(bearer) = &request_builder.bearer {
+                let header = bearer.header().await.map_err(HttpError::new)?;
+                request.headers_mut().insert(header::AUTHORIZATION, header);
+            }
             #[cfg(feature = "aws-core")]
             let request = sign_request(request, sig_v4_config.as_deref()).await?;
             let byte_size = request.body().len();

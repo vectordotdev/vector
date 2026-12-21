@@ -1304,3 +1304,149 @@ async fn sends_through_authenticated_proxy() {
 
     drop(trigger);
 }
+
+#[cfg(all(unix, feature = "sources-demo_logs", feature = "sinks-opentelemetry"))]
+fn refreshable_bearer_config(addr: std::net::SocketAddr, path: &std::path::Path) -> String {
+    serde_yaml::to_string(&serde_json::json!({
+        "sources": {"demo": {"type": "demo_logs", "format": "json"}},
+        "secret": {"local": {"type": "exec", "command": ["cat", path.to_str().unwrap()]}},
+        "sinks": {
+            "http": {
+                "type": "http",
+                "inputs": ["demo"],
+                "uri": format!("http://{addr}/http"),
+                "encoding": {"codec": "json"},
+                "batch": {"max_events": 1},
+                "auth": {"strategy": "bearer", "token": "SECRET[local.token]"},
+            },
+            "otlp": {
+                "type": "opentelemetry",
+                "protocol": "http",
+                "inputs": ["demo"],
+                "uri": format!("http://{addr}/v1/logs"),
+                "encoding": {"codec": "otlp"},
+                "batch": {"max_events": 1},
+                "auth": {"strategy": "bearer", "token": "SECRET[local.token]"},
+            },
+            "static": {
+                "type": "http",
+                "inputs": ["demo"],
+                "uri": format!("http://{addr}/static"),
+                "encoding": {"codec": "json"},
+                "auth": {"strategy": "bearer", "token": "SECRET[local.static]"},
+            },
+            "embedded": {
+                "type": "http",
+                "inputs": ["demo"],
+                "uri": format!("http://{addr}/embedded"),
+                "encoding": {"codec": "json"},
+                "auth": {"strategy": "bearer", "token": "prefix-SECRET[local.token]"},
+            },
+        },
+    }))
+    .unwrap()
+}
+
+#[cfg(all(unix, feature = "sources-demo_logs", feature = "sinks-opentelemetry"))]
+#[tokio::test]
+async fn refreshable_bearer_secret_is_shared_by_http_and_otlp() {
+    let (_port, addr) = next_addr();
+    let (mut requests, trigger, server) = build_test_server(addr);
+    let server = tokio::spawn(server);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("secret.json");
+    let expires_at = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    let write_token = |token, refresh_at| {
+        let next = temp.path().join("secret.next");
+        let response = serde_json::json!({
+            "token": {
+                "value": token,
+                "expires_at": expires_at,
+                "refresh_at": refresh_at,
+            },
+            "static": {"value": "static-token"},
+        });
+        std::fs::write(&next, response.to_string()).unwrap();
+        std::fs::rename(next, &path).unwrap();
+    };
+    write_token(
+        "old-token",
+        chrono::Utc::now() - chrono::TimeDelta::seconds(1),
+    );
+
+    let yaml = refreshable_bearer_config(addr, &path);
+    let (mut signals, _signal_rx) = crate::signal::SignalHandler::new();
+    let config = crate::config::load_from_str_with_secrets(
+        &yaml,
+        crate::config::Format::Yaml,
+        &mut signals,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let http = config.sink(&"http".into()).unwrap();
+    let otlp = config.sink(&"otlp".into()).unwrap();
+    let shared = http.bearer_secret.as_ref().expect("live HTTP token");
+    assert_eq!(otlp.bearer_secret.as_ref(), Some(shared));
+    for name in ["static", "embedded"] {
+        assert!(config.sink(&name.into()).unwrap().bearer_secret.is_none());
+    }
+
+    let refreshed = crate::config::load_from_str_with_secrets(
+        &yaml,
+        crate::config::Format::Yaml,
+        &mut signals,
+        false,
+    )
+    .await
+    .unwrap();
+    let diff =
+        crate::config::ConfigDiff::new(&config, &refreshed, std::collections::HashSet::new());
+    assert_eq!(
+        diff.sinks.to_change,
+        std::collections::HashSet::from(["http".into(), "otlp".into()])
+    );
+
+    let (http, _) = http.build(SinkContext::default()).await.unwrap();
+    let (otlp, _) = otlp.build(SinkContext::default()).await.unwrap();
+    let (mut http_tx, http_rx) = futures::channel::mpsc::channel(1);
+    let (mut otlp_tx, otlp_rx) = futures::channel::mpsc::channel(1);
+    let http_task = tokio::spawn(http.run(http_rx));
+    let otlp_task = tokio::spawn(otlp.run(otlp_rx));
+    let subscription = shared.subscribe();
+
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        for token in ["Bearer old-token", "Bearer new-token"] {
+            http_tx
+                .try_send(Event::Log(LogEvent::from("http")).into())
+                .unwrap();
+            otlp_tx
+                .try_send(Event::Log(LogEvent::from("otlp")).into())
+                .unwrap();
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let (request, _) = requests.next().await.unwrap();
+                assert_eq!(request.headers[http::header::AUTHORIZATION], token);
+                paths.push(request.uri.path().to_owned());
+            }
+            paths.sort_unstable();
+            assert_eq!(paths, ["/http", "/v1/logs"]);
+
+            if token == "Bearer old-token" {
+                write_token("new-token", expires_at - chrono::TimeDelta::minutes(5));
+                while subscription.value().await.unwrap() != "Bearer new-token" {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    drop((http_tx, otlp_tx));
+    http_task.await.unwrap().unwrap();
+    otlp_task.await.unwrap().unwrap();
+    drop(trigger);
+    server.await.unwrap().unwrap();
+}
