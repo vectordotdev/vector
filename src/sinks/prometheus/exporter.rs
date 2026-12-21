@@ -249,6 +249,8 @@ struct PrometheusExporter {
     cutoff_captured: Option<Arc<tokio::sync::Notify>>,
     #[cfg(test)]
     before_convert_distribution: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 
 /// Accept stream that drops `_closed` after it closes its listener.
@@ -542,7 +544,17 @@ impl PrometheusExporter {
             cutoff_captured: None,
             #[cfg(test)]
             before_convert_distribution: None,
+            #[cfg(test)]
+            clock: None,
         }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
     }
 
     async fn start_server_if_needed(&mut self) -> crate::Result<()> {
@@ -641,7 +653,7 @@ impl PrometheusExporter {
         metrics: &mut IndexMap<MetricRef, (Metric, MetricMetadata)>,
         mut metric: Metric,
         now: Instant,
-    ) {
+    ) -> Option<usize> {
         let finalizers = metric.take_finalizers();
 
         if !metric_identifiers_have_no_line_breaks(
@@ -650,7 +662,7 @@ impl PrometheusExporter {
         ) {
             emit(PrometheusInvalidMetricError {});
             finalizers.update_status(EventStatus::Rejected);
-            return;
+            return None;
         }
 
         let flush_period = self.config.flush_period_secs;
@@ -666,7 +678,7 @@ impl PrometheusExporter {
                 value: agg_histogram_discriminant(),
                 bounds: MetricBounds::Slice(&self.config.buckets),
             };
-            if let Some((existing, metadata)) = metrics.get_mut(&lookup)
+            if let Some((index, _, (existing, metadata))) = metrics.get_full_mut(&lookup)
                 && let MetricValue::AggregatedHistogram {
                     buckets,
                     count,
@@ -703,7 +715,7 @@ impl PrometheusExporter {
                 }
                 metadata.refresh_at(now);
                 finalizers.update_status(EventStatus::Delivered);
-                return;
+                return Some(index);
             }
         }
 
@@ -718,7 +730,7 @@ impl PrometheusExporter {
         }
 
         let lookup = MetricLookup::from_metric(&metric);
-        if let Some((existing, metadata)) = metrics.get_mut(&lookup) {
+        let index = if let Some((index, _, (existing, metadata))) = metrics.get_full_mut(&lookup) {
             if metric.kind() == MetricKind::Incremental && existing.value_mut().add(metric.value())
             {
                 existing.data_mut().time = MetricTime {
@@ -738,18 +750,22 @@ impl PrometheusExporter {
                 };
             }
             metadata.refresh_at(now);
+            index
         } else {
             let normalized = if metric.kind() == MetricKind::Incremental {
                 metric.into_absolute()
             } else {
                 metric
             };
-            metrics.insert(
-                MetricRef::from_metric(&normalized),
-                (normalized, MetricMetadata::new_at(now, flush_period)),
-            );
-        }
+            metrics
+                .insert_full(
+                    MetricRef::from_metric(&normalized),
+                    (normalized, MetricMetadata::new_at(now, flush_period)),
+                )
+                .0
+        };
         finalizers.update_status(EventStatus::Delivered);
+        Some(index)
     }
 }
 
@@ -799,7 +815,7 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
             SinkError::new(error)
         })?;
 
-        let mut last_flush = Instant::now();
+        let mut last_flush = self.now();
         let flush_period = self.config.flush_period_secs;
         let mut batch = Vec::new();
         let mut eof = false;
@@ -817,7 +833,7 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
                 *chunk_cutoff = None;
                 None
             } else {
-                let cutoff = chunk_cutoff.take().unwrap_or_else(Instant::now);
+                let cutoff = chunk_cutoff.take().unwrap_or_else(|| self.now());
                 #[cfg(test)]
                 if let Some(notify) = &self.cutoff_captured {
                     notify.notify_one();
@@ -838,9 +854,26 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
                 metrics.retain(|_metric_ref, (_, metadata)| !metadata.has_expired(sweep_cutoff));
             }
 
-            let now = Instant::now();
-            for metric in chunk.drain(..) {
-                self.record_metric(&mut metrics, metric, now);
+            let now = self.now();
+            if flush_period.is_zero() {
+                for metric in chunk.drain(..) {
+                    self.record_metric(&mut metrics, metric, now);
+                }
+                return;
+            }
+            let touched: Vec<usize> = chunk
+                .drain(..)
+                .filter_map(|metric| self.record_metric(&mut metrics, metric, now))
+                .collect();
+            // Recording can be slow (histogram conversion, sample merging), so restart TTLs from
+            // when the chunk finished rather than from when it started.
+            let done = self.now();
+            if done > now {
+                for &index in &touched {
+                    if let Some((_, (_, metadata))) = metrics.get_index_mut(index) {
+                        metadata.refresh_at(done);
+                    }
+                }
             }
         };
 
@@ -857,7 +890,7 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
             {
                 if !flush_period.is_zero() {
                     flush_chunk(chunk, chunk_cutoff, last_flush);
-                    *chunk_cutoff = Some(Instant::now());
+                    *chunk_cutoff = Some(self.now());
                 }
                 #[cfg(test)]
                 if let Some(hook) = &self.before_convert_distribution {
@@ -866,7 +899,9 @@ impl StreamSink<EventArray, SinkError> for PrometheusExporter {
                 metric = self.convert_distribution(metric);
             }
             chunk.push(metric);
-            if chunk.len() >= MAX_BATCH_EVENTS {
+            // A converted summary carries its own pre-conversion cutoff; flush it alone so later
+            // metrics in the batch are swept against a fresh cutoff.
+            if chunk_cutoff.is_some() || chunk.len() >= MAX_BATCH_EVENTS {
                 flush_chunk(chunk, chunk_cutoff, last_flush);
             }
         };
@@ -2224,6 +2259,7 @@ mod tests {
         counter_ref: &MetricRef,
         tx: &tokio::sync::mpsc::UnboundedSender<EventArray>,
         cutoff_captured: &tokio::sync::Notify,
+        clock: &std::sync::Mutex<Instant>,
         increment: Metric,
     ) -> Instant {
         let (locked_tx, locked_rx) = oneshot::channel();
@@ -2249,12 +2285,13 @@ mod tests {
         cutoff_captured.notified().await;
         assert_eq!(inc_rx.try_recv(), Err(TryRecvError::Empty));
 
-        let wait_until = expires_at + std::time::Duration::from_millis(50);
-        if let Some(remaining) = wait_until.checked_duration_since(Instant::now()) {
-            time::sleep(remaining).await;
-        }
+        // Advance the injected clock past the deadline while the scrape still holds the lock.
+        let release_time = {
+            let mut now = clock.lock().unwrap();
+            *now = (*now).max(expires_at + std::time::Duration::from_millis(50));
+            *now
+        };
         assert_eq!(inc_rx.try_recv(), Err(TryRecvError::Empty));
-        let release_time = Instant::now();
         release_tx.send(()).unwrap();
         scrape_thread.join().unwrap();
 
@@ -2276,8 +2313,11 @@ mod tests {
             ..Default::default()
         };
         let cutoff_captured = Arc::new(Notify::new());
+        let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
         let mut sink = PrometheusExporter::new(config);
         sink.cutoff_captured = Some(Arc::clone(&cutoff_captured));
+        let sink_clock = Arc::clone(&clock);
+        sink.clock = Some(Arc::new(move || *sink_clock.lock().unwrap()));
         let metrics_handle = Arc::clone(&sink.metrics);
 
         let (tx, rx) = mpsc::unbounded_channel::<EventArray>();
@@ -2318,6 +2358,7 @@ mod tests {
             &counter_ref,
             &tx,
             &cutoff_captured,
+            &clock,
             make_increment(1.0),
         )
         .await;
@@ -2341,6 +2382,7 @@ mod tests {
             &counter_ref,
             &tx,
             &cutoff_captured,
+            &clock,
             make_increment(2.0),
         )
         .await;
@@ -2437,6 +2479,84 @@ mod tests {
                 other => panic!("expected Sketch, got {other:?}"),
             }
             assert!(metadata.expires_at >= post_expiry + flush_period);
+        }
+
+        drop(tx);
+        sink_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn summary_cutoff_does_not_shield_later_metrics_from_sweep() {
+        use std::sync::Mutex;
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::UnboundedReceiverStream;
+
+        let (_guard, address) = next_addr();
+        let flush_period = std::time::Duration::from_millis(500);
+        let config = PrometheusExporterConfig {
+            address,
+            tls: None,
+            distributions_as_summaries: true,
+            flush_period_secs: flush_period,
+            ..Default::default()
+        };
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let advance_by: Arc<Mutex<Option<std::time::Duration>>> = Arc::new(Mutex::new(None));
+        let mut sink = PrometheusExporter::new(config);
+        let sink_clock = Arc::clone(&clock);
+        sink.clock = Some(Arc::new(move || *sink_clock.lock().unwrap()));
+        let hook_clock = Arc::clone(&clock);
+        let hook_advance = Arc::clone(&advance_by);
+        sink.before_convert_distribution = Some(Arc::new(move || {
+            if let Some(step) = hook_advance.lock().unwrap().take() {
+                *hook_clock.lock().unwrap() += step;
+            }
+        }));
+        let metrics_handle = Arc::clone(&sink.metrics);
+
+        let (tx, rx) = mpsc::unbounded_channel::<EventArray>();
+        let sink_handle =
+            tokio::spawn(VectorSink::Stream(Box::new(sink)).run(UnboundedReceiverStream::new(rx)));
+
+        let counter = |value: f64| {
+            Metric::new(
+                "idle_counter",
+                MetricKind::Incremental,
+                MetricValue::Counter { value },
+            )
+        };
+        let summary = Metric::new(
+            "slow_summary",
+            MetricKind::Incremental,
+            MetricValue::Distribution {
+                statistic: StatisticKind::Summary,
+                samples: samples!(1.0 => 1),
+            },
+        );
+
+        let mut init_array = EventArray::Metrics(vec![counter(5.0)]);
+        let init_rx = BatchNotifier::apply_to(std::slice::from_mut(&mut init_array));
+        tx.send(init_array).unwrap();
+        assert_eq!(init_rx.await, BatchStatus::Delivered);
+
+        // The counter idles for most of its window. Converting the summary then crosses its
+        // deadline and the sweep interval, so the counter's next increment must start from zero.
+        *clock.lock().unwrap() += std::time::Duration::from_millis(400);
+        *advance_by.lock().unwrap() = Some(std::time::Duration::from_millis(200));
+        let mut array = EventArray::Metrics(vec![summary, counter(1.0)]);
+        let rx_done = BatchNotifier::apply_to(std::slice::from_mut(&mut array));
+        tx.send(array).unwrap();
+        assert_eq!(rx_done.await, BatchStatus::Delivered);
+
+        {
+            let metrics = metrics_handle.read().unwrap();
+            let counter_ref = MetricRef::from_metric(&Metric::new(
+                "idle_counter",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 0.0 },
+            ));
+            let (metric, _) = metrics.get(&counter_ref).expect("counter should be re-created");
+            assert_eq!(metric.value(), &MetricValue::Counter { value: 1.0 });
         }
 
         drop(tx);
