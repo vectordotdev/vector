@@ -107,7 +107,8 @@ fn find_quantile(bins: &[(f64, u64)], p: f64) -> f64 {
         clippy::cast_precision_loss,
         reason = "Preserve rounded index conversion."
     )]
-    let index = (p * count as f64).round() as u64;
+    // A count above 2^53 can round up as a float.
+    let index = ((p * count as f64).round() as u64).min(count);
     find_sample(bins, index)
 }
 
@@ -263,6 +264,12 @@ mod test {
                 quantiles: vec![(0.25, 1.0), (0.75, 2.0)],
             }
         );
+    }
+
+    #[test]
+    fn quantile_doesnt_panic_on_a_large_count() {
+        let count = (1 << 53) + 3;
+        assert_eq!(find_quantile(&[(1.0, 1), (2.0, count)], 1.0), 2.0);
     }
 
     #[test]
