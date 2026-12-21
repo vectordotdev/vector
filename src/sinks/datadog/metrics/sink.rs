@@ -260,6 +260,10 @@ fn sort_and_collapse_counters_by_series_and_timestamp(
     aggregate_counts_enabled: bool,
 ) -> Vec<Metric> {
     let now_ts = Utc::now().timestamp();
+    let counter_interval = |metric: &Metric| match metric.value() {
+        MetricValue::Counter { .. } => encode_interval(metric),
+        _ => None,
+    };
 
     // Sort by series and timestamp which is required for the below dedupe to behave as desired.
     // This also tends to compress better than a random ordering by 2-3x (JSON encoded, deflate algorithm).
@@ -268,13 +272,13 @@ fn sort_and_collapse_counters_by_series_and_timestamp(
         (
             a.value().as_name(),
             a.series(),
-            encode_interval(a),
+            counter_interval(a),
             a.timestamp().map_or(now_ts, |dt| dt.timestamp()),
         )
             .cmp(&(
                 b.value().as_name(),
                 b.series(),
-                encode_interval(b),
+                counter_interval(b),
                 b.timestamp().map_or(now_ts, |dt| dt.timestamp()),
             ))
     });
@@ -289,7 +293,7 @@ fn sort_and_collapse_counters_by_series_and_timestamp(
         if aggregate_counts_enabled && left.interval_ms().is_none() {
             return false;
         }
-        if left.series() != right.series() || encode_interval(left) != encode_interval(right) {
+        if left.series() != right.series() || counter_interval(left) != counter_interval(right) {
             return false;
         }
 
@@ -623,6 +627,21 @@ mod tests {
 
     fn create_gauge(name: &str, value: f64) -> Metric {
         Metric::new(name, MetricKind::Incremental, MetricValue::Gauge { value })
+    }
+
+    #[test]
+    fn collapse_does_not_reorder_gauges_by_interval() {
+        let timestamp = Utc::now();
+        let input = vec![
+            create_gauge("requests", 3.0)
+                .with_timestamp(Some(timestamp))
+                .with_interval_ms(NonZeroU32::new(2_000)),
+            create_gauge("requests", 5.0)
+                .with_timestamp(Some(timestamp))
+                .with_interval_ms(NonZeroU32::new(1_000)),
+        ];
+        let output = sort_and_collapse_counters_by_series_and_timestamp(input.clone(), false);
+        assert_eq!(output, input);
     }
 
     #[test]
