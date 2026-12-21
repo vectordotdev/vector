@@ -9,9 +9,13 @@
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 use indoc::indoc;
+use serde_json::Value;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
-use crate::config::{ConfigBuilder, Format, loading::ConfigBuilderLoader};
+use crate::config::{
+    ConfigBuilder, Format,
+    loading::{ConfigBuilderLoader, ignored_fields},
+};
 
 const CONFIG: &str = indoc! {r#"
     sources:

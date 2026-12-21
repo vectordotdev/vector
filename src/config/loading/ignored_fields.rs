@@ -69,7 +69,8 @@ pub(super) fn find(map: &Map<String, Value>, hint: Option<ComponentHint>) -> Vec
 /// Returns the first source, transform, or sink type that has no schema, either because it does not
 /// exist or because it is only registered for deserialization.
 pub(super) fn component_type_without_schema(value: &Value) -> Option<&str> {
-    let kinds: [(&str, fn() -> Vec<&'static str>); 3] = [
+    type SchemaTypes = fn() -> Vec<&'static str>;
+    let kinds: [(&str, SchemaTypes); 3] = [
         ("sources", SourceDescription::types),
         ("transforms", TransformDescription::types),
         ("sinks", SinkDescription::types),
