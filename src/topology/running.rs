@@ -294,6 +294,11 @@ impl RunningTopology {
             trigger.cancel();
         }
 
+        // Release cloned `ControlChannel` senders stored in `self.watch` (for example while the
+        // gRPC API server remains alive in `NotServing` state during drain) so fanouts waiting on
+        // paused sinks observe control channel closure immediately.
+        self.watch.0.send_replace(TapResource::default());
+
         futures::future::join(source_shutdown_complete, shutdown_complete_future)
             .map(|((), graceful)| graceful)
     }

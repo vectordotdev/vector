@@ -2,26 +2,34 @@ use std::{
     collections::HashSet,
     net::{SocketAddr, TcpListener},
     num::{NonZeroU64, NonZeroUsize},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use futures::StreamExt;
+use async_trait::async_trait;
+use futures::{StreamExt, stream::BoxStream};
 use tokio::{sync::oneshot::channel, time::sleep};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use vector_lib::{
     buffers::{BufferConfig, BufferType, MemoryBufferSize, WhenFull},
-    config::ComponentKey,
+    config::{AcknowledgementsConfig, ComponentKey, Input},
+    configurable::configurable_component,
     event::{Event, EventContainer, LogEvent},
     extra_context::ExtraContext,
+    finalization::{BatchNotifier, BatchStatus},
+    sink::{StreamSink, VectorSink},
 };
 
 use crate::{
-    config::{Config, unit_test::UnitTestSourceConfig},
+    config::{Config, SinkConfig, SinkContext, ValidatedSink, unit_test::UnitTestSourceConfig},
     enrichment_tables::{
         EnrichmentTables,
         memory::{MemoryConfig, MemorySourceConfig, ReloadBehavior},
     },
-    sinks::prometheus::exporter::PrometheusExporterConfig,
+    sinks::{Healthcheck, prometheus::exporter::PrometheusExporterConfig},
     sources::{
         internal_metrics::InternalMetricsConfig, prometheus::PrometheusRemoteWriteConfig,
         splunk_hec::SplunkConfig,
@@ -29,7 +37,7 @@ use crate::{
     test_util::{
         self,
         addr::next_addr,
-        mock::{basic_sink, oneshot_sink},
+        mock::{basic_sink, basic_source, oneshot_sink},
         start_topology, wait_for_tcp,
     },
     topology::ReloadError::*,
@@ -713,4 +721,109 @@ async fn reload_sink_test(
         () = wait_for_tcp(new_address) => {},
         _ = crash_stream.next() => panic!(),
     }
+}
+
+/// Test sink that fails build on reload.
+#[configurable_component(sink("test_fail_on_reload", "Test sink that fails build on reload."))]
+#[derive(Clone, Debug, Default)]
+struct FailOnReloadSinkConfig {
+    #[serde(skip)]
+    fail_build: Arc<AtomicBool>,
+}
+
+impl_generate_config_from_default!(FailOnReloadSinkConfig);
+
+#[async_trait]
+#[typetag::serde(name = "test_fail_on_reload")]
+impl SinkConfig for FailOnReloadSinkConfig {
+    fn input(&self) -> Input {
+        Input::all()
+    }
+
+    fn acknowledgements(&self) -> &AcknowledgementsConfig {
+        &AcknowledgementsConfig::DEFAULT
+    }
+}
+
+#[async_trait]
+impl ValidatedSink for FailOnReloadSinkConfig {
+    type Validated = ();
+
+    fn validate(&self) -> crate::Result<Self::Validated> {
+        Ok(())
+    }
+
+    async fn build(
+        &self,
+        _validated: &Self::Validated,
+        _cx: SinkContext,
+    ) -> crate::Result<(VectorSink, Healthcheck)> {
+        if self.fail_build.load(Ordering::SeqCst) {
+            return Err("simulated sink build failure".into());
+        }
+
+        Ok((
+            VectorSink::from_event_streamsink(DrainSink),
+            Box::pin(async { Ok(()) }),
+        ))
+    }
+}
+
+struct DrainSink;
+
+#[async_trait]
+impl StreamSink<Event> for DrainSink {
+    async fn run(self: Box<Self>, mut input: BoxStream<'_, Event>) -> Result<(), ()> {
+        while input.next().await.is_some() {}
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn topology_stop_after_failed_reload_restore_does_not_livelock() {
+    test_util::trace_init();
+
+    let (mut in_tx, source) = basic_source();
+    let fail_build = Arc::new(AtomicBool::new(false));
+
+    let mut old_config = Config::builder();
+    old_config.add_source("in", source);
+    old_config.add_sink(
+        "out",
+        &["in"],
+        FailOnReloadSinkConfig {
+            fail_build: Arc::clone(&fail_build),
+        },
+    );
+
+    let new_config = old_config.clone().build().unwrap();
+    let (mut topology, crash) = start_topology(old_config.build().unwrap(), false).await;
+    // Keep a `watch` receiver alive across `stop()`, matching `GrpcServer` when `api.enabled = true`.
+    let watch = topology.watch();
+
+    fail_build.store(true, Ordering::SeqCst);
+    topology.extend_reload_set(HashSet::from([ComponentKey::from("out")]));
+
+    let result = topology
+        .reload_config_and_respawn(new_config, ExtraContext::default())
+        .await;
+    assert!(matches!(result, Err(FailedToRestore)));
+
+    let (batch, batch_rx) = BatchNotifier::new_with_receiver();
+    let event = LogEvent::from("after failed reload").with_batch_notifier(&batch);
+    drop(batch);
+    in_tx.send_event(event).await.unwrap();
+
+    let stopped = tokio::time::timeout(Duration::from_secs(5), topology.stop())
+        .await
+        .expect("topology.stop() must not hang when reload restore fails");
+    drop(watch);
+    assert!(stopped);
+    assert_eq!(batch_rx.await, BatchStatus::Errored);
+    assert_eq!(
+        UnboundedReceiverStream::new(crash)
+            .collect::<Vec<_>>()
+            .await,
+        Vec::new(),
+    );
 }
