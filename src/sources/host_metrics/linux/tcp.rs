@@ -3,8 +3,7 @@ use std::{collections::HashMap, path::Path};
 use procfs::net::{TcpNetEntry, TcpState};
 use vector_lib::{event::MetricTags, internal_event::GaugeName, internal_event::emit};
 
-use super::HostMetrics;
-use crate::sources::host_metrics::HostMetricsScrapeDetailError;
+use crate::sources::host_metrics::{HostMetrics, HostMetricsScrapeDetailError, MetricsBuffer};
 
 const PROC_IPV6_FILE: &str = "/proc/net/if_inet6";
 const TCP_CONNS_TOTAL: GaugeName = GaugeName::TcpConnectionsTotal;
@@ -13,7 +12,7 @@ const TCP_RX_QUEUED_BYTES_TOTAL: GaugeName = GaugeName::TcpRxQueuedBytesTotal;
 const STATE: &str = "state";
 
 impl HostMetrics {
-    pub async fn tcp_metrics(&self, output: &mut super::MetricsBuffer) {
+    pub async fn tcp_metrics(&self, output: &mut MetricsBuffer) {
         // Spawn blocking task to avoid blocking the async runtime with synchronous I/O
         let result = tokio::task::spawn_blocking(build_tcp_stats)
             .await
