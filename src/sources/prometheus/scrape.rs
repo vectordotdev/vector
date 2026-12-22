@@ -798,6 +798,17 @@ mod validation_tests {
         assert_eq!(paths, ["/metrics", "/metrics", "/api/metrics"]);
     }
 
+    // `hyperlocal::Uri::new` panics on a malformed path, so `uri()` builds the URI itself.
+    #[cfg(unix)]
+    #[test]
+    fn malformed_unix_socket_metrics_path_is_an_error() {
+        let endpoint: PrometheusEndpoint = serde_json::from_value(serde_json::json!(
+            { "socket_path": "/var/run/app.sock", "metrics_path": "/bad path" }
+        ))
+        .unwrap();
+        assert!(endpoint.uri().is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_empty_unix_socket_path_during_config_compilation() {
