@@ -60,22 +60,25 @@ impl DistributionStatistic {
                     .sum::<f64>();
 
                 // The rates can add up past `u32::MAX`, so count them as a `u64`.
-                let mut count = 0;
-                let bins = bins
+                let counts = bins
                     .iter()
-                    .map(|sample| {
-                        count += u64::from(sample.rate);
-                        (sample.value, count)
+                    .scan(0, |count, sample| {
+                        *count += u64::from(sample.rate);
+                        Some(*count)
                     })
                     .collect::<Vec<_>>();
+                let count = *counts.last().unwrap();
 
-                #[expect(clippy::cast_precision_loss, reason = "A count above 2^53 can round.")]
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "Rounding the count costs no more than the average's own float precision."
+                )]
                 let avg = sum / count as f64;
 
-                let median = find_quantile(&bins, 0.5);
+                let median = find_quantile(&bins, &counts, 0.5);
                 let quantiles = quantiles
                     .iter()
-                    .map(|&p| (p, find_quantile(&bins, p)))
+                    .map(|&p| (p, find_quantile(&bins, &counts, p)))
                     .collect();
 
                 Self {
@@ -92,14 +95,14 @@ impl DistributionStatistic {
     }
 }
 
-/// `bins` is a cumulative histogram of values and counts.
+/// `counts` is the cumulative histogram of `bins`.
 /// We are using R-3 (without choosing the even integer in the case of a tie),
 /// it might be preferable to use a more common function, such as R-7.
 ///
 /// List of quantile functions:
 /// <https://en.wikipedia.org/wiki/Quantile#Estimating_quantiles_from_a_sample>
-fn find_quantile(bins: &[(f64, u64)], p: f64) -> f64 {
-    let count = bins.last().expect("bins is empty").1;
+fn find_quantile(bins: &[Sample], counts: &[u64], p: f64) -> f64 {
+    let count = *counts.last().expect("bins is empty");
     // https://github.com/vectordotdev/vector/issues/23659
     #[allow(
         clippy::cast_possible_truncation,
@@ -107,24 +110,24 @@ fn find_quantile(bins: &[(f64, u64)], p: f64) -> f64 {
         clippy::cast_precision_loss,
         reason = "Preserve rounded index conversion."
     )]
-    // A count above 2^53 can round either way as a float, so the last rank is the count itself.
+    // A count above 2^53 isn't exact as a float, so the top quantile takes the last rank directly.
     let index = if p >= 1.0 {
         count
     } else {
-        ((p * count as f64).round() as u64).min(count)
+        (p * count as f64).round() as u64
     };
-    find_sample(bins, index)
+    find_sample(bins, counts, index)
 }
 
-/// `bins` is a cumulative histogram of values and counts.
+/// `counts` is the cumulative histogram of `bins`.
 /// Return the i-th smallest value,
 /// i starts from 1 (i == 1 mean the smallest value).
 /// i == 0 is equivalent to i == 1.
-fn find_sample(bins: &[(f64, u64)], i: u64) -> f64 {
-    let index = match bins.binary_search_by_key(&i, |&(_, count)| count) {
+fn find_sample(bins: &[Sample], counts: &[u64], i: u64) -> f64 {
+    let index = match counts.binary_search(&i) {
         Ok(index) | Err(index) => index,
     };
-    bins[index].0
+    bins[index].value
 }
 
 /// Validates that quantiles lie within the unit interval.
@@ -272,13 +275,11 @@ mod test {
 
     #[test]
     fn last_quantile_of_a_large_count() {
+        let bins = samples(&[(1.0, 1), (2.0, 1)]);
         // the count rounds up as a float
-        assert_eq!(find_quantile(&[(1.0, 1), (2.0, (1 << 53) + 3)], 1.0), 2.0);
+        assert_eq!(find_quantile(&bins, &[1, (1 << 53) + 3], 1.0), 2.0);
         // the count rounds down as a float
-        assert_eq!(
-            find_quantile(&[(1.0, 1 << 53), (2.0, (1 << 53) + 1)], 1.0),
-            2.0
-        );
+        assert_eq!(find_quantile(&bins, &[1 << 53, (1 << 53) + 1], 1.0), 2.0);
     }
 
     #[test]
