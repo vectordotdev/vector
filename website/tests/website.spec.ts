@@ -16,12 +16,12 @@ test("homepage renders the React globe and diagram and links to VRL", async ({ p
   await expect(page.getByRole("heading", { level: 1 })).toContainText("Vector Remap Language");
 });
 
-async function withAlpineDelayed(page: Page, url: string, check: () => Promise<void>) {
+async function withScriptDelayed(page: Page, url: string, script: string, check: () => Promise<void>) {
   let releaseApp!: () => void;
   const appReady = new Promise<void>((resolve) => {
     releaseApp = resolve;
   });
-  await page.route("**/js/app.*.js", async (route) => {
+  await page.route(script, async (route) => {
     await appReady;
     await route.continue();
   });
@@ -40,28 +40,65 @@ test("the homepage is visible in the system theme before Alpine loads", async ({
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ colorScheme: "dark" });
 
-  await withAlpineDelayed(page, "/", async () => {
+  await withScriptDelayed(page, "/", "**/js/app.*.js", async () => {
     await expect(page.locator("html")).toHaveClass(/\bdark\b/);
     await expect(page.getByRole("heading", { name: "Take control of your observability data" })).toBeVisible();
     await expect(page.locator("#mobile-menu")).toBeHidden();
   });
 });
 
-test("Quickstart shows only the default instructions before Alpine loads", async ({ page }) => {
+test("Quickstart tabs work before Alpine loads", async ({ page }) => {
   const tabs = page.locator(".tabs").first();
-  const script = tabs.locator("div[x-show]").filter({ hasText: "sh.vector.dev" });
-  const docker = tabs.locator("div[x-show]").filter({ hasText: "docker pull" });
+  const script = tabs.locator(".tabs-panel").filter({ hasText: "sh.vector.dev" });
+  const docker = tabs.locator(".tabs-panel").filter({ hasText: "docker pull" });
 
-  await withAlpineDelayed(page, quickstart, async () => {
+  await withScriptDelayed(page, quickstart, "**/js/app.*.js", async () => {
     await expect(script).toBeVisible();
     await expect(docker).toBeAttached();
     await expect(docker).toBeHidden();
+    const defaultTab = tabs.getByRole("radio", { name: "Script", exact: true });
+    await defaultTab.focus();
+    await defaultTab.press("ArrowRight");
+    await expect(docker).toBeVisible();
+    await expect(script).toBeHidden();
   });
-
-  await tabs.getByText("Docker", { exact: true }).click();
-  await expect(docker).toBeVisible();
-  await expect(script).toBeHidden();
 });
+
+test.describe("with JavaScript disabled", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("troubleshooting tabs expose platform instructions", async ({ page }) => {
+    await page.goto("/guides/level-up/troubleshooting/");
+    const tabs = page.locator(".tabs").first();
+    await expect(tabs.getByRole("radio", { name: "Manual", exact: true })).toBeChecked();
+    await tabs.getByText("Systemd", { exact: true }).click();
+    await expect(tabs.locator(".tabs-panel:visible")).toContainText("journalctl");
+    await tabs.getByText("Homebrew", { exact: true }).click();
+    await expect(tabs.locator(".tabs-panel:visible")).toContainText("tail -f /usr/local/var/log/vector.log");
+  });
+});
+
+for (const viewport of [
+  { width: 390, height: 844 },
+  { width: 1440, height: 900 }
+]) {
+  test(`homepage graphics reserve their height at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const graphics = page.locator("#diagram, #globe");
+    const heights = () =>
+      graphics.evaluateAll((elements) => elements.map((element) => element.getBoundingClientRect().height));
+
+    let initialHeights: number[] = [];
+    await withScriptDelayed(page, "/", "**/js/home.*.js", async () => {
+      await expect(graphics).toHaveCount(2);
+      await expect.poll(heights).toEqual([expect.any(Number), 750]);
+      initialHeights = await heights();
+      expect(initialHeights[0]).toBeGreaterThan(0);
+    });
+    await expect(graphics.locator("svg")).toHaveCount(2);
+    expect(await heights()).toEqual(initialHeights);
+  });
+}
 
 test("component docs show only the default configuration before Alpine loads", async ({ page }) => {
   const content = page.getByRole("main", { name: "Main documentation content" });
@@ -70,7 +107,7 @@ test("component docs show only the default configuration before Alpine loads", a
   });
   const collapsedExamples = content.locator('div[x-data="{ open: false }"] > div[x-show="open"]');
 
-  await withAlpineDelayed(page, remap, async () => {
+  await withScriptDelayed(page, remap, "**/js/app.*.js", async () => {
     await expect(configs.locator("pre")).toHaveCount(6);
     await expect(configs.locator("pre:visible")).toHaveCount(1);
     await expect(configs.locator("pre:visible code")).toHaveAttribute("data-lang", "yaml");
