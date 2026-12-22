@@ -666,7 +666,39 @@ impl Compose {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn prepares_bind_mounts_relative_to_included_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let common = directory.path().join("common");
+        fs::create_dir(&common).unwrap();
+        fs::write(
+            directory.path().join("compose.yaml"),
+            "include: [common/compose.yaml]",
+        )
+        .unwrap();
+        fs::write(
+            common.join("compose.yaml"),
+            "services: {producer: {volumes: ['./data:/data', 'shared:/shared']}}\n\
+             volumes: {shared: {}}",
+        )
+        .unwrap();
+        let data = common.join("data");
+        fs::write(&data, "fixture").unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+        unix::prepare_compose_volumes(&config, directory.path(), &Environment::default()).unwrap();
+        assert_eq!(
+            fs::metadata(data).unwrap().permissions().mode() & 0o444,
+            0o444
+        );
+    }
 
     #[test]
     fn names_the_e2e_vector_image_after_its_runner() {
@@ -814,7 +846,7 @@ mod unix {
     use std::{
         fs::{self, Metadata, Permissions},
         os::unix::fs::PermissionsExt as _,
-        path::{Path, PathBuf},
+        path::Path,
     };
 
     use anyhow::{Context, Result};
@@ -852,7 +884,11 @@ mod unix {
                         && !source.starts_with('/')
                         && !source.starts_with('$')
                     {
-                        let path: PathBuf = [test_dir, Path::new(&source)].iter().collect();
+                        let path = service
+                            .project_directory
+                            .as_deref()
+                            .unwrap_or(test_dir)
+                            .join(&source);
                         add_read_permission(&path)?;
                     }
                 }

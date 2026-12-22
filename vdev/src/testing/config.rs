@@ -80,6 +80,7 @@ pub enum VolumeDefinition {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ComposeConfig {
+    #[serde(default)]
     pub services: BTreeMap<String, ComposeService>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub volumes: BTreeMap<String, VolumeDefinition>,
@@ -103,6 +104,11 @@ pub struct DependencyCondition {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ComposeService {
+    /// Base directory for bind mounts, which belong to the included Compose project.
+    #[serde(skip)]
+    pub project_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,12 +140,109 @@ pub enum Command {
     Multiple(Vec<String>),
 }
 
+#[derive(Debug, Deserialize)]
+struct ComposeFile {
+    #[serde(default)]
+    include: Vec<ComposeInclude>,
+    #[serde(flatten)]
+    config: ComposeConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ComposeInclude {
+    Short(PathBuf),
+    Long {
+        path: PathBuf,
+        project_directory: Option<PathBuf>,
+    },
+}
+
 impl ComposeConfig {
+    /// Load local Compose includes recursively. Only single-file paths are supported;
+    /// duplicate resource names are rejected rather than merged or overridden.
     pub fn parse(path: &Path) -> Result<Self> {
+        Self::parse_includes(path, None, &mut Vec::new())
+    }
+
+    fn parse_includes(
+        path: &Path,
+        project_directory: Option<&Path>,
+        stack: &mut Vec<PathBuf>,
+    ) -> Result<Self> {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("failed to resolve {}", path.display()))?;
+        if stack.contains(&canonical) {
+            let chain = stack
+                .iter()
+                .chain(std::iter::once(&canonical))
+                .map(|path| path.display().to_string())
+                .join(" -> ");
+            bail!("Compose include cycle: {chain}");
+        }
         let contents = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        serde_yaml::from_str(&contents)
-            .with_context(|| format!("failed to parse {}", path.display()))
+        let mut file: ComposeFile = serde_yaml::from_str(&contents)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let project_directory = project_directory.unwrap_or(parent);
+        for service in file.config.services.values_mut() {
+            service.project_directory = Some(project_directory.to_owned());
+        }
+
+        stack.push(canonical);
+        for include in file.include {
+            let (include_path, include_project_directory) = match include {
+                ComposeInclude::Short(path) => (path, None),
+                ComposeInclude::Long {
+                    path,
+                    project_directory,
+                } => (
+                    path,
+                    project_directory.map(|directory| parent.join(directory)),
+                ),
+            };
+            let include_path = parent.join(include_path);
+            let included =
+                Self::parse_includes(&include_path, include_project_directory.as_deref(), stack)
+                    .with_context(|| {
+                        format!(
+                            "failed to include {} from {}",
+                            include_path.display(),
+                            path.display()
+                        )
+                    })?;
+            file.config.merge(included).with_context(|| {
+                format!(
+                    "failed to include {} from {}",
+                    include_path.display(),
+                    path.display()
+                )
+            })?;
+        }
+        stack.pop();
+        Ok(file.config)
+    }
+
+    fn merge(&mut self, included: Self) -> Result<()> {
+        fn merge_resources<T>(
+            local: &mut BTreeMap<String, T>,
+            included: BTreeMap<String, T>,
+            resource: &str,
+        ) -> Result<()> {
+            for (name, definition) in included {
+                if local.contains_key(&name) {
+                    bail!("conflicting Compose {resource} {name:?}");
+                }
+                local.insert(name, definition);
+            }
+            Ok(())
+        }
+
+        merge_resources(&mut self.services, included.services, "service")?;
+        merge_resources(&mut self.volumes, included.volumes, "volume")?;
+        merge_resources(&mut self.networks, included.networks, "network")
     }
 }
 
@@ -371,6 +474,219 @@ impl ComposeTestConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compose_fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, contents) in files {
+            let path = directory.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        directory
+    }
+
+    #[test]
+    fn parses_compose_without_includes() {
+        let directory = compose_fixture(&[(
+            "compose.yaml",
+            "services: {vector: {image: timberio/vector:latest}}",
+        )]);
+        let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+        assert_eq!(config.services.len(), 1);
+        assert_eq!(
+            config.services["vector"].image.as_deref(),
+            Some("timberio/vector:latest")
+        );
+    }
+
+    #[test]
+    fn parses_string_includes_alongside_local_services() {
+        let directory = compose_fixture(&[
+            (
+                "compose.yaml",
+                "include: [demo.yaml, collector.yaml]\nservices: {vector: {}}",
+            ),
+            (
+                "demo.yaml",
+                "services: {frontend: {image: demo, labels: {producer: 'true'}}}\n\
+                 volumes: {data: {}}\nnetworks: {demo: {}}",
+            ),
+            (
+                "collector.yaml",
+                "services: {collector: {labels: ['producer=true']}}",
+            ),
+        ]);
+        let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+        assert_eq!(
+            config
+                .services
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["collector", "frontend", "vector"]
+        );
+        // Preserve either Compose label syntax on included services. Lifecycle stop selectors
+        // are passed to Docker directly, not resolved against this parsed configuration.
+        assert_eq!(
+            config.services["frontend"].labels.as_ref().unwrap()["producer"],
+            "true"
+        );
+        assert_eq!(
+            config.services["collector"].labels.as_ref().unwrap()[0],
+            "producer=true"
+        );
+        assert!(config.volumes.contains_key("data"));
+        assert!(config.networks.contains_key("demo"));
+    }
+
+    #[test]
+    fn parses_object_include_without_local_services() {
+        let directory = compose_fixture(&[
+            ("compose.yaml", "include: [{path: common/compose.yaml}]"),
+            (
+                "common/compose.yaml",
+                "services: {producer: {volumes: ['./data:/data']}}",
+            ),
+        ]);
+        let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+        assert_eq!(config.services.len(), 1);
+        assert_eq!(
+            config.services["producer"].project_directory.as_deref(),
+            Some(directory.path().join("common").as_path())
+        );
+    }
+
+    #[test]
+    fn resolves_nested_includes_relative_to_each_file() {
+        let directory = compose_fixture(&[
+            ("compose.yaml", "include: [common/compose.yaml]"),
+            (
+                "common/compose.yaml",
+                "include: [{path: ../demo/compose.yaml}]\nservices: {collector: {}}",
+            ),
+            (
+                "demo/compose.yaml",
+                "include: [services/frontend.yaml]\nservices: {backend: {}}",
+            ),
+            ("demo/services/frontend.yaml", "services: {frontend: {}}"),
+        ]);
+        let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+        assert_eq!(
+            config
+                .services
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["backend", "collector", "frontend"]
+        );
+        assert_eq!(
+            config.services["frontend"].project_directory.as_deref(),
+            Some(directory.path().join("common/../demo/services").as_path())
+        );
+    }
+
+    #[test]
+    fn honors_include_project_directory_for_bind_mounts() {
+        let directory = compose_fixture(&[
+            (
+                "compose.yaml",
+                "include: [{path: common/compose.yaml, project_directory: fixtures}]",
+            ),
+            ("common/compose.yaml", "services: {producer: {}}"),
+        ]);
+        let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+        assert_eq!(
+            config.services["producer"].project_directory.as_deref(),
+            Some(directory.path().join("fixtures").as_path())
+        );
+    }
+
+    #[test]
+    fn rejects_include_cycles_with_the_file_chain() {
+        for included in [
+            "./compose.yaml",
+            "nested/../compose.yaml",
+            "nested/other.yaml",
+        ] {
+            let directory = compose_fixture(&[
+                ("compose.yaml", &format!("include: [{included}]")),
+                ("nested/other.yaml", "include: [../compose.yaml]"),
+            ]);
+            let error = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("Compose include cycle:"), "{error}");
+            assert!(error.contains("compose.yaml ->"), "{error}");
+            if included == "nested/other.yaml" {
+                assert!(error.contains("other.yaml ->"), "{error}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_include_cycles_through_symlinks() {
+        let directory = compose_fixture(&[("compose.yaml", "include: [alias.yaml]")]);
+        std::os::unix::fs::symlink("compose.yaml", directory.path().join("alias.yaml")).unwrap();
+        let error = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap_err();
+        assert!(format!("{error:#}").contains("Compose include cycle:"));
+    }
+
+    #[test]
+    fn allows_non_cyclic_reuse_of_an_include() {
+        let directory = compose_fixture(&[
+            ("compose.yaml", "include: [a.yaml, b.yaml]"),
+            ("a.yaml", "include: [common.yaml]\nservices: {a: {}}"),
+            ("b.yaml", "include: [common.yaml]\nservices: {b: {}}"),
+            ("common.yaml", "services: {}"),
+        ]);
+        let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+        assert_eq!(config.services.len(), 2);
+    }
+
+    #[test]
+    fn rejects_conflicting_included_resources() {
+        for (resource, definition) in [
+            ("service", "services: {shared: {}}"),
+            ("volume", "volumes: {shared: {}}"),
+            ("network", "networks: {shared: {}}"),
+        ] {
+            for root in [
+                format!("include: [common.yaml]\n{definition}"),
+                "include: [common.yaml, other.yaml]".to_owned(),
+            ] {
+                let directory = compose_fixture(&[
+                    ("compose.yaml", &root),
+                    ("common.yaml", definition),
+                    ("other.yaml", definition),
+                ]);
+                let error =
+                    ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap_err();
+                let error = format!("{error:#}");
+                assert!(
+                    error.contains(&format!("conflicting Compose {resource} \"shared\"")),
+                    "{error}"
+                );
+                assert!(error.contains("from"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn reports_missing_or_invalid_includes_with_context() {
+        for (contents, expected) in [
+            (None, "failed to resolve"),
+            (Some("services: ["), "failed to parse"),
+        ] {
+            let directory = compose_fixture(&[("compose.yaml", "include: [common.yaml]")]);
+            if let Some(contents) = contents {
+                fs::write(directory.path().join("common.yaml"), contents).unwrap();
+            }
+            let error = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("common.yaml from"), "{error}");
+        }
+    }
 
     fn lifecycle(yaml: &str) -> Result<LifecycleConfig> {
         let config: LifecycleConfig = serde_yaml::from_str(yaml)?;
