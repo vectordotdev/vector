@@ -87,6 +87,11 @@ $globe-light-mode-water: rgb(216, 216, 216)
   .diagram
     margin: spacing-vertical 0 0 0
 
+#diagram
+  // Match the SVG viewBox and the height limit below.
+  aspect-ratio: 683 / 294
+  max-height: 21em
+
 .diagram
   margin: calc($spacing-vertical * 2 ) 0
   max-height: 21em
@@ -176,6 +181,14 @@ $globe-light-mode-water: rgb(216, 216, 216)
     #Structure, #Sample, #Aggregate
       polygon
         transition: all $transition-fast ease
+
+// Match the globe's SVG height before React mounts.
+#globe
+  min-height: 750px
+
+@media (scripting: none)
+  #diagram, #globe
+    display: none
 
 // Spinning globe in the main page community section
 .dark

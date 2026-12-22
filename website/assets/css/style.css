@@ -144,6 +144,21 @@
   margin-top: 0;
   margin-bottom: 0;
 }
+.tabs > input:not(:checked) + label + .tabs-panel {
+  display: none;
+}
+.tabs > input:checked + label {
+  font-weight: var(--font-weight-extrabold);
+  color: var(--color-secondary);
+}
+.dark .tabs > input:checked + label {
+  color: var(--color-primary);
+}
+.tabs > input:focus-visible + label {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
 .prose .admonition + .tabs,
 .prose .svg + .admonition,
 .prose .highlight + p {
