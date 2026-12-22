@@ -379,6 +379,8 @@ pub struct HostMetrics {
     #[cfg(target_os = "linux")]
     procfs_root: PathBuf,
     #[cfg(target_os = "linux")]
+    sysfs_root: PathBuf,
+    #[cfg(target_os = "linux")]
     root_cgroup: Option<cgroups::CGroupRoot>,
     events_received: Registered<EventsReceived>,
 }
@@ -410,6 +412,7 @@ impl HostMetrics {
             system: System::new(),
             components: Components::new_with_refreshed_list(),
             procfs_root: roots.procfs.clone(),
+            sysfs_root: roots.sysfs.clone(),
             root_cgroup,
             events_received: register(EventsReceived),
         }
@@ -428,7 +431,10 @@ impl HostMetrics {
             self.cgroups_metrics(&mut buffer).await;
         }
         if self.config.has_collector(Collector::Cpu) {
+            #[cfg(target_os = "linux")]
             self.cpu_metrics(&mut buffer).await;
+            #[cfg(any(target_os = "macos", windows))]
+            Self::cpu_metrics(&mut buffer);
         }
         if self.config.has_collector(Collector::Process) {
             self.process_metrics(&mut buffer);
