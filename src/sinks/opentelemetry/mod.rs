@@ -203,10 +203,23 @@ fn warn_on_invalid_otlp_batching(config: &HttpSinkConfig) {
 
 #[cfg(test)]
 mod test {
+    use futures::StreamExt as _;
+    use prost::Message as _;
     use serde_json::json;
+    use vector_lib::{
+        event::{BatchNotifier, BatchStatus, Event, LogEvent},
+        opentelemetry::proto::{
+            collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value::Value as PbValue,
+        },
+    };
+    use vrl::event_path;
 
     use super::*;
-    use crate::config::{ComponentKey, Format, loading::ConfigBuilderLoader};
+    use crate::{
+        config::{ComponentKey, Format, loading::ConfigBuilderLoader},
+        sinks::util::test::build_test_server,
+        test_util::addr::next_addr,
+    };
 
     #[test]
     fn generate_config() {
@@ -360,6 +373,89 @@ mod test {
             cx.healthcheck.enabled = false;
             let (_, healthcheck) = ValidatedSink::build(&config, &validated, cx).await.unwrap();
             healthcheck.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_groups_native_logs_after_filtering_and_preserves_otlp_envelopes() {
+        let (_guard, address) = next_addr();
+        let (requests, trigger, server) = build_test_server(address);
+        tokio::spawn(server);
+        let config: OpenTelemetryConfig = serde_json::from_value(json!({
+            "protocol": "http",
+            "uri": format!("http://{address}/v1/logs"),
+            "encoding": {"codec": "otlp", "except_fields": ["resources.ignored"]},
+            "compression": "none",
+        }))
+        .unwrap();
+
+        let native_log = |message, ignored| {
+            let mut log = LogEvent::from(message);
+            log.insert(event_path!("resources", "service.name"), "checkout");
+            log.insert(event_path!("resources", "ignored"), ignored);
+            log
+        };
+        let envelope = LogEvent::try_from(json!({
+            "resourceLogs": [{
+                "schemaUrl": "https://opentelemetry.io/schemas/1.27.0",
+                "scopeLogs": [{
+                    "logRecords": [
+                        {"body": {"stringValue": "relayed first"}},
+                        {"body": {"stringValue": "relayed second"}}
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        let (batch, status) = BatchNotifier::new_with_receiver();
+        let events = [
+            native_log("first", "a"),
+            native_log("second", "b"),
+            envelope,
+            native_log("third", "c"),
+        ]
+        .map(|log| Event::Log(log.with_batch_notifier(&batch)));
+        drop(batch);
+
+        let (sink, _) = SinkConfig::build(&config, SinkContext::default())
+            .await
+            .unwrap();
+        sink.run_events(events).await.unwrap();
+        drop(trigger);
+        assert_eq!(status.await, BatchStatus::Delivered);
+
+        let requests: Vec<_> = requests.collect().await;
+        let [(parts, body)] = requests.as_slice() else {
+            panic!("expected one OTLP request");
+        };
+        assert_eq!(parts.uri.path(), "/v1/logs");
+        let request = ExportLogsServiceRequest::decode(body.clone()).unwrap();
+        let [first, relayed, last] = request.resource_logs.as_slice() else {
+            panic!("expected two native groups and one relayed group");
+        };
+        assert_eq!(first.resource, last.resource);
+        assert_eq!(first.resource.as_ref().unwrap().attributes.len(), 1);
+        assert_eq!(
+            relayed.schema_url,
+            "https://opentelemetry.io/schemas/1.27.0"
+        );
+        for (group, expected) in [
+            (first, &["first", "second"][..]),
+            (relayed, &["relayed first", "relayed second"][..]),
+            (last, &["third"][..]),
+        ] {
+            let [scope] = group.scope_logs.as_slice() else {
+                panic!("expected one scope group");
+            };
+            let messages: Vec<_> = scope
+                .log_records
+                .iter()
+                .map(|record| match &record.body.as_ref().unwrap().value {
+                    Some(PbValue::StringValue(message)) => message.as_str(),
+                    _ => panic!("expected a string log body"),
+                })
+                .collect();
+            assert_eq!(messages, expected);
         }
     }
 

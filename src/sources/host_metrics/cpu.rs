@@ -34,13 +34,14 @@ impl HostMetrics {
                     let tags = |name: &str| metric_tags!(MODE => name, "cpu" => index.to_string());
                     output.counter(CPU_SECS_TOTAL, times.idle().get::<second>(), tags("idle"));
                     #[cfg(target_os = "linux")]
-                    output.counter(
-                        CPU_SECS_TOTAL,
-                        times.io_wait().get::<second>(),
-                        tags("io_wait"),
-                    );
-                    #[cfg(target_os = "linux")]
-                    output.counter(CPU_SECS_TOTAL, times.nice().get::<second>(), tags("nice"));
+                    {
+                        output.counter(
+                            CPU_SECS_TOTAL,
+                            times.io_wait().get::<second>(),
+                            tags("io_wait"),
+                        );
+                        output.counter(CPU_SECS_TOTAL, times.nice().get::<second>(), tags("nice"));
+                    }
                     output.counter(
                         CPU_SECS_TOTAL,
                         times.system().get::<second>(),

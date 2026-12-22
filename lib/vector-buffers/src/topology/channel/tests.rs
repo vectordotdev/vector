@@ -1,5 +1,6 @@
 use std::{
     num::{NonZeroU64, NonZeroUsize},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -7,12 +8,16 @@ use std::{
 use futures::StreamExt as _;
 use tokio::{pin, sync::Barrier, time::sleep};
 use tokio_test::{assert_pending, task::spawn};
-use vector_common::finalization::Finalizable as _;
+use vector_common::finalization::{
+    AddBatchNotifier as _, BatchNotifier, BatchStatus, Finalizable as _,
+};
 
 use crate::{
     BufferConfig, BufferType, Bufferable, MemoryBufferSize, WhenFull,
+    buffer_usage_data::BufferUsageHandle,
     test::{SizedRecord, acknowledge},
     topology::{
+        builder::TopologyBuilder,
         channel::{BufferReceiver, BufferSender},
         test_util::{assert_current_send_capacity, build_buffer},
     },
@@ -107,6 +112,120 @@ async fn stream_finish_preserves_idle_and_pending_receivers() {
         assert!(stream.next().await.is_none());
         stream.finish().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn receiver_close_holds_back_unreturned_record_from_overflow_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = BufferConfig::Chained(vec![
+        BufferType::Memory {
+            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
+            when_full: WhenFull::Overflow,
+        },
+        BufferType::DiskV2 {
+            max_size: NonZeroU64::new(268_435_488).unwrap(),
+            when_full: WhenFull::Block,
+        },
+    ]);
+    let (mut tx, mut rx) = build_sized_buffer(&config, dir.path(), "overflow").await;
+    // The first record fills the memory stage, so the second overflows to the disk stage.
+    for size in [32, 64] {
+        tx.send(SizedRecord::new(size), None).await.unwrap();
+    }
+    tx.flush().await.unwrap();
+
+    let mut by_stage = [None, None];
+    for _ in 0..2 {
+        let (record, stage) = rx.next_with_stage().await.unwrap();
+        by_stage[stage] = Some(record);
+    }
+    let [Some(memory), Some(disk)] = by_stage else {
+        panic!("expected one record from each stage");
+    };
+    assert_eq!(memory, SizedRecord::new(32));
+    assert_eq!(disk, SizedRecord::new(64));
+    acknowledge(memory).await;
+
+    tokio::time::timeout(Duration::from_secs(1), rx.close(Some((1, 1))))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(rx);
+    drop(disk);
+    drop(tx);
+
+    let (tx, rx) = build_sized_buffer(&config, dir.path(), "overflow").await;
+    drop(tx);
+    let mut stream = rx.into_stream();
+    assert_eq!(stream.next().await, Some(SizedRecord::new(64)));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn stream_close_holds_back_record_that_completes_read_in_progress() {
+    assert_close_completes_read_in_progress(true).await;
+}
+
+#[tokio::test]
+async fn stream_close_completes_read_in_progress_at_writer_close() {
+    assert_close_completes_read_in_progress(false).await;
+}
+
+/// Closes a stream while a read is waiting on an empty disk buffer.
+///
+/// The read completes when the writer writes a second record (`write_second`) or closes.
+async fn assert_close_completes_read_in_progress(write_second: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = BufferConfig::Single(BufferType::DiskV2 {
+        max_size: NonZeroU64::new(268_435_488).unwrap(),
+        when_full: WhenFull::Block,
+    });
+    let (tx, rx) = build_sized_buffer(&config, dir.path(), "close").await;
+    let mut tx = Some(tx);
+    let mut stream = rx.into_stream();
+    let writer = tx.as_mut().unwrap();
+    writer.send(SizedRecord::new(32), None).await.unwrap();
+    writer.flush().await.unwrap();
+    let first = stream.next().await.unwrap();
+    acknowledge(first).await;
+    let mut pending_read = spawn(stream.next());
+    assert_pending!(pending_read.poll());
+    drop(pending_read);
+
+    let mut close = spawn(stream.close());
+    assert_pending!(close.poll());
+    if write_second {
+        let writer = tx.as_mut().unwrap();
+        writer.send(SizedRecord::new(64), None).await.unwrap();
+        writer.flush().await.unwrap();
+    } else {
+        tx = None;
+    }
+    tokio::time::timeout(Duration::from_secs(1), close)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(tx);
+
+    let (tx, rx) = build_sized_buffer(&config, dir.path(), "close").await;
+    drop(tx);
+    let mut stream = rx.into_stream();
+    assert_eq!(
+        stream.next().await,
+        write_second.then(|| SizedRecord::new(64))
+    );
+    assert!(stream.next().await.is_none());
+}
+
+async fn build_sized_buffer(
+    config: &BufferConfig,
+    dir: &Path,
+    id: &str,
+) -> (BufferSender<SizedRecord>, BufferReceiver<SizedRecord>) {
+    config
+        .build(Some(dir.to_path_buf()), id.into(), tracing::Span::none())
+        .await
+        .unwrap()
 }
 
 async fn assert_send_ok_with_capacities<T>(
@@ -365,4 +484,77 @@ async fn test_buffer_metrics_overflow_block() {
     assert_eq!(4, snapshot.received_event_count);
     assert_eq!(4, snapshot.sent_event_count);
     assert_eq!(0, snapshot.dropped_event_count_intentional);
+}
+
+#[tokio::test]
+async fn in_memory_drop_newest_drops_unintentionally_on_disconnected_receiver() {
+    let handle = BufferUsageHandle::noop();
+    let (mut tx, rx) = TopologyBuilder::<SizedRecord>::standalone_memory_test(
+        NonZeroUsize::new(2).unwrap(),
+        WhenFull::DropNewest,
+        handle.clone(),
+        None,
+    );
+    drop(rx);
+
+    let (batch, receiver) = BatchNotifier::new_with_receiver();
+    let mut record = SizedRecord::new(32);
+    record.add_batch_notifier(batch);
+
+    tx.send(record, None).await.unwrap();
+    assert_eq!(receiver.await, BatchStatus::Errored);
+
+    let snapshot = handle.snapshot();
+    assert_eq!(1, snapshot.received_event_count);
+    assert_eq!(1, snapshot.dropped_event_count);
+    assert_eq!(0, snapshot.dropped_event_count_intentional);
+}
+
+#[tokio::test]
+async fn in_memory_block_marks_finalizer_errored_on_disconnected_receiver() {
+    let handle = BufferUsageHandle::noop();
+    let (mut tx, rx) = TopologyBuilder::<SizedRecord>::standalone_memory_test(
+        NonZeroUsize::new(2).unwrap(),
+        WhenFull::Block,
+        handle,
+        None,
+    );
+    drop(rx);
+
+    let (batch, receiver) = BatchNotifier::new_with_receiver();
+    let mut record = SizedRecord::new(32);
+    record.add_batch_notifier(batch);
+
+    let err = tx
+        .send(record, None)
+        .await
+        .expect_err("send must fail once receiver is dropped");
+    assert!(err.to_string().contains("receiver disconnected"), "{err}");
+    assert!(!format!("{err:?}").contains("SizedRecord"), "{err:?}");
+    assert_eq!(receiver.await, BatchStatus::Errored);
+}
+
+#[tokio::test]
+async fn in_memory_overflow_to_disk_drops_without_overflowing_on_disconnected_receiver() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = BufferConfig::Chained(vec![
+        BufferType::Memory {
+            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(2).unwrap()),
+            when_full: WhenFull::Overflow,
+        },
+        BufferType::DiskV2 {
+            max_size: NonZeroU64::new(268_435_488).unwrap(),
+            when_full: WhenFull::Block,
+        },
+    ]);
+    let (mut tx, rx) = build_sized_buffer(&config, dir.path(), "overflow-disconnect").await;
+    drop(rx);
+
+    let (batch, receiver) = BatchNotifier::new_with_receiver();
+    let mut record = SizedRecord::new(32);
+    record.add_batch_notifier(batch);
+
+    tx.send(record, None).await.unwrap();
+    assert_eq!(receiver.await, BatchStatus::Errored);
+    assert_eq!(tx.disk_usage_snapshot().unwrap().event_count, 0);
 }

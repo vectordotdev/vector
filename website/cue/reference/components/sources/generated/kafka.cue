@@ -25,6 +25,15 @@ generated: components: sources: kafka: configuration: {
 		required: true
 		type: string: examples: ["10.14.22.123:9092,10.14.23.332:9092"]
 	}
+	chunk_size: {
+		description: """
+			The number of records to read from Kafka in a chunk.
+
+			Can be set to 1 to disable chunking and read records one-by-one.
+			"""
+		required: false
+		type: uint: {}
+	}
 	commit_interval_ms: {
 		description: "The frequency that the consumer offsets are committed (written) to offset storage."
 		required:    false
@@ -93,9 +102,11 @@ generated: components: sources: kafka: configuration: {
 			consumer group rebalance.
 
 			When Vector shuts down or the Kafka consumer group revokes partitions from this
-			consumer, wait a maximum of `drain_timeout_ms` for the source to
-			process pending acknowledgements. Must be less than `session_timeout_ms`
-			to ensure the consumer is not excluded from the group during a rebalance.
+			consumer, wait up to `drain_timeout_ms` for the source to process pending
+			acknowledgements. Partitions that have not drained by then are stopped, and any
+			of their acknowledgements still in flight are dropped. Must be less than
+			`session_timeout_ms` to ensure the consumer is not excluded from the group
+			during a rebalance.
 
 			Default value is half of `session_timeout_ms`.
 			"""

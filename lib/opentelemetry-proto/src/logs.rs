@@ -1,7 +1,8 @@
 use std::{borrow::Cow, cmp::Ordering};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use chrono::{DateTime, Utc};
+use prost::{Message, length_delimiter_len};
 use vector_core::{
     config::{LegacyKey, LogNamespace, LogSchema, log_schema},
     event::{Event, LogEvent},
@@ -57,7 +58,8 @@ impl ResourceLogs {
     }
 }
 
-struct ResourceLog {
+/// A log record with its resource and instrumentation scope.
+pub struct ResourceLog {
     resource: Option<Resource>,
     scope: Option<InstrumentationScope>,
     log_record: LogRecord,
@@ -65,6 +67,28 @@ struct ResourceLog {
 
 // https://github.com/open-telemetry/opentelemetry-specification/blob/v1.15.0/specification/logs/data-model.md
 impl ResourceLog {
+    /// Convert a native Vector log to an OTLP log record and its metadata.
+    #[must_use]
+    pub fn from_log_event(log: LogEvent) -> Self {
+        encode_log_record(log, log_schema())
+    }
+
+    /// Protobuf size of an export request containing just this log.
+    #[must_use]
+    pub fn export_encoded_len(&self) -> usize {
+        let scope_len = self
+            .scope
+            .as_ref()
+            .map_or(0, |scope| embedded_message_len(scope.encoded_len()))
+            + embedded_message_len(self.log_record.encoded_len());
+        let resource_len = self
+            .resource
+            .as_ref()
+            .map_or(0, |resource| embedded_message_len(resource.encoded_len()))
+            + embedded_message_len(scope_len);
+        embedded_message_len(resource_len)
+    }
+
     // https://github.com/vectordotdev/vector/issues/23659
     #[allow(
         clippy::too_many_lines,
@@ -308,6 +332,143 @@ pub fn log_event_to_export_request(log: LogEvent) -> ExportLogsServiceRequest {
 }
 
 fn encode_log_event(log: LogEvent, schema: &LogSchema) -> ExportLogsServiceRequest {
+    let mut request = LogsRequestBuilder::default();
+    request.push_log(encode_log_record(log, schema));
+    request.finish()
+}
+
+fn embedded_message_len(payload_len: usize) -> usize {
+    // The fields of a singleton log export have one-byte keys (field numbers 1 and 2).
+    1 + length_delimiter_len(payload_len) + payload_len
+}
+
+/// Builds a log export while grouping adjacent native logs with matching metadata.
+#[derive(Default)]
+pub struct LogsRequestBuilder {
+    request: ExportLogsServiceRequest,
+    pending_resource: Option<ResourceLogs>,
+}
+
+impl LogsRequestBuilder {
+    /// Add a native log and return whether it reused the pending resource group.
+    pub fn push_log(
+        &mut self,
+        ResourceLog {
+            resource,
+            scope,
+            log_record,
+        }: ResourceLog,
+    ) -> bool {
+        let reused_resource = self.pending_resource.as_ref().is_some_and(|group| {
+            option_eq_by(group.resource.as_ref(), resource.as_ref(), |left, right| {
+                left.dropped_attributes_count == right.dropped_attributes_count
+                    && attributes_match(&left.attributes, &right.attributes)
+            })
+        });
+        if !reused_resource {
+            self.flush_resource();
+        }
+        let resource_group = self.pending_resource.get_or_insert_with(|| ResourceLogs {
+            resource,
+            ..Default::default()
+        });
+
+        if let Some(scope_group) = resource_group.scope_logs.last_mut().filter(|group| {
+            option_eq_by(group.scope.as_ref(), scope.as_ref(), |left, right| {
+                left.name == right.name
+                    && left.version == right.version
+                    && left.dropped_attributes_count == right.dropped_attributes_count
+                    && attributes_match(&left.attributes, &right.attributes)
+            })
+        }) {
+            scope_group.log_records.push(log_record);
+        } else {
+            resource_group.scope_logs.push(ScopeLogs {
+                scope,
+                log_records: vec![log_record],
+                ..Default::default()
+            });
+        }
+        reused_resource
+    }
+
+    /// End native grouping and append an existing export's resource groups in order.
+    pub fn append_envelope(&mut self, request: ExportLogsServiceRequest) {
+        self.flush_resource();
+        if self.request.resource_logs.is_empty() {
+            self.request = request;
+        } else {
+            self.request.resource_logs.extend(request.resource_logs);
+        }
+    }
+
+    /// Finish the pending native group and return the export request.
+    #[must_use]
+    pub fn finish(mut self) -> ExportLogsServiceRequest {
+        self.flush_resource();
+        self.request
+    }
+
+    /// Encode the pending export and clear the builder for reuse.
+    ///
+    /// # Errors
+    /// Returns an error if the buffer cannot hold the encoded request.
+    pub fn encode_and_clear(&mut self, buffer: &mut impl BufMut) -> Result<(), prost::EncodeError> {
+        self.flush_resource();
+        self.request.encode(buffer)?;
+        self.request.resource_logs.clear();
+        Ok(())
+    }
+
+    fn flush_resource(&mut self) {
+        if let Some(resource) = self.pending_resource.take() {
+            self.request.resource_logs.push(resource);
+        }
+    }
+}
+
+fn option_eq_by<T>(left: Option<&T>, right: Option<&T>, eq: impl FnOnce(&T, &T) -> bool) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => eq(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn attributes_match(left: &[KeyValue], right: &[KeyValue]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.key == right.key
+                && option_eq_by(
+                    left.value.as_ref(),
+                    right.value.as_ref(),
+                    attribute_values_match,
+                )
+        })
+}
+
+fn attribute_values_match(left: &AnyValue, right: &AnyValue) -> bool {
+    match (&left.value, &right.value) {
+        (Some(PBValue::DoubleValue(left)), Some(PBValue::DoubleValue(right))) => {
+            // Grouping must preserve the double bits carried on the wire, including signed zero.
+            left.to_bits() == right.to_bits()
+        }
+        (Some(PBValue::ArrayValue(left)), Some(PBValue::ArrayValue(right))) => {
+            left.values.len() == right.values.len()
+                && left
+                    .values
+                    .iter()
+                    .zip(&right.values)
+                    .all(|(left, right)| attribute_values_match(left, right))
+        }
+        (Some(PBValue::KvlistValue(left)), Some(PBValue::KvlistValue(right))) => {
+            attributes_match(&left.values, &right.values)
+        }
+        _ => left == right,
+    }
+}
+
+fn encode_log_record(log: LogEvent, schema: &LogSchema) -> ResourceLog {
     let mut record = LogRecord::default();
 
     let (mut fields, invalid_metadata_timestamp) = match log.namespace() {
@@ -360,16 +521,10 @@ fn encode_log_event(log: LogEvent, schema: &LogSchema) -> ExportLogsServiceReque
 
     let (resource, scope) =
         take_record_fields(&mut fields, &mut record, invalid_metadata_timestamp);
-    ExportLogsServiceRequest {
-        resource_logs: vec![ResourceLogs {
-            resource: (!resource.attributes.is_empty()).then_some(resource),
-            scope_logs: vec![ScopeLogs {
-                scope: Some(scope),
-                log_records: vec![record],
-                schema_url: String::new(),
-            }],
-            schema_url: String::new(),
-        }],
+    ResourceLog {
+        resource: (!resource.attributes.is_empty()).then_some(resource),
+        scope: Some(scope),
+        log_record: record,
     }
 }
 
@@ -920,6 +1075,145 @@ mod tests {
 
     fn round_trip(namespace: LogNamespace, schema: &LogSchema) {
         assert_round_trip(&full_request(), namespace, schema);
+    }
+
+    #[test]
+    fn singleton_export_size_matches_protobuf() {
+        let fixture = full_request();
+        let resource_logs = &fixture.resource_logs[0];
+        let scope_logs = &resource_logs.scope_logs[0];
+        for (resource, scope) in [
+            (None, None),
+            (resource_logs.resource.clone(), scope_logs.scope.clone()),
+        ] {
+            for body_len in [0, 127, 128, 16_383, 16_384] {
+                let record = ResourceLog {
+                    resource: resource.clone(),
+                    scope: scope.clone(),
+                    log_record: LogRecord {
+                        body: Some(AnyValue {
+                            value: Some(PBValue::StringValue("x".repeat(body_len))),
+                        }),
+                        ..Default::default()
+                    },
+                };
+                let size = record.export_encoded_len();
+                let mut builder = LogsRequestBuilder::default();
+                builder.push_log(record);
+                assert_eq!(
+                    size,
+                    builder.finish().encoded_len(),
+                    "body length {body_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn groups_adjacent_native_logs_with_matching_metadata() {
+        let original = full_request();
+        let mut different_scope = original.clone();
+        different_scope.resource_logs[0].scope_logs[0]
+            .scope
+            .as_mut()
+            .unwrap()
+            .attributes[0] = kv("scope.attr", PBValue::BoolValue(false));
+        let mut different_resource = original.clone();
+        different_resource.resource_logs[0]
+            .resource
+            .as_mut()
+            .unwrap()
+            .attributes[0] = kv("service.name", string("other"));
+
+        let mut expected = original.clone();
+        let first_resource = &mut expected.resource_logs[0];
+        first_resource.scope_logs[0]
+            .log_records
+            .extend_from_slice(&original.resource_logs[0].scope_logs[0].log_records);
+        first_resource
+            .scope_logs
+            .extend_from_slice(&different_scope.resource_logs[0].scope_logs);
+        expected
+            .resource_logs
+            .extend_from_slice(&different_resource.resource_logs);
+        expected
+            .resource_logs
+            .extend_from_slice(&original.resource_logs);
+
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            let events = [
+                original.clone(),
+                original.clone(),
+                different_scope.clone(),
+                different_resource.clone(),
+                original.clone(),
+            ]
+            .into_iter()
+            .flat_map(|request| request.resource_logs)
+            .flat_map(|resource| resource.into_event_iter(namespace));
+
+            let mut grouped = LogsRequestBuilder::default();
+            for event in events {
+                grouped.push_log(ResourceLog::from_log_event(event.into_log()));
+            }
+
+            assert_eq!(grouped.finish(), expected);
+        }
+    }
+
+    #[test]
+    fn grouping_preserves_signed_zero_in_resource_and_scope_attributes() {
+        let make_request = |resource_zero, scope_zero| {
+            let mut export = full_request();
+            let resource_logs = &mut export.resource_logs[0];
+            resource_logs
+                .resource
+                .as_mut()
+                .unwrap()
+                .attributes
+                .push(kv("zero", PBValue::DoubleValue(resource_zero)));
+            let array = PBValue::ArrayValue(ArrayValue {
+                values: vec![AnyValue {
+                    value: Some(PBValue::DoubleValue(scope_zero)),
+                }],
+            });
+            let nested = PBValue::KvlistValue(KeyValueList {
+                values: vec![kv("array", array)],
+            });
+            resource_logs.scope_logs[0]
+                .scope
+                .as_mut()
+                .unwrap()
+                .attributes
+                .push(kv("zero", nested));
+            export
+        };
+        let positive = make_request(0.0, 0.0);
+        let different_resource = make_request(-0.0, 0.0);
+        let different_scope = make_request(-0.0, -0.0);
+        let mut expected = positive.clone();
+        let mut second_resource = different_resource.resource_logs[0].clone();
+        second_resource
+            .scope_logs
+            .extend_from_slice(&different_scope.resource_logs[0].scope_logs);
+        expected.resource_logs.push(second_resource);
+
+        for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
+            let events = [
+                positive.clone(),
+                different_resource.clone(),
+                different_scope.clone(),
+            ]
+            .into_iter()
+            .flat_map(|request| request.resource_logs)
+            .flat_map(|resource| resource.into_event_iter(namespace));
+            let mut grouped = LogsRequestBuilder::default();
+            for event in events {
+                grouped.push_log(ResourceLog::from_log_event(event.into_log()));
+            }
+
+            assert_eq!(grouped.finish().encode_to_vec(), expected.encode_to_vec());
+        }
     }
 
     fn assert_round_trip(
