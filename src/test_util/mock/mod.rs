@@ -17,7 +17,9 @@ use self::{
         BackpressureSourceConfig, BasicSourceConfig, ErrorSourceConfig, PanicSourceConfig,
         TripwireSourceConfig,
     },
-    transforms::{BasicTransformConfig, ErrorDefinitionTransformConfig},
+    transforms::{
+        BasicTransformConfig, ErrorDefinitionTransformConfig, Recorded, RecordingTransformConfig,
+    },
 };
 
 mod config;
@@ -75,6 +77,11 @@ pub fn tripwire_source() -> (Trigger, TripwireSourceConfig) {
 #[must_use]
 pub fn basic_transform(suffix: &str, increase: f64) -> BasicTransformConfig {
     BasicTransformConfig::new(suffix.to_owned(), increase)
+}
+
+#[must_use]
+pub fn recording_transform(recording: Recorded) -> RecordingTransformConfig {
+    RecordingTransformConfig::new(recording)
 }
 
 #[must_use]

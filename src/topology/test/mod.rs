@@ -33,6 +33,8 @@ use crate::{
     topology::{ReloadError::*, RunningTopology, builder::TopologyPiecesBuilder},
 };
 
+#[cfg(all(feature = "transforms-remap", feature = "transforms-reduce"))]
+mod arrival_timestamp;
 mod backpressure;
 mod compliance;
 mod confinement_gauge;

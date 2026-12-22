@@ -1035,10 +1035,12 @@ async fn run_source_output_pump(
                         // instead to get an accurate reference for when the events started
                         // waiting for the first transform.
                         let now = Instant::now();
+                        let timestamp = chrono::Utc::now().timestamp_millis();
                         array.for_each_metadata_mut(|metadata| {
                             metadata.set_source_id(Arc::clone(&source));
                             metadata.set_source_type(source_type);
                             metadata.set_last_transform_timestamp(now);
+                            metadata.set_arrival_timestamp_millis_if_unset(timestamp);
                         });
                         fanout
                             .send(array, Some(send_reference))

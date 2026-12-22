@@ -10,6 +10,10 @@ pub(crate) use self::noop::busy_spin;
 mod error_definitions;
 pub use self::error_definitions::ErrorDefinitionTransformConfig;
 
+mod recording;
+pub use self::recording::Recorded;
+pub use self::recording::RecordingTransformConfig;
+
 /// Transform types.
 #[configurable_component]
 #[derive(Clone, Debug)]
