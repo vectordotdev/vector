@@ -1,10 +1,9 @@
 //! OTLP-derived Datadog `Span.type` and `Span.resource`.
 //!
-//! `Span.type` follows the Datadog Agent `SpanKind2Type` (`pkg/trace/transform/otelutil.go`):
-//! resource `db.system` is consulted before the span attribute. `Span.resource` follows
-//! current `GetOTelResourceV2`: each concept key is read from the span, then the resource,
-//! and only a non-empty string counts. Derived names are truncated to `MaxResourceLen`
-//! on a UTF-8 boundary.
+//! Both follow current Datadog Agent V2 (`GetOTelSpanType` and `GetOTelResourceV2` in
+//! `pkg/trace/transform/otelutil.go`): each concept key is read from the span, then the
+//! resource, and only a non-empty string counts. Derived resource names are truncated
+//! to `MaxResourceLen` on a UTF-8 boundary.
 
 use std::borrow::Cow;
 
@@ -13,15 +12,33 @@ use crate::event::typed_trace::{AttrValue, Attributes, Resource, Span, SpanKind}
 /// Datadog Agent `normalize.MaxResourceLen`.
 const MAX_RESOURCE_LEN: usize = 5000;
 
+/// Datadog Agent `normalize.maxTagLength`.
+const MAX_TAG_LEN: usize = 200;
+
+/// Datadog Agent `semantics.ConceptDBSystem` key precedence (`pkg/trace/semantics/mappings.json`).
+const DB_SYSTEM_KEYS: &[&str] = &["db.system", "db.system.name"];
+
 /// Derives wire `Span.type` when [`crate::event::typed_trace::DatadogSpanContext::span_type`]
-/// is absent. Every result is a static Datadog type name.
+/// is absent, following Datadog Agent `GetOTelSpanType`.
+///
+/// Borrows a `span.type` attribute verbatim when present; otherwise returns a
+/// static Datadog type name.
 #[must_use]
-pub(super) fn derive_span_type(span: &Span, resource: &Resource) -> &'static str {
+pub(super) fn derive_span_type<'a>(span: &'a Span, resource: &'a Resource) -> &'a str {
+    if let Some(span_type) = text_at(span, resource, &["span.type"]) {
+        return span_type;
+    }
     match span.kind {
         SpanKind::Server => "web",
-        SpanKind::Client => match db_system(span, resource) {
-            Some(db) if is_cache_system(db) => "cache",
-            Some(_) => "db",
+        SpanKind::Client => match text_at(span, resource, DB_SYSTEM_KEYS) {
+            Some(raw) => {
+                let db = normalize_tag_value(raw);
+                if db.is_empty() {
+                    "http"
+                } else {
+                    check_db_type(&db)
+                }
+            }
             None => "http",
         },
         SpanKind::Internal
@@ -42,15 +59,145 @@ pub(super) fn derive_resource_name<'a>(span: &'a Span, resource: &'a Resource) -
     truncate_utf8(resource_name(span, resource), MAX_RESOURCE_LEN)
 }
 
-fn db_system<'a>(span: &'a Span, resource: &'a Resource) -> Option<&'a str> {
-    // `SpanKind2Type` uses `AsString`, which is empty for a non-string, so that
-    // value is absent and the other scope can still supply `db.system`.
-    non_empty_string(&resource.attributes, "db.system")
-        .or_else(|| non_empty_string(&span.attributes, "db.system"))
+/// Maps a normalized `db.system` / `db.system.name` value to a Datadog `Span.type`,
+/// matching `checkDBType` (`pkg/trace/transform/otelutil.go`) and `attributes.DBTypes`
+/// (`pkg/opentelemetry-mapping-go/otlp/attributes/constants.go`) in Datadog Agent.
+fn check_db_type(db: &str) -> &'static str {
+    match db {
+        "other_sql"
+        | "mssql"
+        | "microsoft.sql_server"
+        | "mysql"
+        | "oracle"
+        | "oracle.db"
+        | "db2"
+        | "ibm.db2"
+        | "postgresql"
+        | "redshift"
+        | "aws.redshift"
+        | "cloudscape"
+        | "hsqldb"
+        | "maxdb"
+        | "sap.maxdb"
+        | "ingres"
+        | "actian.ingres"
+        | "firstsql"
+        | "edb"
+        | "cache"
+        | "intersystems.cache"
+        | "firebird"
+        | "firebirdsql"
+        | "derby"
+        | "informix"
+        | "ibm.informix"
+        | "mariadb"
+        | "sqlite"
+        | "sybase"
+        | "teradata"
+        | "vertica"
+        | "h2"
+        | "h2database"
+        | "coldfusion"
+        | "cockroachdb"
+        | "progress"
+        | "hanadb"
+        | "sap.hana"
+        | "adabas"
+        | "softwareag.adabas"
+        | "filemaker"
+        | "instantdb"
+        | "interbase"
+        | "netezza"
+        | "ibm.netezza"
+        | "pervasive"
+        | "pointbase"
+        | "clickhouse" => "sql",
+        "cassandra" => "cassandra",
+        "redis" => "redis",
+        "memcached" => "memcached",
+        "mongodb" => "mongodb",
+        "elasticsearch" => "elasticsearch",
+        "opensearch" => "opensearch",
+        // Generic DB systems (e.g. hive, hbase, neo4j, couchbase, couchdb, cosmosdb,
+        // azure.cosmosdb, dynamodb, aws.dynamodb, geode) and unknown values.
+        _ => "db",
+    }
 }
 
-const fn is_cache_system(db: &str) -> bool {
-    db.eq_ignore_ascii_case("redis") || db.eq_ignore_ascii_case("memcached")
+/// Mirrors Datadog Agent `normalize.NormalizeTagValue`
+/// (`pkg/trace/traceutil/normalize/normalize.go`).
+///
+/// Fast-paths already-normalized ASCII tag values without allocating.
+fn normalize_tag_value(value: &str) -> Cow<'_, str> {
+    if is_normalized_ascii_tag_value(value) {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len().min(MAX_TAG_LEN));
+    let mut pending_underscore = false;
+    let mut chars = 0usize;
+    for (byte_idx, ch) in value.char_indices() {
+        if ch.is_ascii_lowercase() || ch == ':' {
+            flush_underscore(&mut out, &mut pending_underscore);
+            out.push(ch);
+        } else if ch.is_ascii_uppercase() {
+            flush_underscore(&mut out, &mut pending_underscore);
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_alphabetic() {
+            flush_underscore(&mut out, &mut pending_underscore);
+            // Go's NormalizeTagValue lowercases a Unicode letter only when its
+            // lowercased form is a single rune of identical UTF-8 byte width.
+            let mut lower = ch.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(low), None) if low.len_utf8() == ch.len_utf8() => out.push(low),
+                _ => out.push(ch),
+            }
+        } else if ch.is_numeric() || matches!(ch, '.' | '/' | '-') {
+            flush_underscore(&mut out, &mut pending_underscore);
+            out.push(ch);
+        } else {
+            pending_underscore = true;
+        }
+        chars += 1;
+        if byte_idx + ch.len_utf8() >= 2 * MAX_TAG_LEN || chars >= MAX_TAG_LEN {
+            break;
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn flush_underscore(out: &mut String, pending: &mut bool) {
+    if *pending {
+        out.push('_');
+        *pending = false;
+    }
+}
+
+const fn is_normalized_ascii_tag_value(value: &str) -> bool {
+    if value.len() > MAX_TAG_LEN {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_valid_ascii_tag_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'_' {
+            i += 1;
+            if i == bytes.len() || !is_valid_ascii_tag_byte(bytes[i]) {
+                return false;
+            }
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+const fn is_valid_ascii_tag_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'.' | b'/' | b'-')
 }
 
 fn resource_name<'a>(span: &'a Span, resource: &'a Resource) -> Cow<'a, str> {
@@ -77,7 +224,7 @@ fn resource_name<'a>(span: &'a Span, resource: &'a Resource) -> Cow<'a, str> {
             Cow::Borrowed(operation),
             text_at(span, resource, &["graphql.operation.name"]),
         )
-    } else if text_at(span, resource, &["db.system.name", "db.system"]).is_some()
+    } else if text_at(span, resource, DB_SYSTEM_KEYS).is_some()
         && let Some(statement) = text_at(span, resource, &["db.statement", "db.query.text"])
     {
         Cow::Borrowed(statement)
@@ -118,9 +265,9 @@ fn join_optional<'a>(primary: Cow<'a, str>, extra: Option<&str>) -> Cow<'a, str>
 
 /// First non-empty string. Each key is taken from the span, then the resource.
 ///
-/// This is the Agent `OTelSpanAccessor` walk used by `GetOTelResourceV2`: `GetString`
-/// ignores non-strings, and an earlier concept key on the resource wins over a later
-/// key that exists only on the span.
+/// This is the Agent `OTelSpanAccessor` walk used by `GetOTelSpanType` and
+/// `GetOTelResourceV2`: `GetString` ignores non-strings, and an earlier concept key on
+/// the resource wins over a later key that exists only on the span.
 fn text_at<'a>(span: &'a Span, resource: &'a Resource, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| {
         non_empty_string(&span.attributes, key)
@@ -161,53 +308,260 @@ mod tests {
         Span::new(SpanId::new(1).expect("non-zero"), name)
     }
 
-    fn kind_type(kind: SpanKind, db: Option<&str>) -> &'static str {
+    fn kind_type(kind: SpanKind, key: &str, db: Option<&str>) -> String {
         let mut span = span("op");
         span.kind = kind;
         if let Some(db) = db {
-            span.attributes
-                .insert("db.system", AttrValue::String(db.into()));
+            span.attributes.insert(key, AttrValue::String(db.into()));
         }
-        derive_span_type(&span, &Resource::default())
+        derive_span_type(&span, &Resource::default()).to_owned()
     }
 
     #[test]
-    fn span_kind_to_type_follows_the_agent() {
-        assert_eq!(kind_type(SpanKind::Server, None), "web");
-        assert_eq!(kind_type(SpanKind::Server, Some("postgres")), "web");
-        assert_eq!(kind_type(SpanKind::Client, None), "http");
-        assert_eq!(kind_type(SpanKind::Client, Some("postgres")), "db");
-        assert_eq!(kind_type(SpanKind::Client, Some("redis")), "cache");
-        assert_eq!(kind_type(SpanKind::Client, Some("memcached")), "cache");
-        assert_eq!(kind_type(SpanKind::Client, Some("Redis")), "cache");
-        assert_eq!(kind_type(SpanKind::Internal, None), "custom");
-        assert_eq!(kind_type(SpanKind::Producer, None), "custom");
-        assert_eq!(kind_type(SpanKind::Consumer, None), "custom");
-        assert_eq!(kind_type(SpanKind::Unspecified, None), "custom");
-        assert_eq!(kind_type(SpanKind::from_i32(9), None), "custom");
+    fn span_kind_and_non_sql_db_types_follow_agent_v2() {
+        assert_eq!(kind_type(SpanKind::Server, "db.system", None), "web");
+        assert_eq!(
+            kind_type(SpanKind::Server, "db.system", Some("postgresql")),
+            "web"
+        );
+        assert_eq!(kind_type(SpanKind::Client, "db.system", None), "http");
+        assert_eq!(kind_type(SpanKind::Internal, "db.system", None), "custom");
+        assert_eq!(
+            kind_type(SpanKind::Internal, "db.system", Some("postgresql")),
+            "custom"
+        );
+        assert_eq!(kind_type(SpanKind::Producer, "db.system", None), "custom");
+        assert_eq!(kind_type(SpanKind::Consumer, "db.system", None), "custom");
+        assert_eq!(
+            kind_type(SpanKind::Unspecified, "db.system", None),
+            "custom"
+        );
+        assert_eq!(
+            kind_type(SpanKind::from_i32(9), "db.system", None),
+            "custom"
+        );
+
+        let dedicated_systems = [
+            ("cassandra", "cassandra"),
+            ("redis", "redis"),
+            ("memcached", "memcached"),
+            ("mongodb", "mongodb"),
+            ("elasticsearch", "elasticsearch"),
+            ("opensearch", "opensearch"),
+        ];
+        for (db, expected) in dedicated_systems {
+            assert_eq!(
+                kind_type(SpanKind::Client, "db.system", Some(db)),
+                expected,
+                "db.system={db}"
+            );
+        }
+
+        let generic_db_systems = [
+            "hive",
+            "hbase",
+            "neo4j",
+            "couchbase",
+            "couchdb",
+            "cosmosdb",
+            "azure.cosmosdb",
+            "dynamodb",
+            "aws.dynamodb",
+            "geode",
+            "postgres",
+            "unknown_db",
+        ];
+        for db in generic_db_systems {
+            assert_eq!(
+                kind_type(SpanKind::Client, "db.system", Some(db)),
+                "db",
+                "db.system={db}"
+            );
+        }
+
+        // Newer OTel semconv `db.system.name` attribute
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system.name", Some("postgresql")),
+            "sql"
+        );
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system.name", Some("redis")),
+            "redis"
+        );
+        assert_eq!(
+            kind_type(
+                SpanKind::Client,
+                "db.system.name",
+                Some("microsoft.sql_server")
+            ),
+            "sql"
+        );
     }
 
     #[test]
-    fn db_system_on_the_resource_wins_over_the_span_for_type() {
+    fn sql_db_types_follow_agent_v2() {
+        let sql_systems = [
+            "other_sql",
+            "mssql",
+            "microsoft.sql_server",
+            "mysql",
+            "oracle",
+            "oracle.db",
+            "db2",
+            "ibm.db2",
+            "postgresql",
+            "redshift",
+            "aws.redshift",
+            "cloudscape",
+            "hsqldb",
+            "maxdb",
+            "sap.maxdb",
+            "ingres",
+            "actian.ingres",
+            "firstsql",
+            "edb",
+            "cache",
+            "intersystems.cache",
+            "firebird",
+            "firebirdsql",
+            "derby",
+            "informix",
+            "ibm.informix",
+            "mariadb",
+            "sqlite",
+            "sybase",
+            "teradata",
+            "vertica",
+            "h2",
+            "h2database",
+            "coldfusion",
+            "cockroachdb",
+            "progress",
+            "hanadb",
+            "sap.hana",
+            "adabas",
+            "softwareag.adabas",
+            "filemaker",
+            "instantdb",
+            "interbase",
+            "netezza",
+            "ibm.netezza",
+            "pervasive",
+            "pointbase",
+            "clickhouse",
+        ];
+        for db in sql_systems {
+            assert_eq!(
+                kind_type(SpanKind::Client, "db.system", Some(db)),
+                "sql",
+                "db.system={db}"
+            );
+        }
+    }
+
+    #[test]
+    fn db_system_precedence_and_normalization_follow_agent_v2() {
+        // Span attribute wins over resource attribute for the same key.
         let mut span = span("op");
         span.kind = SpanKind::Client;
         span.attributes
-            .insert("db.system", AttrValue::String("postgres".into()));
+            .insert("db.system", AttrValue::String("postgresql".into()));
         let mut resource = Resource::default();
         resource
             .attributes
             .insert("db.system", AttrValue::String("redis".into()));
-        assert_eq!(derive_span_type(&span, &resource), "cache");
+        assert_eq!(derive_span_type(&span, &resource), "sql");
 
+        // Non-string on span falls back to resource for the same key.
+        span.attributes.insert("db.system", AttrValue::Integer(1));
+        assert_eq!(derive_span_type(&span, &resource), "redis");
+
+        // Earlier concept key (`db.system`) on resource wins over later key (`db.system.name`) on span.
+        span.attributes
+            .insert("db.system.name", AttrValue::String("postgresql".into()));
+        assert_eq!(derive_span_type(&span, &resource), "redis");
+
+        // When `db.system` is absent/non-string on both, `db.system.name` is used.
         resource
             .attributes
             .insert("db.system", AttrValue::Integer(1));
-        span.attributes
-            .insert("db.system", AttrValue::String("postgres".into()));
-        assert_eq!(derive_span_type(&span, &resource), "db");
+        assert_eq!(derive_span_type(&span, &resource), "sql");
 
-        span.attributes.insert("db.system", AttrValue::Integer(1));
+        // Non-string on both keys falls through to "http".
+        span.attributes
+            .insert("db.system.name", AttrValue::Integer(1));
         assert_eq!(derive_span_type(&span, &resource), "http");
+
+        // Tag value normalization (case, trailing illegal chars, collapsed internal illegal chars, all-illegal -> "").
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system", Some("Redis")),
+            "redis"
+        );
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system.name", Some("PostgreSQL")),
+            "sql"
+        );
+        assert_eq!(
+            kind_type(
+                SpanKind::Client,
+                "db.system.name",
+                Some("Microsoft.SQL_Server")
+            ),
+            "sql"
+        );
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system", Some("redis  ")),
+            "redis"
+        );
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system", Some("other  sql")),
+            "sql"
+        );
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system", Some("  redis")),
+            "db"
+        );
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system", Some("___")),
+            "http"
+        );
+        assert_eq!(
+            kind_type(SpanKind::Client, "db.system", Some("   ")),
+            "http"
+        );
+    }
+
+    #[test]
+    fn explicit_span_type_attribute_wins_over_kind_and_db() {
+        let mut span = span("op");
+        span.kind = SpanKind::Client;
+        span.attributes
+            .insert("db.system", AttrValue::String("postgresql".into()));
+        span.attributes
+            .insert("span.type", AttrValue::String("MyCustomType".into()));
+        let mut resource = Resource::default();
+        resource
+            .attributes
+            .insert("span.type", AttrValue::String("resource-type".into()));
+        // Span attribute wins over resource, kind, and db.system, and is not normalized.
+        assert_eq!(derive_span_type(&span, &resource), "MyCustomType");
+
+        // Empty or non-string on span falls back to resource.
+        span.attributes
+            .insert("span.type", AttrValue::String(String::new()));
+        assert_eq!(derive_span_type(&span, &resource), "resource-type");
+
+        span.attributes.insert("span.type", AttrValue::Integer(1));
+        assert_eq!(derive_span_type(&span, &resource), "resource-type");
+
+        // When absent/empty on both, falls back to kind/db derivation.
+        resource.attributes.remove("span.type");
+        assert_eq!(derive_span_type(&span, &resource), "sql");
+
+        span.kind = SpanKind::Server;
+        span.attributes
+            .insert("span.type", AttrValue::String("graphql".into()));
+        assert_eq!(derive_span_type(&span, &Resource::default()), "graphql");
     }
 
     #[test]
