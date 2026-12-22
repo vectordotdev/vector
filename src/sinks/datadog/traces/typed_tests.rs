@@ -125,6 +125,10 @@ fn otlp_kv(key: &str, val: &str) -> Value {
     value!({ "key": key, "value": { "stringValue": val } })
 }
 
+fn otlp_int_kv(key: &str, val: i64) -> Value {
+    value!({ "key": key, "value": { "intValue": val } })
+}
+
 fn otlp_event(
     api_key: &str,
     service: &str,
@@ -137,6 +141,7 @@ fn otlp_event(
     let span_attrs = vec![
         otlp_kv("http.request.method", "GET"),
         otlp_kv("http.route", "/items"),
+        otlp_int_kv("_top_level", 1),
     ];
     let mut span = value!({
         "traceId": trace_id_bytes,
@@ -285,6 +290,7 @@ async fn mixed_datadog_and_otlp_batch_isolates_agent_envelopes() {
                         ("http.route".into(), "/items".into()),
                         ("span.kind".into(), "server".into()),
                     ]),
+                    metrics: BTreeMap::from([("_top_level".into(), 1.0)]),
                     r#type: "web".into(),
                     ..Default::default()
                 }],
@@ -296,17 +302,36 @@ async fn mixed_datadog_and_otlp_batch_isolates_agent_envelopes() {
     };
     assert_eq!(otlp_payload, &expected_otlp);
 
-    // Verify APM stats keep only the DD agent envelope's service and do not bleed `otel-svc`
-    // (whose default agent envelope has empty host/env/version) into `dd-agent-host`'s bucket.
+    // Verify APM stats isolate the DD agent envelope (`dd-agent-host` / `prod`) and OTLP
+    // fallback resource host (`otel-pod-1` / `staging`) into separate ClientStatsPayloads.
     assert_eq!(stats_payloads.len(), 1);
-    assert_eq!(stats_payloads[0].stats.len(), 1);
-    assert_eq!(stats_payloads[0].stats[0].hostname, "dd-agent-host");
-    let stat_services: Vec<&str> = stats_payloads[0].stats[0].stats[0]
+    assert_eq!(stats_payloads[0].stats.len(), 2);
+
+    let dd_stats = stats_payloads[0]
+        .stats
+        .iter()
+        .find(|s| s.hostname == "dd-agent-host")
+        .expect("missing Datadog ClientStatsPayload");
+    assert_eq!(dd_stats.env, "prod");
+    let dd_stat_services: Vec<&str> = dd_stats.stats[0]
         .stats
         .iter()
         .map(|s| s.service.as_str())
         .collect();
-    assert_eq!(stat_services, vec!["dd-svc"]);
+    assert_eq!(dd_stat_services, vec!["dd-svc"]);
+
+    let otlp_stats = stats_payloads[0]
+        .stats
+        .iter()
+        .find(|s| s.hostname == "otel-pod-1")
+        .expect("missing OTLP ClientStatsPayload");
+    assert_eq!(otlp_stats.env, "staging");
+    let otlp_stat_services: Vec<&str> = otlp_stats.stats[0]
+        .stats
+        .iter()
+        .map(|s| s.service.as_str())
+        .collect();
+    assert_eq!(otlp_stat_services, vec!["otel-svc"]);
 }
 
 #[tokio::test]
