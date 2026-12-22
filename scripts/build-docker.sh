@@ -69,7 +69,7 @@ build() {
   if [ -n "$PLATFORM" ]; then
     ARGS=()
     if [[ "$PUSH" == "true" ]]; then
-      ARGS+=(--push)
+      ARGS+=(--push --sbom=true)
     fi
 
     docker buildx build \
