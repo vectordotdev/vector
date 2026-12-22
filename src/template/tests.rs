@@ -141,13 +141,29 @@ fn uri_template_preserves_percent_encoded_utf8() {
         .as_mut_log()
         .insert(log_schema().timestamp_key_target_path().unwrap(), ts);
 
-    let src = "https://example.com/caf%C3%A9";
+    for src in [
+        "https://example.com/caf%C3%A9",
+        "https://example.com/stra%C3%9Fe",
+    ] {
+        let uri = UriTemplate::try_from(src).unwrap();
+
+        assert_eq!(
+            uri.0.inner.render_string(&event).unwrap(),
+            src,
+            "URI percent encoding was corrupted for {src}"
+        );
+    }
+}
+
+#[test]
+fn uri_template_preserves_escaped_ambiguous_fractional_directive() {
+    let src = "https://example.com/path/%%3f";
     let uri = UriTemplate::try_from(src).unwrap();
+    let event = Event::Log(LogEvent::from("test"));
 
     assert_eq!(
         uri.0.inner.render_string(&event).unwrap(),
-        src,
-        "URI percent encoding was corrupted during rendering"
+        "https://example.com/path/%3f"
     );
 }
 
