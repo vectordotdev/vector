@@ -19,7 +19,7 @@
 #
 #     /ci-run-integration-all
 #
-# 4. Run the trace model E2E tests (datadog-traces and opentelemetry-traces-multiservice)
+# 4. Run the trace model E2E tests (datadog-traces, opentelemetry-traces-multiservice, and opentelemetry-datadog-traces)
 #
 #     /ci-run-e2e-trace-model
 #
@@ -205,6 +205,7 @@ jobs:
       github.repository == 'vectordotdev/vector'
       && (startsWith(github.event.review.body, '/ci-run-e2e') || startsWith(github.event.review.body, '/ci-run-all'))
       && !startsWith(github.event.review.body, '/ci-run-e2e-opentelemetry-traces-multiservice')
+      && !startsWith(github.event.review.body, '/ci-run-e2e-opentelemetry-datadog-traces')
     needs:
       - prep-pr
       - build-test-runner
@@ -336,6 +337,69 @@ jobs:
           path: target/otel-traces-multiservice-evidence/
           retention-days: 14
 
+  otel-datadog-traces:
+    name: Cross-format OTLP to Datadog trace validation
+    if: github.repository == 'vectordotdev/vector' && (startsWith(github.event.review.body, '/ci-run-e2e-opentelemetry-datadog-traces') || startsWith(github.event.review.body, '/ci-run-e2e-trace-model'))
+    needs:
+      - prep-pr
+      - build-test-runner
+    runs-on: ubuntu-24.04-8core
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read # Required to pull test runner image from GHCR
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: "recursive"
+          ref: ${{ github.event.review.commit_id }}
+
+      - uses: ./.github/actions/dd-token
+
+      - uses: ./.github/actions/setup
+        with:
+          vdev: true
+          datadog-ci: true
+
+      - name: Pull test runner image
+        uses: ./.github/actions/pull-test-runner
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          commit_sha: ${{ github.event.review.commit_id }}
+
+      - name: Cross-format OTLP to Datadog trace validation
+        run: |
+          mkdir -p target/otel-datadog-traces-evidence
+          set -o pipefail
+          vdev e2e run opentelemetry-datadog-traces --always-show-logs 2>&1 | tee target/otel-datadog-traces-evidence/runner.log
+
+      - name: Collect cross-format trace evidence
+        if: always()
+        run: |
+          mkdir -p target/otel-datadog-traces-evidence
+          git rev-parse HEAD > target/otel-datadog-traces-evidence/revision.txt
+          cp -R tests/e2e/opentelemetry-datadog-traces/config tests/e2e/opentelemetry-datadog-traces/data target/otel-datadog-traces-evidence/
+          if docker volume inspect opentelemetry_datadog_traces_evidence >/dev/null 2>&1; then
+            docker run --rm \
+              -v opentelemetry_datadog_traces_evidence:/output/opentelemetry-datadog-traces:ro \
+              -v "$PWD/target/otel-datadog-traces-evidence:/evidence" \
+              alpine:3.20 sh -c 'if [ -d /output/opentelemetry-datadog-traces ]; then cp -R /output/opentelemetry-datadog-traces/. /evidence/; fi'
+          fi
+          if [ -f target/otel-datadog-traces-evidence/summary.md ]; then
+            cat target/otel-datadog-traces-evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Cross-format OTLP to Datadog trace test did not produce a validation summary. See runner.log and the failed job steps.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload cross-format trace evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otel-datadog-traces-${{ github.event.review.commit_id }}
+          path: target/otel-datadog-traces-evidence/
+          retention-days: 14
+
   update-pr-status:
     name: Signal result to PR
     runs-on: ubuntu-24.04
@@ -344,6 +408,7 @@ jobs:
       - integration-tests
       - e2e-tests
       - otel-traces-multiservice
+      - otel-datadog-traces
     if: always() && (startsWith(github.event.review.body, '/ci-run-integration') || contains(github.event.review.body, '/ci-run-all') || contains(github.event.review.body, '/ci-run-e2e'))
     permissions:
       statuses: write # Required to set final commit status
