@@ -433,12 +433,13 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
             return Ok(());
         }
 
-        let result = self.inner.write_all(&self.buf[..]).await;
+        self.inner.write_all(&self.buf[..]).await?;
         let events = mem::take(&mut self.unflushed_events) as u64;
         let bytes = self.buf.len() as u64;
         self.buf.clear();
+        self.track_handed_off(events, bytes);
 
-        result.map(|()| self.track_handed_off(events, bytes))
+        Ok(())
     }
 
     fn track_handed_off(&mut self, events: u64, bytes: u64) {

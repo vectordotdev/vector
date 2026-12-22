@@ -2,7 +2,6 @@
 {{ $menu := site.Menus.navbar }}
 {{ $modes := slice "Light" "Dark" }}
 <nav
-  x-cloak
   x-data="{
     open: false,
   }"
@@ -16,7 +15,7 @@
           <a href="{{ site.BaseURL }}">
             {{ range $modes }}
             {{ $src := printf "/img/logos/vector-logo-%s.svg" (. | lower) }}
-            <div x-show="$store.global.is{{ . }}()">
+            <div class="{{ if eq . "Dark" }}hidden dark:block{{ else }}dark:hidden{{ end }}">
               {{ partial "svg.html" (dict "src" $src "class" "h-auto w-32") }}
             </div>
             {{ end }}
@@ -73,7 +72,7 @@
             </svg>
 
             {{/* Heroicon: outline/x */}}
-            <svg x-show="open" class="h-6 w-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
+            <svg x-cloak x-show="open" class="h-6 w-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"
               stroke="currentColor" aria-hidden="true">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
             </svg>
@@ -84,7 +83,7 @@
   </div>
 
   {{/* Mobile menu */}}
-  <div x-show="open" @click.away="open = false" class="z-10 dark:shadow-none dark:bg-gray-900 bg-white lg:hidden absolute w-full shadow" id="mobile-menu">
+  <div x-cloak x-show="open" @click.away="open = false" class="z-10 dark:shadow-none dark:bg-gray-900 bg-white lg:hidden absolute w-full shadow" id="mobile-menu">
     <div class="px-2 pt-2 pb-3 space-y-1">
       {{ range $menu }}
       {{ $isActive := hasPrefix $here .URL }}
