@@ -7,9 +7,6 @@ use vector_lib::internal_event::{emit, register};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use glob::{Pattern, PatternError};
-#[cfg(not(windows))]
-use heim::units::ratio::ratio;
-use heim::units::time::second;
 use serde_with::serde_as;
 use sysinfo::{Components, System};
 use tokio::time;
@@ -37,6 +34,7 @@ mod cgroups;
 mod cpu;
 mod disk;
 mod filesystem;
+mod host;
 mod memory;
 mod network;
 mod process;
@@ -299,6 +297,7 @@ impl_generate_config_from_default!(HostMetricsConfig);
 #[typetag::serde(name = "host_metrics")]
 impl SourceConfig for HostMetricsConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+        #[cfg(target_os = "linux")]
         init_roots();
 
         #[cfg(not(target_os = "linux"))]
@@ -375,6 +374,8 @@ pub struct HostMetrics {
     // every collection (see `temperature_metrics`).
     components: Components,
     #[cfg(target_os = "linux")]
+    procfs_root: PathBuf,
+    #[cfg(target_os = "linux")]
     root_cgroup: Option<cgroups::CGroupRoot>,
     events_received: Registered<EventsReceived>,
 }
@@ -394,12 +395,18 @@ impl HostMetrics {
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn new(config: HostMetricsConfig) -> Self {
+        Self::with_roots(config, init_roots())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_roots(config: HostMetricsConfig, roots: &LinuxRoots) -> Self {
         let cgroups = config.cgroups.clone().unwrap_or_default();
-        let root_cgroup = cgroups::CGroupRoot::new(&cgroups);
+        let root_cgroup = cgroups::CGroupRoot::new(&cgroups, &roots.sysfs);
         Self {
             config,
             system: System::new(),
             components: Components::new_with_refreshed_list(),
+            procfs_root: roots.procfs.clone(),
             root_cgroup,
             events_received: register(EventsReceived),
         }
@@ -429,11 +436,16 @@ impl HostMetrics {
         if self.config.has_collector(Collector::Filesystem) {
             self.filesystem_metrics(&mut buffer).await;
         }
+        #[cfg(unix)]
         if self.config.has_collector(Collector::Load) {
-            self.loadavg_metrics(&mut buffer).await;
+            host::loadavg_metrics(&mut buffer);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.config.has_collector(Collector::Host) {
-            self.host_metrics(&mut buffer).await;
+            #[cfg(target_os = "linux")]
+            host::host_metrics(&mut buffer, &self.procfs_root).await;
+            #[cfg(any(target_os = "macos", windows))]
+            host::host_metrics(&mut buffer);
         }
         if self.config.has_collector(Collector::Memory) {
             self.memory_metrics(&mut buffer).await;
@@ -458,67 +470,6 @@ impl HostMetrics {
             metrics.estimated_json_encoded_size_of(),
         ));
         metrics
-    }
-
-    pub async fn loadavg_metrics(&self, output: &mut MetricsBuffer) {
-        output.name = "load";
-        #[cfg(unix)]
-        match heim::cpu::os::unix::loadavg().await {
-            Ok(loadavg) => {
-                output.gauge(
-                    GaugeName::Load1,
-                    f64::from(loadavg.0.get::<ratio>()),
-                    MetricTags::default(),
-                );
-                output.gauge(
-                    GaugeName::Load5,
-                    f64::from(loadavg.1.get::<ratio>()),
-                    MetricTags::default(),
-                );
-                output.gauge(
-                    GaugeName::Load15,
-                    f64::from(loadavg.2.get::<ratio>()),
-                    MetricTags::default(),
-                );
-            }
-            Err(error) => {
-                emit(HostMetricsScrapeDetailError {
-                    message: "Failed to load average info",
-                    error,
-                });
-            }
-        }
-    }
-
-    pub async fn host_metrics(&self, output: &mut MetricsBuffer) {
-        output.name = "host";
-        match heim::host::uptime().await {
-            Ok(time) => output.gauge(
-                GaugeName::Uptime,
-                time.get::<second>(),
-                MetricTags::default(),
-            ),
-            Err(error) => {
-                emit(HostMetricsScrapeDetailError {
-                    message: "Failed to load host uptime info",
-                    error,
-                });
-            }
-        }
-
-        match heim::host::boot_time().await {
-            Ok(time) => output.gauge(
-                GaugeName::BootTime,
-                time.get::<second>(),
-                MetricTags::default(),
-            ),
-            Err(error) => {
-                emit(HostMetricsScrapeDetailError {
-                    message: "Failed to load host boot time info",
-                    error,
-                });
-            }
-        }
     }
 }
 
@@ -599,42 +550,42 @@ where
     filter_result_sync(result, message)
 }
 
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "#[cfg(linux)] calls non-const methods"
-    )
-)]
-fn init_roots() {
-    #[cfg(target_os = "linux")]
-    {
-        use std::sync::Once;
+#[cfg(target_os = "linux")]
+struct LinuxRoots {
+    procfs: PathBuf,
+    sysfs: PathBuf,
+}
 
-        static INIT: Once = Once::new();
+#[cfg(target_os = "linux")]
+fn init_roots() -> &'static LinuxRoots {
+    use std::sync::OnceLock;
 
-        INIT.call_once(|| {
-            if let Some(procfs_root) = std::env::var_os("PROCFS_ROOT") {
-                info!(
-                    message = "PROCFS_ROOT is set in envvars. Using custom for procfs.",
-                    custom = ?procfs_root
-                );
-                heim::os::linux::set_procfs_root(PathBuf::from(&procfs_root));
-            } else {
-                info!("PROCFS_ROOT is unset. Using default '/proc' for procfs root.");
-            }
+    static ROOTS: OnceLock<LinuxRoots> = OnceLock::new();
 
-            if let Some(sysfs_root) = std::env::var_os("SYSFS_ROOT") {
-                info!(
-                    message = "SYSFS_ROOT is set in envvars. Using custom for sysfs.",
-                    custom = ?sysfs_root
-                );
-                heim::os::linux::set_sysfs_root(PathBuf::from(&sysfs_root));
-            } else {
-                info!("SYSFS_ROOT is unset. Using default '/sys' for sysfs root.");
-            }
-        });
-    };
+    ROOTS.get_or_init(|| {
+        let procfs = if let Some(root) = std::env::var_os("PROCFS_ROOT") {
+            info!(message = "PROCFS_ROOT is set in envvars. Using custom for procfs.", custom = ?root);
+            let root = PathBuf::from(root);
+            // Keep the remaining heim collectors on the configured root during the migration.
+            heim::os::linux::set_procfs_root(root.clone());
+            root
+        } else {
+            info!("PROCFS_ROOT is unset. Using default '/proc' for procfs root.");
+            PathBuf::from("/proc")
+        };
+
+        let sysfs = if let Some(root) = std::env::var_os("SYSFS_ROOT") {
+            info!(message = "SYSFS_ROOT is set in envvars. Using custom for sysfs.", custom = ?root);
+            let root = PathBuf::from(root);
+            heim::os::linux::set_sysfs_root(root.clone());
+            root
+        } else {
+            info!("SYSFS_ROOT is unset. Using default '/sys' for sysfs root.");
+            PathBuf::from("/sys")
+        };
+
+        LinuxRoots { procfs, sysfs }
+    })
 }
 
 impl FilterList {
@@ -878,14 +829,11 @@ mod tests {
         );
     }
 
-    // Windows does not produce load average metrics.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn generates_loadavg_metrics() {
+    #[cfg(unix)]
+    #[test]
+    fn generates_loadavg_metrics() {
         let mut buffer = MetricsBuffer::new(None);
-        HostMetrics::new(HostMetricsConfig::default())
-            .loadavg_metrics(&mut buffer)
-            .await;
+        host::loadavg_metrics(&mut buffer);
         let metrics = buffer.into_metrics();
         assert_eq!(metrics.len(), 3);
         assert!(all_gauges(&metrics));
@@ -898,15 +846,57 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]
     async fn generates_host_metrics() {
-        let mut buffer = MetricsBuffer::new(None);
-        HostMetrics::new(HostMetricsConfig::default())
-            .host_metrics(&mut buffer)
-            .await;
-        let metrics = buffer.into_metrics();
+        let mut host = HostMetrics::new(HostMetricsConfig {
+            collectors: Some(vec![Collector::Host]),
+            ..Default::default()
+        });
+        let metrics = host.capture_metrics().await;
         assert_eq!(metrics.len(), 2);
         assert!(all_gauges(&metrics));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_metrics_use_the_configured_procfs_root() {
+        let procfs = tempfile::tempdir().unwrap();
+        tokio::fs::write(procfs.path().join("uptime"), "42.25 123.00\n")
+            .await
+            .unwrap();
+        tokio::fs::write(procfs.path().join("stat"), "btime 10000\n")
+            .await
+            .unwrap();
+
+        let roots = LinuxRoots {
+            procfs: procfs.path().to_path_buf(),
+            sysfs: procfs.path().join("sys"),
+        };
+        let config = HostMetricsConfig {
+            collectors: Some(vec![Collector::Host]),
+            ..Default::default()
+        };
+        let mut host = HostMetrics::with_roots(config, &roots);
+        let metrics = host.capture_metrics().await;
+        let gauges: Vec<_> = metrics
+            .iter()
+            .map(|metric| (metric.name(), metric.value()))
+            .collect();
+        assert_eq!(
+            gauges,
+            [
+                ("uptime", &MetricValue::Gauge { value: 42.25 }),
+                ("boot_time", &MetricValue::Gauge { value: 10_000.0 }),
+            ]
+        );
+
+        tokio::fs::write(procfs.path().join("uptime"), "malformed\n")
+            .await
+            .unwrap();
+        let metrics = host.capture_metrics().await;
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].name(), "boot_time");
     }
 
     pub(super) fn all_counters(metrics: &[Metric]) -> bool {

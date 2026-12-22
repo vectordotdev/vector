@@ -243,7 +243,7 @@ enum Mode {
 const CGROUP_CONTROLLERS: &str = "cgroup.controllers";
 
 impl CGroupRoot {
-    pub(super) fn new(config: &CGroupsConfig) -> Option<Self> {
+    pub(super) fn new(config: &CGroupsConfig, sysfs_root: &Path) -> Option<Self> {
         // There are three standard possibilities for cgroups setups
         // (`BASE` below is normally `/sys/fs/cgroup`, but containers
         // sometimes have `/sys` mounted elsewhere):
@@ -267,7 +267,7 @@ impl CGroupRoot {
         let base_dir = config
             .base_dir
             .clone()
-            .unwrap_or_else(|| join_path(heim::os::linux::sysfs_root(), "fs/cgroup"));
+            .unwrap_or_else(|| join_path(sysfs_root, "fs/cgroup"));
 
         let mode = {
             let hybrid_root = join_path(&base_dir, "unified");
@@ -496,7 +496,7 @@ mod tests {
             HostMetrics, HostMetricsConfig,
             tests::{count_name, count_tag},
         },
-        MetricsBuffer, join_name, join_path,
+        CGroupRoot, CGroupsConfig, MetricsBuffer, Mode, join_name, join_path,
     };
 
     #[test]
@@ -507,6 +507,30 @@ mod tests {
 
         assert_eq!(join_path("/sys", "foo"), PathBuf::from("/sys/foo"));
         assert_eq!(join_path("/sys", "/"), PathBuf::from("/sys"));
+    }
+
+    #[test]
+    fn uses_sysfs_root_unless_base_dir_is_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path().join("sys");
+        let default_base = sysfs.join("fs/cgroup");
+        let configured_base = dir.path().join("custom-cgroups");
+        for base in [&default_base, &configured_base] {
+            fs::create_dir_all(base).unwrap();
+            fs::write(base.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        }
+
+        for (base_dir, expected) in [
+            (None, default_base),
+            (Some(configured_base.clone()), configured_base),
+        ] {
+            let config = CGroupsConfig {
+                base_dir,
+                ..Default::default()
+            };
+            let root = CGroupRoot::new(&config, &sysfs).unwrap();
+            assert!(matches!(root.mode, Mode::Modern(base) if base == expected));
+        }
     }
 
     #[tokio::test]
