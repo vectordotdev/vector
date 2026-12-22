@@ -659,6 +659,23 @@ mod test {
     }
 
     #[test]
+    fn cycle_error_follows_edge_order() {
+        // The sink reaches two independent cycles; which one is reported depends on
+        // the order in which incoming edges are visited.
+        let mut graph = Graph::default();
+        graph.add_transform("a1", DataType::Log, DataType::Log, vec!["a2"]);
+        graph.add_transform("a2", DataType::Log, DataType::Log, vec!["a1"]);
+        graph.add_transform("b1", DataType::Log, DataType::Log, vec!["b2"]);
+        graph.add_transform("b2", DataType::Log, DataType::Log, vec!["b1"]);
+        graph.add_sink("out", DataType::Log, vec!["a2", "b2"]);
+
+        assert_eq!(
+            Err("Cyclic dependency detected in the chain [ b2 -> b1 -> b2 ]".into()),
+            graph.check_for_cycles()
+        );
+    }
+
+    #[test]
     fn paths_doesnt_detect_noncycles() {
         let mut graph = Graph::default();
         graph.add_source("in", DataType::Log);
