@@ -43,7 +43,6 @@ pub struct MetricEdits {
 /// mode, the program doesn't see every tag.
 #[derive(Clone, Debug, Default)]
 enum TagEdits {
-    /// The program didn't change the tags.
     #[default]
     Unchanged,
     /// The program assigned or deleted these tags by name. The other tags stay as they are.
@@ -291,7 +290,6 @@ struct MetricChanges {
     value: Option<MetricValue>,
 }
 
-/// The changes that a program made to the tags of a metric.
 enum TagChanges {
     Unchanged,
     /// The tags to set, or to remove if the value is `None`. The other tags stay as they are.
@@ -305,7 +303,6 @@ enum TagChanges {
 /// The path is built from the inside out: each level puts its field or index in front.
 #[derive(Debug)]
 struct MetricEditError {
-    /// The path of the field that's wrong.
     path: OwnedValuePath,
     reason: String,
 }
@@ -339,7 +336,6 @@ impl fmt::Display for MetricEditError {
 
 const MISSING: &str = "required field is missing";
 
-/// The value fields that a program can write.
 const WRITABLE_VALUE_FIELDS: [&str; 3] = ["counter", "gauge", "distribution"];
 
 /// Checks the object that a program left for a metric, without changing anything. Returns the
@@ -383,7 +379,6 @@ fn check_metric_edits(
     })
 }
 
-/// Reads the tags that the program changed: the ones that it named, or all of them.
 fn check_tag_edits(object: &ObjectMap, edits: &TagEdits) -> Result<TagChanges, MetricEditError> {
     Ok(match edits {
         TagEdits::Unchanged => TagChanges::Unchanged,
@@ -532,7 +527,6 @@ fn only_value_field(
     Err(MetricEditError::new(format!("{MISSING}, {reason}")).in_field("type"))
 }
 
-/// The error for a value field that a metric of the type of `type_field` can't have.
 fn extra_value_field(type_field: &str, field: &str, hint: &str) -> MetricEditError {
     MetricEditError::new(format!(
         "{} can't have {} value, {hint}",
@@ -582,7 +576,6 @@ fn apply_metric_changes(metric: &mut Metric, changes: MetricChanges) {
     }
     match tags {
         TagChanges::Unchanged => {}
-        // Each named tag changes in place, so the other tags keep all their values.
         TagChanges::Keys(tags) => {
             for (name, values) in tags {
                 match values {
@@ -627,7 +620,6 @@ fn optional<T>(
     }
 }
 
-/// Returns the value as an object, which can only have the fields in `fields`.
 fn object_from_vrl<'a>(
     value: &'a Value,
     fields: &[&str],
@@ -799,7 +791,6 @@ struct Subfields<'a> {
 }
 
 impl<'a> Subfields<'a> {
-    /// Fails if `value` isn't an object, or has a subfield that isn't in `names`.
     fn new(
         value: &'a Value,
         names: &[&str],
@@ -916,7 +907,6 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// The error for a value of a type that the field doesn't accept.
 fn wrong_type(expected: &str, value: &Value) -> MetricEditError {
     // VRL calls an object a map, but the docs and the other errors call it an object.
     let kind = match value {
@@ -926,7 +916,6 @@ fn wrong_type(expected: &str, value: &Value) -> MetricEditError {
     MetricEditError::new(format!("expected {expected}, got {kind}"))
 }
 
-/// The error for a value of an accepted type that the field doesn't accept, such as a rate of 0.
 fn wrong_value(expected: &str, value: &Value) -> MetricEditError {
     MetricEditError::new(format!("expected {expected}, got {value}"))
 }
@@ -972,7 +961,6 @@ mod tests {
         floats.into_iter().map(f64::to_bits).collect()
     }
 
-    /// Runs a program on a metric, and returns the metric that comes out, or the error.
     fn edit_metric(
         metric: Metric,
         tag_mode: MetricTagMode,
@@ -989,7 +977,6 @@ mod tests {
         }
     }
 
-    /// A gauge with a tag, for the edit tests.
     fn gauge() -> Metric {
         Metric::new(
             "requests",
@@ -1006,7 +993,6 @@ mod tests {
         format!("{a:?}") == format!("{b:?}") && float_bits(a.value()) == float_bits(b.value())
     }
 
-    /// A sketch with the tag of `gauge()`.
     fn sketch() -> Metric {
         let mut sketch = AgentDDSketch::with_agent_defaults();
         sketch.insert_many(&[1.0, 3.0]);
@@ -1015,7 +1001,6 @@ mod tests {
         })
     }
 
-    /// Runs each program on its metric in `single` mode, and checks the metric or the error.
     fn assert_edits(cases: Vec<(Metric, &str, Result<Metric, &str>)>) {
         for (metric, source, expected) in cases {
             let expected = expected.map_err(|error| format!("invalid metric at {error}"));

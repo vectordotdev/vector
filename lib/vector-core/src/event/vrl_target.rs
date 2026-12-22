@@ -487,7 +487,6 @@ impl SecretTarget for VrlTarget {
     }
 }
 
-/// Returns the name of a top-level field of a metric, or `None` if metrics don't have it.
 fn metric_field_name(field: &str) -> Option<&'static str> {
     METRIC_FIELDS
         .into_iter()
