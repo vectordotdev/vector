@@ -99,27 +99,65 @@ fn parse_literal_with_mode(src: &str, mode: TemplateMode) -> Result<Part, Templa
     })
 }
 
+fn is_chrono_directive(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    match chars.peek().copied() {
+        Some('.' | ':' | '#') => {
+            chars.next();
+            matches!(chars.next(), Some('f' | 'z'))
+        }
+        Some('3' | '6' | '9') => chars.next() == Some('f'),
+        Some(
+            '%' | 'a' | 'A' | 'b' | 'B' | 'c' | 'd' | 'D' | 'e' | 'F' | 'f' | 'G' | 'g' | 'H' | 'I'
+            | 'j' | 'k' | 'l' | 'M' | 'm' | 'n' | 'p' | 'P' | 'r' | 'R' | 'S' | 's' | 't' | 'T'
+            | 'u' | 'U' | 'V' | 'w' | 'W' | 'x' | 'X' | 'Y' | 'y' | 'Z' | 'z',
+        ) => true,
+        _ => false,
+    }
+}
+
 fn escape_uri_percent_encoding(src: &str) -> String {
     let mut output = String::with_capacity(src.len());
-    let mut chars = src.char_indices().peekable();
+    let mut chars = src.chars().peekable();
 
-    while let Some((_, ch)) = chars.next() {
-        if ch == '%' {
-            let mut lookahead = chars.clone();
-
-            if let (Some((_, first)), Some((_, second))) = (lookahead.next(), lookahead.next())
-                && first.is_ascii_hexdigit()
-                && second.is_ascii_hexdigit()
-            {
-                output.push_str("%%");
-                output.push(first);
-                output.push(second);
-                chars = lookahead;
-                continue;
-            }
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            output.push(ch);
+            continue;
         }
 
-        output.push(ch);
+        let mut lookahead = chars.clone();
+
+        // Preserve existing escaped percent signs, e.g. %%20.
+        if lookahead.peek() == Some(&'%') {
+            output.push_str("%%");
+            chars.next();
+            continue;
+        }
+
+        // Keep valid Chrono directives unchanged.
+        if is_chrono_directive(&mut lookahead) {
+            output.push('%');
+            continue;
+        }
+
+        // Escape URI percent-encoded bytes so Chrono treats them literally.
+        let mut lookahead = chars.clone();
+        let first = lookahead.next();
+        let second = lookahead.next();
+
+        if let (Some(first), Some(second)) = (first, second)
+            && first.is_ascii_hexdigit()
+            && second.is_ascii_hexdigit()
+        {
+            output.push_str("%%");
+            output.push(first);
+            output.push(second);
+            chars.next();
+            chars.next();
+            continue;
+        }
+
+        output.push('%');
     }
 
     output
@@ -173,6 +211,39 @@ fn parse_template_with_mode(
     }
 
     Ok(parts)
+}
+
+pub(super) fn validate_uri_static_segments(src: &str) -> bool {
+    let mut last_end = 0;
+
+    for cap in RE.captures_iter(src) {
+        let matched = cap.get(0).expect("Capture 0 is always defined");
+
+        let Some(segment) = src.get(last_end..matched.start()) else {
+            return false;
+        };
+
+        if contains_unsafe_uri_sequence(segment) {
+            return false;
+        }
+
+        last_end = matched.end();
+    }
+
+    let Some(remaining) = src.get(last_end..) else {
+        return false;
+    };
+
+    !contains_unsafe_uri_sequence(remaining)
+}
+
+fn contains_unsafe_uri_sequence(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+
+    lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%25")
+        || segment.contains('\\')
 }
 
 pub(super) fn render_metric_field<'a>(key: &str, metric: &'a Metric) -> Option<&'a str> {

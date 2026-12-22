@@ -35,7 +35,8 @@ fn uri_template_display_preserves_source() {
 
 #[test]
 fn uri_template_accepts_percent_encoded_characters() {
-    let src = "https://example.com/ingest?name=Hello%20World&path=%2Fapi&value=%25";
+    let src =
+        "https://example.com/ingest?name=Hello%20World&path=%2Fapi&lowercase=%2fapi&value=%25";
 
     let uri = UriTemplate::try_from(src).unwrap();
     let event = Event::Log(LogEvent::from("test"));
@@ -74,6 +75,66 @@ fn uri_template_preserves_strftime_directives() {
     let uri = UriTemplate::try_from("https://example.com/%Y/%m/%d").unwrap();
 
     assert_eq!(uri.get_ref(), "https://example.com/%Y/%m/%d");
+}
+
+#[test]
+fn uri_template_preserves_escaped_percent_encoding() {
+    let src = "https://example.com/ingest?name=Hello%%20World&date=%Y";
+    let uri = UriTemplate::try_from(src).unwrap();
+
+    let ts = Utc
+        .with_ymd_and_hms(2001, 2, 3, 4, 5, 6)
+        .single()
+        .expect("invalid timestamp");
+
+    let mut event = Event::Log(LogEvent::from("test"));
+    event
+        .as_mut_log()
+        .insert(log_schema().timestamp_key_target_path().unwrap(), ts);
+
+    assert_eq!(
+        uri.0.inner.render_string(&event).unwrap(),
+        "https://example.com/ingest?name=Hello%20World&date=2001"
+    );
+}
+
+#[test]
+fn uri_template_preserves_fractional_second_directives() {
+    let ts = Utc
+        .timestamp_opt(1_234_567_890, 123_456_789)
+        .single()
+        .expect("invalid timestamp");
+
+    let mut event = Event::Log(LogEvent::from("test"));
+    event
+        .as_mut_log()
+        .insert(log_schema().timestamp_key_target_path().unwrap(), ts);
+
+    for (directive, expected) in [
+        ("%.3f", ".123"),
+        ("%.6f", ".123456"),
+        ("%.9f", ".123456789"),
+    ] {
+        let src = format!("https://example.com/ingest/{directive}");
+        let uri = UriTemplate::try_from(src).unwrap();
+
+        assert_eq!(
+            uri.0.inner.render_string(&event).unwrap(),
+            format!("https://example.com/ingest/{expected}"),
+            "incorrect rendering for {directive}"
+        );
+    }
+}
+
+#[test]
+fn uri_template_rejects_unsafe_escape_after_strftime() {
+    let config = ConfinementConfig::default();
+    let uri = UriTemplate::try_from("https://api.example.com/base/%Y%2Ftail/{{ tenant }}").unwrap();
+
+    assert!(
+        uri.confine(&config, "http", "uri").is_err(),
+        "expected unsafe static escape to be rejected during confinement"
+    );
 }
 
 #[test]
@@ -850,6 +911,54 @@ fn prefix_template_with_strftime_confinement() {
         ConfinementChecker::for_prefix_template(&tpl).unwrap_err(),
         BuildError::NoDerivableBase { .. }
     ));
+}
+
+#[test]
+fn uri_template_rejects_unsafe_static_suffix_after_field() {
+    let config = ConfinementConfig::default();
+
+    for src in [
+        "https://api.example.com/base/{{ tenant }}%2Ftail",
+        "https://api.example.com/base/{{ tenant }}%5Ctail",
+        "https://api.example.com/base/{{ tenant }}%25tail",
+    ] {
+        let err = UriTemplate::try_from(src)
+            .unwrap()
+            .confine(&config, "http", "uri")
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("%2F, %5C"),
+            "expected unsafe static suffix to be rejected: {src}; got {err}"
+        );
+    }
+}
+
+#[test]
+fn uri_template_accepts_safe_encoded_static_suffix_after_field() {
+    let config = ConfinementConfig::default();
+    let mut event = Event::Log(LogEvent::from("test"));
+    event.as_mut_log().insert(event_path!("tenant"), "acme");
+
+    let uri = UriTemplate::try_from("https://api.example.com/base/{{ tenant }}%20tail").unwrap();
+
+    let confined = uri.confine(&config, "http", "uri").unwrap();
+
+    assert_eq!(
+        confined.render_string(&event).unwrap(),
+        "https://api.example.com/base/acme%20tail"
+    );
+}
+
+#[test]
+fn uri_template_serde_roundtrip_preserves_percent_encoding() {
+    let src = "https://example.com/ingest?name=Hello%20World&date=%Y";
+    let uri = UriTemplate::try_from(src).unwrap();
+
+    let json = serde_json::to_string(&uri).unwrap();
+    let restored: UriTemplate = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(restored.get_ref(), src);
 }
 
 #[test]
