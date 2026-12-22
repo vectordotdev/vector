@@ -22,7 +22,9 @@ use crate::{
     test_util::{
         self,
         addr::next_addr,
-        components::{SOURCE_TAGS, assert_source_compliance},
+        components::{
+            COMPONENT_ERROR_TAGS, SOURCE_TAGS, assert_source_compliance, assert_source_error,
+        },
     },
 };
 use chrono::{DateTime, TimeZone, Utc};
@@ -262,6 +264,32 @@ async fn rejects_over_expansion_limit_logs_request() {
 
     client.export(create_test_logs_request()).await.unwrap();
     assert_eq!(test_util::collect_ready(env.output).len(), 1);
+}
+
+/// gRPC errors are sent with HTTP status 200, so the gRPC rejection itself must report the
+/// component error.
+#[tokio::test]
+async fn grpc_expansion_rejection_emits_component_error() {
+    assert_source_error(&COMPONENT_ERROR_TAGS, async {
+        let env = build_otlp_test_env(LOGS, None).await;
+        let mut client = LogsServiceClient::connect(format!("http://{}", env.grpc_addr))
+            .await
+            .unwrap();
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(large_resource()),
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord::default(); 1000],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let error = client.export(request).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    })
+    .await;
 }
 
 #[tokio::test]

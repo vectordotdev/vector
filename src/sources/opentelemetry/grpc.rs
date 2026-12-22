@@ -28,7 +28,7 @@ use vector_lib::{
 
 use crate::{
     SourceSender,
-    internal_events::{EventsReceived, StreamClosedError},
+    internal_events::{EventsReceived, GrpcError, StreamClosedError},
     sources::opentelemetry::{
         config::{LOGS, METRICS, TRACES},
         expansion::{ExpansionLimitExceeded, check_expansion},
@@ -40,6 +40,9 @@ use crate::{
 };
 
 fn expansion_error_status(error: &ExpansionLimitExceeded) -> Status {
+    // gRPC errors are sent with HTTP status 200, so log and count the rejection here as the HTTP
+    // handler does.
+    emit(GrpcError { error });
     Status::resource_exhausted(error.to_string())
 }
 
