@@ -181,15 +181,14 @@ fn escape_uri_percent_encoding(src: &str) -> String {
         // other Chrono directives, e.g. %C3%A9, %C3%9F, and %A9.
         if encoded_byte_count > 0 {
             for index in 0..encoded_byte_count {
+                if index > 0 {
+                    chars.next();
+                }
                 let first = chars.next().expect("encoded byte has two digits");
                 let second = chars.next().expect("encoded byte has two digits");
                 output.push_str("%%");
                 output.push(first);
                 output.push(second);
-
-                if index + 1 < encoded_byte_count {
-                    chars.next();
-                }
             }
             continue;
         }
