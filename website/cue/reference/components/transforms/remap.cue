@@ -125,8 +125,8 @@ components: transforms: "remap": {
 				Vector ignores that edit, applies the rest, and doesn't throw an error. This behavior is deprecated. For migration
 				steps, see the [ignored metric edits deprecation notice](/deprecations/#remap-ignored-metric-edits).
 
-				The table above and the writes in Metric Values are for the default `metric_edit_mode: legacy`. For
-				`metric_edit_mode: atomic`, see Atomic Metric Edits.
+				The table above and the writes in [Metric Values](#metric-values) are for the default
+				`metric_edit_mode: legacy`. For `metric_edit_mode: atomic`, see [Atomic Metric Edits](#atomic-metric-edits).
 				"""
 		}
 		metric_values: {
@@ -225,7 +225,7 @@ components: transforms: "remap": {
 				`counter`, `gauge` | `{"value": number}`
 				`distribution` | `{"samples": [{"value": number, "rate": integer}], "statistic": "histogram" or "summary"}`. Each rate is at least 1, and the rates add up to at most `4294967295`.
 
-				A number is an integer, a float, or `"NaN"`. The values of the other types can be read but not changed: `set`,
+				A number is an integer, a float, or `"NaN"`. The other value fields can be read but not changed: `set`,
 				`aggregated_histogram`, `aggregated_summary`, and `sketch`.
 
 				For example, `.gauge.value = 100` reads back as `100` until the program ends, and the metric stores `100.0`.

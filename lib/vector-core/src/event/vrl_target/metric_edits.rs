@@ -20,8 +20,8 @@ use crate::event::{
 
 /// What a program changed in the object of a metric.
 ///
-/// The object is built lazily, so a field that it doesn't have might be one that the program
-/// never read. Only a field that the program changed can be missing because it deleted it.
+/// The object starts with only the fields that the program reads, so a missing field doesn't
+/// mean that the program deleted it. These edits tell the two cases apart.
 #[derive(Clone, Debug, Default)]
 pub struct MetricEdits {
     /// Whether the program assigned or deleted anything in the event, including fields that
@@ -85,10 +85,10 @@ impl MetricEdits {
         Ok(())
     }
 
-    /// Records that the program assigns or deletes `path`, which isn't `.`, before it does.
+    /// Records an assignment or deletion of `path`, other than `.`. It's called before the edit.
     ///
-    /// A path under a field, such as `.tags.env` or `.gauge.value`, first fills in the field from
-    /// the metric, so that the rest of the field stays as the program reads it.
+    /// For a path under a field, such as `.gauge.value`, it first fills in the whole field from the
+    /// metric, so that the parts the program doesn't change keep their values.
     pub(super) fn record(
         &mut self,
         path: &OwnedValuePath,
@@ -110,9 +110,9 @@ impl MetricEdits {
             _ => None,
         };
         match (field, tag) {
-            // Assigning one tag needs only that tag, which keeps edits on metrics with many tags
-            // cheap. A deletion needs all of them, because `compact` removes `.tags` only if no
-            // other tag is left.
+            // Assigning one tag fills in only that tag, so the cost doesn't grow with the number of
+            // tags. Deleting one fills in all of them, because `compact` removes `.tags` only when
+            // no other tag is left.
             (_, Some(tag)) if matches!(kind, EditKind::Assign) => {
                 self.fill_tags(Some(tag), metric, tag_mode, object);
             }
@@ -145,13 +145,15 @@ impl MetricEdits {
         }
     }
 
-    /// Records that the program replaces `.` with `new`, before it does. `None` stands for any
-    /// other change to `.`, such as deleting it.
+    /// Records that the program replaces `.` with `new`. It's called before the edit. `new` is
+    /// `None` for any other change to `.`, such as `del(.)` or `.[0] = 1`.
     ///
-    /// The tags change as a whole only if `new` has other tags than the ones that the program sees
-    /// at that point, so that `. = merge(., {"name": "x"})` keeps the tags that `single` mode
-    /// doesn't show. In `single` mode, a whole change keeps only the tags that the program sees,
-    /// even for a copy of `.` saved earlier: the object can't tell a restore from a new value.
+    /// The tags are replaced only if `new` has different tags from the ones that the program sees
+    /// now, so `. = merge(., {"name": "x"})` keeps the tags that `single` mode hides.
+    ///
+    /// When the tags are replaced in `single` mode, the hidden tags are lost, even if `new` is a
+    /// copy of `.` saved before a tag edit. Vector can't tell restoring an old copy from assigning
+    /// new tags.
     pub(super) fn record_root(
         &mut self,
         new: Option<&Value>,
@@ -182,7 +184,7 @@ impl MetricEdits {
 
     /// Fills in a field from the metric, so that the object holds the whole field as the program
     /// reads it. A field that the program already changed isn't filled again.
-    pub(super) fn fill(
+    fn fill(
         &mut self,
         field: &'static str,
         metric: &Metric,
@@ -207,9 +209,8 @@ impl MetricEdits {
         insert_metric_field(object, metric, field, tag_mode);
     }
 
-    /// Fills in the tags that the object doesn't have, or only the tag `only`, as the program reads
-    /// them. The tags may be partly filled in, because assigning one tag fills only that tag.
-    /// Tags that the program changed aren't filled again, and nothing is once all the tags are.
+    /// Fills in the tags that the object is missing, or only the tag `only`. Tags that the program
+    /// changed are skipped, and nothing is filled in once every tag is.
     fn fill_tags(
         &mut self,
         only: Option<&str>,
@@ -300,6 +301,8 @@ enum TagChanges {
 }
 
 /// Why the object that a program left isn't a valid metric.
+///
+/// The path is built from the inside out: each level puts its field or index in front.
 #[derive(Debug)]
 struct MetricEditError {
     /// The path of the field that's wrong.
@@ -315,13 +318,11 @@ impl MetricEditError {
         }
     }
 
-    /// Puts a field in front of the path, for an error inside that field.
     fn in_field(mut self, field: &str) -> Self {
         self.path.segments.insert(0, OwnedSegment::field(field));
         self
     }
 
-    /// Puts an index in front of the path, for an error inside that element.
     fn in_index(mut self, index: isize) -> Self {
         self.path.segments.insert(0, OwnedSegment::index(index));
         self
@@ -439,8 +440,8 @@ fn check_metric_value(
     };
 
     if new_field == original_field {
-        // Another value field is reported before a missing one, because it's the edit that's
-        // wrong, such as in `.counter = del(.gauge)`.
+        // Report an extra value field before a missing one: in `.counter = del(.gauge)`, the
+        // mistake is writing `.counter`.
         if let Some(field) = METRIC_VALUE_FIELDS
             .into_iter()
             .find(|&field| field != original_field && present(field))
@@ -479,8 +480,7 @@ fn check_metric_value(
         ));
     }
     if present(new_field) {
-        // The field of the original type can stay only if it still holds the original value, and
-        // is then dropped.
+        // The old value field can stay only if the program left it unchanged, and is then dropped.
         if changed(original_field)
             && let Some(value) = get(original_field)
             && !same_value(value, &metric_value_to_vrl_value(original))
@@ -883,7 +883,8 @@ fn statistic_from_vrl(value: &Value) -> Result<StatisticKind, MetricEditError> {
     }
 }
 
-/// A rate of 0 would be skipped by statistics but written as `@inf` by the StatsD encoder.
+/// Checks that each rate is at least 1, because a rate of 0 would be skipped by statistics but
+/// written as `@inf` by the StatsD encoder, and that the rates fit in [`total_sample_rate`].
 fn check_samples(samples: &[Sample]) -> Result<(), MetricEditError> {
     if let Some((_, index)) = samples.iter().zip(0..).find(|(sample, _)| sample.rate == 0) {
         return Err(
@@ -917,6 +918,7 @@ fn same_value(a: &Value, b: &Value) -> bool {
 
 /// The error for a value of a type that the field doesn't accept.
 fn wrong_type(expected: &str, value: &Value) -> MetricEditError {
+    // VRL calls an object a map, but the docs and the other errors call it an object.
     let kind = match value {
         Value::Object(_) => "object",
         value => value.kind_str(),
@@ -931,6 +933,7 @@ fn wrong_value(expected: &str, value: &Value) -> MetricEditError {
 
 #[cfg(test)]
 mod tests {
+    use lookup::owned_value_path;
     use quickcheck::TestResult;
     use quickcheck_macros::quickcheck;
     use similar_asserts::assert_eq;
@@ -1396,6 +1399,31 @@ mod tests {
                 Ok(gauge().with_tags(None)),
             ),
         ]);
+    }
+
+    #[test]
+    fn metric_target_has_no_mutable_references() {
+        use vrl::compiler::Target;
+
+        let metric = gauge().with_tags(Some(metric_tags!("flag" => None::<String>)));
+        let program = compile("true");
+        for path in [
+            OwnedTargetPath::event(owned_value_path!("tags", "flag")),
+            OwnedTargetPath::event_root(),
+        ] {
+            let mut target = atomic_target(
+                Event::Metric(metric.clone()),
+                program.info(),
+                MetricTagMode::Single,
+            );
+            assert!(target.target_get_mut(&path).is_err(), "{path}");
+            let TargetEvents::One(Event::Metric(output)) =
+                target.into_events(LogNamespace::Legacy).unwrap()
+            else {
+                panic!("must be a metric");
+            };
+            assert!(same_bits(&output, &metric), "{path}");
+        }
     }
 
     #[test]

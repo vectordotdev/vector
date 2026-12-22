@@ -75,7 +75,7 @@ pub enum MetricTagMode {
     Auto,
 }
 
-/// How a VRL program's edits to a metric apply.
+/// How a VRL program's edits to a metric are applied.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum MetricEditMode {
     /// Each edit applies right away. An edit that the metric doesn't support is ignored, and the
@@ -416,25 +416,10 @@ impl Target for VrlTarget {
                 VrlTarget::LogEvent(log, _) | VrlTarget::Trace(log, _) => {
                     Ok(log.get_mut(&target_path.path))
                 }
-                // VRL doesn't call this, but a caller can change the value through the reference,
-                // so it counts as an assignment.
-                VrlTarget::AtomicMetric {
-                    metric,
-                    value: object,
-                    tag_mode,
-                    edits,
-                } => {
-                    let path = &target_path.path;
-                    if path.is_root() {
-                        // The caller can change any field, so each one is filled in and changes.
-                        for field in METRIC_FIELDS.into_iter().chain(METRIC_VALUE_FIELDS) {
-                            edits.fill(field, metric, *tag_mode, object);
-                        }
-                        edits.record_root(None, metric, *tag_mode, object);
-                    } else {
-                        edits.record(path, EditKind::Assign, metric, *tag_mode, object);
-                    }
-                    Ok(object.get_mut(path))
+                // VRL assigns through `target_insert`. A caller could change the object through a
+                // reference without `MetricEdits` knowing what changed.
+                VrlTarget::AtomicMetric { .. } => {
+                    Err("a mutable reference to a metric isn't supported".to_owned())
                 }
                 VrlTarget::Metric { value, .. } => legacy_edits::get_mut(&target_path.path, value),
             },

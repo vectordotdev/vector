@@ -65,9 +65,9 @@ generated: components: transforms: remap: configuration: {
 	}
 	metric_edit_mode: {
 		description: """
-			How a program's edits to a metric apply.
+			How a program's edits to a metric are applied.
 
-			`legacy` is deprecated, and `atomic` will become the default in a future version.
+			`legacy` keeps the current behavior, which is deprecated.
 			"""
 		required: false
 		type: string: {

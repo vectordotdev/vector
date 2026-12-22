@@ -102,9 +102,9 @@ pub struct RemapConfig {
     #[serde(default)]
     pub metric_tag_values: MetricTagValues,
 
-    /// How a program's edits to a metric apply.
+    /// How a program's edits to a metric are applied.
     ///
-    /// `legacy` is deprecated, and `atomic` will become the default in a future version.
+    /// `legacy` keeps the current behavior, which is deprecated.
     #[serde(default)]
     pub metric_edit_mode: MetricEditModeConfig,
 
