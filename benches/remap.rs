@@ -9,11 +9,11 @@ use vector::{
     config::{DataType, TransformContext, TransformOutput},
     event::{
         Event, LogEvent, Metric, Value,
-        metric::{Bucket, MetricKind, MetricTags, MetricValue},
+        metric::{MetricKind, MetricTags, MetricValue},
     },
     transforms::{
         ErasedSyncTransform, StatefulTransform, TransformOutputsBuf,
-        remap::{AstRunner, MetricEditMode, Remap, RemapConfig},
+        remap::{AstRunner, MetricEditModeConfig, Remap, RemapConfig},
     },
 };
 use vrl::{event_path, prelude::*};
@@ -268,13 +268,11 @@ fn benchmark_remap_huge(c: &mut Criterion) {
     group.finish();
 }
 
-// Only `atomic` edits can change a histogram's count, so those cases skip `legacy`.
 fn benchmark_remap_metrics(c: &mut Criterion) {
-    const BOTH_MODES: &[(&str, MetricEditMode)] = &[
-        ("legacy", MetricEditMode::Legacy),
-        ("atomic", MetricEditMode::Atomic),
+    const BOTH_MODES: &[(&str, MetricEditModeConfig)] = &[
+        ("legacy", MetricEditModeConfig::Legacy),
+        ("atomic", MetricEditModeConfig::Atomic),
     ];
-    const ATOMIC: &[(&str, MetricEditMode)] = &[("atomic", MetricEditMode::Atomic)];
     let tags = (0..100)
         .map(|index| (format!("tag_{index}"), "value".to_owned()))
         .collect::<MetricTags>();
@@ -288,52 +286,24 @@ fn benchmark_remap_metrics(c: &mut Criterion) {
     with_env.replace_tag("env".to_owned(), "prod".to_owned());
     let mut merged = with_env.clone();
     merged.replace_tag("region".to_owned(), "us".to_owned());
-    let mut cases = vec![
+    let cases = vec![
         (
             "set_tag".to_owned(),
             r#".tags.env = "prod""#,
-            BOTH_MODES,
             tagged.clone(),
             with_env,
         ),
         (
             "merge_tags".to_owned(),
             r#".tags = merge(object(.tags) ?? {}, {"env": "prod", "region": "us"})"#,
-            BOTH_MODES,
             tagged,
             merged,
         ),
     ];
-    for size in [10_u32, 30, 100, 1000] {
-        let buckets: Vec<_> = (0..size)
-            .map(|index| Bucket {
-                upper_limit: f64::from(index),
-                count: 1,
-            })
-            .collect();
-        let histogram = |count| {
-            Metric::new(
-                "latency",
-                MetricKind::Absolute,
-                MetricValue::AggregatedHistogram {
-                    buckets: buckets.clone(),
-                    count,
-                    sum: Some(500.0),
-                },
-            )
-        };
-        cases.push((
-            format!("set_histogram_count/{size}"),
-            ".aggregated_histogram.count = 2000",
-            ATOMIC,
-            histogram(u64::from(size)),
-            histogram(2000),
-        ));
-    }
 
     let mut group = c.benchmark_group("remap/metrics");
-    for (name, source, modes, metric, expected) in cases {
-        for &(mode_name, metric_edit_mode) in modes {
+    for (name, source, metric, expected) in cases {
+        for &(mode_name, metric_edit_mode) in BOTH_MODES {
             for (config_name, drop_on_error) in [("default", false), ("drop_on_error", true)] {
                 let config = RemapConfig {
                     source: Some(source.to_owned()),

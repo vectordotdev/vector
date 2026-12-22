@@ -75,7 +75,7 @@ generated: components: transforms: remap: configuration: {
 			enum: {
 				atomic: """
 					The edits are checked when the program ends. Either all of them apply, or the program fails
-					and none of them do. Programs can also change every metric value except a sketch.
+					and none of them do.
 					"""
 				legacy: """
 					Each edit applies right away. An edit that the metric doesn't support is ignored, and the

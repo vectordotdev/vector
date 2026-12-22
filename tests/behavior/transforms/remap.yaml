@@ -298,11 +298,11 @@ transforms:
     type: remap
     metric_edit_mode: atomic
     source: "     .type = \"distribution\"\n     .distribution = {\"statistic\": \"histogram\", \"samples\": [{\"value\": .gauge.value, \"rate\": 1}]}\n   "
-  remap_metric_aggregated_histogram:
+  remap_metric_aggregated_histogram_atomic:
     inputs: []
     type: remap
     metric_edit_mode: atomic
-    source: "     .aggregated_histogram.buckets = [{\"upper_limit\": 1.0, \"count\": 4}, {\"upper_limit\": 2.0, \"count\": 5}]\n     .aggregated_histogram.count = 9\n   "
+    source: "     .tags.env = \"prod\"\n     .aggregated_histogram.count = 9\n   "
   remap_metric_aggregated_histogram_legacy:
     inputs: []
     type: remap
@@ -1226,9 +1226,9 @@ tests:
         conditions:
           - type: vrl
             source: "         .type == \"distribution\" &&\n         .distribution.samples == [{\"value\": 2.5, \"rate\": 1}] &&\n         .distribution.statistic == \"histogram\" &&\n         !exists(.gauge)\n       "
-  - name: remap_metric_aggregated_histogram
+  - name: remap_metric_aggregated_histogram_atomic
     input:
-      insert_at: remap_metric_aggregated_histogram
+      insert_at: remap_metric_aggregated_histogram_atomic
       type: metric
       metric:
         name: response_time
@@ -1242,10 +1242,10 @@ tests:
           count: 3
           sum: 4.5
     outputs:
-      - extract_from: remap_metric_aggregated_histogram
+      - extract_from: remap_metric_aggregated_histogram_atomic
         conditions:
           - type: vrl
-            source: "         .aggregated_histogram.buckets == [{\"upper_limit\": 1.0, \"count\": 4}, {\"upper_limit\": 2.0, \"count\": 5}] &&\n         .aggregated_histogram.count == 9 &&\n         .aggregated_histogram.sum == 4.5\n       "
+            source: "         !exists(.tags.env) &&\n         .aggregated_histogram.count == 3\n       "
   - name: remap_metric_aggregated_histogram_legacy
     input:
       insert_at: remap_metric_aggregated_histogram_legacy

@@ -106,7 +106,7 @@ pub struct RemapConfig {
     ///
     /// `legacy` is deprecated, and `atomic` will become the default in a future version.
     #[serde(default)]
-    pub metric_edit_mode: MetricEditMode,
+    pub metric_edit_mode: MetricEditModeConfig,
 
     /// The name of the timezone to apply to timestamp conversions that do not contain an explicit
     /// time zone.
@@ -177,21 +177,21 @@ pub struct RemapConfig {
 #[configurable_component]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum MetricEditMode {
+pub enum MetricEditModeConfig {
     /// Each edit applies right away. An edit that the metric doesn't support is ignored, and the
     /// other edits still apply.
     #[default]
     Legacy,
     /// The edits are checked when the program ends. Either all of them apply, or the program fails
-    /// and none of them do. Programs can also change every metric value except a sketch.
+    /// and none of them do.
     Atomic,
 }
 
-impl From<MetricEditMode> for vector_lib::event::MetricEditMode {
-    fn from(mode: MetricEditMode) -> Self {
+impl From<MetricEditModeConfig> for vector_lib::event::MetricEditMode {
+    fn from(mode: MetricEditModeConfig) -> Self {
         match mode {
-            MetricEditMode::Legacy => Self::Legacy,
-            MetricEditMode::Atomic => Self::Atomic,
+            MetricEditModeConfig::Legacy => Self::Legacy,
+            MetricEditModeConfig::Atomic => Self::Atomic,
         }
     }
 }
@@ -468,7 +468,7 @@ where
     reroute_dropped: bool,
     runner: std::marker::PhantomData<fn() -> Runner>,
     metric_tag_values: MetricTagValues,
-    metric_edit_mode: MetricEditMode,
+    metric_edit_mode: MetricEditModeConfig,
 }
 
 pub trait VrlRunner: Default {
@@ -1536,12 +1536,11 @@ mod tests {
 
     #[test]
     fn check_remap_metric_value_write() {
-        // An integer is stored as a float. With `legacy` edits, the program reads back the stored
-        // float right away. With `atomic` edits, it reads back the integer that it wrote until it
-        // ends. `assert_eq!` tells `100` apart from `100.0`, unlike `==`.
+        // `legacy` reads back the stored float, `atomic` the integer that the program wrote.
+        // `assert_eq!` tells `100` apart from `100.0`, unlike `==`.
         for (metric_edit_mode, read_back) in [
-            (MetricEditMode::Legacy, "100.0"),
-            (MetricEditMode::Atomic, "100"),
+            (MetricEditModeConfig::Legacy, "100.0"),
+            (MetricEditModeConfig::Atomic, "100"),
         ] {
             let tform = remap(RemapConfig {
                 source: Some(formatdoc! {"
@@ -1565,11 +1564,10 @@ mod tests {
 
     #[test]
     fn check_remap_metric_value_samples_write() {
-        // Sample values are stored as floats. With `legacy` edits, the program reads them back
-        // right away. With `atomic` edits, it reads back what it wrote until it ends.
+        // `legacy` reads back the stored floats, `atomic` what the program wrote.
         for (metric_edit_mode, read_back) in [
-            (MetricEditMode::Legacy, "2.0"),
-            (MetricEditMode::Atomic, "2"),
+            (MetricEditModeConfig::Legacy, "2.0"),
+            (MetricEditModeConfig::Atomic, "2"),
         ] {
             let tform = remap(RemapConfig {
                 source: Some(formatdoc! {r#"
@@ -1710,12 +1708,11 @@ mod tests {
             samples: vector_lib::samples![1.0 => 1],
             statistic: StatisticKind::Histogram,
         };
-        // A distribution can't be read as a counter. With `legacy` edits, the change is ignored
-        // and the metric passes through unchanged. With `atomic` edits, the program fails, and
-        // `drop_on_error` drops the metric.
+        // Changing only `.type` can't convert a distribution to a counter. `legacy` ignores the edit, and
+        // `atomic` fails the program, so `drop_on_error` drops the metric.
         for (metric_edit_mode, converted_distribution) in [
-            (MetricEditMode::Legacy, Some(distribution.clone())),
-            (MetricEditMode::Atomic, None),
+            (MetricEditModeConfig::Legacy, Some(distribution.clone())),
+            (MetricEditModeConfig::Atomic, None),
         ] {
             let conf = RemapConfig {
                 source: Some(
@@ -1762,10 +1759,8 @@ mod tests {
         }
     }
 
-    /// A gauge's value can't be a string, so the program fails, although the compiler considers it
-    /// infallible. With `legacy` edits, the metric rejects the string, so `upcase` fails. With
-    /// `atomic` edits, `upcase` reads the string, and the program fails when it ends. The tag and
-    /// metadata edits before it must not reach the output.
+    /// A gauge's value can't be a string, so this program fails in both modes: `legacy` at `upcase`,
+    /// `atomic` when it ends. The tag and metadata edits before it must not reach the output.
     const REJECTED_METRIC_WRITE: &str = r#"
         .tags.env = "prod"
         del(.tags.region)
@@ -1774,7 +1769,8 @@ mod tests {
         .tags.shout = upcase(.gauge.value)
     "#;
 
-    const METRIC_EDIT_MODES: [MetricEditMode; 2] = [MetricEditMode::Legacy, MetricEditMode::Atomic];
+    const METRIC_EDIT_MODES: [MetricEditModeConfig; 2] =
+        [MetricEditModeConfig::Legacy, MetricEditModeConfig::Atomic];
 
     fn gauge_with_region() -> Event {
         Event::Metric(
@@ -2870,12 +2866,12 @@ mod tests {
             (
                 "parse_json!(.message)",
                 Event::from(LogEvent::from("not json")),
-                MetricEditMode::Legacy,
+                MetricEditModeConfig::Legacy,
             ),
             (
                 r#".tags.env = "prod"; .gauge.value = "abc""#,
                 gauge,
-                MetricEditMode::Atomic,
+                MetricEditModeConfig::Atomic,
             ),
         ];
         for (source, event, metric_edit_mode) in programs {

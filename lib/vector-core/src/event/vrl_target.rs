@@ -38,7 +38,7 @@ const METRIC_VALUE_FIELDS: [&str; 7] = [
     "sketch",
 ];
 
-/// The other fields of a metric.
+/// The fields of a metric other than the value fields.
 const METRIC_FIELDS: [&str; 7] = [
     "name",
     "kind",
@@ -96,7 +96,7 @@ pub enum VrlTarget {
     LogEvent(Value, EventMetadata),
     // `MetricEditMode::Atomic`: the program edits `value`, a plain object. `metric` doesn't change
     // until `into_events` checks the edits.
-    Metric {
+    AtomicMetric {
         metric: Metric,
         value: Value,
         tag_mode: MetricTagMode,
@@ -104,7 +104,7 @@ pub enum VrlTarget {
     },
     // `MetricEditMode::Legacy`: each edit changes `metric` right away, and `value` caches what the
     // program reads.
-    LegacyMetric {
+    Metric {
         metric: Metric,
         value: Value,
         tag_mode: MetricTagMode,
@@ -189,7 +189,7 @@ impl VrlTarget {
                     MetricEditMode::Legacy => {
                         let convertible = legacy_edits::is_convertible(&metric, info);
                         let value = precompute_metric_value(&metric, info, tag_mode, convertible);
-                        VrlTarget::LegacyMetric {
+                        VrlTarget::Metric {
                             metric,
                             value,
                             tag_mode,
@@ -198,7 +198,7 @@ impl VrlTarget {
                     MetricEditMode::Atomic => {
                         let value = precompute_metric_value(&metric, info, tag_mode, false);
                         let edits = MetricEdits::new(&value);
-                        VrlTarget::Metric {
+                        VrlTarget::AtomicMetric {
                             metric,
                             value,
                             tag_mode,
@@ -275,7 +275,7 @@ impl VrlTarget {
                     TargetEvents::One(create_log_event(v, metadata).into())
                 }
             },
-            VrlTarget::Metric {
+            VrlTarget::AtomicMetric {
                 mut metric,
                 value,
                 edits,
@@ -284,14 +284,14 @@ impl VrlTarget {
                 edits.apply(&mut metric, &value)?;
                 TargetEvents::One(Event::Metric(metric))
             }
-            VrlTarget::LegacyMetric { metric, .. } => TargetEvents::One(Event::Metric(metric)),
+            VrlTarget::Metric { metric, .. } => TargetEvents::One(Event::Metric(metric)),
         })
     }
 
     fn metadata(&self) -> &EventMetadata {
         match self {
             VrlTarget::LogEvent(_, metadata) | VrlTarget::Trace(_, metadata) => metadata,
-            VrlTarget::Metric { metric, .. } | VrlTarget::LegacyMetric { metric, .. } => {
+            VrlTarget::AtomicMetric { metric, .. } | VrlTarget::Metric { metric, .. } => {
                 metric.metadata()
             }
         }
@@ -300,7 +300,7 @@ impl VrlTarget {
     fn metadata_mut(&mut self) -> &mut EventMetadata {
         match self {
             VrlTarget::LogEvent(_, metadata) | VrlTarget::Trace(_, metadata) => metadata,
-            VrlTarget::Metric { metric, .. } | VrlTarget::LegacyMetric { metric, .. } => {
+            VrlTarget::AtomicMetric { metric, .. } | VrlTarget::Metric { metric, .. } => {
                 metric.metadata_mut()
             }
         }
@@ -365,7 +365,7 @@ impl Target for VrlTarget {
                     log.insert(path, value);
                     Ok(())
                 }
-                VrlTarget::Metric {
+                VrlTarget::AtomicMetric {
                     metric,
                     value: object,
                     tag_mode,
@@ -379,7 +379,7 @@ impl Target for VrlTarget {
                     object.insert(path, value);
                     Ok(())
                 }
-                VrlTarget::LegacyMetric {
+                VrlTarget::Metric {
                     metric,
                     value: cached,
                     tag_mode,
@@ -400,10 +400,8 @@ impl Target for VrlTarget {
                 VrlTarget::LogEvent(log, _) | VrlTarget::Trace(log, _) => {
                     Ok(log.get(&target_path.path))
                 }
-                VrlTarget::Metric { value, .. } => Ok(value.get(&target_path.path)),
-                VrlTarget::LegacyMetric { value, .. } => {
-                    legacy_edits::get(&target_path.path, value)
-                }
+                VrlTarget::AtomicMetric { value, .. } => Ok(value.get(&target_path.path)),
+                VrlTarget::Metric { value, .. } => legacy_edits::get(&target_path.path, value),
             },
             PathPrefix::Metadata => Ok(self.metadata().value().get(&target_path.path)),
         }
@@ -420,7 +418,7 @@ impl Target for VrlTarget {
                 }
                 // VRL doesn't call this, but a caller can change the value through the reference,
                 // so it counts as an assignment.
-                VrlTarget::Metric {
+                VrlTarget::AtomicMetric {
                     metric,
                     value: object,
                     tag_mode,
@@ -438,9 +436,7 @@ impl Target for VrlTarget {
                     }
                     Ok(object.get_mut(path))
                 }
-                VrlTarget::LegacyMetric { value, .. } => {
-                    legacy_edits::get_mut(&target_path.path, value)
-                }
+                VrlTarget::Metric { value, .. } => legacy_edits::get_mut(&target_path.path, value),
             },
             PathPrefix::Metadata => Ok(self.metadata_mut().value_mut().get_mut(&target_path.path)),
         }
@@ -456,7 +452,7 @@ impl Target for VrlTarget {
                 VrlTarget::LogEvent(log, _) | VrlTarget::Trace(log, _) => {
                     Ok(log.remove(&target_path.path, compact))
                 }
-                VrlTarget::Metric {
+                VrlTarget::AtomicMetric {
                     metric,
                     value: object,
                     tag_mode,
@@ -470,7 +466,7 @@ impl Target for VrlTarget {
                     }
                     Ok(object.remove(path, compact))
                 }
-                VrlTarget::LegacyMetric {
+                VrlTarget::Metric {
                     metric,
                     value,
                     tag_mode,
@@ -486,7 +482,7 @@ impl Target for VrlTarget {
     fn event_type(&self) -> Option<&'static str> {
         Some(match self {
             VrlTarget::LogEvent(..) => "log",
-            VrlTarget::Metric { .. } | VrlTarget::LegacyMetric { .. } => "metric",
+            VrlTarget::AtomicMetric { .. } | VrlTarget::Metric { .. } => "metric",
             VrlTarget::Trace(..) => "trace",
         })
     }
@@ -647,7 +643,7 @@ fn optional_metric_float_to_vrl_value(value: Option<f64>) -> Value {
     value.map_or(Value::Null, metric_float_to_vrl_value)
 }
 
-/// Adds up the rates of samples. Statistics add up the rates as a `u32`, so the total must fit too.
+/// Adds up the rates of samples. `compress_distribution` adds them as a `u32`, so the total must fit.
 fn total_sample_rate(samples: &[Sample]) -> Option<u32> {
     samples
         .iter()
@@ -2547,14 +2543,14 @@ mod test {
             &[OwnedTargetPath::event(owned_value_path!("gauge"))],
         );
         assert_eq!(get(&target, owned_value_path!("gauge")), None);
-        let VrlTarget::Metric { value, .. } = &target else {
+        let VrlTarget::AtomicMetric { value, .. } = &target else {
             panic!("must be a metric");
         };
         assert_eq!(value.get(&owned_value_path!("distribution")), None);
     }
 
     fn cached_field(target: &VrlTarget, field: &str) -> Option<Value> {
-        let VrlTarget::Metric { value, .. } = target else {
+        let VrlTarget::AtomicMetric { value, .. } = target else {
             panic!("must be a metric");
         };
         value

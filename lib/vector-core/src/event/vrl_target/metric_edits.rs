@@ -1,16 +1,10 @@
 //! Metric edits: what a program changed in the object of a metric, the checks when the program
 //! ends, and the changes to the metric.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashSet},
-    fmt,
-    num::NonZero,
-};
+use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZero};
 
 use chrono::{DateTime, Utc};
 use lookup::{OwnedTargetPath, OwnedValuePath, lookup_v2::OwnedSegment};
-use ordered_float::OrderedFloat;
 use smallvec::SmallVec;
 use vrl::value::{ObjectMap, Value};
 
@@ -21,7 +15,7 @@ use super::{
 };
 use crate::event::{
     Metric, MetricKind, MetricValue,
-    metric::{Bucket, MetricTags, Quantile, Sample, StatisticKind, TagValueSet},
+    metric::{MetricTags, Sample, StatisticKind, TagValueSet},
 };
 
 /// What a program changed in the object of a metric.
@@ -344,6 +338,9 @@ impl fmt::Display for MetricEditError {
 
 const MISSING: &str = "required field is missing";
 
+/// The value fields that a program can write.
+const WRITABLE_VALUE_FIELDS: [&str; 3] = ["counter", "gauge", "distribution"];
+
 /// Checks the object that a program left for a metric, without changing anything. Returns the
 /// changes, or the first error.
 ///
@@ -463,11 +460,11 @@ fn check_metric_value(
         .map(Some);
     }
 
-    // The object holds only the summary statistics of a sketch, which can't rebuild it.
-    if new_field == "sketch" {
+    if !WRITABLE_VALUE_FIELDS.contains(&new_field) {
         return Err(MetricEditError::new(format!(
-            "{} can't be changed to a sketch",
-            metric_type_noun(original_field)
+            "{} can't be changed to {}",
+            metric_type_noun(original_field),
+            metric_type_noun(new_field)
         ))
         .in_field("type"));
     }
@@ -658,7 +655,6 @@ fn array_from_vrl<T>(
         .collect()
 }
 
-/// Returns the bytes of a string, or `None` if the value isn't a string.
 fn vrl_bytes(value: &Value) -> Option<&[u8]> {
     value.as_bytes().map(AsRef::as_ref)
 }
@@ -732,55 +728,41 @@ fn tag_value_set_from_vrl(value: &Value) -> Result<TagValueSet, MetricEditError>
     }
 }
 
-/// Returns the value field of the type that `.type` names. A type can be named as it reads, such
-/// as `aggregated histogram`, or by its value field, such as `aggregated_histogram`.
+/// Returns the value field of the type that `.type` names, spelled as `.type` reads it.
 fn metric_type_from_vrl(value: &Value) -> Result<&'static str, MetricEditError> {
-    const EXPECTED: &str = r#""counter", "gauge", "set", "distribution", "aggregated_histogram", "aggregated_summary", or "sketch""#;
+    const EXPECTED: &str = r#""counter", "gauge", "set", "distribution", "aggregated histogram", "aggregated summary", or "agent dd sketch""#;
     match vrl_bytes(value) {
+        Some(b"counter") => Ok("counter"),
+        Some(b"gauge") => Ok("gauge"),
+        Some(b"set") => Ok("set"),
+        Some(b"distribution") => Ok("distribution"),
         Some(b"aggregated histogram") => Ok("aggregated_histogram"),
         Some(b"aggregated summary") => Ok("aggregated_summary"),
         Some(b"agent dd sketch") => Ok("sketch"),
-        Some(name) => METRIC_VALUE_FIELDS
-            .into_iter()
-            .find(|field| field.as_bytes() == name)
-            .ok_or_else(|| wrong_value(EXPECTED, value)),
+        Some(_) => Err(wrong_value(EXPECTED, value)),
         None => Err(wrong_type(EXPECTED, value)),
     }
 }
 
 /// Parses a value field. `original` is the metric's value when `value` comes from the field of the
 /// metric's type.
-/// Each subfield that's the same as the program read it keeps its original data, such as the exact
-/// bits of a NaN. Only the changed subfields are parsed, and only the rules that depend on them are
-/// checked.
+///
+/// A subfield that's the same as the program read it keeps its original data, such as the exact
+/// bits of a NaN. Only the changed subfields are parsed and checked.
 fn metric_value_from_vrl(
     field: &str,
     value: &Value,
     original: Option<&MetricValue>,
 ) -> Result<MetricValue, MetricEditError> {
     let subfields = |names: &[&str]| Subfields::new(value, names, original);
-    let (new, subfields) = match field {
+    Ok(match field {
         "counter" | "gauge" => {
             let original = match original {
                 Some(MetricValue::Counter { value } | MetricValue::Gauge { value }) => Some(value),
                 _ => None,
             };
-            let subfields = subfields(&["value"])?;
-            let value = subfields.required("value", original, number_from_vrl)?;
-            (counter_or_gauge(field, value), subfields)
-        }
-        "set" => {
-            let original = match original {
-                Some(MetricValue::Set { values }) => Some(values),
-                _ => None,
-            };
-            let subfields = subfields(&["values"])?;
-            let values = subfields.required("values", original, |values| {
-                Ok(array_from_vrl(values, string_from_vrl)?
-                    .into_iter()
-                    .collect())
-            })?;
-            (MetricValue::Set { values }, subfields)
+            let value = subfields(&["value"])?.required("value", original, number_from_vrl)?;
+            counter_or_gauge(field, value)
         }
         "distribution" => {
             let (samples, statistic) = match original {
@@ -790,62 +772,24 @@ fn metric_value_from_vrl(
                 _ => (None, None),
             };
             let subfields = subfields(&["samples", "statistic"])?;
-            let new = MetricValue::Distribution {
+            MetricValue::Distribution {
                 samples: subfields.required("samples", samples, |samples| {
-                    array_from_vrl(samples, sample_from_vrl)
+                    let samples = array_from_vrl(samples, sample_from_vrl)?;
+                    check_samples(&samples)?;
+                    Ok(samples)
                 })?,
                 statistic: subfields.required("statistic", statistic, statistic_from_vrl)?,
-            };
-            (new, subfields)
+            }
         }
-        "aggregated_histogram" => {
-            let (buckets, count, sum) = match original {
-                Some(MetricValue::AggregatedHistogram {
-                    buckets,
-                    count,
-                    sum,
-                }) => (Some(buckets), Some(count), Some(sum)),
-                _ => (None, None, None),
-            };
-            let subfields = subfields(&["buckets", "count", "sum"])?;
-            let new = MetricValue::AggregatedHistogram {
-                buckets: subfields.required("buckets", buckets, |buckets| {
-                    array_from_vrl(buckets, bucket_from_vrl)
-                })?,
-                count: subfields.required("count", count, count_from_vrl)?,
-                sum: subfields.optional("sum", sum, number_from_vrl)?,
-            };
-            (new, subfields)
-        }
-        "aggregated_summary" => {
-            let (quantiles, count, sum) = match original {
-                Some(MetricValue::AggregatedSummary {
-                    quantiles,
-                    count,
-                    sum,
-                }) => (Some(quantiles), Some(count), Some(sum)),
-                _ => (None, None, None),
-            };
-            let subfields = subfields(&["quantiles", "count", "sum"])?;
-            let new = MetricValue::AggregatedSummary {
-                quantiles: subfields.required("quantiles", quantiles, |quantiles| {
-                    array_from_vrl(quantiles, quantile_from_vrl)
-                })?,
-                count: subfields.required("count", count, count_from_vrl)?,
-                sum: subfields.required("sum", sum, number_from_vrl)?,
-            };
-            (new, subfields)
-        }
-        // A sketch, whose object holds only the summary statistics, which can't rebuild it.
+        // Only counters, gauges, and distributions can be written, so any other value stays as it
+        // is or the edit fails.
         _ => {
             return original
                 .filter(|original| same_value(value, &metric_value_to_vrl_value(original)))
                 .cloned()
                 .ok_or_else(|| MetricEditError::new("can't be changed"));
         }
-    };
-    check_metric_value_rules(&new, |name| !subfields.unchanged(name))?;
-    Ok(new)
+    })
 }
 
 /// The subfields of a value field, compared with the original value as the program read it.
@@ -882,19 +826,6 @@ impl<'a> Subfields<'a> {
         }
     }
 
-    /// Like `required`, for a subfield that can be missing.
-    fn optional<T: Clone>(
-        &self,
-        name: &str,
-        original: Option<&Option<T>>,
-        parse: impl FnOnce(&Value) -> Result<T, MetricEditError>,
-    ) -> Result<Option<T>, MetricEditError> {
-        match original {
-            Some(original) if self.unchanged(name) => Ok(original.clone()),
-            _ => optional(self.object, name, parse),
-        }
-    }
-
     /// Whether the subfield is the same as in the original value, including when neither has it.
     fn unchanged(&self, name: &str) -> bool {
         self.original.as_ref().is_some_and(|original| {
@@ -907,7 +838,6 @@ impl<'a> Subfields<'a> {
     }
 }
 
-/// Returns a counter or a gauge, whichever `field` names, with the value.
 fn counter_or_gauge(field: &str, value: f64) -> MetricValue {
     if field == "counter" {
         MetricValue::Counter { value }
@@ -926,21 +856,6 @@ fn number_from_vrl(value: &Value) -> Result<f64, MetricEditError> {
             .try_into_f64()
             .map_err(|_| wrong_type(EXPECTED, value)),
     }
-}
-
-/// Parses a count: an integer from 0, or a decimal string, which holds counts that VRL integers
-/// can't.
-fn count_from_vrl(value: &Value) -> Result<u64, MetricEditError> {
-    const EXPECTED: &str = "an integer from 0 to 18446744073709551615";
-    let count = match value {
-        Value::Integer(count) => u64::try_from(*count).ok(),
-        value => value
-            .to_str_lossy()
-            .ok_or_else(|| wrong_type(EXPECTED, value))?
-            .parse()
-            .ok(),
-    };
-    count.ok_or_else(|| wrong_value(EXPECTED, value))
 }
 
 const SAMPLE_RATE: &str = "an integer from 1 to 4294967295";
@@ -968,66 +883,6 @@ fn statistic_from_vrl(value: &Value) -> Result<StatisticKind, MetricEditError> {
     }
 }
 
-fn bucket_from_vrl(value: &Value) -> Result<Bucket, MetricEditError> {
-    let bucket = object_from_vrl(value, &["upper_limit", "count"])?;
-    Ok(Bucket {
-        upper_limit: required(bucket, "upper_limit", number_from_vrl)?,
-        count: required(bucket, "count", count_from_vrl)?,
-    })
-}
-
-fn quantile_from_vrl(value: &Value) -> Result<Quantile, MetricEditError> {
-    let quantile = object_from_vrl(value, &["quantile", "value"])?;
-    Ok(Quantile {
-        quantile: required(quantile, "quantile", number_from_vrl)?,
-        value: required(quantile, "value", number_from_vrl)?,
-    })
-}
-
-/// Checks each rule of a value that depends on a subfield that `changed` names, so that a value
-/// from a source that breaks a rule can still have its other subfields changed. Limits of one sink,
-/// such as OTLP rejecting a NaN sum, stay in its encoder.
-fn check_metric_value_rules(
-    value: &MetricValue,
-    changed: impl Fn(&str) -> bool,
-) -> Result<(), MetricEditError> {
-    match value {
-        MetricValue::Distribution { samples, .. } if changed("samples") => {
-            check_samples(samples).map_err(|error| error.in_field("samples"))
-        }
-        MetricValue::AggregatedHistogram {
-            buckets,
-            count,
-            sum,
-        } => {
-            if changed("buckets") {
-                check_upper_limits(buckets).map_err(|error| error.in_field("buckets"))?;
-            }
-            if changed("buckets") || changed("count") {
-                check_bucket_counts(buckets, *count)?;
-            }
-            if changed("count") || changed("sum") {
-                check_sum(*count, sum.unwrap_or(0.0))?;
-            }
-            Ok(())
-        }
-        MetricValue::AggregatedSummary {
-            quantiles,
-            count,
-            sum,
-        } => {
-            if changed("quantiles") {
-                check_quantiles(quantiles).map_err(|error| error.in_field("quantiles"))?;
-            }
-            if changed("count") || changed("sum") {
-                check_sum(*count, *sum)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
 /// A rate of 0 would be skipped by statistics but written as `@inf` by the StatsD encoder.
 fn check_samples(samples: &[Sample]) -> Result<(), MetricEditError> {
     if let Some((_, index)) = samples.iter().zip(0..).find(|(sample, _)| sample.rate == 0) {
@@ -1040,79 +895,6 @@ fn check_samples(samples: &[Sample]) -> Result<(), MetricEditError> {
     total_sample_rate(samples)
         .map(drop)
         .ok_or_else(|| MetricEditError::new("the sample rates must add up to at most 4294967295"))
-}
-
-/// Prometheus adds up the buckets in order.
-fn check_upper_limits(buckets: &[Bucket]) -> Result<(), MetricEditError> {
-    let mut previous = None;
-    for (bucket, index) in buckets.iter().zip(0..) {
-        let upper_limit = bucket.upper_limit;
-        if upper_limit.is_nan() || previous.is_some_and(|previous| previous >= upper_limit) {
-            let expected = previous.map_or_else(
-                || "a number".to_owned(),
-                |previous| format!("a number above {previous}"),
-            );
-            return Err(
-                MetricEditError::new(format!("expected {expected}, got {upper_limit}"))
-                    .in_field("upper_limit")
-                    .in_index(index),
-            );
-        }
-        previous = Some(upper_limit);
-    }
-    Ok(())
-}
-
-fn check_bucket_counts(buckets: &[Bucket], count: u64) -> Result<(), MetricEditError> {
-    let total = buckets
-        .iter()
-        .try_fold(0_u64, |total, bucket| total.checked_add(bucket.count))
-        .ok_or_else(|| {
-            MetricEditError::new("the bucket counts must add up to at most 18446744073709551615")
-                .in_field("buckets")
-        })?;
-    // Without a `+Inf` bucket, the count also holds the observations above the other buckets. The
-    // buckets of a source might not be in order.
-    let with_inf = buckets
-        .iter()
-        .any(|bucket| bucket.upper_limit == f64::INFINITY);
-    let error = if with_inf && count != total {
-        format!("expected {total}, the sum of the bucket counts, got {count}")
-    } else if count < total {
-        format!("expected at least {total}, the sum of the bucket counts, got {count}")
-    } else {
-        return Ok(());
-    };
-    Err(MetricEditError::new(error).in_field("count"))
-}
-
-/// Without observations, the sum is 0.
-fn check_sum(count: u64, sum: f64) -> Result<(), MetricEditError> {
-    if count == 0 && sum != 0.0 {
-        return Err(
-            MetricEditError::new(format!("expected 0 when the count is 0, got {sum}"))
-                .in_field("sum"),
-        );
-    }
-    Ok(())
-}
-
-fn check_quantiles(quantiles: &[Quantile]) -> Result<(), MetricEditError> {
-    let mut seen = HashSet::with_capacity(quantiles.len());
-    for (quantile, index) in quantiles.iter().zip(0..) {
-        let quantile = quantile.quantile;
-        let reason = if !(0.0..=1.0).contains(&quantile) {
-            format!("expected a number from 0 to 1, got {quantile}")
-        } else if !seen.insert(OrderedFloat(quantile)) {
-            format!("duplicate quantile {quantile}")
-        } else {
-            continue;
-        };
-        return Err(MetricEditError::new(reason)
-            .in_field("quantile")
-            .in_index(index));
-    }
-    Ok(())
 }
 
 /// Compares two values like `==`, except that floats are compared bit for bit, so that `-0.0`
@@ -1281,7 +1063,7 @@ mod tests {
             (
                 gauge(),
                 r#".type = "set""#,
-                Err(".set: required field is missing, a gauge value can't be read as a set"),
+                Err(".type: a gauge can't be changed to a set"),
             ),
             (
                 sketch(),
@@ -1367,6 +1149,11 @@ mod tests {
             count: 2,
             sum: None,
         });
+        let expected_type = |got: &str| {
+            format!(
+                r#".type: expected "counter", "gauge", "set", "distribution", "aggregated histogram", "aggregated summary", or "agent dd sketch", got {got}"#
+            )
+        };
         assert_edits(vec![
             (
                 gauge(),
@@ -1399,33 +1186,36 @@ mod tests {
                     ".distribution: required field is missing, a gauge value can't be read as a distribution",
                 ),
             ),
+            // Only counters, gauges, and distributions can be written.
             (
                 gauge(),
-                r#".type = "sketch""#,
+                r#".type = "agent dd sketch""#,
                 Err(".type: a gauge can't be changed to a sketch"),
             ),
             (
                 gauge(),
-                r#".type = "Counter""#,
-                Err(
-                    r#".type: expected "counter", "gauge", "set", "distribution", "aggregated_histogram", "aggregated_summary", or "sketch", got "Counter""#,
-                ),
+                r#".type = "aggregated histogram""#,
+                Err(".type: a gauge can't be changed to an aggregated histogram"),
             ),
             (
                 gauge(),
-                ".type = 1",
-                Err(
-                    r#".type: expected "counter", "gauge", "set", "distribution", "aggregated_histogram", "aggregated_summary", or "sketch", got integer"#,
-                ),
+                r#".type = "Counter""#,
+                Err(expected_type(r#""Counter""#).as_str()),
             ),
+            (gauge(), ".type = 1", Err(expected_type("integer").as_str())),
             // A missing type is read from the only value field.
             (gauge(), ".type = null", Ok(gauge())),
-            // Another name of the same type changes nothing.
-            (sketch(), r#".type = "sketch""#, Ok(sketch())),
+            // Writing back the type that `.type` reads changes nothing.
+            (sketch(), r#".type = "agent dd sketch""#, Ok(sketch())),
             (
                 histogram.clone(),
+                r#".type = "aggregated histogram""#,
+                Ok(histogram.clone()),
+            ),
+            (
+                histogram,
                 r#".type = "aggregated_histogram""#,
-                Ok(histogram),
+                Err(expected_type(r#""aggregated_histogram""#).as_str()),
             ),
             // `del(.type)` reads the type from the only value field.
             (
@@ -1442,60 +1232,52 @@ mod tests {
     }
 
     #[test]
-    fn metric_edits_change_the_value() {
-        let histogram = |sum| {
-            gauge().with_value(MetricValue::AggregatedHistogram {
-                buckets: crate::buckets![1.0 => 2, 5.0 => 3],
-                count: 5,
-                sum,
+    fn metric_edits_change_values() {
+        let distribution = |statistic| {
+            gauge().with_value(MetricValue::Distribution {
+                samples: crate::samples![1.0 => 1, 2.0 => 3],
+                statistic,
             })
         };
-        let distribution = gauge().with_value(MetricValue::Distribution {
-            samples: crate::samples![1.0 => 1, 2.0 => 3],
-            statistic: StatisticKind::Histogram,
+        let histogram = gauge().with_value(MetricValue::AggregatedHistogram {
+            buckets: crate::buckets![1.0 => 2, 5.0 => 3],
+            count: 5,
+            sum: Some(9.0),
         });
-        // A summary from a source that doesn't check its quantiles.
-        let summary = |count| {
-            gauge().with_value(MetricValue::AggregatedSummary {
-                quantiles: crate::quantiles![0.5 => 2.0, 1.5 => 3.0],
-                count,
-                sum: 9.0,
-            })
-        };
         assert_edits(vec![
             // A program can read part of a value and change another part.
             (
-                histogram(Some(9.0)),
-                ".aggregated_histogram.sum = .aggregated_histogram.count",
-                Ok(histogram(Some(5.0))),
+                distribution(StatisticKind::Histogram),
+                r#"if .distribution.samples[0].rate == 1 { .distribution.statistic = "summary" }"#,
+                Ok(distribution(StatisticKind::Summary)),
             ),
             (
-                histogram(Some(9.0)),
-                "del(.aggregated_histogram.sum)",
-                Ok(histogram(None)),
-            ),
-            (
-                distribution.clone(),
+                distribution(StatisticKind::Histogram),
                 ".distribution.samples[0].rate = 0",
                 Err(
                     ".distribution.samples[0].rate: expected an integer from 1 to 4294967295, got 0",
                 ),
             ),
             (
-                distribution,
+                distribution(StatisticKind::Histogram),
                 ".distribution.samples[0].rate = 4294967293",
                 Err(".distribution.samples: the sample rates must add up to at most 4294967295"),
             ),
-            // A rule is checked only if the program changes a subfield that it depends on.
+            // Only counters, gauges, and distributions can be written.
             (
-                summary(4),
-                ".aggregated_summary.count = 100",
-                Ok(summary(100)),
+                histogram.clone(),
+                ".aggregated_histogram.count = 6",
+                Err(".aggregated_histogram: can't be changed"),
             ),
             (
-                summary(4),
-                ".aggregated_summary.quantiles[1].quantile = 0.5",
-                Err(".aggregated_summary.quantiles[1].quantile: duplicate quantile 0.5"),
+                histogram.clone(),
+                "del(.aggregated_histogram.sum)",
+                Err(".aggregated_histogram: can't be changed"),
+            ),
+            (
+                histogram.clone(),
+                ".aggregated_histogram.count = .aggregated_histogram.count",
+                Ok(histogram),
             ),
         ]);
     }
@@ -1648,111 +1430,6 @@ mod tests {
     }
 
     #[test]
-    fn metric_edits_check_histograms() {
-        let histogram = |buckets, count| {
-            gauge().with_value(MetricValue::AggregatedHistogram {
-                buckets,
-                count,
-                sum: Some(5.0),
-            })
-        };
-        let finite = histogram(crate::buckets![1.0 => 1, 2.0 => 2], 3);
-        let with_inf = histogram(crate::buckets![1.0 => 1, f64::INFINITY => 2], 3);
-        let close = histogram(crate::buckets![1.0 => 1, 1.0_f64.next_up() => 2], 3);
-        // Buckets from a source might not be in order. A rule is checked only if the program
-        // changes a subfield that it depends on.
-        let unordered = |sum| {
-            gauge().with_value(MetricValue::AggregatedHistogram {
-                buckets: crate::buckets![-0.5 => 1, -1.0 => 2],
-                count: 3,
-                sum,
-            })
-        };
-        let inf_first = histogram(crate::buckets![f64::INFINITY => 2, 1.0 => 1], 3);
-        assert_edits(vec![
-            (
-                finite.clone(),
-                ".aggregated_histogram.count = 1",
-                Err(
-                    ".aggregated_histogram.count: expected at least 3, the sum of the bucket counts, got 1",
-                ),
-            ),
-            // The count can be above the sum without a `+Inf` bucket.
-            (
-                finite.clone(),
-                ".aggregated_histogram.count = 10",
-                Ok(histogram(crate::buckets![1.0 => 1, 2.0 => 2], 10)),
-            ),
-            // Counts above `9223372036854775807` are written as strings.
-            (
-                finite.clone(),
-                r#".aggregated_histogram.count = "18446744073709551615""#,
-                Ok(histogram(crate::buckets![1.0 => 1, 2.0 => 2], u64::MAX)),
-            ),
-            (
-                finite.clone(),
-                ".aggregated_histogram.buckets[1].count = 5; .aggregated_histogram.count = 6",
-                Ok(histogram(crate::buckets![1.0 => 1, 2.0 => 5], 6)),
-            ),
-            (
-                with_inf,
-                ".aggregated_histogram.count = 4",
-                Err(".aggregated_histogram.count: expected 3, the sum of the bucket counts, got 4"),
-            ),
-            (
-                finite.clone(),
-                ".aggregated_histogram.buckets[0].upper_limit = 3",
-                Err(
-                    ".aggregated_histogram.buckets[1].upper_limit: expected a number above 3, got 2",
-                ),
-            ),
-            (
-                finite.clone(),
-                r#".aggregated_histogram.buckets[0].upper_limit = "NaN""#,
-                Err(".aggregated_histogram.buckets[0].upper_limit: expected a number, got NaN"),
-            ),
-            // A float one ULP away is a change.
-            (
-                close,
-                ".aggregated_histogram.buckets[1].upper_limit = 1",
-                Err(
-                    ".aggregated_histogram.buckets[1].upper_limit: expected a number above 1, got 1",
-                ),
-            ),
-            (
-                finite,
-                ".aggregated_histogram.buckets = []; .aggregated_histogram.count = 0",
-                Err(".aggregated_histogram.sum: expected 0 when the count is 0, got 5"),
-            ),
-            (unordered(Some(5.0)), ". = .", Ok(unordered(Some(5.0)))),
-            (
-                unordered(Some(5.0)),
-                "del(.aggregated_histogram.sum)",
-                Ok(unordered(None)),
-            ),
-            (
-                unordered(Some(5.0)),
-                "del(.aggregated_histogram.sum); .aggregated_histogram.count = 1",
-                Err(
-                    ".aggregated_histogram.count: expected at least 3, the sum of the bucket counts, got 1",
-                ),
-            ),
-            (
-                unordered(Some(5.0)),
-                ".aggregated_histogram.buckets[0].count = 0",
-                Err(
-                    ".aggregated_histogram.buckets[1].upper_limit: expected a number above -0.5, got -1",
-                ),
-            ),
-            (
-                inf_first,
-                ".aggregated_histogram.count = 4",
-                Err(".aggregated_histogram.count: expected 3, the sum of the bucket counts, got 4"),
-            ),
-        ]);
-    }
-
-    #[test]
     fn metric_tag_edits_under_one_tag_in_full_mode() {
         let metric = gauge().with_tags(Some(metric_tags!(
             "env" => "a",
@@ -1780,11 +1457,6 @@ mod tests {
         // Prometheus marks stale samples with this NaN.
         let stale = f64::from_bits(0x7ff0_0000_0000_0002);
         let gauge_with = |value| gauge().with_value(MetricValue::Gauge { value });
-        let histogram = gauge().with_value(MetricValue::AggregatedHistogram {
-            buckets: crate::buckets![1.0 => 1],
-            count: 1,
-            sum: Some(stale),
-        });
         let distribution = gauge().with_value(MetricValue::Distribution {
             samples: crate::samples![stale => 1, 2.0 => 1],
             statistic: StatisticKind::Histogram,
@@ -1798,9 +1470,9 @@ mod tests {
             (gauge_with(stale), r#".gauge.value = "NaN""#, vec![stale]),
             (gauge_with(1.0), r#".gauge.value = "NaN""#, vec![f64::NAN]),
             (
-                histogram,
-                ".aggregated_histogram.count = 2",
-                vec![1.0, stale],
+                distribution.clone(),
+                r#".distribution.statistic = "summary""#,
+                vec![stale, 2.0],
             ),
             // A changed array is read as a whole.
             (
@@ -1850,11 +1522,11 @@ mod tests {
             format!("{parsed:?}") == format!("{value:?}")
                 && float_bits(&parsed) == float_bits(&value)
         });
-        // A counter, a gauge, or a set has no rules, so as a new value it parses back, with plain
-        // NaNs. The tables check the values with rules.
+        // A counter or a gauge has no rules, so as a new value it parses back, with plain NaNs. The
+        // tables check the values with rules.
         let new = !matches!(
             value,
-            MetricValue::Counter { .. } | MetricValue::Gauge { .. } | MetricValue::Set { .. }
+            MetricValue::Counter { .. } | MetricValue::Gauge { .. }
         ) || metric_value_from_vrl(field, &object, None).is_ok_and(|parsed| {
             let expected: Vec<_> = float_bits(&value)
                 .into_iter()
