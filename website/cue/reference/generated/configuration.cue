@@ -1215,6 +1215,41 @@ generated: configuration: {
 			required: false
 			group:    "global_options"
 		}
+		removed_disk_buffer_behavior: {
+			type: string: enum: {
+				drain_in_background: """
+					Leave the removed sink running in the background until its disk buffer is empty or Vector
+					shuts down.
+
+					While the detached sink is draining, it continues to hold the disk buffer lock, so a
+					subsequent reload cannot add a new sink with the same component ID and disk buffer until
+					draining finishes.
+					"""
+				stop: """
+					Stop reading unread records from the disk buffer, finish draining any in-memory buffer
+					stage and in-flight requests, persist acknowledgements, and release the disk buffer lock
+					before completing the reload.
+
+					Unread records remain on disk and are not delivered unless a sink with the same component
+					ID and disk buffer is added back later.
+
+					Configuration reload waits for the removed sink to finish in-flight requests before
+					proceeding, so a sink retrying against an unreachable destination can delay or block the
+					reload.
+					"""
+			}
+			description: """
+				Controls what happens to a sink with a disk buffer when it is removed during a configuration
+				reload.
+
+				Defaults to `drain_in_background`, which detaches the removed sink so it finishes draining
+				its disk buffer asynchronously. Setting this to `stop` stops reading unread disk records,
+				finishes draining any in-memory buffer stage and in-flight requests, persists progress, and
+				releases the disk buffer lock during the reload.
+				"""
+			required: false
+			group:    "global_options"
+		}
 		telemetry: {
 			type: object: options: tags: {
 				type: object: options: {

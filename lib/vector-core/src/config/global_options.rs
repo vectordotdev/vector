@@ -57,6 +57,34 @@ pub enum WildcardMatching {
     Relaxed,
 }
 
+/// Controls what happens to a sink with a disk buffer when it is removed during a configuration
+/// reload.
+#[configurable_component]
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovedDiskBufferBehavior {
+    /// Leave the removed sink running in the background until its disk buffer is empty or Vector
+    /// shuts down.
+    ///
+    /// While the detached sink is draining, it continues to hold the disk buffer lock, so a
+    /// subsequent reload cannot add a new sink with the same component ID and disk buffer until
+    /// draining finishes.
+    #[default]
+    DrainInBackground,
+
+    /// Stop reading unread records from the disk buffer, finish draining any in-memory buffer
+    /// stage and in-flight requests, persist acknowledgements, and release the disk buffer lock
+    /// before completing the reload.
+    ///
+    /// Unread records remain on disk and are not delivered unless a sink with the same component
+    /// ID and disk buffer is added back later.
+    ///
+    /// Configuration reload waits for the removed sink to finish in-flight requests before
+    /// proceeding, so a sink retrying against an unreachable destination can delay or block the
+    /// reload.
+    Stop,
+}
+
 /// Global configuration options.
 //
 // If this is modified, make sure those changes are reflected in the `ConfigBuilder::append`
@@ -185,6 +213,16 @@ pub struct GlobalOptions {
     /// `find_vector_metrics`, and `aggregate_vector_metrics` functions.
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub metrics_storage_refresh_period: Option<f64>,
+
+    /// Controls what happens to a sink with a disk buffer when it is removed during a configuration
+    /// reload.
+    ///
+    /// Defaults to `drain_in_background`, which detaches the removed sink so it finishes draining
+    /// its disk buffer asynchronously. Setting this to `stop` stops reading unread disk records,
+    /// finishes draining any in-memory buffer stage and in-flight requests, persists progress, and
+    /// releases the disk buffer lock during the reload.
+    #[serde(skip_serializing_if = "crate::serde::is_default")]
+    pub removed_disk_buffer_behavior: Option<RemovedDiskBufferBehavior>,
 }
 
 impl_generate_config_from_default!(GlobalOptions);
@@ -303,6 +341,13 @@ impl GlobalOptions {
             errors.push("conflicting values for 'expire_metrics_secs' found".to_owned());
         }
 
+        if conflicts(
+            self.removed_disk_buffer_behavior.as_ref(),
+            with.removed_disk_buffer_behavior.as_ref(),
+        ) {
+            errors.push("conflicting values for 'removed_disk_buffer_behavior' found".to_owned());
+        }
+
         let data_dir = if self.data_dir.is_none() || self.data_dir == default_data_dir() {
             with.data_dir
         } else if with.data_dir != default_data_dir() && self.data_dir != with.data_dir {
@@ -353,6 +398,9 @@ impl GlobalOptions {
                 metrics_storage_refresh_period: self
                     .metrics_storage_refresh_period
                     .or(with.metrics_storage_refresh_period),
+                removed_disk_buffer_behavior: self
+                    .removed_disk_buffer_behavior
+                    .or(with.removed_disk_buffer_behavior),
             })
         } else {
             Err(errors)
@@ -362,6 +410,13 @@ impl GlobalOptions {
     /// Get the configured time zone, using "local" time if none is set.
     pub fn timezone(&self) -> TimeZone {
         self.timezone.unwrap_or(TimeZone::Local)
+    }
+
+    /// Get the configured behavior for removed disk-buffered sinks, using `drain_in_background` if
+    /// none is set.
+    #[must_use]
+    pub fn removed_disk_buffer_behavior(&self) -> RemovedDiskBufferBehavior {
+        self.removed_disk_buffer_behavior.unwrap_or_default()
     }
 
     /// Returns a list of top-level field names that differ between two [`GlobalOptions`] values.
@@ -514,6 +569,38 @@ mod tests {
             merge(Some(4.0), Some(5.0)),
             Err(vec![
                 "conflicting values for 'expire_metrics_secs' found".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn merges_removed_disk_buffer_behavior() {
+        let merge = |a, b| {
+            merge("removed_disk_buffer_behavior", a, b, |result| {
+                result.removed_disk_buffer_behavior()
+            })
+        };
+
+        assert_eq!(
+            merge(None, None),
+            Ok(RemovedDiskBufferBehavior::DrainInBackground)
+        );
+        assert_eq!(
+            merge(Some("drain_in_background"), None),
+            Ok(RemovedDiskBufferBehavior::DrainInBackground)
+        );
+        assert_eq!(
+            merge(None, Some("stop")),
+            Ok(RemovedDiskBufferBehavior::Stop)
+        );
+        assert_eq!(
+            merge(Some("stop"), Some("stop")),
+            Ok(RemovedDiskBufferBehavior::Stop)
+        );
+        assert_eq!(
+            merge(Some("drain_in_background"), Some("stop")),
+            Err(vec![
+                "conflicting values for 'removed_disk_buffer_behavior' found".into()
             ])
         );
     }

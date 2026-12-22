@@ -9,7 +9,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::{StreamExt as _, stream::BoxStream};
+use futures::{Stream, StreamExt as _, stream::BoxStream};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -19,12 +19,13 @@ use vector_lib::{
     buffers::{BufferConfig, BufferType, MemoryBufferSize, WhenFull},
     config::{AcknowledgementsConfig, Input},
     configurable::configurable_component,
-    event::{Event, LogEvent},
+    event::{Event, EventContainer as _, LogEvent},
     extra_context::ExtraContext,
     finalization::{EventFinalizers, EventStatus, Finalizable as _},
     lookup::event_path,
     partition::{PartitionDecision, Partitioner},
     sink::{PreparationError, StreamSink, VectorSink},
+    source_sender::SourceSenderItem,
     stream::{BatcherSettings, PartitionedBatcher},
 };
 
@@ -32,13 +33,13 @@ use super::into_message;
 use crate::{
     SourceSender,
     config::{
-        ComponentKey, Config, ConfigDiff, Resource, SinkConfig, SinkContext, SinkOuter,
-        ValidatedSink,
+        ComponentKey, Config, ConfigDiff, RemovedDiskBufferBehavior, Resource, SinkConfig,
+        SinkContext, SinkOuter, ValidatedSink,
     },
     sinks::Healthcheck,
     test_util::{
         mock::{
-            basic_sink, basic_sink_with_data, basic_source,
+            basic_sink, basic_sink_failing_healthcheck, basic_sink_with_data, basic_source,
             transforms::{NoopTransformConfig, TransformType},
         },
         start_topology,
@@ -627,6 +628,461 @@ async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_si
             .with_resource(shared_resource),
         ),
     );
+
+    let reload = spawn_reload(topology, next.build().unwrap());
+    tokio::task::yield_now().await;
+    gate_tx.send(()).unwrap();
+    sibling_gate_tx.send(()).unwrap();
+    let (topology, res) = timeout(Duration::from_secs(5), reload)
+        .await
+        .expect("reload must not deadlock when changed transform is blocked on sibling sink")
+        .unwrap();
+    res.unwrap();
+
+    drop(input);
+    tokio::spawn(sibling_v2_events.for_each(|_| async {}));
+    topology.stop().await;
+}
+
+fn chained_memory_disk_buffer_config(memory_events: usize) -> BufferConfig {
+    BufferConfig::Chained(vec![
+        BufferType::Memory {
+            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(memory_events).unwrap()),
+            when_full: WhenFull::Overflow,
+        },
+        BufferType::DiskV2 {
+            max_size: NonZeroU64::new(268_435_488).unwrap(),
+            when_full: WhenFull::Block,
+        },
+    ])
+}
+
+async fn send_and_await_kept(
+    input: &mut SourceSender,
+    kept: &mut (impl Stream<Item = SourceSenderItem> + Unpin),
+    msg: &str,
+) {
+    input
+        .send_event(Event::Log(LogEvent::from(msg)))
+        .await
+        .unwrap();
+    let seen = timeout(Duration::from_secs(5), kept.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let messages = seen
+        .events
+        .into_events()
+        .map(into_message)
+        .collect::<Vec<_>>();
+    assert_eq!(messages, vec![msg]);
+}
+
+async fn recv_msgs(rx: &mut mpsc::UnboundedReceiver<String>, count: usize) -> Vec<String> {
+    let mut messages = Vec::with_capacity(count);
+    for _ in 0..count {
+        messages.push(recv_msg(rx).await);
+    }
+    messages
+}
+
+/// Removes a disk-buffered sink in `stop` mode while `e0` is in flight and `remaining` are
+/// buffered, verifies `expected_drained` drain before reload finishes, then immediately re-adds
+/// the same component ID and verifies `expected_replayed` replay without duplicating `e0`.
+async fn assert_stop_removed_sink_replays(
+    buffer: BufferConfig,
+    remaining: &[&str],
+    expected_drained: &[&str],
+    expected_replayed: &[&str],
+) {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, source) = basic_source();
+    let (mut kept_events, kept_sink) = basic_sink(16);
+
+    let mut without_out = Config::builder();
+    without_out.set_data_dir(dir.path());
+    without_out.global.removed_disk_buffer_behavior = Some(RemovedDiskBufferBehavior::Stop);
+    without_out.add_source("in", source);
+    without_out.add_sink("kept", &["in"], kept_sink);
+
+    let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let mut with_out = without_out.clone();
+    with_out.add_sink_outer(
+        "out",
+        sink_outer_with_buffer(
+            "in",
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: received_tx,
+                first_gate: Some(gate_rx),
+            }),
+            buffer.clone(),
+        ),
+    );
+    let (topology, _) = start_topology(with_out.build().unwrap(), false).await;
+
+    // Send e0 first and wait until the sink is holding it in flight before sending `remaining`.
+    send_and_await_kept(&mut input, &mut kept_events, "e0").await;
+    assert_eq!(recv_msg(&mut received_rx).await, "e0");
+    for msg in remaining {
+        send_and_await_kept(&mut input, &mut kept_events, msg).await;
+    }
+
+    let reload = spawn_reload(topology, without_out.clone().build().unwrap());
+    tokio::task::yield_now().await;
+    gate_tx.send(()).unwrap();
+    let (mut topology, res) = timeout(Duration::from_secs(5), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    res.unwrap();
+
+    let mut drained = Vec::new();
+    while let Ok(msg) = received_rx.try_recv() {
+        drained.push(msg);
+    }
+    assert_eq!(drained, expected_drained);
+
+    // Immediately re-adding `out` with the same component ID must succeed without lock conflict
+    // and replay only the unread disk records.
+    let (readded_tx, mut readded_rx) = mpsc::unbounded_channel();
+    let mut with_readded_out = without_out.clone();
+    with_readded_out.add_sink_outer(
+        "out",
+        sink_outer_with_buffer(
+            "in",
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: readded_tx,
+                first_gate: None,
+            }),
+            buffer,
+        ),
+    );
+    timeout(
+        Duration::from_secs(5),
+        topology
+            .reload_config_and_respawn(with_readded_out.build().unwrap(), ExtraContext::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(
+        recv_msgs(&mut readded_rx, expected_replayed.len()).await,
+        expected_replayed
+    );
+    assert!(readded_rx.try_recv().is_err());
+
+    drop(input);
+    topology.stop().await;
+}
+
+#[tokio::test]
+async fn topology_stop_removed_disk_buffer_sink_and_readd_same_id() {
+    Box::pin(assert_stop_removed_sink_replays(
+        disk_buffer_config(),
+        &["e1", "e2"],
+        &[],
+        &["e1", "e2"],
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn topology_stop_removed_chained_memory_disk_sink_drains_memory() {
+    Box::pin(assert_stop_removed_sink_replays(
+        chained_memory_disk_buffer_config(2),
+        &["e1", "e2", "e3", "e4"],
+        &["e1", "e2"],
+        &["e3", "e4"],
+    ))
+    .await;
+}
+
+/// Removes a disk-buffered sink in `stop` mode during a reload whose healthcheck fails, and
+/// verifies rollback reopens the buffer cleanly from the persisted checkpoint.
+#[tokio::test]
+async fn topology_stop_removed_disk_buffer_sink_rollback_reopens_buffer() {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, source) = basic_source();
+    let (mut kept_events, kept_sink) = basic_sink(16);
+
+    let mut base = Config::builder();
+    base.set_data_dir(dir.path());
+    base.healthchecks.enabled = true;
+    base.healthchecks.require_healthy = true;
+    base.global.removed_disk_buffer_behavior = Some(RemovedDiskBufferBehavior::Stop);
+    base.add_source("in", source);
+    base.add_sink("kept", &["in"], kept_sink);
+
+    let (first_tx, mut first_rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let (restored_tx, mut restored_rx) = mpsc::unbounded_channel();
+    let sink_config = ShutdownSinkConfig {
+        sinks: Arc::new(Mutex::new(VecDeque::from([
+            ShutdownSink::GatedFirst {
+                received: first_tx,
+                first_gate: Some(gate_rx),
+            },
+            ShutdownSink::GatedFirst {
+                received: restored_tx,
+                first_gate: None,
+            },
+        ]))),
+        resources: Vec::new(),
+    };
+    let mut initial = base.clone();
+    initial.add_sink_outer(
+        "out",
+        sink_outer_with_buffer("in", sink_config, disk_buffer_config()),
+    );
+    let (topology, _) = start_topology(initial.build().unwrap(), false).await;
+
+    for msg in ["e0", "e1"] {
+        send_and_await_kept(&mut input, &mut kept_events, msg).await;
+    }
+    assert_eq!(recv_msg(&mut first_rx).await, "e0");
+
+    // Reload removes `out` and adds an unhealthy sink so the reload must roll back.
+    let (_bad_events, bad_sink) = basic_sink_failing_healthcheck(16);
+    let mut bad_config = base.clone();
+    bad_config.add_sink("unhealthy", &["in"], bad_sink);
+    let reload = spawn_reload(topology, bad_config.build().unwrap());
+    tokio::task::yield_now().await;
+    gate_tx.send(()).unwrap();
+    let (topology, res) = timeout(Duration::from_secs(5), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(res, Err(ReloadError::TopologyBuildFailed)));
+    assert!(first_rx.try_recv().is_err());
+
+    // The rolled-back `out` sink reopened its disk buffer and delivers only the unread `e1`.
+    assert_eq!(recv_msg(&mut restored_rx).await, "e1");
+    assert!(restored_rx.try_recv().is_err());
+
+    drop(input);
+    topology.stop().await;
+}
+
+/// Verifies the default `drain_in_background` behavior still detaches a removed disk-buffered
+/// sink without blocking the reload and drains all buffered events asynchronously.
+#[tokio::test]
+async fn topology_default_removed_disk_buffer_sink_drains_in_background() {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, source) = basic_source();
+    let (mut kept_events, kept_sink) = basic_sink(16);
+
+    let mut without_out = Config::builder();
+    without_out.set_data_dir(dir.path());
+    without_out.add_source("in", source);
+    without_out.add_sink("kept", &["in"], kept_sink);
+
+    let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let mut with_out = without_out.clone();
+    with_out.add_sink_outer(
+        "out",
+        sink_outer_with_buffer(
+            "in",
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: received_tx,
+                first_gate: Some(gate_rx),
+            }),
+            disk_buffer_config(),
+        ),
+    );
+    let (mut topology, _) = start_topology(with_out.build().unwrap(), false).await;
+
+    for msg in ["e0", "e1"] {
+        send_and_await_kept(&mut input, &mut kept_events, msg).await;
+    }
+    assert_eq!(recv_msg(&mut received_rx).await, "e0");
+
+    // Reload succeeds immediately even while `out` is still blocked on `e0`.
+    timeout(
+        Duration::from_secs(5),
+        topology.reload_config_and_respawn(without_out.build().unwrap(), ExtraContext::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Releasing the gate lets the detached sink finish draining `e1` in the background.
+    gate_tx.send(()).unwrap();
+    assert_eq!(recv_msg(&mut received_rx).await, "e1");
+
+    drop(input);
+    topology.stop().await;
+}
+
+/// Removes a disk-buffered sink that conflicts on a resource with an added sink, verifying that
+/// `Stop` stops early while `DrainInBackground` drains synchronously during the reload.
+async fn assert_conflicting_removed_disk_buffer_sink(behavior: RemovedDiskBufferBehavior) {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, source) = basic_source();
+    let (mut kept_events, kept_sink) = basic_sink(16);
+    let shared_resource = Resource::SystemFdOffset(1);
+
+    let mut base = Config::builder();
+    base.set_data_dir(dir.path());
+    base.global.removed_disk_buffer_behavior = Some(behavior);
+    base.add_source("in", source);
+    base.add_sink("kept", &["in"], kept_sink);
+
+    let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let mut initial = base.clone();
+    initial.add_sink_outer(
+        "out",
+        sink_outer_with_buffer(
+            "in",
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: received_tx,
+                first_gate: Some(gate_rx),
+            })
+            .with_resource(shared_resource.clone()),
+            disk_buffer_config(),
+        ),
+    );
+    let (topology, _) = start_topology(initial.build().unwrap(), false).await;
+
+    for msg in ["e0", "e1"] {
+        send_and_await_kept(&mut input, &mut kept_events, msg).await;
+    }
+    assert_eq!(recv_msg(&mut received_rx).await, "e0");
+
+    let (replacement_tx, _replacement_rx) = mpsc::unbounded_channel();
+    let mut replaced = base.clone();
+    replaced.add_sink_outer(
+        "replacement",
+        SinkOuter::new(
+            vec![String::from("in")],
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: replacement_tx,
+                first_gate: None,
+            })
+            .with_resource(shared_resource),
+        ),
+    );
+    let reload = spawn_reload(topology, replaced.build().unwrap());
+    tokio::task::yield_now().await;
+    gate_tx.send(()).unwrap();
+    let (topology, res) = timeout(Duration::from_secs(5), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    res.unwrap();
+
+    match behavior {
+        RemovedDiskBufferBehavior::Stop => assert!(received_rx.try_recv().is_err()),
+        RemovedDiskBufferBehavior::DrainInBackground => {
+            assert_eq!(received_rx.try_recv().unwrap(), "e1");
+        }
+    }
+
+    drop(input);
+    topology.stop().await;
+}
+
+#[tokio::test]
+async fn topology_stop_conflicting_removed_disk_buffer_sink_stops_early() {
+    Box::pin(assert_conflicting_removed_disk_buffer_sink(
+        RemovedDiskBufferBehavior::Stop,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn topology_default_conflicting_removed_disk_buffer_sink_drains_on_reload() {
+    Box::pin(assert_conflicting_removed_disk_buffer_sink(
+        RemovedDiskBufferBehavior::DrainInBackground,
+    ))
+    .await;
+}
+
+/// Removes a chained `memory -> disk` sink in `stop` mode in the same reload that changes its
+/// upstream transform and changes a sibling sink whose reused buffer is full.
+#[tokio::test]
+async fn topology_stop_removed_disk_buffer_sink_behind_changed_transform_with_full_sibling_sink() {
+    crate::test_util::trace_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut input, source) = basic_source();
+
+    let sibling_buffer = || {
+        BufferConfig::Single(BufferType::Memory {
+            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
+            when_full: WhenFull::Block,
+        })
+    };
+
+    let mut base = Config::builder();
+    base.set_data_dir(dir.path());
+    base.global.removed_disk_buffer_behavior = Some(RemovedDiskBufferBehavior::Stop);
+    base.add_source("in", source);
+
+    let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let (sibling_v1_tx, mut sibling_v1_rx) = mpsc::unbounded_channel();
+    let (sibling_gate_tx, sibling_gate_rx) = oneshot::channel();
+    let mut initial = base.clone();
+    initial.add_transform(
+        "transform",
+        &["in"],
+        NoopTransformConfig::from(TransformType::Function),
+    );
+    initial.add_sink_outer(
+        "sibling",
+        sink_outer_with_buffer(
+            "transform",
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: sibling_v1_tx,
+                first_gate: Some(sibling_gate_rx),
+            }),
+            sibling_buffer(),
+        ),
+    );
+    initial.add_sink_outer(
+        "out",
+        sink_outer_with_buffer(
+            "transform",
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: received_tx,
+                first_gate: Some(gate_rx),
+            }),
+            chained_memory_disk_buffer_config(1),
+        ),
+    );
+    let (mut topology, _) = start_topology(initial.build().unwrap(), false).await;
+
+    let mut stalled_sends = 0;
+    while stalled_sends < 2 {
+        let sent = timeout(
+            Duration::from_millis(200),
+            input.send_event(Event::Log(LogEvent::from("fill"))),
+        )
+        .await
+        .is_ok();
+        stalled_sends = if sent { 0 } else { stalled_sends + 1 };
+    }
+    assert_eq!(recv_msg(&mut sibling_v1_rx).await, "fill");
+    assert_eq!(recv_msg(&mut received_rx).await, "fill");
+
+    topology.extend_reload_set([ComponentKey::from("transform")].into_iter().collect());
+    let (sibling_v2_events, sibling_v2_sink) = basic_sink_with_data(16, "v2");
+    let mut next = base;
+    next.add_transform(
+        "transform",
+        &["in"],
+        NoopTransformConfig::from(TransformType::Function),
+    );
+    let mut sibling_v2 = SinkOuter::new(vec![String::from("transform")], sibling_v2_sink);
+    sibling_v2.buffer = sibling_buffer();
+    next.add_sink_outer("sibling", sibling_v2);
 
     let reload = spawn_reload(topology, next.build().unwrap());
     tokio::task::yield_now().await;
