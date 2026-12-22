@@ -312,12 +312,6 @@ jobs:
       - name: Collect and upload multiservice trace evidence
         if: always()
         uses: ./.github/actions/collect-e2e-evidence
-        with:
-          service: opentelemetry-traces-multiservice
-          commit_sha: ${{ github.event.review.commit_id }}
-          evidence_dir: target/otel-traces-multiservice-evidence
-          artifact_name: otel-traces-multiservice-${{ github.event.review.commit_id }}
-          fallback_summary_message: Multiservice trace test did not produce a validation summary. See runner.log and the failed job steps.
 
   update-pr-status:
     name: Signal result to PR

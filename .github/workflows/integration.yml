@@ -335,12 +335,6 @@ jobs:
       - name: Collect and upload multiservice trace evidence
         if: failure() && steps.check.outputs.should_run == 'true' && matrix.service == 'opentelemetry-traces-multiservice'
         uses: ./.github/actions/collect-e2e-evidence
-        with:
-          service: ${{ matrix.service }}
-          commit_sha: ${{ inputs.ref || github.sha }}
-          evidence_dir: target/otel-traces-multiservice-evidence
-          artifact_name: otel-traces-multiservice-${{ inputs.ref || github.sha }}
-          fallback_summary_message: Multiservice trace test did not produce a validation summary. See the failed job steps.
 
   integration-test-suite:
     name: Integration Test Suite
