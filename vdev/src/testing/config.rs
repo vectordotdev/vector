@@ -108,8 +108,6 @@ pub struct ComposeService {
     #[serde(skip)]
     pub project_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub labels: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
@@ -204,22 +202,15 @@ impl ComposeConfig {
                 ),
             };
             let include_path = parent.join(include_path);
-            let included =
-                Self::parse_includes(&include_path, include_project_directory.as_deref(), stack)
-                    .with_context(|| {
-                        format!(
-                            "failed to include {} from {}",
-                            include_path.display(),
-                            path.display()
-                        )
-                    })?;
-            file.config.merge(included).with_context(|| {
-                format!(
-                    "failed to include {} from {}",
-                    include_path.display(),
-                    path.display()
-                )
-            })?;
+            Self::parse_includes(&include_path, include_project_directory.as_deref(), stack)
+                .and_then(|included| file.config.merge(included))
+                .with_context(|| {
+                    format!(
+                        "failed to include {} from {}",
+                        include_path.display(),
+                        path.display()
+                    )
+                })?;
         }
         stack.pop();
         Ok(file.config)
@@ -501,6 +492,7 @@ mod tests {
 
     #[test]
     fn parses_string_includes_alongside_local_services() {
+        // Lifecycle label selectors query Docker directly. Either label syntax must still parse.
         let directory = compose_fixture(&[
             (
                 "compose.yaml",
@@ -524,16 +516,6 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
             ["collector", "frontend", "vector"]
-        );
-        // Preserve either Compose label syntax on included services. Lifecycle stop selectors
-        // are passed to Docker directly, not resolved against this parsed configuration.
-        assert_eq!(
-            config.services["frontend"].labels.as_ref().unwrap()["producer"],
-            "true"
-        );
-        assert_eq!(
-            config.services["collector"].labels.as_ref().unwrap()[0],
-            "producer=true"
         );
         assert!(config.volumes.contains_key("data"));
         assert!(config.networks.contains_key("demo"));
