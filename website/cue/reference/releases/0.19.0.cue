@@ -15,7 +15,7 @@ releases: "0.19.0": {
 				"""
 		},
 		{
-			title:       "Component metric standardization"
+			title: "Component metric standardization"
 			description: """
 				We are in the process of ensuring that all Vector components
 				report a consistent set of metrics to make it easier to monitor
@@ -51,7 +51,7 @@ releases: "0.19.0": {
 
 	changelog: [
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_s3 source", "delivery"]
 			description: """
 				Added end-to-end acknowledgement for the `aws_s3` source.
@@ -59,7 +59,7 @@ releases: "0.19.0": {
 			pr_numbers: [10045]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["splunk_hec source", "splunk_hec sink"]
 			description: """
 				The `splunk_hec` source and sink have added support for the
@@ -72,7 +72,7 @@ releases: "0.19.0": {
 			pr_numbers: [10444, 10162, 10135, 10350]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				VRL now allows for writing multi-line string literals by ending the line with a backslash (\\\\).
@@ -89,7 +89,7 @@ releases: "0.19.0": {
 			pr_numbers: [10149]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["influxdb_logs sink"]
 			description: """
 				A couple of enhancements have been made to the `influxdb_logs`
@@ -133,11 +133,11 @@ releases: "0.19.0": {
 				ns.vector,metric_type=foo,host=example.com message="hello world",size=10 {timestamp}
 				```
 				"""
-			pr_numbers: [10082, 10217]
+			pr_numbers:   [10082, 10217]
 			contributors: ["juvenn"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source has been updated to read older pod
@@ -147,7 +147,7 @@ releases: "0.19.0": {
 			pr_numbers: [10218]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kafka source"]
 			description: """
 				The `headers_key` config option for the `kafka` source was
@@ -158,7 +158,7 @@ releases: "0.19.0": {
 			pr_numbers: [10222]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["loki sink"]
 			description: """
 				The `loki` sink now accepts any 200-level HTTP response from
@@ -169,7 +169,7 @@ releases: "0.19.0": {
 			pr_numbers: [10224]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["config"]
 			description: """
 				Vector's support for environment variable expansion in
@@ -180,7 +180,7 @@ releases: "0.19.0": {
 			pr_numbers: [10194]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["datadog_agent source"]
 			description: """
 				The `datadog_agent` source is now able to accept metrics from
@@ -193,7 +193,7 @@ releases: "0.19.0": {
 			pr_numbers: [9563]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["humio_logs sink"]
 			description: """
 				The `humio_logs` sink now transmits sub-millisecond timestamps
@@ -202,7 +202,7 @@ releases: "0.19.0": {
 			pr_numbers: [10216]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				VRL has added new functions for interacting with event metadata.:
@@ -223,7 +223,7 @@ releases: "0.19.0": {
 			pr_numbers: [10198]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["splunk_hec source", "splunk_hec sink"]
 			description: """
 				The `splunk_hec` source and sink have added support for passing
@@ -236,7 +236,7 @@ releases: "0.19.0": {
 			pr_numbers: [10261]
 		},
 		{
-			type: "perf"
+			type:   "perf"
 			scopes: ["statsd sink"]
 			description: """
 				The `statsd` sink now compresses histograms to result in smaller
@@ -245,7 +245,7 @@ releases: "0.19.0": {
 			pr_numbers: [10279]
 		},
 		{
-			type: "perf"
+			type:   "perf"
 			scopes: ["topology", "performance"]
 			description: """
 				Vector's CPU utilization has improved by running eligible
@@ -259,7 +259,7 @@ releases: "0.19.0": {
 			pr_numbers: [10265]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["elasticsearch sink"]
 			description: """
 				A new config option has been added to the `elasticsearch` sink
@@ -270,7 +270,7 @@ releases: "0.19.0": {
 			pr_numbers: [10357]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["internal_logs source"]
 			description: """
 				The `host` and `pid` fields are correctly added to all internal
@@ -280,7 +280,7 @@ releases: "0.19.0": {
 			pr_numbers: [10425]
 		},
 		{
-			type: "perf"
+			type:   "perf"
 			scopes: ["performance"]
 			description: """
 				We have improved Vector's performance for most use-cases by
@@ -291,7 +291,7 @@ releases: "0.19.0": {
 			pr_numbers: [10459]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sinks"]
 			description: """
 				Fix a panic that could occur during when reloading Vector config
@@ -300,7 +300,7 @@ releases: "0.19.0": {
 			pr_numbers: [10490]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["blackhole sink"]
 			description: """
 				Fix metric emission for the `blackhole` sink when a rate limit
@@ -309,7 +309,7 @@ releases: "0.19.0": {
 			pr_numbers: [10526]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sources"]
 			description: """
 				A new `connection_limit` option has been added to TCP-based
@@ -320,7 +320,7 @@ releases: "0.19.0": {
 			pr_numbers: [10491]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector, when using `--config-dir`, no longer tries to load
@@ -329,7 +329,7 @@ releases: "0.19.0": {
 			pr_numbers: [10564]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs", "sources"]
 			description: """
 				The `max_length` option available on some `decoding` framers for
@@ -341,7 +341,7 @@ releases: "0.19.0": {
 			pr_numbers: [10568]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs", "sources"]
 			description: """
 				Previously the `framing.character_delimited.delimiter` option

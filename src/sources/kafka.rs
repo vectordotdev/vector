@@ -1,21 +1,24 @@
 use std::{
     collections::{HashMap, HashSet},
     io::Cursor,
+    num::NonZeroUsize,
     pin::Pin,
     sync::{
         Arc, OnceLock, Weak,
         mpsc::{SyncSender, sync_channel},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use async_stream::stream;
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, stream::Fuse};
 use futures_util::future::OptionFuture;
+use pin_project::pin_project;
 use rdkafka::{
-    ClientConfig, ClientContext, Statistics, TopicPartitionList,
+    ClientConfig, ClientContext, Statistics, Timestamp, TopicPartitionList,
     consumer::{
         BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer,
         stream_consumer::StreamPartitionQueue,
@@ -26,6 +29,8 @@ use rdkafka::{
 };
 use serde_with::serde_as;
 use snafu::{ResultExt, Snafu};
+#[cfg(all(test, feature = "kafka-integration-tests"))]
+use tokio::sync::watch;
 use tokio::{
     runtime::Handle,
     sync::{
@@ -53,10 +58,7 @@ use vrl::value::{Kind, ObjectMap, kind::Collection};
 use crate::{
     SourceSender,
     codecs::{Decoder, DecodingConfig},
-    config::{
-        LogSchema, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-        log_schema,
-    },
+    config::{LogSchema, SourceConfig, SourceContext, SourceOutput, log_schema},
     event::{BatchNotifier, BatchStatus, Event, Value},
     internal_events::{
         KafkaBytesReceived, KafkaEventsReceived, KafkaOffsetUpdateError,
@@ -73,6 +75,9 @@ const PARTITION_KEY: &str = "partition";
 const OFFSET_KEY: &str = "offset";
 const HEADERS_KEY: &str = "headers";
 const TIMESTAMP_KEY: &str = "timestamp";
+
+/// Default number of events batched from kafka
+const DEFAULT_CHUNK_SIZE: usize = 1;
 
 #[derive(Debug, Snafu)]
 enum BuildError {
@@ -143,9 +148,11 @@ pub struct KafkaSourceConfig {
     /// consumer group rebalance.
     ///
     /// When Vector shuts down or the Kafka consumer group revokes partitions from this
-    /// consumer, wait a maximum of `drain_timeout_ms` for the source to
-    /// process pending acknowledgements. Must be less than `session_timeout_ms`
-    /// to ensure the consumer is not excluded from the group during a rebalance.
+    /// consumer, wait up to `drain_timeout_ms` for the source to process pending
+    /// acknowledgements. Partitions that have not drained by then are stopped, and any
+    /// of their acknowledgements still in flight are dropped. Must be less than
+    /// `session_timeout_ms` to ensure the consumer is not excluded from the group
+    /// during a rebalance.
     ///
     /// Default value is half of `session_timeout_ms`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,9 +257,6 @@ pub struct KafkaSourceConfig {
     #[derivative(Default(value = "default_decoding()"))]
     decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
     #[serde(default)]
@@ -260,6 +264,12 @@ pub struct KafkaSourceConfig {
 
     #[serde(default)]
     metrics: Metrics,
+
+    /// The number of records to read from Kafka in a chunk.
+    ///
+    /// Can be set to 1 to disable chunking and read records one-by-one.
+    #[serde(default)]
+    chunk_size: Option<NonZeroUsize>,
 }
 
 impl KafkaSourceConfig {
@@ -344,7 +354,7 @@ impl SourceConfig for KafkaSourceConfig {
             .as_ref()
             .map(DecompressionConfig::build)
             .transpose()?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         if let Some(d) = self.drain_timeout_ms {
             snafu::ensure!(
@@ -513,9 +523,17 @@ async fn kafka_source(
 /// A `ConsumerStateInner`<Draining> keeps track of partitions that are expected
 /// to complete, and also owns the signal that, when dropped, indicates to the
 /// client driver task that it is safe to proceed with the rebalance or shutdown.
-/// When draining is complete, or the deadline is reached, Draining is traded in for
-/// either a Consuming (after a revoke) or Complete (in the case of shutdown) state,
-/// via the `finish_drain` method.
+/// When the drain deadline is reached, the remaining partition tasks are aborted,
+/// but the state stays Draining until every one of them has actually ended.
+/// Only then is Draining traded in for either a Consuming (after a revoke) or
+/// Complete (in the case of shutdown) state, via the `finish_drain` method.
+///
+/// Waiting for aborted tasks matters: a partition task owns the rdkafka partition
+/// queue. If the rebalance were allowed to continue while an aborted task was still
+/// being dropped, the partition could be re-assigned and a new queue split off for it
+/// before the old queue is gone. Both queues share one librdkafka queue, and dropping
+/// the old one removes the wake-up callback the new one relies on, which silently
+/// stops consumption of that partition (see vectordotdev/vector#22006).
 ///
 /// A `ConsumerStateInner`<Complete> is the final state, reached after a shutdown
 /// signal is received. This can not be traded for another state, and the
@@ -551,6 +569,11 @@ struct Draining {
     /// a Consuming state.
     shutdown: bool,
 
+    /// Whether the drain deadline has already fired and the remaining partition
+    /// tasks have been aborted. The drain then only waits for those tasks to end,
+    /// which is not bounded: proceeding without them could re-introduce the stall.
+    aborted: bool,
+
     /// The source's tracing Span used to instrument metrics emitted by consumer tasks
     span: Span,
 }
@@ -561,12 +584,13 @@ enum ConsumerState {
     Complete,
 }
 impl Draining {
-    fn new(signal: SyncSender<()>, shutdown: bool, span: Span) -> Self {
+    fn new(signal: SyncSender<()>, shutdown: bool, state: Consuming) -> Self {
         Self {
             signal,
             shutdown,
             expect_drain: HashSet::new(),
-            span,
+            aborted: false,
+            span: state.span,
         }
     }
 
@@ -621,12 +645,16 @@ impl ConsumerStateInner<Consuming> {
         let decoder = self.decoder.clone();
         let decompressor = self.decompressor.clone();
         let log_namespace = self.log_namespace;
+        let chunk_size = self
+            .config
+            .chunk_size
+            .map_or(DEFAULT_CHUNK_SIZE, Into::into);
         let mut out = self.out.clone();
 
-        let (end_tx, mut end_signal) = oneshot::channel::<()>();
+        let (end_tx, end_signal) = oneshot::channel::<()>();
 
         let handle = join_set.spawn(async move {
-            let mut messages = p.stream();
+            let mut messages = ReadyChunksUntilCondition::new(p.stream().take_until(end_signal), chunk_size, move |msg: &Result<BorrowedMessage<'_>, KafkaError>| msg.as_ref().is_err_and(|err| matches!(err, rdkafka::error::KafkaError::PartitionEOF(_))));
             let (finalizer, mut ack_stream) = OrderedFinalizer::<FinalizerEntry>::new(None);
 
             // finalizer is the entry point for new pending acknowledgements;
@@ -635,6 +663,8 @@ impl ConsumerStateInner<Consuming> {
             let mut finalizer = Some(finalizer);
 
             let mut status = PartitionConsumerStatus::NormalExit;
+            #[cfg(all(test, feature = "kafka-integration-tests"))]
+            let mut first_send = Some(&consumer.context().test_progress);
 
             loop {
                 tokio::select!(
@@ -643,15 +673,10 @@ impl ConsumerStateInner<Consuming> {
                     // incoming messages when the load is high.
                     biased;
 
-                    // is_some() checks prevent polling end_signal after it completes
-                    _ = &mut end_signal, if finalizer.is_some() => {
-                        finalizer.take();
-                    },
-
                     ack = ack_stream.next() => match ack {
                         Some((status, entry)) => {
                             if status == BatchStatus::Delivered
-                                && let Err(error) =  consumer.store_offset(&entry.topic, entry.partition, entry.offset) {
+                                && let Err(error) = consumer.store_offset(&entry.topic, entry.partition, entry.offset) {
                                     emit(KafkaOffsetUpdateError { error });
                                 }
                         }
@@ -665,23 +690,38 @@ impl ConsumerStateInner<Consuming> {
                     },
 
                     message = messages.next(), if finalizer.is_some() => match message {
-                        None => unreachable!("MessageStream never calls Ready(None)"),
-                        Some(Err(error)) => match error {
-                            rdkafka::error::KafkaError::PartitionEOF(partition) if exit_eof => {
-                                debug!("EOF for partition {partition}.");
-                                status = PartitionConsumerStatus::PartitionEOF;
-                                finalizer.take();
-                            },
-                            _ => emit(KafkaReadError { error }),
+                        None => {
+                            finalizer.take();
                         },
-                        Some(Ok(msg)) => {
-                            emit(KafkaBytesReceived {
-                                byte_size: msg.payload_len(),
-                                protocol: "tcp",
-                                topic: msg.topic(),
-                                partition: msg.partition(),
-                            });
-                            parse_message(msg, decoder.clone(), decompressor.as_ref(), &keys, &mut out, acknowledgements, &finalizer, log_namespace).await;
+                        Some(msgs) => {
+                            let mut oks = Vec::default();
+                            let mut errors = Vec::default();
+                            for msg in msgs {
+                                match msg {
+                                    Ok(msg) => oks.push(msg),
+                                    Err(err) => {
+                                        errors.push(err);
+                                    }
+                                }
+                            }
+
+                            parse_message(
+                                oks, &decoder, decompressor.as_ref(), &keys, &mut out,
+                                finalizer.as_ref(), acknowledgements, log_namespace,
+                                #[cfg(all(test, feature = "kafka-integration-tests"))]
+                                &mut first_send,
+                            ).await;
+
+                            for error in errors {
+                                match error {
+                                    rdkafka::error::KafkaError::PartitionEOF(partition) if exit_eof => {
+                                        debug!("EOF for partition {partition}.");
+                                        status = PartitionConsumerStatus::PartitionEOF;
+                                        finalizer.take();
+                                    },
+                                    _ => emit(KafkaReadError { error }),
+                                }
+                            }
                         }
                     },
                 );
@@ -707,7 +747,7 @@ impl ConsumerStateInner<Consuming> {
             decompressor: self.decompressor,
             out: self.out,
             log_namespace: self.log_namespace,
-            consumer_state: Draining::new(sig, shutdown, self.consumer_state.span),
+            consumer_state: Draining::new(sig, shutdown, self.consumer_state),
         };
 
         (Some(deadline).into(), draining)
@@ -730,12 +770,19 @@ impl ConsumerStateInner<Draining> {
     }
 
     /// Add the given `TopicPartition` to the set of known "drained" partitions,
-    /// i.e. the consumer has drained the acknowledgement channel. A signal is
-    /// sent on the signal channel, indicating to the client that offsets may be committed
+    /// i.e. the consumer has drained the acknowledgement channel, or its task was
+    /// aborted and has ended. For a drained partition a signal is sent on the signal
+    /// channel, indicating to the client that offsets may be committed. Once tasks have
+    /// been aborted no signal is sent anymore: each signal costs the client a synchronous
+    /// commit while the rebalance callback is blocked, and the client commits once more
+    /// after the drain anyway (in `pre_rebalance` after a revoke, and at the end of
+    /// `kafka_source` on shutdown), which covers any offsets stored by these tasks.
     fn partition_drained(&mut self, tp: &TopicPartition) {
-        // This send() will only return Err if the receiver has already been disconnected (i.e. the
-        // kafka client task is no longer running)
-        _ = self.consumer_state.signal.send(());
+        if !self.consumer_state.aborted {
+            // This send() will only return Err if the receiver has already been disconnected (i.e. the
+            // kafka client task is no longer running)
+            _ = self.consumer_state.signal.send(());
+        }
         self.consumer_state.expect_drain.remove(tp);
     }
 
@@ -799,15 +846,53 @@ async fn coordinate_kafka_callbacks(
     // Handles that will let us end any consumer task that exceeds a drain deadline
     let mut abort_handles: HashMap<TopicPartition, tokio::task::AbortHandle> = HashMap::new();
 
+    // Maps a consumer task id back to its partition, so that a task that ended without
+    // returning a value (aborted or panicked) can still be accounted for.
+    let mut task_partitions: HashMap<tokio::task::Id, TopicPartition> = HashMap::new();
+
     let exit_eof = eof.is_some();
 
     while let ConsumerState::Consuming(_) | ConsumerState::Draining(_) = consumer_state {
         tokio::select! {
-            Some(Ok((finished_partition, status))) = partition_consumers.join_next(), if !partition_consumers.is_empty() => {
+            Some(result) = partition_consumers.join_next_with_id(), if !partition_consumers.is_empty() => {
+                #[cfg(all(test, feature = "kafka-integration-tests"))]
+                let cancelled = result.as_ref().is_err_and(tokio::task::JoinError::is_cancelled);
+                let (task_id, finished_partition, status) = match result {
+                    Ok((task_id, (tp, status))) => (task_id, tp, status),
+                    Err(join_error) => {
+                        if let Some(tp) = task_partitions.get(&join_error.id()) {
+                            if join_error.is_cancelled() {
+                                debug!(message = "Partition consumer task was aborted.", topic = %tp.0, partition = tp.1);
+                            } else {
+                                error!(
+                                    message = "Partition consumer task ended unexpectedly.",
+                                    topic = %tp.0,
+                                    partition = tp.1,
+                                    error = %join_error,
+                                );
+                            }
+                            (join_error.id(), tp.clone(), PartitionConsumerStatus::NormalExit)
+                        } else {
+                            error!(message = "Unknown partition consumer task ended.", error = %join_error);
+                            continue;
+                        }
+                    },
+                };
                 debug!("Partition consumer finished for {}:{}", &finished_partition.0, finished_partition.1);
-                // If this task ended on its own, the end_signal for it will still be in here.
-                end_signals.remove(&finished_partition);
-                abort_handles.remove(&finished_partition);
+                task_partitions.remove(&task_id);
+                #[cfg(all(test, feature = "kafka-integration-tests"))]
+                consumer.context().test_progress.send_modify(|progress| {
+                    progress.assigned_tasks.remove(&task_id);
+                    progress.sending_tasks.remove(&task_id);
+                    progress.abort_count += usize::from(cancelled);
+                });
+                // Only clean up the handles if they belong to this task and not to a newer
+                // consumer task for the same partition. If this task ended on its own, the
+                // end_signal for it will still be in here.
+                if abort_handles.get(&finished_partition).is_some_and(|handle| handle.id() == task_id) {
+                    abort_handles.remove(&finished_partition);
+                    end_signals.remove(&finished_partition);
+                }
 
                 (drain_deadline, consumer_state) = match consumer_state {
                     ConsumerState::Complete => unreachable!("Partition consumer finished after completion."),
@@ -853,12 +938,15 @@ async fn coordinate_kafka_callbacks(
                             match consumer.split_partition_queue(topic, partition) { Some(pq) => {
                                 debug!("Consuming partition {}:{}.", &tp.0, tp.1);
                                 let (end_tx, handle) = consumer_state.consume_partition(&mut partition_consumers, tp.clone(), Arc::clone(&consumer), pq, acks, exit_eof);
+                                task_partitions.insert(handle.id(), tp.clone());
                                 abort_handles.insert(tp.clone(), handle);
                                 end_signals.insert(tp, end_tx);
                             } _ => {
                                 warn!("Failed to get queue for assigned partition {}:{}.", &tp.0, tp.1);
                             }}
                         }
+                        #[cfg(all(test, feature = "kafka-integration-tests"))]
+                        consumer.context().report_test_assignment(&end_signals, &abort_handles);
                         // ensure this is retained until all individual queues are set up
                         drop(done);
                     }
@@ -884,6 +972,8 @@ async fn coordinate_kafka_callbacks(
                             }}
                         }
 
+                        #[cfg(all(test, feature = "kafka-integration-tests"))]
+                        consumer.context().report_test_assignment(&end_signals, &abort_handles);
                         state.keep_draining(deadline)
                     }
                 },
@@ -932,14 +1022,39 @@ async fn coordinate_kafka_callbacks(
                     warn!("A drain deadline fired outside of draining mode.");
                     state.keep_consuming(None.into())
                 },
-                ConsumerState::Draining(mut draining) => {
-                    debug!("Acknowledgement drain deadline reached. Dropping any pending ack streams for revoked partitions.");
-                    for tp in draining.consumer_state.expect_drain.drain() {
-                        if let Some(handle) = abort_handles.remove(&tp) {
+                ConsumerState::Draining(mut draining) if !draining.consumer_state.aborted => {
+                    debug!("Acknowledgement drain deadline reached. Aborting consumer tasks for revoked partitions.");
+                    // Abort the tasks that did not drain in time. They are still expected to
+                    // finish: the JoinSet reports each aborted task once its future (and the
+                    // partition queue it owns) has actually been dropped, and only then may the
+                    // rebalance or shutdown proceed. Every partition still expected to drain has a
+                    // task that has not been reaped yet, so its abort handle must be present.
+                    draining.consumer_state.expect_drain.retain(|tp| {
+                        if let Some(handle) = abort_handles.get(tp) {
                             handle.abort();
+                            true
+                        } else {
+                            error!(message = "Partition expected to drain has no consumer task.", topic = %tp.0, partition = tp.1);
+                            false
                         }
+                    });
+                    draining.consumer_state.aborted = true;
+                    if draining.is_drain_complete() {
+                        draining.finish_drain(None.into())
+                    } else {
+                        // Aborted tasks end at their next await point, so this should be quick.
+                        // The timer is only re-armed to make an unexpectedly long wait visible.
+                        draining.keep_draining(Some(Box::pin(tokio::time::sleep(max_drain_ms))).into())
                     }
-                    draining.finish_drain(drain_deadline)
+                }
+                ConsumerState::Draining(draining) => {
+                    // Continuing without the aborted tasks would re-open the race this drain
+                    // protects against, so keep waiting for them and make the delay visible.
+                    warn!(
+                        message = "Still waiting for aborted partition consumer tasks to end.",
+                        partitions = ?draining.consumer_state.expect_drain,
+                    );
+                    draining.keep_draining(Some(Box::pin(tokio::time::sleep(max_drain_ms))).into())
                 }
             },
         }
@@ -986,18 +1101,43 @@ fn drive_kafka_consumer(
 )]
 #[allow(clippy::too_many_arguments)]
 async fn parse_message(
-    msg: BorrowedMessage<'_>,
-    decoder: Decoder,
+    messages: Vec<BorrowedMessage<'_>>,
+    decoder: &Decoder,
     decompressor: Option<&Decompressor>,
-    keys: &'_ Keys,
+    keys: &Keys,
     out: &mut SourceSender,
+    finalizer: Option<&OrderedFinalizer<FinalizerEntry>>,
     acknowledgements: bool,
-    finalizer: &Option<OrderedFinalizer<FinalizerEntry>>,
     log_namespace: LogNamespace,
+    #[cfg(all(test, feature = "kafka-integration-tests"))] first_send: &mut Option<
+        &watch::Sender<ConsumerProgress>,
+    >,
 ) {
-    if let Some((count, stream)) = parse_stream(&msg, decoder, decompressor, keys, log_namespace) {
+    let streams = messages
+        .into_iter()
+        .filter_map(|msg| {
+            emit(KafkaBytesReceived {
+                byte_size: msg.payload_len(),
+                protocol: "tcp",
+                topic: msg.topic(),
+                partition: msg.partition(),
+            });
+            OwnedMessage::try_from(msg).ok()
+        })
+        .map(|msg| {
+            let entry = FinalizerEntry::from(&msg);
+            let (count, stream) =
+                parse_stream(msg, decoder.clone(), decompressor, keys, log_namespace);
+            (entry, count, stream)
+        });
+
+    for (entry, count, stream) in streams {
         let (batch, receiver) = BatchNotifier::new_with_receiver();
         let mut stream = stream.map(|event| {
+            #[cfg(all(test, feature = "kafka-integration-tests"))]
+            if let Some(progress) = first_send.take() {
+                progress.send_if_modified(|state| state.sending_tasks.insert(tokio::task::id()));
+            }
             // All acknowledgements flow through the normal Finalizer stream so
             // that they can be handled in one place, but are only tied to the
             // batch when acknowledgements are enabled
@@ -1010,11 +1150,9 @@ async fn parse_message(
         if out.send_event_stream(&mut stream).await.is_err() {
             emit(StreamClosedError { count });
         } else {
-            // Drop stream to avoid borrowing `msg`: "[...] borrow might be used
-            // here, when `stream` is dropped and runs the destructor [...]".
             drop(stream);
             if let Some(f) = finalizer.as_ref() {
-                f.add(msg.into(), receiver);
+                f.add(entry, receiver);
             }
         }
     }
@@ -1022,32 +1160,30 @@ async fn parse_message(
 
 // Turn the received message into a stream of parsed events.
 fn parse_stream<'a>(
-    msg: &BorrowedMessage<'a>,
+    msg: OwnedMessage,
     decoder: Decoder,
     decompressor: Option<&Decompressor>,
     keys: &'a Keys,
     log_namespace: LogNamespace,
-) -> Option<(usize, impl Stream<Item = Event> + 'a + use<'a>)> {
-    let payload = msg.payload()?; // skip messages with empty payload
-
-    let rmsg = ReceivedMessage::from(msg);
+) -> (usize, impl Stream<Item = Event> + 'a + use<'a>) {
+    let (rmsg, payload) = ReceivedMessage::from(msg);
 
     let payload = match decompressor {
-        Some(decompressor) => match decompressor.decompress(payload) {
+        Some(decompressor) => match decompressor.decompress(&payload) {
             Ok(decompressed) => Bytes::from(decompressed),
             Err(error) => {
                 emit(KafkaPayloadDecompressionError {
                     error: &error,
-                    topic: msg.topic(),
-                    partition: msg.partition(),
-                    offset: msg.offset(),
+                    topic: &rmsg.topic,
+                    partition: rmsg.partition,
+                    offset: rmsg.offset,
                 });
                 // Skip messages that cannot be decompressed, but still return an (empty) stream to commit the offset.
                 // Decompression failures are generally deterministic, so redelivery doesn't help.
-                return Some((0, futures::stream::empty().boxed()));
+                return (0, futures::stream::empty().boxed());
             }
         },
-        None => Bytes::copy_from_slice(payload),
+        None => Bytes::from_owner(payload),
     };
 
     let payload_len = payload.len();
@@ -1081,7 +1217,7 @@ fn parse_stream<'a>(
         }
     }
     .boxed();
-    Some((count, stream))
+    (count, stream)
 }
 
 #[derive(Clone, Debug)]
@@ -1117,37 +1253,29 @@ struct ReceivedMessage {
 }
 
 impl ReceivedMessage {
-    fn from(msg: &BorrowedMessage<'_>) -> Self {
+    // Builds [`ReceivedMessage`] from [`OwnedMessage`] and returns the payload alongside
+    fn from(msg: OwnedMessage) -> (Self, Vec<u8>) {
         // Extract timestamp from kafka message
         let timestamp = msg
-            .timestamp()
+            .timestamp
             .to_millis()
             .and_then(|millis| Utc.timestamp_millis_opt(millis).latest());
 
         let key = msg
-            .key()
-            .map_or(Value::Null, |key| Value::from(Bytes::from(key.to_owned())));
+            .key
+            .map_or(Value::Null, |key| Value::from(Bytes::from(key)));
 
-        let mut headers_map = ObjectMap::new();
-        if let Some(headers) = msg.headers() {
-            for header in headers.iter() {
-                if let Some(value) = header.value {
-                    headers_map.insert(
-                        header.key.into(),
-                        Value::from(Bytes::from(value.to_owned())),
-                    );
-                }
-            }
-        }
-
-        Self {
-            timestamp,
-            key,
-            headers: headers_map,
-            topic: msg.topic().to_string(),
-            partition: msg.partition(),
-            offset: msg.offset(),
-        }
+        (
+            Self {
+                timestamp,
+                key,
+                headers: msg.headers,
+                topic: msg.topic.clone(),
+                partition: msg.partition,
+                offset: msg.offset,
+            },
+            msg.payload,
+        )
     }
 
     fn apply(&self, keys: &Keys, event: &mut Event, log_namespace: LogNamespace) {
@@ -1229,12 +1357,12 @@ struct FinalizerEntry {
     offset: i64,
 }
 
-impl<'a> From<BorrowedMessage<'a>> for FinalizerEntry {
-    fn from(msg: BorrowedMessage<'a>) -> Self {
+impl From<&OwnedMessage> for FinalizerEntry {
+    fn from(msg: &OwnedMessage) -> Self {
         Self {
-            topic: msg.topic().into(),
-            partition: msg.partition(),
-            offset: msg.offset(),
+            topic: msg.topic.clone(),
+            partition: msg.partition,
+            offset: msg.offset,
         }
     }
 }
@@ -1311,9 +1439,20 @@ enum KafkaCallback {
     ShuttingDown(SyncSender<()>),
 }
 
+#[cfg(all(test, feature = "kafka-integration-tests"))]
+#[derive(Debug, Default)]
+struct ConsumerProgress {
+    abort_count: usize,
+    assigned_tasks: HashSet<tokio::task::Id>,
+    sending_tasks: HashSet<tokio::task::Id>,
+}
+
 struct KafkaSourceContext {
     acknowledgements: bool,
     stats: kafka::KafkaStatisticsContext,
+
+    #[cfg(all(test, feature = "kafka-integration-tests"))]
+    test_progress: watch::Sender<ConsumerProgress>,
 
     /// A callback channel used to coordinate between the main consumer task and the acknowledgement task
     callbacks: UnboundedSender<KafkaCallback>,
@@ -1335,9 +1474,26 @@ impl KafkaSourceContext {
                 span,
             },
             acknowledgements,
+            #[cfg(all(test, feature = "kafka-integration-tests"))]
+            test_progress: watch::channel(ConsumerProgress::default()).0,
             consumer: OnceLock::default(),
             callbacks,
         }
+    }
+
+    #[cfg(all(test, feature = "kafka-integration-tests"))]
+    fn report_test_assignment(
+        &self,
+        end_signals: &HashMap<TopicPartition, oneshot::Sender<()>>,
+        abort_handles: &HashMap<TopicPartition, tokio::task::AbortHandle>,
+    ) {
+        self.test_progress.send_modify(|progress| {
+            progress.assigned_tasks = end_signals
+                .keys()
+                .filter_map(|tp| abort_handles.get(tp))
+                .map(tokio::task::AbortHandle::id)
+                .collect();
+        });
     }
 
     fn shutdown(&self) {
@@ -1502,6 +1658,7 @@ mod test {
         topic: &str,
         group: &str,
         log_namespace: LogNamespace,
+        chunk_size: usize,
         librdkafka_options: Option<HashMap<String, String>>,
     ) -> KafkaSourceConfig {
         KafkaSourceConfig {
@@ -1520,13 +1677,14 @@ mod test {
             socket_timeout_ms: Duration::from_mins(1),
             fetch_wait_max_ms: Duration::from_millis(100),
             log_namespace: Some(log_namespace == LogNamespace::Vector),
+            chunk_size: NonZeroUsize::new(chunk_size),
             ..Default::default()
         }
     }
 
     #[test]
     fn test_output_schema_definition_vector_namespace() {
-        let definitions = make_config("topic", "group", LogNamespace::Vector, None)
+        let definitions = make_config("topic", "group", LogNamespace::Vector, 1, None)
             .outputs(LogNamespace::Vector)
             .remove(0)
             .schema_definition(true);
@@ -1574,7 +1732,7 @@ mod test {
 
     #[test]
     fn test_output_schema_definition_legacy_namespace() {
-        let definitions = make_config("topic", "group", LogNamespace::Legacy, None)
+        let definitions = make_config("topic", "group", LogNamespace::Legacy, 1, None)
             .outputs(LogNamespace::Legacy)
             .remove(0)
             .schema_definition(true);
@@ -1610,7 +1768,7 @@ mod test {
 
     #[tokio::test]
     async fn consumer_create_ok() {
-        let config = make_config("topic", "group", LogNamespace::Legacy, None);
+        let config = make_config("topic", "group", LogNamespace::Legacy, 1, None);
         assert!(create_consumer(&config, true).is_ok());
     }
 
@@ -1618,9 +1776,137 @@ mod test {
     async fn consumer_create_incorrect_auto_offset_reset() {
         let config = KafkaSourceConfig {
             auto_offset_reset: "incorrect-auto-offset-reset".to_string(),
-            ..make_config("topic", "group", LogNamespace::Legacy, None)
+            ..make_config("topic", "group", LogNamespace::Legacy, 1, None)
         };
         assert!(create_consumer(&config, true).is_err());
+    }
+}
+
+/// Our implementation of [`rdkafka::message::OwnedMessage`].
+///
+/// Needed to be able to take the payload from it, without copying it again.
+#[derive(Debug, Clone)]
+struct OwnedMessage {
+    payload: Vec<u8>,
+    key: Option<Vec<u8>>,
+    topic: String,
+    timestamp: Timestamp,
+    partition: i32,
+    offset: i64,
+    headers: ObjectMap,
+}
+
+impl TryFrom<BorrowedMessage<'_>> for OwnedMessage {
+    type Error = ();
+
+    fn try_from(value: BorrowedMessage<'_>) -> Result<Self, Self::Error> {
+        let payload = value.payload();
+        let mut headers_map = ObjectMap::new();
+        if let Some(headers) = value.headers() {
+            for header in headers.iter() {
+                if let Some(value) = header.value {
+                    headers_map.insert(
+                        header.key.into(),
+                        Value::from(Bytes::from(value.to_owned())),
+                    );
+                }
+            }
+        }
+        match payload {
+            None => Err(()),
+            Some(payload) => Ok(OwnedMessage {
+                key: value.key().map(<[u8]>::to_vec),
+                payload: payload.to_vec(),
+                topic: value.topic().to_owned(),
+                timestamp: value.timestamp(),
+                partition: value.partition(),
+                offset: value.offset(),
+                headers: headers_map,
+            }),
+        }
+    }
+}
+
+/// A combination of `ready_chunks` and `take_while`
+/// Takes a chunk of items until a condition is reached
+/// (the item passing the condition is included too)
+#[derive(Debug)]
+#[must_use = "streams do nothing unless polled"]
+#[pin_project]
+struct ReadyChunksUntilCondition<St: Stream, F> {
+    #[pin]
+    stream: Fuse<St>,
+    cap: usize,
+    condition: F,
+}
+
+impl<St, F> ReadyChunksUntilCondition<St, F>
+where
+    St: Stream,
+    F: FnMut(&St::Item) -> bool,
+{
+    pub(super) fn new(stream: St, capacity: usize, condition: F) -> Self {
+        assert!(capacity > 0);
+
+        Self {
+            stream: stream.fuse(),
+            cap: capacity,
+            condition,
+        }
+    }
+}
+
+impl<St, F> Stream for ReadyChunksUntilCondition<St, F>
+where
+    St: Stream,
+    F: FnMut(&St::Item) -> bool,
+{
+    type Item = Vec<St::Item>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut this = self.project();
+
+        let mut items: Vec<St::Item> = Vec::new();
+
+        loop {
+            match this.stream.as_mut().poll_next(cx) {
+                // Flush all collected data if underlying stream doesn't contain
+                // more ready values
+                Poll::Pending => {
+                    return if items.is_empty() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Some(items))
+                    };
+                }
+
+                // Push the ready item into the buffer and check whether it is full or if the
+                // item passes the condition.
+                // If so, replace our buffer with a new and empty one and return
+                // the full one.
+                Poll::Ready(Some(item)) => {
+                    let should_stop = (this.condition)(&item);
+                    items.push(item);
+                    if items.len() >= *this.cap || should_stop {
+                        return Poll::Ready(Some(items));
+                    }
+                }
+
+                // Since the underlying stream ran out of values, return what we
+                // have buffered, if we have anything.
+                Poll::Ready(None) => {
+                    let last = if items.is_empty() { None } else { Some(items) };
+
+                    return Poll::Ready(last);
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lower, upper) = self.stream.size_hint();
+        let lower = lower / self.cap;
+        (lower, upper)
     }
 }
 
@@ -1652,7 +1938,7 @@ mod integration_test {
         SourceSender,
         event::{EventArray, EventContainer},
         shutdown::ShutdownSignal,
-        test_util::{collect_n, components::assert_source_compliance, random_string},
+        test_util::{collect_n, components::assert_source_compliance, random_string, trace_init},
     };
 
     const KEY: &str = "my key";
@@ -1752,42 +2038,82 @@ mod integration_test {
 
     #[tokio::test]
     async fn consumes_event_with_acknowledgements() {
-        send_receive(true, |_| false, 10, LogNamespace::Legacy).await;
+        send_receive(true, |_| false, 10, 1, LogNamespace::Legacy).await;
     }
 
     #[tokio::test]
     async fn consumes_event_with_acknowledgements_vector_namespace() {
-        send_receive(true, |_| false, 10, LogNamespace::Vector).await;
+        send_receive(true, |_| false, 10, 1, LogNamespace::Vector).await;
     }
 
     #[tokio::test]
     async fn consumes_event_without_acknowledgements() {
-        send_receive(false, |_| false, 10, LogNamespace::Legacy).await;
+        send_receive(false, |_| false, 10, 1, LogNamespace::Legacy).await;
     }
 
     #[tokio::test]
     async fn consumes_event_without_acknowledgements_vector_namespace() {
-        send_receive(false, |_| false, 10, LogNamespace::Vector).await;
+        send_receive(false, |_| false, 10, 1, LogNamespace::Vector).await;
     }
 
     #[tokio::test]
     async fn handles_one_negative_acknowledgement() {
-        send_receive(true, |n| n == 2, 10, LogNamespace::Legacy).await;
+        send_receive(true, |n| n == 2, 10, 1, LogNamespace::Legacy).await;
     }
 
     #[tokio::test]
     async fn handles_one_negative_acknowledgement_vector_namespace() {
-        send_receive(true, |n| n == 2, 10, LogNamespace::Vector).await;
+        send_receive(true, |n| n == 2, 10, 1, LogNamespace::Vector).await;
     }
 
     #[tokio::test]
     async fn handles_permanent_negative_acknowledgement() {
-        send_receive(true, |n| n >= 2, 2, LogNamespace::Legacy).await;
+        send_receive(true, |n| n >= 2, 2, 1, LogNamespace::Legacy).await;
     }
 
     #[tokio::test]
     async fn handles_permanent_negative_acknowledgement_vector_namespace() {
-        send_receive(true, |n| n >= 2, 2, LogNamespace::Vector).await;
+        send_receive(true, |n| n >= 2, 2, 1, LogNamespace::Vector).await;
+    }
+
+    #[tokio::test]
+    async fn consumes_event_with_acknowledgements_with_chunking() {
+        send_receive(true, |_| false, 10, 100, LogNamespace::Legacy).await;
+    }
+
+    #[tokio::test]
+    async fn consumes_event_with_acknowledgements_vector_namespace_with_chunking() {
+        send_receive(true, |_| false, 10, 100, LogNamespace::Vector).await;
+    }
+
+    #[tokio::test]
+    async fn consumes_event_without_acknowledgements_with_chunking() {
+        send_receive(false, |_| false, 10, 100, LogNamespace::Legacy).await;
+    }
+
+    #[tokio::test]
+    async fn consumes_event_without_acknowledgements_vector_namespace_with_chunking() {
+        send_receive(false, |_| false, 10, 100, LogNamespace::Vector).await;
+    }
+
+    #[tokio::test]
+    async fn handles_one_negative_acknowledgement_with_chunking() {
+        send_receive(true, |n| n == 2, 10, 100, LogNamespace::Legacy).await;
+    }
+
+    #[tokio::test]
+    async fn handles_one_negative_acknowledgement_vector_namespace_with_chunking() {
+        send_receive(true, |n| n == 2, 10, 100, LogNamespace::Vector).await;
+    }
+
+    #[tokio::test]
+    async fn handles_permanent_negative_acknowledgement_with_chunking() {
+        send_receive(true, |n| n >= 2, 2, 100, LogNamespace::Legacy).await;
+    }
+
+    #[tokio::test]
+    async fn handles_permanent_negative_acknowledgement_vector_namespace_with_chunking() {
+        send_receive(true, |n| n >= 2, 2, 100, LogNamespace::Vector).await;
     }
 
     fn train_test_dictionary() -> Vec<u8> {
@@ -1844,7 +2170,7 @@ mod integration_test {
         let dictionary = train_test_dictionary();
         let dictionary_file = write_test_dictionary(&dictionary);
 
-        let mut config = make_config(&topic, &group_id, LogNamespace::Legacy, None);
+        let mut config = make_config(&topic, &group_id, LogNamespace::Legacy, 1, None);
         config.decompression = Some(DecompressionConfig {
             algorithm: vector_lib::codecs::DecompressionAlgorithm::Zstd,
             dictionary_path: Some(dictionary_file.path().to_path_buf()),
@@ -1887,19 +2213,16 @@ mod integration_test {
         clippy::cast_possible_wrap,
         reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
     )]
-    #[tokio::test]
-    async fn advances_offset_past_poison_messages() {
+    async fn test_advances_offset_past_poison_messages(
+        topic: String,
+        group_id: String,
+        mut config: KafkaSourceConfig,
+    ) {
         const SEND_COUNT: usize = 5;
-
-        let topic = format!("test-topic-{}", random_string(10));
-        let group_id = format!("test-group-{}", random_string(10));
 
         let dictionary = train_test_dictionary();
         let dictionary_file = write_test_dictionary(&dictionary);
 
-        let mut opts = HashMap::new();
-        opts.insert("enable.partition.eof".into(), "true".into());
-        let mut config = make_config(&topic, &group_id, LogNamespace::Legacy, Some(opts));
         config.decompression = Some(DecompressionConfig {
             algorithm: vector_lib::codecs::DecompressionAlgorithm::Zstd,
             dictionary_path: Some(dictionary_file.path().to_path_buf()),
@@ -1928,6 +2251,28 @@ mod integration_test {
         );
     }
 
+    #[tokio::test]
+    async fn advances_offset_past_poison_messages() {
+        let topic = format!("test-topic-{}", random_string(10));
+        let group_id = format!("test-group-{}", random_string(10));
+        let mut opts = HashMap::new();
+        opts.insert("enable.partition.eof".into(), "true".into());
+
+        let config = make_config(&topic, &group_id, LogNamespace::Legacy, 1, Some(opts));
+        test_advances_offset_past_poison_messages(topic, group_id, config).await;
+    }
+
+    #[tokio::test]
+    async fn advances_offset_past_poison_messages_with_chunking() {
+        let topic = format!("test-topic-{}", random_string(10));
+        let group_id = format!("test-group-{}", random_string(10));
+        let mut opts = HashMap::new();
+        opts.insert("enable.partition.eof".into(), "true".into());
+
+        let config = make_config(&topic, &group_id, LogNamespace::Legacy, 100, Some(opts));
+        test_advances_offset_past_poison_messages(topic, group_id, config).await;
+    }
+
     #[allow(
         clippy::cast_possible_wrap,
         reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
@@ -1936,13 +2281,14 @@ mod integration_test {
         acknowledgements: bool,
         error_at: impl Fn(usize) -> bool,
         receive_count: usize,
+        chunk_size: usize,
         log_namespace: LogNamespace,
     ) {
         const SEND_COUNT: usize = 10;
 
         let topic = format!("test-topic-{}", random_string(10));
         let group_id = format!("test-group-{}", random_string(10));
-        let config = make_config(&topic, &group_id, log_namespace, None);
+        let config = make_config(&topic, &group_id, log_namespace, chunk_size, None);
 
         let now = send_events(topic.clone(), 1, 10).await;
 
@@ -2029,7 +2375,7 @@ mod integration_test {
     fn make_rand_config() -> (String, String, KafkaSourceConfig) {
         let topic = format!("test-topic-{}", random_string(10));
         let group_id = format!("test-group-{}", random_string(10));
-        let config = make_config(&topic, &group_id, LogNamespace::Legacy, None);
+        let config = make_config(&topic, &group_id, LogNamespace::Legacy, 1, None);
         (topic, group_id, config)
     }
 
@@ -2063,6 +2409,18 @@ mod integration_test {
         eof: bool,
         log_namespace: LogNamespace,
     ) -> (Trigger, Tripwire) {
+        let (trigger, done, _) =
+            spawn_kafka_with_progress(out, config, acknowledgements, eof, log_namespace);
+        (trigger, done)
+    }
+
+    fn spawn_kafka_with_progress(
+        out: SourceSender,
+        config: KafkaSourceConfig,
+        acknowledgements: bool,
+        eof: bool,
+        log_namespace: LogNamespace,
+    ) -> (Trigger, Tripwire, watch::Receiver<ConsumerProgress>) {
         let (trigger_shutdown, shutdown, shutdown_done) = ShutdownSignal::new_wired();
 
         let decoder = DecodingConfig::new(
@@ -2081,6 +2439,7 @@ mod integration_test {
             .unwrap();
 
         let (consumer, callback_rx) = create_consumer(&config, acknowledgements).unwrap();
+        let progress = consumer.context().test_progress.subscribe();
 
         tokio::spawn(kafka_source(
             config,
@@ -2093,7 +2452,7 @@ mod integration_test {
             eof,
             log_namespace,
         ));
-        (trigger_shutdown, shutdown_done)
+        (trigger_shutdown, shutdown_done, progress)
     }
 
     fn fetch_tpl_offset(group_id: &str, topic: &str, partition: i32) -> Offset {
@@ -2225,8 +2584,7 @@ mod integration_test {
         // Assert they are all in sequential order and no dupes, TODO
     }
 
-    #[tokio::test]
-    async fn drains_acknowledgements_at_shutdown() {
+    async fn test_drains_acknowledgements_at_shutdown(chunk_size: usize) {
         // 1. Send N events (if running against a pre-populated kafka topic, use send_count=0 and expect_count=expected number of messages; otherwise just set send_count)
         let send_count: usize = std::env::var("KAFKA_SEND_COUNT")
             .unwrap_or_else(|_| "125000".into())
@@ -2250,7 +2608,13 @@ mod integration_test {
         opts.insert("enable.partition.eof".into(), "true".into());
         opts.insert("fetch.message.max.bytes".into(), kafka_max_bytes());
         let events1 = {
-            let config = make_config(&topic, &group_id, LogNamespace::Legacy, Some(opts.clone()));
+            let config = make_config(
+                &topic,
+                &group_id,
+                LogNamespace::Legacy,
+                chunk_size,
+                Some(opts.clone()),
+            );
             let (tx, rx) = SourceSender::new_test_errors(|_| false);
             let (trigger_shutdown, shutdown_done) =
                 spawn_kafka(tx, config, true, false, LogNamespace::Legacy);
@@ -2270,7 +2634,13 @@ mod integration_test {
 
         // 4. Run the kafka source again to finish reading the events
         let events2 = {
-            let config = make_config(&topic, &group_id, LogNamespace::Legacy, Some(opts));
+            let config = make_config(
+                &topic,
+                &group_id,
+                LogNamespace::Legacy,
+                chunk_size,
+                Some(opts),
+            );
             let (tx, rx) = SourceSender::new_test_errors(|_| false);
             let (trigger_shutdown, shutdown_done) =
                 spawn_kafka(tx, config, true, true, LogNamespace::Legacy);
@@ -2300,11 +2670,21 @@ mod integration_test {
         assert_eq!(total, expect_count);
     }
 
+    #[tokio::test]
+    async fn drains_acknowledgements_at_shutdown() {
+        test_drains_acknowledgements_at_shutdown(1).await;
+    }
+
+    #[tokio::test]
+    async fn drains_acknowledgements_at_shutdown_with_chunking() {
+        test_drains_acknowledgements_at_shutdown(100).await;
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
     )]
-    async fn consume_with_rebalance(rebalance_strategy: String) {
+    async fn consume_with_rebalance(rebalance_strategy: String, chunk_size: usize) {
         // 1. Send N events (if running against a pre-populated kafka topic, use send_count=0 and expect_count=expected number of messages; otherwise just set send_count)
         // A larger backlog gives the later consumers a bigger margin against being starved
         // (see the `events3` assertion below) as CI runners get faster at draining the topic.
@@ -2335,6 +2715,7 @@ mod integration_test {
             &topic,
             &group_id,
             LogNamespace::Legacy,
+            chunk_size,
             Some(kafka_options.clone()),
         );
         let config2 = config1.clone();
@@ -2460,13 +2841,209 @@ mod integration_test {
     #[tokio::test]
     async fn drains_acknowledgements_during_rebalance_default_assignments() {
         // the default, eager rebalance strategies generally result in more revocations
-        consume_with_rebalance("range,roundrobin".into()).await;
+        consume_with_rebalance("range,roundrobin".into(), 1).await;
     }
     #[tokio::test]
     async fn drains_acknowledgements_during_rebalance_sticky_assignments() {
         // Cooperative rebalance strategies generally result in fewer revokes,
         // as only reassigned partitions are revoked
-        consume_with_rebalance("cooperative-sticky".into()).await;
+        consume_with_rebalance("cooperative-sticky".into(), 1).await;
+    }
+
+    #[tokio::test]
+    async fn drains_acknowledgements_during_rebalance_default_assignments_with_chunking() {
+        // the default, eager rebalance strategies generally result in more revocations
+        consume_with_rebalance("range,roundrobin".into(), 100).await;
+    }
+    #[tokio::test]
+    async fn drains_acknowledgements_during_rebalance_sticky_assignments_with_chunking() {
+        // Cooperative rebalance strategies generally result in fewer revokes,
+        // as only reassigned partitions are revoked
+        consume_with_rebalance("cooperative-sticky".into(), 100).await;
+    }
+
+    async fn wait_for_consumer_progress(
+        progress: &mut watch::Receiver<ConsumerProgress>,
+        condition: impl FnMut(&ConsumerProgress) -> bool,
+        message: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(30), progress.wait_for(condition))
+            .await
+            .expect(message)
+            .expect("Source stopped before reaching the expected consumer state.");
+    }
+
+    async fn rebalance_with_blocked_peer(
+        config: &KafkaSourceConfig,
+        progress_a: &mut watch::Receiver<ConsumerProgress>,
+        partition_count: usize,
+    ) {
+        // With A's output unpolled, each sending task has a pending send or acknowledgement.
+        wait_for_consumer_progress(
+            progress_a,
+            |progress| {
+                progress.assigned_tasks.len() == partition_count
+                    && progress.assigned_tasks.is_subset(&progress.sending_tasks)
+            },
+            "Source A did not start sending from every partition before the rebalance.",
+        )
+        .await;
+        let abort_count = progress_a.borrow_and_update().abort_count;
+        let (tx_b, _rx_b) = SourceSender::new_test_sender_with_options(1, None);
+        let (trigger_b, done_b, mut progress_b) =
+            spawn_kafka_with_progress(tx_b, config.clone(), true, false, LogNamespace::Legacy);
+        wait_for_consumer_progress(
+            progress_a,
+            |progress| progress.abort_count > abort_count,
+            "Source A did not abort a partition task while B was in the group.",
+        )
+        .await;
+        wait_for_consumer_progress(
+            &mut progress_b,
+            |progress| !progress.assigned_tasks.is_empty(),
+            "Source B was not assigned any partitions after A's aborted drain.",
+        )
+        .await;
+        drop(trigger_b);
+        tokio::time::timeout(Duration::from_secs(30), done_b)
+            .await
+            .expect("Source B did not shut down after its rebalance.");
+    }
+
+    async fn collect_offsets(
+        rx: &mut (impl Stream<Item = EventArray> + Unpin),
+        received: &mut HashSet<(i64, i64)>,
+        expected: usize,
+        deadline: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + deadline;
+        while received.len() < expected {
+            match tokio::time::timeout_at(deadline, rx.next()).await {
+                Ok(Some(events)) => {
+                    let events: Vec<Event> = events.into_events().collect();
+                    received.extend(message_offsets(&events));
+                }
+                Ok(None) => panic!("Source output closed unexpectedly."),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Checks consumption after an aborted drain and reassignment (#22006).
+    async fn consume_after_aborted_drain(rebalance_strategy: String, chunk_size: usize) {
+        const PARTITIONS: i32 = 4;
+        const INITIAL_COUNT: usize = 2000;
+        const FOLLOW_UP_COUNT: usize = 400;
+        const REBALANCES: usize = 2;
+        let partition_count = usize::try_from(PARTITIONS).unwrap();
+
+        trace_init();
+
+        let topic = format!("test-topic-{}", random_string(10));
+        let group_id = format!("test-group-{}", random_string(10));
+        send_events(topic.clone(), PARTITIONS, INITIAL_COUNT).await;
+
+        let mut kafka_options = HashMap::new();
+        kafka_options.insert("partition.assignment.strategy".into(), rebalance_strategy);
+        let mut config = make_config(
+            &topic,
+            &group_id,
+            LogNamespace::Legacy,
+            chunk_size,
+            Some(kafka_options),
+        );
+        config.drain_timeout_ms = Some(100);
+
+        let (tx_a, rx_a) = SourceSender::new_test_sender_with_options(1, None);
+        let (_trigger_a, _done_a, mut progress_a) =
+            spawn_kafka_with_progress(tx_a, config.clone(), true, false, LogNamespace::Legacy);
+        for _ in 0..REBALANCES {
+            rebalance_with_blocked_peer(&config, &mut progress_a, partition_count).await;
+        }
+        wait_for_consumer_progress(
+            &mut progress_a,
+            |progress| progress.assigned_tasks.len() == partition_count,
+            "Source A was not reassigned every partition after B left.",
+        )
+        .await;
+
+        let mut rx_a = rx_a
+            .into_stream()
+            .map(|mut item| {
+                item.events.iter_events_mut().for_each(|mut event| {
+                    let metadata = event.metadata_mut();
+                    metadata.update_status(EventStatus::Delivered);
+                    metadata.update_sources();
+                });
+                item.events
+            })
+            .boxed();
+        let mut received: HashSet<(i64, i64)> = HashSet::new();
+        collect_offsets(
+            &mut rx_a,
+            &mut received,
+            INITIAL_COUNT,
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(
+            received.len(),
+            INITIAL_COUNT,
+            "Source A did not deliver the initial messages after the rebalances."
+        );
+        // Let empty partition streams park so the follow-up batch tests their wake-ups.
+        sleep(Duration::from_secs(1)).await;
+        let initial_high_offsets: HashMap<i64, i64> =
+            received.iter().fold(HashMap::new(), |mut acc, (p, o)| {
+                acc.entry(*p)
+                    .and_modify(|h| *h = (*h).max(*o))
+                    .or_insert(*o);
+                acc
+            });
+
+        let expect_offsets = INITIAL_COUNT + FOLLOW_UP_COUNT;
+        send_events(topic.clone(), PARTITIONS, FOLLOW_UP_COUNT).await;
+        collect_offsets(
+            &mut rx_a,
+            &mut received,
+            expect_offsets,
+            Duration::from_secs(30),
+        )
+        .await;
+
+        let stuck: Vec<i64> = (0..i64::from(PARTITIONS))
+            .filter(|p| {
+                let high = received
+                    .iter()
+                    .filter(|(partition, _)| partition == p)
+                    .map(|(_, offset)| *offset)
+                    .max();
+                high <= initial_high_offsets.get(p).copied()
+            })
+            .collect();
+        assert_eq!(
+            received.len(),
+            expect_offsets,
+            "Source A stopped consuming after the rebalance: received {} of {} unique offsets, \
+             partitions without follow-up messages: {stuck:?}",
+            received.len(),
+            expect_offsets
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consumes_after_aborted_drain_default_assignments() {
+        consume_after_aborted_drain("range,roundrobin".into(), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consumes_after_aborted_drain_sticky_assignments() {
+        consume_after_aborted_drain("cooperative-sticky".into(), 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consumes_after_aborted_drain_sticky_assignments_with_chunking() {
+        consume_after_aborted_drain("cooperative-sticky".into(), 100).await;
     }
 
     fn map_logs(events: EventArray) -> impl Iterator<Item = String> {

@@ -188,6 +188,8 @@ jobs:
 
       - uses: ./.github/actions/dd-token
         if: steps.check.outputs.should_run == 'true'
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         if: steps.check.outputs.should_run == 'true'
@@ -308,6 +310,8 @@ jobs:
 
       - uses: ./.github/actions/dd-token
         if: steps.check.outputs.should_run == 'true'
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         if: steps.check.outputs.should_run == 'true'

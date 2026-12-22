@@ -4,11 +4,11 @@ components: sources: prometheus_scrape: {
 	title: "Prometheus Scrape"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -26,7 +26,7 @@ components: sources: prometheus_scrape: {
 					}
 					direction: "outgoing"
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			proxy: enabled: true
@@ -43,7 +43,7 @@ components: sources: prometheus_scrape: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -217,33 +217,33 @@ components: sources: prometheus_scrape: {
 		_extra_tags: {
 			"instance": {
 				description: "The host:port of the scraped instance. Only present if `instance_tag` is set."
-				examples: ["localhost:9090"]
-				required: false
+				examples:    ["localhost:9090"]
+				required:    false
 			}
 			"endpoint": {
 				description: "Any endpoint of the scraped instance. Only present if `endpoint_tag` is set."
-				examples: ["http://localhost:9090/metrics"]
-				required: false
+				examples:    ["http://localhost:9090/metrics"]
+				required:    false
 			}
 			"namespace": {
 				description: "The namespace of the scraped Pod. Only present for targets discovered from Kubernetes."
-				examples: ["monitoring"]
-				required: false
+				examples:    ["monitoring"]
+				required:    false
 			}
 			"pod": {
 				description: "The name of the scraped Pod. Only present for targets discovered from Kubernetes."
-				examples: ["node-exporter-7d9c4"]
-				required: false
+				examples:    ["node-exporter-7d9c4"]
+				required:    false
 			}
 			"node": {
 				description: "The node the scraped Pod runs on. Only present for targets discovered from Kubernetes."
-				examples: ["node-01"]
-				required: false
+				examples:    ["node-01"]
+				required:    false
 			}
 			"container": {
 				description: "The container that declares the scraped port. Only present for targets discovered from Kubernetes."
-				examples: ["exporter"]
-				required: false
+				examples:    ["exporter"]
+				required:    false
 			}
 		}
 

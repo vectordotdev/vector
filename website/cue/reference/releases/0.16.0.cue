@@ -4,27 +4,27 @@ releases: "0.16.0": {
 	date: "2021-08-24"
 
 	description: """
-	**Note: this release contains a regression for disk buffers. If you are using disk buffers, please install 0.16.1 instead.**
+		**Note: this release contains a regression for disk buffers. If you are using disk buffers, please install 0.16.1 instead.**
 
-	The Vector team is pleased to announce version 0.16.0!
+		The Vector team is pleased to announce version 0.16.0!
 
-	Be sure to check out the [upgrade guide](/highlights/2021-08-25-0-16-upgrade-guide) for breaking changes in this release.
+		Be sure to check out the [upgrade guide](/highlights/2021-08-25-0-16-upgrade-guide) for breaking changes in this release.
 
-	This release includes:
+		This release includes:
 
-	* one new component:
-		* [`nats` source](\(urls.vector_nats_source)) for collecting events from a NATS server
-	* support for [HTTP proxies](\(urls.vector_configuration)/global-options#proxy)
-	* [improved rate limit defaults for sinks](/highlights/2021-08-20-rate-limits)
-	* the public release of the [aggregator Helm chart beta](/highlights/2021-08-24-vector-aggregator)
+		* one new component:
+			* [`nats` source](\(urls.vector_nats_source)) for collecting events from a NATS server
+		* support for [HTTP proxies](\(urls.vector_configuration)/global-options#proxy)
+		* [improved rate limit defaults for sinks](/highlights/2021-08-20-rate-limits)
+		* the public release of the [aggregator Helm chart beta](/highlights/2021-08-24-vector-aggregator)
 
-	It also contains a number of additional enhancements and bug fixes. Check out the
-	[highlights](/releases/0.16.0#highlights) and [changelog](/releases/0.16.0#changelog) for more details.
-	"""
+		It also contains a number of additional enhancements and bug fixes. Check out the
+		[highlights](/releases/0.16.0#highlights) and [changelog](/releases/0.16.0#changelog) for more details.
+		"""
 
 	whats_next: [
 		{
-			title:       "Enabling Adaptive Concurrency Control by default"
+			title: "Enabling Adaptive Concurrency Control by default"
 			description: """
 				We released [Adaptive Concurrency Control](\(urls.adaptive_request_concurrency_post)) in version 0.11.0
 				of Vector, but, up until now, this feature has been opt-in. We've been collecting user feedback, making
@@ -35,7 +35,7 @@ releases: "0.16.0": {
 				"""
 		},
 		{
-			title:       "Kubernetes aggregator role"
+			title: "Kubernetes aggregator role"
 			description: """
 				We are hard at work at expanding the ability to run Vector as an [aggregator in
 				Kubernetes](\(urls.vector_aggregator_role)). This will allow you to build end-to-end observability

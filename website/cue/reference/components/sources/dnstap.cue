@@ -4,11 +4,11 @@ components: sources: dnstap: {
 	title: "Dnstap"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["daemon"]
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -26,8 +26,8 @@ components: sources: dnstap: {
 					direction: "incoming"
 					port:      0
 					protocols: ["unix", "tcp"]
-					socket: "/run/bind/dnstap.sock"
-					ssl:    "optional"
+					socket:    "/run/bind/dnstap.sock"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: {
@@ -46,7 +46,7 @@ components: sources: dnstap: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sources.dnstap.configuration & {
@@ -88,7 +88,7 @@ components: sources: dnstap: {
 				description: "Numeric ID of dnstap event data type."
 				required:    true
 				type: uint: {
-					unit: null
+					unit:     null
 					examples: [1]
 				}
 			}
@@ -181,7 +181,7 @@ components: sources: dnstap: {
 				description:   "Numeric ID of dnstap message type."
 				required:      true
 				type: uint: {
-					unit: null
+					unit:     null
 					examples: [6]
 				}
 			}
@@ -196,7 +196,7 @@ components: sources: dnstap: {
 					"""
 				required: true
 				type: uint: {
-					unit: null
+					unit:     null
 					examples: [1614781642516276825]
 				}
 			}
@@ -227,7 +227,7 @@ components: sources: dnstap: {
 				description: "DNS server identity."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["ns1.example.com"]
 				}
 			}
@@ -235,7 +235,7 @@ components: sources: dnstap: {
 				description: "DNS server version."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["BIND 9.16.8"]
 				}
 			}
@@ -243,7 +243,7 @@ components: sources: dnstap: {
 				description: "Extra data for this event."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["an arbitrary byte-string annotation"]
 				}
 			}
@@ -288,9 +288,9 @@ components: sources: dnstap: {
 				description:   "The transport port of the message initiator."
 				required:      false
 				type: uint: {
-					default: 0
+					default:  0
 					examples: [52398]
-					unit: null
+					unit:     null
 				}
 			}
 			responseAddress: {
@@ -306,16 +306,16 @@ components: sources: dnstap: {
 				description:   "The transport port of the message responder."
 				required:      false
 				type: uint: {
-					default: 0
+					default:  0
 					examples: [60364]
-					unit: null
+					unit:     null
 				}
 			}
 			error: {
 				description: "Error message upon failure while parsing dnstap data."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["Encountered error : Unexpected number of records in update section: 0"]
 				}
 			}
@@ -326,7 +326,7 @@ components: sources: dnstap: {
 					"""
 				required: false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["ChBqYW1lcy11YnVudHUtZGV2EgtCSU5EIDkuMTYuNXKdAQgCEAEYASIEfwAAASoEfwAAATDRyAM4AFoNB2V4YW1wbGUDY29tAGCTvf76BW3evGImcmlihYQAAAEAAAABAAACaDIHZXhhbXBsZQNjb20AAAYAAcAPAAYAAQAADhAAPQtiZGRzLWRuc3RhcAAKcG9zdG1hc3RlcgJubwVlbWFpbAZwbGVhc2UAJADGPgAADhAAAAJYACeNAAAADhB4AQ=="]
 				}
 			}
@@ -344,7 +344,7 @@ components: sources: dnstap: {
 								"""
 							required: true
 							type: uint: {
-								unit: null
+								unit:     null
 								examples: [1614781642516276825]
 							}
 						}
@@ -368,8 +368,8 @@ components: sources: dnstap: {
 								"""
 							required: false
 							type: uint: {
-								default: null
-								unit:    null
+								default:  null
+								unit:     null
 								examples: [0]
 							}
 						}
@@ -411,7 +411,7 @@ components: sources: dnstap: {
 								"""
 							required: false
 							type: string: {
-								default: null
+								default:  null
 								examples: ["YoWEAAABAAAAAQAAAmgyB2V4YW1wbGUDY29tAAAGAAHADwAGAAEAAA4QAD0LYmRkcy1kbnN0YXAACnBvc3RtYXN0ZXICbm8FZW1haWwGcGxlYXNlACQAxj4AAA4QAAACWAAnjQAAAA4Q"]
 							}
 						}
@@ -422,7 +422,7 @@ components: sources: dnstap: {
 								[RFC 2136](\(urls.rfc_2136))) for detailed information about
 								its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -451,7 +451,7 @@ components: sources: dnstap: {
 								[RFC 1035](\(urls.rfc_1035)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -470,7 +470,7 @@ components: sources: dnstap: {
 								[RFC 1035](\(urls.rfc_1035)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -491,7 +491,7 @@ components: sources: dnstap: {
 								message. See [RFC 6891](\(urls.rfc_6891)) for detailed
 								information about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -517,7 +517,7 @@ components: sources: dnstap: {
 								[RFC 2136](\(urls.rfc_2136)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -536,7 +536,7 @@ components: sources: dnstap: {
 								[RFC 2136](\(urls.rfc_2136)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -556,7 +556,7 @@ components: sources: dnstap: {
 								[RFC 2136](\(urls.rfc_2136)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -588,7 +588,7 @@ components: sources: dnstap: {
 								"""
 							required: true
 							type: uint: {
-								unit: null
+								unit:     null
 								examples: [1614781642516276825]
 							}
 						}
@@ -611,8 +611,8 @@ components: sources: dnstap: {
 								"""
 							required: false
 							type: uint: {
-								default: null
-								unit:    null
+								default:  null
+								unit:     null
 								examples: [0, 5]
 							}
 						}
@@ -652,7 +652,7 @@ components: sources: dnstap: {
 								"""
 							required: false
 							type: string: {
-								default: null
+								default:  null
 								examples: ["YoWEAAABAAAAAQAAAmgyB2V4YW1wbGUDY29tAAAGAAHADwAGAAEAAA4QAD0LYmRkcy1kbnN0YXAACnBvc3RtYXN0ZXICbm8FZW1haWwGcGxlYXNlACQAxj4AAA4QAAACWAAnjQAAAA4Q"]
 							}
 						}
@@ -663,7 +663,7 @@ components: sources: dnstap: {
 								[RFC 2136](\(urls.rfc_2136))) for detailed information about
 								its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -692,7 +692,7 @@ components: sources: dnstap: {
 								[RFC 1035](\(urls.rfc_1035)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -711,7 +711,7 @@ components: sources: dnstap: {
 								[RFC 1035](\(urls.rfc_1035)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -732,7 +732,7 @@ components: sources: dnstap: {
 								[RFC 1035](\(urls.rfc_1035)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -753,7 +753,7 @@ components: sources: dnstap: {
 								[RFC 1035](\(urls.rfc_1035)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -774,7 +774,7 @@ components: sources: dnstap: {
 								message. See [RFC 6891](\(urls.rfc_6891)) for detailed
 								information about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{
@@ -813,12 +813,12 @@ components: sources: dnstap: {
 								]
 								options: {
 									ede: {
-										required:    false
+										required: false
 										description: """
-										Extended DNS errors. Provides additional information about
-										the DNS failure. See [RFC 8914](\(urls.rfc_8914)) for
-										detailed information.
-										"""
+											Extended DNS errors. Provides additional information about
+											the DNS failure. See [RFC 8914](\(urls.rfc_8914)) for
+											detailed information.
+											"""
 										type: array: items: type: object: {
 											examples: [
 												{
@@ -839,7 +839,7 @@ components: sources: dnstap: {
 								[RFC 2136](\(urls.rfc_2136)) for detailed information
 								about its content.
 								"""
-							required:    false
+							required: false
 							type: object: {
 								examples: [
 									{

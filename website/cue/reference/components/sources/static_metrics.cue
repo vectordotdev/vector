@@ -9,11 +9,11 @@ components: sources: static_metrics: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -27,7 +27,7 @@ components: sources: static_metrics: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -36,8 +36,8 @@ components: sources: static_metrics: {
 
 	configuration: generated.components.sources.static_metrics.configuration & {
 		metrics: type: array: items: type: object: options: {
-			name: type: string: examples: ["my-metric"]
-			tags: type: object: examples: [{"env": "production"}]
+			name: type: string: examples:  ["my-metric"]
+			tags: type: object: examples:  [{"env": "production"}]
 			value: type: object: examples: [{gauge: {value: 1.0}}]
 		}
 	}

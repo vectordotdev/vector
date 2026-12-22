@@ -88,6 +88,8 @@ pub enum TraceConversionIssue<'a> {
     ReversedSpanTimestamps,
     /// A timestamp was clamped to the destination field's domain.
     ClampedTimestamp,
+    /// A duration was clamped to the destination field's domain.
+    ClampedDuration,
 }
 
 /// Receives conversion issues so the caller can report them.
@@ -146,6 +148,8 @@ pub struct TraceConversionCounts {
     pub reversed_span_timestamps: usize,
     /// [`TraceConversionIssue::ClampedTimestamp`] reports.
     pub clamped_timestamps: usize,
+    /// [`TraceConversionIssue::ClampedDuration`] reports.
+    pub clamped_durations: usize,
 }
 
 #[cfg(any(test, feature = "test"))]
@@ -175,6 +179,7 @@ impl TraceConversionReporter for TraceConversionCounts {
             TraceConversionIssue::NonconformingStatus => self.nonconforming_statuses += 1,
             TraceConversionIssue::ReversedSpanTimestamps => self.reversed_span_timestamps += 1,
             TraceConversionIssue::ClampedTimestamp => self.clamped_timestamps += 1,
+            TraceConversionIssue::ClampedDuration => self.clamped_durations += 1,
         }
     }
 }

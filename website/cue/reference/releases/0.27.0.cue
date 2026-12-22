@@ -43,7 +43,7 @@ releases: "0.27.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["metrics"]
 			description: """
 				Support for a new metric tag data model that supports a wider range of tags than the
@@ -56,17 +56,17 @@ releases: "0.27.0": {
 				15716, 15639]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sink: loki"]
 			description: """
 				A new `path` option was added to `loki` sink to override the default URL path of
 				`/loki/api/v1/push`.
 				"""
-			pr_numbers: [15333]
+			pr_numbers:   [15333]
 			contributors: ["Sh4d1"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl: compiler"]
 			description: """
 				VRL no longer rejects querying an object returned by the `merge` function. This fixes
@@ -81,7 +81,7 @@ releases: "0.27.0": {
 			pr_numbers: [15369]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["observability"]
 			description: """
 				Vector has added support for tracking component memory allocations to help users
@@ -103,35 +103,35 @@ releases: "0.27.0": {
 			pr_numbers: [15401, 15393, 15366, 15441]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["cli"]
 			description: """
 				Supported enrichment table types are now output by `vector list`.
 				"""
-			pr_numbers: [15446]
+			pr_numbers:   [15446]
 			contributors: ["w4"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["source: kafka", "sink: kafka"]
 			description: """
 				The `kafka` source and sink now accepts inline PEM-encoded certificates for
 				`tls.crt_file` to match other sources and sinks (and the documented behavior).
 				"""
-			pr_numbers: [15448]
+			pr_numbers:   [15448]
 			contributors: ["nabokihms"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["reload"]
 			description: """
 				Vector avoids panicking when reloading under load.
 				"""
-			pr_numbers: [14875]
+			pr_numbers:   [14875]
 			contributors: ["Zettroke"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["source: kubernetes_logs"]
 			description: """
 				The `kubernetes_logs` source again disabling annotation of namespace labels by
@@ -140,37 +140,37 @@ releases: "0.27.0": {
 			pr_numbers: [15493]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["api", "shutdown"]
 			description: """
 				Vector now gracefully shutsdown if the [Vector API](/docs/reference/api/) cannot
 				bind to the configured port.
 				"""
-			pr_numbers: [15087]
+			pr_numbers:   [15087]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: prometheus_exporter", "shutdown"]
 			description: """
 				Vector now gracefully shutsdown if the a configured `prometheus_exporter` cannot
 				bind to the configured port.
 				"""
-			pr_numbers: [15529]
+			pr_numbers:   [15529]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: http", "shutdown"]
 			description: """
 				Vector now gracefully shutsdown if the a configured `http` cannot
 				bind to the configured port.
 				"""
-			pr_numbers: [15528]
+			pr_numbers:   [15528]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: elasticsearch"]
 			description: """
 				The `elasticsearch` sink now accepts reading compressed responses. It uses the
@@ -179,37 +179,37 @@ releases: "0.27.0": {
 			pr_numbers: [15478]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["source: pulsar"]
 			description: """
 				The `pulsar` source now supports configuring a producer name to use via the
 				new `producer_name` option.
 				"""
-			pr_numbers: [15151]
+			pr_numbers:   [15151]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["transform: aws_ec2_metadata"]
 			description: """
 				The `aws_ec2_metadata` transform is now capable of fetching instance tags by
 				specifying the tags to fetch in the new `tags` option.
 				"""
-			pr_numbers: [15314]
+			pr_numbers:   [15314]
 			contributors: ["blefevre"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl: stdlib"]
 			description: """
 				A new `abs` function was added to VRL to calculate the absolute value of a numeric
 				value.
 				"""
-			pr_numbers: [15332]
+			pr_numbers:   [15332]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: aws_cloudwatch_metrics"]
 			description: """
 				The `aws_cloudwatch_metrics` now supports sending 30 dimensions, rather than 10, as
@@ -218,7 +218,7 @@ releases: "0.27.0": {
 			pr_numbers: [15559]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl: repl"]
 			description: """
 				Use of the `filter` function in the VRL REPL no longer panics.
@@ -226,78 +226,78 @@ releases: "0.27.0": {
 			pr_numbers: [15508]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl: stdlib"]
 			description: """
 				The `parse_cef` now has a `transform_custom_fields` parameter that can be set to
 				extract custom key/value fields from the CEF message.
 				"""
-			pr_numbers: [15208]
+			pr_numbers:   [15208]
 			contributors: ["ktff"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["provider: aws"]
 			description: """
 				AWS components now support configuring custom IMDS request parameters that are used
 				during authentication: `auth.max_attempts`, `auth.connect_timeout`, and
 				`auth.read_timeout`.
 				"""
-			pr_numbers: [15518]
+			pr_numbers:   [15518]
 			contributors: ["kevinpark1217"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: http"]
 			description: """
 				The `http` sink now allows overriding the `Content-Type` header via
 				`request.headers`.
 				"""
-			pr_numbers: [15625]
+			pr_numbers:   [15625]
 			contributors: ["EdMcBane"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["source: pulsar"]
 			description: """
 				The `pulsar` sink now supports compression via the standard `compression` option.
 				"""
-			pr_numbers: [15519]
+			pr_numbers:   [15519]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "perf"
+			type:   "perf"
 			scopes: ["source: kubernetes_logs"]
 			description: """
 				The `kubernetes_logs` source now more efficiently parses CRI logs.
 				"""
-			pr_numbers: [15591]
+			pr_numbers:   [15591]
 			contributors: ["Ilmarii"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["source: nats"]
 			description: """
 				The `nats` source now allows adding the subject key to the event as metadata by
 				setting `subject_key_field` to the name of the field you'd like to store the subject
 				key in.
 				"""
-			pr_numbers: [15447]
+			pr_numbers:   [15447]
 			contributors: ["makarchuk"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["platform"]
 			description: """
 				Vector now supports being run on operating systems with an older version of GNU libc
 				(>=2.17) for the x86_64 architecture. This includes OSes such as CentOS 7, Amazon
 				Linux 1, and Ubuntu 14.04.
 				"""
-			pr_numbers: [15695]
+			pr_numbers:   [15695]
 			contributors: ["apollo13"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sink: datadog_logs"]
 			description: """
 				The `datadog_logs` sink now allows configuring custom HTTP request headers. This is
@@ -306,7 +306,7 @@ releases: "0.27.0": {
 			pr_numbers: [15745]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["transform: remap"]
 			description: """
 				The `remap` transform now falls back to using the globally configured `timezone` if
@@ -315,44 +315,44 @@ releases: "0.27.0": {
 			pr_numbers: [15740]
 		},
 		{
-			type: "perf"
+			type:   "perf"
 			scopes: ["sink: loki"]
 			description: """
 				The `loki` sink is now more efficient by sending events with multiple label sets in
 				the same request rather than separating them.
 				"""
-			pr_numbers: [15637]
+			pr_numbers:   [15637]
 			contributors: ["atodekangae"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl: stdlib"]
 			description: """
 				New `decode_base16` and `encode_base16` functions were added to VRL for interacting
 				with base16 encoding.
 				"""
-			pr_numbers: [15851]
+			pr_numbers:   [15851]
 			contributors: ["WilliamApted-Org"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["source: kubernetes_logs"]
 			description: """
 				The `kubernetes_logs` source now supports the `read_from` and `ignore_older_secs`
 				options that exist on the `file` sink which offer further control how Vector reads
 				from the pod log files.
 				"""
-			pr_numbers: [15746]
+			pr_numbers:   [15746]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["source: aws_kinesis_firehose"]
 			description: """
 				The `aws_kinesis_firehose` source now supports configuring multiple valid access
 				keys. This is useful during key rotation.
 				"""
-			pr_numbers: [15828]
+			pr_numbers:   [15828]
 			contributors: ["dizlv"]
 		},
 	]

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{num::NonZeroU64, path::PathBuf, time::Duration};
 
 use futures::TryFutureExt;
 use serde_with::serde_as;
@@ -7,6 +7,7 @@ use vector_config::configurable_component;
 use vector_lib::{
     codecs::decoding::{DeserializerConfig, FramingConfig},
     config::{LogNamespace, SourceOutput},
+    lookup::lookup_v2::ConfigValuePath,
 };
 
 use super::source::{WebSocketSource, WebSocketSourceParams};
@@ -15,7 +16,7 @@ use crate::{
     common::websocket::{ConnectSnafu, WebSocketCommonConfig, WebSocketConnector},
     config::{SourceConfig, SourceContext},
     serde::{default_decoding, default_framing_message_based},
-    sources::Source,
+    sources::{Source, websocket::source::LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME},
     tls::MaybeTlsSettings,
 };
 
@@ -75,6 +76,38 @@ impl PongValidation {
     }
 }
 
+/// Configuration for message replay which allows replaying missed messages from servers that
+/// support message buffering.
+#[configurable_component]
+#[derive(Clone, Debug)]
+pub struct MessageReplayConfig {
+    /// The base directory for the replay checkpoint.
+    ///
+    /// By default, the [global `data_dir` option][global_data_dir] is used.
+    /// The base directory must already exist and be writable. Vector creates a
+    /// subdirectory for this source.
+    ///
+    /// This is only used when `persist_interval_secs` is set.
+    ///
+    /// [global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
+    #[serde(default)]
+    #[configurable(metadata(docs::examples = "/var/local/lib/vector/"))]
+    #[configurable(metadata(docs::human_name = "Data Directory"))]
+    pub data_dir: Option<PathBuf>,
+
+    /// How often to save a changed replay cursor to disk, in seconds.
+    ///
+    /// When set, Vector also saves the cursor on graceful shutdown. If omitted,
+    /// the cursor is kept in memory for reconnects and is lost on restart.
+    #[serde(default)]
+    #[configurable(metadata(docs::human_name = "Persist Interval"))]
+    pub persist_interval_secs: Option<NonZeroU64>,
+
+    /// The path of the message ID in the decoded log event. Vector sends the last
+    /// received ID to the server when reconnecting to request replay.
+    pub message_id_path: ConfigValuePath,
+}
+
 /// Configuration for the `websocket` source.
 #[serde_as]
 #[configurable_component(source("websocket", "Collect events from a websocket endpoint.",))]
@@ -120,6 +153,9 @@ pub struct WebSocketConfig {
     #[serde(default)]
     pub pong_message: Option<PongMessage>,
 
+    #[serde(default)]
+    pub replay: Option<MessageReplayConfig>,
+
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
     #[serde(default)]
@@ -145,6 +181,7 @@ impl Default for WebSocketConfig {
             initial_message_timeout_secs: default_initial_message_timeout_secs(),
             ping_message: None,
             pong_message: None,
+            replay: None,
             log_namespace: None,
         }
     }
@@ -159,20 +196,47 @@ impl SourceConfig for WebSocketConfig {
         let tls =
             MaybeTlsSettings::from_config(self.common.tls.as_ref(), false).context(ConnectSnafu)?;
         let uri = WebSocketConnector::parse_uri(&self.common.uri)?;
-        let connector = WebSocketConnector::from_validated(uri, tls, self.common.auth.clone());
+        let headers = WebSocketConnector::parse_headers(&self.common.headers)?;
+        if self.replay.is_some()
+            && let Some(query) = uri.path_and_query().and_then(|pq| pq.query())
+            && url::form_urlencoded::parse(query.as_bytes())
+                .any(|(name, _)| name == LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME)
+        {
+            return Err(format!(
+                "Found forbidden query param '{LAST_RECEIVED_MESSAGE_ID_QUERY_PARAM_NAME}' found in connection URI. This query param is used for replay option."
+            ).into());
+        }
+        let connector =
+            WebSocketConnector::from_validated(uri, tls, self.common.auth.clone(), headers);
 
         let log_namespace = cx.log_namespace(self.log_namespace);
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
 
+        let data_dir = if self
+            .replay
+            .as_ref()
+            .is_some_and(|r| r.persist_interval_secs.is_some())
+        {
+            // add the source name as a subdir, so that multiple sources can
+            // operate within the same given data_dir (e.g. the global one)
+            Some(cx.globals.resolve_and_make_data_subdir(
+                self.replay.as_ref().and_then(|r| r.data_dir.as_ref()),
+                cx.key.id(),
+            )?)
+        } else {
+            None
+        };
+
         let params = WebSocketSourceParams {
             connector,
             decoder,
             log_namespace,
+            data_dir,
         };
 
-        let source = WebSocketSource::new(self.clone(), params);
+        let source = WebSocketSource::new(self.clone(), params)?;
 
         Ok(Box::pin(source.run(cx).map_err(Into::into)))
     }

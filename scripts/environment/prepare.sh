@@ -15,15 +15,16 @@ CARGO_NEXTEST_VERSION="0.9.152"
 CARGO_DENY_VERSION="0.20.2"
 CARGO_MSRV_VERSION="0.18.4"
 CARGO_HACK_VERSION="0.6.43"
+CARGO_FUZZ_VERSION="0.13.2"
 DD_RUST_LICENSE_TOOL_VERSION="1.0.7"
 CARGO_LLVM_COV_VERSION="0.8.4"
 WASM_PACK_VERSION="0.15.0"
-CUE_VERSION="0.17.1"
+CUE_VERSION="0.18.0"
 MOLD_VERSION="2.40.4"
 # Update the publisher version and archive SHA-256 together, independently of developer vdev.
-# Published by https://github.com/vectordotdev/vector/actions/runs/40552518149.
-PACKAGE_REPOSITORY_VDEV_VERSION="0.3.37"
-PACKAGE_REPOSITORY_VDEV_SHA256="43ec4b112782a51af7cefec6a28e0248dc8b8b6b8b51cca4e4d0a3c2e05e8990"
+# Published by https://github.com/vectordotdev/vector/actions/runs/48203573965.
+PACKAGE_REPOSITORY_VDEV_VERSION="0.3.51"
+PACKAGE_REPOSITORY_VDEV_SHA256="64191577f608e330910ea76cca40f3ee0225fe2ae782d84dc04ddf94a0f9c136"
 
 # The no-argument default remains workstation-safe. CI requests system-level
 # dependencies explicitly through .github/actions/setup/action.yml.
@@ -58,6 +59,7 @@ SYSTEM_MODULES=(
 
 SUPPORTED_MODULES=(
   "${DEFAULT_MODULES[@]}"
+  cargo-fuzz
   cue
   mold
   "${SYSTEM_MODULES[@]}"
@@ -505,7 +507,7 @@ maybe_install_npm_tools() {
 
 # Installation orchestration
 
-REQUIRES_RUSTUP=(dd-rust-license-tool cargo-deb cross cargo-nextest cargo-deny cargo-msrv cargo-hack cargo-llvm-cov wasm-pack vdev)
+REQUIRES_RUSTUP=(dd-rust-license-tool cargo-deb cross cargo-nextest cargo-deny cargo-msrv cargo-hack cargo-llvm-cov cargo-fuzz wasm-pack vdev)
 REQUIRES_BINSTALL=(cargo-deb cross cargo-nextest cargo-deny cargo-msrv cargo-hack cargo-llvm-cov wasm-pack vdev)
 require_binstall=false
 cargo_tool_installer=(install)
@@ -569,6 +571,10 @@ install_cargo_tools() {
   maybe_install_cargo_tool cargo-msrv "${CARGO_MSRV_VERSION}"
   maybe_install_cargo_tool cargo-hack "${CARGO_HACK_VERSION}"
   maybe_install_cargo_tool cargo-llvm-cov "${CARGO_LLVM_COV_VERSION}"
+  if contains_module cargo-fuzz; then
+    rustup toolchain install nightly --profile minimal
+    maybe_install_cargo_tool cargo-fuzz "${CARGO_FUZZ_VERSION}"
+  fi
   maybe_install_cargo_tool dd-rust-license-tool "${DD_RUST_LICENSE_TOOL_VERSION}"
   maybe_install_cargo_tool wasm-pack "${WASM_PACK_VERSION}"
   maybe_install_cargo_tool vdev

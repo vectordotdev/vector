@@ -73,7 +73,7 @@ fi
 printf '%s  %s\n' "${download_sha256sum}" "$(echo output.*)" | "${sha256_check[@]}"
 
 case "$(echo output.*)" in
-    *.zip) unzip output.* ;;
+    *.zip) extract_zip output.zip . ;;
     *.tgz) tar -xvzf output.* ;;
     *) >&2 echo "output.* not found"; exit 1 ;;
 esac
