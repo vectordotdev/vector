@@ -361,7 +361,7 @@ releases: "0.56.0": {
 			contributors: ["kaarolch"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: #"""
 				Reduced the memory usage of the `tag_cardinality_limit` transform when running in `exact` mode by allocating less unused memory on initialization.
 				"""#
@@ -424,15 +424,21 @@ releases: "0.56.0": {
 		- Updated user agent data for `parse_user_agent` function
 
 		[PR #1776](https://github.com/vectordotdev/vrl/pull/1776) by [@JakubOnderka](https://github.com/JakubOnderka)
+
 		- Protobuf encoding now coerces compatible scalar types into the target field type: integers and strings are accepted for `bool` fields (using the same parsing as `to_bool`), and integers are accepted for `float`/`double` fields. Previously these inputs failed encoding and required explicit conversion in VRL.
 
 		[PR #1763](https://github.com/vectordotdev/vrl/pull/1763) by [@flaviofcruz](https://github.com/flaviofcruz)
+
 		- Added an optional `allow_lossy_string_coercion` argument to `encode_proto`. VRL's protobuf encoding stringifies `Boolean`, `Integer`, `Float`, and `Timestamp` values when assigned to a protobuf `string` field as a convenience for callers handling loosely typed input. The [protobuf JSON mapping](https://protobuf.dev/programming-guides/json/) only accepts a JSON string for a `string` field, so callers who want strict spec-compliant encoding can now pass `allow_lossy_string_coercion: false`. The default stays `true`, so today's behavior is unchanged.
 
 		[PR #1764](https://github.com/vectordotdev/vrl/pull/1764) by [@pront](https://github.com/pront)
+
+		#### Performance Improvements
+
 		- ~~Improved performance of `parse_regex`/`parse_regex_all` by pre-computing capture group names and indices at compile time. Users may see anywhere from 4% to 13% speedups in some cases.~~
 
 		~~[PR #1773](https://github.com/vectordotdev/vrl/pull/1773) by [@thomasqueirozb](https://github.com/thomasqueirozb)~~
+
 		- Improved performance of `parse_regex_all` by reusing the compiled regex across invocations.
 
 		[PR #1775](https://github.com/vectordotdev/vrl/pull/1775) by [@thomasqueirozb](https://github.com/thomasqueirozb)

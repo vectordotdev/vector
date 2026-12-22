@@ -189,17 +189,9 @@ pub fn normalize_as_agent_event(event: &mut Event) {
         return;
     };
     // Move all non reserved fields into a new object
-    let mut local_root = ObjectMap::default();
-    let keys_to_move = object_map
-        .keys()
-        .filter(|ks| !is_reserved_attribute(ks.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    for key in keys_to_move {
-        if let Some(entry_v) = object_map.remove(key.as_str()) {
-            local_root.insert(key, entry_v);
-        }
-    }
+    let local_root: ObjectMap = object_map
+        .extract_if(|key, _| !is_reserved_attribute(key.as_str()))
+        .collect();
     // .. nest this object at the root under the reserved key named 'message'
     log.insert(event_path!(MESSAGE), local_root);
 }

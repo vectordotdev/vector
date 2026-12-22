@@ -48,7 +48,9 @@ The tag starts the release workflow; do not create the tag or release branch man
 - [ ] Confirm that the release changelog was published to https://vector.dev/releases/
   - Refer to the internal releasing doc to monitor the deployment.
 - [ ] Confirm that [Homebrew](https://github.com/vectordotdev/homebrew-brew) was released ([workflow](https://github.com/vectordotdev/homebrew-brew/actions/workflows/release.yml))
-- [ ] Release Linux packages. Refer to the internal releasing doc.
+- [ ] Confirm that the [Package Repositories workflow](https://github.com/vectordotdev/vector/actions/workflows/package-repositories.yml) finished successfully for this tag.
+  - Have another Vector team member approve the protected publishing and signing jobs.
+  - If the workflow did not start, dispatch it on `master` with the successful Release Suite run ID and release tag.
 
 - [ ] Wait for the Helm chart [Post Release](https://github.com/vectordotdev/helm-charts/actions/workflows/release-post.yml) to complete.
   - See [releasing Helm chart](https://github.com/vectordotdev/helm-charts/blob/develop/RELEASING.md).

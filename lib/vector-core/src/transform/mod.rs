@@ -4,8 +4,12 @@ use futures::{Stream, StreamExt};
 
 use crate::{
     config::OutputId,
-    event::{Event, EventArray, EventContainer, EventMutRef, into_event_stream},
+    event::{
+        Event, EventArray, EventContainer, EventMutRef, array::events_into_arrays,
+        into_event_stream,
+    },
     schema::Definition,
+    source_sender::chunk_size_events,
 };
 
 mod outputs;
@@ -252,7 +256,13 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
     ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
         // This is an awful lot of boxes
         let stream = stream.flat_map(into_event_stream).boxed();
-        Box::new(self.0).transform(stream).map(Into::into).boxed()
+        // Regroup the events that are already ready into arrays, split on event type changes.
+        // `ready_chunks` never waits for more events, so this adds no latency.
+        Box::new(self.0)
+            .transform(stream)
+            .ready_chunks(chunk_size_events())
+            .flat_map(|events| futures::stream::iter(events_into_arrays(events, None)))
+            .boxed()
     }
 }
 
@@ -260,6 +270,8 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
 mod test {
     use super::*;
     use crate::event::{LogEvent, Metric, MetricKind, MetricValue};
+    use futures::{SinkExt, channel::mpsc};
+    use tokio_test::{assert_pending, assert_ready, task::spawn};
 
     use std::{
         cell::Cell,
@@ -457,5 +469,92 @@ mod test {
         buf.push(LogEvent::default().into());
         assert_eq!(buf.len(), 4);
         assert_eq!(buf.0.len(), 3);
+    }
+
+    struct PassthroughTask;
+
+    impl TaskTransform<Event> for PassthroughTask {
+        fn transform(
+            self: Box<Self>,
+            task: Pin<Box<dyn Stream<Item = Event> + Send>>,
+        ) -> Pin<Box<dyn Stream<Item = Event> + Send>> {
+            task
+        }
+    }
+
+    fn log(message: &str) -> Event {
+        LogEvent::from(message).into()
+    }
+
+    fn metric(name: &str) -> Event {
+        Metric::new(
+            name,
+            MetricKind::Absolute,
+            MetricValue::Counter { value: 1.0 },
+        )
+        .into()
+    }
+
+    fn event_task_output(input: Vec<EventArray>) -> Vec<EventArray> {
+        let Transform::Task(task) = Transform::event_task(PassthroughTask) else {
+            unreachable!()
+        };
+        let mut output = spawn(task.transform(futures::stream::iter(input).boxed()));
+        let mut arrays = Vec::new();
+        while let Some(array) = assert_ready!(output.poll_next()) {
+            arrays.push(array);
+        }
+        arrays
+    }
+
+    #[test]
+    fn event_task_batches_ready_output() {
+        let events: Vec<_> = (0..3).map(|i| log(&i.to_string())).collect();
+        let input = events.iter().cloned().map(EventArray::from).collect();
+        let arrays = event_task_output(input);
+        assert_eq!(arrays.len(), 1);
+        assert_eq!(arrays[0].clone().into_events().collect::<Vec<_>>(), events);
+    }
+
+    #[test]
+    fn event_task_splits_output_on_type_change() {
+        let events = vec![log("a"), log("b"), metric("c"), log("d")];
+        let input = OutputBuffer::from(events.clone()).0;
+        let arrays = event_task_output(input);
+        let lens: Vec<_> = arrays.iter().map(EventContainer::len).collect();
+        assert_eq!(lens, [2, 1, 1]);
+        let output: Vec<_> = arrays
+            .into_iter()
+            .flat_map(EventArray::into_events)
+            .collect();
+        assert_eq!(output, events);
+    }
+
+    #[test]
+    fn event_task_caps_output_array_size() {
+        let events: Vec<_> = (0..=2 * chunk_size_events())
+            .map(|i| log(&i.to_string()))
+            .collect();
+        let input = OutputBuffer::from(events).0;
+        let lens: Vec<_> = event_task_output(input)
+            .iter()
+            .map(EventContainer::len)
+            .collect();
+        assert_eq!(lens, [chunk_size_events(), chunk_size_events(), 1]);
+    }
+
+    #[tokio::test]
+    async fn event_task_does_not_wait_for_more_output() {
+        let (mut tx, rx) = mpsc::channel::<EventArray>(4);
+        let Transform::Task(task) = Transform::event_task(PassthroughTask) else {
+            unreachable!()
+        };
+        let mut output = spawn(task.transform(rx.boxed()));
+        assert_pending!(output.poll_next());
+
+        tx.send(log("a").into()).await.unwrap();
+        let array = assert_ready!(output.poll_next()).expect("stream ended");
+        assert_eq!(array.len(), 1);
+        assert_pending!(output.poll_next());
     }
 }

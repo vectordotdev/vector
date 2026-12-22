@@ -356,7 +356,7 @@ fn bump_type(last: &Version, new: &Version) -> Option<&'static str> {
 
 #[derive(Debug)]
 struct ChangelogEntry {
-    /// Mapped CUE type ("chore" | "fix" | "feat" | "enhancement").
+    /// CUE type mapped from the shared fragment registry.
     cue_type: String,
     breaking: bool,
     description: String,
@@ -1122,13 +1122,18 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("sec.security.md"), "Patched a CVE.\n").unwrap();
+        fs::write(
+            dir.join("perf.perf.md"),
+            "Reduced CPU usage in the websocket source.\n\nauthors: alice\n",
+        )
+        .unwrap();
 
         let entries = read_changelog_fragments(dir, dir, PullRequestMetadata::Optional).unwrap();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
 
         // Sorted by filename
         let by_type: Vec<_> = entries.iter().map(|e| e.cue_type.as_str()).collect();
-        assert_eq!(by_type, vec!["feat", "chore", "security"]);
+        assert_eq!(by_type, vec!["feat", "chore", "perf", "security"]);
 
         let feat = &entries[0];
         assert_eq!(
@@ -1151,6 +1156,19 @@ mod tests {
         assert_eq!(breaking.description, "Removed legacy thing.");
         assert_eq!(breaking.contributors, vec!["dave".to_string()]);
         assert!(!entries[0].breaking);
+
+        let perf = &entries[2];
+        assert!(!perf.breaking);
+        assert!(perf.breaking_details.is_none());
+        assert_eq!(perf.contributors, vec!["alice".to_string()]);
+        assert_eq!(
+            perf.description,
+            "Reduced CPU usage in the websocket source."
+        );
+
+        let out = render_release_cue(&Version::new(0, 99, 0), &entries, "", None);
+        assert!(out.contains("\t\t\ttype: \"perf\"\n"));
+        assert!(out.contains("\t\t\t\tReduced CPU usage in the websocket source.\n"));
     }
 
     #[test]

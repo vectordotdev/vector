@@ -23,7 +23,7 @@ components: transforms: exclusive_route: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.exclusive_route.configuration

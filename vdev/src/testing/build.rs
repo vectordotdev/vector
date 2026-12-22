@@ -42,8 +42,6 @@ pub fn prepare_build_command(
         dockerfile.to_str().unwrap(),
         "--label",
         "vector-test-runner=true",
-        "--build-arg",
-        &format!("RUST_VERSION={}", RustToolchainConfig::rust_version()),
     ]);
 
     command.envs(extract_present(config_environment_variables));

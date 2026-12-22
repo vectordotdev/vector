@@ -62,6 +62,36 @@ impl InternalEvent for TcpSourceConnectionClosed {
     }
 }
 
+#[cfg(feature = "sources-utils-net-tcp")]
+#[derive(Debug, NamedInternalEvent)]
+pub struct TcpSourceFramingError<E> {
+    pub error: E,
+    pub peer_addr: SocketAddr,
+}
+
+#[cfg(feature = "sources-utils-net-tcp")]
+impl<E: std::fmt::Display> InternalEvent for TcpSourceFramingError<E> {
+    fn emit(self) {
+        error!(
+            // Preserve the tracing target used by the previous codec event.
+            target: "codecs::internal_events",
+            message = "Failed framing bytes.",
+            error = %self.error,
+            peer_addr = %self.peer_addr,
+            error_code = "decoder_frame",
+            error_type = error_type::PARSER_FAILED,
+            stage = error_stage::PROCESSING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "decoder_frame",
+            "error_type" => error_type::PARSER_FAILED,
+            "stage" => error_stage::PROCESSING,
+        )
+        .increment(1);
+    }
+}
+
 #[cfg(all(unix, feature = "sources-dnstap"))]
 #[derive(Debug, NamedInternalEvent)]
 pub struct TcpSocketError<'a, E> {

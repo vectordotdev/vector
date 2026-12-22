@@ -13,7 +13,7 @@ components: _kafka: {
 					direction: "incoming"
 					port:      9093
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 		}
@@ -28,7 +28,7 @@ components: _kafka: {
 					}
 					direction: "outgoing"
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 		}
@@ -36,7 +36,7 @@ components: _kafka: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: {
@@ -65,9 +65,9 @@ components: _kafka: {
 			description: "Default timeout for network requests.\n"
 			required:    false
 			type: uint: {
-				default: 60000
+				default:  60000
 				examples: [30000, 60000]
-				unit: "milliseconds"
+				unit:     "milliseconds"
 			}
 		}
 	}
@@ -75,7 +75,7 @@ components: _kafka: {
 	how_it_works: {
 		librdkafka: {
 			title: "librdkafka"
-			body:  """
+			body: """
 				The `kafka` source and sink use [`librdkafka`](\(urls.librdkafka)) under the hood. This
 				is a battle-tested, high performance, and reliable library that facilitates
 				communication with Kafka. As Vector produces static MUSL builds,
@@ -84,7 +84,7 @@ components: _kafka: {
 		}
 		azure_event_hubs: {
 			title: "Azure Event Hubs"
-			body:  """
+			body: """
 				It is possible to use the `kafka` source and sink with [Azure Event Hubs](\(urls.azure_event_hubs))
 				for all tiers other than the [Basic tier](\(urls.azure_event_hubs_tiers)). More details
 				can be found [here](\(urls.azure_event_hubs_kafka)). To configure the source and

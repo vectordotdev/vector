@@ -10,7 +10,7 @@ generated: components: sinks: influxdb_logs: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	batch: {
 		description: "Event batching behavior."
@@ -19,19 +19,19 @@ generated: components: sinks: influxdb_logs: configuration: {
 	}
 	bucket: {
 		description:   "The name of the bucket to write into."
-		relevant_when: "version = \"2\""
+		relevant_when: #"version = "2""#
 		required:      true
 		type: string: examples: ["vector-bucket", "4d2225e4d3d49f75"]
 	}
 	consistency: {
 		description:   "The consistency level to use for writes."
-		relevant_when: "version = \"1\""
+		relevant_when: #"version = "1""#
 		required:      false
 		type: string: examples: ["any", "one", "quorum", "all"]
 	}
 	database: {
 		description:   "The name of the database to write into."
-		relevant_when: "version = \"1\""
+		relevant_when: #"version = "1""#
 		required:      true
 		type: string: examples: ["vector-database", "iot-store"]
 	}
@@ -76,13 +76,13 @@ generated: components: sinks: influxdb_logs: configuration: {
 	}
 	org: {
 		description:   "The name of the organization to write into."
-		relevant_when: "version = \"2\""
+		relevant_when: #"version = "2""#
 		required:      true
 		type: string: examples: ["my-org", "33f2cff0a28e5b63"]
 	}
 	password: {
 		description:   "The password to authenticate with."
-		relevant_when: "version = \"1\""
+		relevant_when: #"version = "1""#
 		required:      false
 		type: string: examples: ["${INFLUXDB_PASSWORD}", "influxdb4ever"]
 	}
@@ -99,7 +99,7 @@ generated: components: sinks: influxdb_logs: configuration: {
 	}
 	retention_policy_name: {
 		description:   "The target retention policy for writes."
-		relevant_when: "version = \"1\""
+		relevant_when: #"version = "1""#
 		required:      false
 		type: string: examples: ["autogen", "one_day_only"]
 	}
@@ -138,13 +138,13 @@ generated: components: sinks: influxdb_logs: configuration: {
 
 			[token_docs]: https://v2.docs.influxdata.com/v2.0/security/tokens/
 			"""
-		relevant_when: "version = \"2\""
+		relevant_when: #"version = "2""#
 		required:      true
 		type: string: examples: ["${INFLUXDB_TOKEN}", "ef8d5de700e7989468166c40fc8a0ccd"]
 	}
 	username: {
 		description:   "The username to authenticate with."
-		relevant_when: "version = \"1\""
+		relevant_when: #"version = "1""#
 		required:      false
 		type: string: examples: ["todd", "vector-source"]
 	}

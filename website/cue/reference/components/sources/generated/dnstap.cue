@@ -8,13 +8,13 @@ generated: components: sources: dnstap: configuration: {
 
 			If a socket address is used, it _must_ include a port.
 			"""
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      true
 		type: string: examples: ["0.0.0.0:9000", "systemd", "systemd#3"]
 	}
 	connection_limit: {
 		description:   "The maximum number of TCP connections that are allowed at any given time."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: unit: "connections"
 	}
@@ -33,7 +33,7 @@ generated: components: sources: dnstap: configuration: {
 	}
 	keepalive: {
 		description:   "TCP keepalive settings for socket-based components."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tcp::TcpKeepaliveConfig>"]
 	}
@@ -48,7 +48,7 @@ generated: components: sources: dnstap: configuration: {
 
 			This is helpful for load balancing long-lived connections.
 			"""
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: unit: "seconds"
 	}
@@ -84,9 +84,14 @@ generated: components: sources: dnstap: configuration: {
 	}
 	permit_origin: {
 		description:   "List of allowed origin IP networks. IP addresses must be in CIDR notation."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
-		type: array: items: type: string: examples: ["192.168.0.0/16", "127.0.0.1/32", "::1/128", "9876:9ca3:99ab::23/128"]
+		type: array: items: type: string: examples: [
+			"192.168.0.0/16",
+			"127.0.0.1/32",
+			"::1/128",
+			"9876:9ca3:99ab::23/128",
+		]
 	}
 	port_key: {
 		description: """
@@ -98,7 +103,7 @@ generated: components: sources: dnstap: configuration: {
 
 			Set to `""` to suppress this key.
 			"""
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: string: default: "port"
 	}
@@ -114,13 +119,13 @@ generated: components: sources: dnstap: configuration: {
 	}
 	receive_buffer_bytes: {
 		description:   "The size of the receive buffer used for each connection."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: unit: "bytes"
 	}
 	shutdown_timeout_secs: {
 		description:   "The timeout before a connection is forcefully closed during shutdown."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type: uint: {
 			default: 30
@@ -134,7 +139,7 @@ generated: components: sources: dnstap: configuration: {
 			Note: The file mode value can be specified in any numeric format supported by your configuration
 			language, but it is most intuitive to use an octal number.
 			"""
-		relevant_when: "mode = \"unix\""
+		relevant_when: #"mode = "unix""#
 		required:      false
 		type: uint: {}
 	}
@@ -145,7 +150,7 @@ generated: components: sources: dnstap: configuration: {
 			The DNS server must be configured to send its DNSTAP data to this socket file. The socket file is created
 			if it doesn't already exist when the source first starts.
 			"""
-		relevant_when: "mode = \"unix\""
+		relevant_when: #"mode = "unix""#
 		required:      true
 		type: string: {}
 	}
@@ -155,7 +160,7 @@ generated: components: sources: dnstap: configuration: {
 
 			This should not typically needed to be changed.
 			"""
-		relevant_when: "mode = \"unix\""
+		relevant_when: #"mode = "unix""#
 		required:      false
 		type: uint: unit: "bytes"
 	}
@@ -165,13 +170,13 @@ generated: components: sources: dnstap: configuration: {
 
 			This should not typically needed to be changed.
 			"""
-		relevant_when: "mode = \"unix\""
+		relevant_when: #"mode = "unix""#
 		required:      false
 		type: uint: unit: "bytes"
 	}
 	tls: {
 		description:   "`TlsEnableableConfig` for `sources`, adding metadata from the client certificate."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsSourceConfig>"]
 	}

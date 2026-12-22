@@ -26,8 +26,8 @@ generated: components: sources: prometheus_scrape: configuration: {
 
 			Exactly one of `endpoints` or `targets` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoints", "targets"]
+		required:              false
+		required_one_of:       ["endpoints", "targets"]
 		required_one_of_group: "targets"
 		type: array: {
 			default: []
@@ -42,9 +42,7 @@ generated: components: sources: prometheus_scrape: configuration: {
 			"""
 		required: false
 		type: object: {
-			examples: [{
-				"X-My-Header": ["value1", "value2"]
-			}]
+			examples: [{"X-My-Header": ["value1", "value2"]}]
 			options: "*": {
 				description: "An HTTP request header and its value(s)."
 				required:    true
@@ -83,9 +81,7 @@ generated: components: sources: prometheus_scrape: configuration: {
 			"""
 		required: false
 		type: object: {
-			examples: [{
-				"match[]": ["{job=\"somejob\"}", "{__name__=~\"job:.*\"}"]
-			}]
+			examples: [{"match[]": [#"{job="somejob"}"#, #"{__name__=~"job:.*"}"#]}]
 			options: "*": {
 				description: "Configuration of the query parameter value for HTTP requests."
 				required:    true
@@ -122,15 +118,13 @@ generated: components: sources: prometheus_scrape: configuration: {
 
 			Exactly one of `endpoints` or `targets` must be set.
 			"""
-		required: false
-		required_one_of: ["endpoints", "targets"]
+		required:              false
+		required_one_of:       ["endpoints", "targets"]
 		required_one_of_group: "targets"
 		type: array: {
 			default: []
 			items: type: object: {
-				examples: [{
-					static: urls: ["http://localhost:9090/metrics"]
-				}]
+				examples: [{static: urls: ["http://localhost:9090/metrics"]}]
 				options: {
 					kubernetes: {
 						description: "Kubernetes Pod auto-discovery via `prometheus.io/*` annotations."
@@ -138,31 +132,31 @@ generated: components: sources: prometheus_scrape: configuration: {
 						type: object: options: {
 							annotation_prefix: {
 								description: """
-																			Annotation prefix to read scrape configuration from.
+									Annotation prefix to read scrape configuration from.
 
-																			Defaults to `prometheus.io`, matching the de-facto Prometheus convention.
-																			The source reads `<prefix>/scrape`, `<prefix>/port`, `<prefix>/path`,
-																			`<prefix>/scheme`, and `<prefix>/param_<name>` from Pod annotations.
+									Defaults to `prometheus.io`, matching the de-facto Prometheus convention.
+									The source reads `<prefix>/scrape`, `<prefix>/port`, `<prefix>/path`,
+									`<prefix>/scheme`, and `<prefix>/param_<name>` from Pod annotations.
 
-																			Must be a DNS subdomain, as Kubernetes requires for annotation prefixes. Uppercase letters
-																			are allowed, as in Kubernetes annotation keys.
-																			"""
+									Must be a DNS subdomain, as Kubernetes requires for annotation prefixes. Uppercase letters
+									are allowed, as in Kubernetes annotation keys.
+									"""
 								required: false
 								type: string: {
-									default: "prometheus.io"
+									default:  "prometheus.io"
 									examples: ["prometheus.io"]
 								}
 							}
 							default_path: {
 								description: """
-																			Default scrape path when `<prefix>/path` is not set on a Pod.
+									Default scrape path when `<prefix>/path` is not set on a Pod.
 
-																			A leading `/` is added if missing. This path and the `<prefix>/path` annotation can't
-																			contain `?` or `#`; set query parameters with `<prefix>/param_<name>` annotations instead.
-																			"""
+									A leading `/` is added if missing. This path and the `<prefix>/path` annotation can't
+									contain `?` or `#`; set query parameters with `<prefix>/param_<name>` annotations instead.
+									"""
 								required: false
 								type: string: {
-									default: "/metrics"
+									default:  "/metrics"
 									examples: ["/metrics"]
 								}
 							}
@@ -179,23 +173,23 @@ generated: components: sources: prometheus_scrape: configuration: {
 							}
 							extra_field_selector: {
 								description: """
-																			Kubernetes field selector that further limits which Pods are discovered.
+									Kubernetes field selector that further limits which Pods are discovered.
 
-																			When `use_self_node_only` is enabled, it is combined with `spec.nodeName=<node>`.
-																			"""
+									When `use_self_node_only` is enabled, it is combined with `spec.nodeName=<node>`.
+									"""
 								required: false
 								type: string: {
-									default: ""
+									default:  ""
 									examples: ["metadata.namespace=monitoring"]
 								}
 							}
 							kube_config_file: {
 								description: """
-																			Path to a kubeconfig file.
+									Path to a kubeconfig file.
 
-																			When unset, the source falls back to the local kubeconfig followed by
-																			in-cluster service-account credentials.
-																			"""
+									When unset, the source falls back to the local kubeconfig followed by
+									in-cluster service-account credentials.
+									"""
 								required: false
 								type: string: {}
 							}
@@ -203,17 +197,17 @@ generated: components: sources: prometheus_scrape: configuration: {
 								description: "Kubernetes label selector that limits which Pods are discovered."
 								required:    false
 								type: string: {
-									default: ""
+									default:  ""
 									examples: ["tier=frontend"]
 								}
 							}
 							namespaces: {
 								description: """
-																			Restrict discovery to specific namespaces.
+									Restrict discovery to specific namespaces.
 
-																			When non-empty, only Pods in the listed namespaces are watched. When
-																			empty, all namespaces are watched (requires cluster-wide RBAC).
-																			"""
+									When non-empty, only Pods in the listed namespaces are watched. When
+									empty, all namespaces are watched (requires cluster-wide RBAC).
+									"""
 								required: false
 								type: array: {
 									default: []
@@ -222,10 +216,10 @@ generated: components: sources: prometheus_scrape: configuration: {
 							}
 							pod_annotation_tags: {
 								description: """
-																			Allowlist of Pod annotations to add as metric tags.
+									Allowlist of Pod annotations to add as metric tags.
 
-																			Tag names are derived the same way as for `pod_label_tags`.
-																			"""
+									Tag names are derived the same way as for `pod_label_tags`.
+									"""
 								required: false
 								type: array: {
 									default: []
@@ -234,13 +228,13 @@ generated: components: sources: prometheus_scrape: configuration: {
 							}
 							pod_label_tags: {
 								description: """
-																			Allowlist of Pod labels to add as metric tags.
+									Allowlist of Pod labels to add as metric tags.
 
-																			Each entry is a label key. The tag name is the key with every character other than
-																			letters, digits, and `_` replaced by `_`, and a leading `_` added if it starts with a
-																			digit, so `app.kubernetes.io/name` becomes `app_kubernetes_io_name`. Default is empty to
-																			avoid cardinality blow-ups.
-																			"""
+									Each entry is a label key. The tag name is the key with every character other than
+									letters, digits, and `_` replaced by `_`, and a leading `_` added if it starts with a
+									digit, so `app.kubernetes.io/name` becomes `app_kubernetes_io_name`. Default is empty to
+									avoid cardinality blow-ups.
+									"""
 								required: false
 								type: array: {
 									default: []
@@ -249,10 +243,10 @@ generated: components: sources: prometheus_scrape: configuration: {
 							}
 							role: {
 								description: """
-																			Discovery role.
+									Discovery role.
 
-																			Only `pod` is currently supported.
-																			"""
+									Only `pod` is currently supported.
+									"""
 								required: false
 								type: string: {
 									default: "pod"
@@ -261,23 +255,23 @@ generated: components: sources: prometheus_scrape: configuration: {
 							}
 							self_node_name: {
 								description: """
-																			Override for the node name used by `use_self_node_only`.
+									Override for the node name used by `use_self_node_only`.
 
-																			If unset and `use_self_node_only` is `true`, the `VECTOR_SELF_NODE_NAME`
-																			environment variable is read instead.
-																			"""
+									If unset and `use_self_node_only` is `true`, the `VECTOR_SELF_NODE_NAME`
+									environment variable is read instead.
+									"""
 								required: false
 								type: string: examples: ["node-01"]
 							}
 							use_self_node_only: {
 								description: """
-																			Restrict discovery to Pods on the current node.
+									Restrict discovery to Pods on the current node.
 
-																			When enabled, the source filters Pods by `spec.nodeName=<node>` where
-																			`<node>` is read from the `VECTOR_SELF_NODE_NAME` environment variable
-																			(or the `self_node_name` option). Use this when deploying Vector as a
-																			`DaemonSet`.
-																			"""
+									When enabled, the source filters Pods by `spec.nodeName=<node>` where
+									`<node>` is read from the `VECTOR_SELF_NODE_NAME` environment variable
+									(or the `self_node_name` option). Use this when deploying Vector as a
+									`DaemonSet`.
+									"""
 								required: false
 								type: bool: default: false
 							}

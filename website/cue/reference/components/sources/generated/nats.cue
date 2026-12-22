@@ -59,9 +59,9 @@ generated: components: sources: nats: configuration: {
 					}
 					max_bytes: {
 						description: """
-																The maximum total byte size for a batch. The pull request will be
-																fulfilled when either `size` or `max_bytes` is reached.
-																"""
+							The maximum total byte size for a batch. The pull request will be
+							fulfilled when either `size` or `max_bytes` is reached.
+							"""
 						required: false
 						type: uint: default: 0
 					}
@@ -125,6 +125,10 @@ generated: components: sources: nats: configuration: {
 			If the port is not specified it defaults to 4222.
 			"""
 		required: true
-		type: string: examples: ["nats://demo.nats.io", "nats://127.0.0.1:4242", "nats://localhost:4222,nats://localhost:5222,nats://localhost:6222"]
+		type: string: examples: [
+			"nats://demo.nats.io",
+			"nats://127.0.0.1:4242",
+			"nats://localhost:4222,nats://localhost:5222,nats://localhost:6222",
+		]
 	}
 }

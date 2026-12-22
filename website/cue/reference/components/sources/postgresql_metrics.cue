@@ -1,7 +1,7 @@
 package metadata
 
 components: sources: postgresql_metrics: {
-	title:       "PostgreSQL Metrics"
+	title: "PostgreSQL Metrics"
 	description: """
 		[PostgreSQL](\(urls.postgresql)) is a powerful, open source object-relational database system with over 30 years
 		of active development that has earned it a strong reputation for reliability, feature robustness, and
@@ -9,11 +9,11 @@ components: sources: postgresql_metrics: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -32,7 +32,7 @@ components: sources: postgresql_metrics: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp", "unix"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -77,19 +77,19 @@ components: sources: postgresql_metrics: {
 			endpoint: {
 				description: "PostgreSQL endpoint."
 				required:    true
-				examples: ["postgresql:///postgres?host=localhost&port=5432"]
+				examples:    ["postgresql:///postgres?host=localhost&port=5432"]
 			}
 			host: {
 				description: "The hostname of the PostgreSQL server."
 				required:    true
-				examples: [_values.local_host]
+				examples:    [_values.local_host]
 			}
 		}
 		_postgresql_metrics_tags_with_db: _postgresql_metrics_tags & {
 			type: {
 				description: "Database name."
 				required:    true
-				examples: ["postgres"]
+				examples:    ["postgres"]
 			}
 		}
 

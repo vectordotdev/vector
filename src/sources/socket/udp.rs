@@ -3,7 +3,7 @@ use vector_lib::internal_event::{emit, register};
 
 use bytes::BytesMut;
 use chrono::Utc;
-use futures::StreamExt;
+use futures::{StreamExt, stream::poll_fn};
 use listenfd::ListenFd;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
@@ -35,6 +35,7 @@ use crate::{
         socket::SocketConfig,
         util::net::{SocketListenAddr, try_bind_udp_socket},
     },
+    trace::UDP_DATAGRAM_PEER_ADDR,
 };
 
 /// UDP configuration for the `socket` source.
@@ -270,8 +271,12 @@ pub(super) fn udp(
                     bytes_received.emit(ByteSize(byte_size));
                     let payload = buf.split_to(byte_size);
                     let truncated = byte_size == max_length + 1;
-                    let mut stream =
-                        DecoderFramedRead::new(payload.as_ref(), decoder.clone()).peekable();
+                    let mut frames = DecoderFramedRead::new(payload.as_ref(), decoder.clone());
+                    // Codec logs are emitted during polling, including when peeking ahead.
+                    let mut stream = poll_fn(|cx| {
+                        UDP_DATAGRAM_PEER_ADDR.sync_scope(address, || frames.poll_next_unpin(cx))
+                    })
+                    .peekable();
 
                     while let Some(result) = stream.next().await {
                         let last = Pin::new(&mut stream).peek().await.is_none();
@@ -282,7 +287,8 @@ pub(super) fn udp(
                                     _ = events.pop();
                                     warn!(
                                         message = "Discarding frame larger than max_length.",
-                                        max_length = max_length
+                                        max_length = max_length,
+                                        peer_addr = %address,
                                     );
                                 }
 

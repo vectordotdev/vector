@@ -354,6 +354,23 @@ mod tests {
     }
 
     #[test]
+    fn validates_perf_fragment_without_breaking_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let filename = "websocket_batching.perf.md";
+        let path = tmp.path().join(filename);
+        let fragment_type = validate_filename(filename).unwrap();
+        std::fs::write(
+            &path,
+            "Reduced CPU usage in the websocket source.\n\nauthors: alice\n",
+        )
+        .unwrap();
+        validate_contents(&path, filename, fragment_type).unwrap();
+
+        std::fs::write(&path, "Reduced CPU usage in the websocket source.\n").unwrap();
+        assert!(validate_contents(&path, filename, fragment_type).is_err());
+    }
+
+    #[test]
     fn valid_breaking_fragments() {
         for (title, migration) in [
             (
@@ -383,6 +400,7 @@ mod tests {
             "Not Valid!",
             "vrl-changelog",
             "vector-changelog",
+            "performance-improvements",
             "bug-fixes",
             "upgrade-guide-bug-fixes",
         ] {
