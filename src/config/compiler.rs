@@ -227,17 +227,20 @@ impl InputMatcher {
     }
 }
 
+/// Returns true if `glob::Pattern::new` would accept `input` and match only `input` itself.
+/// On Windows `glob` treats `/` and `\` as equivalent, so inputs containing either are not literal.
+fn is_literal_input(input: &str) -> bool {
+    let needs_glob =
+        input.contains(['*', '?', '[', ']']) || (cfg!(windows) && input.contains(['/', '\\']));
+    !needs_glob
+}
+
 // https://github.com/vectordotdev/vector/issues/23659
 #[allow(clippy::similar_names, reason = "Naming cleanup deferred")]
 fn expand_globs_inner(inputs: &mut Inputs<String>, id: &str, candidates: &IndexSet<String>) {
     let raw_inputs = std::mem::take(inputs);
     for raw_input in raw_inputs {
-        // Fast path: without glob metacharacters (`*`, `?`, `[`, `]`), `glob::Pattern::new`
-        // always succeeds and matches only `raw_input` itself (case-sensitive), except on
-        // Windows where `glob` treats `/` and `\` as equivalent path separators.
-        let needs_glob = raw_input.contains(['*', '?', '[', ']'])
-            || (cfg!(windows) && raw_input.contains(['/', '\\']));
-        if !needs_glob {
+        if is_literal_input(&raw_input) {
             inputs.extend(Some(raw_input));
             continue;
         }
@@ -420,6 +423,16 @@ mod test {
                 "bar",
             ]
         );
+    }
+
+    #[test]
+    fn invalid_globs_are_not_literal() {
+        // These must reach `glob::Pattern::new` so that the warning is still logged.
+        for input in ["[invalid", "[abc", "a***b"] {
+            assert!(glob::Pattern::new(input).is_err());
+            assert!(!is_literal_input(input));
+        }
+        assert!(is_literal_input("foo.bar"));
     }
 
     #[cfg(windows)]
