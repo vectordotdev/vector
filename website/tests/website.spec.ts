@@ -82,11 +82,18 @@ for (const viewport of [
   { width: 390, height: 844 },
   { width: 1440, height: 900 }
 ]) {
-  test(`homepage graphics reserve their height at ${viewport.width}px`, async ({ page }) => {
+  test(`homepage graphics reserve their height and center the diagram at ${viewport.width}px`, async ({ page }) => {
     await page.setViewportSize(viewport);
     const graphics = page.locator("#diagram, #globe");
     const heights = () =>
       graphics.evaluateAll((elements) => elements.map((element) => element.getBoundingClientRect().height));
+
+    const diagramOffset = () =>
+      page.locator("#diagram").evaluate((element) => {
+        const diagram = element.getBoundingClientRect();
+        const section = element.parentElement!.getBoundingClientRect();
+        return Math.abs(diagram.left + diagram.width / 2 - (section.left + section.width / 2));
+      });
 
     let initialHeights: number[] = [];
     await withScriptDelayed(page, "/", "**/js/home.*.js", async () => {
@@ -94,11 +101,28 @@ for (const viewport of [
       await expect.poll(heights).toEqual([expect.any(Number), 750]);
       initialHeights = await heights();
       expect(initialHeights[0]).toBeGreaterThan(0);
+      expect(await diagramOffset()).toBeLessThan(1);
     });
     await expect(graphics.locator("svg")).toHaveCount(2);
     expect(await heights()).toEqual(initialHeights);
+    expect(await diagramOffset()).toBeLessThan(1);
   });
 }
+
+test("homepage graphics collapse if their script fails", async ({ page }) => {
+  const diagram = page.locator("#diagram");
+  const globe = page.locator("#globe");
+
+  await withScriptDelayed(page, "/", "**/js/home.*.js", async () => {
+    await expect(diagram).toBeVisible();
+    await expect.poll(() => globe.evaluate((element) => element.getBoundingClientRect().height)).toBe(750);
+
+    // Exercise the script's error handler without sending a failing request through the shared fixture.
+    await page.locator('script[src*="/js/home."]').dispatchEvent("error");
+    await expect(diagram).toHaveCSS("display", "none");
+    await expect(globe).toHaveCSS("display", "none");
+  });
+});
 
 test("component docs show only the default configuration before Alpine loads", async ({ page }) => {
   const content = page.getByRole("main", { name: "Main documentation content" });
