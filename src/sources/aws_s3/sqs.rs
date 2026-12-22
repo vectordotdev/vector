@@ -106,6 +106,11 @@ pub(super) struct Config {
     #[configurable(validation(format = "uri"))]
     pub(super) queue_url: String,
 
+    /// Custom endpoint for SQS API requests. Defaults to the top-level `endpoint` if set.
+    #[configurable(metadata(docs::examples = "http://localhost:9324"))]
+    #[configurable(validation(format = "uri"))]
+    pub(super) endpoint: Option<String>,
+
     /// How long to wait while polling the queue for new messages, in seconds.
     ///
     /// Generally, this should not be changed unless instructed to do so, as if messages are available,
@@ -184,6 +189,12 @@ pub(super) struct Config {
 
     /// Configuration for deferring events to another queue based on their age.
     pub(super) deferred: Option<DeferredConfig>,
+}
+
+impl Config {
+    pub(super) fn endpoint_or(&self, fallback: Option<String>) -> Option<String> {
+        self.endpoint.clone().or(fallback)
+    }
 }
 
 pub(super) struct S3Options {
@@ -1375,6 +1386,20 @@ fn test_s3_sns_testevent() {
 }
 
 #[test]
+fn sqs_endpoint_override() {
+    let config: Config = serde_yaml::from_str(indoc::indoc! {r#"
+        queue_url: "http://localhost:9324/queue/test"
+        endpoint: "http://localhost:9324"
+    "#})
+    .unwrap();
+    let shared = Some("http://localhost:9000".to_owned());
+    assert_eq!(
+        config.endpoint_or(shared).as_deref(),
+        Some("http://localhost:9324")
+    );
+}
+
+#[test]
 fn parse_sqs_config() {
     let config: Config = serde_yaml::from_str(
         r#"queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
@@ -1386,6 +1411,9 @@ fn parse_sqs_config() {
         "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
     );
     assert!(config.deferred.is_none());
+    assert_eq!(config.endpoint_or(None), None);
+    let shared = Some("http://localhost:9000".to_owned());
+    assert_eq!(config.endpoint_or(shared.clone()), shared);
 
     let config: Config = serde_yaml::from_str(indoc::indoc! {r#"
         queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
