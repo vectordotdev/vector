@@ -47,7 +47,7 @@ test("the homepage is visible in the system theme before Alpine loads", async ({
   });
 });
 
-test("Quickstart tabs work before Alpine loads", async ({ page }) => {
+test("Quickstart choices precede their panels and work before Alpine loads", async ({ page }) => {
   const tabs = page.locator(".tabs").first();
   const script = tabs.locator(".tabs-panel").filter({ hasText: "sh.vector.dev" });
   const docker = tabs.locator(".tabs-panel").filter({ hasText: "docker pull" });
@@ -56,6 +56,19 @@ test("Quickstart tabs work before Alpine loads", async ({ page }) => {
     await expect(script).toBeVisible();
     await expect(docker).toBeAttached();
     await expect(docker).toBeHidden();
+    // The visible panel follows all choices in the document and accessibility trees.
+    const choices = tabs.getByRole("radio");
+    await expect(choices).toHaveCount(2);
+    const panelId = await script.getAttribute("id");
+    expect(
+      await choices.evaluateAll((radios, id) => {
+        const panel = document.getElementById(id!);
+        return (
+          !!panel && radios.every((radio) => radio.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING)
+        );
+      }, panelId)
+    ).toBe(true);
+
     const defaultTab = tabs.getByRole("radio", { name: "Script", exact: true });
     await defaultTab.focus();
     await defaultTab.press("ArrowRight");
