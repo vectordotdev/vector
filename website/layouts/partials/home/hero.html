@@ -24,7 +24,7 @@
     <div class="my-6 md:my-8 lg:my-10">
       {{ range $modes }}
       {{ $src := printf "/img/logos/vector-logo-%s.svg" (. | lower) }}
-      <div x-show="$store.global.is{{ . }}()">
+      <div class="{{ if eq . "Dark" }}hidden dark:block{{ else }}dark:hidden{{ end }}">
         {{ partial "svg.html" (dict "src" $src "class" "mx-auto w-3/4 md:w-7/12") }}
       </div>
       {{ end }}
