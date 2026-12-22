@@ -16,9 +16,11 @@ use vector_lib::{
     metric_tags,
 };
 
-use super::{CGroupsConfig, HostMetrics, MetricsBuffer, filter_result_sync};
+use super::super::{CGroupsConfig, HostMetrics, MetricsBuffer, filter_result_sync};
 use crate::event::MetricTags;
 
+// Preserve existing log filters for the cgroups collector.
+const LOG_TARGET: &str = "vector::sources::host_metrics::cgroups";
 const MICROSECONDS: f64 = 1.0 / 1_000_000.0;
 
 #[derive(Debug, Snafu)]
@@ -43,7 +45,10 @@ enum CGroupsError {
 type CGroupsResult<T> = Result<T, CGroupsError>;
 
 impl HostMetrics {
-    pub(super) async fn cgroups_metrics(&self, output: &mut MetricsBuffer) {
+    pub(in crate::sources::host_metrics) async fn cgroups_metrics(
+        &self,
+        output: &mut MetricsBuffer,
+    ) {
         if let Some(root) = &self.root_cgroup {
             output.name = "cgroups";
             let mut recurser = CGroupRecurser::new(self, output);
@@ -227,7 +232,7 @@ impl<'a> CGroupRecurser<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct CGroupRoot {
+pub(in crate::sources::host_metrics) struct CGroupRoot {
     name: PathBuf,
     path: PathBuf,
     mode: Mode,
@@ -243,7 +248,10 @@ enum Mode {
 const CGROUP_CONTROLLERS: &str = "cgroup.controllers";
 
 impl CGroupRoot {
-    pub(super) fn new(config: &CGroupsConfig, sysfs_root: &Path) -> Option<Self> {
+    pub(in crate::sources::host_metrics) fn new(
+        config: &CGroupsConfig,
+        sysfs_root: &Path,
+    ) -> Option<Self> {
         // There are three standard possibilities for cgroups setups
         // (`BASE` below is normally `/sys/fs/cgroup`, but containers
         // sometimes have `/sys` mounted elsewhere):
@@ -276,24 +284,28 @@ impl CGroupRoot {
             let cpu_dir = join_path(&base_dir, "cpu");
             if is_file(hybrid_test_file) {
                 debug!(
+                    target: LOG_TARGET,
                     message = "Detected hybrid cgroup base directory.",
                     ?base_dir
                 );
                 Mode::Hybrid(base_dir, hybrid_root)
             } else if is_file(modern_test_file) {
                 debug!(
+                    target: LOG_TARGET,
                     message = "Detected modern cgroup base directory.",
                     ?base_dir
                 );
                 Mode::Modern(base_dir)
             } else if is_dir(cpu_dir) {
                 debug!(
+                    target: LOG_TARGET,
                     message = "Detected legacy cgroup base directory.",
                     ?base_dir
                 );
                 Mode::Legacy(base_dir)
             } else {
                 warn!(
+                    target: LOG_TARGET,
                     message = "Could not detect cgroup base directory.",
                     ?base_dir
                 );
@@ -491,12 +503,10 @@ mod tests {
     use tempfile::TempDir;
     use vector_lib::event::Metric;
 
-    use super::{
-        super::{
-            HostMetrics, HostMetricsConfig,
-            tests::{count_name, count_tag},
-        },
-        CGroupRoot, CGroupsConfig, MetricsBuffer, Mode, join_name, join_path,
+    use super::{CGroupRoot, CGroupsConfig, MetricsBuffer, Mode, join_name, join_path};
+    use crate::sources::host_metrics::{
+        HostMetrics, HostMetricsConfig,
+        tests::{count_name, count_tag},
     };
 
     #[test]

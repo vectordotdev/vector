@@ -1,8 +1,4 @@
 use futures::StreamExt;
-#[cfg(target_os = "linux")]
-use heim::net::os::linux::IoCountersExt;
-#[cfg(windows)]
-use heim::net::os::windows::IoCountersExt;
 use heim::units::information::byte;
 use vector_lib::{
     configurable::configurable_component, internal_event::CounterName, internal_event::emit,
@@ -11,6 +7,9 @@ use vector_lib::{
 
 use super::{FilterList, HostMetrics, default_all_devices, example_devices, filter_result};
 use crate::internal_events::HostMetricsScrapeDetailError;
+
+#[cfg(any(target_os = "linux", windows))]
+mod transmit;
 
 /// Options for the network metrics collector.
 #[configurable_component]
@@ -73,17 +72,7 @@ impl HostMetrics {
                         tags.clone(),
                     );
                     #[cfg(any(target_os = "linux", windows))]
-                    output.counter(
-                        CounterName::NetworkTransmitPacketsDropTotal,
-                        counter.drop_sent() as f64,
-                        tags.clone(),
-                    );
-                    #[cfg(any(target_os = "linux", windows))]
-                    output.counter(
-                        CounterName::NetworkTransmitPacketsTotal,
-                        counter.packets_sent() as f64,
-                        tags.clone(),
-                    );
+                    transmit::record_transmit_counters(output, &counter, &tags);
                     output.counter(
                         CounterName::NetworkTransmitErrsTotal,
                         counter.errors_sent() as f64,
