@@ -180,14 +180,17 @@ fn escape_uri_percent_encoding(src: &str) -> String {
         // Preserve complete URI percent-encoded bytes before checking
         // other Chrono directives, e.g. %C3%A9, %C3%9F, and %A9.
         if encoded_byte_count > 0 {
-            let mut lookahead = chars.clone();
-            let first = lookahead.next().expect("encoded byte has two digits");
-            let second = lookahead.next().expect("encoded byte has two digits");
-            output.push_str("%%");
-            output.push(first);
-            output.push(second);
-            chars.next();
-            chars.next();
+            for index in 0..encoded_byte_count {
+                let first = chars.next().expect("encoded byte has two digits");
+                let second = chars.next().expect("encoded byte has two digits");
+                output.push_str("%%");
+                output.push(first);
+                output.push(second);
+
+                if index + 1 < encoded_byte_count {
+                    chars.next();
+                }
+            }
             continue;
         }
 
