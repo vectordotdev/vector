@@ -4,13 +4,24 @@
 
 {{ $default := .Params.default | urlize }}
 {{ $group := printf "docs-tabs-%d" .Ordinal }}
-<div class="tabs no-prose flex flex-wrap gap-x-2.5 border rounded-md py-3 px-4 shadow dark:border-gray-700">
-  {{ .Inner }}
-  {{ range sort ($.Page.Scratch.Get "tabs") "order" }}
+{{ $inner := .Inner }}
+{{ $tabs := sort ($.Page.Scratch.Get "tabs") "order" }}
+<style>
+  {{ range $tabs }}
   {{ $id := printf "%s-%d" $group .order }}
-  <input type="radio" name="{{ $group }}" id="{{ $id }}" class="sr-only"{{ if eq (.title | urlize) $default }} checked{{ end }}>
+  {{ printf "#%s:checked ~ #%s-panel { display: block; }" $id $id | safeCSS }}
+  {{ end }}
+</style>
+<div class="tabs no-prose flex flex-wrap gap-x-2.5 border rounded-md py-3 px-4 shadow dark:border-gray-700">
+  {{ $inner }}
+  {{ range $tabs }}
+  {{ $id := printf "%s-%d" $group .order }}
+  <input type="radio" name="{{ $group }}" id="{{ $id }}" aria-controls="{{ $id }}-panel" class="sr-only"{{ if eq (.title | urlize) $default }} checked{{ end }}>
   <label for="{{ $id }}" class="text-sm cursor-pointer tracking-snug text-gray-400">{{ .title }}</label>
-  <div class="tabs-panel order-1 w-full mt-3.5 prose dark:prose-invert max-w-none">
+  {{ end }}
+  {{ range $tabs }}
+  {{ $id := printf "%s-%d" $group .order }}
+  <div id="{{ $id }}-panel" class="tabs-panel w-full mt-3.5 prose dark:prose-invert max-w-none">
     {{ .content | $.Page.RenderString }}
   </div>
   {{ end }}
