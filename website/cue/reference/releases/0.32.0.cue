@@ -45,7 +45,7 @@ releases: "0.32.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["lua transform"]
 			description: """
 				The `lua` transform now sets the `source_id` metadata to its own component ID if an
@@ -55,7 +55,7 @@ releases: "0.32.0": {
 			pr_numbers: [17870]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				VRL conditions included in configurations (e.g. the `filter` transform) are now
@@ -65,7 +65,7 @@ releases: "0.32.0": {
 			pr_numbers: [17894]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vector sink"]
 			description: """
 				The `vector` sink now considers `DataLoss` responses to be hard errors at indicates
@@ -74,30 +74,30 @@ releases: "0.32.0": {
 				`acknowledgements` are enabled).
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [17904]
+			pr_numbers:   [17904]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vector sink"]
 			description: """
 				The `vector` sink now correctly applies configured HTTPS proxy settings. Previously
 				it would fail to validate the downstream certificate.
 				"""
 			contributors: ["joemiller"]
-			pr_numbers: [17651]
+			pr_numbers:   [17651]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["new sink", "greptimedb sink"]
 			description: """
 				A new `greptimedb` sink was added allowing Vector to send metrics to
 				[GreptimeDB](https://github.com/greptimeteam/greptimedb).
 				"""
 			contributors: ["sunng87"]
-			pr_numbers: [17198]
+			pr_numbers:   [17198]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["splunk_hec source"]
 			description: """
 				The `splunk_hec` source now treats the fields on incoming events as "flat" rather
@@ -108,7 +108,7 @@ releases: "0.32.0": {
 			pr_numbers: [17943]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["config"]
 			description: """
 				Configuration fields that are field lookups (such as `log_schema.timestamp_key`) are
@@ -119,7 +119,7 @@ releases: "0.32.0": {
 			pr_numbers: [17947, 18024, 18058, 18084, 18097, 18090, 18099, 18139, 18124, 18160, 18109, 18185, 18212]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["clickhouse sink"]
 			description: """
 				The `clickhouse` sink `database` and `table` options are now
@@ -128,27 +128,27 @@ releases: "0.32.0": {
 			pr_numbers: [18005, 17972]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Fractional second configuration options are now correctly parsed as fractional.
 				Previously they would round to the nearest second.
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [17917]
+			pr_numbers:   [17917]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["reload"]
 			description: """
 				The Vector API can now correctly be disabled during reload by setting `api.enabled`
 				to `false`.
 				"""
 			contributors: ["KH-Moogsoft"]
-			pr_numbers: [17958]
+			pr_numbers:   [17958]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				The `component_received_event_bytes_total` and `component_sent_event_bytes_total`
@@ -158,26 +158,26 @@ releases: "0.32.0": {
 			pr_numbers: [17941]
 		},
 		{
-			type: "enhancement"
+			type:   "perf"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now scrapes configured targets in parallel.
 				"""
 			contributors: ["nullren"]
-			pr_numbers: [18021]
+			pr_numbers:   [18021]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now has a `scrape_timeout_secs` option to configure
 				how long Vector should wait for each request.
 				"""
 			contributors: ["nullren"]
-			pr_numbers: [18021]
+			pr_numbers:   [18021]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["releasing"]
 			description: """
 				Vector's `debian` Docker images are now based on Debian 12 (Bookworm).
@@ -185,7 +185,7 @@ releases: "0.32.0": {
 			pr_numbers: [18057]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["websocket sink"]
 			description: """
 				The `websocket` sink now correctly sends data as binary for "binary" codecs: `raw`,
@@ -193,20 +193,20 @@ releases: "0.32.0": {
 				(UTF-8).
 				"""
 			contributors: ["zhongchen"]
-			pr_numbers: [18060]
+			pr_numbers:   [18060]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["codecs"]
 			description: """
 				Vector sources that support codecs now support `protobuf` as an option. A Protobuf
 				descriptor file must also be provided to use to decode the data.
 				"""
 			contributors: ["Daniel599"]
-			pr_numbers: [18057]
+			pr_numbers:   [18057]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["syslog source"]
 			description: """
 				The `syslog` source now correctly handles escape sequences appearing the structured
@@ -215,7 +215,7 @@ releases: "0.32.0": {
 			pr_numbers: [18114]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Numeric compression levels can now be set when using TOML. Previously Vector would
@@ -225,7 +225,7 @@ releases: "0.32.0": {
 			pr_numbers: [18173]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sinks"]
 			description: """
 				Sinks that support Adaptive Request Concurrency options now support configuring an
@@ -233,10 +233,10 @@ releases: "0.32.0": {
 				a limit of `1`.
 				"""
 			contributors: ["blake-mealey"]
-			pr_numbers: [18175]
+			pr_numbers:   [18175]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL's `encode_logfmt` function now escapes all values including `=`s.
@@ -244,16 +244,16 @@ releases: "0.32.0": {
 			pr_numbers: [18150]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL's `parse_nginx_log` function now handles more `combined` formats.
 				"""
 			contributors: ["scMarkus"]
-			pr_numbers: [18150]
+			pr_numbers:   [18150]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["vrl"]
 			description: """
 				VRL's `to_timestamp` function was deprecated.
@@ -261,7 +261,7 @@ releases: "0.32.0": {
 			pr_numbers: [18150]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				VRL's `encrypt` and `decrypt` functions now support additional algorithms:
@@ -273,20 +273,20 @@ releases: "0.32.0": {
 				- `AES-*-CTR-LE` (to disambiguate endianness of `AES-*-CTR`)
 				"""
 			contributors: ["alisa101rs"]
-			pr_numbers: [18150]
+			pr_numbers:   [18150]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["azure_blob_storage sink"]
 			description: """
 				The `azure_blob_storage` sink now sets the correct content-type based on the
 				configured `encoding` options.
 				"""
 			contributors: ["stemjacobs"]
-			pr_numbers: [18150]
+			pr_numbers:   [18150]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vector source"]
 			description: """
 				The `vector` source no longer fails to decode large payloads. This was a regression
@@ -295,14 +295,14 @@ releases: "0.32.0": {
 			pr_numbers: [18186]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["nats source", "nats sink"]
 			description: """
 				The `nats` source and sink have been switched to use a more modern NATS library to
 				lay the groundwork for a JetStream source.
 				"""
 			contributors: ["paolobarbolini", "makarchuk"]
-			pr_numbers: [18165]
+			pr_numbers:   [18165]
 		},
 	]
 

@@ -1,6 +1,288 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+@plugin "@tailwindcss/forms";
+@plugin "@tailwindcss/typography";
+
+/* postcss.config.js writes .hugo-classes from hugo_stats.json at build time.
+   This captures dynamically-constructed class names (e.g. text-[color]) that
+   static file scanning misses. The source is stored at the website/ project
+   root, two directories above this stylesheet. */
+@source "../../.hugo-classes";
+
+/* Classes injected by JS at runtime, absent from hugo_stats.json */
+@source inline("search-input search-results-list search-result code-sample-filename type block border-gray-200 border-gray-300 border-r border-t font-medium h-2 h-3 h-full inline leading-relaxed mb-1 ml-1 mr-1 p-2 p-4 pl-2 py-4 text-gray-600 text-gray-800 text-sm w-2 w-3");
+
+/* Render-time colors must be available before Hugo writes stats. */
+@source inline("border-blue-400 text-blue-400 border-green-400 text-green-400 border-red-400 text-red-400 border-yellow-400 text-yellow-400 border-violet-400 text-violet-400 border-gray-400 text-gray-400 bg-red-500 bg-yellow-500 bg-green-500 border-blue-500 border-fuchsia-500 border-green-500 border-orange-500 border-red-500 border-violet-500 border-yellow-500 border-primary border-secondary border-dark hover:border-primary hover:border-secondary hover:border-dark dark:hover:border-primary dark:hover:border-secondary");
+
+/* Social-link colors are assembled from menu data at render time. */
+@source inline("text-black text-gray-300 text-discord-purple text-rss-orange dark:text-white hover:text-black hover:text-discord-purple hover:text-gray-500 hover:text-rss-orange dark:hover:text-black dark:hover:text-gray-500");
+
+/* Class-based dark mode via Alpine JS toggling .dark on <html> */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-dark: var(--dark);
+  --color-primary: var(--primary);
+  --color-primary-dark: var(--primary-dark);
+  --color-secondary: var(--secondary);
+  --color-purple-v: var(--purple-v);
+  /* Brand colors */
+  --color-discord-purple: #7289DA;
+  --color-rss-orange: #f26522;
+
+  /* Custom font family (Segoe UI as primary sans) */
+  --font-sans: "Segoe UI", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+    Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+
+  /* Custom font sizes (non-standard steps) */
+  --text-2\.5xl: 1.75rem;
+  --text-2\.5xl--line-height: 2.15rem;
+  --text-4\.5xl: 2.5rem;
+  --text-4\.5xl--line-height: 2.75rem;
+  --text-5\.5xl: 3.375rem;
+  --text-5\.5xl--line-height: 1;
+
+  /* Custom border widths */
+  --border-width-2\.5: 2.5px;
+
+  /* Custom max-widths */
+  --container-xxs: 16rem;
+  --container-1\/4: 25%;
+
+  /* Custom grid template columns */
+  --grid-template-columns-16: repeat(16, minmax(0, 1fr));
+}
+
+@layer base {
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+}
+
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentColor);
+  }
+}
+
+.disclosure-chevron {
+  transition: transform 300ms ease;
+}
+
+.disclosure-chevron.is-expanded {
+  transform: rotate(90deg);
+}
+
+/* Height is animated by below.js. */
+.disclosure-content {
+  overflow: hidden;
+}
+
+/* --------------------------------------------------------------------------
+   Custom typography overrides migrated from the v3 configuration.
+
+   -------------------------------------------------------------------------- */
+
+@layer prose;
+
+@layer prose {
+
+.prose a {
+  color: var(--color-primary-dark);
+  text-decoration: none;
+}
+.prose a:hover {
+  color: var(--color-secondary);
+}
+.prose code {
+  color: var(--color-primary-dark);
+}
+.prose pre code,
+.dark .prose pre code {
+  color: var(--color-white);
+}
+.prose code:not([class^="language-"]) {
+  color: var(--color-dark);
+  background-color: var(--color-gray-100);
+  border-radius: 4px;
+  padding: 0 5px;
+  display: inline-flex;
+  align-items: center;
+}
+.prose a code:not([class^="language-"]) {
+  color: inherit;
+}
+.prose code::before,
+.prose code::after {
+  display: none;
+}
+/* Code chip inside a badge — mostly transparent so the badge color shows through.
+   Overrides the solid `.prose code` background for this specific case. */
+.prose code.badge-code {
+  background-color: rgba(0, 0, 0, 0.2) !important;
+}
+.dark .prose code.badge-code {
+  background-color: rgba(255, 255, 255, 0.2) !important;
+}
+.prose ul > li::marker {
+  color: var(--color-gray-700);
+}
+.prose ol > li::marker {
+  color: var(--color-gray-700);
+}
+.prose ul > li > :first-child,
+.prose ul > li > :last-child,
+.prose ol > li > :first-child,
+.prose ol > li > :last-child {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.prose .admonition + .tabs,
+.prose .svg + .admonition,
+.prose .highlight + p {
+  margin-top: 1rem;
+}
+.prose .no-prose a {
+  color: var(--color-primary-dark);
+}
+.prose .no-prose a:hover {
+  color: var(--color-secondary);
+}
+.prose .no-prose p + .highlight {
+  margin-top: 0.75rem;
+}
+.prose .no-prose h1,
+.prose .no-prose h2,
+.prose .no-prose h3,
+.prose .no-prose h4,
+.prose .no-prose h5,
+.prose .no-prose h6 {
+  margin: 0;
+  padding: 0;
+}
+.prose .no-prose .highlight,
+.prose .no-prose pre.chroma {
+  margin: 0;
+}
+
+/* The opening Markdown bullet is the card body, not an extra visible list. */
+.vrl-changelog-entry > .prose > ul:first-child {
+  @apply m-0 list-none p-0;
+}
+.vrl-changelog-entry > .prose > ul:first-child > li {
+  @apply m-0 p-0;
+}
+
+/* Dark mode prose overrides */
+.dark .prose table th,
+.dark .prose table td {
+  color: var(--color-gray-200);
+}
+.dark .prose table tr,
+.dark .prose table th,
+.dark .prose table thead,
+.dark .prose table tbody {
+  border-top-color: var(--color-gray-700);
+  border-bottom-color: var(--color-gray-700);
+}
+.dark .prose code {
+  color: var(--color-gray-100);
+}
+.dark .prose code:not([class^="language-"]) {
+  background-color: var(--color-gray-700);
+}
+.dark .prose {
+  color: var(--color-gray-200);
+}
+.dark .prose p,
+.dark .prose h1,
+.dark .prose h2,
+.dark .prose h3,
+.dark .prose h4,
+.dark .prose h5,
+.dark .prose h6,
+.dark .prose li {
+  color: var(--color-gray-100);
+}
+.dark .prose ul > li::marker {
+  color: var(--color-gray-100);
+}
+.dark .prose ol > li::marker {
+  color: var(--color-gray-100);
+}
+.dark .prose a,
+.dark .prose a code,
+.dark .prose a code:not([class^="language-"]) {
+  color: var(--color-primary);
+  text-decoration: none;
+}
+.dark .prose a:hover,
+.dark .prose a:active {
+  color: var(--color-secondary);
+}
+.dark .prose strong {
+  color: var(--color-gray-100);
+}
+
+.prose .contributor-cloud {
+  margin: 1.5rem 0 2rem;
+  padding: clamp(1rem, 4vw, 2rem);
+  border: 1px solid color-mix(in oklab, var(--color-primary-dark) 20%, var(--color-gray-200));
+  border-radius: 0.75rem;
+  background: radial-gradient(ellipse, color-mix(in oklab, var(--color-primary) 12%, var(--color-gray-50)), var(--color-gray-50) 80%);
+}
+.dark .prose .contributor-cloud {
+  border-color: color-mix(in oklab, var(--color-primary) 25%, var(--color-gray-700));
+  background: radial-gradient(ellipse, color-mix(in oklab, var(--color-primary) 13%, var(--color-gray-800)), var(--color-gray-800) 80%);
+}
+.prose .contributor-cloud figcaption {
+  margin: 0 0 1rem;
+  color: inherit;
+  font-weight: 600;
+  text-align: center;
+}
+.prose .contributor-cloud ul {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0.25rem 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.prose .contributor-cloud li {
+  max-inline-size: 100%;
+  margin: 0;
+  padding: 0;
+  font-size: 0.875rem;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+.prose .contributor-cloud li[data-size="medium"] {
+  font-size: 1rem;
+}
+.prose .contributor-cloud li[data-size="large"] {
+  font-size: 1.125rem;
+}
+.prose .contributor-cloud li[data-size="largest"] {
+  font-size: 1.375rem;
+}
+.prose .contributor-cloud li[data-size="largest"] a {
+  font-weight: 700;
+}
+.prose .contributor-cloud a:hover,
+.prose .contributor-cloud a:focus-visible {
+  text-decoration: underline;
+}
+}
 
 :root {
   --dark: #191927; /* Vector Dark */
@@ -9,8 +291,8 @@
   --primary: #28d9f2; /* Vector Greenish Blue */
   --primary-rgb: 40, 217, 242;
 
-  --primary-dark: #00a9bc; /* Vector Darker Greenish Blue */
-  --primary-dark-rgb: 0, 169, 188;
+  --primary-dark: #00717d; /* Readable teal for links on light surfaces */
+  --primary-dark-rgb: 0, 113, 125;
 
   --secondary: #f44af5; /* Vector Magenta */
   --secondary-rgb: 244, 74, 245;
@@ -24,20 +306,159 @@
   --aa-input-border-color-alpha: 0.25;
 }
 
+/* Use the same cool gray palette for page backgrounds, cards,
+   and navigation throughout the site. */
+.dark {
+  --color-dark: var(--color-zinc-900);
+  --color-gray-100: var(--color-zinc-100);
+  --color-gray-200: var(--color-zinc-200);
+  --color-gray-300: var(--color-zinc-300);
+  --color-gray-400: var(--color-zinc-400);
+  --color-gray-500: var(--color-zinc-500);
+  --color-gray-600: var(--color-zinc-600);
+  --color-gray-700: var(--color-zinc-700);
+  --color-gray-800: var(--color-zinc-800);
+  --color-gray-900: var(--color-zinc-900);
+}
+
+.changelog-card .prose code:not([class^="language-"]) {
+  background-color: var(--color-gray-100);
+}
+
+.dark .prose code:not([class^="language-"]) {
+  background-color: color-mix(in oklab, var(--color-gray-700) 50%, var(--color-gray-800));
+}
+
+.dark .prose pre,
+.dark .prose .chroma,
+.dark .has-code-controls {
+  background-color: var(--color-black);
+}
+
 @layer components {
   .code-sample-filename {
-    @apply font-semibold font-mono tracking-wide text-gray-200 dark:text-gray-200 bg-dark dark:bg-black py-1.5 px-2 rounded text-sm;
+    @apply font-semibold font-mono tracking-wide text-gray-200 text-sm;
+    overflow-wrap: anywhere;
   }
+}
+
+/* Named and collapsible snippets share a header. Short unnamed snippets keep
+   the copy button alongside the code. */
+@layer prose {
+
+.prose pre,
+.prose .chroma,
+.has-code-controls {
+  border-radius: 0.625rem;
+}
+
+.has-code-controls {
+  @apply flex items-start overflow-hidden bg-black;
+}
+
+/* Move Tailwind Typography's pre margin to the container (:where keeps .no-prose rules winning) */
+.prose .has-code-controls:where(:has(> pre, > .disclosure-content > pre)) {
+  margin-top: 1.5em;
+  margin-bottom: 1.5em;
+}
+
+/* A pre, or a div.chroma wrapping a table when line numbers are in a table. */
+.code-block-content {
+  @apply m-0 min-w-0 flex-1 overflow-x-auto;
+}
+
+.code-block-controls {
+  @apply m-2.5 flex flex-none items-center gap-2;
+}
+
+.has-code-controls.has-code-header {
+  @apply flex-col items-stretch;
+}
+
+.has-code-header .code-block-controls {
+  @apply m-0 border-b border-gray-800 px-3 py-2;
+}
+
+.is-collapsible:has(> .disclosure-content[hidden]) .code-block-controls {
+  @apply border-b-0;
+}
+
+/* Fills the free header space, so the whole header toggles the content. */
+.code-toggle-button {
+  @apply mr-auto flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded py-1.5 text-left font-sans text-xs text-gray-400;
+}
+
+.code-toggle-button:hover,
+.code-toggle-button:hover .code-sample-filename {
+  @apply text-white;
+}
+
+.code-toggle-button .disclosure-chevron {
+  @apply h-4 w-4 flex-none;
+}
+
+.code-line-count {
+  @apply mr-auto min-w-0 font-sans text-xs text-gray-400;
+}
+
+.code-toggle-button .code-line-count {
+  @apply mr-0 truncate text-inherit;
+}
+
+.code-copy-button,
+.code-source-link {
+  @apply flex-none rounded p-1.5 text-gray-200 cursor-pointer;
+}
+
+.code-copy-button:hover,
+.code-source-link:hover {
+  @apply bg-gray-800 text-white;
+}
+
+.code-copy-button svg,
+.code-source-link svg {
+  @apply block h-4 w-4;
+}
+
+}
+
+/* Unlayered so these override toc.sass's `.prose *:focus { outline: none }`. */
+.prose .code-copy-button:focus-visible,
+.prose .code-source-link:focus-visible,
+.prose .code-toggle-button:focus-visible {
+  @apply outline-2 outline-offset-2 outline-secondary text-white;
+}
+
+.prose .has-code-controls pre:focus-visible {
+  @apply outline-2 -outline-offset-2 outline-secondary;
+}
+
+/* Unlayered so these override the `.prose a` link colors. */
+.prose .code-source-link,
+.dark .prose .code-source-link {
+  @apply text-gray-200;
+}
+
+.prose .code-source-link:hover,
+.dark .prose .code-source-link:hover {
+  @apply text-white;
 }
 
 .hover\:underline {
   border-bottom: 1px solid transparent;
 }
 
-@variants hover {
-  .underline {
-    text-decoration: none;
-    border-bottom: 1px solid #f44af5;
+.hover\:underline:hover {
+  text-decoration: none;
+  border-bottom: 1px solid var(--secondary);
+}
+
+@layer utilities {
+  .text-discord-purple {
+    color: var(--color-discord-purple, #7289da);
+  }
+  .text-rss-orange {
+    color: var(--color-rss-orange, #f26522);
   }
 }
 
@@ -45,7 +466,6 @@
   display: none !important;
 }
 
-/* Some rules that Tailwind can't really cover */
 .jump + .jump,
 .admonition + .admonition {
   margin-top: 0.5rem;
@@ -306,4 +726,39 @@ a[type="button"] {
   margin-right: 0.4em;
   padding-bottom: 1px;
   width: 20px;
+}
+
+@media (min-width: 64rem) {
+  .deprecations-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(16rem, 24vw, 18rem);
+    gap: 2.5rem;
+  }
+}
+
+.deprecations-toc #toc {
+  max-height: calc(100vh - 12rem);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.deprecations-toc .toc-list .toc-list > li + li {
+  margin-top: 0.5rem;
+}
+
+.deprecations-toc .toc-list.is-collapsed {
+  display: none;
+}
+
+.deprecations-toc #toc > .toc-list > li > a {
+  font-weight: 600;
+}
+
+.deprecations-toc .toc-list .toc-list a {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 0.8125rem;
+  line-height: 1.5;
 }

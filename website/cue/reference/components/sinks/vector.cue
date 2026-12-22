@@ -10,11 +10,11 @@ components: sinks: vector: {
 		"""
 
 	classes: {
-		delivery:      "best_effort"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "best_effort"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 	features: {
 		acknowledgements: true
@@ -23,7 +23,6 @@ components: sinks: vector: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    10_000_000
 				timeout_secs: 1.0
 			}
@@ -49,7 +48,7 @@ components: sinks: vector: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -58,8 +57,7 @@ components: sinks: vector: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	input: {

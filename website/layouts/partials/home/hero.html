@@ -8,7 +8,7 @@
 
 <div class="py-24 md:py-32 lg:py-48 mx-auto max-w-7xl relative" x-data="{ active: false }">
   <div class="text-center">
-    <a href="{{ $link }}" @mouseover="active = true" @mouseover.away="active = false" class="dark:bg-gray-800 bg-gradient-to-r uppercase from-primary to-purple-v inline-flex items-center text-white rounded-full py-1 px-1.5 sm:text-base lg:text-sm xl:text-base">
+    <a href="{{ $link }}" @mouseover="active = true" @mouseover.away="active = false" class="dark:bg-gray-800 bg-linear-to-r uppercase from-primary to-purple-v inline-flex items-center text-white rounded-full py-1 px-1.5 sm:text-base lg:text-sm xl:text-base">
       <span class="bg-black text-white font-semibold px-2.5 py-0 lg:py-0.5 text-xs leading-5 tracking-tight rounded-full">
         New
       </span>
@@ -24,7 +24,7 @@
     <div class="my-6 md:my-8 lg:my-10">
       {{ range $modes }}
       {{ $src := printf "/img/logos/vector-logo-%s.svg" (. | lower) }}
-      <div x-show="$store.global.is{{ . }}()">
+      <div class="{{ if eq . "Dark" }}hidden dark:block{{ else }}dark:hidden{{ end }}">
         {{ partial "svg.html" (dict "src" $src "class" "mx-auto w-3/4 md:w-7/12") }}
       </div>
       {{ end }}

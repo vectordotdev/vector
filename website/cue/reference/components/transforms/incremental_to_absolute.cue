@@ -19,8 +19,7 @@ components: transforms: incremental_to_absolute: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.incremental_to_absolute.configuration

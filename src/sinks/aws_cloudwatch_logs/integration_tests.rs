@@ -2,6 +2,7 @@ use std::{collections::HashMap, convert::TryFrom};
 
 use aws_config::Region;
 use aws_sdk_cloudwatchlogs::Client as CloudwatchLogsClient;
+use aws_sdk_cloudwatchlogs::types::LogGroupClass;
 use aws_sdk_kms::Client as KMSClient;
 use chrono::Duration;
 use futures::{StreamExt, stream};
@@ -12,10 +13,16 @@ use vrl::event_path;
 use super::*;
 use crate::{
     aws::{AwsAuthentication, ClientBuilder, RegionOrEndpoint, create_client},
-    config::{ProxyConfig, SinkConfig, SinkContext, log_schema},
+    config::{AcknowledgementsConfig, ProxyConfig, SinkConfig, SinkContext, log_schema},
     event::{Event, LogEvent, Value},
-    sinks::{aws_cloudwatch_logs::config::CloudwatchLogsClientBuilder, util::BatchConfig},
-    template::Template,
+    sinks::{
+        aws_cloudwatch_logs::{
+            config::{CloudwatchLogsClientBuilder, Retention},
+            healthcheck::healthcheck,
+        },
+        util::{BatchConfig, Compression, http::RequestConfig},
+    },
+    template::{ConfinementConfig, Template, UnconfinedTemplate},
     test_util::{
         components::{AWS_SINK_TAGS, run_and_assert_sink_compliance},
         random_lines, random_lines_with_stream, random_string, trace_init,
@@ -50,23 +57,24 @@ async fn cloudwatch_insert_log_event() {
 
     let stream_name = gen_name();
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(GROUP_NAME).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -104,23 +112,24 @@ async fn cloudwatch_insert_log_events_sorted() {
 
     let stream_name = gen_name();
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(GROUP_NAME).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -183,23 +192,24 @@ async fn cloudwatch_insert_out_of_range_timestamp() {
 
     let stream_name = gen_name();
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(GROUP_NAME).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -263,23 +273,24 @@ async fn cloudwatch_dynamic_group_and_stream_creation() {
     let group_name = gen_name();
 
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(group_name.as_str()).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -309,6 +320,25 @@ async fn cloudwatch_dynamic_group_and_stream_creation() {
     assert_eq!(output_lines.sort(), input_lines.sort());
 }
 
+/// CloudWatch Logs can only encrypt a log group with a key whose policy lets it use the key.
+const LOGS_KMS_KEY_POLICY: &str = r#"{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Principal": { "AWS": "arn:aws:iam::000000000000:root" },
+            "Action": "kms:*",
+            "Resource": "*"
+        },
+        {
+            "Effect": "Allow",
+            "Principal": { "Service": "logs.us-east-1.amazonaws.com" },
+            "Action": ["kms:Encrypt*", "kms:Decrypt*", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"],
+            "Resource": "*"
+        }
+    ]
+}"#;
+
 #[tokio::test]
 async fn cloudwatch_dynamic_group_and_stream_creation_with_kms_key_and_tags() {
     trace_init();
@@ -317,24 +347,25 @@ async fn cloudwatch_dynamic_group_and_stream_creation_with_kms_key_and_tags() {
     let group_name = gen_name();
 
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(group_name.as_str()).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: Some(
             create_kms_client_test()
                 .await
                 .create_key()
+                .policy(LOGS_KMS_KEY_POLICY)
                 .send()
                 .await
                 .unwrap()
@@ -348,7 +379,8 @@ async fn cloudwatch_dynamic_group_and_stream_creation_with_kms_key_and_tags() {
             "key".to_string(),
             "value".to_string(),
         )])),
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -377,10 +409,12 @@ async fn cloudwatch_dynamic_group_and_stream_creation_with_kms_key_and_tags() {
 
     assert_eq!(output_lines.sort(), input_lines.sort());
 
+    // Search by prefix, not by pattern: with `logGroupNamePattern`, DescribeLogGroups returns only
+    // `arn`, `creationTime`, and `logGroupName`, so `kmsKeyId` would be missing.
     let log_group = create_client_test()
         .await
         .describe_log_groups()
-        .log_group_name_pattern(group_name.clone())
+        .log_group_name_prefix(group_name.clone())
         .limit(1)
         .send()
         .await
@@ -392,6 +426,104 @@ async fn cloudwatch_dynamic_group_and_stream_creation_with_kms_key_and_tags() {
 
     let kms_key = log_group.kms_key_id().unwrap();
     assert_eq!(kms_key, config.kms_key.unwrap());
+}
+
+#[tokio::test]
+async fn cloudwatch_dynamic_group_with_log_group_class_default() {
+    trace_init();
+
+    let stream_name = gen_name();
+    let group_name = gen_name();
+
+    let config = CloudwatchLogsSinkConfig {
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
+        group_name: Template::try_from(group_name.as_str()).unwrap(),
+        region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
+        encoding: TextSerializerConfig::default().into(),
+        create_missing_group: true,
+        create_missing_stream: true,
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
+        assume_role: None,
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        kms_key: None,
+        tags: None,
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
+    };
+
+    let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+    let (_, events) = random_lines_with_stream(1, 1, None);
+    run_and_assert_sink_compliance(sink, events, &AWS_SINK_TAGS).await;
+
+    let log_group = create_client_test()
+        .await
+        .describe_log_groups()
+        .log_group_name_prefix(group_name.clone())
+        .limit(1)
+        .send()
+        .await
+        .unwrap()
+        .log_groups()
+        .first()
+        .unwrap()
+        .clone();
+
+    let log_class = log_group.log_group_class().unwrap();
+    assert_eq!(log_class, &LogGroupClass::Standard);
+}
+
+#[tokio::test]
+async fn cloudwatch_dynamic_group_with_log_group_class_set() {
+    trace_init();
+
+    let stream_name = gen_name();
+    let group_name = gen_name();
+
+    let config = CloudwatchLogsSinkConfig {
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
+        group_name: Template::try_from(group_name.as_str()).unwrap(),
+        region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
+        encoding: TextSerializerConfig::default().into(),
+        create_missing_group: true,
+        create_missing_stream: true,
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
+        assume_role: None,
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        kms_key: None,
+        tags: None,
+        confinement: ConfinementConfig::default(),
+        log_group_class: Some(super::config::LogGroupClass::InfrequentAccess),
+    };
+
+    let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+    let (_, events) = random_lines_with_stream(1, 1, None);
+    run_and_assert_sink_compliance(sink, events, &AWS_SINK_TAGS).await;
+
+    let log_group = create_client_test()
+        .await
+        .describe_log_groups()
+        .log_group_name_prefix(group_name.clone())
+        .limit(1)
+        .send()
+        .await
+        .unwrap()
+        .log_groups()
+        .first()
+        .unwrap()
+        .clone();
+
+    let log_class = log_group.log_group_class().unwrap();
+    assert_eq!(log_class, &LogGroupClass::InfrequentAccess);
 }
 
 #[tokio::test]
@@ -407,23 +539,24 @@ async fn cloudwatch_insert_log_event_batched() {
     batch.max_events = Some(2);
 
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from(stream_name.as_str()).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(stream_name.as_str()).unwrap(),
         group_name: Template::try_from(group_name.as_str()).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
         batch,
-        request: Default::default(),
-        tls: Default::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -462,22 +595,23 @@ async fn cloudwatch_insert_log_event_partitioned() {
     let stream_name = gen_name();
     let config = CloudwatchLogsSinkConfig {
         group_name: Template::try_from(GROUP_NAME).unwrap(),
-        stream_name: Template::try_from(format!("{stream_name}-{{{{key}}}}")).unwrap(),
+        stream_name: UnconfinedTemplate::try_from(format!("{stream_name}-{{{{key}}}}")).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
 
     let (sink, _) = config.build(SinkContext::default()).await.unwrap();
@@ -552,29 +686,76 @@ async fn cloudwatch_insert_log_event_partitioned() {
 #[tokio::test]
 async fn cloudwatch_healthcheck() {
     trace_init();
-    use super::healthcheck::healthcheck;
 
     ensure_group().await;
 
     let config = CloudwatchLogsSinkConfig {
-        stream_name: Template::try_from("test-stream").unwrap(),
+        stream_name: UnconfinedTemplate::try_from("test-stream").unwrap(),
         group_name: Template::try_from(GROUP_NAME).unwrap(),
         region: RegionOrEndpoint::with_both("us-east-1", cloudwatch_address().as_str()),
         encoding: TextSerializerConfig::default().into(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
         assume_role: None,
-        auth: Default::default(),
-        acknowledgements: Default::default(),
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
         kms_key: None,
         tags: None,
-        confinement: Default::default(),
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     };
+
+    let client = config.create_client(&ProxyConfig::default()).await.unwrap();
+    healthcheck(config, client).await.unwrap();
+}
+
+#[tokio::test]
+async fn cloudwatch_healthcheck_without_create_nonexistent_log_group() {
+    use super::healthcheck::healthcheck;
+
+    trace_init();
+
+    let mut config: CloudwatchLogsSinkConfig = serde_yaml::from_str(
+        r"
+        stream_name: test-stream
+        group_name: nonexistent-group-name
+        create_missing_group: false
+        encoding:
+          codec: text
+        ",
+    )
+    .unwrap();
+    config.region = RegionOrEndpoint::with_both("us-east-1", cloudwatch_address());
+
+    let client = config.create_client(&ProxyConfig::default()).await.unwrap();
+    let err = healthcheck(config, client).await.unwrap_err();
+    assert_eq!(err.to_string(), "No log group found");
+}
+
+#[tokio::test]
+async fn cloudwatch_healthcheck_skips_network_for_dynamic_group_name() {
+    use super::healthcheck::healthcheck;
+
+    trace_init();
+
+    // If the healthcheck tries to dispatch to CloudWatch, this endpoint should fail fast.
+    let mut config: CloudwatchLogsSinkConfig = serde_yaml::from_str(
+        r#"
+        stream_name: test-stream
+        group_name: "{{ file }}"
+        region: us-east-1
+        endpoint: http://127.0.0.1:1
+        encoding:
+          codec: text
+        "#,
+    )
+    .unwrap();
+    config.auth = AwsAuthentication::test_auth();
 
     let client = config.create_client(&ProxyConfig::default()).await.unwrap();
     healthcheck(config, client).await.unwrap();

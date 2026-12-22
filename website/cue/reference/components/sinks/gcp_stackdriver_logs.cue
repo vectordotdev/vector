@@ -4,11 +4,11 @@ components: sinks: gcp_stackdriver_logs: {
 	title: "GCP Operations (formerly Stackdriver) Logs"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["GCP"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,7 +18,6 @@ components: sinks: gcp_stackdriver_logs: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    10_000_000
 				timeout_secs: 1.0
 			}
@@ -51,7 +50,7 @@ components: sinks: gcp_stackdriver_logs: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -60,18 +59,17 @@ components: sinks: gcp_stackdriver_logs: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.gcp_stackdriver_logs.configuration & {
 		resource: type: object: examples: [{
 			type:       "gce_instance"
 			instanceId: "Twilight"
-			zone:       "{{ zone }}"
+			zone:       "zone-{{ zone }}"
 		}]
 		project_id: type: string: examples: ["my-project"]
-		log_id: type: string: examples: ["my-log"]
+		log_id: type: string: examples:     ["my-log"]
 	}
 
 	input: {
@@ -83,7 +81,7 @@ components: sinks: gcp_stackdriver_logs: {
 	how_it_works: {
 		severity_level_mapping: {
 			title: "Severity Level Mapping"
-			body:  """
+			body: """
 				If a `severity_key` is configured, outgoing log records have their
 				`severity` header field set from the named field in the Vector
 				event. However, the [required values](\(urls.gcp_stackdriver_severity)) for
@@ -116,7 +114,7 @@ components: sinks: gcp_stackdriver_logs: {
 
 			policies: [
 				{
-					_action: "logEntries.create"
+					_action:      "logEntries.create"
 					required_for: ["healthcheck", "operation"]
 				},
 			]

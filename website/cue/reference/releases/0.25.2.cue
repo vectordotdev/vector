@@ -13,7 +13,7 @@ releases: "0.25.2": {
 		"""
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["remap transform, observability"]
 			description: """
 				Recent internal telemetry work marked the events discarded using the abort function`abort` as "unintentional",
@@ -22,7 +22,7 @@ releases: "0.25.2": {
 			pr_numbers: [15165]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["azure_blob sink"]
 			description: """
 				The Azure Blob Storage sink now properly passes the `connection_string` contents, rather than the **REDACTED**
@@ -31,7 +31,7 @@ releases: "0.25.2": {
 			pr_numbers: [15225]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_traces sink"]
 			description: """
 				The `datadog traces` sink now correctly aggregates (caches) the computed APM stats, and sends the aggregated

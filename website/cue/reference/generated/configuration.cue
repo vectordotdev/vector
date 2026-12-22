@@ -6,7 +6,7 @@ generated: configuration: {
 			type: object: options: {
 				address: {
 					type: string: {
-						default: "127.0.0.1:8686"
+						default:  "127.0.0.1:8686"
 						examples: ["0.0.0.0:8686", "127.0.0.1:1234"]
 					}
 					description: """
@@ -14,84 +14,31 @@ generated: configuration: {
 						Vector in a Docker container, bind to `0.0.0.0`. Otherwise
 						the API will not be exposed outside the container.
 						"""
-					common:   true
 					required: false
 				}
 				enabled: {
 					type: bool: default: false
 					description: "Whether the API is enabled for this Vector instance."
-					common:      true
 					required:    false
 				}
 			}
 			description: "API options."
-			warnings: ["The API currently does not support authentication. Only enable it in isolated environments or for debugging. It must not be exposed to untrusted clients."]
-			group: "api"
+			warnings: [
+				"The API currently does not support authentication. Only enable it in isolated environments or for debugging. It must not be exposed to untrusted clients."
+			]
+			required: false
+			group:    "api"
 		}
 		enrichment_tables: {
 			type: object: options: "*": {
 				type: object: options: {
 					graph: {
-						type: object: options: {
-							edge_attributes: {
-								type: object: {
-									options: "*": {
-										type: object: {
-											options: "*": {
-												type: string: {}
-												required:    true
-												description: "A single graph edge attribute in graphviz DOT language."
-											}
-											examples: [{
-												color: "red"
-												label: "Example Edge"
-												width: "5.0"
-											}]
-										}
-										description: "A collection of graph edge attributes in graphviz DOT language, related to a single input component."
-										required:    true
-									}
-									examples: [{
-										example_input: {
-											color: "red"
-											label: "Example Edge"
-											width: "5.0"
-										}
-									}]
-								}
-								description: """
-																		Edge attributes to add to the edges linked to this component's node in resulting graph
-
-																		They are added to the edge as provided
-																		"""
-								required: false
-							}
-							node_attributes: {
-								type: object: {
-									options: "*": {
-										type: string: {}
-										required:    true
-										description: "A single graph node attribute in graphviz DOT language."
-									}
-									examples: [{
-										color: "red"
-										name:  "Example Node"
-										width: "5.0"
-									}]
-								}
-								description: """
-																		Node attributes to add to this component's node in resulting graph
-
-																		They are added to the node as provided
-																		"""
-								required: false
-							}
-						}
+						type: _schemaDefinitions["vector::config::dot_graph::GraphConfig"]
 						description: """
-														Extra graph configuration
+							Extra graph configuration
 
-														Configure output for component when generated with graph command
-														"""
+							Configure output for component when generated with graph command
+							"""
 						required: false
 					}
 					inputs: {
@@ -100,16 +47,16 @@ generated: configuration: {
 							default: []
 						}
 						description: """
-														A list of upstream [source][sources] or [transform][transforms] IDs.
+							A list of upstream [source][sources] or [transform][transforms] IDs.
 
-														Wildcards (`*`) are supported.
+							Wildcards (`*`) are supported.
 
-														See [configuration][configuration] for more info.
+							See [configuration][configuration] for more info.
 
-														[sources]: https://vector.dev/docs/reference/configuration/sources/
-														[transforms]: https://vector.dev/docs/reference/configuration/transforms/
-														[configuration]: https://vector.dev/docs/reference/configuration/
-														"""
+							[sources]: https://vector.dev/docs/reference/configuration/sources/
+							[transforms]: https://vector.dev/docs/reference/configuration/transforms/
+							[configuration]: https://vector.dev/docs/reference/configuration/
+							"""
 						required: false
 					}
 					file: {
@@ -124,22 +71,22 @@ generated: configuration: {
 									include_headers: {
 										type: bool: default: true
 										description: """
-																						Whether or not the file contains column headers.
+											Whether or not the file contains column headers.
 
-																						When set to `true`, the first row of the CSV file will be read as the header row, and
-																						the values will be used for the names of each column. This is the default behavior.
+											When set to `true`, the first row of the CSV file will be read as the header row, and
+											the values will be used for the names of each column. This is the default behavior.
 
-																						When set to `false`, columns are referred to by their numerical index.
-																						"""
+											When set to `false`, columns are referred to by their numerical index.
+											"""
 										required: false
 									}
 									type: {
 										required: true
 										type: string: enum: csv: """
-																									Decodes the file as a [CSV][csv] (comma-separated values) file.
+											Decodes the file as a [CSV][csv] (comma-separated values) file.
 
-																									[csv]: https://wikipedia.org/wiki/Comma-separated_values
-																									"""
+											[csv]: https://wikipedia.org/wiki/Comma-separated_values
+											"""
 										description: "File encoding type."
 									}
 								}
@@ -149,18 +96,18 @@ generated: configuration: {
 							path: {
 								type: string: {}
 								description: """
-																		The path of the enrichment table file.
+									The path of the enrichment table file.
 
-																		Currently, only [CSV][csv] files are supported.
+									Currently, only [CSV][csv] files are supported.
 
-																		[csv]: https://en.wikipedia.org/wiki/Comma-separated_values
-																		"""
+									[csv]: https://en.wikipedia.org/wiki/Comma-separated_values
+									"""
 								required: true
 							}
 						}
 						description:   "File-specific settings."
 						required:      true
-						relevant_when: "type = \"file\""
+						relevant_when: #"type = "file""#
 					}
 					schema: {
 						type: object: options: "*": {
@@ -169,52 +116,52 @@ generated: configuration: {
 							description: "Represents mapped log field names and types."
 						}
 						description: """
-														Key/value pairs representing mapped log field names and types.
+							Key/value pairs representing mapped log field names and types.
 
-														This is used to coerce log fields from strings into their proper types. The available types are listed in the `Types` list below.
+							This is used to coerce log fields from strings into their proper types. The available types are listed in the `Types` list below.
 
-														Timestamp coercions need to be prefaced with `timestamp|`, for example `"timestamp|%F"`. Timestamp specifiers can use either of the following:
+							Timestamp coercions need to be prefaced with `timestamp|`, for example `"timestamp|%F"`. Timestamp specifiers can use either of the following:
 
-														1. One of the built-in-formats listed in the `Timestamp Formats` table below.
-														2. The [time format specifiers][chrono_fmt] from Rust’s `chrono` library.
+							1. One of the built-in-formats listed in the `Timestamp Formats` table below.
+							2. The [time format specifiers][chrono_fmt] from Rust’s `chrono` library.
 
-														Types
+							Types
 
-														- **`bool`**
-														- **`string`**
-														- **`float`**
-														- **`integer`**
-														- **`date`**
-														- **`timestamp`** (see the table below for formats)
+							- **`bool`**
+							- **`string`**
+							- **`float`**
+							- **`integer`**
+							- **`date`**
+							- **`timestamp`** (see the table below for formats)
 
-														Timestamp Formats
+							Timestamp Formats
 
-														| Format               | Description                                                                      | Example                          |
-														|----------------------|----------------------------------------------------------------------------------|----------------------------------|
-														| `%F %T`              | `YYYY-MM-DD HH:MM:SS`                                                            | `2020-12-01 02:37:54`            |
-														| `%v %T`              | `DD-Mmm-YYYY HH:MM:SS`                                                           | `01-Dec-2020 02:37:54`           |
-														| `%FT%T`              | [ISO 8601][iso8601]/[RFC 3339][rfc3339], without time zone                       | `2020-12-01T02:37:54`            |
-														| `%FT%TZ`             | [ISO 8601][iso8601]/[RFC 3339][rfc3339], UTC                                     | `2020-12-01T09:37:54Z`           |
-														| `%+`                 | [ISO 8601][iso8601]/[RFC 3339][rfc3339], UTC, with time zone                     | `2020-12-01T02:37:54-07:00`      |
-														| `%a, %d %b %Y %T`    | [RFC 822][rfc822]/[RFC 2822][rfc2822], without time zone                         | `Tue, 01 Dec 2020 02:37:54`      |
-														| `%a %b %e %T %Y`     | [ctime][ctime] format                                                            | `Tue Dec 1 02:37:54 2020`        |
-														| `%s`                 | [UNIX timestamp][unix_ts]                                                        | `1606790274`                     |
-														| `%a %d %b %T %Y`     | [date][date] command, without time zone                                          | `Tue 01 Dec 02:37:54 2020`       |
-														| `%a %d %b %T %Z %Y`  | [date][date] command, with time zone                                             | `Tue 01 Dec 02:37:54 PST 2020`   |
-														| `%a %d %b %T %z %Y`  | [date][date] command, with numeric time zone                                     | `Tue 01 Dec 02:37:54 -0700 2020` |
-														| `%a %d %b %T %#z %Y` | [date][date] command, with numeric time zone (minutes can be missing or present) | `Tue 01 Dec 02:37:54 -07 2020`   |
+							| Format               | Description                                                                      | Example                          |
+							|----------------------|----------------------------------------------------------------------------------|----------------------------------|
+							| `%F %T`              | `YYYY-MM-DD HH:MM:SS`                                                            | `2020-12-01 02:37:54`            |
+							| `%v %T`              | `DD-Mmm-YYYY HH:MM:SS`                                                           | `01-Dec-2020 02:37:54`           |
+							| `%FT%T`              | [ISO 8601][iso8601]/[RFC 3339][rfc3339], without time zone                       | `2020-12-01T02:37:54`            |
+							| `%FT%TZ`             | [ISO 8601][iso8601]/[RFC 3339][rfc3339], UTC                                     | `2020-12-01T09:37:54Z`           |
+							| `%+`                 | [ISO 8601][iso8601]/[RFC 3339][rfc3339], UTC, with time zone                     | `2020-12-01T02:37:54-07:00`      |
+							| `%a, %d %b %Y %T`    | [RFC 822][rfc822]/[RFC 2822][rfc2822], without time zone                         | `Tue, 01 Dec 2020 02:37:54`      |
+							| `%a %b %e %T %Y`     | [ctime][ctime] format                                                            | `Tue Dec 1 02:37:54 2020`        |
+							| `%s`                 | [UNIX timestamp][unix_ts]                                                        | `1606790274`                     |
+							| `%a %d %b %T %Y`     | [date][date] command, without time zone                                          | `Tue 01 Dec 02:37:54 2020`       |
+							| `%a %d %b %T %Z %Y`  | [date][date] command, with time zone                                             | `Tue 01 Dec 02:37:54 PST 2020`   |
+							| `%a %d %b %T %z %Y`  | [date][date] command, with numeric time zone                                     | `Tue 01 Dec 02:37:54 -0700 2020` |
+							| `%a %d %b %T %#z %Y` | [date][date] command, with numeric time zone (minutes can be missing or present) | `Tue 01 Dec 02:37:54 -07 2020`   |
 
-														[date]: https://man7.org/linux/man-pages/man1/date.1.html
-														[ctime]: https://www.cplusplus.com/reference/ctime
-														[unix_ts]: https://en.wikipedia.org/wiki/Unix_time
-														[rfc822]: https://tools.ietf.org/html/rfc822#section-5
-														[rfc2822]: https://tools.ietf.org/html/rfc2822#section-3.3
-														[iso8601]: https://en.wikipedia.org/wiki/ISO_8601
-														[rfc3339]: https://tools.ietf.org/html/rfc3339
-														[chrono_fmt]: https://docs.rs/chrono/latest/chrono/format/strftime/index.html#specifiers
-														"""
+							[date]: https://man7.org/linux/man-pages/man1/date.1.html
+							[ctime]: https://www.cplusplus.com/reference/ctime
+							[unix_ts]: https://en.wikipedia.org/wiki/Unix_time
+							[rfc822]: https://tools.ietf.org/html/rfc822#section-5
+							[rfc2822]: https://tools.ietf.org/html/rfc2822#section-3.3
+							[iso8601]: https://en.wikipedia.org/wiki/ISO_8601
+							[rfc3339]: https://tools.ietf.org/html/rfc3339
+							[chrono_fmt]: https://docs.rs/chrono/latest/chrono/format/strftime/index.html#specifiers
+							"""
 						required:      false
-						relevant_when: "type = \"file\""
+						relevant_when: #"type = "file""#
 					}
 					filter: {
 						type: object: options: {
@@ -222,64 +169,64 @@ generated: configuration: {
 								type: uint: default: 4
 								description:   "Number of slots in each bucket"
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							concurrent_scanning: {
 								type: bool: default: false
 								description: """
-																		If set to true scanning will not block insertions.
-																		This may affect behavior since blocking scans would free up space before insertions.
+									If set to true scanning will not block insertions.
+									This may affect behavior since blocking scans would free up space before insertions.
 
-																		By default, scanning is blocking.
-																		"""
+									By default, scanning is blocking.
+									"""
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							counter_bits: {
 								type: uint: default: 8
 								description:   "Number of bits to use to track counter. This will limit the max value."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							counter_enabled: {
 								type: bool: default: false
 								description:   "Can be set to true to track a count alongside hashes."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							counter_field: {
 								type: string: default: ""
 								description:   "Field in the incoming value used as the counter increment override."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							counter_insertion_increment: {
 								type: int: default: 1
 								description:   "The amount to increment the counter by on every insertion. Negative values are allowed."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							counter_lookup_increment: {
 								type: int: default: 1
 								description:   "The amount to increment the counter by on every lookup. Negative values are allowed."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							export_interval: {
 								type: uint: {}
 								description: """
-																		The interval used for exporting data.
+									The interval used for exporting data.
 
-																		By default, export is only done on exit.
-																		"""
+									By default, export is only done on exit.
+									"""
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							fingerprint_bits: {
 								type: uint: default: 8
 								description:   "Number of bits used for fingerprint."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							lru_aging_strategy: {
 								type: object: options: {
@@ -287,7 +234,7 @@ generated: configuration: {
 										type: uint: {}
 										description:   "Value to decrement by"
 										required:      true
-										relevant_when: "strategy = \"decrement\""
+										relevant_when: #"strategy = "decrement""#
 									}
 									strategy: {
 										required: false
@@ -303,162 +250,162 @@ generated: configuration: {
 								}
 								description:   "Strategy to use when aging LRU counters at each scan."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							lru_bits: {
 								type: uint: default: 8
 								description: """
-																		Number of bits to use to track LRU counter.
-																		Low bit count will reduce the maximum LRU counter value, making the items expire sooner if
-																		unused.
-																		"""
+									Number of bits to use to track LRU counter.
+									Low bit count will reduce the maximum LRU counter value, making the items expire sooner if
+									unused.
+									"""
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							lru_deletion_enabled: {
 								type: bool: default: false
 								description:   "Can be set to true to delete unused items on scan when LRU is used."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							lru_enabled: {
 								type: bool: default: false
 								description:   "Can be set to true to use LRU strategy for kicking."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							lru_increment: {
 								type: uint: default: 1
 								description:   "Value to increase LRU counter by on each item access."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							lru_starting_value: {
 								type: uint: default: 1
 								description: """
-																		Starting value for LRU counter on item insertion.
-																		Higher value will give newer items a higher probability to stay in the filter.
-																		"""
+									Starting value for LRU counter on item insertion.
+									Higher value will give newer items a higher probability to stay in the filter.
+									"""
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							max_entries: {
 								type: uint: {}
 								description: """
-																		Maximum number of entries that can be stored in the filter (actual capacity will usually be
-																		larger)
-																		"""
+									Maximum number of entries that can be stored in the filter (actual capacity will usually be
+									larger)
+									"""
 								required: true
 							}
 							max_kicks: {
 								type: uint: default: 500
 								description:   "Max number of kicks when experiencing hash collisions."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							persistence_path: {
 								type: string: {}
 								description: """
-																		Path to the file to export data to periodically and on exit.
-																		Data will be imported from this file on startup and reload.
+									Path to the file to export data to periodically and on exit.
+									Data will be imported from this file on startup and reload.
 
-																		If table `reload_behavior` is set to `clear-state` and this is set, the persisted state will
-																		still be read after reload.
-																		"""
+									If table `reload_behavior` is set to `clear-state` and this is set, the persisted state will
+									still be read after reload.
+									"""
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							scanning_threads: {
 								type: uint: {}
 								description: """
-																		Number of threads to use for scanning and updating LRU/TTL.
+									Number of threads to use for scanning and updating LRU/TTL.
 
-																		By default, scanning is single threaded.
-																		"""
+									By default, scanning is single threaded.
+									"""
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							ttl_bits: {
 								type: uint: default: 8
 								description: """
-																		Number of bits to use to track TTL. Low bit count will reduce maximum TTL and also require a
-																		worse resolution to keep working.
-																		"""
+									Number of bits to use to track TTL. Low bit count will reduce maximum TTL and also require a
+									worse resolution to keep working.
+									"""
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							ttl_enabled: {
 								type: bool: default: true
 								description:   "Can be set to true to also track TTL for entries."
 								required:      false
-								relevant_when: "type = \"cuckoo\""
+								relevant_when: #"type = "cuckoo""#
 							}
 							type: {
 								required: true
 								type: string: enum: {
 									cuckoo: """
-																					Cuckoo filter
+										Cuckoo filter
 
-																					Supports removal by accepting null values for keys, as well as TTL and LRU.
-																					"""
+										Supports removal by accepting null values for keys, as well as TTL and LRU.
+										"""
 									bloom: """
-																					Bloom filter
+										Bloom filter
 
-																					Only supports insertion and presence check, no TTL
-																					"""
+										Only supports insertion and presence check, no TTL
+										"""
 								}
 								description: "The probabilistic filter to use."
 							}
 						}
 						description: """
-														Set to make the table act as a probabilistic filter instead of storing original values. This
-														will prevent reading values from the table - found keys will have empty value.
-														"""
+							Set to make the table act as a probabilistic filter instead of storing original values. This
+							will prevent reading values from the table - found keys will have empty value.
+							"""
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					flush_interval: {
 						type: uint: {}
 						description: """
-														The interval used for making writes visible in the table.
-														Longer intervals might get better performance,
-														but there is a longer delay before the data is visible in the table.
-														Since every TTL scan makes its changes visible, only use this value
-														if it is shorter than the `scan_interval`.
+							The interval used for making writes visible in the table.
+							Longer intervals might get better performance,
+							but there is a longer delay before the data is visible in the table.
+							Since every TTL scan makes its changes visible, only use this value
+							if it is shorter than the `scan_interval`.
 
-														NOTE: For cuckoo filter, all writes are visible immediately. Flush interval still defines
-														when metrics for cuckoo filter are made visible.
+							NOTE: For cuckoo filter, all writes are visible immediately. Flush interval still defines
+							when metrics for cuckoo filter are made visible.
 
-														By default, all writes are made visible immediately.
-														"""
+							By default, all writes are made visible immediately.
+							"""
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					internal_metrics: {
 						type: object: options: include_key_tag: {
 							type: bool: default: false
 							description: """
-																		Determines whether to include the key tag on internal metrics.
+								Determines whether to include the key tag on internal metrics.
 
-																		This is useful for distinguishing between different keys while monitoring. However, the tag's
-																		cardinality is unbounded.
-																		"""
+								This is useful for distinguishing between different keys while monitoring. However, the tag's
+								cardinality is unbounded.
+								"""
 							required: false
 						}
 						description:   "Configuration of internal metrics"
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					max_byte_size: {
 						type: uint: {}
 						description: """
-														Maximum size of the table in bytes. All insertions that make
-														this table bigger than the maximum size are rejected.
+							Maximum size of the table in bytes. All insertions that make
+							this table bigger than the maximum size are rejected.
 
-														By default, there is no size limit.
-														"""
+							By default, there is no size limit.
+							"""
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					reload_behavior: {
 						type: string: {
@@ -470,36 +417,36 @@ generated: configuration: {
 						}
 						description:   "Behavior for memory table state on configuration reload."
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					scan_interval: {
 						type: uint: default: 30
 						description: """
-														The scan interval used to look for expired records. This is provided
-														as an optimization to ensure that TTL is updated, but without doing
-														too many cache scans.
-														"""
+							The scan interval used to look for expired records. This is provided
+							as an optimization to ensure that TTL is updated, but without doing
+							too many cache scans.
+							"""
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					source_config: {
 						type: object: options: {
 							export_batch_size: {
 								type: uint: {}
 								description: """
-																		Batch size for data exporting. Used to prevent exporting entire table at
-																		once and blocking the system.
+									Batch size for data exporting. Used to prevent exporting entire table at
+									once and blocking the system.
 
-																		By default, batches are not used and entire table is exported.
-																		"""
+									By default, batches are not used and entire table is exported.
+									"""
 								required: false
 							}
 							export_expired_items: {
 								type: bool: default: false
 								description: """
-																		Set to true to export expired items via the `expired` output port.
-																		Expired items ignore other settings and are exported as they are flushed from the table.
-																		"""
+									Set to true to export expired items via the `expired` output port.
+									Expired items ignore other settings and are exported as they are flushed from the table.
+									"""
 								required: false
 							}
 							export_interval: {
@@ -510,93 +457,93 @@ generated: configuration: {
 							remove_after_export: {
 								type: bool: default: false
 								description: """
-																		If set to true, all data will be removed from cache after exporting.
-																		Only valid if used as a source and export_interval > 0
+									If set to true, all data will be removed from cache after exporting.
+									Only valid if used as a source and `export_interval` is greater than 0.
 
-																		By default, export will not remove data from cache
-																		"""
+									By default, export will not remove data from cache
+									"""
 								required: false
 							}
 							source_key: {
 								type: string: {}
 								description: """
-																		Key to use for this component when used as a source. This must be different from the
-																		component key.
-																		"""
+									Key to use for this component when used as a source. This must be different from the
+									component key.
+									"""
 								required: true
 							}
 						}
 						description:   "Configuration for source functionality."
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					ttl: {
 						type: uint: default: 600
 						description: """
-														TTL (time-to-live in seconds) is used to limit the lifetime of data stored in the cache.
-														When TTL expires, data behind a specific key in the cache is removed.
-														TTL is reset when the key is replaced.
-														"""
+							TTL (time-to-live in seconds) is used to limit the lifetime of data stored in the cache.
+							When TTL expires, data behind a specific key in the cache is removed.
+							TTL is reset when the key is replaced.
+							"""
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					ttl_field: {
 						type: string: default: ""
 						description:   "Field in the incoming value used as the TTL override."
 						required:      false
-						relevant_when: "type = \"memory\""
+						relevant_when: #"type = "memory""#
 					}
 					locale: {
 						type: string: default: "en"
 						description: """
-														The locale to use when querying the database.
+							The locale to use when querying the database.
 
-														MaxMind includes localized versions of some of the fields within their database, such as
-														country name. This setting can control which of those localized versions are returned by the
-														transform.
+							`MaxMind` includes localized versions of some of the fields within their database, such as
+							country name. This setting can control which of those localized versions are returned by the
+							transform.
 
-														More information on which portions of the geolocation data are localized, and what languages
-														are available, can be found [here][locale_docs].
+							More information on which portions of the geolocation data are localized, and what languages
+							are available, can be found [here][locale_docs].
 
-														[locale_docs]: https://support.maxmind.com/hc/en-us/articles/4414877149467-IP-Geolocation-Data#h_01FRRGRYTGZB29ERDBZCX3MR8Q
-														"""
+							[locale_docs]: https://support.maxmind.com/hc/en-us/articles/4414877149467-IP-Geolocation-Data#h_01FRRGRYTGZB29ERDBZCX3MR8Q
+							"""
 						required:      false
-						relevant_when: "type = \"geoip\""
+						relevant_when: #"type = "geoip""#
 					}
 					path: {
 						type: string: {}
 						description: """
-														Path to the [MaxMind GeoIP2][geoip2] or [GeoLite2 binary city database file][geolite2]
-														(**GeoLite2-City.mmdb**).
+							Path to the [MaxMind GeoIP2][geoip2] or [GeoLite2 binary city database file][geolite2]
+							(**GeoLite2-City.mmdb**).
 
-														Other databases, such as the country database, are not supported.
-														`mmdb` enrichment table can be used for other databases.
+							Other databases, such as the country database, are not supported.
+							`mmdb` enrichment table can be used for other databases.
 
-														[geoip2]: https://dev.maxmind.com/geoip/geoip2/downloadable
-														[geolite2]: https://dev.maxmind.com/geoip/geoip2/geolite2/#Download_Access
-														"""
+							[geoip2]: https://dev.maxmind.com/geoip/geoip2/downloadable
+							[geolite2]: https://dev.maxmind.com/geoip/geoip2/geolite2/#Download_Access
+							"""
 						required:      true
-						relevant_when: "type = \"geoip\" or type = \"mmdb\""
+						relevant_when: #"type = "geoip" or type = "mmdb""#
 					}
 					type: {
 						required: true
 						type: string: enum: {
 							file: "Exposes data from a static file as an enrichment table."
 							memory: """
-																	Exposes data from a memory cache as an enrichment table. The cache can be written to using
-																	a sink.
-																	"""
+								Exposes data from a memory cache as an enrichment table. The cache can be written to using
+								a sink.
+								"""
 							geoip: """
-																	Exposes data from a [MaxMind][maxmind] [GeoIP2][geoip2] database as an enrichment table.
+								Exposes data from a [MaxMind][maxmind] [GeoIP2][geoip2] database as an enrichment table.
 
-																	[maxmind]: https://www.maxmind.com/
-																	[geoip2]: https://www.maxmind.com/en/geoip2-databases
-																	"""
+								[maxmind]: https://www.maxmind.com/
+								[geoip2]: https://www.maxmind.com/en/geoip2-databases
+								"""
 							mmdb: """
-																	Exposes data from a [MaxMind][maxmind] database as an enrichment table.
+								Exposes data from a [MaxMind][maxmind] database as an enrichment table.
 
-																	[maxmind]: https://www.maxmind.com/
-																	"""
+								[maxmind]: https://www.maxmind.com/
+								"""
 						}
 						description: "enrichment table type"
 					}
@@ -605,6 +552,7 @@ generated: configuration: {
 				required:    true
 			}
 			description: "All configured enrichment tables."
+			required:    false
 			group:       "pipeline_components"
 		}
 		healthchecks: {
@@ -631,6 +579,7 @@ generated: configuration: {
 				}
 			}
 			description: "Healthcheck options."
+			required:    false
 			group:       "global_options"
 		}
 		schema: {
@@ -660,7 +609,9 @@ generated: configuration: {
 						See the [Log Namespacing guide](/guides/level-up/log_namespace/) for detailed information
 						about when to use Vector namespace mode and how to migrate from legacy mode.
 						"""
-					warnings: ["Enabling log namespacing currently does not work when disk buffers are used. Avoid combining `schema.log_namespace = true` with disk buffers until [#18574](https://github.com/vectordotdev/vector/issues/18574) is resolved."]
+					warnings: [
+						"Enabling log namespacing currently does not work when disk buffers are used. Avoid combining `schema.log_namespace = true` with disk buffers until [#18574](https://github.com/vectordotdev/vector/issues/18574) is resolved."
+					]
 					required: false
 				}
 				validation: {
@@ -685,7 +636,8 @@ generated: configuration: {
 
 				If you encounter issues with these features, please [report them here](https://github.com/vectordotdev/vector/issues/new?template=bug.yml).
 				"""
-			group: "schema"
+			required: false
+			group:    "schema"
 		}
 		secret: {
 			type: object: options: "*": {
@@ -694,41 +646,41 @@ generated: configuration: {
 						type: string: {}
 						description:   "File path to read secrets from."
 						required:      true
-						relevant_when: "type = \"file\" or type = \"directory\""
+						relevant_when: #"type = "file" or type = "directory""#
 					}
 					remove_trailing_whitespace: {
 						type: bool: default: false
 						description:   "Remove trailing whitespace from file contents."
 						required:      false
-						relevant_when: "type = \"directory\""
+						relevant_when: #"type = "directory""#
 					}
 					command: {
 						type: array: items: type: string: {}
 						description: """
-														Command arguments to execute.
+							Command arguments to execute.
 
-														The path to the script or binary must be the first argument.
-														"""
+							The path to the script or binary must be the first argument.
+							"""
 						required:      true
-						relevant_when: "type = \"exec\""
+						relevant_when: #"type = "exec""#
 					}
 					protocol: {
 						type: object: options: {
 							backend_config: {
 								type: "*": {}
 								description: """
-																		The configuration to pass to the secrets executable. This is the `config` field in the
-																		backend request. Refer to the documentation of your `backend_type `to see which options
-																		are required to be set.
-																		"""
-								required:      false
-								relevant_when: "version = \"v1_1\""
+									The configuration to pass to the secrets executable. This is the `config` field in the
+									backend request. Refer to the documentation of your `backend_type `to see which options
+									are required to be set.
+									"""
+								required:      true
+								relevant_when: #"version = "v1_1""#
 							}
 							backend_type: {
 								type: string: {}
 								description:   "The name of the backend. This is `type` field in the backend request."
 								required:      true
-								relevant_when: "version = \"v1_1\""
+								relevant_when: #"version = "v1_1""#
 							}
 							version: {
 								required: false
@@ -744,253 +696,47 @@ generated: configuration: {
 						}
 						description:   "Settings for the protocol between Vector and the secrets executable."
 						required:      false
-						relevant_when: "type = \"exec\""
+						relevant_when: #"type = "exec""#
 					}
 					timeout: {
 						type: uint: default: 5
 						description:   "The timeout, in seconds, to wait for the command to complete."
 						required:      false
-						relevant_when: "type = \"exec\""
+						relevant_when: #"type = "exec""#
 					}
 					auth: {
-						type: object: options: {
-							access_key_id: {
-								type: string: examples: ["AKIAIOSFODNN7EXAMPLE"]
-								description: "The AWS access key ID."
-								required:    true
-							}
-							assume_role: {
-								type: string: examples: ["arn:aws:iam::123456789098:role/my_role"]
-								description: """
-																		The ARN of an [IAM role][iam_role] to assume.
-
-																		[iam_role]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles.html
-																		"""
-								required: true
-							}
-							external_id: {
-								type: string: examples: ["randomEXAMPLEidString"]
-								description: """
-																		The optional unique external ID in conjunction with role to assume.
-
-																		[external_id]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-user_externalid.html
-																		"""
-								required: false
-							}
-							region: {
-								type: string: examples: ["us-west-2"]
-								description: """
-																		The [AWS region][aws_region] to send STS requests to.
-
-																		If not set, this defaults to the configured region
-																		for the service itself.
-
-																		[aws_region]: https://docs.aws.amazon.com/general/latest/gr/rande.html#regional-endpoints
-																		"""
-								required: false
-							}
-							secret_access_key: {
-								type: string: examples: ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]
-								description: "The AWS secret access key."
-								required:    true
-							}
-							session_name: {
-								type: string: examples: ["vector-indexer-role"]
-								description: """
-																		The optional [RoleSessionName][role_session_name] is a unique session identifier for your assumed role.
-
-																		Should be unique per principal or reason.
-																		If not set, the session name is autogenerated like assume-role-provider-1736428351340
-
-																		[role_session_name]: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
-																		"""
-								required: false
-							}
-							session_token: {
-								type: string: examples: ["AQoDYXdz...AQoDYXdz..."]
-								description: """
-																		The AWS session token.
-																		See [AWS temporary credentials](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_use-resources.html)
-																		"""
-								required: false
-							}
-							credentials_file: {
-								type: string: examples: ["/my/aws/credentials"]
-								description: "Path to the credentials file."
-								required:    true
-							}
-							profile: {
-								type: string: {
-									default: "default"
-									examples: ["develop"]
-								}
-								description: """
-																		The credentials profile to use.
-
-																		Used to select AWS credentials from a provided credentials file.
-																		"""
-								required: false
-							}
-							imds: {
-								type: object: options: {
-									connect_timeout_seconds: {
-										type: uint: {
-											default: 1
-											unit:    "seconds"
-										}
-										description: "Connect timeout for IMDS."
-										required:    false
-									}
-									max_attempts: {
-										type: uint: default: 4
-										description: "Number of IMDS retries for fetching tokens and metadata."
-										required:    false
-									}
-									read_timeout_seconds: {
-										type: uint: {
-											default: 1
-											unit:    "seconds"
-										}
-										description: "Read timeout for IMDS."
-										required:    false
-									}
-								}
-								description: "Configuration for authenticating with AWS through IMDS."
-								required:    false
-							}
-							load_timeout_secs: {
-								type: uint: {
-									examples: [30]
-									unit: "seconds"
-								}
-								description: """
-																		Timeout for successfully loading any credentials, in seconds.
-
-																		Relevant when the default credentials chain or `assume_role` is used.
-																		"""
-								required: false
-							}
-						}
+						type:          _schemaDefinitions["vector::aws::auth::AwsAuthentication"]
 						description:   "Configuration of the authentication strategy for interacting with AWS services."
 						required:      false
-						relevant_when: "type = \"aws_secrets_manager\""
+						relevant_when: #"type = "aws_secrets_manager""#
 					}
 					secret_id: {
 						type: string: {}
 						description:   "ID of the secret to resolve."
 						required:      true
-						relevant_when: "type = \"aws_secrets_manager\""
+						relevant_when: #"type = "aws_secrets_manager""#
 					}
 					tls: {
-						type: object: options: {
-							alpn_protocols: {
-								type: array: items: type: string: examples: ["h2"]
-								description: """
-																		Sets the list of supported ALPN protocols.
-
-																		Declare the supported ALPN protocols, which are used during negotiation with a peer. They are prioritized in the order
-																		that they are defined.
-																		"""
-								required: false
-							}
-							ca_file: {
-								type: string: examples: ["/path/to/certificate_authority.crt"]
-								description: """
-																		Absolute path to an additional CA certificate file.
-
-																		The certificate must be in the DER or PEM (X.509) format. Additionally, the certificate can be provided as an inline string in PEM format.
-																		"""
-								required: false
-							}
-							crt_file: {
-								type: string: examples: ["/path/to/host_certificate.crt"]
-								description: """
-																		Absolute path to a certificate file used to identify this server.
-
-																		The certificate must be in DER, PEM (X.509), or PKCS#12 format. Additionally, the certificate can be provided as
-																		an inline string in PEM format.
-
-																		If this is set _and_ is not a PKCS#12 archive, `key_file` must also be set.
-																		"""
-								required: false
-							}
-							key_file: {
-								type: string: examples: ["/path/to/host_certificate.key"]
-								description: """
-																		Absolute path to a private key file used to identify this server.
-
-																		The key must be in DER or PEM (PKCS#8) format. Additionally, the key can be provided as an inline string in PEM format.
-																		"""
-								required: false
-							}
-							key_pass: {
-								type: string: examples: ["${KEY_PASS_ENV_VAR}", "PassWord1"]
-								description: """
-																		Passphrase used to unlock the encrypted key file.
-
-																		This has no effect unless `key_file` is set.
-																		"""
-								required: false
-							}
-							server_name: {
-								type: string: examples: ["www.example.com"]
-								description: """
-																		Server name to use when using Server Name Indication (SNI).
-
-																		Only relevant for outgoing connections.
-																		"""
-								required: false
-							}
-							verify_certificate: {
-								type: bool: {}
-								description: """
-																		Enables certificate verification. For components that create a server, this requires that the
-																		client connections have a valid client certificate. For components that initiate requests,
-																		this validates that the upstream has a valid certificate.
-
-																		If enabled, certificates must not be expired and must be issued by a trusted
-																		issuer. This verification operates in a hierarchical manner, checking that the leaf certificate (the
-																		certificate presented by the client/server) is not only valid, but that the issuer of that certificate is also valid, and
-																		so on, until the verification process reaches a root certificate.
-
-																		Do NOT set this to `false` unless you understand the risks of not verifying the validity of certificates.
-																		"""
-								required: false
-							}
-							verify_hostname: {
-								type: bool: {}
-								description: """
-																		Enables hostname verification.
-
-																		If enabled, the hostname used to connect to the remote host must be present in the TLS certificate presented by
-																		the remote host, either as the Common Name or as an entry in the Subject Alternative Name extension.
-
-																		Only relevant for outgoing connections.
-
-																		Do NOT set this to `false` unless you understand the risks of not verifying the remote hostname.
-																		"""
-								required: false
-							}
-						}
+						type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsConfig>"]
 						description:   "TLS configuration."
 						required:      false
-						relevant_when: "type = \"aws_secrets_manager\""
+						relevant_when: #"type = "aws_secrets_manager""#
 					}
 					endpoint: {
 						type: string: examples: ["http://127.0.0.0:5000/path/to/service"]
 						description:   "Custom endpoint for use with AWS-compatible services."
 						required:      false
-						relevant_when: "type = \"aws_secrets_manager\""
+						relevant_when: #"type = "aws_secrets_manager""#
 					}
 					region: {
 						type: string: examples: ["us-east-1"]
 						description: """
-														The [AWS region][aws_region] of the target service.
+							The [AWS region][aws_region] of the target service.
 
-														[aws_region]: https://docs.aws.amazon.com/general/latest/gr/rande.html#regional-endpoints
-														"""
+							[aws_region]: https://docs.aws.amazon.com/general/latest/gr/rande.html#regional-endpoints
+							"""
 						required:      false
-						relevant_when: "type = \"aws_secrets_manager\""
+						relevant_when: #"type = "aws_secrets_manager""#
 					}
 					type: {
 						required: true
@@ -1003,254 +749,126 @@ generated: configuration: {
 						description: "secret type"
 					}
 				}
-				description: "A secret backend."
-				common:      false
-				required:    true
+				description: """
+					Configuration options to retrieve secrets from external backend in order to avoid storing secrets in plaintext
+					in Vector config. Multiple backends can be configured. Use `SECRET[<backend_name>.<secret_key>]` to tell Vector to retrieve the secret. This placeholder is replaced by the secret
+					retrieved from the relevant backend.
+
+					When `type` is `exec`, the provided command will be run and provided a list of
+					secrets to fetch, determined from the configuration file, on stdin as JSON in the format:
+
+					```json
+					{"version": "1.0", "secrets": ["secret1", "secret2"]}
+					```
+
+					The executable is expected to respond with the values of these secrets on stdout, also as JSON, in the format:
+
+					```json
+					{
+					    "secret1": {"value": "secret_value", "error": null},
+					    "secret2": {"value": null, "error": "could not fetch the secret"}
+					}
+					```
+					If an `error` is returned for any secrets, or if the command exits with a non-zero status code,
+					Vector will log the errors and exit.
+
+					Otherwise, the secret must be a JSON text string with key/value pairs. For example:
+					```json
+					{
+					    "username": "test",
+					    "password": "example-password"
+					}
+					```
+
+					If an error occurred while reading the file or retrieving the secrets, Vector logs the error and exits.
+
+					Secrets are loaded when Vector starts or if Vector receives a `SIGHUP` signal triggering its
+					configuration reload process.
+					"""
+				required: true
 			}
 			description: "All configured secrets backends."
+			required:    false
 			group:       "secrets"
 		}
 		sinks: {
 			type: object: options: "*": {
 				type: object: options: {
 					buffer: {
-						type: object: options: {
-							when_full: {
-								type: string: {
-									enum: {
-										block: """
-																					Wait for free space in the buffer.
-
-																					This applies backpressure up the topology, signalling that sources should slow down
-																					the acceptance/consumption of events. This means that while no data is lost, data will pile
-																					up at the edge.
-																					"""
-										drop_newest: """
-																					Drops the event instead of waiting for free space in buffer.
-
-																					The event will be intentionally dropped. This mode is typically used when performance is the
-																					highest priority, and it is preferable to temporarily lose events rather than cause a
-																					slowdown in the acceptance/consumption of events.
-																					"""
-									}
-									default: "block"
-								}
-								description: "Event handling behavior when a buffer is full."
-								required:    false
-							}
-							max_events: {
-								type: uint: default: 500
-								required:      false
-								description:   "The maximum number of events allowed in the buffer."
-								relevant_when: "type = \"memory\""
-							}
-							max_size: {
-								type: uint: unit: "bytes"
-								required: true
-								description: """
-																		The maximum allowed amount of allocated memory the buffer can hold.
-
-																		If `type = "disk"` then must be at least ~256 megabytes (268435488 bytes).
-																		"""
-							}
-							type: {
-								required: false
-								type: string: {
-									enum: {
-										memory: """
-																					Events are buffered in memory.
-
-																					This is more performant, but less durable. Data will be lost if Vector is restarted
-																					forcefully or crashes.
-																					"""
-										disk: """
-																					Events are buffered on disk.
-
-																					This is less performant, but more durable. Data that has been synchronized to disk will not
-																					be lost if Vector is restarted forcefully or crashes.
-
-																					Data is synchronized to disk every 500ms.
-																					"""
-									}
-									default: "memory"
-								}
-								description: "The type of buffer to use."
-							}
-						}
+						type: _schemaDefinitions["derived::vector_buffers::config::BufferType::6c60e9549d874ce4350c077a"]
 						description: """
-														Configures the buffering behavior for this sink.
+							Configures the buffering behavior for this sink.
 
-														More information about the individual buffer types, and buffer behavior, can be found in the
-														[Buffering Model][buffering_model] section.
+							More information about the individual buffer types, and buffer behavior, can be found in the
+							[Buffering Model][buffering_model] section.
 
-														[buffering_model]: /docs/architecture/buffering-model/
-														"""
+							[buffering_model]: /docs/architecture/buffering-model/
+							"""
 						required: false
 					}
 					graph: {
-						type: object: options: {
-							edge_attributes: {
-								type: object: {
-									options: "*": {
-										type: object: {
-											options: "*": {
-												type: string: {}
-												required:    true
-												description: "A single graph edge attribute in graphviz DOT language."
-											}
-											examples: [{
-												color: "red"
-												label: "Example Edge"
-												width: "5.0"
-											}]
-										}
-										description: "A collection of graph edge attributes in graphviz DOT language, related to a single input component."
-										required:    true
-									}
-									examples: [{
-										example_input: {
-											color: "red"
-											label: "Example Edge"
-											width: "5.0"
-										}
-									}]
-								}
-								description: """
-																		Edge attributes to add to the edges linked to this component's node in resulting graph
-
-																		They are added to the edge as provided
-																		"""
-								required: false
-							}
-							node_attributes: {
-								type: object: {
-									options: "*": {
-										type: string: {}
-										required:    true
-										description: "A single graph node attribute in graphviz DOT language."
-									}
-									examples: [{
-										color: "red"
-										name:  "Example Node"
-										width: "5.0"
-									}]
-								}
-								description: """
-																		Node attributes to add to this component's node in resulting graph
-
-																		They are added to the node as provided
-																		"""
-								required: false
-							}
-						}
+						type: _schemaDefinitions["vector::config::dot_graph::GraphConfig"]
 						description: """
-														Extra graph configuration
+							Extra graph configuration
 
-														Configure output for component when generated with graph command
-														"""
+							Configure output for component when generated with graph command
+							"""
 						required: false
 					}
 					healthcheck: {
-						type: object: options: {
-							enabled: {
-								type: bool: default: true
-								description: "Whether or not to check the health of the sink when Vector starts up."
-								required:    false
-							}
-							timeout: {
-								type: float: {
-									default: 10.0
-									unit:    "seconds"
-								}
-								description: "Timeout duration for healthcheck in seconds."
-								required:    false
-							}
-							uri: {
-								type: string: {}
-								description: """
-																		The full URI to make HTTP healthcheck requests to.
-
-																		This must be a valid URI, which requires at least the scheme and host. All other
-																		components -- port, path, etc -- are allowed as well.
-																		"""
-								required: false
-							}
-						}
+						type:        _schemaDefinitions["derived::d1a2a37da28b48074a6aa38c"]
 						description: "Healthcheck configuration."
 						required:    false
 					}
 					inputs: {
 						type: array: items: type: string: examples: ["my-source-or-transform-id", "prefix-*"]
 						description: """
-														A list of upstream [source][sources] or [transform][transforms] IDs.
+							A list of upstream [source][sources] or [transform][transforms] IDs.
 
-														Wildcards (`*`) are supported.
+							Wildcards (`*`) are supported.
 
-														See [configuration][configuration] for more info.
+							See [configuration][configuration] for more info.
 
-														[sources]: https://vector.dev/docs/reference/configuration/sources/
-														[transforms]: https://vector.dev/docs/reference/configuration/transforms/
-														[configuration]: https://vector.dev/docs/reference/configuration/
-														"""
+							[sources]: https://vector.dev/docs/reference/configuration/sources/
+							[transforms]: https://vector.dev/docs/reference/configuration/transforms/
+							[configuration]: https://vector.dev/docs/reference/configuration/
+							"""
 						required: true
 					}
-					proxy: {
-						type: object: options: {
-							enabled: {
-								type: bool: default: true
-								description: "Enables proxying support."
-								required:    false
-							}
-							http: {
-								type: string: examples: ["http://foo.bar:3128"]
-								description: """
-																		Proxy endpoint to use when proxying HTTP traffic.
-
-																		Must be a valid URI string.
-																		"""
-								required: false
-							}
-							https: {
-								type: string: examples: ["http://foo.bar:3128"]
-								description: """
-																		Proxy endpoint to use when proxying HTTPS traffic.
-
-																		Must be a valid URI string.
-																		"""
-								required: false
-							}
-							no_proxy: {
-								type: array: {
-									items: type: string: examples: ["localhost", ".foo.bar", "*"]
-									default: []
-								}
-								description: """
-																		A list of hosts to avoid proxying.
-
-																		Multiple patterns are allowed:
-
-																		| Pattern             | Example match                                                               |
-																		| ------------------- | --------------------------------------------------------------------------- |
-																		| Domain names        | `example.com` matches requests to `example.com`                     |
-																		| Wildcard domains    | `.example.com` matches requests to `example.com` and its subdomains |
-																		| IP addresses        | `127.0.0.1` matches requests to `127.0.0.1`                         |
-																		| [CIDR][cidr] blocks | `192.168.0.0/16` matches requests to any IP addresses in this range     |
-																		| Splat               | `*` matches all hosts                                                   |
-
-																		[cidr]: https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing
-																		"""
-								required: false
-							}
-						}
+					measure_cpu_usage: {
+						type: bool: default: false
 						description: """
-														Proxy configuration.
+							Enable CPU usage metrics for this sink.
 
-														Configure to proxy traffic through an HTTP(S) proxy when making external requests.
+							When set to `true`, each poll of the sink task, and of the tasks it spawns (such as request
+							building or HTTP connections), is timed using the OS thread CPU clock and the accumulated
+							nanoseconds are reported as the `component_cpu_usage_ns_total` counter, tagged with
+							`component_id`, `component_kind`, and `component_type`.
 
-														Similar to common proxy configuration convention, you can set different proxies
-														to use based on the type of traffic being proxied. You can also set specific hosts that
-														should not be proxied.
-														"""
+							Defaults to `false`. Enable only for sinks where CPU attribution is needed, as it adds a
+							`clock_gettime` call on every future poll.
+
+							CPU spent on threads or tasks that a third-party library manages on its own is not
+							included. Notably, the `kafka` sink compresses batches and performs TLS and network I/O on
+							librdkafka threads.
+
+							On Windows, `component_cpu_usage_ns_total` is a rough estimate: thread CPU time advances
+							only at the scheduler clock tick (typically 15.6 ms), so short polls are counted either as
+							zero or as a whole tick.
+							"""
+						required: false
+					}
+					proxy: {
+						type: _schemaDefinitions["vector_core::config::proxy::ProxyConfig"]
+						description: """
+							Proxy configuration.
+
+							Configure to proxy traffic through an HTTP(S) proxy when making external requests.
+
+							Similar to common proxy configuration convention, you can set different proxies
+							to use based on the type of traffic being proxied. You can also set specific hosts that
+							should not be proxied.
+							"""
 						required: false
 					}
 				}
@@ -1258,131 +876,32 @@ generated: configuration: {
 				required:    true
 			}
 			description: "All configured sinks."
+			required:    false
 			group:       "pipeline_components"
 		}
 		sources: {
 			type: object: options: "*": {
 				type: object: options: {
 					graph: {
-						type: object: options: {
-							edge_attributes: {
-								type: object: {
-									options: "*": {
-										type: object: {
-											options: "*": {
-												type: string: {}
-												required:    true
-												description: "A single graph edge attribute in graphviz DOT language."
-											}
-											examples: [{
-												color: "red"
-												label: "Example Edge"
-												width: "5.0"
-											}]
-										}
-										description: "A collection of graph edge attributes in graphviz DOT language, related to a single input component."
-										required:    true
-									}
-									examples: [{
-										example_input: {
-											color: "red"
-											label: "Example Edge"
-											width: "5.0"
-										}
-									}]
-								}
-								description: """
-																		Edge attributes to add to the edges linked to this component's node in resulting graph
-
-																		They are added to the edge as provided
-																		"""
-								required: false
-							}
-							node_attributes: {
-								type: object: {
-									options: "*": {
-										type: string: {}
-										required:    true
-										description: "A single graph node attribute in graphviz DOT language."
-									}
-									examples: [{
-										color: "red"
-										name:  "Example Node"
-										width: "5.0"
-									}]
-								}
-								description: """
-																		Node attributes to add to this component's node in resulting graph
-
-																		They are added to the node as provided
-																		"""
-								required: false
-							}
-						}
+						type: _schemaDefinitions["vector::config::dot_graph::GraphConfig"]
 						description: """
-														Extra graph configuration
+							Extra graph configuration
 
-														Configure output for component when generated with graph command
-														"""
+							Configure output for component when generated with graph command
+							"""
 						required: false
 					}
 					proxy: {
-						type: object: options: {
-							enabled: {
-								type: bool: default: true
-								description: "Enables proxying support."
-								required:    false
-							}
-							http: {
-								type: string: examples: ["http://foo.bar:3128"]
-								description: """
-																		Proxy endpoint to use when proxying HTTP traffic.
-
-																		Must be a valid URI string.
-																		"""
-								required: false
-							}
-							https: {
-								type: string: examples: ["http://foo.bar:3128"]
-								description: """
-																		Proxy endpoint to use when proxying HTTPS traffic.
-
-																		Must be a valid URI string.
-																		"""
-								required: false
-							}
-							no_proxy: {
-								type: array: {
-									items: type: string: examples: ["localhost", ".foo.bar", "*"]
-									default: []
-								}
-								description: """
-																		A list of hosts to avoid proxying.
-
-																		Multiple patterns are allowed:
-
-																		| Pattern             | Example match                                                               |
-																		| ------------------- | --------------------------------------------------------------------------- |
-																		| Domain names        | `example.com` matches requests to `example.com`                     |
-																		| Wildcard domains    | `.example.com` matches requests to `example.com` and its subdomains |
-																		| IP addresses        | `127.0.0.1` matches requests to `127.0.0.1`                         |
-																		| [CIDR][cidr] blocks | `192.168.0.0/16` matches requests to any IP addresses in this range     |
-																		| Splat               | `*` matches all hosts                                                   |
-
-																		[cidr]: https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing
-																		"""
-								required: false
-							}
-						}
+						type: _schemaDefinitions["vector_core::config::proxy::ProxyConfig"]
 						description: """
-														Proxy configuration.
+							Proxy configuration.
 
-														Configure to proxy traffic through an HTTP(S) proxy when making external requests.
+							Configure to proxy traffic through an HTTP(S) proxy when making external requests.
 
-														Similar to common proxy configuration convention, you can set different proxies
-														to use based on the type of traffic being proxied. You can also set specific hosts that
-														should not be proxied.
-														"""
+							Similar to common proxy configuration convention, you can set different proxies
+							to use based on the type of traffic being proxied. You can also set specific hosts that
+							should not be proxied.
+							"""
 						required: false
 					}
 				}
@@ -1390,101 +909,52 @@ generated: configuration: {
 				required:    true
 			}
 			description: "All configured sources."
+			required:    false
 			group:       "pipeline_components"
 		}
 		transforms: {
 			type: object: options: "*": {
 				type: object: options: {
 					graph: {
-						type: object: options: {
-							edge_attributes: {
-								type: object: {
-									options: "*": {
-										type: object: {
-											options: "*": {
-												type: string: {}
-												required:    true
-												description: "A single graph edge attribute in graphviz DOT language."
-											}
-											examples: [{
-												color: "red"
-												label: "Example Edge"
-												width: "5.0"
-											}]
-										}
-										description: "A collection of graph edge attributes in graphviz DOT language, related to a single input component."
-										required:    true
-									}
-									examples: [{
-										example_input: {
-											color: "red"
-											label: "Example Edge"
-											width: "5.0"
-										}
-									}]
-								}
-								description: """
-																		Edge attributes to add to the edges linked to this component's node in resulting graph
-
-																		They are added to the edge as provided
-																		"""
-								required: false
-							}
-							node_attributes: {
-								type: object: {
-									options: "*": {
-										type: string: {}
-										required:    true
-										description: "A single graph node attribute in graphviz DOT language."
-									}
-									examples: [{
-										color: "red"
-										name:  "Example Node"
-										width: "5.0"
-									}]
-								}
-								description: """
-																		Node attributes to add to this component's node in resulting graph
-
-																		They are added to the node as provided
-																		"""
-								required: false
-							}
-						}
+						type: _schemaDefinitions["vector::config::dot_graph::GraphConfig"]
 						description: """
-														Extra graph configuration
+							Extra graph configuration
 
-														Configure output for component when generated with graph command
-														"""
+							Configure output for component when generated with graph command
+							"""
 						required: false
 					}
 					inputs: {
 						type: array: items: type: string: examples: ["my-source-or-transform-id", "prefix-*"]
 						description: """
-														A list of upstream [source][sources] or [transform][transforms] IDs.
+							A list of upstream [source][sources] or [transform][transforms] IDs.
 
-														Wildcards (`*`) are supported.
+							Wildcards (`*`) are supported.
 
-														See [configuration][configuration] for more info.
+							See [configuration][configuration] for more info.
 
-														[sources]: https://vector.dev/docs/reference/configuration/sources/
-														[transforms]: https://vector.dev/docs/reference/configuration/transforms/
-														[configuration]: https://vector.dev/docs/reference/configuration/
-														"""
+							[sources]: https://vector.dev/docs/reference/configuration/sources/
+							[transforms]: https://vector.dev/docs/reference/configuration/transforms/
+							[configuration]: https://vector.dev/docs/reference/configuration/
+							"""
 						required: true
 					}
 					measure_cpu_usage: {
 						type: bool: default: false
 						description: """
-														Enable CPU usage metrics for this transform.
+							Enable CPU usage metrics for this transform.
 
-														When set to `true`, each poll of the transform task is timed using the OS thread CPU clock
-														and the accumulated nanoseconds are reported as the `component_cpu_usage_ns_total` counter,
-														tagged with `component_id`, `component_kind`, and `component_type`.
+							When set to `true`, each poll of the transform task is timed using the OS thread CPU clock
+							and the accumulated nanoseconds are reported as the `component_cpu_usage_ns_total` counter,
+							tagged with `component_id`, `component_kind`, and `component_type`.
 
-														Defaults to `false`. Enable only for transforms where CPU attribution is needed, as it
-														adds a `clock_gettime` call on every future poll.
-														"""
+							Defaults to `false`. Enable only for transforms where CPU attribution is needed, as it
+							adds a `clock_gettime` call on every future poll.
+
+							On Windows, `component_cpu_usage_ns_total` is a rough estimate: thread CPU time advances
+							only at the scheduler clock tick (typically 15.6 ms), so short polls are counted either as
+							zero or as a whole tick.
+							"""
 						required: false
 					}
 				}
@@ -1492,25 +962,11 @@ generated: configuration: {
 				required:    true
 			}
 			description: "All configured transforms."
+			required:    false
 			group:       "pipeline_components"
 		}
 		acknowledgements: {
-			type: object: options: enabled: {
-				type: bool: {}
-				description: """
-					Controls whether or not end-to-end acknowledgements are enabled.
-
-					When enabled for a sink, any source that supports end-to-end
-					acknowledgements that is connected to that sink waits for events
-					to be acknowledged by **all connected sinks** before acknowledging them at the source.
-
-					Enabling or disabling acknowledgements at the sink level takes precedence over any global
-					[`acknowledgements`][global_acks] configuration.
-
-					[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-					"""
-				required: false
-			}
+			type: _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 			description: """
 				Controls how acknowledgements are handled for all sinks by default.
 
@@ -1519,7 +975,6 @@ generated: configuration: {
 
 				[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 				"""
-			common:   true
 			required: false
 			group:    "global_options"
 		}
@@ -1542,7 +997,8 @@ generated: configuration: {
 
 				Must be greater than 0.
 				"""
-			group: "global_options"
+			required: false
+			group:    "global_options"
 		}
 		data_dir: {
 			type: string: default: "/var/lib/vector/"
@@ -1554,8 +1010,8 @@ generated: configuration: {
 
 				Vector must have write permissions to this directory.
 				"""
-			common: false
-			group:  "global_options"
+			required: false
+			group:    "global_options"
 		}
 		expire_metrics_per_metric_set: {
 			type: array: items: type: object: options: {
@@ -1583,13 +1039,13 @@ generated: configuration: {
 									type: string: {}
 									description:   "The exact metric label value."
 									required:      true
-									relevant_when: "type = \"exact\""
+									relevant_when: #"type = "exact""#
 								}
 								value_pattern: {
 									type: string: {}
 									description:   "Pattern to compare metric label value to."
 									required:      true
-									relevant_when: "type = \"regex\""
+									relevant_when: #"type = "regex""#
 								}
 								type: {
 									required: true
@@ -1621,13 +1077,13 @@ generated: configuration: {
 							type: string: {}
 							description:   "The exact metric name."
 							required:      true
-							relevant_when: "type = \"exact\""
+							relevant_when: #"type = "exact""#
 						}
 						pattern: {
 							type: string: {}
 							description:   "Pattern to compare to."
 							required:      true
-							relevant_when: "type = \"regex\""
+							relevant_when: #"type = "regex""#
 						}
 						type: {
 							required: true
@@ -1647,7 +1103,8 @@ generated: configuration: {
 				By default this is empty and any metric not matched by one of these sets will use
 				the global default value, defined using `expire_metrics_secs`.
 				"""
-			group: "global_options"
+			required: false
+			group:    "global_options"
 		}
 		expire_metrics_secs: {
 			type: float: {}
@@ -1658,7 +1115,6 @@ generated: configuration: {
 				Set this to a value larger than your `internal_metrics` scrape interval (default 5 minutes)
 				so metrics live long enough to be emitted and captured.
 				"""
-			common:   false
 			required: false
 			group:    "global_options"
 		}
@@ -1674,7 +1130,8 @@ generated: configuration: {
 
 				Must be between 0 and 1 exclusively (0 < alpha < 1).
 				"""
-			group: "global_options"
+			required: false
+			group:    "global_options"
 		}
 		log_schema: {
 			type: object: options: {
@@ -1728,10 +1185,9 @@ generated: configuration: {
 				This is used if a component does not have its own specific log schema. All events use a log
 				schema, whether or not the default is used, to assign event fields on incoming events.
 				"""
-			common:   false
-			required: false
 			warnings: ["These settings are ignored when `schema.log_namespace` is set to `true`."]
-			group: "schema"
+			required: false
+			group:    "schema"
 		}
 		metrics_storage_refresh_period: {
 			type: float: {}
@@ -1742,56 +1198,11 @@ generated: configuration: {
 				Higher values lead to stale metric values from `get_vector_metric`,
 				`find_vector_metrics`, and `aggregate_vector_metrics` functions.
 				"""
-			group: "global_options"
+			required: false
+			group:    "global_options"
 		}
 		proxy: {
-			type: object: options: {
-				enabled: {
-					type: bool: default: true
-					description: "Enables proxying support."
-					required:    false
-				}
-				http: {
-					type: string: examples: ["http://foo.bar:3128"]
-					description: """
-						Proxy endpoint to use when proxying HTTP traffic.
-
-						Must be a valid URI string.
-						"""
-					required: false
-				}
-				https: {
-					type: string: examples: ["http://foo.bar:3128"]
-					description: """
-						Proxy endpoint to use when proxying HTTPS traffic.
-
-						Must be a valid URI string.
-						"""
-					required: false
-				}
-				no_proxy: {
-					type: array: {
-						items: type: string: examples: ["localhost", ".foo.bar", "*"]
-						default: []
-					}
-					description: """
-						A list of hosts to avoid proxying.
-
-						Multiple patterns are allowed:
-
-						| Pattern             | Example match                                                               |
-						| ------------------- | --------------------------------------------------------------------------- |
-						| Domain names        | `example.com` matches requests to `example.com`                     |
-						| Wildcard domains    | `.example.com` matches requests to `example.com` and its subdomains |
-						| IP addresses        | `127.0.0.1` matches requests to `127.0.0.1`                         |
-						| [CIDR][cidr] blocks | `192.168.0.0/16` matches requests to any IP addresses in this range     |
-						| Splat               | `*` matches all hosts                                                   |
-
-						[cidr]: https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing
-						"""
-					required: false
-				}
-			}
+			type: _schemaDefinitions["vector_core::config::proxy::ProxyConfig"]
 			description: """
 				Proxy configuration.
 
@@ -1801,7 +1212,6 @@ generated: configuration: {
 				to use based on the type of traffic being proxied. You can also set specific hosts that
 				should not be proxied.
 				"""
-			common:   false
 			required: false
 			group:    "global_options"
 		}
@@ -1811,19 +1221,19 @@ generated: configuration: {
 					emit_service: {
 						type: bool: default: false
 						description: """
-														True if the `service` tag should be emitted
-														in the `component_received_*` and `component_sent_*`
-														telemetry.
-														"""
+							True if the `service` tag should be emitted
+							in the `component_received_*` and `component_sent_*`
+							telemetry.
+							"""
 						required: false
 					}
 					emit_source: {
 						type: bool: default: false
 						description: """
-														True if the `source` tag should be emitted
-														in the `component_received_*` and `component_sent_*`
-														telemetry.
-														"""
+							True if the `source` tag should be emitted
+							in the `component_received_*` and `component_sent_*`
+							telemetry.
+							"""
 						required: false
 					}
 				}
@@ -1836,7 +1246,6 @@ generated: configuration: {
 				Determines whether `source` and `service` tags should be emitted with the
 				`component_sent_*` and `component_received_*` events.
 				"""
-			common:   false
 			required: false
 			group:    "global_options"
 		}
@@ -1852,8 +1261,8 @@ generated: configuration: {
 
 				[tzdb]: https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
 				"""
-			common: false
-			group:  "global_options"
+			required: false
+			group:    "global_options"
 		}
 		wildcard_matching: {
 			type: string: enum: {
@@ -1866,7 +1275,6 @@ generated: configuration: {
 				Setting this to "relaxed" allows configurations with wildcards that do not match any inputs
 				to be accepted without causing an error.
 				"""
-			common:   false
 			required: false
 			group:    "global_options"
 		}

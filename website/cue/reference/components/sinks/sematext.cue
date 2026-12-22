@@ -10,7 +10,7 @@ components: sinks: _sematext: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -18,12 +18,11 @@ components: sinks: _sematext: {
 	}
 	configuration: {
 		endpoint: {
-			common:        false
 			description:   "The endpoint to send data to."
 			relevant_when: "region is not set"
 			required:      false
 			type: string: {
-				default: null
+				default:  null
 				examples: ["http://127.0.0.1", "http://example.com"]
 			}
 		}

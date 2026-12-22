@@ -15,16 +15,15 @@ components: sinks: datadog_traces: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    2_300_000
 				max_events:   1_000
 				timeout_secs: 5.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: enabled: false
 			proxy: enabled:    true
@@ -55,7 +54,7 @@ components: sinks: datadog_traces: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -76,7 +75,6 @@ components: sinks: datadog_traces: {
 				function correctly.
 				""",
 		]
-		notices: []
 	}
 
 	configuration: generated.components.sinks.datadog_traces.configuration

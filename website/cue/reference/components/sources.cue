@@ -1,6 +1,6 @@
 package metadata
 
-components: sources: [Name=string]: {
+components: sources: [string]~(Name,_): {
 	kind: "source"
 
 	features: _
@@ -18,13 +18,12 @@ components: sources: [Name=string]: {
 			if features.collect != _|_ {
 				if features.collect.checkpoint.enabled {
 					data_dir: {
-						common:      false
 						description: "The directory used to persist file checkpoint positions. By default, the global `data_dir` option is used. Please make sure the Vector project has write permissions to this dir."
 						required:    false
 						type: string: {
-							default: null
+							default:  null
 							examples: ["/var/lib/vector"]
-							syntax: "file_system_path"
+							syntax:   "file_system_path"
 						}
 					}
 				}
@@ -32,7 +31,6 @@ components: sources: [Name=string]: {
 
 			if features.multiline.enabled {
 				multiline: {
-					common:      false
 					description: "Multiline parsing configuration. If not specified, multiline parsing is disabled."
 					required:    false
 					type: object: options: {
@@ -42,7 +40,7 @@ components: sources: [Name=string]: {
 							sort:        3
 							type: string: {
 								examples: ["^[\\s]+", "\\\\$", "^(INFO|ERROR) ", ";$"]
-								syntax: "regex"
+								syntax:   "regex"
 							}
 						}
 						mode: {
@@ -64,7 +62,7 @@ components: sources: [Name=string]: {
 							sort:        1
 							type: string: {
 								examples: ["^[^\\s]", "\\\\$", "^(INFO|ERROR) ", "[^;]$"]
-								syntax: "regex"
+								syntax:   "regex"
 							}
 						}
 						timeout_ms: {
@@ -73,7 +71,7 @@ components: sources: [Name=string]: {
 							sort:        4
 							type: uint: {
 								examples: [1_000, 600_000]
-								unit: "milliseconds"
+								unit:     "milliseconds"
 							}
 						}
 					}
@@ -83,14 +81,12 @@ components: sources: [Name=string]: {
 			if features.codecs != _|_ {
 				if features.codecs.enabled {
 					framing: {
-						common:      false
 						description: "Configures in which way incoming byte sequences are split up into byte frames."
 						required:    false
 						type: object: options: {
 							method: {
 								description: "The framing method."
 								required:    false
-								common:      true
 								type: string: {
 									default: features.codecs.default_framing
 									enum: {
@@ -117,11 +113,10 @@ components: sources: [Name=string]: {
 									max_length: {
 										description: "The maximum frame length limit. Any frames longer than `max_length` bytes will be discarded entirely."
 										required:    false
-										common:      false
 										type: uint: {
-											default: null
+											default:  null
 											examples: [65535, 102400]
-											unit: "bytes"
+											unit:     "bytes"
 										}
 									}
 								}
@@ -129,17 +124,15 @@ components: sources: [Name=string]: {
 							newline_delimited: {
 								description:   "Options for `newline_delimited` framing."
 								required:      false
-								common:        false
 								relevant_when: "method = `newline_delimited`"
 								type: object: options: {
 									max_length: {
 										description: "The maximum frame length limit. Any frames longer than `max_length` bytes will be discarded entirely."
 										required:    false
-										common:      false
 										type: uint: {
-											default: null
+											default:  null
 											examples: [65535, 102400]
-											unit: "bytes"
+											unit:     "bytes"
 										}
 									}
 								}
@@ -147,17 +140,15 @@ components: sources: [Name=string]: {
 							octet_counting: {
 								description:   "Options for `octet_counting` framing."
 								required:      false
-								common:        false
 								relevant_when: "method = `octet_counting`"
 								type: object: options: {
 									max_length: {
 										description: "The maximum frame length limit. Any frames longer than `max_length` bytes will be discarded entirely."
 										required:    false
-										common:      false
 										type: uint: {
-											default: null
+											default:  null
 											examples: [65535, 102400]
-											unit: "bytes"
+											unit:     "bytes"
 										}
 									}
 								}
@@ -165,14 +156,12 @@ components: sources: [Name=string]: {
 						}
 					}
 					decoding: {
-						common:      false
 						description: "Configures how events are decoded from raw bytes."
 						required:    false
 						type: object: options: {
 							codec: {
 								description: "The codec to use for decoding events."
 								required:    false
-								common:      true
 								type: string: {
 									default: "bytes"
 									enum: {
@@ -210,11 +199,14 @@ components: sources: [Name=string]: {
 											[experimental]: https://vector.dev/highlights/2022-03-31-native-event-codecs
 											"""
 										native_json: """
-											Decodes the raw bytes as Vector’s [native JSON format][vector_native_json].
+											Decodes the [ProtoJSON mapping][protojson] of Vector’s
+											[native event schema][vector_native_protobuf]. The legacy native JSON
+											representation is also accepted for compatibility.
 
 											This codec is **[experimental][experimental]**.
 
-											[vector_native_json]: https://github.com/vectordotdev/vector/blob/master/lib/codecs/tests/data/native_encoding/schema.cue
+											[vector_native_protobuf]: https://github.com/vectordotdev/vector/blob/master/lib/vector-core/proto/event.proto
+											[protojson]: https://protobuf.dev/programming-guides/json/
 											[experimental]: https://vector.dev/highlights/2022-03-31-native-event-codecs
 											"""
 									}
@@ -228,16 +220,14 @@ components: sources: [Name=string]: {
 			if features.encoding != _|_ {
 				if features.encoding.enabled {
 					encoding: {
-						common:      false
 						description: "Configures the encoding specific source behavior."
 						required:    false
 						type: object: options: {
 							charset: {
-								common:      false
 								description: "Encoding of the source messages. Takes one of the encoding [label strings](\(urls.encoding_charset_labels)) defined as part of the [Encoding Standard](\(urls.encoding_standard)). When set, the messages are transcoded from the specified encoding to UTF-8, which is the encoding vector assumes internally for string-like data. Enable this transcoding operation if you need your data to be in UTF-8 for further processing. At the time of transcoding, any malformed sequences (that can't be mapped to UTF-8) will be replaced with [replacement character](\(urls.unicode_replacement_character)) and warnings will be logged."
 								required:    false
 								type: string: {
-									default: null
+									default:  null
 									examples: ["utf-16le", "utf-16be"]
 								}
 							}
@@ -249,12 +239,14 @@ components: sources: [Name=string]: {
 			if features.collect != _|_ {
 				if features.collect.tls != _|_ {
 					if features.collect.tls.enabled {
-						tls: configuration._tls_connect & {_args: {
-							can_verify_certificate: features.collect.tls.can_verify_certificate
-							can_verify_hostname:    features.collect.tls.can_verify_hostname
-							enabled_default:        features.collect.tls.enabled_default
-							enabled_by_scheme:      features.collect.tls.enabled_by_scheme
-						}}
+						tls: (configuration._tls_connect & {
+							_args: {
+								can_verify_certificate: features.collect.tls.can_verify_certificate...
+								can_verify_hostname:    features.collect.tls.can_verify_hostname...
+								enabled_default:        features.collect.tls.enabled_default...
+								enabled_by_scheme:      features.collect.tls.enabled_by_scheme...
+							}
+						})...
 					}
 				}
 			}
@@ -262,13 +254,12 @@ components: sources: [Name=string]: {
 			if features.receive != _|_ {
 				if features.receive.receive_buffer_bytes != _|_ {
 					receive_buffer_bytes: {
-						common:      false
 						description: "Configures the receive buffer size using the `SO_RCVBUF` option on the socket."
 						required:    false
 						type: uint: {
-							default: null
+							default:  null
 							examples: [65536]
-							unit: "bytes"
+							unit:     "bytes"
 						}
 						if features.receive.receive_buffer_bytes.relevant_when != _|_ {
 							relevant_when: features.receive.receive_buffer_bytes.relevant_when
@@ -278,14 +269,12 @@ components: sources: [Name=string]: {
 
 				if features.receive.keepalive != _|_ {
 					keepalive: {
-						common:      false
 						description: "Configures the TCP keepalive behavior for the connection to the source."
 						required:    false
 						type: object: {
 							examples: []
 							options: {
 								time_secs: {
-									common:      false
 									description: "The time a connection needs to be idle before sending TCP keepalive probes."
 									required:    false
 									type: uint: {
@@ -299,19 +288,21 @@ components: sources: [Name=string]: {
 				}
 
 				if features.receive.tls.enabled {
-					tls: configuration._tls_accept & {_args: {
-						can_verify_certificate:  features.receive.tls.can_verify_certificate
-						can_add_client_metadata: features.receive.tls.can_add_client_metadata
-						enabled_default:         features.receive.tls.enabled_default
-						enabled_by_scheme:       false
-					}}
+					tls: (configuration._tls_accept & {
+						_args: {
+							can_verify_certificate:  features.receive.tls.can_verify_certificate...
+							can_add_client_metadata: features.receive.tls.can_add_client_metadata...
+							enabled_default:         features.receive.tls.enabled_default...
+							enabled_by_scheme:       false
+						}
+					})...
 				}
 			}
 		}
 	}
 
 	output: {
-		logs?: [Name=string]: {
+		logs?: [string]~(Name,_): {
 			fields: {
 				_current_timestamp: {
 					description: string | *"The exact time the event was ingested into Vector."
@@ -336,18 +327,24 @@ components: sources: [Name=string]: {
 				}
 
 				_client_metadata: {
-					common:      false
 					description: "Client TLS metadata."
 					required:    false
 					type: object: {
 						options: {
 							subject: {
-								common:      true
 								description: "The subject from the client TLS certificate. Only added if `tls.client_metadata_key` is set. Key name depends on configured `client_metadata_key`"
 								required:    false
 								type: string: {
-									default: null
+									default:  null
 									examples: ["CN=localhost,OU=Vector,O=Datadog,L=New York,ST=New York,C=US"]
+								}
+							}
+							subject_altnames: {
+								description: "The Subject Alternative Names (SANs) from the client TLS certificate, as a comma-separated list. Each SAN is prefixed with its type (for example `DNS:example.com`, `email:admin@example.com`, `URI:https://example.com`, or `IP Address:127.0.0.1`) to match the output of `openssl x509 -text`. Only added if `tls.client_metadata_key` is set and the client certificate contains SANs. Key name depends on configured `client_metadata_key`"
+								required:    false
+								type: string: {
+									default:  null
+									examples: ["DNS:localhost,IP Address:127.0.0.1"]
 								}
 							}
 						}
@@ -360,7 +357,7 @@ components: sources: [Name=string]: {
 	how_it_works: {
 		_tls: {
 			title: "Transport Layer Security (TLS)"
-			body:  """
+			body: """
 				Vector uses [OpenSSL](\(urls.openssl)) for TLS protocols due to OpenSSL's maturity. You can
 				enable and adjust TLS behavior via the `tls.*` options and/or via an
 				[OpenSSL configuration file](\(urls.openssl_conf)). The file location defaults to
@@ -386,8 +383,8 @@ components: sources: [Name=string]: {
 
 		context: {
 			title: "Context"
-			body:  """
-				By default, the `\( Name )` source augments events with helpful
+			body: """
+				By default, the `\(Name)` source augments events with helpful
 				context keys.
 				"""
 		}
@@ -395,14 +392,14 @@ components: sources: [Name=string]: {
 		if features.collect != _|_ {
 			if features.collect.tls != _|_ {
 				if features.collect.tls.enabled {
-					tls: _tls
+					tls: _tls...
 				}
 			}
 		}
 
 		if features.receive != _|_ {
 			if features.receive.tls.enabled {
-				tls: _tls
+				tls: _tls...
 			}
 		}
 	}
@@ -417,8 +414,6 @@ components: sources: [Name=string]: {
 		component_sent_events_total:          components.sources.internal_metrics.output.metrics.component_sent_events_total
 		component_sent_event_bytes_total:     components.sources.internal_metrics.output.metrics.component_sent_event_bytes_total
 		source_lag_time_seconds:              components.sources.internal_metrics.output.metrics.source_lag_time_seconds
-		source_buffer_max_byte_size:          components.sources.internal_metrics.output.metrics.source_buffer_max_byte_size
-		source_buffer_max_event_size:         components.sources.internal_metrics.output.metrics.source_buffer_max_event_size
 		source_buffer_max_size_bytes:         components.sources.internal_metrics.output.metrics.source_buffer_max_size_bytes
 		source_buffer_max_size_events:        components.sources.internal_metrics.output.metrics.source_buffer_max_size_events
 		source_buffer_utilization:            components.sources.internal_metrics.output.metrics.source_buffer_utilization

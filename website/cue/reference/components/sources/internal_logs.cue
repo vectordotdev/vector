@@ -5,11 +5,11 @@ components: sources: internal_logs: {
 	description: "The internal logs source exposes all log and trace messages emitted by the running Vector instance."
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -27,9 +27,8 @@ components: sources: internal_logs: {
 	}
 
 	support: {
-		notices: []
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -64,7 +63,7 @@ components: sources: internal_logs: {
 				required:    true
 				type: uint: {
 					examples: [4232]
-					unit: null
+					unit:     null
 				}
 			}
 			"*": {

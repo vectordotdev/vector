@@ -4,11 +4,11 @@ components: sinks: greptimedb_logs: {
 	title: "GreptimeDB Logs"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["GreptimeDB"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,7 +18,6 @@ components: sinks: greptimedb_logs: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_events:   20
 				timeout_secs: 1.0
 			}
@@ -49,7 +48,7 @@ components: sinks: greptimedb_logs: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -58,8 +57,7 @@ components: sinks: greptimedb_logs: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.greptimedb_logs.configuration
@@ -80,7 +78,7 @@ components: sinks: greptimedb_logs: {
 	how_it_works: {
 		setup: {
 			title: "Setup"
-			body:  """
+			body: """
 				1. Start your own [GreptimeDB](\(urls.greptimedb)) or create an instance on [GreptimeCloud](\(urls.greptimecloud)).
 				2. Configure gRPC endpoint(host:port) and optional dbname and authentication information.
 				"""

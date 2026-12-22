@@ -4,11 +4,11 @@ components: sinks: new_relic: {
 	title: "New Relic"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["New Relic"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,15 +18,14 @@ components: sinks: new_relic: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_events:   50
 				timeout_secs: 30.0
 			}
 			compression: {
-				enabled: true
-				default: "gzip"
+				enabled:    true
+				default:    "gzip"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
@@ -50,7 +49,7 @@ components: sinks: new_relic: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -59,8 +58,7 @@ components: sinks: new_relic: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.new_relic.configuration

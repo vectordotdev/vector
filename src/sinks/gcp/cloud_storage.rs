@@ -2,14 +2,12 @@ use std::{collections::HashMap, convert::TryFrom, io};
 
 use bytes::Bytes;
 use chrono::{FixedOffset, Utc};
-use http::{
-    Uri,
-    header::{HeaderName, HeaderValue},
-};
+use http::header::{HeaderName, HeaderValue};
 use indoc::indoc;
 use snafu::{ResultExt, Snafu};
 use tower::ServiceBuilder;
 use uuid::Uuid;
+use vector_common::sensitive_string::SensitiveString;
 #[cfg(feature = "codecs-parquet")]
 use vector_lib::codecs::BatchEncoder;
 #[cfg(feature = "codecs-parquet")]
@@ -20,13 +18,17 @@ use vector_lib::{
     configurable::configurable_component,
     event::{EventFinalizers, Finalizable},
     request_metadata::RequestMetadata,
+    stream::BatcherSettings,
 };
 
 use crate::{
     codecs::{Encoder, EncodingConfigWithFraming, SinkType, Transformer},
-    config::{AcknowledgementsConfig, DataType, GenerateConfig, Input, SinkConfig, SinkContext},
+    config::{
+        AcknowledgementsConfig, DataType, GenerateConfig, Input, SinkConfig, SinkContext,
+        ValidatedSink,
+    },
     event::Event,
-    gcp::{GcpAuthConfig, GcpAuthenticator, Scope},
+    gcp::{GcpAuthenticator, GcpCredentialsConfig, Scope},
     http::{HttpClient, get_http_scheme_from_uri},
     serde::json::to_string,
     sinks::{
@@ -40,15 +42,20 @@ use crate::{
             sink::GcsSink,
         },
         util::{
-            BulkSizeBasedDefaultBatchSettings, Compression, RequestBuilder, ServiceBuilderExt,
-            TowerRequestConfig, batch::BatchConfig, metadata::RequestMetadataBuilder,
-            partitioner::KeyPartitioner, request_builder::EncodeResult,
-            service::TowerRequestConfigDefaults, timezone_to_offset,
+            BulkSizeBasedDefaultBatchSettings, Compression, HttpEndpoint, RequestBuilder,
+            ServiceBuilderExt, TowerRequestConfig,
+            batch::BatchConfig,
+            metadata::RequestMetadataBuilder,
+            partitioner::KeyPartitioner,
+            request_builder::{EncodeResult, RequestParts},
+            service::TowerRequestConfigDefaults,
+            timezone_to_offset,
         },
     },
-    template::{ConfinementConfig, Template, TemplateParseError},
+    template::{ConfinedTemplate, ConfinementConfig, Template, TemplateParseError},
     tls::{TlsConfig, TlsSettings},
 };
+use tracing::warn;
 
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
@@ -111,7 +118,6 @@ pub struct GcsSinkConfig {
     ///
     /// [custom_metadata]: https://cloud.google.com/storage/docs/metadata#custom-metadata
     #[configurable(metadata(docs::additional_props_description = "A key/value pair."))]
-    #[configurable(metadata(docs::advanced))]
     metadata: Option<HashMap<String, String>>,
 
     /// A prefix to apply to all object keys.
@@ -126,7 +132,6 @@ pub struct GcsSinkConfig {
         docs::examples = "year=%Y/month=%m/day=%d/",
         docs::examples = "application_id={{ application_id }}/date=%F/"
     ))]
-    #[configurable(metadata(docs::advanced))]
     key_prefix: Option<String>,
 
     /// The timestamp format for the time component of the object key.
@@ -146,7 +151,6 @@ pub struct GcsSinkConfig {
     ///
     /// [chrono_strftime_specifiers]: https://docs.rs/chrono/latest/chrono/format/strftime/index.html#specifiers
     #[serde(default = "default_time_format")]
-    #[configurable(metadata(docs::advanced))]
     filename_time_format: String,
 
     /// Whether or not to append a UUID v4 token to the end of the object key.
@@ -158,13 +162,11 @@ pub struct GcsSinkConfig {
     /// This ensures there are no name collisions, and can be useful in high-volume workloads where
     /// object keys must be unique.
     #[serde(default = "crate::serde::default_true")]
-    #[configurable(metadata(docs::advanced))]
     filename_append_uuid: bool,
 
     /// The filename extension to use in the object key.
     ///
     /// If not specified, the extension is determined by the compression scheme used.
-    #[configurable(metadata(docs::advanced))]
     filename_extension: Option<String>,
 
     #[serde(flatten)]
@@ -175,8 +177,11 @@ pub struct GcsSinkConfig {
     /// When set, events are encoded together as a batch in a columnar format (Parquet)
     /// instead of the standard per-event framing-based encoding. The columnar format handles
     /// its own internal compression, so the top-level `compression` setting is bypassed.
+    ///
+    /// The `encoding` option is still required when this is set, so provide a placeholder such as
+    /// `encoding.codec: text`. The codec and `framing` are not used to encode events in this mode, but
+    /// `encoding.only_fields`, `encoding.except_fields`, and `encoding.timestamp_format` still apply.
     #[cfg(feature = "codecs-parquet")]
-    #[configurable(derived)]
     #[serde(default)]
     batch_encoding: Option<GcsBatchEncoding>,
 
@@ -186,7 +191,6 @@ pub struct GcsSinkConfig {
     ///
     /// Some cloud storage API clients and browsers handle decompression transparently, so
     /// depending on how they are accessed, files may not always appear to be compressed.
-    #[configurable(derived)]
     #[serde(default)]
     compression: Compression,
 
@@ -215,7 +219,6 @@ pub struct GcsSinkConfig {
     #[configurable(metadata(docs::examples = "no-transform"))]
     cache_control: Option<String>,
 
-    #[configurable(derived)]
     #[serde(default)]
     batch: BatchConfig<BulkSizeBasedDefaultBatchSettings>,
 
@@ -223,27 +226,31 @@ pub struct GcsSinkConfig {
     #[configurable(metadata(docs::examples = "http://localhost:9000"))]
     #[configurable(validation(format = "uri"))]
     #[serde(default = "default_endpoint")]
-    endpoint: String,
+    endpoint: HttpEndpoint,
 
-    #[configurable(derived)]
     #[serde(default)]
     request: TowerRequestConfig<GcsTowerRequestConfigDefaults>,
 
     #[serde(flatten)]
-    auth: GcpAuthConfig,
+    auth: GcpCredentialsConfig,
 
-    #[configurable(derived)]
+    /// An [API key][gcp_api_key].
+    ///
+    /// [gcp_api_key]: https://cloud.google.com/docs/authentication/api-keys
+    #[configurable(
+        deprecated = "API keys are not supported by Google Cloud Storage; use `credentials_path` or default GCE credentials instead."
+    )]
+    api_key: Option<SensitiveString>,
+
     tls: Option<TlsConfig>,
 
-    #[configurable(derived)]
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
 
-    #[configurable(derived)]
     #[serde(default)]
     pub timezone: Option<TimeZone>,
 
@@ -258,40 +265,43 @@ fn default_time_format() -> String {
 #[cfg(test)]
 fn default_config(encoding: EncodingConfigWithFraming) -> GcsSinkConfig {
     GcsSinkConfig {
-        bucket: Default::default(),
-        acl: Default::default(),
-        storage_class: Default::default(),
-        metadata: Default::default(),
-        key_prefix: Default::default(),
+        bucket: String::default(),
+        acl: Option::default(),
+        storage_class: Option::default(),
+        metadata: Option::default(),
+        key_prefix: Option::default(),
         filename_time_format: default_time_format(),
         filename_append_uuid: true,
-        filename_extension: Default::default(),
-        content_type: Default::default(),
-        content_encoding: Default::default(),
-        cache_control: Default::default(),
+        filename_extension: Option::default(),
+        content_type: Option::default(),
+        content_encoding: Option::default(),
+        cache_control: Option::default(),
         encoding,
         #[cfg(feature = "codecs-parquet")]
-        batch_encoding: Default::default(),
+        batch_encoding: Option::default(),
         compression: Compression::gzip_default(),
-        batch: Default::default(),
-        endpoint: Default::default(),
-        request: Default::default(),
-        auth: Default::default(),
-        tls: Default::default(),
-        acknowledgements: Default::default(),
-        timezone: Default::default(),
+        batch: BatchConfig::default(),
+        endpoint: default_endpoint(),
+        request: TowerRequestConfig::default(),
+        auth: GcpCredentialsConfig::default(),
+        api_key: Option::default(),
+        tls: Option::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        timezone: Option::default(),
         confinement: ConfinementConfig::default(),
     }
 }
 
 impl GenerateConfig for GcsSinkConfig {
     fn generate_config() -> serde_json::Value {
-        toml::from_str(indoc! {r#"
-            bucket = "my-bucket"
-            credentials_path = "/path/to/credentials.json"
-            framing.method = "newline_delimited"
-            encoding.codec = "json"
-        "#})
+        serde_yaml::from_str(indoc! {r"
+            bucket: my-bucket
+            credentials_path: /path/to/credentials.json
+            framing:
+              method: newline_delimited
+            encoding:
+              codec: json
+        "})
         .unwrap()
     }
 }
@@ -299,22 +309,6 @@ impl GenerateConfig for GcsSinkConfig {
 #[async_trait::async_trait]
 #[typetag::serde(name = "gcp_cloud_storage")]
 impl SinkConfig for GcsSinkConfig {
-    async fn build(&self, cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
-        let auth = self.auth.build(Scope::DevStorageReadWrite).await?;
-        let base_url = format!("{}/{}/", self.endpoint, self.bucket);
-        let tls = TlsSettings::from_options(self.tls.as_ref())?;
-        let client = HttpClient::new(tls, cx.proxy())?;
-        let healthcheck = build_healthcheck(
-            self.bucket.clone(),
-            client.clone(),
-            base_url.clone(),
-            auth.clone(),
-        )?;
-        auth.spawn_regenerate_token();
-        let sink = self.build_sink(client, base_url, auth, cx)?;
-        Ok((sink, healthcheck))
-    }
-
     fn confinement_config(&self) -> Option<&crate::template::ConfinementConfig> {
         Some(&self.confinement)
     }
@@ -328,21 +322,76 @@ impl SinkConfig for GcsSinkConfig {
     }
 }
 
+#[async_trait::async_trait]
+impl ValidatedSink for GcsSinkConfig {
+    type Validated = ValidatedGcsSink;
+
+    fn validate(&self) -> crate::Result<ValidatedGcsSink> {
+        self.encoding.validate()?;
+        let base_url = self.endpoint.append_path(&format!("{}/", self.bucket))?;
+        let batch_settings = self.batch.into_batcher_settings()?;
+        let key_prefix_template = self.key_prefix_template()?;
+
+        Ok(ValidatedGcsSink {
+            base_url,
+            batch_settings,
+            key_prefix_template,
+        })
+    }
+
+    async fn build(
+        &self,
+        validated: &ValidatedGcsSink,
+        cx: SinkContext,
+    ) -> crate::Result<(VectorSink, Healthcheck)> {
+        if self.api_key.is_some() {
+            warn!(
+                "DEPRECATED: The `api_key` option is deprecated and not supported by Google Cloud Storage. See https://vector.dev/deprecations/#gcp_cloud_storage_api_key for migration instructions."
+            );
+        }
+
+        let ValidatedGcsSink { base_url, .. } = validated;
+
+        let auth = self
+            .auth
+            .build(Scope::DevStorageReadWrite, self.api_key.as_ref())
+            .await?;
+
+        let tls = TlsSettings::from_options(self.tls.as_ref())?;
+        let client = HttpClient::new(tls.into(), cx.proxy())?;
+        let healthcheck = build_healthcheck(
+            self.bucket.clone(),
+            client.clone(),
+            base_url.clone(),
+            auth.clone(),
+        );
+        auth.spawn_regenerate_token();
+        let sink = self.build_sink(client, base_url.clone(), auth, &cx, validated)?;
+        Ok((sink, healthcheck))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidatedGcsSink {
+    base_url: HttpEndpoint,
+    batch_settings: BatcherSettings,
+    key_prefix_template: ConfinedTemplate,
+}
+
 impl GcsSinkConfig {
     fn build_sink(
         &self,
         client: HttpClient,
-        base_url: String,
+        base_url: HttpEndpoint,
         auth: GcpAuthenticator,
-        cx: SinkContext,
+        cx: &SinkContext,
+        validated: &ValidatedGcsSink,
     ) -> crate::Result<VectorSink> {
         let request = self.request.into_settings();
 
-        let batch_settings = self.batch.into_batcher_settings()?;
+        let partitioner = KeyPartitioner::new(validated.key_prefix_template.clone(), None);
 
-        let partitioner = self.key_partitioner()?;
-
-        let protocol = get_http_scheme_from_uri(&base_url.parse::<Uri>().unwrap());
+        let protocol = get_http_scheme_from_uri(base_url.as_uri());
 
         let svc = ServiceBuilder::new()
             .settings(request, GcsRetryLogic::default())
@@ -350,17 +399,68 @@ impl GcsSinkConfig {
 
         let request_settings = RequestSettings::new(self, cx)?;
 
-        let sink = GcsSink::new(svc, request_settings, partitioner, batch_settings, protocol);
+        let sink = GcsSink::new(
+            svc,
+            request_settings,
+            partitioner,
+            validated.batch_settings,
+            protocol,
+        );
 
         Ok(VectorSink::from_event_streamsink(sink))
     }
 
+    #[cfg(test)]
     fn key_partitioner(&self) -> crate::Result<KeyPartitioner> {
-        let tpl = Template::try_from(self.key_prefix.as_deref().unwrap_or("date=%F/"))
-            .context(KeyPrefixTemplateSnafu)?;
-        let tpl = tpl.confine(&self.confinement, Self::NAME, "key_prefix")?;
+        let tpl = self.key_prefix_template()?;
         Ok(KeyPartitioner::new(tpl, None))
     }
+
+    fn key_prefix_template(&self) -> crate::Result<ConfinedTemplate> {
+        let tpl = Template::try_from(self.key_prefix.as_deref().unwrap_or("date=%F/"))
+            .context(KeyPrefixTemplateSnafu)?;
+        tpl.confine(&self.confinement, Self::NAME, "key_prefix")
+    }
+
+    fn encoder_settings(&self) -> crate::Result<EncoderSettings> {
+        #[cfg(feature = "codecs-parquet")]
+        if let Some(GcsBatchEncoding::Parquet(parquet_config)) = &self.batch_encoding {
+            let batch_serializer =
+                BatchSerializerConfig::Parquet(parquet_config.clone()).build_batch_serializer()?;
+            let encoder = BatchEncoder::new(batch_serializer);
+
+            if self.compression != Compression::None {
+                warn!("Top level compression setting ignored when batch_encoding set to parquet.");
+            }
+
+            return Ok(EncoderSettings {
+                content_type: encoder.content_type().unwrap_or("application/octet-stream"),
+                extension: "parquet",
+                // Batch formats handle their own compression internally
+                compression: Compression::None,
+                encoder: EncoderKind::Batch(encoder),
+            });
+        }
+
+        let (framer, serializer) = self.encoding.build(SinkType::MessageBased)?;
+        let encoder = Encoder::<Framer>::new(framer, serializer);
+
+        Ok(EncoderSettings {
+            content_type: encoder.content_type(),
+            extension: self.compression.extension(),
+            compression: self.compression,
+            encoder: EncoderKind::Framed(Box::new(encoder)),
+        })
+    }
+}
+
+// The encoder, along with the object settings that are derived from it unless
+// they are overridden in the configuration.
+struct EncoderSettings {
+    encoder: EncoderKind,
+    compression: Compression,
+    content_type: &'static str,
+    extension: &'static str,
 }
 
 // Settings required to produce a request that do not change per
@@ -383,7 +483,7 @@ struct RequestSettings {
 }
 
 impl RequestBuilder<(String, Vec<Event>)> for RequestSettings {
-    type Metadata = (String, EventFinalizers);
+    type Metadata = String;
     type Events = Vec<Event>;
     type Encoder = (Transformer, EncoderKind);
     type Payload = Bytes;
@@ -401,21 +501,26 @@ impl RequestBuilder<(String, Vec<Event>)> for RequestSettings {
     fn split_input(
         &self,
         input: (String, Vec<Event>),
-    ) -> (Self::Metadata, RequestMetadataBuilder, Self::Events) {
+    ) -> RequestParts<Self::Metadata, Self::Events> {
         let (partition_key, mut events) = input;
         let finalizers = events.take_finalizers();
         let builder = RequestMetadataBuilder::from_events(&events);
 
-        ((partition_key, finalizers), builder, events)
+        RequestParts {
+            metadata: partition_key,
+            request_metadata_builder: builder,
+            events,
+            finalizers,
+        }
     }
 
     fn build_request(
         &self,
-        gcp_metadata: Self::Metadata,
+        key: Self::Metadata,
+        finalizers: EventFinalizers,
         metadata: RequestMetadata,
         payload: EncodeResult<Self::Payload>,
     ) -> Self::Request {
-        let (key, finalizers) = gcp_metadata;
         // TODO: pull the seconds from the last event
         let filename = {
             let seconds = match self.tz_offset {
@@ -427,13 +532,13 @@ impl RequestBuilder<(String, Vec<Event>)> for RequestSettings {
 
             if self.append_uuid {
                 let uuid = Uuid::new_v4();
-                format!("{}-{}", seconds, uuid.hyphenated())
+                format!("{seconds}-{}", uuid.hyphenated())
             } else {
                 seconds.to_string()
             }
         };
 
-        let key = format!("{}{}.{}", key, filename, self.extension);
+        let key = format!("{key}{filename}.{}", self.extension);
         let body = payload.into_payload();
 
         GcsRequest {
@@ -454,77 +559,25 @@ impl RequestBuilder<(String, Vec<Event>)> for RequestSettings {
 }
 
 impl RequestSettings {
-    fn new(config: &GcsSinkConfig, cx: SinkContext) -> crate::Result<Self> {
+    fn new(config: &GcsSinkConfig, cx: &SinkContext) -> crate::Result<Self> {
         let transformer = config.encoding.transformer();
-
-        // Determine the encoder, the effective compression, the derived
-        // content type, and the default filename extension. When a columnar
-        // `batch_encoding` (e.g. Parquet) is configured, events are encoded as
-        // a batch and the format handles its own compression internally, so the
-        // top-level `compression` setting is bypassed.
-        let (encoder, effective_compression, derived_content_type, default_extension): (
-            EncoderKind,
-            Compression,
-            String,
-            Option<String>,
-        ) = {
-            #[cfg(feature = "codecs-parquet")]
-            if let Some(batch_encoding) = &config.batch_encoding {
-                let GcsBatchEncoding::Parquet(parquet_config) = batch_encoding;
-                let resolved_batch_config = BatchSerializerConfig::Parquet(parquet_config.clone());
-                let batch_serializer = resolved_batch_config.build_batch_serializer()?;
-                let batch_encoder = BatchEncoder::new(batch_serializer);
-                let content_type = batch_encoder
-                    .content_type()
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-
-                if config.compression != Compression::None {
-                    warn!(
-                        "Top level compression setting ignored when batch_encoding set to parquet."
-                    );
-                }
-
-                (
-                    EncoderKind::Batch(batch_encoder),
-                    Compression::None,
-                    content_type,
-                    Some("parquet".to_string()),
-                )
-            } else {
-                let (framer, serializer) = config.encoding.build(SinkType::MessageBased)?;
-                let encoder = Encoder::<Framer>::new(framer, serializer);
-                let content_type = encoder.content_type().to_string();
-                (
-                    EncoderKind::Framed(Box::new(encoder)),
-                    config.compression,
-                    content_type,
-                    None,
-                )
-            }
-
-            #[cfg(not(feature = "codecs-parquet"))]
-            {
-                let (framer, serializer) = config.encoding.build(SinkType::MessageBased)?;
-                let encoder = Encoder::<Framer>::new(framer, serializer);
-                let content_type = encoder.content_type().to_string();
-                (
-                    EncoderKind::Framed(Box::new(encoder)),
-                    config.compression,
-                    content_type,
-                    None,
-                )
-            }
-        };
-
+        let EncoderSettings {
+            encoder,
+            compression,
+            content_type: default_content_type,
+            extension: default_extension,
+        } = config.encoder_settings()?;
         let acl = config
             .acl
             .map(|acl| HeaderValue::from_str(&to_string(acl)).unwrap());
-        let content_type_str = config.content_type.clone().unwrap_or(derived_content_type);
-        let content_type = HeaderValue::from_str(&content_type_str)?;
+        let content_type_str = config
+            .content_type
+            .as_deref()
+            .unwrap_or(default_content_type);
+        let content_type = HeaderValue::from_str(content_type_str)?;
         let content_encoding = match &config.content_encoding {
             Some(ce) => Some(HeaderValue::from_str(ce)?),
-            None => effective_compression
+            None => compression
                 .content_encoding()
                 .map(|ce| HeaderValue::from_str(&to_string(ce)).unwrap()),
         };
@@ -535,21 +588,19 @@ impl RequestSettings {
             .as_ref()
             .map(|cc| HeaderValue::from_str(cc))
             .transpose()?;
-        let metadata = config
-            .metadata
-            .as_ref()
-            .map(|metadata| {
+        let metadata = config.metadata.as_ref().map_or_else(
+            || Ok(vec![]),
+            |metadata| {
                 metadata
                     .iter()
                     .map(make_header)
                     .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_else(|| Ok(vec![]))?;
+            },
+        )?;
         let extension = config
             .filename_extension
             .clone()
-            .or(default_extension)
-            .unwrap_or_else(|| effective_compression.extension().into());
+            .unwrap_or_else(|| default_extension.into());
         let time_format = config.filename_time_format.clone();
         let append_uuid = config.filename_append_uuid;
         let offset = config
@@ -567,7 +618,7 @@ impl RequestSettings {
             extension,
             time_format,
             append_uuid,
-            compression: effective_compression,
+            compression,
             encoder: (transformer, encoder),
             tz_offset: offset,
         })
@@ -591,7 +642,7 @@ mod tests {
             JsonSerializerConfig, NewlineDelimitedEncoderConfig, TextSerializerConfig,
             encoding::FramingConfig,
         },
-        partition::Partitioner,
+        partition::{PartitionDecision, Partitioner},
         request_metadata::GroupedCountByteSize,
     };
     use vrl::event_path;
@@ -611,24 +662,47 @@ mod tests {
         crate::test_util::test_generate_config::<GcsSinkConfig>();
     }
 
+    #[test]
+    fn validate_produces_usable_values() {
+        use crate::config::ValidatedSink;
+
+        let config = GcsSinkConfig {
+            bucket: "my-bucket".into(),
+            key_prefix: Some("date=%F/".into()),
+            endpoint: HttpEndpoint::parse("https://storage.googleapis.com")
+                .expect("valid endpoint"),
+            ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
+        };
+        let validated = config.validate().expect("validation should succeed");
+        assert_eq!(
+            validated.base_url.to_string(),
+            "https://storage.googleapis.com/my-bucket/"
+        );
+        assert_eq!(validated.key_prefix_template.to_string(), "date=%F/");
+    }
+
     #[tokio::test]
     async fn component_spec_compliance() {
         let mock_endpoint = spawn_blackhole_http_server(always_200_response).await;
 
         let context = SinkContext::default();
 
-        let tls = TlsSettings::default();
-        let client =
-            HttpClient::new(tls, context.proxy()).expect("should not fail to create HTTP client");
+        let tls = TlsSettings::from_options(None).expect("should not fail to create TLS settings");
+        let client = HttpClient::new(tls.into(), context.proxy())
+            .expect("should not fail to create HTTP client");
 
-        let config =
-            default_config((None::<FramingConfig>, JsonSerializerConfig::default()).into());
+        let config = GcsSinkConfig {
+            endpoint: HttpEndpoint::new(mock_endpoint.clone()).expect("valid mock endpoint"),
+            ..default_config((None::<FramingConfig>, JsonSerializerConfig::default()).into())
+        };
+        let validated = config.validate().expect("validation should succeed");
         let sink = config
             .build_sink(
                 client,
-                mock_endpoint.to_string(),
+                HttpEndpoint::new(mock_endpoint).expect("valid mock endpoint"),
                 GcpAuthenticator::None,
-                context,
+                &context,
+                &validated,
             )
             .expect("failed to build sink");
 
@@ -648,16 +722,19 @@ mod tests {
             key_prefix: Some("key: {{ key }}".into()),
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
-        let key = sink_config
+        let PartitionDecision::Route(key) = sink_config
             .key_partitioner()
             .unwrap()
             .partition(&Event::Log(event))
-            .expect("key wasn't provided");
+            .expect("key wasn't provided")
+        else {
+            panic!("expected the event to route");
+        };
 
         assert_eq!(key, "key: value");
     }
 
-    fn request_settings(sink_config: &GcsSinkConfig, context: SinkContext) -> RequestSettings {
+    fn request_settings(sink_config: &GcsSinkConfig, context: &SinkContext) -> RequestSettings {
         RequestSettings::new(sink_config, context).expect("Could not create request settings")
     }
 
@@ -678,22 +755,29 @@ mod tests {
             )
         };
         let log = LogEvent::default().into();
-        let key = sink_config
+        let PartitionDecision::Route(key) = sink_config
             .key_partitioner()
             .unwrap()
             .partition(&log)
-            .expect("key wasn't provided");
+            .expect("key wasn't provided")
+        else {
+            panic!("expected the event to route");
+        };
 
         let mut byte_size = GroupedCountByteSize::new_untagged();
         byte_size.add_event(&log, log.estimated_json_encoded_size_of());
 
-        let request_settings = request_settings(&sink_config, context);
-        let (metadata, metadata_request_builder, _events) =
-            request_settings.split_input((key, vec![log]));
+        let request_settings = request_settings(&sink_config, &context);
+        let RequestParts {
+            metadata,
+            request_metadata_builder: metadata_request_builder,
+            finalizers,
+            ..
+        } = request_settings.split_input((key, vec![log]));
         let payload = EncodeResult::uncompressed(Bytes::new(), byte_size);
         let request_metadata = metadata_request_builder.build(&payload);
 
-        request_settings.build_request(metadata, request_metadata, payload)
+        request_settings.build_request(metadata, finalizers, request_metadata, payload)
     }
 
     #[test]
@@ -719,7 +803,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         // Should default to encoder's content type which is "text/plain" for text codec
         assert_eq!(
             request_settings.content_type.to_str().unwrap(),
@@ -735,7 +819,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         // Should use custom content type
         assert_eq!(
             request_settings.content_type.to_str().unwrap(),
@@ -752,7 +836,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let result = RequestSettings::new(&sink_config, context);
+        let result = RequestSettings::new(&sink_config, &context);
         // Should return an error, not panic
         assert!(result.is_err());
     }
@@ -766,7 +850,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         // Should default to compression's content encoding which is "gzip"
         assert_eq!(
             request_settings.content_encoding.unwrap().to_str().unwrap(),
@@ -783,7 +867,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         // Should be None when compression is None
         assert!(request_settings.content_encoding.is_none());
     }
@@ -797,7 +881,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         // Should use custom content encoding
         assert_eq!(
             request_settings.content_encoding.unwrap().to_str().unwrap(),
@@ -814,7 +898,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let result = RequestSettings::new(&sink_config, context);
+        let result = RequestSettings::new(&sink_config, &context);
         // Should return an error, not panic
         assert!(result.is_err());
     }
@@ -824,12 +908,12 @@ mod tests {
         let context = SinkContext::default();
         let sink_config = GcsSinkConfig {
             // Empty string to disable content encoding header even with compression
-            content_encoding: Some("".to_string()),
+            content_encoding: Some(String::new()),
             compression: Compression::gzip_default(),
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         // Should use empty content encoding (overriding the compression default)
         assert_eq!(
             request_settings.content_encoding.unwrap().to_str().unwrap(),
@@ -845,7 +929,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         // Should be None by default
         assert!(request_settings.cache_control.is_none());
     }
@@ -858,7 +942,7 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let request_settings = request_settings(&sink_config, context);
+        let request_settings = request_settings(&sink_config, &context);
         assert_eq!(
             request_settings.cache_control.unwrap().to_str().unwrap(),
             "no-transform"
@@ -874,33 +958,28 @@ mod tests {
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
 
-        let result = RequestSettings::new(&sink_config, context);
+        let result = RequestSettings::new(&sink_config, &context);
         // Should return an error, not panic
         assert!(result.is_err());
     }
 
-    /// Correct TOML shape: `batch_encoding.codec = "parquet"` with `schema_mode = "auto_infer"`.
+    /// `batch_encoding` accepts the `parquet` codec with its schema and compression options.
     #[cfg(feature = "codecs-parquet")]
     #[test]
-    fn parquet_batch_encoding_correct_toml_shape() {
+    fn parquet_batch_encoding_parses() {
         use vector_lib::codecs::encoding::format::{ParquetCompression, ParquetSchemaMode};
 
-        let config: GcsSinkConfig = toml::from_str(
-            r#"
-            bucket = "test-bucket"
-            compression = "none"
-
-            [encoding]
-            codec = "text"
-
-            [batch_encoding]
-            schema_mode = "auto_infer"
-            codec = "parquet"
-
-            [batch_encoding.compression]
-            algorithm = "snappy"
-            "#,
-        )
+        let config: GcsSinkConfig = serde_yaml::from_str(indoc! {r"
+            bucket: test-bucket
+            compression: none
+            encoding:
+              codec: text
+            batch_encoding:
+              codec: parquet
+              schema_mode: auto_infer
+              compression:
+                algorithm: snappy
+        "})
         .expect("correct batch_encoding shape should parse");
 
         let batch_enc = config
@@ -935,7 +1014,7 @@ mod tests {
     #[cfg(feature = "codecs-parquet")]
     #[test]
     fn parquet_content_type_auto_detected() {
-        let request_settings = request_settings(&parquet_sink_config(), SinkContext::default());
+        let request_settings = request_settings(&parquet_sink_config(), &SinkContext::default());
         assert_eq!(
             request_settings.content_type.to_str().unwrap(),
             "application/vnd.apache.parquet",
@@ -951,7 +1030,7 @@ mod tests {
             content_type: Some("application/octet-stream".to_string()),
             ..parquet_sink_config()
         };
-        let request_settings = request_settings(&sink_config, SinkContext::default());
+        let request_settings = request_settings(&sink_config, &SinkContext::default());
         assert_eq!(
             request_settings.content_type.to_str().unwrap(),
             "application/octet-stream",
@@ -963,7 +1042,7 @@ mod tests {
     #[cfg(feature = "codecs-parquet")]
     #[test]
     fn parquet_filename_extension_default() {
-        let request_settings = request_settings(&parquet_sink_config(), SinkContext::default());
+        let request_settings = request_settings(&parquet_sink_config(), &SinkContext::default());
         assert_eq!(request_settings.extension, "parquet");
     }
 
@@ -975,7 +1054,7 @@ mod tests {
             filename_extension: Some("pq".to_string()),
             ..parquet_sink_config()
         };
-        let request_settings = request_settings(&sink_config, SinkContext::default());
+        let request_settings = request_settings(&sink_config, &SinkContext::default());
         assert_eq!(request_settings.extension, "pq");
     }
 
@@ -989,7 +1068,7 @@ mod tests {
             compression: Compression::gzip_default(),
             ..parquet_sink_config()
         };
-        let request_settings = request_settings(&sink_config, SinkContext::default());
+        let request_settings = request_settings(&sink_config, &SinkContext::default());
         assert_eq!(request_settings.compression, Compression::None);
         // No outer Content-Encoding since compression is bypassed.
         assert!(request_settings.content_encoding.is_none());
@@ -1000,16 +1079,14 @@ mod tests {
     #[cfg(feature = "codecs-parquet")]
     #[test]
     fn parquet_batch_encoding_rejects_unsupported_codec() {
-        let err = serde_yaml::from_str::<GcsSinkConfig>(
-            r#"
+        let err = serde_yaml::from_str::<GcsSinkConfig>(indoc! {r"
             bucket: test-bucket
             compression: none
             encoding:
               codec: text
             batch_encoding:
               codec: arrow_stream
-            "#,
-        )
+        "})
         .unwrap_err();
 
         assert!(
@@ -1024,36 +1101,28 @@ mod tests {
     fn parquet_schema_mode_defaults_to_relaxed() {
         use vector_lib::codecs::encoding::format::ParquetSchemaMode;
 
-        let config: GcsSinkConfig = toml::from_str(
-            r#"
-            bucket = "test-bucket"
-            compression = "none"
-
-            [encoding]
-            codec = "text"
-
-            [batch_encoding]
-            codec = "parquet"
-            "#,
-        )
+        let config: GcsSinkConfig = serde_yaml::from_str(indoc! {r"
+            bucket: test-bucket
+            compression: none
+            encoding:
+              codec: text
+            batch_encoding:
+              codec: parquet
+        "})
         .unwrap();
 
         let GcsBatchEncoding::Parquet(p) = config.batch_encoding.unwrap();
         assert_eq!(p.schema_mode, ParquetSchemaMode::Relaxed);
     }
 
-    /// End-to-end encoding: a batch of events is encoded into a valid Parquet
-    /// file through the sink's request builder. Validates the Parquet magic
-    /// bytes, the row count, and the inferred columns — exercising the real
-    /// encoding path without requiring a live GCS backend.
+    /// Encodes ten log events through the sink's request builder, returning the row count and
+    /// column names read back from the resulting Parquet file.
     #[cfg(feature = "codecs-parquet")]
-    #[test]
-    fn parquet_encodes_valid_file() {
-        use bytes::Bytes;
-        use parquet::file::reader::{FileReader, SerializedFileReader};
-        use parquet::record::reader::RowIter;
-
-        let request_settings = request_settings(&parquet_sink_config(), SinkContext::default());
+    fn encode_parquet(sink_config: &GcsSinkConfig) -> (usize, Vec<String>) {
+        use parquet::{
+            file::reader::{FileReader, SerializedFileReader},
+            record::reader::RowIter,
+        };
 
         let events: Vec<Event> = (0..10)
             .map(|i| {
@@ -1063,37 +1132,60 @@ mod tests {
             })
             .collect();
 
-        let payload = request_settings
+        let body = request_settings(sink_config, &SinkContext::default())
             .encode_events(events)
-            .expect("parquet encoding should succeed");
-        let body = payload.into_payload();
+            .expect("parquet encoding should succeed")
+            .into_payload();
+        assert!(
+            body.starts_with(b"PAR1"),
+            "output is missing the Parquet magic bytes"
+        );
 
-        assert!(body.len() >= 4, "Output too short to be valid Parquet");
-        assert_eq!(&body[..4], b"PAR1", "Missing Parquet magic bytes");
-
-        let reader =
-            SerializedFileReader::new(Bytes::copy_from_slice(&body)).expect("Invalid Parquet file");
-        let row_count = RowIter::from_file_into(Box::new(reader)).count();
-        assert_eq!(row_count, 10, "Expected 10 rows in Parquet file");
-
-        let reader =
-            SerializedFileReader::new(Bytes::copy_from_slice(&body)).expect("Invalid Parquet file");
-        let columns: Vec<String> = reader
+        let reader = SerializedFileReader::new(body).expect("output should be a Parquet file");
+        let columns = reader
             .metadata()
             .file_metadata()
             .schema_descr()
             .columns()
             .iter()
-            .map(|c| c.name().to_string())
+            .map(|column| column.name().to_string())
             .collect();
-        assert!(
-            columns.contains(&"message".to_string()),
-            "expected a `message` column, got: {columns:?}"
-        );
-        assert!(
-            columns.contains(&"host".to_string()),
-            "expected a `host` column, got: {columns:?}"
-        );
+        let rows = RowIter::from_file_into(Box::new(reader)).count();
+
+        (rows, columns)
+    }
+
+    #[cfg(feature = "codecs-parquet")]
+    #[test]
+    fn parquet_encodes_valid_file() {
+        let (rows, columns) = encode_parquet(&parquet_sink_config());
+
+        assert_eq!(rows, 10);
+        assert!(columns.contains(&"message".to_string()), "{columns:?}");
+        assert!(columns.contains(&"host".to_string()), "{columns:?}");
+    }
+
+    /// The `encoding` codec is unused in batch mode, but its field filtering still applies.
+    #[cfg(feature = "codecs-parquet")]
+    #[test]
+    fn parquet_applies_encoding_field_filters() {
+        let config: GcsSinkConfig = serde_yaml::from_str(indoc! {r"
+            bucket: test-bucket
+            compression: none
+            encoding:
+              codec: text
+              except_fields: [host]
+            batch_encoding:
+              codec: parquet
+              schema_mode: auto_infer
+        "})
+        .unwrap();
+
+        let (rows, columns) = encode_parquet(&config);
+
+        assert_eq!(rows, 10);
+        assert!(columns.contains(&"message".to_string()), "{columns:?}");
+        assert!(!columns.contains(&"host".to_string()), "{columns:?}");
     }
 
     #[test]

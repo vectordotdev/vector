@@ -14,14 +14,11 @@
                 {{ partial "heading.html" (dict "text" $name "level" 3 "anchor" true "icon" false) }}
               </span>
 
-              {{/* Config labels */}}
               <span class="flex justify-between space-x-1">
-                {{ if $v.common }}
-                  {{ partial "badge.html" (dict "word" "common" "color" "blue") }}
-                {{ end }}
-
                 {{ if $v.required }}
                   {{ partial "badge.html" (dict "word" "required" "color" "red") }}
+                {{ else if $v.required_when }}
+                  {{ partial "badge.html" (dict "word" "required when:" "code" $v.required_when "code_class" "badge-code" "color" "orange") }}
                 {{ else if $v.required_one_of }}
                   {{ partial "badge.html" (dict "word" (printf "required (one of: %s)" $v.required_one_of_group) "color" "orange") }}
                 {{ else }}
@@ -62,7 +59,7 @@
                   {{ partial "heading.html" (dict "text" "Deprecated" "level" 4 "toc_hide" true) }}
                 </span>
                 <div class="flex space-x-5 items-center">
-                  <div class="flex-shrink-0">
+                  <div class="shrink-0">
                     {{/* Heroicon: outline/exclamation-circle */}}
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
@@ -80,7 +77,7 @@
                     </svg>
                   </div>
 
-                  <div class="prose dark:prose-dark max-w-none leading-snug">
+                  <div class="prose dark:prose-invert max-w-none leading-snug">
                     {{ if $v.deprecated_message }}
                       {{ $v.deprecated_message | markdownify }}
                     {{ else }}
@@ -92,7 +89,7 @@
             {{ end }}
 
 
-            <div class="mt-6 prose dark:prose-dark max-w-none leading-snug text-gray-600 dark:text-gray-300">
+            <div class="mt-6 prose dark:prose-invert max-w-none leading-snug text-gray-600 dark:text-gray-300">
               {{ $v.description | markdownify }}
             </div>
 
@@ -104,7 +101,7 @@
 
                 {{ range . }}
                   <div class="flex space-x-5 items-center">
-                    <div class="flex-shrink-0">
+                    <div class="shrink-0">
                       {{/* Heroicon: outline/exclamation-circle */}}
                       <svg
                         xmlns="http://www.w3.org/2000/svg"
@@ -122,7 +119,7 @@
                       </svg>
                     </div>
 
-                    <div class="prose dark:prose-dark max-w-none leading-snug">
+                    <div class="prose dark:prose-invert max-w-none leading-snug">
                       {{ . | markdownify }}
                     </div>
                   </div>
@@ -140,6 +137,11 @@
                 <div class="mt-4">
                   {{ template "config-object" (dict "name" $name "config" $v "level" 4) }}
                 </div>
+
+                {{/* Map/object fields carry their examples on the object type itself */}}
+                {{ with $v.examples }}
+                  {{ template "config-examples" (dict "examples" . "syntax" $v.syntax) }}
+                {{ end }}
               {{ else if eq $k "array" }}
                 {{/* Array */}}
                 {{ with $v.items }}
@@ -197,7 +199,7 @@
                     </span>
                   </span>
 
-                  <div class="mt-4 prose dark:prose-dark max-w-none">
+                  <div class="mt-4 prose dark:prose-invert max-w-none">
                     {{ template "enum-options-table" . }}
                   </div>
                 </div>
@@ -214,9 +216,9 @@
             {{ end }}
 
             {{/* "Relevant when" conditions */}}
-            {{ with .relevant_when }}
+            {{ if and .relevant_when (ne .relevant_when .required_when) }}
               <div class="mt-2 text-sm flex justify-end">
-                <span> Relevant when: <code>{{ . }}</code> </span>
+                <span> Relevant when: <code>{{ .relevant_when }}</code> </span>
               </div>
             {{ end }}
           </div>
@@ -228,7 +230,7 @@
   {{/* Source/transform/sink requirements */}}
   {{ with .component_requirements }}
     <div class="py-4 px-6 flex items-center">
-      <div class="mr-8 flex-shrink-0">
+      <div class="mr-8 shrink-0">
         {{/* Heroicon: outline/exclamation */}}
         <svg
           xmlns="http://www.w3.org/2000/svg"
@@ -247,7 +249,7 @@
       </div>
       <div class="flex flex-col space-y-4 overflow-x-auto">
         {{ range . }}
-          <div class="prose dark:prose-dark max-w-none leading-normal">
+          <div class="prose dark:prose-invert max-w-none leading-normal">
             {{ . | markdownify }}
           </div>
         {{ end }}
@@ -341,7 +343,7 @@
             </h4>
           </span>
           <div class="flex space-x-5 items-center">
-            <div class="flex-shrink-0">
+            <div class="shrink-0">
               <svg
                 xmlns="http://www.w3.org/2000/svg"
                 class="text-yellow-500 h-5 w-5"
@@ -357,7 +359,7 @@
                 ></path>
               </svg>
             </div>
-            <div class="prose dark:prose-dark max-w-none leading-snug">
+            <div class="prose dark:prose-invert max-w-none leading-snug">
               The fields shown below will be different if log namespacing is enabled. See
               <a href="/blog/log-namespacing/">Log Namespacing</a> for more details
             </div>
@@ -382,7 +384,7 @@
             </span>
           </span>
 
-          <div class="my-3 prose dark:prose-dark max-w-none">
+          <div class="my-3 prose dark:prose-invert max-w-none">
             {{ .description | markdownify }}
           </div>
         </div>
@@ -477,7 +479,7 @@
   {{/* Source/transform/sink warnings */}}
   {{ with .component_warnings }}
     <div class="no-prose py-4 px-6 flex items-center">
-      <div class="mr-8 flex-shrink-0">
+      <div class="mr-8 shrink-0">
         <svg
           xmlns="http://www.w3.org/2000/svg"
           class="text-red-400 h-7 w-7"
@@ -495,7 +497,7 @@
       </div>
       <div class="flex flex-col space-y-4 overflow-x-auto">
         {{ range . }}
-          <div class="prose dark:prose-dark max-w-none leading-normal">
+          <div class="prose dark:prose-invert max-w-none leading-normal">
             {{ . | markdownify }}
           </div>
         {{ end }}
@@ -515,12 +517,10 @@
             </span>
 
             <span class="flex space-x-1">
-              {{ if $v.common }}
-                {{ partial "badge.html" (dict "word" "common" "color" "blue") }}
-              {{ end }}
-
               {{ if $v.required }}
                 {{ partial "badge.html" (dict "word" "required" "color" "red") }}
+              {{ else if $v.required_when }}
+                {{ partial "badge.html" (dict "word" "required when:" "code" $v.required_when "code_class" "badge-code" "color" "orange") }}
               {{ else if $v.required_one_of }}
                 {{ partial "badge.html" (dict "word" (printf "required (one of: %s)" $v.required_one_of_group) "color" "orange") }}
               {{ else }}
@@ -541,7 +541,7 @@
             </span>
           </span>
 
-          <div class="mt-4 prose prose-sm dark:prose-dark max-w-none">
+          <div class="mt-4 prose prose-sm dark:prose-invert max-w-none">
             {{ $v.description | markdownify }}
           </div>
 
@@ -564,7 +564,7 @@
                   </span>
                 </span>
 
-                <div class="mt-4 prose dark:prose-dark max-w-none">
+                <div class="mt-4 prose dark:prose-invert max-w-none">
                   {{ template "enum-options-table" . }}
                 </div>
               </div>
@@ -578,7 +578,7 @@
                   {{ template "config-toggler" (dict "size" 4) }}
                 </span>
 
-                <div x-show="open">
+                <div x-cloak x-show="open">
                   {{ range . }}
                     <div class="overflow-x-scroll">
                       <span class="font-mono text-sm">
@@ -598,7 +598,7 @@
   {{/* Data schemas (logs and metrics) */}}
   {{ with .data_schema }}
     <div class="flex flex-col divide-y dark:divide-gray-700">
-      <div class="prose dark:prose-dark max-w-none py-4 px-6">
+      <div class="prose dark:prose-invert max-w-none py-4 px-6">
         {{ .description | markdownify }}
       </div>
 
@@ -623,12 +623,10 @@
                 </span>
 
                 <span class="flex space-x-1">
-                  {{ if $v.common }}
-                    {{ partial "badge.html" (dict "word" "common" "color" "indigo") }}
-                  {{ end }}
-
                   {{ if $v.required }}
                     {{ partial "badge.html" (dict "word" "required" "color" "red") }}
+                  {{ else if $v.required_when }}
+                    {{ partial "badge.html" (dict "word" "required when:" "code" $v.required_when "code_class" "badge-code" "color" "orange") }}
                   {{ else if $v.required_one_of }}
                     {{ partial "badge.html" (dict "word" (printf "required (one of: %s)" $v.required_one_of_group) "color" "orange") }}
                   {{ else }}
@@ -669,6 +667,8 @@
                               <span class="flex space-x-1">
                                 {{ if $v.required }}
                                   {{ partial "badge.html" (dict "word" "required" "color" "red") }}
+                                {{ else if $v.required_when }}
+                                  {{ partial "badge.html" (dict "word" "required when:" "code" $v.required_when "code_class" "badge-code" "color" "orange") }}
                                 {{ else if $v.required_one_of }}
                                   {{ partial "badge.html" (dict "word" (printf "required (one of: %s)" $v.required_one_of_group) "color" "orange") }}
                                 {{ else }}
@@ -689,7 +689,7 @@
                               </span>
                             </span>
 
-                            <div class="prose dark:prose-dark max-w-none">
+                            <div class="prose dark:prose-invert max-w-none">
                               {{ $v.description | markdownify }}
                             </div>
 
@@ -779,7 +779,7 @@
           </span>
 
           {{/* Function description */}}
-          <div class="mt-6 prose prose-md dark:prose-dark max-w-none">
+          <div class="mt-6 prose prose-md dark:prose-invert max-w-none">
             {{ $func.description | markdownify }}
           </div>
 
@@ -790,35 +790,31 @@
               {{ partial "heading.html" (dict "text" "Function spec" "level" 4 "id" $id "toc_hide" true) }}
             </span>
 
-            <div class="my-2 font-mono text-sm bg-dark dark:bg-black px-3.5 py-2.5 rounded text-gray-100">
-              <span class="text-primary-dark dark:text-primary font-semibold">{{ $name }}</span>(
-              {{- $lastArg := sub (len $requiredArgs) 1 -}}
-              {{- range $idx, $arg := $requiredArgs -}}
-                {{ $isLast := eq $idx $lastArg -}}
-                <span class="font-bold text-secondary dark:text-primary"> {{- .name -}} </span>:
-                <span class="text-gray-200">
-                  &lt;{{ delimit .type `<span class="text-grey-500"> | </span>` | safeHTML }}&gt; </span
-                >{{ if not $isLast }},{{ end -}}
-              {{ end -}}
-              {{- if gt (len $optionalArgs) 0 -}}
-                ,
-                [{{- $lastArg := sub (len $optionalArgs) 1 -}}
-                {{- range $idx, $arg := $optionalArgs -}}
+            <div class="chroma my-2 font-mono text-sm px-3.5 py-2.5 rounded">
+              <div class="language-vrl text-gray-300">
+                <span class="vrl-function font-semibold">{{ $name }}</span>(
+                {{- $lastArg := sub (len $requiredArgs) 1 -}}
+                {{- range $idx, $arg := $requiredArgs -}}
                   {{ $isLast := eq $idx $lastArg -}}
-                  <span class="text-indigo-500 dark:text-indigo-300"> {{- .name -}} </span>:
-                  <span class="text-gray-200">
-                    &lt;{{ delimit .type `<span class="text-grey-500"> | </span>`  | safeHTML }}&gt; </span
-                  >{{ if not $isLast }},{{ end -}}
-                {{ end -}}]
-              {{ end }})
-              {{- with $return -}}
-                <div class="ml-3">
-                  <span class="font-extrabold">::</span>
-                  <span class="text-gray-200"> &lt;{{ delimit .types " | " }}&gt; </span>{{ if not $infallible }}
-                    , &lt;error&gt;
-                  {{ end }}
-                </div>
-              {{- end -}}
+                  <span class="vrl-variable font-bold"> {{- .name -}} </span>:
+                  {{ template "vrl-function-types" .type }}{{ if not $isLast }}, {{ end -}}
+                {{ end -}}
+                {{- if gt (len $optionalArgs) 0 -}}
+                  ,
+                  [{{- $lastArg := sub (len $optionalArgs) 1 -}}
+                  {{- range $idx, $arg := $optionalArgs -}}
+                    {{ $isLast := eq $idx $lastArg -}}
+                    <span class="vrl-variable"> {{- .name -}} </span>:
+                    {{ template "vrl-function-types" .type }}{{ if not $isLast }}, {{ end -}}
+                  {{ end -}}]
+                {{ end }})
+                {{- with $return -}}
+                  <div class="ml-3">
+                    <span class="vrl-operator font-extrabold">::</span>
+                    {{ template "vrl-function-types" .types }}{{ if not $infallible }}, {{ template "vrl-function-types" (slice "error") }}{{ end }}
+                  </div>
+                {{- end -}}
+              </div>
             </div>
 
             <div class="mt-3 flex flex-row-reverse">
@@ -827,7 +823,7 @@
 
             {{/* Function arguments */}}
             {{ with $args }}
-              <div class="mt-6 prose dark:prose-dark max-w-none">
+              <div class="mt-6 prose dark:prose-invert max-w-none overflow-x-auto">
                 {{ template "vrl-function-args" . }}
               </div>
             {{ end }}
@@ -840,14 +836,14 @@
                   {{ partial "heading.html" (dict "text" "Notices" "level" 4 "id" $id "toc_hide" true) }}
                 </span>
 
-                <span class="mt-2 text-sm prose prose-md dark:prose-dark max-w-none">
+                <span class="mt-2 text-sm prose prose-md dark:prose-invert max-w-none">
                   This function has special behavior that you should be aware of.
                 </span>
 
                 <div class="mt-1.5 flex flex-col space-y-2">
                   {{ range . }}
                     <div class="flex space-x-5 items-center">
-                      <div class="flex-shrink-0 py-1">
+                      <div class="shrink-0 py-1">
                         {{/* Heroicon: outline/exclamation-circle */}}
                         <svg
                           xmlns="http://www.w3.org/2000/svg"
@@ -865,7 +861,7 @@
                         </svg>
                       </div>
 
-                      <div class="prose prose-sm dark:prose-dark max-w-none leading-snug">
+                      <div class="prose prose-sm dark:prose-invert max-w-none leading-snug">
                         {{ . | markdownify }}
                       </div>
                     </div>
@@ -882,7 +878,7 @@
                   {{ partial "heading.html" (dict "text" "Errors" "level" 4 "id" $id "toc_hide" true) }}
                 </span>
 
-                <span class="mt-2 text-sm prose prose-md dark:prose-dark max-w-none">
+                <span class="mt-2 text-sm prose prose-md dark:prose-invert max-w-none">
                   The <code>{{ $name }}</code> function is <strong>fallible</strong>, which means that
                   <a href="/docs/reference/vrl/errors">error handling</a> is required for these errors:
                 </span>
@@ -890,7 +886,7 @@
                 <div class="mt-1.5">
                   {{ range . }}
                     <div class="flex space-x-5 items-center">
-                      <div class="flex-shrink-0 py-1">
+                      <div class="shrink-0 py-1">
                         {{/* Heroicon: outline/exclamation */}}
                         <svg
                           xmlns="http://www.w3.org/2000/svg"
@@ -908,7 +904,7 @@
                         </svg>
                       </div>
 
-                      <div class="prose prose-sm dark:prose-dark max-w-none leading-snug">
+                      <div class="prose prose-sm dark:prose-invert max-w-none leading-snug">
                         {{ . | markdownify }}
                       </div>
                     </div>
@@ -943,7 +939,7 @@
     <div class="flex flex-col divide-y dark:divide-gray-700">
       {{ range . }}
         {{ $input := dict "message" .input.log.message | jsonify (dict "indent" "  ") }}
-        {{ $vrlSourceCode := highlight .source "toml" "" }}
+        {{ $vrlSourceCode := partial "vrl-code.html" (dict "source" .source) }}
         {{ $output := .output | jsonify (dict "indent" "  ") }}
         {{ $outputCode := highlight $output "json" "" }}
         <div class="py-3 px-5">
@@ -1151,7 +1147,7 @@
                         <div>
                           <span class="tracking-tighter font-semibold text-sm"> VRL program </span>
 
-                          {{ highlight . "coffee" "" }}
+                          {{ partial "vrl-code.html" (dict "source" .) }}
                         </div>
                       {{ end }}
 
@@ -1183,7 +1179,7 @@
             {{ partial "heading.html" (dict "text" $v.title "level" 3) }}
           </span>
 
-          <div class="mt-6 prose dark:prose-dark max-w-none leading-snug">
+          <div class="mt-6 prose dark:prose-invert max-w-none leading-snug">
             {{ $v.description | markdownify }}
           </div>
 
@@ -1197,11 +1193,11 @@
 
             <div class="mt-2 border rounded p-4 dark:border-gray-700">
               <div>
-                {{ highlight .source "coffee" "" }}
+                {{ partial "vrl-code.html" (dict "source" .source) }}
               </div>
 
               {{ with .definitions }}
-                <div class="mt-3 prose dark:prose-dark max-w-none">
+                <div class="mt-3 prose dark:prose-invert max-w-none">
                   <table>
                     <thead>
                       <tr>
@@ -1259,7 +1255,7 @@
                     {{ partial "heading.html" (dict "text" .title "level" 5 "icon" false) }}
 
                     {{ with .description }}
-                      <div class="mt-1 prose prose-sm dark:prose-dark max-w-none">
+                      <div class="mt-1 prose prose-sm dark:prose-invert max-w-none">
                         {{ . | markdownify }}
                       </div>
                     {{ end }}
@@ -1268,7 +1264,7 @@
                       <div class="mt-2">
                         <span> Enum options </span>
 
-                        <div class="prose dark:prose-dark max-w-none">
+                        <div class="prose dark:prose-invert max-w-none">
                           {{ template "enum-options-table" . }}
                         </div>
                       </div>
@@ -1294,7 +1290,7 @@
             {{ partial "heading.html" (dict "text" $name "level" 3) }}
           </span>
 
-          <div class="my-4 prose dark:prose-dark max-w-none leading-snug">
+          <div class="my-4 prose dark:prose-invert max-w-none leading-snug">
             {{ .description | markdownify }}
           </div>
 
@@ -1309,7 +1305,7 @@
                   <span> Source </span>
 
                   <div class="mt-1">
-                    {{ highlight .source "coffee" "" }}
+                    {{ partial "vrl-code.html" (dict "source" .source) }}
                   </div>
                 </div>
 
@@ -1370,7 +1366,7 @@
           {{ partial "heading.html" (dict "text" .title "level" 3) }}
 
           {{ with .description }}
-            <div class="mt-2 prose dark:prose-dark max-w-none">
+            <div class="mt-2 prose dark:prose-invert max-w-none">
               {{ . | markdownify }}
             </div>
           {{ end }}
@@ -1384,7 +1380,7 @@
 
               <div class="mt-2 flex flex-col space-y-2">
                 {{ range . }}
-                  {{ highlight . "text" "" }}
+                  {{ partial "vrl-code.html" (dict "source" .) }}
                 {{ end }}
               </div>
             </div>
@@ -1404,7 +1400,7 @@
           </span>
 
           {{ with $v.description }}
-            <div class="mt-2 prose dark:prose-dark max-w-none leading-6">
+            <div class="mt-2 prose dark:prose-invert max-w-none leading-6">
               {{ . | markdownify }}
             </div>
           {{ end }}
@@ -1418,7 +1414,7 @@
 
               <div class="mt-2 flex flex-col space-y-2 text-sm">
                 {{ range . }}
-                  {{ highlight . "coffee" "" }}
+                  {{ partial "vrl-code.html" (dict "source" .) }}
                 {{ end }}
               </div>
             </div>
@@ -1437,7 +1433,7 @@
                     {{ partial "heading.html" (dict "text" .title "level" 5 "icon" false) }}
 
                     {{ with .description }}
-                      <div class="mt-1 prose prose-sm dark:prose-dark max-w-none">
+                      <div class="mt-1 prose prose-sm dark:prose-invert max-w-none">
                         {{ . | markdownify }}
                       </div>
                     {{ end }}
@@ -1446,7 +1442,7 @@
                       <div class="mt-2">
                         <span> Enum options </span>
 
-                        <div class="prose dark:prose-dark max-w-none">
+                        <div class="prose dark:prose-invert max-w-none">
                           {{ template "enum-options-table" . }}
                         </div>
                       </div>
@@ -1471,7 +1467,7 @@
             {{ partial "heading.html" (dict "text" $v.title "level" 3) }}
           </span>
 
-          <div class="mt-2 prose dark:prose-dark max-w-none">
+          <div class="mt-2 prose dark:prose-invert max-w-none">
             {{ $v.description | markdownify }}
           </div>
 
@@ -1489,7 +1485,7 @@
                       {{ partial "heading.html" (dict "text" .title "level" 5) }}
                     </span>
 
-                    <div class="mt-2 prose prose-sm dark:prose-dark max-w-none">
+                    <div class="mt-2 prose prose-sm dark:prose-invert max-w-none">
                       {{ .description | markdownify }}
                     </div>
                   </div>
@@ -1512,7 +1508,7 @@
             {{ partial "heading.html" (dict "text" .title "level" 3) }}
           </span>
 
-          <div class="mt-3 prose dark:prose-dark max-w-none">
+          <div class="mt-3 prose dark:prose-invert max-w-none">
             {{ .description | markdownify }}
           </div>
 
@@ -1529,7 +1525,7 @@
                     {{ partial "heading.html" (dict "text" .title "level" 5) }}
 
 
-                    <div class="mt-2 prose prose-sm dark:prose-dark max-w-none">
+                    <div class="mt-2 prose prose-sm dark:prose-invert max-w-none">
                       {{ .description | markdownify }}
                     </div>
                   </div>
@@ -1551,7 +1547,7 @@
             {{ partial "heading.html" (dict "text" .title "level" 3) }}
           </span>
 
-          <div class="mt-3 prose dark:prose-dark max-w-none">
+          <div class="mt-3 prose dark:prose-invert max-w-none">
             {{ .description | markdownify }}
           </div>
         </div>
@@ -1568,11 +1564,11 @@
           {{ partial "heading.html" (dict "text" "Signals" "level" 3 "anchor" true) }}
         </span>
 
-        <div class="my-4 prose dark:prose-dark max-w-none leading-snug">
+        <div class="my-4 prose dark:prose-invert max-w-none leading-snug">
           {{ .process_signals.description | markdownify }}
         </div>
 
-        <div class="mt-2 prose dark:prose-dark max-w-none">
+        <div class="mt-2 prose dark:prose-invert max-w-none">
           <table>
             <thead>
               <tr>
@@ -1602,11 +1598,11 @@
           {{ partial "heading.html" (dict "text" "Exit codes" "level" 3 "anchor" true) }}
         </span>
 
-        <div class="my-4 prose dark:prose-dark max-w-none leading-snug">
+        <div class="my-4 prose dark:prose-invert max-w-none leading-snug">
           {{ .exit_codes.description | markdownify }}
         </div>
 
-        <div class="prose dark:prose-dark max-w-none">
+        <div class="prose dark:prose-invert max-w-none">
           <table>
             <thead>
               <tr>
@@ -1650,7 +1646,7 @@
             <div class="mt-2">
               <span class="text-md"> Relevant policies </span>
 
-              <div class="p-3 prose dark:prose-dark max-w-none">
+              <div class="p-3 prose dark:prose-invert max-w-none">
                 <table>
                   <thead>
                     <tr>
@@ -1711,7 +1707,7 @@
                   {{ partial "heading.html" (dict "text" "Deprecated" "level" 4 "toc_hide" true) }}
                 </span>
                 <div class="flex space-x-5 items-center">
-                  <div class="flex-shrink-0">
+                  <div class="shrink-0">
                     {{/* Heroicon: outline/exclamation-circle */}}
                     <svg
                       xmlns="http://www.w3.org/2000/svg"
@@ -1728,7 +1724,7 @@
                       />
                     </svg>
                   </div>
-                  <div class="prose dark:prose-dark max-w-none leading-snug">
+                  <div class="prose dark:prose-invert max-w-none leading-snug">
                     {{ if $v.deprecated_message }}
                       {{ $v.deprecated_message | markdownify }}
                     {{ else }}
@@ -1753,8 +1749,8 @@
 {{ define "config-examples" }}
   {{/* Fields whose value is source code (per their declared `syntax`) render their examples as a
        highlighted code block so multi-line programs keep their newlines; jsonify would escape them
-       to a literal \n. Every other syntax renders inline as JSON. Map: syntax -> Chroma lexer. */}}
-  {{ $codeLexers := dict "vrl_program" "coffee" "lua" "lua" "yaml" "yaml" "toml" "toml" }}
+       to a literal \n. Every other syntax renders inline as JSON. Map: syntax -> language. */}}
+  {{ $codeLexers := dict "vrl_program" "vrl" "lua" "lua" "yaml" "yaml" "toml" "toml" }}
   <div x-data="{ open: false }" class="mt-2.5 border rounded py-2 px-3 dark:border-gray-700">
     <span class="flex justify-between items-center">
       <span class="text-sm"> Examples </span>
@@ -1762,11 +1758,13 @@
       {{ template "config-toggler" (dict "size" 4) }}
     </span>
 
-    <div x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
+    <div x-cloak x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
       {{ $lexer := "" }}
       {{ with $.syntax }}{{ $lexer = index $codeLexers . }}{{ end }}
       {{ range .examples }}
-        {{ if $lexer }}
+        {{ if eq $lexer "vrl" }}
+          {{ partial "vrl-code.html" (dict "source" .) }}
+        {{ else if $lexer }}
           {{ highlight . $lexer "" }}
         {{ else }}
           {{ $json := . | jsonify (dict "indent" "  ") }}
@@ -1786,7 +1784,7 @@
       {{ template "config-toggler" (dict "size" 4) }}
     </span>
 
-    <div x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
+    <div x-cloak x-show="open" class="mt-3 text-sm flex flex-col space-y-2">
       {{ highlight $json "json" "" }}
     </div>
   </div>
@@ -1852,7 +1850,7 @@
         <span class="font-light"> Source </span>
 
         <div class="text-sm">
-          {{ template "code" .ctx.source }}
+          {{ partial "vrl-code.html" (dict "source" .ctx.source) }}
         </div>
       </div>
 
@@ -1879,6 +1877,13 @@
   </div>
 {{ end }}
 
+{{ define "vrl-function-types" -}}
+  &lt;{{- range $idx, $type := . -}}
+    {{- if $idx }} | {{ end -}}
+    <span class="vrl-type">{{ $type }}</span>
+  {{- end -}}&gt;
+{{- end }}
+
 {{ define "vrl-function-legend" }}
   {{/* Heroicon: outline/map */}}
   <div class="flex items-center space-x-2">
@@ -1897,24 +1902,25 @@
       />
     </svg>
 
-    <span class="font-mono text-xs text-secondary dark:text-primary font-semibold"> required </span>
+    <span class="font-mono text-xs font-bold"> required </span>
 
-    <span class="font-mono text-xs text-indigo-500 dark:text-indigo-300 font-semibold"> optional </span>
+    <span class="font-mono text-xs"> optional </span>
 
-    <span class="font-mono text-xs text-gray-500 dark:text-gray-300 font-semibold"> &lt;types | ...&gt; </span>
+    <span class="font-mono text-xs text-gray-500 dark:text-gray-300 font-semibold">
+      &lt;<span class="vrl-type">types</span> | ...&gt;
+    </span>
   </div>
 {{ end }}
 
 {{ define "vrl-function-arg-row" }}
-  {{ $color := cond .required "text-secondary dark:text-primary" "text-indigo-500 dark:text-indigo-300" }}
   <tr>
-    <td>
-      <span class="font-mono {{ $color }}{{ if .required }}font-bold{{ end }}">
+    <td class="whitespace-nowrap">
+      <span class="font-mono{{ if .required }} font-bold{{ end }}">
         {{ .name }}
       </span>
     </td>
     <td>
-      <span class="font-mono">
+      <span class="vrl-type font-mono">
         {{ range .type }}
           {{ . }}<br />
         {{ end }}
@@ -1923,16 +1929,16 @@
     <td class="leading-snug">
       {{ .description | markdownify }}
     </td>
-    <td class="overflow-auto">
-      {{ with .default }}
-        <code>{{ . }}</code>
-      {{ end }}
-    </td>
     <td>
       {{ if .required }}
         <span>yes</span>
       {{ else }}
         <span>no</span>
+      {{ end }}
+    </td>
+    <td class="overflow-auto">
+      {{ with .default }}
+        <code>{{ . }}</code>
       {{ end }}
     </td>
   </tr>
@@ -1941,14 +1947,14 @@
 {{ define "vrl-function-args" }}
   {{ $required := where . "required" true }}
   {{ $optional := where . "required" false }}
-  <table class="table-fixed">
+  <table class="table-auto">
     <thead>
       <tr>
-        <th class="w-1/6">Argument</th>
-        <th class="w-1/6">Type</th>
-        <th class="w-1/2">Description</th>
-        <th class="w-1/6">Default</th>
+        <th>Argument</th>
+        <th>Type</th>
+        <th>Description</th>
         <th>Required?</th>
+        <th>Default</th>
       </tr>
     </thead>
     <tbody>
@@ -2047,12 +2053,10 @@
           </span>
 
           <span class="flex space-x-1">
-            {{ if $v.common }}
-              {{ partial "badge.html" (dict "word" "common" "color" "blue") }}
-            {{ end }}
-
             {{ if $v.required }}
               {{ partial "badge.html" (dict "word" "required" "color" "red") }}
+            {{ else if $v.required_when }}
+              {{ partial "badge.html" (dict "word" "required when:" "code" $v.required_when "code_class" "badge-code" "color" "orange") }}
             {{ else if $v.required_one_of }}
               {{ partial "badge.html" (dict "word" (printf "required (one of: %s)" $v.required_one_of_group) "color" "orange") }}
             {{ else }}
@@ -2087,7 +2091,7 @@
           </span>
         </div>
 
-        <div class="mt-4 prose dark:prose-dark max-w-none leading-snug">
+        <div class="mt-4 prose dark:prose-invert max-w-none leading-snug">
           {{ $v.description | markdownify }}
         </div>
 
@@ -2099,7 +2103,7 @@
 
             {{ range . }}
               <div class="flex space-x-5 items-center">
-                <div class="flex-shrink-0">
+                <div class="shrink-0">
                   {{/* Heroicon: outline/exclamation-circle */}}
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
@@ -2117,7 +2121,7 @@
                   </svg>
                 </div>
 
-                <div class="prose dark:prose-dark max-w-none leading-snug">
+                <div class="prose dark:prose-invert max-w-none leading-snug">
                   {{ . | markdownify }}
                 </div>
               </div>
@@ -2133,9 +2137,9 @@
           </div>
         {{ end }}
 
-        {{ with $v.relevant_when }}
+        {{ if and $v.relevant_when (ne $v.relevant_when $v.required_when) }}
           <div class="mt-2">
-            <span> Relevant when: <code>{{ . }}</code> </span>
+            <span> Relevant when: <code>{{ $v.relevant_when }}</code> </span>
           </div>
         {{ end }}
 
@@ -2154,7 +2158,7 @@
             <div class="mt-4">
               <span class="font-semibold"> Enum options </span>
 
-              <div class="mt-2 prose dark:prose-dark max-w-none">
+              <div class="mt-2 prose dark:prose-invert max-w-none">
                 {{ template "enum-options-table" . }}
               </div>
             </div>
@@ -2212,7 +2216,7 @@
             {{ partial "heading.html" (dict "text" $id "level" 4 "mono" true) }}
           </div>
 
-          <div class="mt-2 prose dark:prose-dark max-w-none">
+          <div class="mt-2 prose dark:prose-invert max-w-none">
             {{ $v.description | markdownify }}
           </div>
         </div>
@@ -2256,7 +2260,7 @@
           {{ partial "heading.html" (dict "text" .condition.shorthand_explainer.title "level" 3 "icon" false "toc_hide" true) }}
         </span>
 
-        <div class="mt-2 prose dark:prose-dark max-w-none">
+        <div class="mt-2 prose dark:prose-invert max-w-none">
           {{ .condition.shorthand_explainer.description | markdownify }}
         </div>
       </div>

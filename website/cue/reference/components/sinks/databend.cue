@@ -4,11 +4,11 @@ components: sinks: databend: {
 	title: "Databend"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Databend"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,21 +18,20 @@ components: sinks: databend: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    10_000_000
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "gzip"
+				enabled:    true
+				default:    "gzip"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "csv"]
+					enum:    ["json", "csv"]
 				}
 			}
 			proxy: enabled: true
@@ -58,7 +57,7 @@ components: sinks: databend: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -72,7 +71,6 @@ components: sinks: databend: {
 				""",
 		]
 		warnings: []
-		notices: []
 	}
 
 	configuration: generated.components.sinks.databend.configuration

@@ -4,11 +4,11 @@ components: sinks: amqp: {
 	title: "AMQP"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "dynamic"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "dynamic"
 		service_providers: ["AMQP"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -19,20 +19,19 @@ components: sinks: amqp: {
 		send: {
 			batch: {
 				enabled:      false
-				common:       false
 				timeout_secs: null
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip", "lz4", "snappy", "zstd"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			request: enabled: false

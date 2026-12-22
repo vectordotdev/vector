@@ -4,11 +4,11 @@ components: sources: pulsar: {
 	title: "Apache Pulsar"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator"]
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -24,8 +24,7 @@ components: sources: pulsar: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -34,32 +33,28 @@ components: sources: pulsar: {
 
 	configuration: {
 		auth: {
-			common:      false
 			description: "Options for the authentication strategy."
 			required:    false
 			type: object: {
 				examples: []
 				options: {
 					name: {
-						common:      false
 						description: "The basic authentication name."
 						required:    false
 						type: string: {
-							default: null
+							default:  null
 							examples: ["${PULSAR_NAME}", "name123"]
 						}
 					}
 					token: {
-						common:      false
 						description: "The basic authentication password."
 						required:    false
 						type: string: {
-							default: null
+							default:  null
 							examples: ["${PULSAR_TOKEN}", "123456789"]
 						}
 					}
 					oauth2: {
-						common:      false
 						description: "Options for OAuth2 authentication."
 						required:    false
 						type: object: {
@@ -80,20 +75,18 @@ components: sources: pulsar: {
 									}
 								}
 								audience: {
-									common:      false
 									description: "OAuth2 audience."
 									required:    false
 									type: string: {
-										default: null
+										default:  null
 										examples: ["${OAUTH2_AUDIENCE}", "pulsar"]
 									}
 								}
 								scope: {
-									common:      false
 									description: "OAuth2 scope."
 									required:    false
 									type: string: {
-										default: null
+										default:  null
 										examples: ["${OAUTH2_SCOPE}", "admin"]
 									}
 								}

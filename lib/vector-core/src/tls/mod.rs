@@ -1,10 +1,23 @@
 #![allow(clippy::missing_errors_doc)]
 
-use std::{fmt::Debug, net::SocketAddr, num::TryFromIntError, path::PathBuf, time::Duration};
+use std::{
+    ffi::{c_int, c_void},
+    fmt::Debug,
+    net::SocketAddr,
+    num::TryFromIntError,
+    path::PathBuf,
+    sync::LazyLock,
+    time::Duration,
+};
 
+use foreign_types::ForeignType;
 use openssl::{
     error::ErrorStack,
     ssl::{ConnectConfiguration, SslConnector, SslConnectorBuilder, SslMethod},
+    x509::{
+        X509VerifyResult,
+        store::{X509Store, X509StoreBuilder},
+    },
 };
 use snafu::{ResultExt, Snafu};
 use tokio::net::TcpStream;
@@ -12,12 +25,18 @@ use tokio_openssl::SslStream;
 
 use crate::tcp::{self, TcpKeepaliveConfig};
 
+mod cipher_policy;
+mod client_cert_verifier;
 mod incoming;
 mod maybe_tls;
 mod outgoing;
 mod reload;
 mod settings;
+#[cfg(test)]
+mod test_util;
 
+pub use cipher_policy::{CipherPolicy, apply_cipher_policy, cipher_policy, set_cipher_policy};
+pub use client_cert_verifier::ClientCertVerifier;
 pub use incoming::{CertificateMetadata, MaybeTlsIncomingStream, MaybeTlsListener};
 pub use maybe_tls::MaybeTls;
 pub use reload::{TlsAcceptorReloader, WeakTlsAcceptorReloader};
@@ -26,6 +45,26 @@ pub use settings::{
     TEST_PEM_CLIENT_KEY_PATH, TEST_PEM_CRT_PATH, TEST_PEM_INTERMEDIATE_CA_PATH, TEST_PEM_KEY_PATH,
     TlsConfig, TlsEnableableConfig, TlsSettings, TlsSourceConfig,
 };
+
+/// Install the built-in process-wide Rustls provider if none is already installed.
+///
+/// The `tls-ring` feature selects Ring and takes precedence over `tls-aws-lc`. Without either
+/// feature, this does nothing and the caller must install a provider before constructing TLS
+/// clients.
+///
+/// Call before constructing TLS clients when multiple providers are enabled.
+/// Repeated or concurrent calls preserve the first installed provider.
+pub fn install_default_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "tls-ring")] {
+                _ = rustls::crypto::ring::default_provider().install_default();
+            } else if #[cfg(feature = "tls-aws-lc")] {
+                _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            }
+        }
+    }
+}
 
 pub type Result<T> = std::result::Result<T, TlsError>;
 
@@ -81,8 +120,27 @@ pub enum TlsError {
     },
     #[snafu(display("TLS configuration requires a certificate when enabled"))]
     MissingRequiredIdentity,
+    #[snafu(display("A reloadable TLS acceptor requires TLS to be enabled"))]
+    ReloaderWithoutTls,
+    #[snafu(display(
+        "A client certificate verifier requires a CA file to validate client certificates"
+    ))]
+    ClientCertVerifierWithoutCa,
+    #[snafu(display(
+        "A client certificate verifier cannot be combined with system root certificates"
+    ))]
+    ClientCertVerifierWithSystemRoots,
     #[snafu(display("TLS handshake failed: {}", source))]
     Handshake { source: openssl::ssl::Error },
+    #[snafu(display(
+        "TLS handshake failed: peer certificate rejected: {}: {}",
+        reason,
+        source
+    ))]
+    PeerCertificateRejected {
+        source: openssl::ssl::Error,
+        reason: X509VerifyResult,
+    },
     #[snafu(display("Incoming listener failed: {}", source))]
     IncomingListener { source: tokio::io::Error },
     #[snafu(display("Creating the TLS acceptor failed: {}", source))]
@@ -101,6 +159,8 @@ pub enum TlsError {
     AddCertToStore { source: ErrorStack },
     #[snafu(display("Error setting up the verification certificate: {}", source))]
     SetVerifyCert { source: ErrorStack },
+    #[snafu(display("Error setting the TLS session id context: {}", source))]
+    SetSessionIdContext { source: ErrorStack },
     #[snafu(display("Error setting SNI: {}", source))]
     SetSni { source: ErrorStack },
     #[snafu(display("Error setting ALPN protocols: {}", source))]
@@ -133,6 +193,18 @@ pub enum TlsError {
     NewCaStack { source: ErrorStack },
     #[snafu(display("Could not push intermediate certificate onto stack"))]
     CaStackPush { source: ErrorStack },
+    #[snafu(display("Invalid TLS cipher policy: {}", source))]
+    InvalidCipherPolicy { source: ErrorStack },
+    #[snafu(display("Invalid TLS cipher policy: `{}` {}", field, reason))]
+    MalformedCipherPolicy { field: &'static str, reason: String },
+    #[snafu(display(
+        "TLS cipher policy was not enforced: effective cipher list includes `{}` outside `{}`",
+        cipher,
+        field
+    ))]
+    CipherPolicyNotEnforced { field: &'static str, cipher: String },
+    #[snafu(display("A TLS cipher policy is already set"))]
+    CipherPolicyAlreadySet,
 }
 
 impl MaybeTlsStream<TcpStream> {
@@ -177,8 +249,38 @@ impl MaybeTlsStream<TcpStream> {
     }
 }
 
+static SYSTEM_ROOT_STORE: LazyLock<Option<X509Store>> = LazyLock::new(|| {
+    let load = || -> std::result::Result<X509Store, ErrorStack> {
+        let mut store = X509StoreBuilder::new()?;
+        store.set_default_paths()?;
+        Ok(store.build())
+    };
+    load()
+        .inspect_err(|error| {
+            warn!(message = "Could not load the shared system root store; each TLS connector loads its own.", %error);
+        })
+        .ok()
+});
+
+unsafe extern "C" {
+    fn X509_STORE_up_ref(store: *mut c_void) -> c_int;
+}
+
+fn shared_system_root_store() -> Option<X509Store> {
+    let store = SYSTEM_ROOT_STORE.as_ref()?;
+    // SAFETY: the static keeps `store` alive for the whole process. `X509_STORE_up_ref` adds the
+    // reference that the returned `X509Store` owns, which the connector it is given frees.
+    unsafe {
+        (X509_STORE_up_ref(store.as_ptr().cast()) == 1).then(|| X509Store::from_ptr(store.as_ptr()))
+    }
+}
+
 pub fn tls_connector_builder(settings: &MaybeTlsSettings) -> Result<SslConnectorBuilder> {
     let mut builder = SslConnector::builder(SslMethod::tls()).context(TlsBuildConnectorSnafu)?;
+    apply_cipher_policy(&mut builder)?;
+    if let Some(store) = shared_system_root_store() {
+        builder.set_cert_store(store);
+    }
     if let Some(settings) = settings.tls() {
         settings.apply_context(&mut builder)?;
     }
@@ -197,4 +299,66 @@ fn tls_connector(settings: &MaybeTlsSettings) -> Result<ConnectConfiguration> {
             .context(SetSniSnafu)?;
     }
     Ok(configure)
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::crypto::CryptoProvider;
+
+    use super::{install_default_crypto_provider, test_util::run_in_subprocess};
+
+    fn key_provider_name(provider: &CryptoProvider) -> String {
+        format!("{:?}", provider.key_provider)
+    }
+
+    #[test]
+    fn installs_built_in_crypto_provider() {
+        if run_in_subprocess("tls::tests::installs_built_in_crypto_provider") {
+            return;
+        }
+
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "tls-ring")] {
+                let expected = Some(rustls::crypto::ring::default_provider());
+            } else if #[cfg(feature = "tls-aws-lc")] {
+                let expected = Some(rustls::crypto::aws_lc_rs::default_provider());
+            } else {
+                let expected: Option<CryptoProvider> = None;
+            }
+        }
+
+        assert!(CryptoProvider::get_default().is_none());
+        install_default_crypto_provider();
+        assert_eq!(
+            CryptoProvider::get_default().map(|provider| key_provider_name(provider)),
+            expected.as_ref().map(key_provider_name),
+        );
+    }
+
+    #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+    #[test]
+    fn preserves_installed_crypto_provider() {
+        if run_in_subprocess("tls::tests::preserves_installed_crypto_provider") {
+            return;
+        }
+
+        // Prefer a provider other than the one that would be installed.
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "tls-aws-lc")] {
+                let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            } else {
+                let mut provider = rustls::crypto::ring::default_provider();
+            }
+        }
+        provider.cipher_suites.truncate(1);
+        provider.install_default().unwrap();
+        let original = std::sync::Arc::clone(CryptoProvider::get_default().unwrap());
+
+        install_default_crypto_provider();
+
+        assert!(std::sync::Arc::ptr_eq(
+            &original,
+            CryptoProvider::get_default().unwrap(),
+        ));
+    }
 }

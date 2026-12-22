@@ -4,11 +4,11 @@ components: sinks: elasticsearch: {
 	title: "Elasticsearch"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AWS", "Azure", "Elastic", "GCP"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,15 +18,14 @@ components: sinks: elasticsearch: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    10_000_000
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
@@ -55,7 +54,7 @@ components: sinks: elasticsearch: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -70,13 +69,6 @@ components: sinks: elasticsearch: {
 				"""#,
 		]
 		warnings: []
-		notices: [
-			#"""
-				This sink is compatible with OpenSearch, including both self-managed OpenSearch instances
-				and Amazon OpenSearch Service. For OpenSearch Serverless, set `opensearch_service_type = "serverless"`
-				and use AWS authentication.
-				"""#,
-		]
 	}
 
 	configuration: generated.components.sinks.elasticsearch.configuration
@@ -97,7 +89,7 @@ components: sinks: elasticsearch: {
 	how_it_works: {
 		conflicts: {
 			title: "Conflicts"
-			body:  """
+			body: """
 				Vector [batches](#buffers-and-batches) data and flushes it to Elasticsearch's
 				[`_bulk` API endpoint](\(urls.elasticsearch_bulk)). By default, all events are
 				inserted via the `index` action, which replaces documents if an existing
@@ -111,7 +103,7 @@ components: sinks: elasticsearch: {
 
 		data_streams: {
 			title: "Data streams"
-			body:  """
+			body: """
 				By default, Vector uses the `index` action with Elasticsearch's Bulk API.
 				To use [Data streams](\(urls.elasticsearch_data_streams)), set the `mode` to
 				`data_stream`. Use the combination of `data_stream.type`, `data_stream.dataset` and
@@ -136,7 +128,7 @@ components: sinks: elasticsearch: {
 
 		partial_failures: {
 			title: "Partial Failures"
-			body:  """
+			body: """
 				By default, Elasticsearch allows partial bulk ingestion failures. This is typically
 				due to Elasticsearch index mapping errors, where data keys aren't consistently
 				typed. To change this behavior, refer to the Elasticsearch [`ignore_malformed`

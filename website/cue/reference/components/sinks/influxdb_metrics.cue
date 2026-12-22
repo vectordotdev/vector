@@ -4,11 +4,11 @@ components: sinks: influxdb_metrics: {
 	title: "InfluxDB Metrics"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["InfluxData"]
-		stateful: true
+		stateful:          true
 	}
 
 	features: {
@@ -18,7 +18,6 @@ components: sinks: influxdb_metrics: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_events:   20
 				timeout_secs: 1.0
 			}
@@ -38,8 +37,7 @@ components: sinks: influxdb_metrics: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.influxdb_metrics.configuration
@@ -79,10 +77,10 @@ components: sinks: influxdb_metrics: {
 			output: "service.\(_name),metric_type=counter,host=\(_host) value=\(_value) 1542182950000000011"
 		},
 		{
-			_host: _values.local_host
-			_name: "sparse_stats"
-			title: "Distribution"
-			notes: "For distributions with histogram, summary is computed."
+			_host:         _values.local_host
+			_name:         "sparse_stats"
+			title:         "Distribution"
+			notes:         "For distributions with histogram, summary is computed."
 			configuration: {}
 			input: metric: {
 				kind:      "incremental"
@@ -124,9 +122,9 @@ components: sinks: influxdb_metrics: {
 			output: "app.\(_name),metric_type=gauge,host=\(_host) value=\(_value) 1542182950000000011"
 		},
 		{
-			_host: _values.local_host
-			_name: "requests"
-			title: "Histogram"
+			_host:         _values.local_host
+			_name:         "requests"
+			title:         "Histogram"
 			configuration: {}
 			input: metric: {
 				kind: "absolute"
@@ -147,10 +145,10 @@ components: sinks: influxdb_metrics: {
 			output: "\(_name),metric_type=histogram,host=\(_host) bucket_1=2i,bucket_2.1=5i,bucket_3=10i,count=17i,sum=46.2 1542182950000000011"
 		},
 		{
-			_host:  _values.local_host
-			_name:  "users"
-			_value: 1.5
-			title:  "Set"
+			_host:         _values.local_host
+			_name:         "users"
+			_value:        1.5
+			title:         "Set"
 			configuration: {}
 			input: metric: {
 				kind: "incremental"
@@ -165,9 +163,9 @@ components: sinks: influxdb_metrics: {
 			output: "\(_name),metric_type=set,host=\(_host) value=3 154218295000000001"
 		},
 		{
-			_host: _values.local_host
-			_name: "requests"
-			title: "Summary"
+			_host:         _values.local_host
+			_name:         "requests"
+			title:         "Summary"
 			configuration: {}
 			input: metric: {
 				kind: "absolute"

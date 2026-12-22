@@ -1,3 +1,3 @@
 package metadata
 
-services: [Name=string]: #Service
+services: [string]~(Name,_): #Service

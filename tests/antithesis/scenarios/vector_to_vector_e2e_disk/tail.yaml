@@ -4,8 +4,6 @@ sources:
   in:
     type: vector
     address: 0.0.0.0:6000
-    acknowledgements:
-      enabled: true
 
   metrics:
     type: internal_metrics

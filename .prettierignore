@@ -10,6 +10,9 @@ lib/codecs/tests/data/
 website/**/*.html
 website/assets/js/app.js
 website/assets/js/dd-browser-logs-rum.js
+
+# Helm chart templates (Go template syntax breaks prettier)
+website/content/en/guides/level-up/k8s-autoscaling/manifests/
 website/layouts/
 
 # Hugo build output and generated resources
@@ -24,6 +27,10 @@ website/cue/
 # Config examples using VRL triple-quoted strings
 config/examples/docs_example.yaml
 config/examples/file_to_prometheus.yaml
+
+# Vendored upstream protocol definitions. Their YAML indentation is upstream's.
+lib/opentelemetry-proto/src/proto/opentelemetry-proto/
+lib/datadog-proto/proto/datadog/trace/
 
 # Lock files
 Cargo.lock

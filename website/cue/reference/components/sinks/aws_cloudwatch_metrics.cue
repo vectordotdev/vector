@@ -2,13 +2,17 @@ package metadata
 
 components: sinks: aws_cloudwatch_metrics: components._aws & {
 	title: "AWS Cloudwatch Metrics"
+	description: """
+		CloudWatch supports two metric storage representations: statistic sets and data points.
+		Vector uses data points so CloudWatch can calculate statistics without loss.
+		"""
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AWS"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,15 +22,14 @@ components: sinks: aws_cloudwatch_metrics: components._aws & {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_events:   20
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: enabled: false
 			proxy: enabled:    true
@@ -49,7 +52,7 @@ components: sinks: aws_cloudwatch_metrics: components._aws & {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -66,18 +69,6 @@ components: sinks: aws_cloudwatch_metrics: components._aws & {
 				or by delta increments/decrements. Delta gauges are considered an
 				advanced feature useful in a distributed setting, however they
 				should be used with care.
-				""",
-		]
-		notices: [
-			"""
-				CloudWatch Metrics types are organized not by their semantics, but
-				by storage properties:
-
-				* Statistic Sets
-				* Data Points
-
-				In Vector only the latter is used to allow lossless statistics
-				calculations on CloudWatch side.
 				""",
 		]
 	}
@@ -107,7 +98,7 @@ components: sinks: aws_cloudwatch_metrics: components._aws & {
 
 			policies: [
 				{
-					_action: "PutMetricData"
+					_action:      "PutMetricData"
 					required_for: ["healthcheck", "operation"]
 				},
 			]

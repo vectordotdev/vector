@@ -1,12 +1,7 @@
-// Compatibility-related imports
-//import "core-js/stable";
-//import "regenerator-runtime/runtime";
-
 // Imports
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import classnames from "classnames";
-import { useInterval } from "react-use";
 import { useSpring, animated } from "react-spring";
 import { geoOrthographic, geoPath, geoDistance } from "d3-geo";
 import { feature } from "topojson-client";
@@ -99,51 +94,41 @@ export const Globe: React.FC<IGlobeProps> = animated(
   }
 );
 
-export const RotatingGlobe: React.FC<{ size: number; duration?: number }> = ({ size = 500, duration = 50000 }) => {
-  // globe positioning state
-  const [orientation, setOrientation] = React.useState({
-    lat: 0,
-    long: 0,
-    degrees: 0
-  });
+function RotatingGlobe({ size, container }: { size: number; container: HTMLElement }) {
+  const [shouldRotate, setShouldRotate] = useState(false);
 
-  // set up spring animation
-  const { lat, long, rotation } = useSpring({
-    lat: orientation.lat,
-    long: orientation.long,
-    rotation: orientation.degrees,
-    config: {
-      duration
-    }
-  });
+  useEffect(() => {
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let inViewport = false;
+    const updateRotation = () => {
+      setShouldRotate(inViewport && !document.hidden && !reducedMotion.matches);
+    };
 
-  // globe click handler
-  // const onClick = React.useCallback(() => {}, []);
-
-  // kick off the initial rotation
-  React.useEffect(() => {
-    setOrientation({ lat: 0, long: 0, degrees: 360 });
-  }, []);
-
-  // restart the animation every {duration} milliseconds
-  useInterval(() => {
-    setOrientation({
-      lat: Math.floor(Math.random() * size),
-      long: Math.floor(Math.random() * size),
-      degrees: orientation.degrees + 360
+    const observer = new IntersectionObserver(([entry]) => {
+      inViewport = entry.isIntersecting;
+      updateRotation();
     });
-  }, duration);
+    observer.observe(container);
+    reducedMotion.addEventListener("change", updateRotation);
+    document.addEventListener("visibilitychange", updateRotation);
 
-  return (
-    <Globe
-      size={size}
-      lat={lat}
-      long={long}
-      rotation={rotation}
-      // onClick={onClick}
-    />
-  );
-};
+    return () => {
+      observer.disconnect();
+      reducedMotion.removeEventListener("change", updateRotation);
+      document.removeEventListener("visibilitychange", updateRotation);
+    };
+  }, [container]);
+
+  const { rotation } = useSpring({
+    from: { rotation: 0 },
+    to: { rotation: 360 },
+    loop: true,
+    pause: !shouldRotate,
+    config: { duration: 50000 }
+  });
+
+  return <Globe size={size} rotation={rotation} />;
+}
 
 // Main page Vector diagram
 function Diagram({ className, height, width }) {
@@ -510,8 +495,9 @@ function Diagram({ className, height, width }) {
 }
 
 // Place the components in the DOM
-const globeRoot = createRoot(document.getElementById("globe"));
-globeRoot.render(<RotatingGlobe size={750} />);
+const globe = document.getElementById("globe");
+const globeRoot = createRoot(globe);
+globeRoot.render(<RotatingGlobe size={750} container={globe} />);
 
 const diagramRoot = createRoot(document.getElementById("diagram"));
 diagramRoot.render(<Diagram className="mx-auto" width="100%" />);

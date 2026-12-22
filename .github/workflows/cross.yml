@@ -14,11 +14,10 @@ permissions:
 jobs:
   cross-linux:
     name: Cross - ${{ matrix.target }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.native-runner || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ matrix.native-runner && 240 || 60 }}
     env:
       CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_RELEASE_LTO: thin # fat LTO OOMs/timeouts on standard 16GB runners; thin is sufficient to verify linking
     strategy:
       matrix:
         target:
@@ -30,14 +29,20 @@ jobs:
           - armv7-unknown-linux-musleabihf
           - arm-unknown-linux-gnueabi
           - arm-unknown-linux-musleabi
+        include:
+          - target: x86_64-unknown-linux-musl
+            native-runner: ubuntu-24.04-8core
+          - target: aarch64-unknown-linux-musl
+            native-runner: ubuntu-24.04-8core-arm
     steps:
       - name: Checkout branch
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
 
-      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         name: Cache Cargo registry + index
+        if: "!matrix.native-runner"
         with:
           path: |
             ~/.cargo/bin/
@@ -49,14 +54,23 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - run: echo "::add-matcher::.github/matchers/rust.json"
-      - run: |
+      - if: "!matrix.native-runner"
+        run: |
           rustup target add x86_64-unknown-linux-gnu
           cargo install cross --version 0.2.4 --force --locked
       # Why is this build, not check? Because we need to make sure the linking phase works.
       # aarch64 and musl in particular are notoriously hard to link.
       # While it may be tempting to slot a `check` in here for quickness, please don't.
-      - run: make cross-build-${{ matrix.target }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - if: "!matrix.native-runner"
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin # Keep existing linking coverage on standard 16GB runners.
+        run: make cross-build-${{ matrix.target }}
+      - if: matrix.native-runner
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_BUILD_JOBS: "6"
+        run: cargo run --locked --package vdev -- build linux "$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: "vector-${{ matrix.target }}"
           path: "./target/${{ matrix.target }}/release/vector"

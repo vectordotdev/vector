@@ -9,8 +9,7 @@ sources:
     type: "internal_metrics"
 
   http_source:
-    type: "http"
-    acknowledgements: false
+    type: "http_server"
     address: "0.0.0.0:8282"
     decoding:
       codec: "json"

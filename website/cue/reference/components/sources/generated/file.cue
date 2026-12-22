@@ -1,27 +1,6 @@
 package metadata
 
 generated: components: sources: file: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type: object: options: enabled: {
-			description: "Whether or not end-to-end acknowledgements are enabled for this source."
-			required:    false
-			type: bool: {}
-		}
-	}
 	data_dir: {
 		description: """
 			The directory used to persist file checkpoint positions.
@@ -83,7 +62,7 @@ generated: components: sources: file: configuration: {
 		type: string: {
 			default: "file"
 			examples: [
-				"path",
+				"path"
 			]
 		}
 	}
@@ -103,7 +82,7 @@ generated: components: sources: file: configuration: {
 
 					This can be helpful if all files share a common header that should be skipped.
 					"""
-				relevant_when: "strategy = \"checksum\""
+				relevant_when: #"strategy = "checksum""#
 				required:      false
 				type: uint: {
 					default: 0
@@ -119,7 +98,7 @@ generated: components: sources: file: configuration: {
 
 					If the file has less than this amount of lines, it won’t be read at all.
 					"""
-				relevant_when: "strategy = \"checksum\""
+				relevant_when: #"strategy = "checksum""#
 				required:      false
 				type: uint: {
 					default: 1
@@ -138,10 +117,10 @@ generated: components: sources: file: configuration: {
 					enum: {
 						checksum: "Read lines from the beginning of the file and compute a checksum over them."
 						device_and_inode: """
-															Use the [device and inode][inode] as the identifier.
+							Use the [device and inode][inode] as the identifier.
 
-															[inode]: https://en.wikipedia.org/wiki/Inode
-															"""
+							[inode]: https://en.wikipedia.org/wiki/Inode
+							"""
 					}
 				}
 			}
@@ -197,7 +176,7 @@ generated: components: sources: file: configuration: {
 		required:    false
 		type: uint: {
 			examples: [
-				600,
+				600
 			]
 			unit: "seconds"
 		}
@@ -210,24 +189,21 @@ generated: components: sources: file: configuration: {
 	internal_metrics: {
 		description: "Configuration of internal metrics for file-based components."
 		required:    false
-		type: object: options: include_file_tag: {
-			description: """
-				Whether or not to include the "file" tag on the component's corresponding internal metrics.
-
-				This is useful for distinguishing between different files while monitoring. However, the tag's
-				cardinality is unbounded.
-				"""
-			required: false
-			type: bool: default: false
-		}
+		type:        _schemaDefinitions["vector::internal_events::file::FileInternalMetricsConfig"]
 	}
 	line_delimiter: {
 		description: "String sequence used to separate one file line from another."
 		required:    false
 		type: string: {
-			default: "\n"
+			default: """
+
+
+				"""
 			examples: [
-				"\r\n",
+				"""
+					\r
+
+					"""
 			]
 		}
 	}
@@ -264,68 +240,7 @@ generated: components: sources: file: configuration: {
 			If not specified, multiline aggregation is disabled.
 			"""
 		required: false
-		type: object: options: {
-			condition_pattern: {
-				description: """
-					Regular expression pattern that is used to determine whether or not more lines should be read.
-
-					This setting must be configured in conjunction with `mode`.
-					"""
-				required: true
-				type: string: examples: ["^[\\s]+", "\\\\$", "^(INFO|ERROR) ", ";$"]
-			}
-			mode: {
-				description: """
-					Aggregation mode.
-
-					This setting must be configured in conjunction with `condition_pattern`.
-					"""
-				required: true
-				type: string: enum: {
-					continue_past: """
-						All consecutive lines matching this pattern, plus one additional line, are included in the group.
-
-						This is useful in cases where a log message ends with a continuation marker, such as a backslash, indicating
-						that the following line is part of the same message.
-						"""
-					continue_through: """
-						All consecutive lines matching this pattern are included in the group.
-
-						The first line (the line that matched the start pattern) does not need to match the `ContinueThrough` pattern.
-
-						This is useful in cases such as a Java stack trace, where some indicator in the line (such as a leading
-						whitespace) indicates that it is an extension of the proceeding line.
-						"""
-					halt_before: """
-						All consecutive lines not matching this pattern are included in the group.
-
-						This is useful where a log line contains a marker indicating that it begins a new message.
-						"""
-					halt_with: """
-						All consecutive lines, up to and including the first line matching this pattern, are included in the group.
-
-						This is useful where a log line ends with a termination marker, such as a semicolon.
-						"""
-				}
-			}
-			start_pattern: {
-				description: "Regular expression pattern that is used to match the start of a new message."
-				required:    true
-				type: string: examples: ["^[\\s]+", "\\\\$", "^(INFO|ERROR) ", ";$"]
-			}
-			timeout_ms: {
-				description: """
-					The maximum amount of time to wait for the next additional line, in milliseconds.
-
-					Once this timeout is reached, the buffered message is guaranteed to be flushed, even if incomplete.
-					"""
-				required: true
-				type: uint: {
-					examples: [1000, 600000]
-					unit: "milliseconds"
-				}
-			}
-		}
+		type:     _schemaDefinitions["core::option::Option<vector::sources::util::multiline_config::MultilineConfig>"]
 	}
 	offset_key: {
 		description: """
@@ -337,7 +252,7 @@ generated: components: sources: file: configuration: {
 			"""
 		required: false
 		type: string: examples: [
-			"offset",
+			"offset"
 		]
 	}
 	oldest_first: {
@@ -365,7 +280,7 @@ generated: components: sources: file: configuration: {
 		required: false
 		type: uint: {
 			examples: [0, 5, 60]
-			unit: "seconds"
+			unit:     "seconds"
 		}
 	}
 	rotate_wait_secs: {

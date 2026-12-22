@@ -10,18 +10,23 @@
   class="min-h-full">
 
   <head>
-    {{/* Make sure the page is always visible if JS is disabled */}}
-    <noscript>
-      <style>
-        body {
-          visibility: visible;
-        }
-      </style>
-    </noscript>
-
-    {{/* Ensure smooth page loading */}}
+    {{/* Apply the theme before the first paint. Alpine handles changes after startup. */}}
     <script>
-      function showBody() { document.body.style.visibility = 'visible'; }
+      (() => {
+        let dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        try {
+          const generation = localStorage.getItem("generation");
+          if (generation === null || Number(generation) >= {{ site.Params.site_generation }}) {
+            const preference = localStorage.getItem("__alpine:global:dark");
+            if (preference === "true" || preference === "false") {
+              dark = preference === "true";
+            }
+          }
+        } catch {
+          // Storage can be unavailable. Use the system preference in that case.
+        }
+        document.documentElement.classList.add(dark ? "dark" : "light");
+      })();
     </script>
 
     {{ partial "meta.html" . }}
@@ -37,7 +42,7 @@
     {{/* JS that needs to load at the start */}}
     {{ partial "javascript/head.html" . }}
   </head>
-  <body class="dark:bg-dark font-sans antialiased flex flex-col min-h-screen{{ if $hasBottomNav }} pb-16 lg:pb-0{{ end }}" onload="showBody()" style="visibility: hidden;">
+  <body class="dark:bg-dark font-sans antialiased flex flex-col min-h-screen{{ if $hasBottomNav }} pb-16 lg:pb-0{{ end }}">
     <!-- Google Tag Manager (noscript) -->
     <noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-M7MFKZ9" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     <!-- End Google Tag Manager (noscript) -->
@@ -51,10 +56,10 @@
       {{ block "main" . }}
       {{ end }}
 
-      {{/*  Include modal partial ONCE - Handles all instances of button-modal partial  */}}
-      {{/*  To add a modal, include another dict based on .Params.marketo_form  */}}
-      {{ partial "modal.html" (dict "form" (slice (dict "form_id" "12461" "form_title" "Sign up to receive emails on the latest Vector content and new releases" "form_thankyou" "Thank you for joining our Updates Newsletter"))) }}
     </div>
+
+    {{/* Keep global modals outside the page stacking context, above fixed navigation. */}}
+    {{ partial "modal.html" (dict "form" (slice (dict "form_id" "12461" "form_title" "Sign up to receive emails on the latest Vector content and new releases" "form_thankyou" "Thank you for joining our Updates Newsletter"))) }}
 
     {{/* For things pushed down with the footer (e.g. pagination) */}}
     {{ block "below" . }}

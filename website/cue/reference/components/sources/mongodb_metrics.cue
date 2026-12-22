@@ -4,11 +4,11 @@ components: sources: mongodb_metrics: {
 	title: "MongoDB Metrics"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -26,7 +26,7 @@ components: sources: mongodb_metrics: {
 						}
 						direction: "outgoing"
 						protocols: ["tcp"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -43,7 +43,6 @@ components: sources: mongodb_metrics: {
 		]
 
 		warnings: []
-		notices: []
 	}
 
 	installation: {
@@ -55,7 +54,7 @@ components: sources: mongodb_metrics: {
 	how_it_works: {
 		mod_status: {
 			title: "MongoDB `serverStatus` command"
-			body:  """
+			body: """
 				The [serverStatus](\(urls.mongodb_command_server_status)) command
 				returns a document that provides an overview of the database’s
 				state. The output fields vary depending on the version of
@@ -77,12 +76,12 @@ components: sources: mongodb_metrics: {
 			endpoint: {
 				description: "The absolute path of the originating file."
 				required:    true
-				examples: ["mongodb://localhost:27017"]
+				examples:    ["mongodb://localhost:27017"]
 			}
 			host: {
 				description: "The hostname of the MongoDB server."
 				required:    true
-				examples: [_values.local_host]
+				examples:    [_values.local_host]
 			}
 		}
 
@@ -94,7 +93,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "The assertion type"
 					required:    true
-					examples: ["regular", "warning", "msg", "user", "rollovers"]
+					examples:    ["regular", "warning", "msg", "user", "rollovers"]
 				}
 			}
 		}
@@ -112,7 +111,7 @@ components: sources: mongodb_metrics: {
 				state: {
 					description: "The connection state"
 					required:    true
-					examples: ["active", "available", "current"]
+					examples:    ["active", "available", "current"]
 				}
 			}
 		}
@@ -155,7 +154,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Memory type"
 					required:    true
-					examples: ["resident", "virtual", "mapped", "mapped_with_journal"]
+					examples:    ["resident", "virtual", "mapped", "mapped_with_journal"]
 				}
 			}
 		}
@@ -167,7 +166,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Number type."
 					required:    true
-					examples: ["total", "readers", "writers"]
+					examples:    ["total", "readers", "writers"]
 				}
 			}
 		}
@@ -179,7 +178,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Number type."
 					required:    true
-					examples: ["total", "readers", "writers"]
+					examples:    ["total", "readers", "writers"]
 				}
 			}
 		}
@@ -197,12 +196,12 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Lock type."
 					required:    true
-					examples: ["ParallelBatchWriterMode", "ReplicationStateTransition", "Global", "Database", "Collection", "Mutex", "Metadata", "oplog"]
+					examples:    ["ParallelBatchWriterMode", "ReplicationStateTransition", "Global", "Database", "Collection", "Mutex", "Metadata", "oplog"]
 				}
 				mode: {
 					description: "Lock mode."
 					required:    true
-					examples: ["read", "write"]
+					examples:    ["read", "write"]
 				}
 			}
 		}
@@ -214,7 +213,7 @@ components: sources: mongodb_metrics: {
 				state: {
 					description: "Cursor state."
 					required:    true
-					examples: ["no_timeout", "pinned", "total"]
+					examples:    ["no_timeout", "pinned", "total"]
 				}
 			}
 		}
@@ -232,7 +231,7 @@ components: sources: mongodb_metrics: {
 				state: {
 					description: "Document state."
 					required:    true
-					examples: ["deleted", "inserted", "returned", "updated"]
+					examples:    ["deleted", "inserted", "returned", "updated"]
 				}
 			}
 		}
@@ -262,7 +261,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Operation type."
 					required:    true
-					examples: ["scan_and_order", "write_conflicts"]
+					examples:    ["scan_and_order", "write_conflicts"]
 				}
 			}
 		}
@@ -274,7 +273,7 @@ components: sources: mongodb_metrics: {
 				state: {
 					description: "Query state."
 					required:    true
-					examples: ["scanned", "scanned_objects", "collection_scans"]
+					examples:    ["scanned", "scanned_objects", "collection_scans"]
 				}
 			}
 		}
@@ -328,7 +327,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Queue type."
 					required:    true
-					examples: ["network_in_progress", "sleepers"]
+					examples:    ["network_in_progress", "sleepers"]
 				}
 			}
 		}
@@ -388,12 +387,12 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Latency type."
 					required:    true
-					examples: ["reads", "writes", "commands"]
+					examples:    ["reads", "writes", "commands"]
 				}
 				micros: {
 					description: "Bucket."
 					required:    true
-					examples: ["1", "2", "4096", "16384", "49152"]
+					examples:    ["1", "2", "4096", "16384", "49152"]
 				}
 			}
 		}
@@ -405,7 +404,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Latency type."
 					required:    true
-					examples: ["network_in_progress", "sleepers"]
+					examples:    ["network_in_progress", "sleepers"]
 				}
 			}
 		}
@@ -417,7 +416,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Latency type."
 					required:    true
-					examples: ["network_in_progress", "sleepers"]
+					examples:    ["network_in_progress", "sleepers"]
 				}
 			}
 		}
@@ -429,7 +428,7 @@ components: sources: mongodb_metrics: {
 				engine: {
 					description: "Engine name."
 					required:    true
-					examples: ["wiredTiger"]
+					examples:    ["wiredTiger"]
 				}
 			}
 		}
@@ -442,7 +441,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Operation type."
 					required:    true
-					examples: ["blocks_read", "blocks_read_mapped", "blocks_pre_loaded", "blocks_written"]
+					examples:    ["blocks_read", "blocks_read_mapped", "blocks_pre_loaded", "blocks_written"]
 				}
 			}
 		}
@@ -455,7 +454,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Operation type."
 					required:    true
-					examples: ["bytes_read", "bytes_read_mapped", "bytes_written"]
+					examples:    ["bytes_read", "bytes_read_mapped", "bytes_written"]
 				}
 			}
 		}
@@ -468,7 +467,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Statistics type."
 					required:    true
-					examples: ["total", "dirty", "internal_pages", "leaf_pages"]
+					examples:    ["total", "dirty", "internal_pages", "leaf_pages"]
 				}
 			}
 		}
@@ -481,7 +480,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Statistics type."
 					required:    true
-					examples: ["read", "written"]
+					examples:    ["read", "written"]
 				}
 			}
 		}
@@ -494,7 +493,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Statistics type."
 					required:    true
-					examples: ["modified", "unmodified"]
+					examples:    ["modified", "unmodified"]
 				}
 			}
 		}
@@ -519,7 +518,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Pages type."
 					required:    true
-					examples: ["total", "dirty"]
+					examples:    ["total", "dirty"]
 				}
 			}
 		}
@@ -532,7 +531,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Pages type."
 					required:    true
-					examples: ["read", "write"]
+					examples:    ["read", "write"]
 				}
 			}
 		}
@@ -545,7 +544,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Transactions type."
 					required:    true
-					examples: ["read", "write"]
+					examples:    ["read", "write"]
 				}
 			}
 		}
@@ -558,7 +557,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Transactions type."
 					required:    true
-					examples: ["read", "write"]
+					examples:    ["read", "write"]
 				}
 			}
 		}
@@ -571,7 +570,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Transactions type."
 					required:    true
-					examples: ["read", "write"]
+					examples:    ["read", "write"]
 				}
 			}
 		}
@@ -584,7 +583,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Bytes type."
 					required:    true
-					examples: ["payload", "written"]
+					examples:    ["payload", "written"]
 				}
 			}
 		}
@@ -597,7 +596,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Operations type."
 					required:    true
-					examples: ["write", "scan", "scan_double", "sync", "sync_dir", "flush"]
+					examples:    ["write", "scan", "scan_double", "sync", "sync_dir", "flush"]
 				}
 			}
 		}
@@ -610,7 +609,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Scanned records type."
 					required:    true
-					examples: ["compressed", "uncompressed"]
+					examples:    ["compressed", "uncompressed"]
 				}
 			}
 		}
@@ -637,7 +636,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Checkpoint type."
 					required:    true
-					examples: ["min", "max"]
+					examples:    ["min", "max"]
 				}
 			}
 		}
@@ -664,7 +663,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Transactions type."
 					required:    true
-					examples: ["begins", "checkpoints", "committed", "rolledback"]
+					examples:    ["begins", "checkpoints", "committed", "rolledback"]
 				}
 			}
 		}
@@ -676,7 +675,7 @@ components: sources: mongodb_metrics: {
 				state: {
 					description: "Bytes state."
 					required:    true
-					examples: ["bytes_in", "bytes_out"]
+					examples:    ["bytes_in", "bytes_out"]
 				}
 			}
 		}
@@ -694,7 +693,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Counter type."
 					required:    true
-					examples: ["insert", "query", "update", "delete", "getmore", "command"]
+					examples:    ["insert", "query", "update", "delete", "getmore", "command"]
 				}
 			}
 		}
@@ -706,7 +705,7 @@ components: sources: mongodb_metrics: {
 				type: {
 					description: "Counter type."
 					required:    true
-					examples: ["insert", "query", "update", "delete", "getmore", "command"]
+					examples:    ["insert", "query", "update", "delete", "getmore", "command"]
 				}
 			}
 		}

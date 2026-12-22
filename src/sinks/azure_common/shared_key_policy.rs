@@ -13,10 +13,12 @@ use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 
 /// Shared Key authorization policy for Azure Blob Storage requests.
 ///
-/// This policy injects the required headers (x-ms-date, x-ms-version) if missing and
-/// adds the `Authorization: SharedKey {account}:{signature}` header. The signature
-/// is computed according to the "Authorize with Shared Key" rules for the Blob service:
+/// This policy injects x-ms-date and a missing content-length header, then adds the
+/// `Authorization: SharedKey {account}:{signature}` header. The x-ms-version header is supplied
+/// by the Azure SDK and signed without being changed. The signature is computed according to the
+/// "Authorize with Shared Key" rules for the Blob service:
 ///
+/// ```text
 /// StringToSign =
 ///   VERB + "\n" +
 ///   Content-Encoding + "\n" +
@@ -32,6 +34,7 @@ use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 ///   Range + "\n" +
 ///   CanonicalizedHeaders +
 ///   CanonicalizedResource
+/// ```
 ///
 /// Notes:
 /// - We set x-ms-date, leaving the standard Date field empty in the signature.
@@ -43,7 +46,6 @@ use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 pub struct SharedKeyAuthorizationPolicy {
     account_name: String,
     account_key: Vec<u8>, // decoded from base64
-    storage_version: String,
 }
 
 impl SharedKeyAuthorizationPolicy {
@@ -51,12 +53,10 @@ impl SharedKeyAuthorizationPolicy {
     ///
     /// - `account_name`: The storage account name.
     /// - `account_key_b64`: Base64-encoded storage account key.
-    /// - `storage_version`: x-ms-version value to send (e.g. "2025-11-05").
-    pub fn new(
-        account_name: String,
-        account_key_b64: String,
-        storage_version: String,
-    ) -> AzureResult<Self> {
+    ///
+    /// # Errors
+    /// Returns an error if the account key is not valid base64.
+    pub fn new(account_name: String, account_key_b64: &str) -> AzureResult<Self> {
         let account_key = base64::decode(account_key_b64.as_bytes()).map_err(|e| {
             AzureError::with_message(
                 azure_core::error::ErrorKind::Other,
@@ -66,26 +66,26 @@ impl SharedKeyAuthorizationPolicy {
         Ok(Self {
             account_name,
             account_key,
-            storage_version,
         })
     }
 
-    fn ensure_ms_headers(&self, request: &mut Request) -> AzureResult<(String, String)> {
-        // Always set x-ms-date and x-ms-version explicitly to known values for signing.
+    fn ensure_signing_headers(request: &mut Request) {
         let now = OffsetDateTime::now_utc();
         let ms_date = to_rfc7231(&now);
-        request.insert_header("x-ms-date", ms_date.clone());
-        let ms_version = self.storage_version.clone();
-        request.insert_header("x-ms-version", ms_version.clone());
-        Ok((ms_date, ms_version))
+        request.insert_header("x-ms-date", ms_date);
+
+        // Set a known body length before signing so the signature and wire request use the
+        // same explicit value. Preserve a Content-Length supplied by the SDK.
+        let has_content_length = request
+            .headers()
+            .iter()
+            .any(|(name, _)| name.as_str().eq_ignore_ascii_case("content-length"));
+        if !has_content_length && let Some(content_length) = request.body().len() {
+            request.insert_header("content-length", content_length.to_string());
+        }
     }
 
-    fn build_string_to_sign(
-        &self,
-        req: &Request,
-        ms_date: &str,
-        ms_version: &str,
-    ) -> AzureResult<String> {
+    fn build_string_to_sign(&self, req: &Request) -> AzureResult<String> {
         let method = req.method().as_str();
         let url = req.url();
 
@@ -106,6 +106,15 @@ impl SharedKeyAuthorizationPolicy {
             None
         };
 
+        for required_header in ["x-ms-date", "x-ms-version"] {
+            if header(required_header).is_none() {
+                return Err(AzureError::with_message(
+                    azure_core::error::ErrorKind::Other,
+                    format!("missing required {required_header} header"),
+                ));
+            }
+        }
+
         // Content-Encoding
         if let Some(v) = header("Content-Encoding") {
             s.push_str(v);
@@ -118,9 +127,11 @@ impl SharedKeyAuthorizationPolicy {
         }
         s.push('\n');
 
-        // Content-Length (include value if present; keep "0")
-        if let Some(v) = header("Content-Length") {
-            s.push_str(v);
+        // Content-Length
+        // Azure's Shared Key format represents zero length as an empty field.
+        let content_length = header("Content-Length").filter(|value| *value != "0");
+        if let Some(content_length) = content_length {
+            s.push_str(content_length);
         }
         s.push('\n');
 
@@ -180,23 +191,15 @@ impl SharedKeyAuthorizationPolicy {
                     .push(value.as_str().trim().to_string());
             }
         }
-        // Ensure required headers are present (they should have been inserted).
-        xms.entry("x-ms-date".to_string())
-            .or_default()
-            .push(ms_date.to_string());
-        xms.entry("x-ms-version".to_string())
-            .or_default()
-            .push(ms_version.to_string());
-
         for (k, mut vals) in xms {
             vals.sort();
             vals.dedup();
             let joined = vals.join(",");
-            writeln!(s, "{}:{}", k, joined).ok();
+            writeln!(s, "{k}:{joined}").ok();
         }
 
         // CanonicalizedResource
-        append_canonicalized_resource(&mut s, &self.account_name, url)?;
+        append_canonicalized_resource(&mut s, &self.account_name, url);
 
         Ok(s)
     }
@@ -239,16 +242,17 @@ impl Policy for SharedKeyAuthorizationPolicy {
         request: &mut Request,
         next: &[Arc<dyn Policy>],
     ) -> PolicyResult {
-        // Ensure required x-ms headers are present
-        let (ms_date, ms_version) = self.ensure_ms_headers(request)?;
+        // The Azure SDK sets x-ms-version before running policies. Add the remaining signing
+        // headers, then sign the exact headers that will be sent.
+        Self::ensure_signing_headers(request);
         // Build string to sign
-        let sts = self.build_string_to_sign(request, &ms_date, &ms_version)?;
+        let sts = self.build_string_to_sign(request)?;
         let signature = self.sign(&sts)?;
 
         // Authorization: SharedKey {account}:{signature}
         request.insert_header(
             "authorization",
-            format!("SharedKey {}:{}", self.account_name, signature),
+            format!("SharedKey {}:{signature}", self.account_name),
         );
 
         // Continue pipeline
@@ -258,7 +262,7 @@ impl Policy for SharedKeyAuthorizationPolicy {
 
 // ---------- Helpers ----------
 
-fn append_canonicalized_resource(s: &mut String, account: &str, url: &Url) -> AzureResult<()> {
+fn append_canonicalized_resource(s: &mut String, account: &str, url: &Url) {
     // "/{account_name}{path}\n"
     s.push('/');
     s.push_str(account);
@@ -280,12 +284,114 @@ fn append_canonicalized_resource(s: &mut String, account: &str, url: &Url) -> Az
         for (k, mut vals) in qp_map {
             vals.sort();
             let mut line = String::new();
-            write!(&mut line, "\n{}:", k).ok();
+            write!(&mut line, "\n{k}:").ok();
             let joined = vals.join(",");
             line.push_str(&joined);
             s.push_str(&line);
         }
     }
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use azure_core::http::Method;
+
+    use super::*;
+
+    fn policy() -> SharedKeyAuthorizationPolicy {
+        SharedKeyAuthorizationPolicy::new("account".into(), "a2V5").unwrap()
+    }
+
+    #[test]
+    fn build_string_to_sign_includes_existing_service_version() {
+        let policy = policy();
+        let mut request = Request::new(
+            Url::parse("https://account.blob.core.windows.net/container/blob").unwrap(),
+            Method::Put,
+        );
+        request.insert_header("x-ms-version", "2021-08-06");
+
+        SharedKeyAuthorizationPolicy::ensure_signing_headers(&mut request);
+        let string_to_sign = policy.build_string_to_sign(&request).unwrap();
+
+        assert!(string_to_sign.contains("x-ms-version:2021-08-06\n"));
+    }
+
+    #[test]
+    fn build_string_to_sign_rejects_missing_service_version() {
+        let policy = policy();
+        let mut request = Request::new(
+            Url::parse("https://account.blob.core.windows.net/container/blob").unwrap(),
+            Method::Put,
+        );
+        SharedKeyAuthorizationPolicy::ensure_signing_headers(&mut request);
+
+        let error = policy.build_string_to_sign(&request).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing required x-ms-version header")
+        );
+    }
+
+    fn content_length_header(request: &Request) -> Option<&str> {
+        request.headers().iter().find_map(|(name, value)| {
+            name.as_str()
+                .eq_ignore_ascii_case("content-length")
+                .then_some(value.as_str())
+        })
+    }
+
+    fn content_length_field(request: &mut Request) -> String {
+        let policy = policy();
+        request.insert_header("x-ms-version", "2025-11-05");
+        SharedKeyAuthorizationPolicy::ensure_signing_headers(request);
+        policy
+            .build_string_to_sign(request)
+            .expect("request should be signed")
+            .lines()
+            .nth(3)
+            .expect("string to sign should contain content length")
+            .to_owned()
+    }
+
+    #[test]
+    fn sets_and_signs_the_body_length_when_content_length_is_missing() {
+        let mut request = Request::new(
+            Url::parse("https://account.blob.core.windows.net/container/blob?comp=blocklist")
+                .expect("test URL should be valid"),
+            Method::Put,
+        );
+        request.set_body(vec![0_u8; 123]);
+
+        assert_eq!(content_length_field(&mut request), "123");
+        assert_eq!(content_length_header(&request), Some("123"));
+    }
+
+    #[test]
+    fn preserves_a_nonzero_content_length_header() {
+        let mut request = Request::new(
+            Url::parse("https://account.blob.core.windows.net/container/blob")
+                .expect("test URL should be valid"),
+            Method::Put,
+        );
+        request.insert_header("content-length", "42");
+        request.set_body(vec![0_u8; 123]);
+
+        assert_eq!(content_length_field(&mut request), "42");
+        assert_eq!(content_length_header(&request), Some("42"));
+    }
+
+    #[test]
+    fn canonicalizes_zero_content_length_as_empty() {
+        let mut request = Request::new(
+            Url::parse("https://account.blob.core.windows.net/container/blob")
+                .expect("test URL should be valid"),
+            Method::Put,
+        );
+        request.insert_header("content-length", "0");
+
+        assert_eq!(content_length_field(&mut request), "");
+        assert_eq!(content_length_header(&request), Some("0"));
+    }
 }

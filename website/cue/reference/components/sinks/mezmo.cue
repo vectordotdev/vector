@@ -5,11 +5,11 @@ components: sinks: mezmo: {
 	alias: "logdna"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Mezmo"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -19,7 +19,6 @@ components: sinks: mezmo: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    10_000_000
 				timeout_secs: 1.0
 			}
@@ -41,7 +40,7 @@ components: sinks: mezmo: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -50,8 +49,7 @@ components: sinks: mezmo: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.mezmo.configuration
