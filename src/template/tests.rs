@@ -34,6 +34,49 @@ fn uri_template_display_preserves_source() {
 }
 
 #[test]
+fn uri_template_accepts_percent_encoded_characters() {
+    let src = "https://example.com/ingest?name=Hello%20World&path=%2Fapi&value=%25";
+
+    let uri = UriTemplate::try_from(src).unwrap();
+    let event = Event::Log(LogEvent::from("test"));
+
+    assert_eq!(uri.0.inner.render_string(&event).unwrap(), src);
+
+    assert_eq!(uri.get_ref(), src);
+}
+
+#[test]
+fn uri_template_preserves_percent_encoding_with_strftime() {
+    let ts = Utc
+        .with_ymd_and_hms(2001, 2, 3, 4, 5, 6)
+        .single()
+        .expect("invalid timestamp");
+
+    let mut event = Event::Log(LogEvent::from("test"));
+    event
+        .as_mut_log()
+        .insert(log_schema().timestamp_key_target_path().unwrap(), ts);
+
+    let config = ConfinementConfig::default();
+    let uri =
+        UriTemplate::try_from("https://example.com/ingest?name=Hello%20World&date=%F").unwrap();
+
+    let confined = uri.confine(&config, "http", "uri").unwrap();
+
+    assert_eq!(
+        confined.render_string(&event).unwrap(),
+        "https://example.com/ingest?name=Hello%20World&date=2001-02-03"
+    );
+}
+
+#[test]
+fn uri_template_preserves_strftime_directives() {
+    let uri = UriTemplate::try_from("https://example.com/%Y/%m/%d").unwrap();
+
+    assert_eq!(uri.get_ref(), "https://example.com/%Y/%m/%d");
+}
+
+#[test]
 fn get_fields() {
     let f1 = UnconfinedTemplate::try_from("{{ foo }}")
         .unwrap()

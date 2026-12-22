@@ -14,6 +14,13 @@ pub(super) enum Part {
     Reference(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum TemplateMode {
+    #[default]
+    Standard,
+    Uri,
+}
+
 // Wrap the parsed time formatter in order to provide `impl Hash` and some convenience functions.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct ParsedStrftime(Box<[Item<'static>]>);
@@ -73,8 +80,18 @@ impl ParsedStrftime {
     }
 }
 
-pub(super) fn parse_literal(src: &str) -> Result<Part, TemplateParseError> {
-    let parsed = ParsedStrftime::parse(src)?;
+fn parse_literal_with_mode(src: &str, mode: TemplateMode) -> Result<Part, TemplateParseError> {
+    let escaped;
+    let fmt = match mode {
+        TemplateMode::Standard => src,
+        TemplateMode::Uri => {
+            escaped = escape_uri_percent_encoding(src);
+            &escaped
+        }
+    };
+
+    let parsed = ParsedStrftime::parse(fmt)?;
+
     Ok(if parsed.is_dynamic() {
         Part::Strftime(parsed)
     } else {
@@ -82,24 +99,63 @@ pub(super) fn parse_literal(src: &str) -> Result<Part, TemplateParseError> {
     })
 }
 
+fn escape_uri_percent_encoding(src: &str) -> String {
+    let mut output = String::with_capacity(src.len());
+    let mut chars = src.char_indices().peekable();
+
+    while let Some((_, ch)) = chars.next() {
+        if ch == '%' {
+            let mut lookahead = chars.clone();
+
+            if let (Some((_, first)), Some((_, second))) = (lookahead.next(), lookahead.next())
+                && first.is_ascii_hexdigit()
+                && second.is_ascii_hexdigit()
+            {
+                output.push_str("%%");
+                output.push(first);
+                output.push(second);
+                chars = lookahead;
+                continue;
+            }
+        }
+
+        output.push(ch);
+    }
+
+    output
+}
+
 // Pre-parse the template string into a series of parts to be filled in at render time.
 pub(super) fn parse_template(src: &str) -> Result<Vec<Part>, TemplateParseError> {
+    parse_template_with_mode(src, TemplateMode::Standard)
+}
+
+pub(super) fn parse_uri_template(src: &str) -> Result<Vec<Part>, TemplateParseError> {
+    parse_template_with_mode(src, TemplateMode::Uri)
+}
+
+fn parse_template_with_mode(
+    src: &str,
+    mode: TemplateMode,
+) -> Result<Vec<Part>, TemplateParseError> {
     let mut last_end = 0;
     let mut parts = Vec::new();
+
     for cap in RE.captures_iter(src) {
         let all = cap.get(0).expect("Capture 0 is always defined");
+
         if all.start() > last_end {
             #[expect(
                 clippy::string_slice,
                 reason = "indices come from regex match positions, always char boundaries"
             )]
-            parts.push(parse_literal(&src[last_end..all.start()])?);
+            parts.push(parse_literal_with_mode(&src[last_end..all.start()], mode)?);
         }
 
         let path = cap[1].trim().to_owned();
 
-        // This checks the syntax, but doesn't yet store it for use later
-        // see: https://github.com/vectordotdev/vector/issues/14864
+        // This checks the syntax, but doesn't yet store it for use later.
+        // See: https://github.com/vectordotdev/vector/issues/14864
         if parse_target_path(&path).is_err() {
             return Err(TemplateParseError::InvalidPathSyntax { path });
         }
@@ -107,12 +163,13 @@ pub(super) fn parse_template(src: &str) -> Result<Vec<Part>, TemplateParseError>
         parts.push(Part::Reference(path));
         last_end = all.end();
     }
+
     if src.len() > last_end {
         #[expect(
             clippy::string_slice,
             reason = "last_end comes from a regex match end position, always a char boundary"
         )]
-        parts.push(parse_literal(&src[last_end..])?);
+        parts.push(parse_literal_with_mode(&src[last_end..], mode)?);
     }
 
     Ok(parts)
