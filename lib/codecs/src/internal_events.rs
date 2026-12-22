@@ -220,6 +220,7 @@ fn conversion_error_code(
         TraceConversionIssue::NonconformingStatus => "nonconforming_status",
         TraceConversionIssue::ReversedSpanTimestamps => "reversed_span_timestamps",
         TraceConversionIssue::ClampedTimestamp => "timestamp_clamped",
+        TraceConversionIssue::ClampedDuration => "duration_clamped",
     }
 }
 

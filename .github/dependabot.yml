@@ -216,6 +216,8 @@ updates:
       - "/distribution/docker/debian"
       - "/distribution/docker/distroless-static"
       - "/distribution/docker/distroless-libc"
+      - "/regression"
+      - "/tests/e2e"
     schedule:
       interval: "monthly"
       time: "04:00" # UTC

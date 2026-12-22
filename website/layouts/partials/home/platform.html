@@ -18,11 +18,11 @@
 
     {{/* Selectable images */}}
     <div class="mt-12 mx-auto flex flex-col items-center">
-      {{ range $platform.tabs }}
+      {{ range $i, $_ := $platform.tabs }}
       {{ $name := . | lower | urlize }}
       {{ $svg := printf "/img/topologies/%s.svg" (. | urlize) }}
       {{ $url := printf "/docs/setup/deployment/topologies/#%s" $name | relURL }}
-      <div x-show="$store.global.platformTab === '{{ . }}'">
+      <div{{ if $i }} x-cloak{{ end }} x-show="$store.global.platformTab === '{{ . }}'">
         <div class="max-w-full md:max-w-5xl">
           {{ partial "svg.html" (dict "src" $svg) }}
         </div>

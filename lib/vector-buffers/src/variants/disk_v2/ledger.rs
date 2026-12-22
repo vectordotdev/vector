@@ -264,6 +264,8 @@ where
     writer_notify: Notify,
     // Tracks when writer has fully shutdown.
     writer_done: AtomicBool,
+    // Tracks when the reader has been dropped, after which a writer waiting for space never wakes.
+    reader_closed: AtomicBool,
     // Number of pending record acknowledgements that have yeet to be consumed by the reader.
     pending_acks: AtomicU64,
     // The file ID offset of the reader past the acknowledged reader file ID.
@@ -596,6 +598,18 @@ where
         self.writer_done.load(Ordering::Acquire)
     }
 
+    /// Marks the reader as closed and wakes a writer waiting for it, so that the writer can fail
+    /// instead of waiting for space the reader will never free.
+    pub fn mark_reader_closed(&self) {
+        self.reader_closed.store(true, Ordering::Release);
+        self.notify_reader_waiters();
+    }
+
+    /// Returns `true` if the reader was marked as closed.
+    pub fn is_reader_closed(&self) -> bool {
+        self.reader_closed.load(Ordering::Acquire)
+    }
+
     /// Increments the pending acknowledgement counter by the given amount.
     pub fn increment_pending_acks(&self, amount: u64) {
         self.pending_acks.fetch_add(amount, Ordering::AcqRel);
@@ -831,6 +845,7 @@ where
             reader_notify: Notify::new(),
             writer_notify: Notify::new(),
             writer_done: AtomicBool::new(false),
+            reader_closed: AtomicBool::new(false),
             pending_acks: AtomicU64::new(0),
             unacked_reader_file_id_offset: AtomicU16::new(0),
             data_file_cleanup: DataFileCleanupState::new(cleanup_reader_file_id),
