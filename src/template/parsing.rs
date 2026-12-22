@@ -95,7 +95,14 @@ fn parse_literal_with_mode(src: &str, mode: TemplateMode) -> Result<Part, Templa
     Ok(if parsed.is_dynamic() {
         Part::Strftime(parsed)
     } else {
-        Part::Literal(src.to_string())
+        // URI parsing doubles percent signs so Chrono treats encoded bytes
+        // and escaped percents as literals. For a static segment there is no
+        // formatting step at render time, so store the normalized literal
+        // rather than the original source.
+        Part::Literal(match mode {
+            TemplateMode::Standard => src.to_owned(),
+            TemplateMode::Uri => fmt.replace("%%", "%"),
+        })
     })
 }
 
