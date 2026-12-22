@@ -121,6 +121,31 @@ fn is_fractional_second_directive(chars: &mut std::iter::Peekable<std::str::Char
     )
 }
 
+fn count_consecutive_uri_percent_encoded_bytes(
+    chars: &std::iter::Peekable<std::str::Chars<'_>>,
+) -> usize {
+    let mut lookahead = chars.clone();
+    let mut count = 0;
+
+    loop {
+        let (Some(first), Some(second)) = (lookahead.next(), lookahead.next()) else {
+            break;
+        };
+
+        if !first.is_ascii_hexdigit() || !second.is_ascii_hexdigit() {
+            break;
+        }
+
+        count += 1;
+
+        if lookahead.next_if_eq(&'%').is_none() {
+            break;
+        }
+    }
+
+    count
+}
+
 fn escape_uri_percent_encoding(src: &str) -> String {
     let mut output = String::with_capacity(src.len());
     let mut chars = src.chars().peekable();
@@ -140,23 +165,24 @@ fn escape_uri_percent_encoding(src: &str) -> String {
             continue;
         }
 
-        // Preserve fractional-second Chrono directives: %3f, %6f, %9f.
-        let mut lookahead = chars.clone();
-        if is_fractional_second_directive(&mut lookahead) {
-            output.push('%');
-            continue;
+        // A single %3f, %6f, or %9f is a Chrono fractional-second
+        // directive. When it is part of a consecutive run of percent-encoded
+        // bytes, treat it as URI data instead (for example, %C3%9F).
+        let encoded_byte_count = count_consecutive_uri_percent_encoded_bytes(&chars);
+        if encoded_byte_count == 1 {
+            let mut lookahead = chars.clone();
+            if is_fractional_second_directive(&mut lookahead) {
+                output.push('%');
+                continue;
+            }
         }
 
         // Preserve complete URI percent-encoded bytes before checking
-        // other Chrono directives, e.g. %C3%A9 and %A9.
-        let mut lookahead = chars.clone();
-        let first = lookahead.next();
-        let second = lookahead.next();
-
-        if let (Some(first), Some(second)) = (first, second)
-            && first.is_ascii_hexdigit()
-            && second.is_ascii_hexdigit()
-        {
+        // other Chrono directives, e.g. %C3%A9, %C3%9F, and %A9.
+        if encoded_byte_count > 0 {
+            let mut lookahead = chars.clone();
+            let first = lookahead.next().expect("encoded byte has two digits");
+            let second = lookahead.next().expect("encoded byte has two digits");
             output.push_str("%%");
             output.push(first);
             output.push(second);
