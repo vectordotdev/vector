@@ -129,6 +129,8 @@ fn is_io_error_after_reporting(error: RedisError) -> bool {
 /// How the rest of a batch is read after the first, blocking pop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DrainMode {
+    /// The first counted pop determines whether the server supports the count argument.
+    Probe,
     /// `LPOP key count` / `RPOP key count`: one command per batch (Redis 6.2+).
     Count,
     /// The server rejected the `count` argument (older than Redis 6.2), so each batch is just
@@ -150,7 +152,7 @@ impl ListPopper {
             key,
             method,
             batch_size,
-            drain_mode: DrainMode::Count,
+            drain_mode: DrainMode::Probe,
         }
     }
 
@@ -174,16 +176,32 @@ impl ListPopper {
         }
 
         match pop_count(conn, &self.key, self.method, count).await {
-            Err(error) if is_pop_count_unsupported(&error) => {
+            Ok(entries) => {
+                self.drain_mode = DrainMode::Count;
+                Ok(entries)
+            }
+            Err(error)
+                if self.drain_mode == DrainMode::Probe
+                    && error.kind() == ErrorKind::ResponseError =>
+            {
+                // Older servers only return a generic ERR. If the command accepts a count,
+                // report the original error and don't probe again on subsequent failures.
+                if pop_accepts_count(conn, self.method).await {
+                    self.drain_mode = DrainMode::Count;
+                    return Err(error);
+                }
+
+                // The rejected command removed nothing. Fall back even if an ACL or proxy
+                // prevents us from inspecting the command, so we don't retry on every entry.
                 warn!(
-                    message = "Redis server does not support popping multiple list entries in one command (requires Redis 6.2 or newer); reading one entry at a time.",
+                    message = "Redis rejected the counted pop and support for the count argument could not be confirmed. Reading one entry at a time.",
                     key = %self.key,
+                    error = %error,
                 );
-                // The rejected command removed nothing.
                 self.drain_mode = DrainMode::Unsupported;
                 Ok(Vec::new())
             }
-            result => result,
+            Err(error) => Err(error),
         }
     }
 }
@@ -212,10 +230,20 @@ async fn pop_count(
         .collect())
 }
 
-/// Servers older than Redis 6.2 reject the `count` argument of `LPOP`/`RPOP` without popping.
-fn is_pop_count_unsupported(error: &RedisError) -> bool {
-    error.kind() == ErrorKind::ResponseError
-        && error.to_string().contains("wrong number of arguments")
+/// Check command metadata only after the first counted pop is rejected.
+async fn pop_accepts_count(conn: &mut ConnectionManager, method: Method) -> bool {
+    let command = match method {
+        Method::Lpop => "LPOP",
+        Method::Rpop => "RPOP",
+    };
+    let info: RedisResult<Vec<Value>> = redis::cmd("COMMAND")
+        .arg("INFO")
+        .arg(command)
+        .query_async(conn)
+        .await;
+    // The second field is the arity, including the command itself. Redis < 6.2
+    // reports exactly two arguments (command and key), newer versions report -2.
+    matches!(info.as_deref(), Ok([Value::Array(fields)]) if matches!(fields.get(1), Some(Value::Int(-2))))
 }
 
 /// How long a blocking pop waits for an entry before returning, which bounds how long shutdown
@@ -411,6 +439,65 @@ pub(super) mod integration_test {
         let mut popper = ListPopper::new(key.clone(), Method::Lpop, batch(10));
 
         assert_eq!(pop_one_batch(&mut popper, &mut conn).await, ["1"]);
+    }
+
+    #[tokio::test]
+    async fn pop_arity_matches_server_support_for_count() {
+        let mut conn = connection().await;
+        let supported = server_supports_pop_count(&mut conn).await;
+        for method in [Method::Lpop, Method::Rpop] {
+            assert_eq!(pop_accepts_count(&mut conn, method).await, supported);
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_without_command_permission_follows_server_support() {
+        let mut admin = connection().await;
+        let supports_count = server_supports_pop_count(&mut admin).await;
+        let key = list_with_entries(&mut admin, 5).await;
+        let user = format!("test-user-{}", random_string(16));
+        let password = random_string(32);
+        let mut conn = connection().await;
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&user)
+            .arg("on")
+            .arg(format!(">{password}"))
+            .arg(format!("~{key}"))
+            .arg("+lpop")
+            .query_async::<()>(&mut admin)
+            .await
+            .unwrap();
+
+        let mut popper = ListPopper::new(key.clone(), Method::Lpop, batch(3));
+        let result: RedisResult<_> = async {
+            redis::cmd("AUTH")
+                .arg(&user)
+                .arg(password)
+                .query_async::<()>(&mut conn)
+                .await?;
+            let first = popper.drain(&mut conn).await?;
+            let second = popper.drain(&mut conn).await?;
+            Ok((first, second))
+        }
+        .await;
+        redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(user)
+            .query_async::<usize>(&mut admin)
+            .await
+            .unwrap();
+
+        let (first, second) = result.unwrap();
+        if supports_count {
+            assert_eq!(popper.drain_mode, DrainMode::Count);
+            assert_eq!(first, ["1", "2"]);
+            assert_eq!(second, ["3", "4"]);
+        } else {
+            assert_eq!(popper.drain_mode, DrainMode::Unsupported);
+            assert!(first.is_empty() && second.is_empty());
+            assert_eq!(admin.llen::<_, usize>(&key).await.unwrap(), 5);
+        }
     }
 
     #[tokio::test]

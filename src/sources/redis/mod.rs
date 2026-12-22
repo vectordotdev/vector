@@ -1,4 +1,4 @@
-use std::num::NonZeroUsize;
+use std::{mem::discriminant, num::NonZeroUsize};
 
 use chrono::Utc;
 use futures::StreamExt;
@@ -261,9 +261,8 @@ struct InputHandler {
 }
 
 impl InputHandler {
-    /// Decodes and emits each entry in order; stops if downstream has closed. The whole reply has
-    /// already been received, so its bytes and decoded events are counted before forwarding, and
-    /// any unsent events are counted as dropped if downstream closes mid-batch.
+    /// Redis has already removed the whole reply. Count its bytes up front and account for
+    /// every decoded event, including those left unsent if downstream closes mid-batch.
     async fn handle_lines(&mut self, lines: Vec<String>) -> Result<(), ()> {
         if lines.is_empty() {
             return Ok(());
@@ -281,16 +280,39 @@ impl InputHandler {
     async fn forward_lines(&mut self, lines: impl IntoIterator<Item = String>) -> Result<(), ()> {
         let now = Utc::now();
         let lines = lines.into_iter();
-        let mut decoded = Vec::with_capacity(lines.size_hint().0);
+        let chunk_size = chunk_size_events();
+        let mut decoded = Vec::with_capacity(lines.size_hint().0.min(chunk_size));
+        let mut received = 0;
         let mut byte_size = JsonSize::zero();
+        let mut sent = 0;
+        let mut closed = false;
 
         for line in lines {
             let mut stream = DecoderFramedRead::new(line.as_ref(), self.decoder.clone());
             while let Some(next) = stream.next().await {
                 match next {
                     Ok((events, _byte_size)) => {
+                        received += events.len();
                         byte_size += events.estimated_json_encoded_size_of();
-                        decoded.extend(events.into_iter().map(|mut event| {
+                        // Keep counting the rest of the reply without buffering it.
+                        if closed {
+                            continue;
+                        }
+                        for mut event in events {
+                            // send_batch can partially forward mixed event types. Keep each
+                            // send to one array so we know exactly how many were accepted.
+                            if decoded.len() == chunk_size
+                                || decoded
+                                    .last()
+                                    .is_some_and(|last| discriminant(last) != discriminant(&event))
+                            {
+                                let count = decoded.len();
+                                if self.cx.out.send_batch(decoded.drain(..)).await.is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                                sent += count;
+                            }
                             if let Event::Log(log) = &mut event {
                                 self.log_namespace.insert_standard_vector_source_metadata(
                                     log,
@@ -307,8 +329,8 @@ impl InputHandler {
                                 );
                             }
 
-                            event
-                        }));
+                            decoded.push(event);
+                        }
                     }
                     Err(error) => {
                         // Error is logged by `vector_lib::codecs::Decoder`, no further
@@ -321,28 +343,16 @@ impl InputHandler {
             }
         }
 
-        if decoded.is_empty() {
-            return Ok(());
+        // Record one histogram sample for the reply, regardless of frame or send boundaries.
+        if received != 0 {
+            self.events_received
+                .emit(CountByteSize(received, byte_size));
         }
-
-        self.events_received
-            .emit(CountByteSize(decoded.len(), byte_size));
-
-        let chunk_size = chunk_size_events();
-        let mut iter = decoded.into_iter();
-        while iter.len() > 0 {
-            let remaining = iter.len();
-            let chunk_len = remaining.min(chunk_size);
-            if self
-                .cx
-                .out
-                .send_batch(iter.by_ref().take(chunk_len))
-                .await
-                .is_err()
-            {
-                emit(StreamClosedError { count: remaining });
-                return Err(());
-            }
+        if closed || (!decoded.is_empty() && self.cx.out.send_batch(decoded).await.is_err()) {
+            emit(StreamClosedError {
+                count: received - sent,
+            });
+            return Err(());
         }
         Ok(())
     }
@@ -350,6 +360,9 @@ impl InputHandler {
 
 #[cfg(test)]
 mod test {
+    use vector_lib::codecs::decoding::{
+        NativeJsonDeserializerConfig, NewlineDelimitedDecoderConfig,
+    };
     use vector_lib::event::EventContainer;
 
     use super::*;
@@ -407,12 +420,12 @@ mod test {
         }
     }
 
-    fn discarded_events_total() -> f64 {
+    fn counter_total(name: &str) -> f64 {
         vector_lib::metrics::Controller::get()
             .expect("metrics controller must be initialized")
             .capture_metrics()
             .into_iter()
-            .filter(|m| m.name() == "component_discarded_events_total")
+            .filter(|m| m.name() == name)
             .map(|m| match m.value() {
                 crate::event::metric::MetricValue::Counter { value } => *value,
                 other => panic!("unexpected metric value: {other:?}"),
@@ -437,7 +450,7 @@ mod test {
             "4".to_owned(),
         ];
         assert!(handler.handle_lines(lines).await.is_err());
-        assert_eq!(discarded_events_total(), 4.0);
+        assert_eq!(counter_total("component_discarded_events_total"), 4.0);
     }
 
     #[tokio::test]
@@ -462,7 +475,112 @@ mod test {
         drop(rx);
 
         assert!(handle_fut.await.is_err());
-        assert_eq!(discarded_events_total(), 3.0);
+        assert_eq!(counter_total("component_discarded_events_total"), 3.0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn received_histogram_records_one_sample_per_reply() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+        let (tx, _rx) = crate::SourceSender::new_test();
+        let mut handler = test_input_handler(tx);
+        handler.decoder = DecodingConfig::new(
+            FramingConfig::NewlineDelimited(NewlineDelimitedDecoderConfig::default()),
+            default_decoding(),
+            handler.log_namespace,
+        )
+        .build()
+        .unwrap();
+        handler.handle_line("a\nb\n".to_owned()).await.unwrap();
+        handler
+            .handle_lines(vec!["c\n".to_owned(), "d\ne\n".to_owned()])
+            .await
+            .unwrap();
+
+        let histogram = vector_lib::metrics::Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .into_iter()
+            .find(|m| m.name() == "component_received_events_count")
+            .unwrap();
+        let crate::event::metric::MetricValue::AggregatedHistogram { count, sum, .. } =
+            histogram.value()
+        else {
+            panic!("expected histogram");
+        };
+        assert_eq!(*count, 2);
+        assert_eq!(*sum, Some(5.0));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn framed_value_stops_decoding_when_output_is_full() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+        let size = chunk_size_events();
+        let (tx, mut rx) = crate::SourceSender::new_test_sender_with_options(size, None);
+        let mut handler = test_input_handler(tx);
+        handler.decoder = DecodingConfig::new(
+            FramingConfig::NewlineDelimited(NewlineDelimitedDecoderConfig::default()),
+            default_decoding(),
+            handler.log_namespace,
+        )
+        .build()
+        .unwrap();
+
+        let mut pending = Box::pin(handler.handle_line("line\n".repeat(3 * size)));
+        let first = tokio::select! {
+            biased;
+            result = &mut pending => panic!("expected backpressure, got {result:?}"),
+            item = rx.next() => item.unwrap(),
+        };
+        assert_eq!(first.events.len(), size);
+        let chunk = f64::from(u32::try_from(size).unwrap());
+        assert_eq!(counter_total("component_received_events_total"), 0.0);
+        drop(rx);
+        assert!(pending.await.is_err());
+        assert_eq!(
+            counter_total("component_received_events_total"),
+            3.0 * chunk
+        );
+        assert_eq!(
+            counter_total("component_discarded_events_total"),
+            2.0 * chunk
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mixed_frames_exclude_forwarded_logs_from_dropped_count() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+        let (tx, mut rx) = crate::SourceSender::new_test_sender_with_options(1, None);
+        let mut handler = test_input_handler(tx);
+        handler.decoder = DecodingConfig::new(
+            FramingConfig::NewlineDelimited(NewlineDelimitedDecoderConfig::default()),
+            DeserializerConfig::NativeJson(NativeJsonDeserializerConfig::default()),
+            handler.log_namespace,
+        )
+        .build()
+        .unwrap();
+        let line = r#"{"log":{"message":"first"}}
+{"metric":{"name":"second","kind":"absolute","counter":{"value":1}}}
+{"log":{"message":"third"}}"#;
+        let mut pending = Box::pin(handler.handle_line(line.to_owned()));
+        let first = tokio::select! {
+            biased;
+            result = &mut pending => panic!("expected backpressure, got {result:?}"),
+            item = rx.next() => item.unwrap(),
+        };
+        assert!(matches!(
+            first.events,
+            vector_lib::event::EventArray::Logs(_)
+        ));
+        drop(rx);
+        assert!(pending.await.is_err());
+        assert_eq!(counter_total("component_received_events_total"), 3.0);
+        assert_eq!(counter_total("component_discarded_events_total"), 2.0);
     }
 }
 
