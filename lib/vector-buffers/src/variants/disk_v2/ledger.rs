@@ -18,7 +18,7 @@ use snafu::{ResultExt, Snafu};
 use tokio::{
     fs,
     io::AsyncWriteExt,
-    sync::{Mutex, MutexGuard, Notify},
+    sync::{Mutex, MutexGuard, Notify, watch},
 };
 use vector_common::finalizer::OrderedFinalizer;
 
@@ -264,7 +264,8 @@ where
     writer_notify: Notify,
     // Tracks when writer has fully shutdown.
     writer_done: AtomicBool,
-    // Tracks when the reader has been dropped, after which a writer waiting for space never wakes.
+    // Tracks when the reader has been dropped or stopped, after which a writer waiting for space
+    // never wakes.
     reader_closed: AtomicBool,
     // Number of pending record acknowledgements that have yeet to be consumed by the reader.
     pending_acks: AtomicU64,
@@ -276,6 +277,9 @@ where
     last_flush: AtomicCell<Instant>,
     // Tracks usage data about the buffer.
     usage_handle: BufferUsageHandle,
+    // Declared last (after `lock` and `state`) so dropping the ledger releases `buffer.lock`
+    // before closing this channel notifies lock-release waiters.
+    lock_released: watch::Sender<()>,
 }
 
 impl<FS> Ledger<FS>
@@ -598,11 +602,17 @@ where
         self.writer_done.load(Ordering::Acquire)
     }
 
-    /// Marks the reader as closed and wakes a writer waiting for it, so that the writer can fail
-    /// instead of waiting for space the reader will never free.
+    /// Marks the reader as closed and wakes both writers waiting for space and any reader waiting
+    /// for writer progress, so blocked writers can fail and active reads can stop.
     pub fn mark_reader_closed(&self) {
         self.reader_closed.store(true, Ordering::Release);
         self.notify_reader_waiters();
+        self.notify_writer_waiters();
+    }
+
+    /// Returns a receiver that closes once this ledger (and its `buffer.lock`) has been dropped.
+    pub(crate) fn subscribe_lock_release(&self) -> watch::Receiver<()> {
+        self.lock_released.subscribe()
     }
 
     /// Returns `true` if the reader was marked as closed.
@@ -851,6 +861,7 @@ where
             data_file_cleanup: DataFileCleanupState::new(cleanup_reader_file_id),
             last_flush: AtomicCell::new(Instant::now()),
             usage_handle,
+            lock_released: watch::channel(()).0,
         };
 
         // NOTE: We deliberately do not seed `total_buffer_size` here. Historically, the ledger

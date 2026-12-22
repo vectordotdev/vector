@@ -203,7 +203,7 @@ pub use self::{
     common::{DiskBufferConfig, DiskBufferConfigBuilder},
     io::{Filesystem, ProductionFilesystem},
     ledger::LedgerLoadCreateError,
-    reader::{BufferReader, ReaderError},
+    reader::{BufferReader, DiskReaderStopHandle, ReaderError},
     writer::{BufferWriter, TryWriteOutcome, WriterError},
 };
 use crate::{
