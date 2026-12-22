@@ -131,7 +131,7 @@
   margin-top: 0;
   margin-bottom: 0;
 }
-.tabs > input:not(:checked) + label + .tabs-panel {
+.tabs > .tabs-panel {
   display: none;
 }
 .tabs > input:checked + label {

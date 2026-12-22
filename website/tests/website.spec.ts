@@ -47,7 +47,7 @@ test("the homepage is visible in the system theme before Alpine loads", async ({
   });
 });
 
-test("Quickstart tabs work before Alpine loads", async ({ page }) => {
+test("Quickstart choices precede their panels and work before Alpine loads", async ({ page }) => {
   const tabs = page.locator(".tabs").first();
   const script = tabs.locator(".tabs-panel").filter({ hasText: "sh.vector.dev" });
   const docker = tabs.locator(".tabs-panel").filter({ hasText: "docker pull" });
@@ -56,6 +56,19 @@ test("Quickstart tabs work before Alpine loads", async ({ page }) => {
     await expect(script).toBeVisible();
     await expect(docker).toBeAttached();
     await expect(docker).toBeHidden();
+    // The visible panel follows all choices in the document and accessibility trees.
+    const choices = tabs.getByRole("radio");
+    await expect(choices).toHaveCount(2);
+    const panelId = await script.getAttribute("id");
+    expect(
+      await choices.evaluateAll((radios, id) => {
+        const panel = document.getElementById(id!);
+        return (
+          !!panel && radios.every((radio) => radio.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING)
+        );
+      }, panelId)
+    ).toBe(true);
+
     const defaultTab = tabs.getByRole("radio", { name: "Script", exact: true });
     await defaultTab.focus();
     await defaultTab.press("ArrowRight");
@@ -82,11 +95,18 @@ for (const viewport of [
   { width: 390, height: 844 },
   { width: 1440, height: 900 }
 ]) {
-  test(`homepage graphics reserve their height at ${viewport.width}px`, async ({ page }) => {
+  test(`homepage graphics reserve their height and center the diagram at ${viewport.width}px`, async ({ page }) => {
     await page.setViewportSize(viewport);
     const graphics = page.locator("#diagram, #globe");
     const heights = () =>
       graphics.evaluateAll((elements) => elements.map((element) => element.getBoundingClientRect().height));
+
+    const diagramOffset = () =>
+      page.locator("#diagram").evaluate((element) => {
+        const diagram = element.getBoundingClientRect();
+        const section = element.parentElement!.getBoundingClientRect();
+        return Math.abs(diagram.left + diagram.width / 2 - (section.left + section.width / 2));
+      });
 
     let initialHeights: number[] = [];
     await withScriptDelayed(page, "/", "**/js/home.*.js", async () => {
@@ -94,11 +114,28 @@ for (const viewport of [
       await expect.poll(heights).toEqual([expect.any(Number), 750]);
       initialHeights = await heights();
       expect(initialHeights[0]).toBeGreaterThan(0);
+      expect(await diagramOffset()).toBeLessThan(1);
     });
     await expect(graphics.locator("svg")).toHaveCount(2);
     expect(await heights()).toEqual(initialHeights);
+    expect(await diagramOffset()).toBeLessThan(1);
   });
 }
+
+test("homepage graphics collapse if their script fails", async ({ page }) => {
+  const diagram = page.locator("#diagram");
+  const globe = page.locator("#globe");
+
+  await withScriptDelayed(page, "/", "**/js/home.*.js", async () => {
+    await expect(diagram).toBeVisible();
+    await expect.poll(() => globe.evaluate((element) => element.getBoundingClientRect().height)).toBe(750);
+
+    // Exercise the script's error handler without sending a failing request through the shared fixture.
+    await page.locator('script[src*="/js/home."]').dispatchEvent("error");
+    await expect(diagram).toHaveCSS("display", "none");
+    await expect(globe).toHaveCSS("display", "none");
+  });
+});
 
 test("component docs show only the default configuration before Alpine loads", async ({ page }) => {
   const content = page.getByRole("main", { name: "Main documentation content" });
