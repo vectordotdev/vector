@@ -316,14 +316,15 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
             chunk.tags.remove(SAMPLING_MECHANISM_TAG);
         }
     } else {
-        sampling_mechanism =
-            take_from_root_first(&mut chunk.spans, root_index, take_sampling_mechanism)
-                .unwrap_or(0);
+        sampling_mechanism = chunk
+            .spans
+            .iter_mut()
+            .find_map(take_sampling_mechanism)
+            .unwrap_or(0);
     }
 
     let trace_low = root_index.map_or(0, |index| chunk.spans[index].trace_id);
-    let trace_high =
-        take_from_root_first(&mut chunk.spans, root_index, take_trace_id_high).unwrap_or(0);
+    let trace_high = extract_trace_id_high(&mut chunk.spans, root_index);
     let trace_id = format_trace_id_hex(trace_high, trace_low);
 
     let spans = chunk
@@ -351,16 +352,13 @@ fn decode_legacy_chunk(fields: &TracerFields<'_>, mut chunk: trace::TraceChunk) 
     object
 }
 
-fn take_from_root_first<T>(
-    spans: &mut [trace::Span],
-    root_index: Option<usize>,
-    take: fn(&mut trace::Span) -> Option<T>,
-) -> Option<T> {
+fn extract_trace_id_high(spans: &mut [trace::Span], root_index: Option<usize>) -> u64 {
     let others = (0..spans.len()).filter(|&index| Some(index) != root_index);
     root_index
         .into_iter()
         .chain(others)
-        .find_map(|index| take(&mut spans[index]))
+        .find_map(|index| take_trace_id_high(&mut spans[index]))
+        .unwrap_or(0)
 }
 
 fn take_sampling_mechanism(span: &mut trace::Span) -> Option<u32> {

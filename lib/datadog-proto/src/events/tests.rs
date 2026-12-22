@@ -884,12 +884,61 @@ fn legacy_tracer_payload_scans_non_root_spans_for_sampling_mechanism() {
 }
 
 #[test]
+fn legacy_tracer_payload_selects_sampling_mechanism_in_wire_order() {
+    let payload = trace::TracerPayload {
+        chunks: vec![trace::TraceChunk {
+            spans: vec![
+                trace::Span {
+                    trace_id: 1,
+                    span_id: 2,
+                    parent_id: 1,
+                    meta: BTreeMap::from([("_dd.p.dm".into(), "-4".into())]),
+                    ..Default::default()
+                },
+                trace::Span {
+                    trace_id: 1,
+                    span_id: 1,
+                    parent_id: 0,
+                    meta: BTreeMap::from([("_dd.p.dm".into(), "-8".into())]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let decoded = decode_legacy_tracer_payload(payload);
+    assert_eq!(
+        decoded[0].get("sampling_mechanism").unwrap(),
+        &Value::from(4)
+    );
+    let spans = decoded[0].get("spans").unwrap().as_array().unwrap();
+    assert_eq!(
+        spans[0].as_object().unwrap().get("attributes").unwrap(),
+        &value!({})
+    );
+    assert_eq!(
+        spans[1].as_object().unwrap().get("attributes").unwrap(),
+        &value!({ "_dd.p.dm": "-8" })
+    );
+}
+
+#[test]
 fn non_utf8_bytes_attribute_encodes_as_bytes_value() {
     let raw = bytes::Bytes::from_static(&[0xff, 0xfe]);
-    let event = ObjectMap::from([(
-        "attributes".into(),
-        Value::Object(ObjectMap::from([("bin".into(), Value::Bytes(raw.clone()))])),
-    )]);
+    let event = ObjectMap::from([
+        (
+            "attributes".into(),
+            Value::Object(ObjectMap::from([("bin".into(), Value::Bytes(raw.clone()))])),
+        ),
+        (
+            "spans".into(),
+            Value::Array(vec![Value::Object(ObjectMap::from([(
+                "attributes".into(),
+                Value::Object(ObjectMap::from([("bin".into(), Value::Bytes(raw.clone()))])),
+            )]))]),
+        ),
+    ]);
     let encoded = encode_tracer_payload(&event);
     let key_ref = string_ref(&encoded.strings, "bin");
     assert_eq!(
@@ -898,6 +947,15 @@ fn non_utf8_bytes_attribute_encodes_as_bytes_value() {
             value: Some(IdxValue::BytesValue(raw.to_vec())),
         })
     );
+
+    let legacy = native_to_legacy(&event);
+    let legacy_span = legacy.get("spans").unwrap().as_array().unwrap()[0]
+        .as_object()
+        .unwrap();
+    let meta = legacy_span.get("meta").unwrap().as_object().unwrap();
+    let meta_struct = legacy_span.get("meta_struct").unwrap().as_object().unwrap();
+    assert!(!meta.contains_key("bin"));
+    assert_eq!(meta_struct.get("bin"), Some(&Value::Bytes(raw)));
 }
 
 #[test]

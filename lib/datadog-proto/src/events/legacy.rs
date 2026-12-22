@@ -178,10 +178,10 @@ fn split_span_attributes(attributes: Option<&ObjectMap>) -> SpanAttributes {
     for (key, value) in attributes {
         let (target, projected) = match value {
             Value::String(text) => (&mut split.meta, Value::String(text.clone())),
-            Value::Bytes(bytes) => (
-                &mut split.meta,
-                Value::from(String::from_utf8_lossy(bytes).into_owned()),
-            ),
+            Value::Bytes(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => (&mut split.meta, Value::from(text.to_owned())),
+                Err(_) => (&mut split.meta_struct, Value::Bytes(bytes.clone())),
+            },
             Value::Boolean(bool_value) => (
                 &mut split.meta,
                 Value::from(if *bool_value { "true" } else { "false" }),
