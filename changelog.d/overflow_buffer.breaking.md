@@ -6,6 +6,10 @@ Overflow buffers now use a single `type: overflow` configuration that combines o
 buffer with one disk buffer. Buffer lists and `when_full: overflow` are no longer accepted.
 Standalone memory and disk buffer configurations are unchanged.
 
+Overflow buffers now resume interrupted disk reads when memory delivers an event first.
+Previously, an interruption partway through a record could cause Vector to lose its place
+and skip buffered events.
+
 ## Migration
 
 Replace a memory-to-disk buffer list with an overflow buffer object. Move the first stage's
