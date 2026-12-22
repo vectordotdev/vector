@@ -106,6 +106,11 @@ fn record_cpu_metrics(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::fs::{create_dir, create_dir_all, write};
+
+    #[cfg(target_os = "linux")]
+    use indoc::formatdoc;
     use vector_lib::event::{MetricKind, MetricValue};
 
     #[cfg(target_os = "linux")]
@@ -160,18 +165,18 @@ mod tests {
             procfs: root.path().join("proc"),
             sysfs: root.path().join("sys"),
         };
-        std::fs::create_dir(&roots.procfs).unwrap();
+        create_dir(&roots.procfs).unwrap();
         let ticks = procfs::ticks_per_second();
-        std::fs::write(
+        write(
             roots.procfs.join("stat"),
-            format!(
-                "\
-cpu  999 999 999 999 999
-cpu0 {} {} {} {} {}
-cpu1 malformed 0 0 0 0
-cpu7 {} {} {} {}
-btime malformed
-",
+            formatdoc!(
+                "
+                cpu  999 999 999 999 999
+                cpu0 {} {} {} {} {}
+                cpu1 malformed 0 0 0 0
+                cpu7 {} {} {} {}
+                btime malformed
+                ",
                 ticks * 21,
                 ticks * 2,
                 ticks * 3,
@@ -188,8 +193,8 @@ btime malformed
             let topology = roots
                 .sysfs
                 .join(format!("devices/system/cpu/cpu{cpu}/topology"));
-            std::fs::create_dir_all(&topology).unwrap();
-            std::fs::write(topology.join("core_id"), core).unwrap();
+            create_dir_all(&topology).unwrap();
+            write(topology.join("core_id"), core).unwrap();
         }
 
         // A fresh collector has no previous scrape from which to derive CPU usage.
