@@ -156,6 +156,18 @@ fn uri_template_preserves_percent_encoded_utf8() {
 }
 
 #[test]
+fn static_uri_template_normalizes_escaped_percent_encoding() {
+    let src = "https://example.com/path/%%20and/%%3f";
+    let uri = UriTemplate::try_from(src).unwrap();
+    let event = Event::Log(LogEvent::from("test"));
+
+    assert_eq!(
+        uri.0.inner.render_string(&event).unwrap(),
+        "https://example.com/path/%20and/%3f"
+    );
+}
+
+#[test]
 fn uri_template_preserves_escaped_ambiguous_fractional_directive() {
     let src = "https://example.com/path/%%3f";
     let uri = UriTemplate::try_from(src).unwrap();
