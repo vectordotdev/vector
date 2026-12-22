@@ -48,15 +48,25 @@ fn parse_times(
     })
 }
 
+pub(super) fn ticks_per_second() -> io::Result<u64> {
+    // A custom procfs root can be readable even when the local procfs is absent.
+    // SAFETY: This sysconf selector takes no pointer arguments.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks)
+        .ok()
+        .filter(|&ticks| ticks > 0)
+        .ok_or_else(|| io::Error::other(format!("sysconf(_SC_CLK_TCK) returned {ticks}")))
+}
+
 pub(super) async fn times(procfs_root: &Path) -> io::Result<Vec<CpuTimes>> {
     let stat = tokio::fs::read_to_string(procfs_root.join("stat")).await?;
-    let ticks_per_second = procfs::ticks_per_second();
+    let tick_rate = ticks_per_second()?;
     Ok(stat
         .lines()
         .filter_map(processor_fields)
         .filter_map(|fields| {
             filter_result_sync(
-                parse_times(fields, ticks_per_second),
+                parse_times(fields, tick_rate),
                 "Failed to load/parse CPU time.",
             )
         })

@@ -113,11 +113,14 @@ mod tests {
     use indoc::formatdoc;
     use vector_lib::event::{MetricKind, MetricValue};
 
-    #[cfg(target_os = "linux")]
-    use super::super::{LinuxRoots, MetricsBuffer};
     use super::{
         super::{Collector, HostMetrics, HostMetricsConfig},
         CPU_SECS_TOTAL, LOGICAL_CPUS, MODE, PHYSICAL_CPUS,
+    };
+    #[cfg(target_os = "linux")]
+    use super::{
+        super::{LinuxRoots, MetricsBuffer},
+        linux::ticks_per_second,
     };
 
     #[tokio::test]
@@ -166,7 +169,7 @@ mod tests {
             sysfs: root.path().join("sys"),
         };
         create_dir(&roots.procfs).unwrap();
-        let ticks = procfs::ticks_per_second();
+        let ticks = ticks_per_second().unwrap();
         write(
             roots.procfs.join("stat"),
             formatdoc!(
