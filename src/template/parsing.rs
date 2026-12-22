@@ -105,7 +105,6 @@ fn is_chrono_directive(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> 
             chars.next();
             matches!(chars.next(), Some('f' | 'z'))
         }
-        Some('3' | '6' | '9') => chars.next() == Some('f'),
         Some(
             '%' | 'a' | 'A' | 'b' | 'B' | 'c' | 'd' | 'D' | 'e' | 'F' | 'f' | 'G' | 'g' | 'H' | 'I'
             | 'j' | 'k' | 'l' | 'M' | 'm' | 'n' | 'p' | 'P' | 'r' | 'R' | 'S' | 's' | 't' | 'T'
@@ -113,6 +112,13 @@ fn is_chrono_directive(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> 
         ) => true,
         _ => false,
     }
+}
+
+fn is_fractional_second_directive(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('3' | '6' | '9'), Some('f'))
+    )
 }
 
 fn escape_uri_percent_encoding(src: &str) -> String {
@@ -127,20 +133,22 @@ fn escape_uri_percent_encoding(src: &str) -> String {
 
         let mut lookahead = chars.clone();
 
-        // Preserve existing escaped percent signs, e.g. %%20.
+        // Preserve escaped percent signs, e.g. %%20.
         if lookahead.peek() == Some(&'%') {
             output.push_str("%%");
             chars.next();
             continue;
         }
 
-        // Keep valid Chrono directives unchanged.
-        if is_chrono_directive(&mut lookahead) {
+        // Preserve fractional-second Chrono directives: %3f, %6f, %9f.
+        let mut lookahead = chars.clone();
+        if is_fractional_second_directive(&mut lookahead) {
             output.push('%');
             continue;
         }
 
-        // Escape URI percent-encoded bytes so Chrono treats them literally.
+        // Preserve complete URI percent-encoded bytes before checking
+        // other Chrono directives, e.g. %C3%A9 and %A9.
         let mut lookahead = chars.clone();
         let first = lookahead.next();
         let second = lookahead.next();
@@ -154,6 +162,13 @@ fn escape_uri_percent_encoding(src: &str) -> String {
             output.push(second);
             chars.next();
             chars.next();
+            continue;
+        }
+
+        // Keep other valid Chrono directives unchanged.
+        let mut lookahead = chars.clone();
+        if is_chrono_directive(&mut lookahead) {
+            output.push('%');
             continue;
         }
 

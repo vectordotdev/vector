@@ -114,6 +114,9 @@ fn uri_template_preserves_fractional_second_directives() {
         ("%.3f", ".123"),
         ("%.6f", ".123456"),
         ("%.9f", ".123456789"),
+        ("%3f", "123"),
+        ("%6f", "123456"),
+        ("%9f", "123456789"),
     ] {
         let src = format!("https://example.com/ingest/{directive}");
         let uri = UriTemplate::try_from(src).unwrap();
@@ -124,6 +127,28 @@ fn uri_template_preserves_fractional_second_directives() {
             "incorrect rendering for {directive}"
         );
     }
+}
+
+#[test]
+fn uri_template_preserves_percent_encoded_utf8() {
+    let ts = Utc
+        .timestamp_opt(1_234_567_890, 123_456_789)
+        .single()
+        .expect("invalid timestamp");
+
+    let mut event = Event::Log(LogEvent::from("test"));
+    event
+        .as_mut_log()
+        .insert(log_schema().timestamp_key_target_path().unwrap(), ts);
+
+    let src = "https://example.com/caf%C3%A9";
+    let uri = UriTemplate::try_from(src).unwrap();
+
+    assert_eq!(
+        uri.0.inner.render_string(&event).unwrap(),
+        src,
+        "URI percent encoding was corrupted during rendering"
+    );
 }
 
 #[test]
