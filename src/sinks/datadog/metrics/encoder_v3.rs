@@ -24,7 +24,7 @@ use super::{
     config::DatadogMetricsEndpoint,
     encoder::{
         EncoderError, FinishError, MetricEncodeError, ORIGIN_CATEGORY_VALUE, ORIGIN_PRODUCT_VALUE,
-        SeriesTags, generate_origin_metadata, split_series_tags,
+        SeriesTags, encode_interval, generate_origin_metadata, split_series_tags,
     },
 };
 use crate::common::datadog::DATADOG_ORIGIN_METRIC_TYPE_NO_INDEX;
@@ -208,7 +208,7 @@ fn encode_metric_to_v3(
 ) -> Result<(), EncoderError> {
     // Mirrors V2's `series_to_proto_message`: a Counter with an interval is sent as a
     // per-second-scaled Rate, not a raw Count.
-    let maybe_interval = metric.interval_ms().map(|i| i.get() / 1000);
+    let maybe_interval = encode_interval(metric);
 
     let metric_type = match metric.value() {
         MetricValue::Counter { .. } if maybe_interval.is_some() => V3MetricType::Rate,
