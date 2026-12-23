@@ -11,7 +11,10 @@ use vector_common::sensitive_string::SensitiveString;
 #[cfg(feature = "codecs-parquet")]
 use vector_lib::codecs::BatchEncoder;
 #[cfg(feature = "codecs-parquet")]
-use vector_lib::codecs::encoding::{BatchSerializerConfig, format::ParquetSerializerConfig};
+use vector_lib::codecs::encoding::{
+    BatchSerializerConfig,
+    format::{ParquetSchemaMode, ParquetSerializerConfig},
+};
 use vector_lib::{
     TimeZone,
     codecs::{EncoderKind, encoding::Framer},
@@ -176,7 +179,8 @@ pub struct GcsSinkConfig {
     ///
     /// When set, events are encoded together as a batch in a columnar format (Parquet)
     /// instead of the standard per-event framing-based encoding. The columnar format handles
-    /// its own internal compression, so the top-level `compression` setting is bypassed.
+    /// its own internal compression, so the top-level `compression` setting is bypassed and
+    /// `content_encoding` cannot be set.
     ///
     /// The `encoding` option is still required when this is set, so provide a placeholder such as
     /// `encoding.codec: text`. The codec and `framing` are not used to encode events in this mode, but
@@ -210,6 +214,8 @@ pub struct GcsSinkConfig {
     /// Directly comparable to the `Content-Encoding` HTTP header.
     ///
     /// If not specified, the compression scheme used dictates this value.
+    ///
+    /// This cannot be set when `batch_encoding` is configured.
     #[configurable(metadata(docs::examples = "gzip", docs::examples = "zstd"))]
     content_encoding: Option<String>,
 
@@ -328,6 +334,8 @@ impl ValidatedSink for GcsSinkConfig {
 
     fn validate(&self) -> crate::Result<ValidatedGcsSink> {
         self.encoding.validate()?;
+        #[cfg(feature = "codecs-parquet")]
+        self.validate_batch_encoding()?;
         let base_url = self.endpoint.append_path(&format!("{}/", self.bucket))?;
         let batch_settings = self.batch.into_batcher_settings()?;
         let key_prefix_template = self.key_prefix_template()?;
@@ -420,6 +428,28 @@ impl GcsSinkConfig {
         let tpl = Template::try_from(self.key_prefix.as_deref().unwrap_or("date=%F/"))
             .context(KeyPrefixTemplateSnafu)?;
         tpl.confine(&self.confinement, Self::NAME, "key_prefix")
+    }
+
+    /// Checks the batch encoding options that can be verified without reading the schema file.
+    #[cfg(feature = "codecs-parquet")]
+    fn validate_batch_encoding(&self) -> crate::Result<()> {
+        let Some(GcsBatchEncoding::Parquet(parquet_config)) = &self.batch_encoding else {
+            return Ok(());
+        };
+
+        // Parquet compresses data within the file, so the object itself is never encoded. Labeling
+        // it otherwise makes Cloud Storage and HTTP clients try to decompress it.
+        if self.content_encoding.is_some() {
+            return Err("`content_encoding` cannot be set when `batch_encoding` is configured; use `batch_encoding.compression` to compress Parquet files".into());
+        }
+
+        if parquet_config.schema_mode != ParquetSchemaMode::AutoInfer
+            && parquet_config.schema_file.is_none()
+        {
+            return Err("`batch_encoding.schema_file` is required unless `batch_encoding.schema_mode` is `auto_infer`".into());
+        }
+
+        Ok(())
     }
 
     fn encoder_settings(&self) -> crate::Result<EncoderSettings> {
@@ -967,7 +997,7 @@ mod tests {
     #[cfg(feature = "codecs-parquet")]
     #[test]
     fn parquet_batch_encoding_parses() {
-        use vector_lib::codecs::encoding::format::{ParquetCompression, ParquetSchemaMode};
+        use vector_lib::codecs::encoding::format::ParquetCompression;
 
         let config: GcsSinkConfig = serde_yaml::from_str(indoc! {r"
             bucket: test-bucket
@@ -992,9 +1022,7 @@ mod tests {
 
     #[cfg(feature = "codecs-parquet")]
     fn parquet_sink_config() -> GcsSinkConfig {
-        use vector_lib::codecs::encoding::format::{
-            ParquetCompression, ParquetSchemaMode, ParquetSerializerConfig,
-        };
+        use vector_lib::codecs::encoding::format::ParquetCompression;
 
         let parquet_config = ParquetSerializerConfig {
             schema_mode: ParquetSchemaMode::AutoInfer,
@@ -1074,6 +1102,54 @@ mod tests {
         assert!(request_settings.content_encoding.is_none());
     }
 
+    /// Parquet files are not compressed as a whole, so any `Content-Encoding` would mislabel them.
+    #[cfg(feature = "codecs-parquet")]
+    #[test]
+    fn parquet_rejects_content_encoding() {
+        let config = GcsSinkConfig {
+            compression: Compression::gzip_default(),
+            content_encoding: Some("gzip".to_string()),
+            ..parquet_sink_config()
+        };
+
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`content_encoding` cannot be set when `batch_encoding` is configured"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A missing `schema_file` is reported by validation, which does not read the file itself.
+    #[cfg(feature = "codecs-parquet")]
+    #[test]
+    fn parquet_schema_file_required_unless_inferred() {
+        let config = |schema_mode, schema_file: Option<&str>| GcsSinkConfig {
+            batch_encoding: Some(GcsBatchEncoding::Parquet(ParquetSerializerConfig {
+                schema_mode,
+                schema_file: schema_file.map(Into::into),
+                ..Default::default()
+            })),
+            ..parquet_sink_config()
+        };
+
+        for schema_mode in [ParquetSchemaMode::Relaxed, ParquetSchemaMode::Strict] {
+            let err = config(schema_mode, None).validate().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("`batch_encoding.schema_file` is required"),
+                "unexpected error for {schema_mode:?}: {err}"
+            );
+            config(schema_mode, Some("/does/not/exist.schema"))
+                .validate()
+                .expect("validation should not read the schema file");
+        }
+
+        config(ParquetSchemaMode::AutoInfer, None)
+            .validate()
+            .expect("inferred schemas should not need a schema file");
+    }
+
     /// Codecs other than `parquet` must be rejected at parse time, since
     /// `GcsBatchEncoding` only exposes the `parquet` variant.
     #[cfg(feature = "codecs-parquet")]
@@ -1099,8 +1175,6 @@ mod tests {
     #[cfg(feature = "codecs-parquet")]
     #[test]
     fn parquet_schema_mode_defaults_to_relaxed() {
-        use vector_lib::codecs::encoding::format::ParquetSchemaMode;
-
         let config: GcsSinkConfig = serde_yaml::from_str(indoc! {r"
             bucket: test-bucket
             compression: none

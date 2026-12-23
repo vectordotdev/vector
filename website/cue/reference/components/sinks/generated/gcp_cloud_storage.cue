@@ -89,7 +89,8 @@ generated: components: sinks: gcp_cloud_storage: configuration: {
 
 			When set, events are encoded together as a batch in a columnar format (Parquet)
 			instead of the standard per-event framing-based encoding. The columnar format handles
-			its own internal compression, so the top-level `compression` setting is bypassed.
+			its own internal compression, so the top-level `compression` setting is bypassed and
+			`content_encoding` cannot be set.
 
 			The `encoding` option is still required when this is set, so provide a placeholder such as
 			`encoding.codec: text`. The codec and `framing` are not used to encode events in this mode, but
@@ -156,6 +157,8 @@ generated: components: sinks: gcp_cloud_storage: configuration: {
 			Directly comparable to the `Content-Encoding` HTTP header.
 
 			If not specified, the compression scheme used dictates this value.
+
+			This cannot be set when `batch_encoding` is configured.
 			"""
 		required: false
 		type: string: examples: ["gzip", "zstd"]
