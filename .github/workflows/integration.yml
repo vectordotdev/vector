@@ -271,7 +271,8 @@ jobs:
             "opentelemetry-logs",
             "opentelemetry-metrics",
             "opentelemetry-metrics-native",
-            "opentelemetry-traces"
+            "opentelemetry-traces",
+            "opentelemetry-traces-multiservice"
           ]
     timeout-minutes: 90
 
@@ -334,6 +335,10 @@ jobs:
           timeout_minutes: 30
           max_attempts: 3
           command: vdev e2e run ${{ matrix.service }} ${{ runner.debug == '1' && '--always-show-logs' || '' }}
+
+      - name: Collect and upload multiservice trace evidence
+        if: failure() && steps.check.outputs.should_run == 'true' && matrix.service == 'opentelemetry-traces-multiservice'
+        uses: ./.github/actions/collect-e2e-evidence
 
   integration-test-suite:
     name: Integration Test Suite
