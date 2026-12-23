@@ -41,6 +41,10 @@ impl TlsSettings {
             acceptor.clear_options(SslOptions::NO_TLSV1_3);
             apply_cipher_policy(&mut acceptor)?;
             self.apply_context_base(&mut acceptor, true)?;
+            // `set_certificate` and `set_private_key` can both succeed independently even when
+            // they belong to different identities. Validate the pair before building the
+            // acceptor so reloads leave the currently served acceptor untouched on partial writes.
+            acceptor.check_private_key().context(CreateAcceptorSnafu)?;
             Ok(acceptor.build())
         }
     }

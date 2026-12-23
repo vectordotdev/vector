@@ -12,6 +12,13 @@ use crate::{
     config::{ComponentConfig, ComponentKind},
 };
 
+/// Indicates that runtime components may watch their external files for changes.
+///
+/// This is passed through `ExtraContext` so sources can enable file-based reload behavior only
+/// when the application was started with `--watch-config`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConfigWatcherEnabled(pub Option<WatcherConfig>);
+
 /// Per notify own documentation, it's advised to have delay of more than 30 sec,
 /// so to avoid receiving repetitions of previous events on macOS.
 ///
@@ -24,6 +31,7 @@ const CONFIG_WATCH_DELAY: std::time::Duration = std::time::Duration::from_secs(1
 const RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Refer to [`crate::cli::WatchConfigMethod`] for details.
+#[derive(Clone, Copy, Debug)]
 pub enum WatcherConfig {
     /// Recommended watcher for the current OS.
     RecommendedWatcher,
