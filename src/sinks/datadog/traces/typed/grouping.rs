@@ -6,7 +6,10 @@
 //! id join only that chunk. Events without one join the earliest matching chunk that
 //! does not yet contain the service.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 use super::{
     dd_proto, keys,
@@ -172,12 +175,14 @@ impl TracerGroup {
         Self {
             hostname: resource.host.clone().unwrap_or_default(),
             env: resource.environment.clone().unwrap_or_default(),
-            container_id: project_attr(attributes, keys::CONTAINER_ID, reporter),
-            language_name: project_attr(attributes, keys::TELEMETRY_SDK_LANGUAGE, reporter),
-            language_version: project_attr(attributes, keys::PROCESS_RUNTIME_VERSION, reporter),
-            tracer_version: project_attr(attributes, keys::TELEMETRY_SDK_VERSION, reporter),
-            runtime_id: project_attr(attributes, keys::RUNTIME_ID, reporter),
-            app_version: project_attr(attributes, keys::SERVICE_VERSION, reporter),
+            container_id: project_attr(attributes, keys::CONTAINER_ID, reporter).into_owned(),
+            language_name: project_attr(attributes, keys::TELEMETRY_SDK_LANGUAGE, reporter)
+                .into_owned(),
+            language_version: project_attr(attributes, keys::PROCESS_RUNTIME_VERSION, reporter)
+                .into_owned(),
+            tracer_version: tracer_version(event, reporter),
+            runtime_id: project_attr(attributes, keys::RUNTIME_ID, reporter).into_owned(),
+            app_version: project_attr(attributes, keys::SERVICE_VERSION, reporter).into_owned(),
             tags,
             key,
             chunks: Vec::new(),
@@ -333,6 +338,7 @@ struct TracerKey {
     host: Option<String>,
     environment: Option<String>,
     attributes: [Option<AttrValue>; TRACER_ATTRIBUTE_KEYS.len()],
+    prefix_tracer_version: bool,
     tags: BTreeMap<String, String>,
 }
 
@@ -385,13 +391,35 @@ fn agent_parts(
     (key, fields)
 }
 
+const OTLP_TRACER_VERSION_PREFIX: &str = "otlp-";
+
 fn tracer_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -> TracerKey {
     let resource = event.resource();
     TracerKey {
         host: resource.host.clone(),
         environment: resource.environment.clone(),
         attributes: TRACER_ATTRIBUTE_KEYS.map(|key| resource.attributes.get(key).cloned()),
+        prefix_tracer_version: event.datadog().agent().is_none(),
         tags: normalize_tags(&event.datadog().tracer.tags, reporter),
+    }
+}
+
+/// Projects `TracerPayload.tracerVersion`.
+///
+/// Events without a Datadog agent envelope (such as OTLP-sourced spans) get the
+/// `"otlp-"` prefix that Datadog Agent OTLP ingest (`pkg/trace/api/otlp.go`) writes
+/// so the Datadog backend distinguishes OpenTelemetry SDK versions from Datadog native
+/// tracer versions. Already-prefixed values are left unchanged.
+fn tracer_version(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -> String {
+    let raw = project_attr(
+        &event.resource().attributes,
+        keys::TELEMETRY_SDK_VERSION,
+        reporter,
+    );
+    if event.datadog().agent().is_none() && !raw.starts_with(OTLP_TRACER_VERSION_PREFIX) {
+        format!("{OTLP_TRACER_VERSION_PREFIX}{raw}")
+    } else {
+        raw.into_owned()
     }
 }
 
@@ -436,19 +464,19 @@ fn write_sampling_mechanism(
     }
 }
 
-fn project_attr(
-    attributes: &Attributes,
+fn project_attr<'a>(
+    attributes: &'a Attributes,
     key: &str,
     reporter: &mut impl TraceConversionReporter,
-) -> String {
+) -> Cow<'a, str> {
     match attributes.get(key) {
-        None => String::new(),
+        None => Cow::Borrowed(""),
         Some(AttrValue::Null) => {
             reporter.report(TraceConversionIssue::MalformedAttribute);
-            String::new()
+            Cow::Borrowed("")
         }
-        Some(AttrValue::String(value)) => value.clone(),
-        Some(other) => dd_value_to_string(other),
+        Some(AttrValue::String(value)) => Cow::Borrowed(value.as_str()),
+        Some(other) => Cow::Owned(dd_value_to_string(other)),
     }
 }
 
@@ -915,5 +943,97 @@ mod tests {
         let (groups, _) = group(vec![second, first]);
         assert_eq!(groups[0].host_name, "b");
         assert_eq!(groups[1].host_name, "a");
+    }
+
+    #[test]
+    fn otlp_tracer_version_is_prefixed() {
+        let mut traced = event(1, Some("a"), vec![span(1, "a")]);
+        traced
+            .resource_mut()
+            .attributes
+            .insert("telemetry.sdk.version", AttrValue::String("1.42.0".into()));
+        let (groups, issues) = group(vec![traced]);
+        let payload = groups[0].encode();
+        assert_eq!(payload.tracer_payloads[0].tracer_version, "otlp-1.42.0");
+        assert_eq!(issues.malformed_attributes, 0);
+        assert_eq!(issues.unexpected.len(), 0);
+    }
+
+    #[test]
+    fn otlp_missing_empty_and_null_tracer_version_emit_prefix() {
+        let missing = event(1, Some("a"), vec![span(1, "a")]);
+
+        let mut empty = event(1, Some("b"), vec![span(2, "b")]);
+        empty
+            .resource_mut()
+            .attributes
+            .insert("telemetry.sdk.version", AttrValue::String(String::new()));
+
+        let mut null_first = event(1, Some("c"), vec![span(3, "c")]);
+        null_first
+            .resource_mut()
+            .attributes
+            .insert("telemetry.sdk.version", AttrValue::Null);
+
+        let mut null_second = event(2, Some("c"), vec![span(4, "c")]);
+        null_second
+            .resource_mut()
+            .attributes
+            .insert("telemetry.sdk.version", AttrValue::Null);
+
+        let (groups, issues) = group(vec![missing, empty, null_first, null_second]);
+        let payload = groups[0].encode();
+        assert_eq!(payload.tracer_payloads.len(), 3);
+        assert_eq!(payload.tracer_payloads[0].tracer_version, "otlp-");
+        assert_eq!(payload.tracer_payloads[1].tracer_version, "otlp-");
+        assert_eq!(payload.tracer_payloads[2].tracer_version, "otlp-");
+        assert_eq!(payload.tracer_payloads[2].chunks.len(), 2);
+        // Null `telemetry.sdk.version` is reported once per TracerPayload, not per event.
+        assert_eq!(issues.malformed_attributes, 1);
+        assert_eq!(issues.unexpected.len(), 0);
+    }
+
+    #[test]
+    fn otlp_already_prefixed_tracer_version_is_not_double_prefixed() {
+        let mut traced = event(1, Some("a"), vec![span(1, "a")]);
+        traced.resource_mut().attributes.insert(
+            "telemetry.sdk.version",
+            AttrValue::String("otlp-1.42.0".into()),
+        );
+        let (groups, issues) = group(vec![traced]);
+        let payload = groups[0].encode();
+        assert_eq!(payload.tracer_payloads[0].tracer_version, "otlp-1.42.0");
+        assert_eq!(issues.unexpected.len(), 0);
+    }
+
+    #[test]
+    fn datadog_envelope_keeps_raw_tracer_version_and_splits_from_otlp() {
+        let mut datadog = event(1, Some("a"), vec![span(1, "a")]);
+        datadog
+            .datadog_mut()
+            .set_agent(Some(DatadogAgentEnvelope::default()));
+        datadog
+            .resource_mut()
+            .attributes
+            .insert("telemetry.sdk.version", AttrValue::String("4.16.0".into()));
+
+        let mut otlp = event(1, Some("b"), vec![span(2, "b")]);
+        otlp.resource_mut()
+            .attributes
+            .insert("telemetry.sdk.version", AttrValue::String("4.16.0".into()));
+
+        let mut datadog_missing = event(1, Some("c"), vec![span(3, "c")]);
+        datadog_missing
+            .datadog_mut()
+            .set_agent(Some(DatadogAgentEnvelope::default()));
+
+        let (groups, issues) = group(vec![datadog, otlp, datadog_missing]);
+        assert_eq!(groups.len(), 1);
+        let payload = groups[0].encode();
+        assert_eq!(payload.tracer_payloads.len(), 3);
+        assert_eq!(payload.tracer_payloads[0].tracer_version, "4.16.0");
+        assert_eq!(payload.tracer_payloads[1].tracer_version, "otlp-4.16.0");
+        assert_eq!(payload.tracer_payloads[2].tracer_version, "");
+        assert_eq!(issues.unexpected.len(), 0);
     }
 }
