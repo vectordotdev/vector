@@ -29,18 +29,21 @@ use crate::{
     shutdown::ShutdownSignal,
 };
 
-#[cfg(target_os = "linux")]
-mod cgroups;
 mod cpu;
 mod disk;
 mod filesystem;
 mod host;
+#[cfg(target_os = "linux")]
+mod linux;
 mod memory;
 mod network;
 mod process;
-#[cfg(target_os = "linux")]
-mod tcp;
 mod temperature;
+#[cfg(unix)]
+mod unix;
+
+#[cfg(target_os = "linux")]
+use self::linux::{LinuxRoots, cgroups, init_roots};
 
 /// Collector types.
 #[serde_as]
@@ -376,6 +379,8 @@ pub struct HostMetrics {
     #[cfg(target_os = "linux")]
     procfs_root: PathBuf,
     #[cfg(target_os = "linux")]
+    sysfs_root: PathBuf,
+    #[cfg(target_os = "linux")]
     root_cgroup: Option<cgroups::CGroupRoot>,
     events_received: Registered<EventsReceived>,
 }
@@ -407,6 +412,7 @@ impl HostMetrics {
             system: System::new(),
             components: Components::new_with_refreshed_list(),
             procfs_root: roots.procfs.clone(),
+            sysfs_root: roots.sysfs.clone(),
             root_cgroup,
             events_received: register(EventsReceived),
         }
@@ -425,7 +431,10 @@ impl HostMetrics {
             self.cgroups_metrics(&mut buffer).await;
         }
         if self.config.has_collector(Collector::Cpu) {
+            #[cfg(target_os = "linux")]
             self.cpu_metrics(&mut buffer).await;
+            #[cfg(any(target_os = "macos", windows))]
+            Self::cpu_metrics(&mut buffer);
         }
         if self.config.has_collector(Collector::Process) {
             self.process_metrics(&mut buffer);
@@ -438,7 +447,7 @@ impl HostMetrics {
         }
         #[cfg(unix)]
         if self.config.has_collector(Collector::Load) {
-            host::loadavg_metrics(&mut buffer);
+            unix::loadavg_metrics(&mut buffer);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.config.has_collector(Collector::Host) {
@@ -548,44 +557,6 @@ where
     E: std::error::Error,
 {
     filter_result_sync(result, message)
-}
-
-#[cfg(target_os = "linux")]
-struct LinuxRoots {
-    procfs: PathBuf,
-    sysfs: PathBuf,
-}
-
-#[cfg(target_os = "linux")]
-fn init_roots() -> &'static LinuxRoots {
-    use std::sync::OnceLock;
-
-    static ROOTS: OnceLock<LinuxRoots> = OnceLock::new();
-
-    ROOTS.get_or_init(|| {
-        let procfs = if let Some(root) = std::env::var_os("PROCFS_ROOT") {
-            info!(message = "PROCFS_ROOT is set in envvars. Using custom for procfs.", custom = ?root);
-            let root = PathBuf::from(root);
-            // Keep the remaining heim collectors on the configured root during the migration.
-            heim::os::linux::set_procfs_root(root.clone());
-            root
-        } else {
-            info!("PROCFS_ROOT is unset. Using default '/proc' for procfs root.");
-            PathBuf::from("/proc")
-        };
-
-        let sysfs = if let Some(root) = std::env::var_os("SYSFS_ROOT") {
-            info!(message = "SYSFS_ROOT is set in envvars. Using custom for sysfs.", custom = ?root);
-            let root = PathBuf::from(root);
-            heim::os::linux::set_sysfs_root(root.clone());
-            root
-        } else {
-            info!("SYSFS_ROOT is unset. Using default '/sys' for sysfs root.");
-            PathBuf::from("/sys")
-        };
-
-        LinuxRoots { procfs, sysfs }
-    })
 }
 
 impl FilterList {
@@ -833,7 +804,7 @@ mod tests {
     #[test]
     fn generates_loadavg_metrics() {
         let mut buffer = MetricsBuffer::new(None);
-        host::loadavg_metrics(&mut buffer);
+        unix::loadavg_metrics(&mut buffer);
         let metrics = buffer.into_metrics();
         assert_eq!(metrics.len(), 3);
         assert!(all_gauges(&metrics));
