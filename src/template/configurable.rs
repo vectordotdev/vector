@@ -205,7 +205,7 @@ impl TryFrom<String> for UriTemplate {
     type Error = TemplateParseError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        Template::try_from(s).map(UriTemplate)
+        UnconfinedTemplate::try_from_uri(&s).map(|inner| UriTemplate(Template { inner }))
     }
 }
 
@@ -213,7 +213,7 @@ impl TryFrom<&str> for UriTemplate {
     type Error = TemplateParseError;
 
     fn try_from(s: &str) -> Result<Self, Self::Error> {
-        Template::try_from(s).map(UriTemplate)
+        UnconfinedTemplate::try_from_uri(s).map(|inner| UriTemplate(Template { inner }))
     }
 }
 

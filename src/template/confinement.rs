@@ -238,6 +238,16 @@ impl ConfinementChecker {
     /// - `DynamicUriQueryOrFragment`: `?` or `#` with field references
     /// - `EncodedSeparatorInUriPrefix`: `%2F`, `%5C`, or backslash in prefix
     /// - `UnsupportedUriScheme`: non-HTTP(S) scheme like ftp://
+    fn validate_uri_template_static_segments(tpl: &UnconfinedTemplate) -> Result<(), BuildError> {
+        if !validate_uri_static_segments(tpl.get_ref()) {
+            return Err(BuildError::EncodedSeparatorInUriPrefix {
+                prefix: tpl.get_ref().to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
     pub(crate) fn for_uri_template(tpl: &Template) -> Result<Option<Self>, BuildError> {
         match Self::validate_common(&tpl.inner)? {
             Some(prefix) => {
@@ -250,11 +260,15 @@ impl ConfinementChecker {
                 //     sees the path, silently dropping any operator-authored
                 //     suffix like `/ingest`.
                 let src = tpl.get_ref();
+
+                Self::validate_uri_template_static_segments(&tpl.inner)?;
+
                 if src.contains('?') || src.contains('#') {
                     return Err(BuildError::DynamicUriQueryOrFragment {
                         template: src.to_string(),
                     });
                 }
+
                 UriChecker::from_prefix(&prefix).map(|c| Some(Self::Uri(Box::new(c))))
             }
             None => {
@@ -602,6 +616,8 @@ impl ConfinementConfig {
         );
     }
 }
+
+use super::parsing::validate_uri_static_segments;
 use super::{
     ConfinementConfig, Hash, MAX_RENDERED_PATH_LEN, Snafu, Template, UnconfinedTemplate, Uri,
     confined_preview, warn,
