@@ -485,6 +485,7 @@ impl DataStreamConfig {
             name,
             auto_routing: self.auto_routing,
             sync_fields: self.sync_fields,
+            enforce_confinement: !confinement.dangerously_allow_unconfined_template_resolution,
         })
     }
 }
@@ -492,7 +493,9 @@ impl DataStreamConfig {
 /// Runtime counterpart of [`DataStreamConfig`], holding the component confinement checks.
 ///
 /// Obtained via [`DataStreamConfig::confine`]. When a component needs the combined-name fallback,
-/// [`Self::index`] also checks the assembled name after resolving auto-routing overrides.
+/// [`Self::index`] also checks the assembled name after resolving auto-routing overrides. When
+/// `dangerously_allow_unconfined_template_resolution` is enabled, both template confinement and
+/// auto-routed identifier validation are bypassed.
 #[derive(Clone, Debug)]
 pub struct DataStreamMode {
     dtype: DataStreamTemplate,
@@ -501,6 +504,7 @@ pub struct DataStreamMode {
     name: Option<ConfinedTemplate>,
     auto_routing: bool,
     sync_fields: bool,
+    enforce_confinement: bool,
 }
 
 /// A component confined individually, or by the combined-name fallback in [`DataStreamMode`].
@@ -629,18 +633,21 @@ impl DataStreamMode {
             let data_stream = log
                 .get(event_path!("data_stream"))
                 .and_then(|ds| ds.as_object());
-            let dtype =
-                auto_routed_value(data_stream, "type", &self.dtype, "data_stream.type", || {
-                    self.dtype(log)
-                })?;
-            let dataset = auto_routed_value(
+            let dtype = self.auto_routed_value(
+                data_stream,
+                "type",
+                &self.dtype,
+                "data_stream.type",
+                || self.dtype(log),
+            )?;
+            let dataset = self.auto_routed_value(
                 data_stream,
                 "dataset",
                 &self.dataset,
                 "data_stream.dataset",
                 || self.dataset(log),
             )?;
-            let namespace = auto_routed_value(
+            let namespace = self.auto_routed_value(
                 data_stream,
                 "namespace",
                 &self.namespace,
@@ -672,51 +679,55 @@ impl DataStreamMode {
         }
         Some(name)
     }
-}
 
-/// Prefer the event's `data_stream.<key>` field, checking its component confinement and identifier
-/// validity. Fall back to normal template rendering when it is missing. When a component relies
-/// on combined-name confinement, [`DataStreamMode::index`] enforces that additional boundary.
-fn auto_routed_value<F>(
-    data_stream: Option<&vector_lib::event::ObjectMap>,
-    key: &str,
-    template: &DataStreamTemplate,
-    field: &'static str,
-    fallback: F,
-) -> Option<String>
-where
-    F: FnOnce() -> Option<String>,
-{
-    match data_stream.and_then(|ds| ds.get(key)) {
-        Some(value) => {
-            let s = value.to_string_lossy().into_owned();
-            template
-                .check_confinement(&s)
-                .map_err(|error| {
-                    emit(TemplateRenderingError {
-                        error,
-                        field: Some(field),
-                        drop_event: true,
-                    });
-                })
-                .ok()?;
-            if !is_valid_data_stream_component(&s, field) {
-                emit(TemplateRenderingError {
-                    error: crate::template::TemplateRenderingError::Confined {
-                        rendered_preview: crate::template::confined_preview(&s),
-                        rendered_len: s.len(),
-                        message: format!(
-                            "auto-routed {field} value is not a valid data-stream identifier"
-                        ),
-                    },
-                    field: Some(field),
-                    drop_event: true,
-                });
-                return None;
+    /// Prefer the event's `data_stream.<key>` field, checking its component confinement and
+    /// identifier validity when confinement is enabled. Fall back to normal template rendering
+    /// when it is missing. When a component relies on combined-name confinement,
+    /// [`DataStreamMode::index`] enforces that additional boundary.
+    fn auto_routed_value<F>(
+        &self,
+        data_stream: Option<&vector_lib::event::ObjectMap>,
+        key: &str,
+        template: &DataStreamTemplate,
+        field: &'static str,
+        fallback: F,
+    ) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        match data_stream.and_then(|ds| ds.get(key)) {
+            Some(value) => {
+                let s = value.to_string_lossy().into_owned();
+                if self.enforce_confinement {
+                    template
+                        .check_confinement(&s)
+                        .map_err(|error| {
+                            emit(TemplateRenderingError {
+                                error,
+                                field: Some(field),
+                                drop_event: true,
+                            });
+                        })
+                        .ok()?;
+                    if !is_valid_data_stream_component(&s, field) {
+                        emit(TemplateRenderingError {
+                            error: crate::template::TemplateRenderingError::Confined {
+                                rendered_preview: crate::template::confined_preview(&s),
+                                rendered_len: s.len(),
+                                message: format!(
+                                    "auto-routed {field} value is not a valid data-stream identifier"
+                                ),
+                            },
+                            field: Some(field),
+                            drop_event: true,
+                        });
+                        return None;
+                    }
+                }
+                Some(s)
             }
-            Some(s)
+            None => fallback(),
         }
-        None => fallback(),
     }
 }
 
@@ -1532,6 +1543,117 @@ mod tests {
             log.insert(event_path!("data_stream", "dataset"), "payments");
             log.insert(event_path!("data_stream", "namespace"), "prod");
             assert_eq!(mode.index(&log).as_deref(), Some("metrics-payments-prod"));
+        }
+    }
+
+    #[test]
+    fn data_stream_auto_routed_validation_enforced_by_default() {
+        let config = DataStreamConfig {
+            dtype: Template::try_from("logs").unwrap(),
+            dataset: Template::try_from("fallback").unwrap(),
+            namespace: Template::try_from("default").unwrap(),
+            ..Default::default()
+        };
+        let mode = config
+            .confine(&ConfinementConfig::default(), "elasticsearch")
+            .unwrap();
+
+        let mut valid_log = LogEvent::from("test");
+        valid_log.insert(event_path!("data_stream", "dataset"), "example");
+        valid_log.insert(event_path!("data_stream", "namespace"), "default");
+        assert_eq!(
+            mode.index(&valid_log).as_deref(),
+            Some("logs-example-default")
+        );
+
+        for (field, value) in [
+            ("dataset", "example-test"),
+            ("namespace", "prod-us"),
+            ("dataset", "_internal"),
+            ("type", "../evil"),
+        ] {
+            let mut log = LogEvent::from("test");
+            log.insert(event_path!("data_stream", field), value);
+            assert_eq!(
+                mode.index(&log),
+                None,
+                "expected strict auto-routed validation to reject {field}={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_stream_auto_routed_validation_bypassed_when_unconfined() {
+        let config = DataStreamConfig {
+            dtype: Template::try_from("logs").unwrap(),
+            dataset: Template::try_from("fallback").unwrap(),
+            namespace: Template::try_from("default").unwrap(),
+            ..Default::default()
+        };
+        let mode = config
+            .confine(&ConfinementConfig::unconfined(), "elasticsearch")
+            .unwrap();
+
+        // Hyphenated auto-routed dataset (issue #27405 repro).
+        let mut log = LogEvent::from("test");
+        log.insert(event_path!("data_stream", "type"), "logs");
+        log.insert(event_path!("data_stream", "dataset"), "example-test");
+        log.insert(event_path!("data_stream", "namespace"), "default");
+        assert_eq!(
+            mode.index(&log).as_deref(),
+            Some("logs-example-test-default")
+        );
+
+        // Hyphenated auto-routed namespace.
+        let mut log = LogEvent::from("test");
+        log.insert(event_path!("data_stream", "namespace"), "prod-us");
+        assert_eq!(mode.index(&log).as_deref(), Some("logs-fallback-prod-us"));
+
+        // Both hyphenated dataset and namespace.
+        let mut log = LogEvent::from("test");
+        log.insert(event_path!("data_stream", "dataset"), "example-test");
+        log.insert(event_path!("data_stream", "namespace"), "prod-us");
+        assert_eq!(
+            mode.index(&log).as_deref(),
+            Some("logs-example-test-prod-us")
+        );
+
+        // Other values rejected by `is_valid_data_stream_component` (e.g. leading `_`) are also
+        // allowed under the full opt-out.
+        let mut log = LogEvent::from("test");
+        log.insert(event_path!("data_stream", "dataset"), "_internal");
+        assert_eq!(mode.index(&log).as_deref(), Some("logs-_internal-default"));
+    }
+
+    #[test]
+    fn data_stream_config_flag_controls_auto_routed_validation() {
+        for (unconfined, expected) in [(false, None), (true, Some("logs-example-test-prod-us"))] {
+            let config: ElasticsearchConfig = serde_yaml::from_str(&format!(
+                r#"
+                endpoints: ["http://127.0.0.1:9200"]
+                mode: data_stream
+                dangerously_allow_unconfined_template_resolution: {unconfined}
+                data_stream:
+                  type: "logs"
+                  dataset: "fallback"
+                  namespace: "default"
+                "#
+            ))
+            .unwrap();
+            let ElasticsearchCommonMode::DataStream(mode) =
+                config.common_mode("elasticsearch").unwrap()
+            else {
+                panic!("expected DataStream mode");
+            };
+            let mut log = LogEvent::from("test");
+            log.insert(event_path!("data_stream", "type"), "logs");
+            log.insert(event_path!("data_stream", "dataset"), "example-test");
+            log.insert(event_path!("data_stream", "namespace"), "prod-us");
+            assert_eq!(
+                mode.index(&log).as_deref(),
+                expected,
+                "unconfined={unconfined}"
+            );
         }
     }
 
