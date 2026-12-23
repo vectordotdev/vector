@@ -1,4 +1,3 @@
-{{ $date := .Date | dateFormat "January 2, 2006" }}
 {{ $noindex := .Params.noindex }}
 <div{{ if not $noindex }} id="page-content" data-pagefind-body{{ end }}>
   <div class="mb-4 md:mb-6">
@@ -15,25 +14,7 @@
   </p>
   {{ end }}
 
-  <div class="blog-byline mt-5 text-base font-normal text-gray-500 dark:text-gray-300">
-    {{ if .Params.authors }}
-    {{ partial "author-with-avatar.html" (dict "authors" .Params.authors "compact" true) }}
-    {{ end }}
-    <div class="flex shrink-0 items-center gap-2 whitespace-nowrap">
-      {{ if .Params.authors }}
-      <span aria-hidden="true" class="hidden md:inline">
-        &middot;
-      </span>
-      {{ end }}
-      <time datetime="{{ .Date | dateFormat "2006-01-02" }}">
-        {{ $date }}
-      </time>
-      <span aria-hidden="true">
-        &middot;
-      </span>
-      <span>{{ .ReadingTime }} min read</span>
-    </div>
-  </div>
+  {{ partial "blog/byline.html" . }}
 
   <div class="mt-12 prose dark:prose-invert tracking-tight{{ if .HasShortcode "changelog-card" }} max-w-none{{ end }}">
     {{ .Content }}
