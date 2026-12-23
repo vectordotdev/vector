@@ -1584,3 +1584,73 @@ mod truncation_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod entity_reference_tests {
+    use super::*;
+
+    #[test]
+    fn test_event_data_named_data_preserves_entity_references() {
+        let config = WindowsEventLogConfig::default();
+        let xml = "<Event><EventData>\
+                   <Data Name=\"ScriptBlockText\">if (a &lt; b) &amp;&amp; c</Data>\
+                   </EventData></Event>";
+
+        let result = extract_event_data(xml, &config);
+
+        assert_eq!(
+            result.structured_data.get("ScriptBlockText").map(String::as_str),
+            Some("if (a < b) && c"),
+            "entity references and the whitespace around them must reach the value"
+        );
+    }
+
+    #[test]
+    fn test_event_data_unnamed_inserts_preserve_entity_references() {
+        let config = WindowsEventLogConfig::default();
+        let xml = "<Event><EventData>\
+                   <Data>value &lt;here&gt; &#60;a&#x41;b&#62;</Data>\
+                   </EventData></Event>";
+
+        let result = extract_event_data(xml, &config);
+
+        assert_eq!(
+            result.string_inserts.as_slice(),
+            ["value <here> <aAb>"],
+            "named and numeric entity references must reach unnamed string inserts"
+        );
+    }
+
+    #[test]
+    fn test_event_data_surrounding_whitespace_is_trimmed_once() {
+        let config = WindowsEventLogConfig::default();
+        let xml = "<Event><EventData>\
+                   <Data Name=\"message\">  padded &amp; value  </Data>\
+                   </EventData></Event>";
+
+        let result = extract_event_data(xml, &config);
+
+        assert_eq!(
+            result.structured_data.get("message").map(String::as_str),
+            Some("padded & value"),
+            "the value is trimmed as a whole, interior spacing is preserved"
+        );
+    }
+
+    #[test]
+    fn test_system_section_fields_preserve_entity_references() {
+        let xml = "<Event xmlns=\"http://schemas.microsoft.com/win/2004/08/events/event\">\
+                   <System>\
+                   <EventID>4624</EventID>\
+                   <Level>0</Level>\
+                   <Computer>host &amp; domain</Computer>\
+                   <Channel>Security &amp; Audit</Channel>\
+                   </System></Event>";
+
+        let fields = parse_system_section(xml);
+
+        assert_eq!(fields.computer, "host & domain");
+        assert_eq!(fields.channel, "Security & Audit");
+        assert_eq!(fields.event_id, 4624);
+    }
+}
