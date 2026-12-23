@@ -190,9 +190,8 @@ impl InternalEvent for SocketPacketsDropped {
         let mode = self.mode.as_str();
         warn!(
             message = "Kernel dropped packets on the socket before they could be read (typically due to receive buffer overflow or checksum errors). Check `receive_buffer_bytes` and host socket buffer settings (`net.core.rmem_max`).",
-            dropped_packets = self.count,
+            count = self.count,
             %mode,
-            internal_log_rate_limit = true,
         );
         counter!(
             CounterName::SocketDroppedPacketsTotal,

@@ -54,6 +54,9 @@ impl RxqOvflTracker {
 }
 
 /// Wraps a [`UdpSocket`] to report Linux `SO_RXQ_OVFL` receive-buffer drops on each read.
+///
+/// Note: Linux attaches `SO_RXQ_OVFL` to the next received datagram, so drops from a burst
+/// followed by silence are not observed until another datagram arrives.
 #[derive(Debug)]
 pub struct UdpSocketReceiver {
     socket: UdpSocket,
@@ -173,28 +176,26 @@ fn sockaddr_storage_to_std(addr: nix::sys::socket::SockaddrStorage) -> Option<So
 mod tests {
     use super::*;
 
+    fn assert_deltas(cases: &[(u32, u32)]) {
+        let mut tracker = RxqOvflTracker::default();
+        for &(snapshot, expected_delta) in cases {
+            assert_eq!(tracker.update(snapshot), expected_delta);
+        }
+    }
+
     #[test]
     fn rxq_ovfl_tracker_computes_incremental_deltas() {
-        let mut tracker = RxqOvflTracker::default();
-        assert_eq!(tracker.update(0), 0);
-        assert_eq!(tracker.update(5), 5);
-        assert_eq!(tracker.update(5), 0);
-        assert_eq!(tracker.update(12), 7);
+        assert_deltas(&[(0, 0), (5, 5), (5, 0), (12, 7)]);
     }
 
     #[test]
     fn rxq_ovfl_tracker_handles_u32_wraparound() {
-        let mut tracker = RxqOvflTracker::default();
-        assert_eq!(tracker.update(u32::MAX - 2), u32::MAX - 2);
-        assert_eq!(tracker.update(3), 6);
+        assert_deltas(&[(u32::MAX - 2, u32::MAX - 2), (3, 6)]);
     }
 
     #[test]
     fn rxq_ovfl_tracker_ignores_out_of_order_snapshots() {
-        let mut tracker = RxqOvflTracker::default();
-        assert_eq!(tracker.update(101), 101);
-        assert_eq!(tracker.update(100), 0);
-        assert_eq!(tracker.update(102), 1);
+        assert_deltas(&[(101, 101), (100, 0), (102, 1)]);
     }
 
     fn read_udp_dropped_packets_total(controller: &vector_lib::metrics::Controller) -> f64 {
