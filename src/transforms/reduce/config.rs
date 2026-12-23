@@ -234,6 +234,12 @@ impl TransformConfig for ReduceConfig {
             errors.push("only one of `ends_when` and `starts_when` can be provided".to_string());
         }
 
+        for path in &self.group_by {
+            if parse_target_path(path).is_err() {
+                errors.push(format!("Could not parse `group_by` path: `{path}`"));
+            }
+        }
+
         for (path, _) in &self.merge_strategies {
             match parse_target_path(path) {
                 Err(_) => errors.push(format!("Could not parse path: `{path}`")),
@@ -280,6 +286,23 @@ impl TransformConfig for ReduceConfig {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn validates_group_by_paths() {
+        let mut config = ReduceConfig {
+            group_by: vec![".request_id".to_string(), "%metadata[0]".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(config.validate_structure(), Ok(()));
+
+        config.group_by.push(".request_id.".to_string());
+        assert_eq!(
+            config.validate_structure(),
+            Err(vec![
+                "Could not parse `group_by` path: `.request_id.`".to_string()
+            ])
+        );
+    }
 
     #[test]
     fn generate_config() {
