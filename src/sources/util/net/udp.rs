@@ -53,6 +53,8 @@ pub struct UdpSocketReceiver {
     socket: UdpSocket,
     #[cfg(target_os = "linux")]
     rxq_ovfl: RxqOvflTracker,
+    #[cfg(target_os = "linux")]
+    cmsg_buf: Vec<u8>,
 }
 
 impl UdpSocketReceiver {
@@ -80,6 +82,8 @@ impl UdpSocketReceiver {
             socket,
             #[cfg(target_os = "linux")]
             rxq_ovfl: RxqOvflTracker::default(),
+            #[cfg(target_os = "linux")]
+            cmsg_buf: nix::cmsg_space!(u32),
         }
     }
 
@@ -105,15 +109,15 @@ impl UdpSocketReceiver {
             };
 
             let fd = self.socket.as_raw_fd();
+            let cmsg_buf = &mut self.cmsg_buf;
             let (byte_size, address, rxq_ovfl) = self
                 .socket
                 .async_io(Interest::READABLE, || {
                     let mut iov = [IoSliceMut::new(buf)];
-                    let mut cmsg_buf = nix::cmsg_space!(u32);
                     let msg = recvmsg::<SockaddrStorage>(
                         fd,
                         &mut iov,
-                        Some(&mut cmsg_buf),
+                        Some(cmsg_buf.as_mut_slice()),
                         MsgFlags::empty(),
                     )
                     .map_err(io::Error::from)?;

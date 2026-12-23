@@ -1,7 +1,7 @@
 use std::{future::ready, net::SocketAddr, num::NonZeroU64, path::PathBuf, time::Duration};
 use vector_lib::internal_event::{emit, register};
 
-use bytes::BytesMut;
+use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
 use listenfd::ListenFd;
@@ -390,12 +390,11 @@ pub fn udp(
         );
 
         let datagram_stream = async_stream::stream! {
-            let mut buf = BytesMut::with_capacity(MAX_UDP_DATAGRAM_BYTES);
+            let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
             loop {
-                buf.resize(MAX_UDP_DATAGRAM_BYTES, 0);
                 match receiver.recv_from(&mut buf).await {
                     Ok((byte_size, received_from)) => {
-                        let payload = buf.split_to(byte_size).freeze();
+                        let payload = Bytes::copy_from_slice(&buf[..byte_size]);
                         yield Ok((payload, received_from));
                     }
                     Err(error) => yield Err(error),
