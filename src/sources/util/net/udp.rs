@@ -257,6 +257,13 @@ mod tests {
             }
         }
 
+        // The kernel snapshots SO_RXQ_OVFL when a packet is enqueued, so send one more datagram
+        // after draining the pre-overflow queue to receive the updated drop count.
+        sender.send_to(&payload, addr).await.unwrap();
+        let (n, peer) = receiver.recv_from(&mut buf).await.unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(peer, sender.local_addr().unwrap());
+
         let after = read_udp_dropped_packets_total(controller);
         assert!(
             after > before,
