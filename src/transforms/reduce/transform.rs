@@ -1,13 +1,27 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
+    hash::{BuildHasher, Hash, Hasher, RandomState},
+    iter,
+    num::NonZeroUsize,
     pin::Pin,
     time::{Duration, Instant},
 };
 use vector_lib::internal_event::emit;
 
-use futures::Stream;
+use futures::{Stream, StreamExt, future, stream};
 use indexmap::IndexMap;
-use vector_lib::stream::expiration_map::{Emitter, map_with_expiration};
+use tokio::{sync::mpsc, task::JoinSet};
+use tokio_stream::wrappers::ReceiverStream;
+use vector_lib::{
+    config::{LogNamespace, log_schema},
+    cpu_time::SpawnTimedExt,
+    partition::{PartitionDecision, Partitioner},
+    sink::PreparationError,
+    stream::{
+        BatcherSettings, PartitionedBatcher,
+        expiration_map::{Emitter, map_with_expiration},
+    },
+};
 use vector_vrl_metrics::MetricsStorage;
 use vrl::{
     path::{OwnedSegment, OwnedTargetPath, parse_target_path},
@@ -141,23 +155,23 @@ pub struct Reduce {
     max_events: Option<usize>,
 }
 
-fn validate_merge_strategies(strategies: &IndexMap<KeyString, MergeStrategy>) -> crate::Result<()> {
-    for (path, _) in strategies {
-        let contains_index = parse_target_path(path)
-            .map_err(|_| format!("Could not parse path: `{path}`"))?
-            .path
-            .segments
-            .iter()
-            .any(OwnedSegment::is_index);
-        if contains_index {
-            return Err(format!(
-                "Merge strategies with indexes are currently not supported. Path: `{path}`"
-            )
-            .into());
-        }
-    }
-
-    Ok(())
+fn parse_merge_strategies(
+    strategies: &IndexMap<KeyString, MergeStrategy>,
+) -> crate::Result<IndexMap<OwnedTargetPath, MergeStrategy>> {
+    strategies
+        .iter()
+        .map(|(path, strategy)| {
+            let parsed =
+                parse_target_path(path).map_err(|_| format!("Could not parse path: `{path}`"))?;
+            if parsed.path.segments.iter().any(OwnedSegment::is_index) {
+                return Err(format!(
+                    "Merge strategies with indexes are currently not supported. Path: `{path}`"
+                )
+                .into());
+            }
+            Ok((parsed, strategy.clone()))
+        })
+        .collect()
 }
 
 impl Reduce {
@@ -191,32 +205,31 @@ impl Reduce {
             .collect();
         let max_events = config.max_events.map(std::convert::Into::into);
 
-        validate_merge_strategies(&config.merge_strategies)?;
-
         Ok(Reduce {
             expire_after: config.expire_after_ms,
             flush_period: config.flush_period_ms,
             end_every_period: config.end_every_period_ms,
             group_by,
-            merge_strategies: config
-                .merge_strategies
-                .iter()
-                .filter_map(|(path, strategy)| {
-                    // TODO Invalid paths are ignored to preserve backwards compatibility.
-                    //      Merge strategy paths should ideally be [`lookup_v2::ConfigTargetPath`]
-                    //      which means an invalid path would result in an configuration error.
-                    let parsed_path = parse_target_path(path).ok();
-                    if parsed_path.is_none() {
-                        warn!(message = "Ignoring strategy with invalid path.", %path);
-                    }
-                    parsed_path.map(|path| (path, strategy.clone()))
-                })
-                .collect(),
+            merge_strategies: parse_merge_strategies(&config.merge_strategies)?,
             merge_states: HashMap::new(),
             ends_when,
             starts_when,
             max_events,
         })
+    }
+
+    /// Whether at least one `group_by` path parsed. Without one, every event is in the same group.
+    pub(crate) const fn has_group_by(&self) -> bool {
+        !self.group_by.is_empty()
+    }
+
+    // TODO: Once #18219 is done, remove this: it only mirrors how a VRL condition rebuilds a
+    // legacy scalar log as `{message: root}`, so the router picks the same shard as one task would.
+    fn rebuilds_scalars(&self) -> bool {
+        [&self.starts_when, &self.ends_when]
+            .into_iter()
+            .flatten()
+            .any(|condition| matches!(condition, Condition::Vrl(_)))
     }
 
     fn flush_into(&mut self, emitter: &mut Emitter<Event>) {
@@ -292,16 +305,14 @@ impl Reduce {
 
             self.push_or_new_reduce_state(&event, discriminant);
         } else if ends_here {
-            emitter.emit(
-                if let Some(mut state) = self.merge_states.remove(&discriminant) {
-                    state.add_event(&event, &self.merge_strategies);
-                    state.flush().into()
-                } else {
-                    let mut state = ReduceState::new();
-                    state.add_event(&event, &self.merge_strategies);
-                    state.flush().into()
-                },
-            );
+            emitter.emit({
+                let mut state = self
+                    .merge_states
+                    .remove(&discriminant)
+                    .unwrap_or_else(ReduceState::new);
+                state.add_event(&event, &self.merge_strategies);
+                state.flush().into()
+            });
         } else {
             self.push_or_new_reduce_state(&event, discriminant);
         }
@@ -347,6 +358,206 @@ where
             me.flush_all_into(emitter);
         },
     ))
+}
+
+/// The most shards a [`ShardedReduce`] should run.
+///
+/// From the reduce concurrency benchmarks, the worst case for a cap: with very few keys per CPU,
+/// the best shard count is 8 x CPUs, and throughput still rose at 64 shards on 8 CPUs, the most
+/// run. 128 allows 8 x CPUs up to 16 CPUs, past the 12 measured. Beyond it, extra shards only
+/// add tasks, queues and CPU.
+pub const MAX_SHARDS: usize = 128;
+
+// How many batches can wait in one shard's queue before the router has to wait.
+const SHARD_QUEUE_BATCHES: usize = 4;
+
+/// Maximum number of events in a batch sent from the router to a shard, or from a shard to the
+/// output. It bounds each shard queue to `SHARD_QUEUE_BATCHES * BATCH_EVENTS` events.
+const BATCH_EVENTS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+
+/// The longest the router keeps an event in a partial batch before sending it to its shard.
+///
+/// A shard's batch leaves as soon as it holds `BATCH_EVENTS` events; this only bounds the wait
+/// at low throughput, or for the shards that get few events, such as next to a hot key.
+const MAX_BATCH_DELAY: Duration = Duration::from_millis(5);
+
+/// Below this `expire_after_ms` or `end_every_period_ms`, the router sends the ready events right
+/// away instead of batching them: waiting up to `MAX_BATCH_DELAY` in a partial batch could split a
+/// group whose events arrive just within the window. For example, with a 5 ms `MAX_BATCH_DELAY`
+/// and `expire_after_ms: 5`, a group's first event can reach its shard at once in a full batch,
+/// and its next event, 4 ms later, wait 5 ms in a partial batch: the shard sees them 9 ms apart
+/// and expires the group in between.
+///
+/// It is 20 × `MAX_BATCH_DELAY`, so that in any batched window the wait in a partial batch is at
+/// most 5% of the window.
+const MIN_BATCHED_WINDOW: Duration = MAX_BATCH_DELAY.saturating_mul(20);
+
+#[derive(Debug)]
+pub struct ShardedReduce {
+    reduce: Reduce,
+    shards: NonZeroUsize,
+}
+
+impl ShardedReduce {
+    pub const fn new(reduce: Reduce, shards: NonZeroUsize) -> Self {
+        Self { reduce, shards }
+    }
+}
+
+impl TaskTransform<Event> for ShardedReduce {
+    fn transform(
+        self: Box<Self>,
+        input_rx: Pin<Box<dyn Stream<Item = Event> + Send>>,
+    ) -> Pin<Box<dyn Stream<Item = Event> + Send>>
+    where
+        Self: 'static,
+    {
+        let mut tasks = JoinSet::new();
+
+        // All shards send into one shared output channel, with room for one batch per shard to
+        // absorb bursts.
+        let (output_tx, output_rx) = mpsc::channel(self.shards.get());
+
+        let shards_senders = iter::repeat_with(|| {
+            let (shard_tx, shard_rx) = mpsc::channel::<Vec<Event>>(SHARD_QUEUE_BATCHES);
+            tasks.spawn_timed(run_shard(
+                Box::new(self.reduce.clone()),
+                shard_rx,
+                output_tx.clone(),
+            ));
+            shard_tx
+        })
+        .take(self.shards.get())
+        .collect();
+
+        drop(output_tx);
+
+        let partitioner = ShardPartitioner {
+            hasher: RandomState::new(),
+            rebuilds_scalars: self.reduce.rebuilds_scalars(),
+            group_by: self.reduce.group_by,
+            shards: self.shards.get(),
+        };
+        if [Some(self.reduce.expire_after), self.reduce.end_every_period]
+            .into_iter()
+            .flatten()
+            .any(|window| window < MIN_BATCHED_WINDOW)
+        {
+            tasks.spawn_timed(route_unbatched(partitioner, shards_senders, input_rx));
+        } else {
+            tasks.spawn_timed(route_batched(partitioner, shards_senders, input_rx));
+        }
+
+        stream::select(
+            ReceiverStream::new(output_rx),
+            stream::once(tasks.join_all()).filter_map(|_| future::ready(None)),
+        )
+        .flat_map(stream::iter)
+        .boxed()
+    }
+}
+
+async fn run_shard(
+    reduce: Box<Reduce>,
+    rx: mpsc::Receiver<Vec<Event>>,
+    sender: mpsc::Sender<Vec<Event>>,
+) {
+    let events = ReceiverStream::new(rx).flat_map(stream::iter).boxed();
+
+    let mut reduced = reduce.transform(events).ready_chunks(BATCH_EVENTS.get());
+
+    while let Some(batch) = reduced.next().await {
+        // Fails only if the topology dropped the output stream. A normal shutdown ends the input instead.
+        if sender.send(batch).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn route_batched(
+    partitioner: ShardPartitioner,
+    shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
+    input: Pin<Box<dyn Stream<Item = Event> + Send>>,
+) {
+    let settings = BatcherSettings::new(MAX_BATCH_DELAY, BATCH_EVENTS, BATCH_EVENTS);
+    let mut batches =
+        PartitionedBatcher::new(input, partitioner, settings.timeout, move |_: &usize| {
+            settings.as_item_size_config(|_: &Event| 1)
+        });
+
+    while let Some(Ok((shard, batch))) = batches.next().await {
+        // Fails if the shard is gone: it panicked, or the output stream was dropped. Returning
+        // only stops routing: on a panic, `join_all` resumes it in the transform, which drops the
+        // `JoinSet` and aborts the other tasks.
+        if shard_senders[shard].send(batch).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn route_unbatched(
+    partitioner: ShardPartitioner,
+    shard_senders: Vec<mpsc::Sender<Vec<Event>>>,
+    input: Pin<Box<dyn Stream<Item = Event> + Send>>,
+) {
+    let mut chunks = input.ready_chunks(BATCH_EVENTS.get());
+    while let Some(events) = chunks.next().await {
+        let mut batches = vec![Vec::new(); shard_senders.len()];
+        for event in events {
+            let Ok(PartitionDecision::Route(shard)) = partitioner.partition(&event) else {
+                unreachable!("the shard partitioner routes every event");
+            };
+            batches[shard].push(event);
+        }
+        for (sender, batch) in shard_senders.iter().zip(batches) {
+            // Fails if the shard is gone, as in `route_batched`.
+            if !batch.is_empty() && sender.send(batch).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+struct ShardPartitioner {
+    hasher: RandomState,
+    rebuilds_scalars: bool,
+    group_by: Vec<OwnedTargetPath>,
+    shards: usize,
+}
+
+impl Partitioner for ShardPartitioner {
+    type Item = Event;
+    type Key = usize;
+    type Error = std::convert::Infallible;
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "deterministic: the same hash always maps to the same shard, and the low bits stay uniform"
+    )]
+    fn partition(
+        &self,
+        event: &Event,
+    ) -> Result<PartitionDecision<usize>, PreparationError<Self::Error>> {
+        let log = event.as_log();
+        let rebuilt = (self.rebuilds_scalars
+            && !log.value().is_object()
+            && log.namespace() == LogNamespace::Legacy)
+            .then(|| {
+                let mut rebuilt = LogEvent::new_with_metadata(log.metadata().clone());
+                rebuilt.maybe_insert(log_schema().message_key_target_path(), log.value().clone());
+                rebuilt
+            });
+        let log = rebuilt.as_ref().unwrap_or(log);
+        let mut state = self.hasher.build_hasher();
+        self.group_by
+            .iter()
+            .map(|field| log.get(field))
+            .for_each(|value| value.hash(&mut state));
+
+        Ok(PartitionDecision::Route(
+            (state.finish() as usize) % self.shards,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -835,6 +1046,198 @@ mod test {
 
             drop(tx);
             topology.stop().await;
+            assert_eq!(out.recv().await, None);
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sharded_keeps_arrival_order_within_group() {
+        let reduce_config = serde_yaml::from_str::<ReduceConfig>(indoc! {"
+            group_by:
+              - request_id
+            concurrency: 4
+            merge_strategies:
+              foo: array
+            ends_when:
+              type: vrl
+              source: exists(.test_end)
+        "})
+        .unwrap();
+
+        Box::pin(assert_transform_compliance(async move {
+            let (tx, rx) = mpsc::channel(1);
+            let (topology, mut out) = create_topology(ReceiverStream::new(rx), reduce_config).await;
+
+            // 8 groups of 3 events, interleaved: the chance that they all land on the same shard
+            // is 4^-7, so the test almost always spans several shards.
+            let groups: i64 = 8;
+            for round in 0..3 {
+                for group in 0..groups {
+                    let foo = round * groups + group;
+                    let mut event = LogEvent::from(format!("test message {foo}"));
+                    event.insert(event_path!("foo"), foo);
+                    event.insert(event_path!("request_id"), group.to_string());
+                    if round == 2 {
+                        event.insert(event_path!("test_end"), "yep");
+                    }
+                    tx.send(event.into()).await.unwrap();
+                }
+            }
+
+            // Groups may reach different shards, so they can come out in any order.
+            let mut outputs = Vec::new();
+            for _ in 0..groups {
+                outputs.push(out.recv().await.unwrap().into_log());
+            }
+            outputs.sort_by_key(|output| output["request_id"].to_string());
+
+            for (group, output) in (0..groups).zip(&outputs) {
+                assert_eq!(output["message"], format!("test message {group}").into());
+                assert_eq!(
+                    output["foo"],
+                    json!([group, groups + group, 2 * groups + group]).into()
+                );
+            }
+
+            drop(tx);
+            topology.stop().await;
+            assert_eq!(out.recv().await, None);
+        }))
+        .await;
+    }
+
+    /// With a timing window under `MIN_BATCHED_WINDOW`, the router sends a partial batch to its
+    /// shard while the input is still open, instead of waiting for `MAX_BATCH_DELAY`.
+    #[tokio::test(start_paused = true)]
+    async fn sharded_short_window_sends_partial_batches() {
+        for window in ["expire_after_ms: 50", "end_every_period_ms: 50"] {
+            let config = serde_yaml::from_str::<ReduceConfig>(&format!(
+                "group_by: [id]\nconcurrency: 2\nmax_events: 1\n{window}"
+            ))
+            .unwrap();
+            let reduce = Reduce::new(
+                &config,
+                &TableRegistry::default(),
+                &MetricsStorage::default(),
+            )
+            .unwrap();
+            let (tx, rx) = mpsc::channel(1);
+            let mut out = Box::new(ShardedReduce::new(reduce, config.concurrency))
+                .transform(ReceiverStream::new(rx).boxed());
+
+            let mut event = LogEvent::default();
+            event.insert(event_path!("id"), 1);
+            tx.send(event.into()).await.unwrap();
+
+            // `max_events: 1` makes the shard emit the event as soon as it gets it. The paused
+            // clock reaches this timeout before `MAX_BATCH_DELAY`, so a batching router misses it.
+            let output = tokio::time::timeout(MAX_BATCH_DELAY / 2, out.next()).await;
+            assert!(
+                output.is_ok(),
+                "{window}: the partial batch waited for its batch delay"
+            );
+        }
+    }
+
+    /// With a VRL `ends_when`, a legacy scalar log and an object log with the same message go to
+    /// the same shard, as the condition rebuilds the scalar as `{message: root}` there.
+    #[test]
+    fn vrl_condition_routes_scalar_with_its_message() {
+        let cases = [
+            (
+                "[message, \"%tenant\"]",
+                btreemap! { "message" => "x", "done" => true },
+            ),
+            ("[\".\"]", btreemap! { "message" => "x" }),
+        ];
+        for (group_by, object) in cases {
+            let config = serde_yaml::from_str::<ReduceConfig>(&format!(
+                "group_by: {group_by}\nends_when:\n  type: vrl\n  source: exists(.done)"
+            ))
+            .unwrap();
+            let reduce = Reduce::new(
+                &config,
+                &TableRegistry::default(),
+                &MetricsStorage::default(),
+            )
+            .unwrap();
+            let mut scalar = LogEvent::from(Value::from("x"));
+            let mut object = LogEvent::from(Value::from(object));
+            for log in [&mut scalar, &mut object] {
+                log.insert(vrl::metadata_path!("tenant"), "a");
+            }
+            let (scalar, object) = (Event::from(scalar), Event::from(object));
+
+            // Several hashers, so that a wrong key can't land on the same shard by chance.
+            for _ in 0..8 {
+                let partitioner = ShardPartitioner {
+                    hasher: RandomState::new(),
+                    rebuilds_scalars: reduce.rebuilds_scalars(),
+                    group_by: reduce.group_by.clone(),
+                    shards: 128,
+                };
+                assert_eq!(
+                    partitioner.partition(&scalar).ok(),
+                    partitioner.partition(&object).ok(),
+                    "group_by: {group_by}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sharded_flushes_every_group_on_shutdown() {
+        let reduce_config = serde_yaml::from_str::<ReduceConfig>(indoc! {"
+            group_by:
+              - request_id
+            concurrency: 4
+            expire_after_ms: 600000
+            merge_strategies:
+              foo: array
+        "})
+        .unwrap();
+
+        Box::pin(assert_transform_compliance(async move {
+            let (tx, rx) = mpsc::channel(1);
+            let (topology, mut out) = create_topology(ReceiverStream::new(rx), reduce_config).await;
+
+            // No `ends_when` and a long expiration: only the shutdown flush can emit these groups.
+            let groups: i64 = 16;
+            for round in 0..3 {
+                for group in 0..groups {
+                    let mut event = LogEvent::from("test message");
+                    event.insert(event_path!("foo"), round * groups + group);
+                    event.insert(event_path!("request_id"), group.to_string());
+                    tx.send(event.into()).await.unwrap();
+                }
+            }
+
+            // The test source keeps the reduce's input open until the topology stops, so stop it
+            // while reading: the groups only come out of the shutdown flush.
+            drop(tx);
+            let stopping = tokio::spawn(topology.stop());
+
+            let mut outputs = Vec::new();
+            for _ in 0..groups {
+                outputs.push(out.recv().await.unwrap().into_log());
+            }
+            outputs.sort_by_key(|output| {
+                output["request_id"]
+                    .to_string_lossy()
+                    .parse::<i64>()
+                    .unwrap()
+            });
+
+            for (group, output) in (0..groups).zip(&outputs) {
+                assert_eq!(output["request_id"], group.to_string().into());
+                assert_eq!(
+                    output["foo"],
+                    json!([group, groups + group, 2 * groups + group]).into()
+                );
+            }
+
+            stopping.await.unwrap();
             assert_eq!(out.recv().await, None);
         }))
         .await;
