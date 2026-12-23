@@ -127,7 +127,10 @@ fn check_db_type(db: &str) -> &'static str {
 /// Mirrors Datadog Agent `normalize.NormalizeTagValue`
 /// (`pkg/trace/traceutil/normalize/normalize.go`).
 ///
-/// Fast-paths already-normalized ASCII tag values without allocating.
+/// Fast-paths already-normalized ASCII tag values without allocating. Note that
+/// `char::is_alphabetic` and `char::is_numeric` are slightly broader than Go's
+/// `unicode.IsLetter`/`unicode.IsDigit` (`Nd` only), which is harmless for ASCII
+/// `db.system` values but worth revisiting if reused for arbitrary tags.
 fn normalize_tag_value(value: &str) -> Cow<'_, str> {
     if is_normalized_ascii_tag_value(value) {
         return Cow::Borrowed(value);
@@ -384,18 +387,14 @@ mod tests {
             kind_type(SpanKind::Client, "db.system.name", Some("postgresql")),
             "sql"
         );
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system.name", Some("redis")),
-            "redis"
-        );
-        assert_eq!(
-            kind_type(
-                SpanKind::Client,
-                "db.system.name",
-                Some("microsoft.sql_server")
-            ),
-            "sql"
-        );
+        // Non-fallback order: a raw non-empty `db.system` that normalizes to `""`
+        // does not fall back to `db.system.name` (matching Agent `lookupString`).
+        let mut span = span("query");
+        span.kind = SpanKind::Client;
+        span.attributes.insert("db.system", "   ".into());
+        span.attributes
+            .insert("db.system.name", "postgresql".into());
+        assert_eq!(derive_span_type(&span, &Resource::default()), "http");
     }
 
     #[test]
