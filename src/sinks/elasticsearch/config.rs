@@ -906,7 +906,9 @@ impl ElasticsearchConfig {
             // With a single endpoint there is nothing to fail over to, so waiting longer than the
             // regular retries do would only delay recovery.
             if self.endpoint.is_some() || self.endpoints.len() == 1 {
-                health_config.retry_max_duration_secs = request_limits.retry_max_duration;
+                health_config.retry_max_duration_secs = health_config
+                    .retry_max_duration_secs
+                    .min(request_limits.retry_max_duration);
             }
             health_config
         });
@@ -1005,6 +1007,13 @@ mod tests {
         assert_eq!(
             max_backoff(r#"{endpoints: ["http://a:9200"], request: {retry_max_duration_secs: 5}}"#),
             Duration::from_secs(5)
+        );
+        // The cap only ever shortens the default.
+        assert_eq!(
+            max_backoff(
+                r#"{endpoints: ["http://a:9200"], request: {retry_max_duration_secs: 7200}}"#
+            ),
+            Duration::from_hours(1)
         );
         // Explicit settings win, and several endpoints keep the long default.
         assert_eq!(
