@@ -237,7 +237,7 @@ mod tests {
 
         let payload = [b'x'; 1024];
         for _ in 0..2000 {
-            let _ = sender.send_to(&payload, addr).await;
+            _ = sender.send_to(&payload, addr).await;
         }
 
         let mut buf = [0u8; 2048];
