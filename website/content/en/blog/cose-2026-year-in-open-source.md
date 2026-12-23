@@ -1,7 +1,7 @@
 ---
 title: 2026 Retro
 short: COSE 2026 retrospective
-description: COSE looks back at the contributors and community requests that shaped Vector and VRL in 2026.
+description: COSE looks back at 2026, a year of growth for Vector, VRL, and the community behind them.
 authors: ["pront"]
 date: "2026-12-23"
 badges:
