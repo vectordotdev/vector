@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 use vector_lib::internal_event::{emit, register};
 
@@ -29,9 +29,9 @@ use crate::config::ValidatedSink;
 use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::{
-    StreamExt, TryStreamExt,
-    channel::mpsc::{UnboundedSender, unbounded},
-    future, pin_mut,
+    SinkExt, StreamExt,
+    channel::mpsc::{Sender, channel},
+    pin_mut,
     stream::BoxStream,
 };
 use http::StatusCode;
@@ -54,6 +54,8 @@ use vector_lib::{
     sink::{SinkError, StreamSink},
     tls::{MaybeTlsIncomingStream, MaybeTlsListener, MaybeTlsSettings},
 };
+
+const BATCH_SIZE: usize = 50;
 
 pub(super) struct WebSocketListenerSink {
     tls: MaybeTlsSettings,
@@ -140,10 +142,10 @@ impl WebSocketListenerSink {
         auth: Option<HttpServerAuthMatcher>,
         message_buffering: Option<MessageBufferingConfig>,
         subprotocol: SubProtocolConfig,
-        peers: Arc<Mutex<HashMap<SocketAddr, UnboundedSender<Message>>>>,
+        peers: Arc<Mutex<HashMap<SocketAddr, Sender<()>>>>,
         extra_tags_config: HashMap<String, ExtraMetricTagsConfig>,
         client_checkpoints: Arc<Mutex<HashMap<String, Uuid>>>,
-        buffer: Arc<Mutex<VecDeque<(Uuid, Message)>>>,
+        buffer: Arc<RwLock<VecDeque<(Uuid, Message)>>>,
         mut listener: MaybeTlsListener,
     ) {
         let open_gauge = OpenGauge::new();
@@ -173,9 +175,9 @@ impl WebSocketListenerSink {
         auth: Option<HttpServerAuthMatcher>,
         message_buffering: Option<MessageBufferingConfig>,
         subprotocol: SubProtocolConfig,
-        peers: Arc<Mutex<HashMap<SocketAddr, UnboundedSender<Message>>>>,
+        peers: Arc<Mutex<HashMap<SocketAddr, Sender<()>>>>,
         client_checkpoints: Arc<Mutex<HashMap<String, Uuid>>>,
-        buffer: Arc<Mutex<VecDeque<(Uuid, Message)>>>,
+        buffer: Arc<RwLock<VecDeque<(Uuid, Message)>>>,
         stream: MaybeTlsIncomingStream<TcpStream>,
         extra_tags_config: HashMap<String, ExtraMetricTagsConfig>,
         open_gauge: OpenGauge,
@@ -292,23 +294,54 @@ impl WebSocketListenerSink {
         let _open_token = open_gauge.open(|count| emit(ConnectionOpen { count }));
 
         // Insert the write part of this peer to the peer map.
-        let (tx, rx) = unbounded();
+        // This is really just a channel for notifications, so no need for a big channel
+        let (tx, mut rx) = channel(10);
+
+        let (mut outgoing, mut incoming) = ws_stream.split();
 
         {
-            let mut peers = peers.lock().expect("mutex poisoned");
-            buffer_replay.replay_messages(
-                &buffer.lock().expect("mutex poisoned"),
-                |(_, message)| {
-                    if let Err(error) = tx.unbounded_send(message.clone()) {
+            loop {
+                let batch = buffer_replay
+                    .take_replay_batch(&buffer.read().expect("mutex poisoned"), BATCH_SIZE);
+                let batch_size = batch.len();
+
+                let mut last_forwarded = None;
+
+                // Replay a single batch first, if needed
+                for (id, message) in batch {
+                    let message_size = message.len();
+                    if let Err(error) = outgoing.send(message).await {
                         emit(WebSocketListenerSendError {
                             error: Box::new(error),
                         });
+                        let peers = peers.lock().expect("mutex poisoned");
+                        debug!("{} disconnected.", &addr);
+                        emit(WebSocketListenerConnectionShutdown {
+                            client_count: peers.len(),
+                            extra_tags: extra_tags.clone(),
+                        });
+                        return Ok(());
                     }
-                },
-            );
+                    emit(WebSocketListenerMessageSent {
+                        message_size,
+                        extra_tags: extra_tags.clone(),
+                    });
+                    last_forwarded = Some(id);
+                }
+
+                if batch_size < BATCH_SIZE {
+                    buffer_replay.forward_replay_to(last_forwarded);
+                    break;
+                }
+            }
 
             debug!("WebSocket connection established: {addr}");
-
+            let mut peers = peers.lock().expect("mutex poisoned");
+            // Now that initial replay is done, we can enable buffer replay from the latest point
+            // Since that is our main method of passing messages to clients
+            let buffer = buffer.read().expect("mutex poisoned");
+            let latest_id = buffer.back().map(|(id, _)| id).copied();
+            buffer_replay.forward_replay_to(latest_id);
             peers.insert(addr, tx);
             emit(WebSocketListenerConnectionEstablished {
                 client_count: peers.len(),
@@ -316,46 +349,70 @@ impl WebSocketListenerSink {
             });
         }
 
-        let (outgoing, incoming) = ws_stream.split();
+        'outer: loop {
+            tokio::select! {
+                new_message = rx.recv() => {
+                    match new_message {
+                        Ok(()) => {
+                            loop {
+                                let batch = buffer_replay
+                                    .take_replay_batch(&buffer.read().expect("mutex poisoned"), BATCH_SIZE);
+                                let batch_size = batch.len();
 
-        let incoming_data_handler = incoming.try_for_each(|msg| {
-            let ip = addr.ip();
-            debug!(
-                "Received a message from {ip}: {}",
-                msg.to_text().unwrap_or(&format!("Couldn't convert: {msg}"))
-            );
-            if let (Some(client_key), Some(checkpoint)) = (
-                &client_checkpoint_key,
-                message_buffering.handle_ack_request(msg),
-            ) {
-                debug!("Inserting checkpoint for {client_key}({ip}): {checkpoint}");
-                client_checkpoints
-                    .lock()
-                    .expect("mutex poisoned")
-                    .insert(client_key.clone(), checkpoint);
+                                let mut last_forwarded = None;
+
+                                // Replay a single batch first, if needed
+                                for (id, message) in batch {
+                                    let message_size = message.len();
+                                    if let Err(error) = outgoing.send(message).await {
+                                        emit(WebSocketListenerSendError {
+                                            error: Box::new(error),
+                                        });
+                                        break 'outer;
+                                    }
+                                    emit(WebSocketListenerMessageSent {
+                                        message_size,
+                                        extra_tags: extra_tags.clone(),
+                                    });
+                                    last_forwarded = Some(id);
+                                }
+
+                                if batch_size < BATCH_SIZE {
+                                    buffer_replay.forward_replay_to(last_forwarded);
+                                    break;
+                                }
+                            }
+                        },
+                        Err(_) => break
+                    }
+                }
+
+                res = incoming.next() => {
+                    let Some(Ok(msg)) = res else {
+                        break;
+                    };
+
+                    if msg.is_close() {
+                        break;
+                    }
+
+                    let ip = addr.ip();
+                    debug!(
+                        "Received a message from {ip}: {}",
+                        msg.to_text().unwrap_or(&format!("Couldn't convert: {msg}"))
+                    );
+                    if let (Some(client_key), Some(checkpoint)) = (
+                        &client_checkpoint_key,
+                        message_buffering.handle_ack_request(msg),
+                    ) {
+                        debug!("Inserting checkpoint for {client_key}({ip}): {checkpoint}");
+                        client_checkpoints
+                            .lock()
+                            .expect("mutex poisoned")
+                            .insert(client_key.clone(), checkpoint);
+                    }
+                }
             }
-
-            future::ok(())
-        });
-        let forward_data_to_client = rx
-            .map(|message| {
-                emit(WebSocketListenerMessageSent {
-                    message_size: message.len(),
-                    extra_tags: extra_tags.clone(),
-                });
-                Ok(message)
-            })
-            .forward(outgoing);
-
-        pin_mut!(forward_data_to_client, incoming_data_handler);
-        if let Err(error) = future::select(forward_data_to_client, incoming_data_handler)
-            .await
-            .factor_first()
-            .0
-        {
-            emit(WebSocketListenerSendError {
-                error: Box::new(error),
-            });
         }
 
         {
@@ -385,7 +442,7 @@ impl StreamSink<Event, SinkError> for WebSocketListenerSink {
         let listener = self.tls.bind(&self.address).await.map_err(SinkError::new)?;
 
         let peers = Arc::new(Mutex::new(HashMap::default()));
-        let message_buffer = Arc::new(Mutex::new(VecDeque::with_capacity(
+        let message_buffer = Arc::new(RwLock::new(VecDeque::with_capacity(
             self.message_buffering.buffer_capacity(),
         )));
         let client_checkpoints = Arc::new(Mutex::new(HashMap::default()));
@@ -430,22 +487,26 @@ impl StreamSink<Event, SinkError> for WebSocketListenerSink {
                     };
                     let message_len = message.len();
 
-                    if self.message_buffering.should_buffer() {
-                        let mut buffer = message_buffer.lock().expect("mutex poisoned");
+                    {
+                        let mut buffer = message_buffer.write().expect("mutex poisoned");
                         if buffer.len() + 1 >= buffer.capacity() {
                             buffer.pop_front();
                         }
-                        buffer.push_back((message_id, message.clone()));
+                        buffer.push_back((message_id, message));
                     }
 
-                    let peers = peers.lock().expect("mutex poisoned");
-                    let broadcast_recipients = peers.values();
+                    let mut peers = peers.lock().expect("mutex poisoned");
+                    let broadcast_recipients = peers.values_mut();
                     for recp in broadcast_recipients {
-                        if let Err(error) = recp.unbounded_send(message.clone()) {
+                        // Just notify that new value has arrived
+                        // The actual value is read from the message buffer
+                        if let Err(error) = recp.try_send(()) {
+                            // TODO: Error or warn about possible delays/missing data?
                             emit(WebSocketListenerSendError {
                                 error: Box::new(error),
                             });
                         } else {
+                            // TODO: Update this when actually sending the data over
                             events_sent.emit(CountByteSize(1, event_byte_size));
                             bytes_sent.emit(ByteSize(message_len));
                         }
@@ -466,7 +527,10 @@ impl StreamSink<Event, SinkError> for WebSocketListenerSink {
 mod tests {
     use std::{future::ready, num::NonZeroUsize};
 
-    use futures::{SinkExt, Stream, StreamExt, channel::mpsc::UnboundedReceiver};
+    use futures::{
+        SinkExt, Stream, StreamExt,
+        channel::mpsc::{UnboundedReceiver, UnboundedSender},
+    };
     use futures_util::stream;
     use tokio::{task::JoinHandle, time};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
