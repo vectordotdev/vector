@@ -184,6 +184,10 @@ fn parse_log_line(line: &[u8]) -> Option<ParsedLog<'_>> {
 #[cfg(test)]
 pub(super) mod tests {
     use bytes::Bytes;
+    use vector_lib::{
+        event::{Metric, MetricValue},
+        metrics::Controller,
+    };
     use vrl::value;
 
     use super::{super::test_util, *};
@@ -280,23 +284,108 @@ pub(super) mod tests {
         ]
     }
 
+    /// Lines that do not match the CRI log format.
+    fn invalid_cases() -> Vec<Bytes> {
+        vec![
+            // No delimiters.
+            Bytes::from("hello"),
+            // Unknown stream.
+            Bytes::from("2016-10-06T00:17:09.669794202Z unknown F message"),
+            // Unknown multiline tag.
+            Bytes::from("2016-10-06T00:17:09.669794202Z stdout X message"),
+        ]
+    }
+
+    /// Clears the metrics of the current test thread.
+    fn reset_metrics() {
+        Controller::get()
+            .expect("metrics controller initialized")
+            .reset();
+    }
+
+    /// Returns the counters with the given name that were incremented since the last reset.
+    fn counters(name: &str) -> Vec<Metric> {
+        Controller::get()
+            .expect("metrics controller initialized")
+            .capture_metrics()
+            .into_iter()
+            .filter(|metric| metric.name() == name)
+            .collect()
+    }
+
+    /// Asserts that one counter with the given name and tag exists, and that its value is one.
+    fn assert_counted_once(name: &str, tag_key: &str, tag_value: &str) {
+        let found = counters(name);
+        assert_eq!(found.len(), 1, "Expected one {name}: {found:?}");
+        assert_eq!(
+            found[0].tags().and_then(|tags| tags.get(tag_key)),
+            Some(tag_value)
+        );
+        assert_eq!(found[0].value(), &MetricValue::Counter { value: 1.0 });
+    }
+
+    /// Asserts that no counter with the given name was incremented.
+    fn assert_not_counted(name: &str) {
+        let found = counters(name);
+        assert!(found.is_empty(), "Expected no {name}: {found:?}");
+    }
+
+    /// Asserts that the parser discards each invalid line, with one error and one discarded event.
+    fn assert_invalid_lines_are_discarded(
+        log_namespace: LogNamespace,
+        loader: impl Fn(Bytes) -> Event,
+    ) {
+        trace_init();
+
+        for bytes in invalid_cases() {
+            reset_metrics();
+
+            let mut output = OutputBuffer::default();
+            Cri::new(log_namespace).transform(&mut output, loader(bytes));
+
+            assert!(output.is_empty(), "Expected no events: {output:?}");
+            assert_counted_once("component_errors_total", "error_code", "no_match_found");
+            assert_counted_once("component_discarded_events_total", "intentional", "false");
+        }
+    }
+
     #[test]
     fn test_parsing_valid_vector_namespace() {
         trace_init();
+        reset_metrics();
         test_util::test_parser(
             |output, event| Cri::new(LogNamespace::Vector).transform(output, event),
             |bytes| Event::Log(LogEvent::from(value!(bytes))),
             valid_cases(LogNamespace::Vector),
         );
+        assert_not_counted("component_errors_total");
+        assert_not_counted("component_discarded_events_total");
     }
 
     #[test]
     fn test_parsing_valid_legacy_namespace() {
         trace_init();
+        reset_metrics();
         test_util::test_parser(
             |output, event| Cri::new(LogNamespace::Legacy).transform(output, event),
             |bytes| Event::Log(LogEvent::from(bytes)),
             valid_cases(LogNamespace::Legacy),
         );
+        assert_not_counted("component_errors_total");
+        assert_not_counted("component_discarded_events_total");
+    }
+
+    #[test]
+    fn test_parsing_invalid_vector_namespace() {
+        assert_invalid_lines_are_discarded(LogNamespace::Vector, |bytes| {
+            Event::Log(LogEvent::from(value!(bytes)))
+        });
+    }
+
+    #[test]
+    fn test_parsing_invalid_legacy_namespace() {
+        assert_invalid_lines_are_discarded(LogNamespace::Legacy, |bytes| {
+            Event::Log(LogEvent::from(bytes))
+        });
     }
 }
