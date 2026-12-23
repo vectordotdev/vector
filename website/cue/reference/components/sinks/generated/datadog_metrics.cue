@@ -12,6 +12,40 @@ generated: components: sinks: datadog_metrics: configuration: {
 		required: false
 		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
+	aggregate_counts: {
+		description: """
+			Aggregate a dedicated input of untimestamped incremental COUNTs before request batching.
+
+			Disabled by default. Enable only on the final sink exporting directly to Datadog intake,
+			after identity-changing processing. This uses the intake's standard tag normalization;
+			intermediary sinks and proxies enabling arbitrary tag values are unsupported.
+
+			When enabled, only incremental counters without an interval or timestamp are accepted.
+			Other metric types, absolute counters, RATEs, and explicitly timestamped COUNTs are dropped
+			with an error and permanently rejected delivery finalizers. Send them to another sink with
+			this option disabled so timestamps and normal batching are preserved. Choose that sink's
+			batch timeout for its remaining traffic. Rejection can reject the entire upstream input batch.
+
+			COUNT timestamps represent receipt at this sink. Merged COUNTs retain the first
+			contribution's `source_type_name` and origin attribution, including an absent source type.
+			If any accepted contribution requests no indexing, the entire sum is no-index. Units in
+			one bucket must match; empty units count as absent. Unit mismatches are rejected with an
+			error and dropped-event count. Callers must preserve compatible units across seconds.
+
+			Pending counts use the series batch byte and event limits. Reaching a limit applies
+			backpressure rather than flushing partial counts. Use independent COUNT ingress and
+			appropriate buffers when other metric traffic requires latency isolation: branches of a
+			shared source can still propagate backpressure to one another.
+
+			A backwards wall-clock correction holds pending COUNTs until UTC closes their next
+			unexported second. This can delay emission and graceful shutdown by the rollback gap;
+			the memory limits still apply. Otherwise shutdown waits at most one second before the
+			normal drain. This in-memory state and its watermark do not survive forced shutdowns or
+			restarts, which require separate durability guarantees.
+			"""
+		required: false
+		type: bool: default: false
+	}
 	batch: {
 		description: "Event batching behavior."
 		required:    false

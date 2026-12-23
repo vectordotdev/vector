@@ -10,15 +10,22 @@ use futures_util::{
 use tower::Service;
 use tracing::Instrument;
 use vector_lib::{
+    ByteSizeOf,
     event::{Event, Metric, MetricValue},
     internal_event::emit,
     partition::{PartitionDecision, Partitioner},
     sink::{PreparationError, StreamSink},
-    stream::{BatcherSettings, DriverResponse},
+    stream::{
+        BatcherSettings, DriverResponse,
+        batcher::{config::BatchConfigParts, limiter::SizeLimit},
+    },
 };
 
 use super::{
     config::{DatadogMetricsEndpoint, SeriesApiVersion},
+    count_aggregation::{
+        CountAggregationConfig, aggregate_counts, is_count, retained_finalizer_bytes,
+    },
     normalizer::DatadogMetricsNormalizer,
     request_builder::DatadogMetricsRequestBuilder,
     service::DatadogMetricsRequest,
@@ -68,6 +75,38 @@ impl Partitioner for DatadogMetricsTypePartitioner {
     }
 }
 
+fn metric_batch_config(
+    settings: BatcherSettings,
+    aggregate_counts_enabled: bool,
+) -> BatchConfigParts<SizeLimit<impl Fn(&Metric) -> usize>, Vec<Metric>> {
+    settings.as_item_size_config(move |metric: &Metric| {
+        let finalizer_bytes = if aggregate_counts_enabled && is_count(metric) {
+            retained_finalizer_bytes(metric)
+        } else {
+            0
+        };
+        metric.size_of() + finalizer_bytes
+    })
+}
+
+fn prepare_metrics(
+    input: BoxStream<'_, Event>,
+    settings: BatcherSettings,
+    count_aggregation: Option<CountAggregationConfig>,
+) -> BoxStream<'_, Metric> {
+    let metrics = input.filter_map(|event| ready(event.try_into_metric()));
+    if let Some(config) = count_aggregation {
+        // Validate before normalization can turn absolute counters or summaries into COUNTs.
+        aggregate_counts(metrics, settings, config).boxed()
+    } else {
+        let mut splitter: MetricSplitter<AggregatedSummarySplitter> = MetricSplitter::default();
+        metrics
+            .flat_map(move |metric| stream::iter(splitter.split(metric)))
+            .normalized_with_default::<DatadogMetricsNormalizer>()
+            .boxed()
+    }
+}
+
 pub(crate) struct DatadogMetricsSink<S> {
     service: S,
     request_builder: DatadogMetricsRequestBuilder,
@@ -75,6 +114,7 @@ pub(crate) struct DatadogMetricsSink<S> {
     sketches_batch_settings: BatcherSettings,
     protocol: String,
     series_api_version: SeriesApiVersion,
+    count_aggregation: Option<CountAggregationConfig>,
 }
 
 impl<S> DatadogMetricsSink<S>
@@ -92,6 +132,7 @@ where
         sketches_batch_settings: BatcherSettings,
         protocol: String,
         series_api_version: SeriesApiVersion,
+        count_aggregation: Option<CountAggregationConfig>,
     ) -> Self {
         DatadogMetricsSink {
             service,
@@ -100,6 +141,7 @@ where
             sketches_batch_settings,
             protocol,
             series_api_version,
+            count_aggregation,
         }
     }
 
@@ -109,37 +151,28 @@ where
         reason = "Preserve the existing numeric conversion until its bounds and overflow behavior are audited."
     )]
     async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
-        let mut splitter: MetricSplitter<AggregatedSummarySplitter> = MetricSplitter::default();
         let series_batch_settings = self.series_batch_settings;
         let sketches_batch_settings = self.sketches_batch_settings;
+        let aggregate_counts_enabled = self.count_aggregation.is_some();
         let partitioner = DatadogMetricsTypePartitioner {
             series_api_version: self.series_api_version,
         };
 
-        input
-            // Convert `Event` to `Metric` so we don't have to deal with constant conversions.
-            .filter_map(|event| ready(event.try_into_metric()))
-            // Split aggregated summaries into individual metrics for count, sum, and the quantiles, which lets us
-            // ensure that aggregated summaries effectively make it through normalization, as we can't actually
-            // normalize them and so they would be dropped during normalization otherwise.
-            .flat_map(|metric| stream::iter(splitter.split(metric)))
-            // Converts "absolute" metrics to "incremental", and converts distributions and aggregated histograms into
-            // sketches so that we can send them in a more DD-native format and thus avoid needing to directly specify
-            // what quantiles to generate, etc.
-            .normalized_with_default::<DatadogMetricsNormalizer>()
+        let metrics = prepare_metrics(input, series_batch_settings, self.count_aggregation);
+
+        metrics
             // We batch metrics by their endpoint: series endpoint for counters, gauge, and sets vs sketch endpoint for
             // distributions, aggregated histograms, and sketches. Each endpoint uses its own byte size
             // limit: 5 MiB for Series v2 and 60 MiB for Sketches.
             .batched_partitioned(
                 partitioner,
                 series_batch_settings.timeout,
-                |(_api_key, endpoint)| match endpoint {
-                    DatadogMetricsEndpoint::Series(_) => {
-                        series_batch_settings.as_byte_size_config()
-                    }
-                    DatadogMetricsEndpoint::Sketches => {
-                        sketches_batch_settings.as_byte_size_config()
-                    }
+                move |(_api_key, endpoint)| {
+                    let settings = match endpoint {
+                        DatadogMetricsEndpoint::Series(_) => series_batch_settings,
+                        DatadogMetricsEndpoint::Sketches => sketches_batch_settings,
+                    };
+                    metric_batch_config(settings, aggregate_counts_enabled)
                 },
             )
             .unwrap_infallible()
@@ -150,7 +183,7 @@ where
             // This also sorts metrics by name, which significantly improves HTTP compression.
             .concurrent_map(
                 default_request_builder_concurrency_limit(),
-                |((api_key, endpoint), metrics)| {
+                move |((api_key, endpoint), metrics)| {
                     // `concurrent_map` spawns this future on a detached task. The closure itself
                     // runs within `run_inner`'s span, so `in_current_span` captures the sink span
                     // here and re-enters it on the spawned task to preserve the sink's automatic
@@ -158,7 +191,10 @@ where
                     Box::pin(
                         async move {
                             let collapsed_metrics =
-                                sort_and_collapse_counters_by_series_and_timestamp(metrics);
+                                sort_and_collapse_counters_by_series_and_timestamp(
+                                    metrics,
+                                    aggregate_counts_enabled,
+                                );
                             ((api_key, endpoint), collapsed_metrics)
                         }
                         .in_current_span(),
@@ -218,7 +254,10 @@ where
 ///
 /// Note that the time complexity of this function is O(n log n) and the space complexity is O(1).
 /// If needed, we can trade space for time by using a `HashMap`, which would be O(n) time and O(n) space.
-fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) -> Vec<Metric> {
+fn sort_and_collapse_counters_by_series_and_timestamp(
+    mut metrics: Vec<Metric>,
+    aggregate_counts_enabled: bool,
+) -> Vec<Metric> {
     let now_ts = Utc::now().timestamp();
 
     // Sort by series and timestamp which is required for the below dedupe to behave as desired.
@@ -242,6 +281,11 @@ fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) 
     // they share the same functionality and `dedupe_by`'s implementation is more optimized, doing the
     // operation in place.
     metrics.dedup_by(|left, right| {
+        // COUNTs have already been grouped by their encoded identity before batching. Raw
+        // MetricSeries equality can equate different encoded hosts from multivalued tags.
+        if aggregate_counts_enabled && left.interval_ms().is_none() {
+            return false;
+        }
         if left.series() != right.series() {
             return false;
         }
@@ -276,14 +320,274 @@ fn sort_and_collapse_counters_by_series_and_timestamp(mut metrics: Vec<Metric>) 
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, time::Duration};
+    use std::{collections::HashSet, num::NonZeroU32, time::Duration};
 
     use chrono::{DateTime, Utc};
+    use futures_util::{FutureExt as _, Stream, StreamExt as _, stream};
     use proptest::prelude::*;
-    use vector_lib::event::{Metric, MetricKind, MetricValue};
     use vector_lib::metric_tags;
+    use vector_lib::{
+        ByteSizeOf,
+        event::{
+            BatchNotifier, BatchStatus, Event, EventStatus, Metric, MetricKind, MetricValue,
+            metric::MetricSketch,
+        },
+        metrics::AgentDDSketch,
+        stream::BatcherSettings,
+    };
 
-    use super::sort_and_collapse_counters_by_series_and_timestamp;
+    use super::{
+        DatadogMetricsTypePartitioner, metric_batch_config,
+        sort_and_collapse_counters_by_series_and_timestamp,
+    };
+    use crate::sinks::datadog::metrics::count_aggregation::{
+        CountAggregationConfig, aggregate_counts,
+    };
+    use crate::sinks::{datadog::metrics::config::SeriesApiVersion, util::SinkBuilderExt};
+
+    fn batch_metrics(
+        input: impl Stream<Item = Metric> + Unpin,
+        settings: BatcherSettings,
+        aggregate_counts_enabled: bool,
+    ) -> impl Stream<Item = Vec<Metric>> + Unpin {
+        input
+            .batched_partitioned(
+                DatadogMetricsTypePartitioner {
+                    series_api_version: SeriesApiVersion::V2,
+                },
+                settings.timeout,
+                move |_| metric_batch_config(settings, aggregate_counts_enabled),
+            )
+            .unwrap_infallible()
+            .map(|(_, batch)| batch)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_batching_accounts_for_aggregated_count_finalizers() {
+        for aggregate_counts_enabled in [true, false] {
+            let settings = BatcherSettings {
+                timeout: Duration::from_secs(60),
+                size_limit: 5_242_880,
+                item_limit: 100_000,
+            };
+            let (notifier, mut receiver) = BatchNotifier::new_with_receiver();
+            let input = stream::iter(
+                (0..64).map(|_| create_counter("requests", 1.0).with_batch_notifier(&notifier)),
+            );
+            let mut metrics = aggregate_counts(input, settings, CountAggregationConfig::default())
+                .collect::<Vec<_>>()
+                .await;
+            drop(notifier);
+            assert_eq!(metrics.len(), 1);
+            let metric = metrics.pop().unwrap();
+            assert_eq!(metric.metadata().finalizers().len(), 64);
+            let settings = BatcherSettings {
+                size_limit: metric.size_of() + 1,
+                ..settings
+            };
+            let input = stream::iter([metric]).chain(stream::pending());
+            let mut batches = batch_metrics(input, settings, aggregate_counts_enabled);
+            let before = tokio::time::Instant::now();
+            let immediate = batches.next().now_or_never();
+            let batch = if aggregate_counts_enabled {
+                immediate
+                    .expect("retained finalizers must flush before the long timeout")
+                    .unwrap()
+            } else {
+                assert!(immediate.is_none());
+                tokio::time::advance(settings.timeout).await;
+                batches.next().await.unwrap()
+            };
+            assert_eq!(
+                tokio::time::Instant::now() - before,
+                if aggregate_counts_enabled {
+                    Duration::ZERO
+                } else {
+                    settings.timeout
+                }
+            );
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].value(), &MetricValue::Counter { value: 64.0 });
+            assert_eq!(batch[0].metadata().finalizers().len(), 64);
+            assert!((&mut receiver).now_or_never().is_none());
+            batch[0].metadata().update_status(EventStatus::Delivered);
+            drop(batch);
+            assert_eq!(receiver.await, BatchStatus::Delivered);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_batching_keeps_other_metrics_legacy_sizing() {
+        let metrics = [
+            create_gauge("gauge", 1.0),
+            create_counter("rate", 1.0).with_interval_ms(NonZeroU32::new(1_000)),
+            Metric::new(
+                "sketch",
+                MetricKind::Incremental,
+                MetricValue::Sketch {
+                    sketch: MetricSketch::AgentDDSketch(AgentDDSketch::with_agent_defaults()),
+                },
+            ),
+        ];
+        for metric in metrics {
+            let (notifier, mut receiver) = BatchNotifier::new_with_receiver();
+            let metric = metric.with_batch_notifier(&notifier);
+            drop(notifier);
+            assert_eq!(metric.metadata().finalizers().len(), 1);
+            let settings = BatcherSettings {
+                timeout: Duration::from_secs(60),
+                size_limit: metric.size_of() + 1,
+                item_limit: 100_000,
+            };
+            let mut batches = batch_metrics(
+                stream::iter([metric]).chain(stream::pending()),
+                settings,
+                true,
+            );
+            assert!(batches.next().now_or_never().is_none());
+            tokio::time::advance(settings.timeout).await;
+            let batch = batches.next().await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert!((&mut receiver).now_or_never().is_none());
+            batch[0].metadata().update_status(EventStatus::Delivered);
+            drop(batch);
+            assert_eq!(receiver.await, BatchStatus::Delivered);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dedicated_count_mode_rejects_before_normalization() {
+        let timestamp = Utc::now();
+        let unsupported = [
+            Metric::new(
+                "absolute",
+                MetricKind::Absolute,
+                MetricValue::Counter { value: 3.0 },
+            ),
+            create_counter("timestamped", 3.0).with_timestamp(Some(timestamp)),
+            create_counter("rate", 3.0).with_interval_ms(NonZeroU32::new(1_000)),
+            create_gauge("gauge", 3.0),
+        ];
+        for metric in unsupported {
+            let (notifier, receiver) = BatchNotifier::new_with_receiver();
+            let input =
+                stream::iter([Event::Metric(metric.with_batch_notifier(&notifier))]).boxed();
+            drop(notifier);
+            let output: Vec<_> = super::prepare_metrics(
+                input,
+                BatcherSettings {
+                    timeout: Duration::from_secs(60),
+                    size_limit: 5_242_880,
+                    item_limit: 100_000,
+                },
+                Some(CountAggregationConfig::default()),
+            )
+            .collect()
+            .await;
+            assert_eq!(output, [] as [Metric; 0]);
+            assert_eq!(receiver.await, BatchStatus::Rejected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_path_preserves_timestamped_count_replay() {
+        let timestamp = Utc::now();
+        let metric = create_counter("replay", 3.0).with_timestamp(Some(timestamp));
+        let replay = metric.clone();
+        let input = stream::iter([Event::Metric(metric)])
+            .chain(stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Event::Metric(replay)
+            }))
+            .boxed();
+        let output: Vec<_> = super::prepare_metrics(
+            input,
+            BatcherSettings {
+                timeout: Duration::from_secs(60),
+                size_limit: 5_242_880,
+                item_limit: 100_000,
+            },
+            None,
+        )
+        .collect()
+        .await;
+        assert_eq!(output.len(), 2);
+        for metric in output {
+            assert_eq!(metric.timestamp(), Some(timestamp));
+            assert_eq!(metric.value(), &MetricValue::Counter { value: 3.0 });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn separate_count_input_does_not_hold_the_legacy_request_batcher() {
+        use std::sync::{Arc, Mutex};
+
+        use chrono::TimeDelta;
+
+        use crate::sinks::datadog::metrics::count_aggregation::aggregate_counts_with_clock;
+
+        let timestamp = DateTime::from_timestamp(100, 0).unwrap();
+        let wall = Arc::new(Mutex::new(timestamp));
+        let current = Arc::clone(&wall);
+        let count_settings = BatcherSettings {
+            timeout: Duration::from_millis(250),
+            size_limit: 5_242_880,
+            item_limit: 1,
+        };
+        let counts = aggregate_counts_with_clock(
+            stream::iter([create_counter("count", 3.0), create_counter("count", 5.0)]),
+            count_settings,
+            CountAggregationConfig::default(),
+            move || *current.lock().unwrap(),
+        );
+        let mut count_batches = batch_metrics(Box::pin(counts), count_settings, true);
+        assert!(count_batches.next().now_or_never().is_none());
+
+        // This input represents independent ingress, not another branch of a shared source.
+        let input = stream::iter(
+            [
+                create_counter("rate", 3.0).with_interval_ms(NonZeroU32::new(1_000)),
+                create_gauge("gauge", 4.0),
+            ]
+            .map(|metric| Event::Metric(metric.with_timestamp(Some(timestamp)))),
+        )
+        .chain(stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Event::Metric(
+                create_counter("rate", 5.0)
+                    .with_interval_ms(NonZeroU32::new(1_000))
+                    .with_timestamp(Some(timestamp)),
+            )
+        }))
+        .boxed();
+        let settings = BatcherSettings {
+            item_limit: 3,
+            ..count_settings
+        };
+        let metrics = super::prepare_metrics(input, settings, None);
+        let mut batches = batch_metrics(metrics, settings, false);
+        let before = tokio::time::Instant::now();
+        let batch = batches.next().await.unwrap();
+        assert_eq!(
+            tokio::time::Instant::now() - before,
+            Duration::from_millis(20)
+        );
+        let batch = sort_and_collapse_counters_by_series_and_timestamp(batch, false);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].value(), &MetricValue::Counter { value: 8.0 });
+        assert_eq!(batch[1].value(), &MetricValue::Gauge { value: 4.0 });
+
+        *wall.lock().unwrap() = timestamp + TimeDelta::seconds(1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let first = count_batches.next().await.unwrap();
+        assert_eq!(first[0].value(), &MetricValue::Counter { value: 3.0 });
+        assert!(count_batches.next().now_or_never().is_none());
+        *wall.lock().unwrap() = timestamp + TimeDelta::seconds(2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let second = count_batches.next().await.unwrap();
+        assert_eq!(second[0].value(), &MetricValue::Counter { value: 5.0 });
+        assert_eq!(count_batches.next().await, None);
+    }
 
     fn arb_collapsible_metrics() -> impl Strategy<Value = Vec<Metric>> {
         let ts = Utc::now();
@@ -319,10 +623,64 @@ mod tests {
     }
 
     #[test]
+    fn disabled_aggregation_preserves_legacy_mixed_interval_collapse() {
+        // Preserve the current base behavior; RATE interval correctness is reviewed separately.
+        let timestamp = Utc::now();
+        let input = [None, NonZeroU32::new(1_000), NonZeroU32::new(2_000)]
+            .into_iter()
+            .map(|interval| {
+                create_counter("requests", 3.0)
+                    .with_timestamp(Some(timestamp))
+                    .with_interval_ms(interval)
+            })
+            .collect();
+        let output = sort_and_collapse_counters_by_series_and_timestamp(input, false);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].value(), &MetricValue::Counter { value: 9.0 });
+        assert_eq!(output[0].timestamp(), Some(timestamp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collapse_does_not_remerge_preaggregated_count_hosts() {
+        let input =
+            [("first", "second", 3.0), ("second", "first", 5.0)].map(|(first, second, value)| {
+                let mut tags = metric_tags!();
+                tags.insert("host".into(), first);
+                tags.insert("host".into(), second);
+                create_counter("requests", value).with_tags(Some(tags))
+            });
+        assert_eq!(input[0].series(), input[1].series());
+        let metrics = aggregate_counts(
+            stream::iter(input),
+            BatcherSettings {
+                timeout: Duration::from_secs(1),
+                size_limit: 5_242_880,
+                item_limit: 100_000,
+            },
+            CountAggregationConfig::default(),
+        )
+        .collect()
+        .await;
+        let output = sort_and_collapse_counters_by_series_and_timestamp(metrics, true);
+        assert_eq!(output.len(), 2);
+        let mut actual: Vec<_> = output
+            .iter()
+            .map(|metric| {
+                let MetricValue::Counter { value } = metric.value() else {
+                    unreachable!()
+                };
+                (metric.tags().unwrap().get("host").unwrap(), *value)
+            })
+            .collect();
+        actual.sort_by_key(|(host, _)| *host);
+        assert_eq!(actual, [("first", 5.0), ("second", 3.0)]);
+    }
+
+    #[test]
     fn collapse_no_metrics() {
         let input = Vec::new();
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -331,7 +689,7 @@ mod tests {
     fn collapse_single_metric() {
         let input = vec![create_counter("basic", 42.0)];
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -340,7 +698,7 @@ mod tests {
     fn collapse_identical_metrics_gauge() {
         let input = vec![create_gauge("basic", 42.0), create_gauge("basic", 42.0)];
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
 
@@ -355,7 +713,7 @@ mod tests {
             create_gauge("basic", gauge_value),
         ];
         let expected = input.clone();
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -380,7 +738,7 @@ mod tests {
 
         let expected_counter_value = input.len() as f64 * counter_value;
         let expected = vec![create_counter("basic", expected_counter_value)];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -412,7 +770,7 @@ mod tests {
             create_gauge("gauge", gauge_value),
             create_gauge("gauge", gauge_value),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -431,7 +789,7 @@ mod tests {
             create_counter("zzz", 1.0),
             create_gauge("aaa", 1.0),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
         assert_eq!(expected, actual);
     }
 
@@ -455,7 +813,7 @@ mod tests {
             create_counter("basic", counter_value * 2.).with_timestamp(Some(ts_1)),
             create_counter("basic", counter_value * 3.),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -487,7 +845,7 @@ mod tests {
                 "b" => "b",
             ))),
         ];
-        let actual = sort_and_collapse_counters_by_series_and_timestamp(input);
+        let actual = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
         assert_eq!(expected, actual);
     }
@@ -543,7 +901,7 @@ mod tests {
             expected_output.sort_by_cached_key(MetricCollapseSort::from_metric);
             expected_output.dedup_by(collapse_dedup_fn);
 
-            let actual_output = sort_and_collapse_counters_by_series_and_timestamp(input);
+            let actual_output = sort_and_collapse_counters_by_series_and_timestamp(input, false);
 
             prop_assert_eq!(expected_output, actual_output);
         }

@@ -180,3 +180,29 @@ impl Service<DatadogMetricsRequest> for DatadogMetricsService {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use vector_lib::{event::EventFinalizers, request_metadata::RequestMetadata};
+
+    use super::DatadogMetricsRequest;
+
+    #[test]
+    fn series_requests_use_standard_tag_normalization() {
+        for path in ["/api/v2/series", "/api/intake/metrics/v3/series"] {
+            let request = DatadogMetricsRequest {
+                api_key: None,
+                payload: Bytes::default(),
+                uri: format!("https://api.datadoghq.com{path}").parse().unwrap(),
+                content_type: "application/x-protobuf",
+                content_encoding: "zstd",
+                finalizers: EventFinalizers::default(),
+                metadata: RequestMetadata::default(),
+            }
+            .into_http_request(http::HeaderValue::from_static("test-key"))
+            .unwrap();
+            assert!(request.headers().get("Allow-Arbitrary-Tag-Value").is_none());
+        }
+    }
+}

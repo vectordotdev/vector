@@ -147,6 +147,7 @@ impl Default for EncoderState {
 
 pub(super) struct DatadogMetricsEncoder {
     endpoint: DatadogMetricsEndpoint,
+    normalize_series_tags: bool,
     default_namespace: Option<Arc<str>>,
     uncompressed_limit: usize,
     compressed_limit: usize,
@@ -164,6 +165,7 @@ impl DatadogMetricsEncoder {
 
         Self {
             endpoint,
+            normalize_series_tags: false,
             default_namespace: default_namespace.map(Arc::from),
             uncompressed_limit: payload_limits.uncompressed,
             compressed_limit: payload_limits.compressed,
@@ -187,6 +189,7 @@ impl DatadogMetricsEncoder {
     ) -> Self {
         Self {
             endpoint,
+            normalize_series_tags: false,
             default_namespace: default_namespace.map(Arc::from),
             uncompressed_limit,
             compressed_limit,
@@ -203,6 +206,10 @@ impl DatadogMetricsEncoder {
 }
 
 impl DatadogMetricsEncoder {
+    pub(super) const fn set_normalize_series_tags(&mut self, enabled: bool) {
+        self.normalize_series_tags = enabled;
+    }
+
     fn reset_state(&mut self) -> EncoderState {
         mem::take(&mut self.state)
     }
@@ -247,12 +254,17 @@ impl DatadogMetricsEncoder {
                 | MetricValue::Gauge { .. }
                 | MetricValue::Set { .. }
                 | MetricValue::AggregatedSummary { .. } => {
-                    let series_proto = series_to_proto_message(
+                    let mut series_proto = series_to_proto_message(
                         metric,
                         &self.default_namespace,
                         self.log_schema,
                         self.origin_product_value,
                     )?;
+                    if self.normalize_series_tags {
+                        series_proto.tags = super::tag_normalization::normalize_tags(mem::take(
+                            &mut series_proto.tags,
+                        ));
+                    }
 
                     encode_proto_key_and_message(
                         series_proto,
@@ -764,7 +776,7 @@ where
     clippy::ref_option,
     reason = "Preserve the current parameter type and caller contracts during the lint rollout."
 )]
-fn get_namespaced_name(metric: &Metric, default_namespace: &Option<Arc<str>>) -> String {
+pub(super) fn get_namespaced_name(metric: &Metric, default_namespace: &Option<Arc<str>>) -> String {
     encode_namespace(
         metric
             .namespace()
