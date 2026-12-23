@@ -537,6 +537,9 @@ tikv-jemallocator = { version = "0.7.0", default-features = false, features = ["
 dnsmsg-parser = { path = "lib/dnsmsg-parser", optional = true }
 dnstap-parser = { path = "lib/vector-vrl/dnstap-parser", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = { version = "0.5.0", optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs = { version = "0.18.0", default-features = false }
 # antithesis-instrumentation links a native .a via ELF .init_array -- Linux only.
@@ -581,11 +584,6 @@ vrl.workspace = true
 wiremock = "0.6.4"
 # `zdict_builder` exposes dictionary training, used only to build test fixtures.
 zstd = { workspace = true, features = ["zdict_builder"] }
-
-[patch.crates-io]
-# The `heim` crates depend on `ntapi` 0.3.7 on Windows, but that version has an
-# unaligned access bug fixed in the following revision.
-ntapi = { git = "https://github.com/MSxDOS/ntapi.git", rev = "24fc1e47677fc9f6e38e5f154e6011dc9b270da6" }
 
 [features]
 # Default features for *-unknown-linux-gnu and *-apple-darwin.
@@ -806,7 +804,14 @@ sources-file_descriptor = ["tokio-util/io"]
 sources-fluent = ["dep:base64", "sources-utils-net-tcp", "sources-utils-net-unix", "tokio-util/net", "dep:rmpv", "dep:rmp-serde", "dep:serde_bytes"]
 sources-gcp_pubsub = ["gcp", "dep:h2", "dep:prost", "dep:prost-types", "protobuf-build", "dep:tonic", "dep:tonic-prost"]
 sources-heroku_logs = ["sources-utils-http", "sources-utils-http-query", "sources-http_server"]
-sources-host_metrics = ["heim/cpu", "heim/host", "heim/memory", "heim/net"]
+sources-host_metrics = [
+  "dep:mach2",
+  "heim/memory",
+  "heim/net",
+  "windows/Wdk_System_SystemInformation",
+  "windows/Win32_System_SystemInformation",
+  "windows/Win32_System_WindowsProgramming",
+]
 sources-http_client = ["sources-utils-http-client"]
 sources-http_server = ["sources-utils-http", "sources-utils-http-headers", "sources-utils-http-query"]
 sources-internal_logs = []
