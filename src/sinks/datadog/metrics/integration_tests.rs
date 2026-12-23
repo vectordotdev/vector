@@ -531,7 +531,7 @@ async fn native_count_cases_v2_wire_totals() {
             }
             let mut rx = rx;
             let mut total = 0.0;
-            let mut points = 0;
+            let mut identities = std::collections::HashSet::new();
             while let Ok(Some((parts, body))) =
                 tokio::time::timeout(Duration::from_millis(100), rx.next()).await
             {
@@ -543,9 +543,27 @@ async fn native_count_cases_v2_wire_totals() {
                         series.r#type(),
                         ddmetric_proto::metric_payload::MetricType::Count
                     );
+                    let tags = super::tag_normalization::normalize_tags(series.tags);
+                    let mut resources = series
+                        .resources
+                        .into_iter()
+                        .map(|resource| (resource.r#type, resource.name))
+                        .collect::<Vec<_>>();
+                    resources.sort_unstable();
                     for point in series.points {
+                        if aggregate_counts {
+                            assert!(
+                                identities.insert((
+                                    series.metric.clone(),
+                                    tags.clone(),
+                                    resources.clone(),
+                                    point.timestamp,
+                                )),
+                                "duplicate {case} COUNT at {}",
+                                point.timestamp
+                            );
+                        }
                         total += point.value;
-                        points += 1;
                     }
                 }
             }
@@ -553,9 +571,6 @@ async fn native_count_cases_v2_wire_totals() {
                 total, expected,
                 "{case}, aggregate_counts={aggregate_counts}"
             );
-            if aggregate_counts && matches!(case, "tagcase" | "samepod") {
-                assert_eq!(points, 1, "{case}");
-            }
         }
     }
 }
