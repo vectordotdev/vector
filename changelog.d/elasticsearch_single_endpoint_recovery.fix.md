@@ -1,3 +1,3 @@
-The `elasticsearch` and `opensearch` sinks no longer use the endpoint circuit breaker when only one endpoint is configured. Previously, a sink with a single endpoint could wait up to an hour after an outage before it sent events again. Failed requests are now retried according to the `request` options. The `distribution` options only apply when multiple endpoints are configured.
+The `elasticsearch` and `opensearch` sinks now recover faster after an outage when only one endpoint is configured. Previously, the sink could wait up to an hour after the endpoint was available again before it sent events. The wait is now at most `request.retry_max_duration_secs` (30 seconds by default), unless `distribution` is set.
 
 authors: GustavFredrikson

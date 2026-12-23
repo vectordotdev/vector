@@ -1,7 +1,6 @@
 use std::{collections::HashMap, convert::TryFrom};
 
 use futures::{FutureExt, TryFutureExt};
-use tower::ServiceBuilder;
 use vector_lib::{
     configurable::configurable_component,
     event::ObjectMap,
@@ -30,9 +29,7 @@ use crate::{
         },
         util::{
             BatchConfig, Compression, HttpEndpoint, RealtimeSizeBasedDefaultBatchSettings,
-            TowerRequestSettings,
-            http::RequestConfig,
-            service::{HealthConfig, ServiceBuilderExt},
+            TowerRequestSettings, http::RequestConfig, service::HealthConfig,
         },
     },
     template::{ConfinedTemplate, ConfinementConfig, Template, UnconfinedTemplate},
@@ -904,7 +901,15 @@ impl ElasticsearchConfig {
         }
 
         let request_limits = self.request.tower.into_settings();
-        let health_config = self.endpoint_health.clone().unwrap_or_default();
+        let health_config = self.endpoint_health.clone().unwrap_or_else(|| {
+            let mut health_config = HealthConfig::default();
+            // With a single endpoint there is nothing to fail over to, so waiting longer than the
+            // regular retries do would only delay recovery.
+            if self.endpoint.is_some() || self.endpoints.len() == 1 {
+                health_config.retry_max_duration_secs = request_limits.retry_max_duration;
+            }
+            health_config
+        });
 
         Ok(ValidatedElasticsearch {
             request_limits,
@@ -929,6 +934,8 @@ impl ElasticsearchConfig {
             ElasticsearchCommon::parse_many(self, distribution, cx.proxy(), &client).await?;
         let common = commons[0].clone();
 
+        let health_config = validated.health_config.clone();
+
         let services = commons
             .iter()
             .map(|common| {
@@ -941,40 +948,19 @@ impl ElasticsearchConfig {
             })
             .collect::<Vec<_>>();
 
-        let request_limits = validated.request_limits.clone();
-        let batch_settings = validated.batch_settings;
-        let retry_logic = ElasticsearchRetryLogic {
-            retry_partial: self.request_retry_partial,
-        };
+        let service = validated.request_limits.clone().distributed_service(
+            &ElasticsearchRetryLogic {
+                retry_partial: self.request_retry_partial,
+            },
+            services,
+            &health_config,
+            &ElasticsearchHealthLogic,
+            1,
+        );
 
-        let stream = if services.len() == 1 {
-            // There is no other endpoint to send to, so a circuit breaker would only delay recovery.
-            let service = ServiceBuilder::new()
-                .settings(request_limits, retry_logic)
-                .service(services.into_iter().next().expect("one service").1);
+        let sink = ElasticsearchSink::new(&common, self, service, validated.batch_settings);
 
-            VectorSink::from_event_streamsink(ElasticsearchSink::new(
-                &common,
-                self,
-                service,
-                batch_settings,
-            ))
-        } else {
-            let service = request_limits.distributed_service(
-                &retry_logic,
-                services,
-                &validated.health_config,
-                &ElasticsearchHealthLogic,
-                1,
-            );
-
-            VectorSink::from_event_streamsink(ElasticsearchSink::new(
-                &common,
-                self,
-                service,
-                batch_settings,
-            ))
-        };
+        let stream = VectorSink::from_event_streamsink(sink);
 
         let healthcheck = futures::future::select_ok(
             commons
@@ -995,6 +981,42 @@ mod tests {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<ElasticsearchConfig>();
+    }
+
+    #[test]
+    fn single_endpoint_caps_health_backoff_at_request_backoff() {
+        use std::time::Duration;
+
+        use crate::config::ValidatedSink;
+
+        let max_backoff = |config: &str| {
+            serde_yaml::from_str::<ElasticsearchConfig>(config)
+                .unwrap()
+                .validate()
+                .unwrap()
+                .health_config
+                .retry_max_duration_secs
+        };
+
+        assert_eq!(
+            max_backoff(r#"endpoints: ["http://a:9200"]"#),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            max_backoff(r#"{endpoints: ["http://a:9200"], request: {retry_max_duration_secs: 5}}"#),
+            Duration::from_secs(5)
+        );
+        // Explicit settings win, and several endpoints keep the long default.
+        assert_eq!(
+            max_backoff(
+                r#"{endpoints: ["http://a:9200"], distribution: {retry_max_duration_secs: 60}}"#
+            ),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            max_backoff(r#"endpoints: ["http://a:9200", "http://b:9200"]"#),
+            Duration::from_hours(1)
+        );
     }
 
     #[test]
