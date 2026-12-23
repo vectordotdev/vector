@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 
 use bytes::Bytes;
 use chrono::{SubsecRound, Utc};
@@ -424,6 +424,202 @@ async fn run_sink() {
 #[tokio::test]
 async fn real_endpoint() {
     assert_sink_compliance(&SINK_TAGS, async { run_sink().await }).await;
+}
+
+const NATIVE_COUNT_CASES: [(&str, f64); 4] = [
+    ("tagcase", 8.0),
+    ("samepod", 8.0),
+    ("bytepressure", 2_000.0),
+    ("replicas", 8.0),
+];
+
+fn native_count_events(name: &str, case: &str, replica: &str) -> Vec<Event> {
+    let values = match case {
+        "bytepressure" => vec![1.0; 2_000],
+        "replicas" => vec![if replica == "a" { 3.0 } else { 5.0 }],
+        _ => vec![3.0, 5.0],
+    };
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let mut metric = Metric::new(
+                name.to_owned(),
+                MetricKind::Incremental,
+                MetricValue::Counter { value },
+            )
+            .with_tags(Some(metric_tags!(
+                "host" => "vector-native-count-test",
+                "service" => "vector-pr-validation",
+                "pod_uid" => replica,
+                "test_case" => case,
+            )));
+            if case == "tagcase" {
+                metric.replace_tag(
+                    "env".into(),
+                    if index == 0 { "Prod" } else { "prod" }.into(),
+                );
+            }
+            if case == "bytepressure" {
+                for tag in 0..40 {
+                    metric.replace_tag(format!("t{tag:02}"), "x".repeat(195));
+                }
+            }
+            Event::Metric(metric)
+        })
+        .collect()
+}
+
+async fn run_native_count_case(
+    endpoint: &str,
+    name: &str,
+    version: &str,
+    aggregate_counts: bool,
+    case: &str,
+    replica: &str,
+) -> (i64, i64, usize) {
+    let mut config = format!(
+        "default_api_key = \"native-count-test\"\nseries_api_version = \"{version}\"\n\
+         aggregate_counts = {aggregate_counts}\n\
+         [request]\nretry_attempts = 0\ntimeout_secs = 15\n"
+    );
+    if case == "samepod" {
+        config.push_str("[batch]\ntimeout_secs = 0.03\n");
+    }
+    let (mut config, cx) = load_sink::<DatadogMetricsConfig>(&config).unwrap();
+    config.local_dd_common.endpoint = Some(endpoint.to_owned());
+    let (sink, _) = config.build(cx).await.unwrap();
+    let events = native_count_events(name, case, replica);
+    let records = events.len();
+    let (batch, receiver) = BatchNotifier::new_with_receiver();
+    // Start near a second boundary so short-timeout inputs can share a timestamp.
+    let nanos = Utc::now().timestamp_subsec_nanos();
+    if nanos > 100_000_000 {
+        tokio::time::sleep(Duration::from_nanos(1_010_000_000 - u64::from(nanos))).await;
+    }
+    let started = Utc::now().timestamp();
+    let events =
+        stream::iter(events.into_iter().enumerate()).then(move |(index, event)| async move {
+            if case == "samepod" && index == 1 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            event
+        });
+    let stream = map_event_batch_stream(events, Some(batch));
+    tokio::time::timeout(Duration::from_secs(30), sink.run(stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receiver.await, BatchStatus::Delivered);
+    (started, Utc::now().timestamp(), records)
+}
+
+#[tokio::test]
+async fn native_count_cases_v2_wire_totals() {
+    for aggregate_counts in [true, false] {
+        for (case, expected) in NATIVE_COUNT_CASES {
+            let (_guard, addr) = next_addr();
+            let (rx, _trigger, server) = build_test_server_status(addr, StatusCode::OK);
+            tokio::spawn(server);
+            let endpoint = format!("http://{addr}");
+            for replica in if case == "replicas" {
+                &["a", "b"][..]
+            } else {
+                &["a"][..]
+            } {
+                run_native_count_case(&endpoint, case, "v2", aggregate_counts, case, replica).await;
+            }
+            let mut rx = rx;
+            let mut total = 0.0;
+            let mut points = 0;
+            while let Ok(Some((parts, body))) =
+                tokio::time::timeout(Duration::from_millis(100), rx.next()).await
+            {
+                assert_eq!(parts.uri.path(), SERIES_V2_PATH);
+                let payload = decompress_payload(body.to_vec()).unwrap();
+                let payload = ddmetric_proto::MetricPayload::decode(payload.as_slice()).unwrap();
+                for series in payload.series {
+                    assert_eq!(
+                        series.r#type(),
+                        ddmetric_proto::metric_payload::MetricType::Count
+                    );
+                    for point in series.points {
+                        total += point.value;
+                        points += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                total, expected,
+                "{case}, aggregate_counts={aggregate_counts}"
+            );
+            if aggregate_counts && matches!(case, "tagcase" | "samepod") {
+                assert_eq!(points, 1, "{case}");
+            }
+        }
+    }
+}
+
+/// Native COUNTs bypass source parsing; replica sink instances run sequentially.
+/// Byte-pressure input can span seconds; query the full printed processing window.
+/// The loopback relay owns credentials; retained totals require a separate backend query.
+#[tokio::test]
+#[ignore = "requires an explicitly configured intake relay and fresh metric prefix"]
+#[allow(
+    clippy::print_stdout,
+    reason = "Emit query metadata without credentials."
+)]
+async fn submit_native_count_cases() {
+    let endpoint = std::env::var("TEST_DATADOG_COUNT_RELAY").unwrap();
+    let uri = endpoint.parse::<http::Uri>().unwrap();
+    assert_eq!(uri.scheme_str(), Some("http"));
+    assert_eq!(uri.host(), Some("127.0.0.1"));
+    assert_eq!(uri.path(), "/");
+    let prefix = std::env::var("TEST_DATADOG_COUNT_PREFIX").unwrap();
+    assert!(!prefix.is_empty() && prefix.len() <= 120);
+    assert!(
+        prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+    );
+    for version in ["v2", "v3"] {
+        for (variant, aggregate_counts) in [("candidate", true), ("control", false)] {
+            for (case, expected) in NATIVE_COUNT_CASES {
+                let name = format!("{prefix}.{version}.{case}.{variant}");
+                let mut started = i64::MAX;
+                let mut ended = 0;
+                let mut input_records = 0;
+                for replica in if case == "replicas" {
+                    &["a", "b"][..]
+                } else {
+                    &["a"][..]
+                } {
+                    let (start, end, records) = run_native_count_case(
+                        &endpoint,
+                        &name,
+                        version,
+                        aggregate_counts,
+                        case,
+                        replica,
+                    )
+                    .await;
+                    started = started.min(start);
+                    ended = ended.max(end);
+                    input_records += records;
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "metric": name, "query": format!("sum:{name}{{*}}.as_count()"),
+                        "series_api_version": version, "variant": variant, "case": case,
+                        "expected_input_total": expected, "input_records": input_records,
+                        "processing_start": started, "processing_end": ended,
+                        "retained_validation": "pending",
+                    })
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
