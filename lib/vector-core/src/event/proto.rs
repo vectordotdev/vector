@@ -697,6 +697,7 @@ impl From<OutputId> for crate::config::OutputId {
 
 impl From<EventMetadata> for Metadata {
     fn from(value: EventMetadata) -> Self {
+        let arrival_timestamp_millis = value.arrival_timestamp_millis;
         let super::metadata::Inner {
             value,
             secrets,
@@ -722,6 +723,7 @@ impl From<EventMetadata> for Metadata {
             source_event_id: source_event_id.map_or(vec![], std::convert::Into::into),
             datadog_metric_unit: datadog_metric_unit.map(|unit| unit.to_string()),
             trace_layout: encode_trace_layout(trace_layout),
+            arrival_timestamp_millis,
         }
     }
 }
@@ -740,6 +742,7 @@ impl TryFrom<Metadata> for EventMetadata {
             datadog_metric_unit,
             source_event_id,
             trace_layout,
+            arrival_timestamp_millis,
         } = value;
 
         let metadata_value = match metadata_value {
@@ -783,6 +786,7 @@ impl TryFrom<Metadata> for EventMetadata {
                 source_event_id,
             }),
             last_transform_timestamp: None,
+            arrival_timestamp_millis,
         })
     }
 }
@@ -971,6 +975,12 @@ mod tests {
     // Pre-v41 Metadata with source_type field 4 set to "legacy" and no source_event_id field 7.
     // This pins the expected default when decoding payloads created before event IDs existed.
     const PRE_V41_METADATA: &[u8] = &[34, 6, 108, 101, 103, 97, 99, 121];
+
+    // Metadata created before arrival_timestamp_millis field 10 existed, with source_type
+    // field 4 set to "legacy" and datadog_metric_unit field 9 set to "ms". This pins the
+    // expected default when decoding payloads that predate the arrival timestamp.
+    const PRE_ARRIVAL_TIMESTAMP_METADATA: &[u8] =
+        &[34, 6, 108, 101, 103, 97, 99, 121, 74, 2, 109, 115];
 
     // Current EventWrapper.metric containing:
     // - name field 1 set to "requests", kind field 4 set to Absolute, and Counter field 5 set to 1.0;
@@ -1301,6 +1311,50 @@ mod tests {
         assert_eq!(decoded.source_event_id(), None);
         assert_eq!(decoded.source_type(), Some("legacy"));
         assert_eq!(decoded.trace_layout(), None);
+    }
+
+    #[test]
+    fn decodes_metadata_without_arrival_timestamp_millis() {
+        let proto = Metadata::decode(PRE_ARRIVAL_TIMESTAMP_METADATA).unwrap();
+        assert_eq!(proto.arrival_timestamp_millis, None);
+
+        let decoded = EventMetadata::try_from(proto).expect("legacy metadata should decode");
+
+        assert_eq!(decoded.get_arrival_timestamp_millis(), None);
+        assert_eq!(decoded.source_type(), Some("legacy"));
+        assert_eq!(decoded.datadog_metric_unit(), Some("ms"));
+    }
+
+    fn round_trip_metadata(metadata: EventMetadata) -> EventMetadata {
+        let encoded = Metadata::from(metadata).encode_to_vec();
+        let decoded = Metadata::decode(encoded.as_slice()).expect("metadata should decode");
+        EventMetadata::try_from(decoded).expect("metadata should convert")
+    }
+
+    #[test]
+    fn metadata_arrival_timestamp_millis_round_trips() {
+        let mut metadata = EventMetadata::default();
+        metadata.set_arrival_timestamp_millis(1_700_000_000_123);
+
+        let decoded = round_trip_metadata(metadata);
+
+        assert_eq!(
+            decoded.get_arrival_timestamp_millis(),
+            Some(1_700_000_000_123)
+        );
+    }
+
+    #[test]
+    fn metadata_without_arrival_timestamp_millis_round_trips() {
+        let metadata = EventMetadata::default();
+        assert_eq!(
+            Metadata::from(metadata.clone()).arrival_timestamp_millis,
+            None
+        );
+
+        let decoded = round_trip_metadata(metadata);
+
+        assert_eq!(decoded.get_arrival_timestamp_millis(), None);
     }
 
     #[test]

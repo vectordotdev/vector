@@ -71,6 +71,12 @@ pub struct EventMetadata {
     #[derivative(PartialEq = "ignore")]
     #[serde(default, skip)]
     pub(crate) last_transform_timestamp: Option<Instant>,
+
+    /// The time when the event was first seen by Vector as a timestamp
+    /// since epoch
+    #[derivative(PartialEq = "ignore")]
+    #[serde(default)]
+    pub(crate) arrival_timestamp_millis: Option<i64>,
 }
 
 /// The actual metadata structure contained by both `struct Metric`
@@ -209,6 +215,7 @@ impl EventMetadata {
                 ..Default::default()
             }),
             last_transform_timestamp: None,
+            arrival_timestamp_millis: None,
         }
     }
 
@@ -362,6 +369,26 @@ impl EventMetadata {
     pub fn set_last_transform_timestamp(&mut self, timestamp: Instant) {
         self.last_transform_timestamp = Some(timestamp);
     }
+
+    /// Returns the arrival timestamp of the event.
+    #[must_use]
+    pub fn get_arrival_timestamp_millis(&self) -> Option<i64> {
+        self.arrival_timestamp_millis
+    }
+
+    /// Sets the arrival timestamp to the provided value. Overwrites a previous value
+    /// if set.
+    pub fn set_arrival_timestamp_millis(&mut self, timestamp: i64) {
+        self.arrival_timestamp_millis = Some(timestamp);
+    }
+
+    /// Sets the arrival timestamp if not already set
+    pub fn set_arrival_timestamp_millis_if_unset(&mut self, timestamp: i64) {
+        self.arrival_timestamp_millis = match self.arrival_timestamp_millis {
+            Some(current_ts) => Some(current_ts),
+            None => Some(timestamp),
+        };
+    }
 }
 
 impl Default for Inner {
@@ -388,6 +415,7 @@ impl Default for EventMetadata {
         Self {
             inner: Arc::new(Inner::default()),
             last_transform_timestamp: None,
+            arrival_timestamp_millis: None,
         }
     }
 }
@@ -514,6 +542,7 @@ impl EventMetadata {
     /// If a Splunk HEC token is not set in `self`, the one from `other` will be used.
     pub fn merge(&mut self, other: Self) {
         let other_timestamp = other.last_transform_timestamp;
+        let other_arrival_timestamp_millis = other.arrival_timestamp_millis;
         let inner = self.get_mut();
         let other = other.into_owned();
         inner.finalizers.merge(other.finalizers);
@@ -531,6 +560,21 @@ impl EventMetadata {
             }
             (None, Some(other_ts)) => {
                 self.last_transform_timestamp = Some(other_ts);
+            }
+            _ => {}
+        }
+
+        match (
+            self.arrival_timestamp_millis,
+            other_arrival_timestamp_millis,
+        ) {
+            (Some(self_ts), Some(other_ts)) => {
+                if self_ts > other_ts {
+                    self.arrival_timestamp_millis = Some(other_ts);
+                }
+            }
+            (None, Some(other_ts)) => {
+                self.arrival_timestamp_millis = Some(other_ts);
             }
             _ => {}
         }
@@ -811,6 +855,54 @@ mod test {
             let mut merged = m2.clone();
             merged.merge(m1);
             assert_eq!(merged.source_event_id(), m2.source_event_id());
+        }
+    }
+
+    #[test]
+    fn set_arrival_timestamp_millis_if_unset() {
+        let mut metadata = EventMetadata::default();
+        assert_eq!(metadata.get_arrival_timestamp_millis(), None);
+
+        // Sets the value when none is present.
+        metadata.set_arrival_timestamp_millis_if_unset(1_000);
+        assert_eq!(metadata.get_arrival_timestamp_millis(), Some(1_000));
+
+        // Preserves the existing value, whether the new one is later or earlier.
+        metadata.set_arrival_timestamp_millis_if_unset(2_000);
+        assert_eq!(metadata.get_arrival_timestamp_millis(), Some(1_000));
+        metadata.set_arrival_timestamp_millis_if_unset(500);
+        assert_eq!(metadata.get_arrival_timestamp_millis(), Some(1_000));
+    }
+
+    #[test]
+    fn metadata_arrival_timestamp_millis_merging_keeps_earliest() {
+        const OLDER: i64 = 1_000;
+        const NEWER: i64 = 2_000;
+
+        let with_ts = |ts: Option<i64>| {
+            let mut metadata = EventMetadata::default();
+            if let Some(ts) = ts {
+                metadata.set_arrival_timestamp_millis(ts);
+            }
+            metadata
+        };
+
+        let cases = [
+            (Some(OLDER), Some(NEWER), Some(OLDER)),
+            (Some(NEWER), Some(OLDER), Some(OLDER)),
+            (None, Some(NEWER), Some(NEWER)),
+            (Some(NEWER), None, Some(NEWER)),
+            (None, None, None),
+        ];
+
+        for (lhs, rhs, expected) in cases {
+            let mut merged = with_ts(lhs);
+            merged.merge(with_ts(rhs));
+            assert_eq!(
+                merged.get_arrival_timestamp_millis(),
+                expected,
+                "merging {lhs:?} with {rhs:?}"
+            );
         }
     }
 }

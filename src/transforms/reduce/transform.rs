@@ -1047,4 +1047,61 @@ mod test {
         }))
         .await;
     }
+
+    #[tokio::test]
+    async fn merged_event_keeps_earliest_arrival_timestamp() {
+        let reduce_config = serde_yaml::from_str::<ReduceConfig>(indoc! {"
+            group_by:
+              - id
+            merge_strategies:
+              id: retain
+              message: array
+            max_events: 3
+        "})
+        .unwrap();
+
+        Box::pin(assert_transform_compliance(async move {
+            let (tx, rx) = mpsc::channel(1);
+            let (topology, mut out) = create_topology(ReceiverStream::new(rx), reduce_config).await;
+
+            // Each group receives the earliest timestamp at a different position, so the
+            // result must not depend on arrival order. Events without a timestamp are stamped
+            // with the current time when they enter the topology, which is later than any of
+            // the fixed timestamps below.
+            let groups: [(&str, [Option<i64>; 3], i64); 4] = [
+                ("first", [Some(1_000), Some(2_000), Some(3_000)], 1_000),
+                ("middle", [Some(2_000), Some(1_000), Some(3_000)], 1_000),
+                ("last", [Some(3_000), Some(2_000), Some(1_000)], 1_000),
+                ("partial", [None, Some(2_500), Some(1_500)], 1_500),
+            ];
+
+            for (id, timestamps, _) in &groups {
+                for (idx, timestamp) in timestamps.iter().enumerate() {
+                    let mut event = LogEvent::from(format!("{id} {idx}"));
+                    event.insert(event_path!("id"), *id);
+                    if let Some(timestamp) = timestamp {
+                        event
+                            .metadata_mut()
+                            .set_arrival_timestamp_millis(*timestamp);
+                    }
+                    tx.send(event.into()).await.unwrap();
+                }
+            }
+
+            for (id, _, expected) in &groups {
+                let output = out.recv().await.unwrap().into_log();
+                assert_eq!(output["id"], (*id).into());
+                assert_eq!(
+                    output.metadata().get_arrival_timestamp_millis(),
+                    Some(*expected),
+                    "group {id}"
+                );
+            }
+
+            drop(tx);
+            topology.stop().await;
+            assert_eq!(out.recv().await, None);
+        }))
+        .await;
+    }
 }
