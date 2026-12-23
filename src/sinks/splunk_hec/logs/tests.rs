@@ -19,7 +19,11 @@ use crate::{
     sinks::{
         splunk_hec::{
             common::{EndpointTarget, acknowledgements::HecClientAcknowledgementsConfig},
-            logs::{config::HecLogsSinkConfig, encoder::HecLogsEncoder, sink::process_log},
+            logs::{
+                config::HecLogsSinkConfig,
+                encoder::{HecData, HecEvent, HecLogsEncoder},
+                sink::process_log,
+            },
         },
         util::{
             BatchConfig, Compression, HttpEndpoint, TowerRequestConfig, encoding::Encoder as _,
@@ -215,6 +219,44 @@ fn splunk_encode_log_event_json() {
     assert_eq!(
         event.get("ts_nanos_key").unwrap(),
         &serde_json::Value::from(456_123)
+    );
+}
+
+#[test]
+fn splunk_encode_log_event_json_matches_json_value() {
+    let processed_event = || {
+        let mut processed_event = get_processed_event();
+        let log = &mut processed_event.event;
+        log.insert(event_path!("nested", "z"), 1.5);
+        log.insert(
+            event_path!("nested", "a"),
+            vec![Value::from(true), Value::Null],
+        );
+        processed_event
+    };
+
+    let encoder = hec_encoder(&JsonSerializerConfig::default().into());
+    let mut actual = Vec::new();
+    encoder
+        .encode_input(vec![processed_event()], &mut actual)
+        .unwrap();
+
+    let ProcessedEvent { event, metadata } = processed_event();
+    let mut expected = HecData::new(
+        HecEvent::Json(serde_json::to_value(&event).unwrap()),
+        metadata.fields,
+        metadata.timestamp,
+    );
+    expected.host = metadata
+        .host
+        .map(|host| host.to_string_lossy().into_owned());
+    expected.index = metadata.index;
+    expected.source = metadata.source;
+    expected.sourcetype = metadata.sourcetype;
+
+    assert_eq!(
+        String::from_utf8(actual).unwrap(),
+        serde_json::to_string(&expected).unwrap()
     );
 }
 
