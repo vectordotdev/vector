@@ -404,16 +404,7 @@ async fn topology_changes_disk_buffer_sink_behind_route_output_while_other_outpu
     // `hot` is never drained, so sends eventually back up to the source once the transform is
     // blocked sending to `split.hot`. Requiring consecutive stalls keeps a briefly starved but
     // unblocked transform from ending the loop early.
-    let mut stalled_sends = 0;
-    while stalled_sends < 2 {
-        let sent = timeout(
-            Duration::from_millis(200),
-            input.send_event(Event::Log(LogEvent::from("hot"))),
-        )
-        .await
-        .is_ok();
-        stalled_sends = if sent { 0 } else { stalled_sends + 1 };
-    }
+    send_until_stalled(&mut input, |_| Event::Log(LogEvent::from("hot"))).await;
 
     timeout(
         Duration::from_secs(5),
@@ -525,6 +516,29 @@ fn spawn_reload(
             .await;
         (topology, res)
     })
+}
+
+/// Sends events until the source stalls on backpressure, meaning two consecutive sends time out.
+///
+/// Requiring consecutive stalls keeps a briefly starved but unblocked pipeline from ending the loop
+/// early. A send error or a loop that never stalls fails the test instead of hanging it.
+async fn send_until_stalled(input: &mut SourceSender, mut event: impl FnMut(usize) -> Event) {
+    timeout(Duration::from_secs(10), async {
+        let mut sent = 0;
+        let mut stalled_sends = 0;
+        while stalled_sends < 2 {
+            match timeout(Duration::from_millis(200), input.send_event(event(sent))).await {
+                Ok(result) => {
+                    result.expect("source must stay open while filling the pipeline");
+                    sent += 1;
+                    stalled_sends = 0;
+                }
+                Err(_) => stalled_sends += 1,
+            }
+        }
+    })
+    .await
+    .expect("pipeline must back up to the source");
 }
 
 async fn recv_msg(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
@@ -653,16 +667,10 @@ async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_si
     // Fill `sibling`'s 1-event buffer while `sibling` holds its first event in flight so
     // `transform` stalls sending to `sibling` while still holding `out`'s buffer sender.
     let (batch, status) = BatchNotifier::new_with_receiver();
-    let mut stalled_sends = 0;
-    while stalled_sends < 2 {
-        let sent = timeout(
-            Duration::from_millis(200),
-            input.send_event(Event::Log(LogEvent::from("fill")).with_batch_notifier(&batch)),
-        )
-        .await
-        .is_ok();
-        stalled_sends = if sent { 0 } else { stalled_sends + 1 };
-    }
+    send_until_stalled(&mut input, |_| {
+        Event::Log(LogEvent::from("fill")).with_batch_notifier(&batch)
+    })
+    .await;
     drop(batch);
     assert_eq!(recv_msg(&mut sibling_v1_rx).await, "fill");
     assert_eq!(recv_msg(&mut received_rx).await, "fill");
