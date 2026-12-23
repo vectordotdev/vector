@@ -1810,8 +1810,8 @@ mod test {
 
     #[tokio::test]
     async fn consumer_create_consumer_group_protocol() {
-        // librdkafka ignores the case of the value.
-        for protocol in ["consumer", "Consumer"] {
+        // librdkafka ignores the case of the value and whitespace before it.
+        for protocol in ["consumer", "Consumer", " consumer"] {
             let config = make_group_protocol_config(protocol);
             if let Err(error) = create_consumer(&config, true) {
                 panic!("group.protocol={protocol} was rejected: {error}");
