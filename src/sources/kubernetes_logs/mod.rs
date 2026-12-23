@@ -164,6 +164,9 @@ pub struct Config {
     ///
     /// [global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
     #[configurable(metadata(docs::examples = "/var/local/lib/vector/"))]
+    #[configurable(
+        deprecated = "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
+    )]
     #[configurable(metadata(docs::human_name = "Data Directory"))]
     data_dir: Option<PathBuf>,
 
@@ -689,7 +692,8 @@ impl Source {
         }
         let client = Client::try_from(client_config)?;
 
-        let data_dir = globals.resolve_and_make_data_subdir(config.data_dir.as_ref(), key.id())?;
+        let data_dir =
+            super::util::resolve_checkpoint_data_dir(globals, config.data_dir.as_ref(), key)?;
 
         let include_paths = prepare_include_paths(config)?;
 
