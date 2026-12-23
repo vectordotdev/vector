@@ -123,6 +123,9 @@ components: sinks: elasticsearch: {
 				until it is healthy again. This is managed by a circuit breaker that monitors responses and triggers after a sufficient
 				streak of failures. Once triggered it will enter exponential backoff loop and pass a single request in each iteration
 				to test the endpoint. Once a successful response is received, the circuit breaker will reset.
+
+				The circuit breaker, and with it the `distribution` options, only applies when there is more than one endpoint.
+				With a single endpoint, failed requests are retried according to the `request` options.
 				"""
 		}
 

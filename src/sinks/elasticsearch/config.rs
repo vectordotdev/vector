@@ -1,6 +1,7 @@
 use std::{collections::HashMap, convert::TryFrom};
 
 use futures::{FutureExt, TryFutureExt};
+use tower::ServiceBuilder;
 use vector_lib::{
     configurable::configurable_component,
     event::ObjectMap,
@@ -29,7 +30,9 @@ use crate::{
         },
         util::{
             BatchConfig, Compression, HttpEndpoint, RealtimeSizeBasedDefaultBatchSettings,
-            TowerRequestSettings, http::RequestConfig, service::HealthConfig,
+            TowerRequestSettings,
+            http::RequestConfig,
+            service::{HealthConfig, ServiceBuilderExt},
         },
     },
     template::{ConfinedTemplate, ConfinementConfig, Template, UnconfinedTemplate},
@@ -926,8 +929,6 @@ impl ElasticsearchConfig {
             ElasticsearchCommon::parse_many(self, distribution, cx.proxy(), &client).await?;
         let common = commons[0].clone();
 
-        let health_config = validated.health_config.clone();
-
         let services = commons
             .iter()
             .map(|common| {
@@ -940,19 +941,40 @@ impl ElasticsearchConfig {
             })
             .collect::<Vec<_>>();
 
-        let service = validated.request_limits.clone().distributed_service(
-            &ElasticsearchRetryLogic {
-                retry_partial: self.request_retry_partial,
-            },
-            services,
-            &health_config,
-            &ElasticsearchHealthLogic,
-            1,
-        );
+        let request_limits = validated.request_limits.clone();
+        let batch_settings = validated.batch_settings;
+        let retry_logic = ElasticsearchRetryLogic {
+            retry_partial: self.request_retry_partial,
+        };
 
-        let sink = ElasticsearchSink::new(&common, self, service, validated.batch_settings);
+        let stream = if services.len() == 1 {
+            // There is no other endpoint to send to, so a circuit breaker would only delay recovery.
+            let service = ServiceBuilder::new()
+                .settings(request_limits, retry_logic)
+                .service(services.into_iter().next().expect("one service").1);
 
-        let stream = VectorSink::from_event_streamsink(sink);
+            VectorSink::from_event_streamsink(ElasticsearchSink::new(
+                &common,
+                self,
+                service,
+                batch_settings,
+            ))
+        } else {
+            let service = request_limits.distributed_service(
+                &retry_logic,
+                services,
+                &validated.health_config,
+                &ElasticsearchHealthLogic,
+                1,
+            );
+
+            VectorSink::from_event_streamsink(ElasticsearchSink::new(
+                &common,
+                self,
+                service,
+                batch_settings,
+            ))
+        };
 
         let healthcheck = futures::future::select_ok(
             commons
