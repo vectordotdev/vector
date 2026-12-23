@@ -1,20 +1,21 @@
 use metrics::Counter;
 use vector_lib::{
     NamedInternalEvent, counter,
-    internal_event::{ComponentEventsDropped, CounterName, INTENTIONAL, InternalEvent, emit},
+    internal_event::{
+        ComponentEventsDropped, Count, CounterName, INTENTIONAL, InternalEvent, emit,
+    },
+    registered_event,
 };
 
-pub(crate) struct AggregateEventRecorded(Counter);
-
-impl AggregateEventRecorded {
-    pub(crate) fn new() -> Self {
-        Self(counter!(CounterName::AggregateEventsRecordedTotal))
+registered_event!(
+    AggregateEventRecorded => {
+        events_recorded: Counter = counter!(CounterName::AggregateEventsRecordedTotal),
     }
 
-    pub(crate) fn emit(&self) {
-        self.0.increment(1);
+    fn emit(&self, data: Count) {
+        self.events_recorded.increment(data.0 as u64);
     }
-}
+);
 
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct AggregateFlushed;
@@ -25,17 +26,15 @@ impl InternalEvent for AggregateFlushed {
     }
 }
 
-pub(crate) struct AggregateUpdateFailed(Counter);
-
-impl AggregateUpdateFailed {
-    pub(crate) fn new() -> Self {
-        Self(counter!(CounterName::AggregateFailedUpdatesTotal))
+registered_event!(
+    AggregateUpdateFailed => {
+        updates_failed: Counter = counter!(CounterName::AggregateFailedUpdatesTotal),
     }
 
-    pub(crate) fn emit(&self) {
-        self.0.increment(1);
+    fn emit(&self, data: Count) {
+        self.updates_failed.increment(data.0 as u64);
     }
-}
+);
 
 #[derive(Debug, NamedInternalEvent)]
 pub(crate) struct AggregateEventDropped {
@@ -55,6 +54,7 @@ impl InternalEvent for AggregateEventDropped {
 mod tests {
     use vector_lib::{
         event::{Metric, MetricValue},
+        internal_event::{InternalEventHandle, register},
         metrics::Controller,
     };
 
@@ -83,7 +83,7 @@ mod tests {
     // https://github.com/vectordotdev/vector/issues/23659
     #[allow(clippy::float_cmp, reason = "Counters are exact integers")]
     fn emits_only_aggregate_failed_updates_total() {
-        let metrics = capture_metrics(|| AggregateUpdateFailed::new().emit());
+        let metrics = capture_metrics(|| register(AggregateUpdateFailed).emit_one());
 
         let total = assert_single_metric(&metrics, "aggregate_failed_updates_total");
         assert!(

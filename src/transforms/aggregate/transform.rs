@@ -1,5 +1,5 @@
 use super::{AggregateConfig, AggregationMode, LateEventsStrategy};
-use vector_lib::internal_event::emit;
+use vector_lib::internal_event::{InternalEventHandle, Registered, emit, register};
 
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
@@ -95,8 +95,8 @@ pub struct Aggregate {
         BTreeMap<BucketKey, HashMap<MetricSeries, Vec<MetricEntry>>>,
     pub(crate) watermark: Option<BucketKey>,
     pub(crate) config: AggregateConfig,
-    pub(crate) events_recorded: AggregateEventRecorded,
-    pub(crate) updates_failed: AggregateUpdateFailed,
+    pub(crate) events_recorded: Registered<AggregateEventRecorded>,
+    pub(crate) updates_failed: Registered<AggregateUpdateFailed>,
 }
 
 /// Upper bound for any millisecond-valued duration field that is later cast
@@ -153,8 +153,8 @@ impl Aggregate {
             event_time_multi_buckets: BTreeMap::default(),
             watermark: None,
             config: config.clone(),
-            events_recorded: AggregateEventRecorded::new(),
-            updates_failed: AggregateUpdateFailed::new(),
+            events_recorded: register(AggregateEventRecorded),
+            updates_failed: register(AggregateUpdateFailed),
         })
     }
 
@@ -210,7 +210,7 @@ impl Aggregate {
             }
         }
 
-        self.events_recorded.emit();
+        self.events_recorded.emit_one();
         None
     }
 
@@ -284,7 +284,7 @@ impl Aggregate {
                 if existing.0.kind == data.kind && existing.0.update(&data) {
                     existing.1.merge(metadata);
                 } else {
-                    self.updates_failed.emit();
+                    self.updates_failed.emit_one();
                     *existing = (data, metadata);
                 }
             }
@@ -311,7 +311,7 @@ impl Aggregate {
         // kind must not gate the update or mixed-kind series get undercounted.
         existing.1.merge(metadata);
         if !existing.0.update(&count_data) {
-            self.updates_failed.emit();
+            self.updates_failed.emit_one();
         }
     }
 
@@ -341,7 +341,7 @@ impl Aggregate {
                         }
                     }
                 } else {
-                    self.updates_failed.emit();
+                    self.updates_failed.emit_one();
                     *existing = (data, metadata);
                 }
             }
@@ -384,7 +384,7 @@ impl Aggregate {
                 && metric.data().kind == prev_entry.0.kind
                 && !metric.subtract(&prev_entry.0)
             {
-                self.updates_failed.emit();
+                self.updates_failed.emit_one();
             }
             output.push(Event::Metric(metric));
         }
@@ -405,7 +405,7 @@ impl Aggregate {
             for (data, metadata) in entries.iter().skip(1) {
                 if !final_sum.update(data) {
                     // Incompatible types, skip this metric
-                    self.updates_failed.emit();
+                    self.updates_failed.emit_one();
                     continue 'outer;
                 }
                 final_metadata.merge(metadata.clone());
