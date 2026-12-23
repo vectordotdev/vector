@@ -8,7 +8,6 @@ use vector_lib::internal_event::{emit, register};
 
 use bytes::Bytes;
 use futures::StreamExt;
-use listenfd::ListenFd;
 use serde_with::serde_as;
 use smallvec::{SmallVec, smallvec};
 use tokio_util::udp::UdpFramed;
@@ -351,16 +350,13 @@ async fn statsd_udp(
     shutdown: ShutdownSignal,
     mut out: SourceSender,
 ) -> Result<(), super::SourceError> {
-    let listenfd = ListenFd::from_env();
-    let socket = try_bind_udp_socket(config.address, listenfd)
-        .await
-        .map_err(|error| {
-            emit(SocketBindError {
-                mode: SocketMode::Udp,
-                error: &error,
-            });
-            super::SourceError::from(error)
-        })?;
+    let socket = try_bind_udp_socket(config.address).await.map_err(|error| {
+        emit(SocketBindError {
+            mode: SocketMode::Udp,
+            error: &error,
+        });
+        super::SourceError::from(error)
+    })?;
 
     if let Some(receive_buffer_bytes) = config.receive_buffer_bytes
         && let Err(error) = net::set_receive_buffer_size(&socket, receive_buffer_bytes)

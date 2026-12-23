@@ -4,7 +4,6 @@ use vector_lib::internal_event::{emit, register};
 use bytes::BytesMut;
 use chrono::Utc;
 use futures::{StreamExt, stream::poll_fn};
-use listenfd::ListenFd;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     codecs::{
@@ -183,16 +182,13 @@ pub(super) fn udp(
     log_namespace: LogNamespace,
 ) -> Source {
     Box::pin(async move {
-        let listenfd = ListenFd::from_env();
-        let socket = try_bind_udp_socket(config.address, listenfd)
-            .await
-            .map_err(|error| {
-                emit(SocketBindError {
-                    mode: SocketMode::Udp,
-                    error: &error,
-                });
-                SourceError::from(error)
-            })?;
+        let socket = try_bind_udp_socket(config.address).await.map_err(|error| {
+            emit(SocketBindError {
+                mode: SocketMode::Udp,
+                error: &error,
+            });
+            SourceError::from(error)
+        })?;
 
         if !config.multicast_groups.is_empty() {
             socket.set_multicast_loop_v4(true).unwrap();

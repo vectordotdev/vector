@@ -22,7 +22,6 @@ use futures::{
 };
 use futures_util::{Future, FutureExt, future::BoxFuture};
 use ipnet::IpNet;
-use listenfd::ListenFd;
 use tokio::{
     self,
     io::{AsyncRead, AsyncWrite},
@@ -419,10 +418,8 @@ pub fn build_framestream_tcp_source(
     let tls = frame_handler.tls();
 
     Ok(Box::pin(async move {
-        let listenfd = ListenFd::from_env();
         let listener = try_bind_tcp_listener(
             addr,
-            listenfd,
             &tls,
             None, // tls_reloader: not wired for this source
             frame_handler.allowed_origins().map(<[IpNet]>::to_vec),
