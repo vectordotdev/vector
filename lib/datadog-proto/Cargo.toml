@@ -10,10 +10,30 @@ publish = false
 workspace = true
 
 [dependencies]
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+fixed_decimal = { workspace = true, optional = true }
+ordered-float = { workspace = true, optional = true }
 prost = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
+vector-core = { path = "../vector-core", default-features = false, optional = true }
+
+[features]
+vector-events = [
+  "dep:base64",
+  "dep:bytes",
+  "dep:chrono",
+  "dep:fixed_decimal",
+  "dep:ordered-float",
+  "dep:serde_json",
+  "dep:vector-core",
+]
 
 [build-dependencies]
 prost-build.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+similar-asserts.workspace = true
+vrl.workspace = true

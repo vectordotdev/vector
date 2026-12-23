@@ -78,6 +78,15 @@ pub fn split_trace_id(trace_id: &[u8]) -> (u64, u64) {
     (u64::from_be_bytes(high), u64::from_be_bytes(low))
 }
 
+/// Encode a Datadog 64-bit identifier as 16 lowercase hexadecimal characters.
+///
+/// Vector's integer `Value` is `i64`, so casting a Datadog `uint64` ID would wrap any value
+/// above `i64::MAX`. A fixed-width hex string preserves the full unsigned range.
+#[must_use]
+pub fn encode_u64_id_hex(id: u64) -> String {
+    format!("{id:016x}")
+}
+
 /// Joins the high and low halves of a trace ID into a 16-byte big-endian ID.
 #[must_use]
 pub fn join_trace_id(high: u64, low: u64) -> [u8; 16] {
@@ -141,7 +150,7 @@ mod tests {
     use proptest::{collection::vec, prelude::*};
 
     use super::{
-        InvalidStringRef, StringTable, format_sampling_mechanism, join_trace_id,
+        InvalidStringRef, StringTable, encode_u64_id_hex, format_sampling_mechanism, join_trace_id,
         parse_sampling_mechanism, span_kind_from_name, span_kind_name, split_trace_id,
     };
     use crate::trace::idx::SpanKind;
@@ -187,6 +196,14 @@ mod tests {
             split_trace_id(&overlong),
             (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210)
         );
+    }
+
+    #[test]
+    fn encode_u64_id_hex_is_fixed_width_lowercase() {
+        assert_eq!(encode_u64_id_hex(0), "0000000000000000");
+        assert_eq!(encode_u64_id_hex(999), "00000000000003e7");
+        assert_eq!(encode_u64_id_hex(1u64 << 63), "8000000000000000");
+        assert_eq!(encode_u64_id_hex(u64::MAX), "ffffffffffffffff");
     }
 
     #[test]
