@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use futures::TryFutureExt;
 use prost::Message;
 use smallvec::SmallVec;
-use tonic::{Request, Response, Status, body::Body as TonicBody};
+use tonic::{Request, Response, Status, body::Body as TonicBody, metadata::MetadataMap};
 use vector_lib::opentelemetry::proto::metrics::v1::ResourceMetrics;
 use vector_lib::opentelemetry::proto::trace::v1::ResourceSpans;
 use vector_lib::{
@@ -28,12 +30,16 @@ use vector_lib::{
 use crate::{
     SourceSender,
     internal_events::{EventsReceived, StreamClosedError},
-    sources::opentelemetry::{
-        config::{LOGS, METRICS, TRACES},
-        request_control::{
-            AcknowledgementFailure, MiddlewareError, PendingAcknowledgement,
-            SharedPendingAcknowledgement,
+    sources::{
+        http_server::HttpConfigParamKind,
+        opentelemetry::{
+            config::{LOGS, METRICS, OpentelemetryConfig, TRACES},
+            request_control::{
+                AcknowledgementFailure, MiddlewareError, PendingAcknowledgement,
+                SharedPendingAcknowledgement,
+            },
         },
+        util::add_headers,
     },
 };
 
@@ -48,6 +54,7 @@ pub(super) struct Service {
     pub events_received: Registered<EventsReceived>,
     pub log_namespace: LogNamespace,
     pub deserializer: Option<OtlpDeserializer>,
+    pub headers: Arc<[HttpConfigParamKind]>,
 }
 
 #[tonic::async_trait]
@@ -56,21 +63,21 @@ impl TraceService for Service {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        let events = if let Some(deserializer) = self.deserializer.as_ref() {
-            let raw_bytes = request.get_ref().encode_to_vec();
-            let bytes = bytes::Bytes::from(raw_bytes);
+        let (metadata, _, inner) = request.into_parts();
+        let mut events = if let Some(deserializer) = self.deserializer.as_ref() {
+            let bytes = bytes::Bytes::from(inner.encode_to_vec());
             deserializer
                 .parse(bytes, self.log_namespace)
                 .map_err(|e| Status::invalid_argument(e.to_string()))
                 .map(SmallVec::into_vec)?
         } else {
-            request
-                .into_inner()
+            inner
                 .resource_spans
                 .into_iter()
                 .flat_map(ResourceSpans::into_event_iter)
                 .collect()
         };
+        self.enrich_events(&mut events, metadata);
         let receiver = self.handle_events(events, TRACES).await?;
 
         Ok(response_with_acknowledgement(
@@ -88,21 +95,21 @@ impl LogsService for Service {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let events = if let Some(deserializer) = self.deserializer.as_ref() {
-            let raw_bytes = request.get_ref().encode_to_vec();
-            let bytes = bytes::Bytes::from(raw_bytes);
+        let (metadata, _, inner) = request.into_parts();
+        let mut events = if let Some(deserializer) = self.deserializer.as_ref() {
+            let bytes = bytes::Bytes::from(inner.encode_to_vec());
             deserializer
                 .parse(bytes, self.log_namespace)
                 .map_err(|e| Status::invalid_argument(e.to_string()))
                 .map(SmallVec::into_vec)?
         } else {
-            request
-                .into_inner()
+            inner
                 .resource_logs
                 .into_iter()
                 .flat_map(|v| v.into_event_iter(self.log_namespace))
                 .collect()
         };
+        self.enrich_events(&mut events, metadata);
         let receiver = self.handle_events(events, LOGS).await?;
 
         Ok(response_with_acknowledgement(
@@ -120,23 +127,22 @@ impl MetricsService for Service {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
-        let events = if let Some(deserializer) = self.deserializer.as_ref() {
-            let raw_bytes = request.get_ref().encode_to_vec();
+        let (metadata, _, inner) = request.into_parts();
+        let mut events = if let Some(deserializer) = self.deserializer.as_ref() {
             // Major caveat here, the output event will be logs.
-            let bytes = bytes::Bytes::from(raw_bytes);
+            let bytes = bytes::Bytes::from(inner.encode_to_vec());
             deserializer
                 .parse(bytes, self.log_namespace)
                 .map_err(|e| Status::invalid_argument(e.to_string()))
                 .map(SmallVec::into_vec)?
         } else {
-            request
-                .into_inner()
+            inner
                 .resource_metrics
                 .into_iter()
                 .flat_map(ResourceMetrics::into_event_iter)
                 .collect()
         };
-
+        self.enrich_events(&mut events, metadata);
         let receiver = self.handle_events(events, METRICS).await?;
 
         Ok(response_with_acknowledgement(
@@ -149,6 +155,18 @@ impl MetricsService for Service {
 }
 
 impl Service {
+    fn enrich_events(&self, events: &mut [Event], metadata: MetadataMap) {
+        if !self.headers.is_empty() {
+            let headers = metadata.into_headers();
+            add_headers(
+                events,
+                &self.headers,
+                &headers,
+                self.log_namespace,
+                OpentelemetryConfig::NAME,
+            );
+        }
+    }
     async fn handle_events(
         &self,
         mut events: Vec<Event>,
