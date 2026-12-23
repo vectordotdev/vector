@@ -51,7 +51,7 @@ components: sources: prometheus_scrape: {
 	}
 
 	configuration: generated.components.sources.prometheus_scrape.configuration & {
-		endpoints: warnings: ["You must explicitly add the path to your endpoints. Vector will _not_ automatically add `/metrics`."]
+		endpoints: warnings: ["You must explicitly add the path to URL endpoints. Vector will _not_ automatically add `/metrics`."]
 	}
 
 	how_it_works: {
@@ -76,6 +76,24 @@ components: sources: prometheus_scrape: {
 							"match[]":
 								- '{job="somejob"}'
 								- '{__name__=~"job:.*"}'
+				```
+				"""
+		}
+
+		unix_sockets: {
+			title: "Unix sockets"
+			body: """
+				On Unix-like systems, an `endpoints` entry can be a Unix socket instead of a URL.
+				Vector scrapes the socket over plain HTTP, without TLS or a proxy.
+
+				```yaml
+				sources:
+				  prometheus:
+				    type: prometheus_scrape
+				    endpoints:
+				      - http://localhost:9090/metrics
+				      - socket_path: /var/run/app.sock
+				        metrics_path: /api/v1/metrics
 				```
 				"""
 		}
