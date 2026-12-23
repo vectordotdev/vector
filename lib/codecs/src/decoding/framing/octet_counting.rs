@@ -244,14 +244,18 @@ impl OctetCountingDecoder {
             .map(|state| self.octet_decode(state, src))
     }
 
-    /// Newline fallback on raw bytes. Enforces `max_length` incrementally,
-    /// unlike the underlying decoder (which only checks at the delimiter):
+    /// Newline fallback on raw bytes. Enforces `max_length` incrementally:
     /// past the limit with no newline in sight, discard up to the next
     /// newline (as `LinesCodec` did), so a never-terminating sender cannot
     /// grow the buffer unbounded.
+    ///
+    /// The underlying decoder can discard partial frames too, but must not do
+    /// so here: with both tracking a discarded frame, the one that misses its
+    /// newline would go on to drop the next valid frame. It is therefore only
+    /// ever given complete lines.
     fn newline_decode(&mut self, src: &mut BytesMut) -> Result<Option<Bytes>, BoxedFramingError> {
         loop {
-            if self.newline_discarding {
+            let line_end = if self.newline_discarding {
                 // Discard the remainder of the oversized frame up to its newline.
                 match memchr(b'\n', src) {
                     Some(pos) => {
@@ -266,10 +270,11 @@ impl OctetCountingDecoder {
                     None => src.advance(src.len()),
                 }
                 self.newline_scan_pos = 0;
+                return Ok(None);
             } else {
                 // The buffer may have shrunk (e.g. via `decode_eof`); clamp the cursor.
                 self.newline_scan_pos = self.newline_scan_pos.min(src.len());
-                if memchr(b'\n', &src[self.newline_scan_pos..]).is_none() {
+                let Some(offset) = memchr(b'\n', &src[self.newline_scan_pos..]) else {
                     // Partial line: only scan newly arrived bytes next call
                     // (the old `LinesCodec` `next_index` cursor).
                     self.newline_scan_pos = src.len();
@@ -285,23 +290,20 @@ impl OctetCountingDecoder {
                         self.newline_scan_pos = 0;
                     }
                     return Ok(None);
-                }
+                };
                 // Complete line available; the underlying decoder rescans
                 // for the delimiter once (linear, same as framing itself).
+                let line_end = self.newline_scan_pos + offset + 1;
                 self.newline_scan_pos = 0;
-            }
-            let before = src.len();
-            let frame = self.other.decode(src)?;
+                line_end
+            };
+            let frame = self.other.decode(&mut src.split_to(line_end))?;
             if frame.is_some() {
                 return Ok(frame);
             }
-            if src.len() == before {
-                // No progress without more input.
-                return Ok(None);
-            }
-            // The decoder skipped an oversized line and left a remainder:
-            // re-check it now so an oversized partial tail enters discard
-            // mode instead of waiting for (and buffering) more reads.
+            // The decoder skipped an oversized line: check the remainder now
+            // so an oversized partial tail enters discard mode instead of
+            // waiting for (and buffering) more reads.
         }
     }
 }
@@ -573,6 +575,28 @@ mod tests {
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty());
         assert!(decoder.newline_discarding);
+    }
+
+    #[test]
+    fn non_octet_decode_keeps_frame_after_repeated_discards() {
+        let mut decoder = OctetCountingDecoder::new_with_max_length(5);
+        let mut buffer = BytesMut::new();
+
+        // An oversized line followed by an oversized line that spans several
+        // reads: only those two are dropped, not the valid frame after them.
+        for chunk in [&b"toolong\nalsotoolong"[..], &b"stillgoing"[..]] {
+            buffer.put(chunk);
+            assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+            assert!(buffer.is_empty());
+        }
+
+        buffer.put(&b"end\nok\nfine\n"[..]);
+        for expected in ["ok", "fine"] {
+            assert_eq!(
+                Ok(Some(expected.into())),
+                decoder.decode(&mut buffer).map_err(|_| false)
+            );
+        }
     }
 
     #[test]
