@@ -50,6 +50,8 @@ generated: components: sources: windows_event_log: configuration: {
 		}
 	}
 	data_dir: {
+		deprecated:         true
+		deprecated_message: "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
 		description: """
 			The directory where checkpoint data is stored.
 

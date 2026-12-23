@@ -1410,12 +1410,12 @@ async fn receive_exponential_histogram_metric() {
                 MetricValue::AggregatedHistogram {
                     buckets: vec![
                         Bucket {
-                            count: 1,
-                            upper_limit: -0.840_896_415_253_714_6,
-                        },
-                        Bucket {
                             count: 2,
                             upper_limit: -1.0,
+                        },
+                        Bucket {
+                            count: 1,
+                            upper_limit: -0.840_896_415_253_714_6,
                         },
                         Bucket {
                             count: 1,

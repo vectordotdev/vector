@@ -204,6 +204,7 @@ futures-util = { version = "0.3.29", default-features = false }
 glob = { version = "0.3.3", default-features = false }
 hickory-proto = { version = "0.26.1", default-features = false, features = ["dnssec-ring"] }
 http = { version = "1.0", default-features = false, features = ["std"] }
+hyperlocal = { version = "0.9.1", default-features = false, features = ["client"] }
 indexmap = { version = "2.11.0", default-features = false, features = ["serde", "std"] }
 indoc = { version = "2.0.7" }
 inventory = { version = "0.3" }
@@ -537,6 +538,9 @@ tikv-jemallocator = { version = "0.7.0", default-features = false, features = ["
 dnsmsg-parser = { path = "lib/dnsmsg-parser", optional = true }
 dnstap-parser = { path = "lib/vector-vrl/dnstap-parser", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = { version = "0.5.0", optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs = { version = "0.18.0", default-features = false }
 # antithesis-instrumentation links a native .a via ELF .init_array -- Linux only.
@@ -581,11 +585,6 @@ vrl.workspace = true
 wiremock = "0.6.4"
 # `zdict_builder` exposes dictionary training, used only to build test fixtures.
 zstd = { workspace = true, features = ["zdict_builder"] }
-
-[patch.crates-io]
-# The `heim` crates depend on `ntapi` 0.3.7 on Windows, but that version has an
-# unaligned access bug fixed in the following revision.
-ntapi = { git = "https://github.com/MSxDOS/ntapi.git", rev = "24fc1e47677fc9f6e38e5f154e6011dc9b270da6" }
 
 [features]
 # Default features for *-unknown-linux-gnu and *-apple-darwin.
@@ -807,10 +806,12 @@ sources-fluent = ["dep:base64", "sources-utils-net-tcp", "sources-utils-net-unix
 sources-gcp_pubsub = ["gcp", "dep:h2", "dep:prost", "dep:prost-types", "protobuf-build", "dep:tonic", "dep:tonic-prost"]
 sources-heroku_logs = ["sources-utils-http", "sources-utils-http-query", "sources-http_server"]
 sources-host_metrics = [
-  "heim/cpu",
+  "dep:mach2",
   "heim/memory",
   "heim/net",
+  "windows/Wdk_System_SystemInformation",
   "windows/Win32_System_SystemInformation",
+  "windows/Win32_System_WindowsProgramming",
 ]
 sources-http_client = ["sources-utils-http-client"]
 sources-http_server = ["sources-utils-http", "sources-utils-http-headers", "sources-utils-http-query"]
@@ -840,7 +841,7 @@ sources-opentelemetry = [
 ]
 sources-postgresql_metrics = ["dep:postgres-openssl", "dep:tokio-postgres"]
 sources-prometheus = ["sources-prometheus_scrape", "sources-prometheus_remote_write", "sources-prometheus_pushgateway"]
-sources-prometheus_scrape = ["sinks-prometheus", "sources-utils-http-client", "vector-lib/prometheus"]
+sources-prometheus_scrape = ["sinks-prometheus", "sources-utils-http-client", "vector-lib/prometheus", "dep:hex"]
 sources-prometheus_remote_write = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-prometheus_pushgateway = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-pulsar = ["dep:pulsar"]

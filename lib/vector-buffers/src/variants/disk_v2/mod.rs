@@ -202,7 +202,7 @@ use self::ledger::Ledger;
 pub use self::{
     common::{DiskBufferConfig, DiskBufferConfigBuilder},
     io::{Filesystem, ProductionFilesystem},
-    ledger::LedgerLoadCreateError,
+    ledger::{LedgerLoadCreateError, wait_for_disk_buffer_lock_release},
     reader::{BufferReader, ReaderError},
     writer::{BufferWriter, TryWriteOutcome, WriterError},
 };
