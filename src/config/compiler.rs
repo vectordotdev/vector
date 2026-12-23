@@ -227,11 +227,23 @@ impl InputMatcher {
     }
 }
 
+/// Returns true if `glob::Pattern::new` would accept `input` and match only `input` itself.
+/// On Windows `glob` treats `/` and `\` as equivalent, so inputs containing either are not literal.
+fn is_literal_input(input: &str) -> bool {
+    let needs_glob =
+        input.contains(['*', '?', '[', ']']) || (cfg!(windows) && input.contains(['/', '\\']));
+    !needs_glob
+}
+
 // https://github.com/vectordotdev/vector/issues/23659
 #[allow(clippy::similar_names, reason = "Naming cleanup deferred")]
 fn expand_globs_inner(inputs: &mut Inputs<String>, id: &str, candidates: &IndexSet<String>) {
     let raw_inputs = std::mem::take(inputs);
     for raw_input in raw_inputs {
+        if is_literal_input(&raw_input) {
+            inputs.extend(Some(raw_input));
+            continue;
+        }
         let matcher = glob::Pattern::new(&raw_input).map_or_else(
             |error| {
                 warn!(message = "Invalid glob pattern for input.", component_id = %id, %error);
@@ -325,5 +337,120 @@ mod test {
                 output.component
             })
             .collect()
+    }
+
+    fn expand_globs_reference(
+        raw_inputs: &[&str],
+        id: &str,
+        candidates: &IndexSet<String>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for &raw in raw_inputs {
+            let matcher = glob::Pattern::new(raw).map_or_else(
+                |_| InputMatcher::String(raw.to_owned()),
+                InputMatcher::Pattern,
+            );
+            let mut found = false;
+            for candidate in candidates {
+                if matcher.matches(candidate) && candidate != id {
+                    found = true;
+                    out.push(candidate.clone());
+                }
+            }
+            if !found {
+                out.push(raw.to_owned());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn expand_globs_literal_fastpath_matches_glob_semantics() {
+        let candidates: IndexSet<String> = ["foo", "bar", "self_comp", "a\\b", "a\\xb", "\\"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // Cover normal literal, unmatched literal, self-reference, invalid globs,
+        // escaped-looking inputs (with and without metacharacters), path separators,
+        // empty input, and standard globs.
+        let raw = [
+            "foo",
+            "missing",
+            "self_comp",
+            "[invalid",
+            "[abc",
+            "a***b",
+            "a\\*b",
+            "a\\?b",
+            "a\\[b",
+            "a\\]b",
+            "a\\b",
+            "\\",
+            "a/b",
+            "",
+            "f*",
+            "b?r",
+        ];
+
+        let mut inputs = Inputs::from(raw.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        expand_globs_inner(&mut inputs, "self_comp", &candidates);
+        let expanded: Vec<String> = inputs.into_iter().collect();
+
+        let reference = expand_globs_reference(&raw, "self_comp", &candidates);
+        assert_eq!(expanded, reference);
+
+        let expected_sep = if cfg!(windows) { "a\\b" } else { "a/b" };
+        assert_eq!(
+            expanded,
+            vec![
+                "foo",
+                "missing",
+                "self_comp",
+                "[invalid",
+                "[abc",
+                "a***b",
+                "a\\b",
+                "a\\xb",
+                "a\\xb",
+                "a\\[b",
+                "a\\]b",
+                "a\\b",
+                "\\",
+                expected_sep,
+                "",
+                "foo",
+                "bar",
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_globs_are_not_literal() {
+        // These must reach `glob::Pattern::new` so that the warning is still logged.
+        for input in ["[invalid", "[abc", "a***b"] {
+            assert!(glob::Pattern::new(input).is_err());
+            assert!(!is_literal_input(input));
+        }
+        assert!(is_literal_input("foo.bar"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expand_globs_windows_separator_equivalence() {
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            (&["a\\b"], &["a/b"], &["a\\b"]),
+            (&["a\\b", "a/b"], &["a/b"], &["a\\b", "a/b"]),
+            (&["a/b"], &["a\\b"], &["a/b"]),
+        ];
+
+        for &(cand_list, raw, expected) in cases {
+            let candidates: IndexSet<String> = cand_list.iter().map(|s| (*s).to_owned()).collect();
+            let mut inputs = Inputs::from(raw.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+            expand_globs_inner(&mut inputs, "sink", &candidates);
+            let expanded: Vec<String> = inputs.into_iter().collect();
+            assert_eq!(expanded, expand_globs_reference(raw, "sink", &candidates));
+            assert_eq!(expanded, expected);
+        }
     }
 }
