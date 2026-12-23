@@ -109,7 +109,7 @@ services:
         condition: service_completed_successfully
     volumes:
       - type: bind
-        source: ../data/vector_otlp.yaml
+        source: ../data/${CONFIG_VECTOR_CONFIG}
         target: /etc/vector/vector.yaml
         read_only: true
       - type: volume

@@ -8,7 +8,8 @@ test_filter: "opentelemetry::traces::"
 runner:
   needs_docker_socket: true
 
-matrix: {}
+matrix:
+  vector_config: ["vector_otlp.yaml", "vector_grpc.yaml"]
 
 # Only trigger this integration test if relevant OTEL source/sink files change
 paths:
