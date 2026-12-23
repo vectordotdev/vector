@@ -107,15 +107,15 @@ pub trait RequestBuilder<Input> {
         // of clash-y with `Self::Metadata`.
         let mut compressor = Compressor::from(self.compression());
         let is_compressed = compressor.is_compressed();
-        let (_, json_size) = encode_to_writer(self.encoder(), events, &mut compressor)?;
+        let (uncompressed_byte_size, json_size) =
+            encode_to_writer(self.encoder(), events, &mut compressor)?;
 
         let payload = compressor
             .finish()
             .map_err(|error| PreparationError::Transient(error.into()))?
             .freeze();
         let result = if is_compressed {
-            let compressed_byte_size = payload.len();
-            EncodeResult::compressed(payload.into(), compressed_byte_size, json_size)
+            EncodeResult::compressed(payload.into(), uncompressed_byte_size, json_size)
         } else {
             EncodeResult::uncompressed(payload.into(), json_size)
         };
@@ -226,6 +226,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::sinks::util::encoding::write_all;
 
     #[tokio::test]
     async fn encoding_distinguishes_serialization_and_writer_failures() {
@@ -289,5 +290,88 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(status.await, expected);
         }
+    }
+
+    struct BytesEncoder;
+
+    impl Encoder<Vec<u8>> for BytesEncoder {
+        fn encode_input(
+            &self,
+            input: Vec<u8>,
+            writer: &mut dyn io::Write,
+        ) -> io::Result<(usize, GroupedCountByteSize)> {
+            write_all(writer, 1, &input)?;
+            Ok((input.len(), GroupedCountByteSize::new_untagged()))
+        }
+    }
+
+    struct TestRequestBuilder {
+        compression: Compression,
+    }
+
+    impl RequestBuilder<Vec<u8>> for TestRequestBuilder {
+        type Metadata = ();
+        type Events = Vec<u8>;
+        type Encoder = BytesEncoder;
+        type Payload = Bytes;
+        type Request = ();
+        type Error = io::Error;
+
+        fn compression(&self) -> Compression {
+            self.compression
+        }
+
+        fn encoder(&self) -> &Self::Encoder {
+            &BytesEncoder
+        }
+
+        fn split_input(&self, input: Vec<u8>) -> RequestParts<Self::Metadata, Self::Events> {
+            RequestParts {
+                metadata: (),
+                request_metadata_builder: RequestMetadataBuilder::default(),
+                events: input,
+                finalizers: EventFinalizers::default(),
+            }
+        }
+
+        fn build_request(
+            &self,
+            _metadata: Self::Metadata,
+            _finalizers: EventFinalizers,
+            _request_metadata: RequestMetadata,
+            _payload: EncodeResult<Self::Payload>,
+        ) -> Self::Request {
+        }
+    }
+
+    #[test]
+    fn encode_events_reports_size_before_compression() {
+        let input = b"hello world ".repeat(100);
+        let builder = TestRequestBuilder {
+            compression: Compression::gzip_default(),
+        };
+
+        let result = builder.encode_events(input.clone()).unwrap();
+        let compressed_len = result.payload.len();
+        assert!(compressed_len < input.len());
+        assert_eq!(result.uncompressed_byte_size, input.len());
+        assert_eq!(result.compressed_byte_size, Some(compressed_len));
+
+        let metadata = RequestMetadataBuilder::default().build(&result);
+        assert_eq!(metadata.request_encoded_size(), input.len());
+        assert_eq!(metadata.request_wire_size(), compressed_len);
+    }
+
+    #[test]
+    fn encode_events_without_compression() {
+        let input = b"hello world ".repeat(100);
+        let builder = TestRequestBuilder {
+            compression: Compression::None,
+        };
+
+        let result = builder.encode_events(input.clone()).unwrap();
+        assert_eq!(result.payload.len(), input.len());
+        assert_eq!(result.uncompressed_byte_size, input.len());
+        assert_eq!(result.compressed_byte_size, None);
     }
 }
