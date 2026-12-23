@@ -179,6 +179,36 @@ impl<E: std::fmt::Display> InternalEvent for SocketMulticastGroupJoinError<E> {
     }
 }
 
+/// Reason tag for [`SocketPacketsDropped`] when the kernel drops packets because the socket's
+/// receive buffer overflowed (`SO_RXQ_OVFL`).
+pub const RECEIVE_BUFFER_OVERFLOW: &str = "receive_buffer_overflow";
+
+#[derive(Debug, NamedInternalEvent)]
+pub struct SocketPacketsDropped {
+    pub mode: SocketMode,
+    pub count: u64,
+    pub reason: &'static str,
+}
+
+impl InternalEvent for SocketPacketsDropped {
+    fn emit(self) {
+        let mode = self.mode.as_str();
+        warn!(
+            message = "Kernel dropped packets before they could be read from the socket. Consider increasing `receive_buffer_bytes` and the host's `net.core.rmem_max`.",
+            dropped_packets = self.count,
+            %mode,
+            reason = self.reason,
+            internal_log_rate_limit = true,
+        );
+        counter!(
+            CounterName::SocketDroppedPacketsTotal,
+            "mode" => mode,
+            "reason" => self.reason,
+        )
+        .increment(self.count);
+    }
+}
+
 #[derive(Debug, NamedInternalEvent)]
 pub struct SocketReceiveError<E> {
     pub mode: SocketMode,
