@@ -138,6 +138,10 @@ pub struct KafkaSourceConfig {
     auto_offset_reset: String,
 
     /// The Kafka session timeout.
+    ///
+    /// This is not sent to Kafka if `group.protocol` is set to `consumer` in
+    /// `librdkafka_options`, because the broker controls the session timeout in that
+    /// protocol. It still limits `drain_timeout_ms` and sets its default.
     #[serde_as(as = "serde_with::DurationMilliSeconds<u64>")]
     #[configurable(metadata(docs::examples = 5000, docs::examples = 10000))]
     #[serde(default = "default_session_timeout_ms")]
@@ -275,6 +279,19 @@ pub struct KafkaSourceConfig {
 impl KafkaSourceConfig {
     fn keys(&self) -> Keys {
         Keys::from(log_schema(), self)
+    }
+
+    /// Whether `librdkafka_options` selects the consumer group protocol added in Kafka 4.0
+    /// (KIP-848), instead of the classic one.
+    fn uses_consumer_group_protocol(&self) -> bool {
+        self.librdkafka_options
+            .as_ref()
+            .and_then(|options| options.get("group.protocol"))
+            .is_some_and(|protocol| {
+                protocol
+                    .trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+                    .eq_ignore_ascii_case("consumer")
+            })
     }
 }
 
@@ -1380,10 +1397,6 @@ fn create_consumer(
         .set("bootstrap.servers", &config.bootstrap_servers)
         .set("auto.offset.reset", &config.auto_offset_reset)
         .set(
-            "session.timeout.ms",
-            config.session_timeout_ms.as_millis().to_string(),
-        )
-        .set(
             "socket.timeout.ms",
             config.socket_timeout_ms.as_millis().to_string(),
         )
@@ -1400,6 +1413,15 @@ fn create_consumer(
         .set("enable.auto.offset.store", "false")
         .set("statistics.interval.ms", "1000")
         .set("client.id", "vector");
+
+    // librdkafka refuses to create a client that sets this with the consumer group protocol,
+    // where the session timeout is defined by the broker.
+    if !config.uses_consumer_group_protocol() {
+        client_config.set(
+            "session.timeout.ms",
+            config.session_timeout_ms.as_millis().to_string(),
+        );
+    }
 
     config.auth.apply(&mut client_config)?;
 
@@ -1777,6 +1799,33 @@ mod test {
         let config = KafkaSourceConfig {
             auto_offset_reset: "incorrect-auto-offset-reset".to_string(),
             ..make_config("topic", "group", LogNamespace::Legacy, 1, None)
+        };
+        assert!(create_consumer(&config, true).is_err());
+    }
+
+    fn make_group_protocol_config(protocol: &str) -> KafkaSourceConfig {
+        let options = HashMap::from([("group.protocol".to_string(), protocol.to_string())]);
+        make_config("topic", "group", LogNamespace::Legacy, 1, Some(options))
+    }
+
+    #[tokio::test]
+    async fn consumer_create_consumer_group_protocol() {
+        // librdkafka ignores the case of the value and whitespace before it.
+        for protocol in ["consumer", "Consumer", " consumer"] {
+            let config = make_group_protocol_config(protocol);
+            if let Err(error) = create_consumer(&config, true) {
+                panic!("group.protocol={protocol} was rejected: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn consumer_create_classic_group_protocol_uses_session_timeout() {
+        // librdkafka rejects a session timeout above `max.poll.interval.ms` (5 minutes by
+        // default), which shows that the value still reaches it.
+        let config = KafkaSourceConfig {
+            session_timeout_ms: Duration::from_mins(10),
+            ..make_group_protocol_config("classic")
         };
         assert!(create_consumer(&config, true).is_err());
     }
