@@ -1,6 +1,7 @@
 use std::{collections::VecDeque, net::SocketAddr, num::NonZeroUsize};
 
 use derivative::Derivative;
+use itertools::Itertools;
 use tokio_tungstenite::tungstenite::{Message, handshake::server::Request};
 use url::Url;
 use uuid::Uuid;
@@ -109,23 +110,37 @@ impl BufferReplayRequest {
         }
     }
 
-    pub(super) fn replay_messages(
+    /// Forwards the replay pointer of this request to the provided id
+    /// and also enables replay.
+    pub(super) const fn forward_replay_to(&mut self, new_replay_from: Option<Uuid>) {
+        self.replay_from = new_replay_from;
+        self.should_replay = true;
+    }
+
+    /// Takes a batch from the provided buffer, based on the replay pointer.
+    /// If replay is disabled, an empty [`Vec`] is returned.
+    pub(super) fn take_replay_batch(
         &self,
         buffer: &VecDeque<(Uuid, Message)>,
-        replay: impl FnMut(&(Uuid, Message)),
-    ) {
+        batch_size: usize,
+    ) -> Vec<(Uuid, Message)> {
         if self.should_replay {
-            buffer
+            if let Some((pos, _)) = buffer
                 .iter()
-                .filter(|(id, _)| Some(*id) > self.replay_from)
-                .for_each(replay);
+                .rev()
+                .find_position(|(id, _)| Some(*id) > self.replay_from)
+            {
+                buffer.range(pos..).take(batch_size).cloned().collect()
+            } else {
+                Vec::default()
+            }
+        } else {
+            Vec::default()
         }
     }
 }
 
 pub(super) trait WsMessageBufferConfig {
-    /// Returns true if this configuration enables buffering.
-    fn should_buffer(&self) -> bool;
     /// Generates key for a client based on connection request and address.
     /// This key should be used for storing client checkpoints (last acknowledged message).
     fn client_key(&self, request: &Request, client_address: &SocketAddr) -> Option<String>;
@@ -145,10 +160,6 @@ pub(super) trait WsMessageBufferConfig {
 }
 
 impl WsMessageBufferConfig for Option<MessageBufferingConfig> {
-    fn should_buffer(&self) -> bool {
-        self.is_some()
-    }
-
     fn client_key(&self, request: &Request, client_address: &SocketAddr) -> Option<String> {
         self.as_ref()
             .and_then(|mb| mb.client_ack_config.as_ref())
@@ -167,7 +178,8 @@ impl WsMessageBufferConfig for Option<MessageBufferingConfig> {
     }
 
     fn buffer_capacity(&self) -> usize {
-        self.as_ref().map_or(0, |mb| mb.max_events.get())
+        // Default to 1024 size for the buffer, since it is used for all configurations
+        self.as_ref().map_or(1024, |mb| mb.max_events.get())
     }
 
     fn extract_message_replay_request(
