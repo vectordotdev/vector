@@ -52,25 +52,18 @@ env:
   PROFILE: debug
 
 jobs:
+  check-secrets:
+    if: startsWith(github.event.review.body, '/ci-run-integration') || startsWith(github.event.review.body, '/ci-run-e2e') || contains(github.event.review.body, '/ci-run-all')
+    uses: ./.github/workflows/check-fork-secrets.yml
+
   prep-pr:
     name: (PR review) Signal pending to PR
+    needs: check-secrets
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    if: startsWith(github.event.review.body, '/ci-run-integration') || startsWith(github.event.review.body, '/ci-run-e2e') || contains(github.event.review.body, '/ci-run-all')
     permissions:
       statuses: write # Required to set commit status to pending
     steps:
-      - name: Check pull request origin
-        if: github.event.pull_request.head.repo.full_name != github.repository
-        run: |
-          echo "::error title=Fork pull requests are unsupported::Review-triggered CI cannot run on fork pull requests because GitHub withholds the required secrets."
-          {
-            echo "### Review-triggered CI is not supported for fork pull requests"
-            echo
-            echo "GitHub withholds repository and organization secrets from pull_request_review runs for forks. The requested tests were not run."
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit 1
-
       - name: Generate authentication token
         id: generate_token
         uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a
@@ -335,13 +328,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs:
+      - check-secrets
       - integration-tests
       - e2e-tests
       - otel-traces-multiservice
-    if: |
-      always()
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && (startsWith(github.event.review.body, '/ci-run-integration') || contains(github.event.review.body, '/ci-run-all') || contains(github.event.review.body, '/ci-run-e2e'))
+    if: always() && needs.check-secrets.result == 'success'
     permissions:
       statuses: write # Required to set final commit status
     env:

@@ -62,10 +62,7 @@ env:
 #  cancel-in-progress: true
 
 jobs:
-  validate:
-    name: Validate review
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+  check-secrets:
     if: |
       startsWith(github.event.review.body, '/ci-run-all')
       || startsWith(github.event.review.body, '/ci-run-cli')
@@ -83,6 +80,13 @@ jobs:
       || startsWith(github.event.review.body, '/ci-run-k8s')
       || startsWith(github.event.review.body, '/ci-run-packaging')
       || startsWith(github.event.review.body, '/ci-run-regression')
+    uses: ./.github/workflows/check-fork-secrets.yml
+
+  validate:
+    name: Validate review
+    needs: check-secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Generate authentication token
         id: generate_token
