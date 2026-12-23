@@ -12,10 +12,13 @@ use indexmap::IndexMap;
 use tokio::sync::mpsc;
 use tokio_util::sync::ReusableBoxFuture;
 use vector_buffers::topology::channel::BufferSender;
+use vector_common::internal_event::{
+    self, ComponentEventsDropped, Count, InternalEventHandle as _, Registered, UNINTENTIONAL,
+};
 
 use crate::{
     config::ComponentKey,
-    event::{EventArray, EventContainer},
+    event::{EventArray, EventContainer, EventStatus},
     utilization::UtilizationComponentSender,
 };
 
@@ -56,6 +59,7 @@ pub struct Fanout {
     senders: IndexMap<ComponentKey, Option<Sender>>,
     control_channel: mpsc::UnboundedReceiver<ControlMessage>,
     upstream_component: ComponentKey,
+    abandoned_sinks_dropped: Option<Registered<ComponentEventsDropped<'static, UNINTENTIONAL>>>,
 }
 
 impl Fanout {
@@ -66,6 +70,7 @@ impl Fanout {
             senders: IndexMap::default(),
             control_channel: control_rx,
             upstream_component,
+            abandoned_sinks_dropped: None,
         };
 
         (fanout, control_tx)
@@ -156,30 +161,40 @@ impl Fanout {
 
     /// Waits for all paused sinks to be replaced.
     ///
-    /// Control messages are processed until all senders have been replaced, so it is guaranteed
-    /// that when this method returns, all senders are ready for the next send to be triggered.
+    /// Control messages are processed until all senders have been replaced, so when this method
+    /// returns every remaining slot in `self.senders` is `Some`. If the control channel closes
+    /// before all paused sinks are replaced, the unreplaced slots are dropped and the fanout is
+    /// marked degraded so subsequent sends record dropped events and errored finalization.
     async fn wait_for_replacements(&mut self) {
         while self.senders.values().any(Option::is_none) {
             if let Some(msg) = self.control_channel.recv().await {
                 self.apply_control_message(msg);
             } else {
-                // If the control channel is closed, there's nothing else we can do.
-
-                // TODO: It _seems_ like we should probably panic here, or at least return.
-                //
-                // Essentially, we should only land here if the control channel is closed but we
-                // haven't yet replaced all of the paused sinks... and we shouldn't have any paused
-                // sinks if Vector is stopping normally/gracefully, so like... we'd only get
-                // here during a configuration reload where we panicked in another thread due to
-                // an error of some sort, and the control channel got dropped, closed itself, and
-                // we're never going to be able to recover.
-                //
-                // The flipside is that by leaving it as-is, in the above hypothesized scenario,
-                // we'd avoid emitting additional panics/error logging when the root cause error was
-                // already doing so, like there's little value in knowing the fanout also hit an
-                // unrecoverable state if the whole process is about to come crashing down
-                // anyways... but it still does feel weird to have that encoded here by virtue of
-                // only a comment, and not an actual terminating expression. *shrug*
+                // The control channel is closed, so paused sinks will never be replaced (for
+                // example during shutdown after a failed reload restore). Drop the unreplaced
+                // slots so `SendGroup::new` never observes `None`, and mark the fanout degraded
+                // rather than returning a secondary error that would mask the root cause.
+                let paused = self
+                    .senders
+                    .iter()
+                    .filter(|(_, sender)| sender.is_none())
+                    .map(|(id, _)| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                warn!(
+                    message = "Control channel closed while downstream components were paused; dropping unreplaced outputs.",
+                    component_id = %self.upstream_component,
+                    paused_components = %paused,
+                    internal_log_rate_limit = false,
+                );
+                self.senders.retain(|_, sender| sender.is_some());
+                self.abandoned_sinks_dropped =
+                    Some(internal_event::register(ComponentEventsDropped::<
+                        UNINTENTIONAL,
+                    >::from(
+                        "Control channel closed while downstream component was paused.",
+                    )));
+                break;
             }
         }
     }
@@ -251,7 +266,7 @@ impl Fanout {
     /// returned detailing the cause.
     pub async fn send(
         &mut self,
-        events: EventArray,
+        mut events: EventArray,
         send_reference: Option<Instant>,
     ) -> crate::Result<()> {
         // First, process any available control messages in a non-blocking fashion.
@@ -281,6 +296,13 @@ impl Fanout {
                 downstream_count = self.senders.len(),
             );
             return Ok(());
+        }
+
+        if let Some(dropped) = &self.abandoned_sinks_dropped {
+            events.for_each_metadata_mut(|metadata| {
+                metadata.update_status(EventStatus::Errored);
+            });
+            dropped.emit(Count(events.len()));
         }
 
         // Nothing to send if we have no sender.
@@ -540,7 +562,13 @@ impl Sender {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, num::NonZeroUsize, pin::pin, task::Poll, time::Instant};
+    use std::{
+        mem,
+        num::NonZeroUsize,
+        pin::pin,
+        task::Poll,
+        time::{Duration, Instant},
+    };
 
     use futures::poll;
     use tokio::sync::mpsc::UnboundedSender;
@@ -553,7 +581,11 @@ mod tests {
             channel::{BufferReceiver, BufferSender},
         },
     };
-    use vector_common::{gauge, internal_event::GaugeName};
+    use vector_common::{
+        finalization::{BatchNotifier, BatchStatus, EventStatus},
+        gauge,
+        internal_event::GaugeName,
+    };
     use vrl::{event_path, value::Value};
 
     use super::{ControlMessage, Fanout};
@@ -1035,6 +1067,105 @@ mod tests {
                 expected_events[i]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fanout_wait_control_channel_closed_drops_paused_only_sink() {
+        crate::metrics::init_test();
+        let (mut fanout, control, _receivers) = fanout_from_senders(&[4]);
+
+        control
+            .send(ControlMessage::Pause(ComponentKey::from("0")))
+            .expect("sending control message should not fail");
+        drop(control);
+
+        let (batch_1, rx_1) = BatchNotifier::new_with_receiver();
+        let batch_array_1: EventArray = vec![
+            LogEvent::from("line 0").with_batch_notifier(&batch_1),
+            LogEvent::from("line 1").with_batch_notifier(&batch_1),
+        ]
+        .into();
+        drop(batch_1);
+
+        tokio::time::timeout(Duration::from_secs(1), fanout.send(batch_array_1, None))
+            .await
+            .expect("fanout.send must not livelock when control channel closes")
+            .expect("should not fail");
+        assert_eq!(rx_1.await, BatchStatus::Errored);
+
+        // Subsequent drained batches must also finalize as errored instead of falsely acking.
+        let (batch_2, rx_2) = BatchNotifier::new_with_receiver();
+        let event_2 = LogEvent::from("line 2").with_batch_notifier(&batch_2);
+        drop(batch_2);
+
+        tokio::time::timeout(Duration::from_secs(1), fanout.send(event_2.into(), None))
+            .await
+            .expect("subsequent fanout.send must complete promptly")
+            .expect("should not fail");
+        assert_eq!(rx_2.await, BatchStatus::Errored);
+
+        let dropped_metrics = crate::metrics::Controller::get()
+            .expect("metrics controller must be initialized")
+            .capture_metrics()
+            .into_iter()
+            .filter(|metric| metric.name() == "component_discarded_events_total")
+            .collect::<Vec<_>>();
+        assert_eq!(dropped_metrics.len(), 1);
+        assert_eq!(
+            dropped_metrics[0].tag_value("intentional").as_deref(),
+            Some("false")
+        );
+        let crate::event::MetricValue::Counter { value } = dropped_metrics[0].value() else {
+            panic!("component_discarded_events_total must be a counter");
+        };
+        assert_eq!(*value, 3.0);
+    }
+
+    #[tokio::test]
+    async fn fanout_wait_control_channel_closed_preserves_active_sink() {
+        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4, 4]);
+        let active_receiver = receivers.pop().expect("second receiver must exist");
+
+        control
+            .send(ControlMessage::Pause(ComponentKey::from("0")))
+            .expect("sending control message should not fail");
+
+        let (batch_1, rx_1) = BatchNotifier::new_with_receiver();
+        let event_1 = LogEvent::from("line 0").with_batch_notifier(&batch_1);
+        drop(batch_1);
+
+        {
+            let mut blocked_send = spawn(fanout.send(event_1.into(), None));
+            assert_pending!(blocked_send.poll());
+
+            // Closing the control channel while blocked in wait_for_replacements must wake and
+            // complete without panicking in SendGroup::new.
+            drop(control);
+            assert!(blocked_send.is_woken());
+            assert_ready!(blocked_send.poll()).expect("should not fail");
+        }
+
+        let (batch_2, rx_2) = BatchNotifier::new_with_receiver();
+        let event_2 = LogEvent::from("line 1").with_batch_notifier(&batch_2);
+        drop(batch_2);
+
+        fanout
+            .send(event_2.into(), None)
+            .await
+            .expect("should not fail");
+
+        let received = collect_ready_events(active_receiver.into_stream());
+        assert_eq!(received.len(), 2);
+        assert_eq!(unwrap_log_event_message(received[0].clone()), "line 0");
+        assert_eq!(unwrap_log_event_message(received[1].clone()), "line 1");
+
+        // Even when the remaining active sink marks delivery as Delivered, the abandoned paused
+        // sink keeps both batches finalized as Errored.
+        for event in received {
+            event.metadata().update_status(EventStatus::Delivered);
+        }
+        assert_eq!(rx_1.await, BatchStatus::Errored);
+        assert_eq!(rx_2.await, BatchStatus::Errored);
     }
 
     fn make_events_inner(count: usize) -> impl Iterator<Item = LogEvent> {
