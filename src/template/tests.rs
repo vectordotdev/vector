@@ -290,6 +290,88 @@ fn render_log_timestamp_multiple_strftime_style() {
 }
 
 #[test]
+fn render_log_strftime_split_by_reference_uses_event_timestamp() {
+    let ts = Utc
+        .with_ymd_and_hms(2026, 10, 26, 12, 59, 59)
+        .single()
+        .expect("invalid timestamp")
+        + chrono::Duration::nanoseconds(999_999_999);
+
+    let mut event = Event::Log(LogEvent::from("hello world"));
+    event
+        .as_mut_log()
+        .insert(log_schema().timestamp_key_target_path().unwrap(), ts);
+    event.as_mut_log().insert(event_path!("type"), "web");
+
+    let template =
+        UnconfinedTemplate::try_from("logs/aws/%Y-%m/%d/%H/aws.{{ type }}.log.%Y%m%d_%H").unwrap();
+
+    assert_eq!(
+        Ok(Bytes::from(
+            "logs/aws/2026-10/26/12/aws.web.log.20261026_12"
+        )),
+        template.render(&event)
+    );
+}
+
+/// Asserts that every strftime part of a template split by a `{{ field }}`
+/// reference is rendered from the same instant, even when the event has no
+/// usable timestamp and the render falls back to the current time.
+fn assert_strftime_parts_share_fallback_time(event: &Event) {
+    let template = UnconfinedTemplate::try_from("%H:%M:%S%.9f/{{ type }}/%H:%M:%S%.9f").unwrap();
+
+    for _ in 0..10_000 {
+        let rendered = template.render_string(event).unwrap();
+        let (first, second) = rendered.split_once("/web/").unwrap();
+        assert_eq!(first, second, "strftime parts rendered different times");
+    }
+}
+
+#[test]
+fn render_log_strftime_parts_share_fallback_time_without_timestamp() {
+    let mut event = Event::Log(LogEvent::from("hello world"));
+    event
+        .as_mut_log()
+        .remove(log_schema().timestamp_key_target_path().unwrap());
+    event.as_mut_log().insert(event_path!("type"), "web");
+
+    assert_strftime_parts_share_fallback_time(&event);
+}
+
+#[test]
+fn render_log_strftime_parts_share_fallback_time_with_string_timestamp() {
+    let mut event = Event::Log(LogEvent::from("hello world"));
+    event.as_mut_log().insert(
+        log_schema().timestamp_key_target_path().unwrap(),
+        "2026-10-26T12:59:59Z",
+    );
+    event.as_mut_log().insert(event_path!("type"), "web");
+
+    assert_strftime_parts_share_fallback_time(&event);
+}
+
+#[test]
+fn render_unsigned_int_strftime_parts_share_fallback_time() {
+    let mut event = Event::Log(LogEvent::from("hello world"));
+    event
+        .as_mut_log()
+        .remove(log_schema().timestamp_key_target_path().unwrap());
+    event.as_mut_log().insert(event_path!("sep"), "0");
+
+    // Nanoseconds, a literal `0` separator, then nanoseconds again: both
+    // halves must come from the same instant. At most 19 digits, so the
+    // rendered value always fits in a `u64`.
+    let template = UnsignedIntTemplate::try_from("%9f{{ sep }}%9f").unwrap();
+
+    for _ in 0..10_000 {
+        let rendered = template.render(&event).unwrap();
+        let first = (rendered / 10_000_000_000) % 1_000_000_000;
+        let second = rendered % 1_000_000_000;
+        assert_eq!(first, second, "strftime parts rendered different times");
+    }
+}
+
+#[test]
 fn render_log_dynamic_with_strftime() {
     let ts = Utc
         .with_ymd_and_hms(2001, 2, 3, 4, 5, 6)
