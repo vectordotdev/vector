@@ -91,7 +91,7 @@ mod tests {
                     "db",
                     "query",
                     "select 1",
-                    "db",
+                    "sql",
                     2,
                     &[
                         ("db.statement", "select 1"),
@@ -103,7 +103,7 @@ mod tests {
                     "cache",
                     "get",
                     "get",
-                    "cache",
+                    "redis",
                     3,
                     &[("db.system", "redis"), ("span.kind", "client")],
                 ),
@@ -113,8 +113,8 @@ mod tests {
     }
 
     /// Cross-format cases aligned with current Datadog Agent `main`
-    /// (`SpanKind2Type` and `GetOTelResourceV2` in `pkg/trace/transform/otelutil.go`,
-    /// read 2026-10-23). These are the committed fixtures for OTLP-derived egress.
+    /// (`GetOTelSpanType` and `GetOTelResourceV2` in `pkg/trace/transform/otelutil.go`,
+    /// read 2026-12-22). These are the committed fixtures for OTLP-derived egress.
     #[test]
     fn current_agent_cross_format_fixture() {
         let mut server = event(1, Some("web"), vec![span(1, "GET /health")]);

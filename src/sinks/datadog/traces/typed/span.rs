@@ -527,6 +527,8 @@ mod tests {
         span.kind = SpanKind::Client;
         span.attributes
             .insert("db.system", AttrValue::String("postgres".into()));
+        span.attributes
+            .insert("span.type", AttrValue::String("custom-attr".into()));
         span.datadog.span_type = Some(String::new());
         span.datadog.resource_name = Some("x".repeat(5001));
         let (encoded, issues) = encode(&span, &Resource::default());
