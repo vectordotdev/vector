@@ -1,4 +1,4 @@
-<div class="flex flex-col space-y-2">
+<div class="flex flex-wrap items-center gap-x-4 gap-y-2">
   {{ range .Params.authors }}
     {{ $handle := . }}
     {{ $img := printf "https://github.com/%s.png" $handle }}
@@ -14,15 +14,13 @@
         {{ $displayName = printf "%s (%s)" $data.name $handle }}
       {{ end }}
     {{ end }}
-    <a href="{{ $link }}" class="flex items-center space-x-3 group" rel="noopener" target="_blank">
+    <a href="{{ $link }}" class="flex items-center gap-2 hover:text-secondary" rel="noopener" target="_blank">
       <img
-        class="h-12 w-12 rounded-full ring-1 ring-white dark:ring-dark"
+        class="h-5 w-5 shrink-0 rounded-full ring-1 ring-white dark:ring-dark"
         src="{{ $img }}"
         alt="Author avatar for {{ $handle }}"
       />
-      <span class="text-md font-bold tracking-tight text-gray-700 group-hover:text-secondary dark:text-gray-200">
-        {{ $displayName }}
-      </span>
+      <span>{{ $displayName }}</span>
     </a>
   {{ end }}
 </div>

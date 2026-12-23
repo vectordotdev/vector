@@ -15,20 +15,24 @@
   </p>
   {{ end }}
 
-  <div class="mt-3 flex items-center space-x-1 text-gray-500 dark:text-gray-300">
-    <time datetime="{{ $date }}">
-      {{ $date }}
-    </time>
-    <span aria-hidden="true">
-      &middot;
-    </span>
-    <span>
-      <strong>{{ .ReadingTime }}</strong> min read
-    </span>
-  </div>
-
-  <div class="mt-5">
+  <div class="blog-byline mt-5 text-base font-normal text-gray-500 dark:text-gray-300">
+    {{ if .Params.authors }}
     {{ partial "author-with-avatar.html" . }}
+    {{ end }}
+    <div class="flex shrink-0 items-center gap-2 whitespace-nowrap">
+      {{ if .Params.authors }}
+      <span aria-hidden="true" class="hidden md:inline">
+        &middot;
+      </span>
+      {{ end }}
+      <time datetime="{{ .Date | dateFormat "2006-01-02" }}">
+        {{ $date }}
+      </time>
+      <span aria-hidden="true">
+        &middot;
+      </span>
+      <span>{{ .ReadingTime }} min read</span>
+    </div>
   </div>
 
   <div class="mt-12 prose dark:prose-invert tracking-tight{{ if .HasShortcode "changelog-card" }} max-w-none{{ end }}">
