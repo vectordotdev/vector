@@ -1,0 +1,27 @@
+{{- $dataset := .Get "data" | default "" -}}
+{{- $contributors := index (site.Data.contributor_clouds | default dict) $dataset -}}
+{{- if not $contributors -}}
+  {{- errorf "contributor-cloud at %s needs a nonempty dataset named %q in data/contributor_clouds" .Position $dataset -}}
+{{- end -}}
+<figure{{ with .Get "id" }} id="{{ . }}"{{ end }} class="contributor-cloud">
+  {{- with .Get "caption" }}
+  <figcaption>{{ . }}</figcaption>
+  {{- end }}
+  <ul role="list">
+    {{- range $contributors }}
+      {{- $count := int .pr_count -}}
+      {{- if or (not .login) (lt $count 1) -}}
+        {{- errorf "contributor-cloud at %s requires a login and a positive pr_count for each contributor" $.Position -}}
+      {{- end -}}
+      {{- $size := "" -}}
+      {{- if ge $count 15 -}}
+        {{- $size = "largest" -}}
+      {{- else if ge $count 5 -}}
+        {{- $size = "large" -}}
+      {{- else if ge $count 2 -}}
+        {{- $size = "medium" -}}
+      {{- end }}
+    <li{{ with $size }} data-size="{{ . }}"{{ end }}><a href="https://github.com/{{ .login }}">@{{ .login }}</a></li>
+    {{- end }}
+  </ul>
+</figure>

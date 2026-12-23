@@ -11,6 +11,7 @@ This document covers Vector's releases and the relevant aspect for Vector users.
    1. [Stable channel](#stable-channel-1)
    2. [Nightly channel](#nightly-channel-1)
 3. [Downloading](#downloading)
+   1. [Verifying release downloads](#verifying-release-downloads)
 4. [Cadence](#cadence)
    1. [Stable channel](#stable-channel-2)
    2. [Nightly channel](#nightly-channel-2)
@@ -56,6 +57,27 @@ Nightly releases are published every night.
 
 Please head over to Vector's [download page].
 
+### Verifying release downloads
+
+Vector releases that include a `vector-<version>.intoto.jsonl` asset provide
+signed build provenance for their uploaded packages, archives, and checksum
+manifest. Download the file and bundle from the same [GitHub release] and
+verify them with the [GitHub CLI]. Set `version` and `artifact` to the
+release and file you want to verify.
+
+```bash
+version=X.Y.Z
+artifact="vector-${version}-x86_64-unknown-linux-gnu.tar.gz"
+bundle="vector-${version}.intoto.jsonl"
+
+gh release download "v${version}" --repo vectordotdev/vector \
+  --pattern "$artifact" --pattern "$bundle"
+gh attestation verify "$artifact" --bundle "$bundle" \
+  --repo vectordotdev/vector \
+  --signer-workflow vectordotdev/vector/.github/workflows/publish.yml \
+  --source-ref "refs/tags/v${version}"
+```
+
 ## Cadence
 
 ### Stable channel
@@ -95,6 +117,8 @@ Otherwise, the stable release is your best bet.
 [chat]: https://chat.vector.dev
 [package manager]: https://vector.dev/docs/setup/installation/package-managers/
 [download page]: https://vector.dev/download/
+[GitHub release]: https://github.com/vectordotdev/vector/releases
+[GitHub CLI]: https://cli.github.com/manual/gh_attestation_verify
 [@vectordotdev]: https://twitter.com/vectordotdev
 [GitHub repository]: https://github.com/vectordotdev/vector
 [GitHub subscription docs]: https://docs.github.com/en/github/managing-subscriptions-and-notifications-on-github/managing-subscriptions-for-activity-on-github/viewing-your-subscriptions

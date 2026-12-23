@@ -59,6 +59,20 @@ cargo install vdev
 You can also use `cargo vdev` from the Vector repository without installing vdev.
 
 
+## Building Linux musl releases
+
+Use a host matching the target architecture with Docker or Podman. The builder uses
+the repository Rust toolchain and release features inside Alpine.
+
+```sh
+cargo vdev build linux x86_64-unknown-linux-musl
+cargo vdev build linux aarch64-unknown-linux-musl --container-tool podman
+```
+
+The command checks static linking, runs `vector --version`, and exercises a stdin,
+remap, and console pipeline. It writes the verified binary to
+`target/<target>/release/vector` for packaging.
+
 ## Running Tests
 
 Unit tests can be run by calling `make test`.

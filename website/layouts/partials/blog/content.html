@@ -31,7 +31,7 @@
     {{ partial "author-with-avatar.html" . }}
   </div>
 
-  <div class="mt-12 prose dark:prose-invert tracking-tight">
+  <div class="mt-12 prose dark:prose-invert tracking-tight{{ if .HasShortcode "changelog-card" }} max-w-none{{ end }}">
     {{ .Content }}
   </div>
 </div>

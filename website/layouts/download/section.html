@@ -40,7 +40,7 @@ Download | {{ site.Title }}
 {{ define "release-header" }}
 {{ $v := .version }}
 {{ $isNightly := eq $v "nightly" }}
-<div x-show="$store.global.isVersion('{{ $v }}')"{{ if $isNightly}} x-data="{ date: new Date().toISOString().slice(0, 10) }"{{ end }}>
+<div{{ if ne $v (index site.Data.docs.versions 0) }} x-cloak{{ end }} x-show="$store.global.isVersion('{{ $v }}')"{{ if $isNightly}} x-data="{ date: new Date().toISOString().slice(0, 10) }"{{ end }}>
   <div class="flex items-center space-x-10">
     <span class="text-md lg:text-lg font-light text-dark dark:text-gray-300">
       Date {{ if $isNightly }}
@@ -65,7 +65,7 @@ Download | {{ site.Title }}
 
 {{ define "release-body" }}
 {{ $v := .version }}
-<div x-show="$store.global.isVersion('{{ $v }}')">
+<div{{ if ne $v (index site.Data.docs.versions 0) }} x-cloak{{ end }} x-show="$store.global.isVersion('{{ $v }}')">
   <div class="mt-8">
     <div class="lg:grid lg:grid-cols-3 gap-8">
       <div class="col-span-2">
@@ -87,7 +87,7 @@ Download | {{ site.Title }}
 {{ end }}
 
 {{ define "latest-toggler" }}
-<button type="button" x-show="$store.global.notLatest()" @click="$store.global.setToLatest()" class="border-2 dark:text-gray-200 dark:border-gray-700 rounded-full py-1.5 px-4 hover:border-lime-600 hover:bg-lime-100 dark:hover:text-gray-200 dark:hover:bg-dark dark:hover:border-lime-600">
+<button type="button" x-cloak x-show="$store.global.notLatest()" @click="$store.global.setToLatest()" class="border-2 dark:text-gray-200 dark:border-gray-700 rounded-full py-1.5 px-4 hover:border-lime-600 hover:bg-lime-100 dark:hover:text-gray-200 dark:hover:bg-dark dark:hover:border-lime-600">
   Set to latest version
 </button>
 {{ end }}
@@ -105,7 +105,7 @@ Download | {{ site.Title }}
 {{ end }}
 
 {{ define "nightly-warning" }}
-<div  x-show="$store.global.isNightly()" class="mt-8 rounded-md border-yellow-400 border-2 px-4 py-3 flex items-start bg-yellow-100 dark:bg-dark">
+<div x-cloak x-show="$store.global.isNightly()" class="mt-8 rounded-md border-yellow-400 border-2 px-4 py-3 flex items-start bg-yellow-100 dark:bg-dark">
   {{/* Heroicon: outline/exclamation */}}
   <span>
     <svg xmlns="http://www.w3.org/2000/svg" class="text-yellow-500 h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">

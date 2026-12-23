@@ -1,6 +1,8 @@
 //! Shared helper functions for NATS source and sink.
 #![allow(missing_docs)]
 
+// Keep the signing-key cleanup and precomputed tables from ed25519-dalek's defaults for nkeys.
+use ed25519_dalek as _;
 use nkeys::error::Error as NKeysError;
 use snafu::{ResultExt, Snafu};
 use vector_lib::{configurable::configurable_component, sensitive_string::SensitiveString};
