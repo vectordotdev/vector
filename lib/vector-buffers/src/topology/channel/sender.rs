@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Instant};
 
-use async_recursion::async_recursion;
 use tokio::sync::Mutex;
 use tracing::Span;
 use vector_common::{
@@ -9,6 +8,7 @@ use vector_common::{
 };
 
 use super::limited_queue::{LimitedSender, SendError, TrySendError};
+use crate::topology::overflow::OverflowSender;
 use crate::{
     BufferInstrumentation, Bufferable, WhenFull,
     buffer_usage_data::BufferUsageHandle,
@@ -42,22 +42,6 @@ impl<T> SenderAdapter<T>
 where
     T: Bufferable,
 {
-    /// Whether this backend can only persist items satisfying [`Bufferable::is_fully_encodable`].
-    ///
-    /// In-memory stages hold the in-memory representation and have no wire format, so they can
-    /// accept any item regardless of its nesting depth. Disk stages encode to protobuf on write
-    /// and cannot.
-    ///
-    /// Callers use this to avoid assuming a stage is constrained: an item that one stage cannot
-    /// encode may be perfectly storable by another, so the check must be asked of the specific
-    /// stage rather than applied to every topology.
-    pub(crate) fn requires_encodable_items(&self) -> bool {
-        match self {
-            Self::InMemory(_) => false,
-            Self::DiskV2(_) => true,
-        }
-    }
-
     pub(crate) async fn send(&mut self, item: T) -> crate::Result<TryWriteOutcome<T>> {
         match self {
             Self::InMemory(tx) => tx
@@ -101,14 +85,6 @@ where
             Self::DiskV2(writer) => {
                 let mut writer = writer.lock().await;
 
-                // Filtering here is unconditional and independent of current occupancy.
-                // Whether an unencodable item should be dropped or handed to an overflow
-                // stage is a `WhenFull` policy decision, so it is made in `BufferSender`
-                // before the item ever reaches this backend: `WhenFull::Overflow` diverts
-                // items failing `is_fully_encodable` straight to the overflow stage, and
-                // anything arriving here is therefore expected to be persistable. Keeping
-                // the filter unconditional means a given item is treated the same at 99%
-                // full as at 100% full.
                 let Some(item) = filter_disk_item(&writer, item) else {
                     return Ok(TryWriteOutcome::Dropped);
                 };
@@ -143,7 +119,7 @@ where
         }
     }
 
-    fn usage_snapshot(&self) -> Option<DiskBufferUsageSnapshot> {
+    pub(crate) fn usage_snapshot(&self) -> Option<DiskBufferUsageSnapshot> {
         match self {
             Self::InMemory(_) => Some(DiskBufferUsageSnapshot {
                 event_count: 0,
@@ -238,137 +214,55 @@ impl UsageAccounting {
     }
 }
 
-/// A buffer sender.
-///
-/// The sender handles sending events into the buffer, as well as the behavior around handling
-/// events when the internal channel is full.
-///
-/// When creating a buffer sender/receiver pair, callers can specify the "when full" behavior of the
-/// sender.  This controls how events are handled when the internal channel is full.  Three modes
-/// are possible:
-/// - block
-/// - drop newest
-/// - overflow
-///
-/// In "block" mode, callers are simply forced to wait until the channel has enough capacity to
-/// accept the event.  In "drop newest" mode, any event being sent when the channel is full will be
-/// dropped and proceed no further. In "overflow" mode, events will be sent to another buffer
-/// sender.  Callers can specify the overflow sender to use when constructing their buffers initially.
-///
-/// TODO: We should eventually rework `BufferSender`/`BufferReceiver` so that they contain a vector
-/// of the fields we already have here, but instead of cascading via calling into `overflow`, we'd
-/// linearize the nesting instead, so that `BufferSender` would only ever be calling the underlying
-/// `SenderAdapter` instances instead... which would let us get rid of the boxing and
-/// `#[async_recursion]` stuff.
+/// A sender for one buffer. It only handles blocking or dropping when full.
 #[derive(Clone, derive_more::Debug)]
-pub struct BufferSender<T: Bufferable> {
+pub(crate) struct StageSender<T: Bufferable> {
     base: SenderAdapter<T>,
-    // `overflow` is self-referential, so formatting it via a plain placeholder would make
-    // derive_more infer `Option<Box<BufferSender<T>>>: Debug`, overflowing (E0275). A method-call
-    // expression skips bound inference while formatting the same value.
-    #[debug("{:?}", overflow.as_ref())]
-    overflow: Option<Box<BufferSender<T>>>,
     when_full: WhenFull,
     usage_instrumentation: Option<BufferUsageHandle>,
+    drop_instrumentation: Option<BufferUsageHandle>,
     #[debug(skip)]
     send_duration: Option<Registered<BufferSendDuration>>,
-    #[debug(skip)]
-    custom_instrumentation: Option<Arc<dyn BufferInstrumentation<T>>>,
 }
 
-impl<T: Bufferable> BufferSender<T> {
-    /// Creates a new [`BufferSender`] wrapping the given channel sender.
-    #[must_use]
-    pub fn new(base: SenderAdapter<T>, when_full: WhenFull) -> Self {
+impl<T: Bufferable> StageSender<T> {
+    pub(crate) fn new(base: SenderAdapter<T>, when_full: WhenFull) -> Self {
         Self {
             base,
-            overflow: None,
             when_full,
             usage_instrumentation: None,
+            drop_instrumentation: None,
             send_duration: None,
-            custom_instrumentation: None,
         }
     }
 
-    /// Creates a new [`BufferSender`] wrapping the given channel sender and overflow sender.
-    #[must_use]
-    pub fn with_overflow(base: SenderAdapter<T>, overflow: BufferSender<T>) -> Self {
-        Self {
-            base,
-            overflow: Some(Box::new(overflow)),
-            when_full: WhenFull::Overflow,
-            usage_instrumentation: None,
-            send_duration: None,
-            custom_instrumentation: None,
-        }
-    }
-
-    /// Converts this sender into an overflowing sender using the given `BufferSender<T>`.
-    ///
-    /// Note: this resets the internal state of this sender, and so this should not be called except
-    /// when initially constructing `BufferSender<T>`.
-    #[cfg(test)]
-    pub fn switch_to_overflow(&mut self, overflow: BufferSender<T>) {
-        self.overflow = Some(Box::new(overflow));
-        self.when_full = WhenFull::Overflow;
-    }
-
-    /// Configures this sender to instrument the items passing through it.
-    pub fn with_usage_instrumentation(&mut self, handle: BufferUsageHandle) {
+    pub(crate) fn with_usage_instrumentation(&mut self, handle: BufferUsageHandle) {
         self.usage_instrumentation = Some(handle);
     }
 
-    /// Configures this sender to instrument the send duration.
-    pub fn with_send_duration_instrumentation(&mut self, stage: usize, span: &Span) {
+    /// Tracks fullness drops for backends that account for their own accepted writes.
+    pub(crate) fn with_drop_instrumentation(&mut self, handle: BufferUsageHandle) {
+        self.drop_instrumentation = Some(handle);
+    }
+
+    pub(crate) fn with_send_duration_instrumentation(&mut self, stage: usize, span: &Span) {
         let _enter = span.enter();
         self.send_duration = Some(register(BufferSendDuration { stage }));
     }
 
-    /// Configures this sender to invoke a custom instrumentation hook.
-    pub fn with_custom_instrumentation(&mut self, instrumentation: impl BufferInstrumentation<T>) {
-        self.custom_instrumentation = Some(Arc::new(instrumentation));
-    }
-
-    /// Returns the aggregate approximate usage of all disk stages in this buffer topology.
-    ///
-    /// Returns `None` rather than waiting if any disk writer is currently busy.
-    #[must_use]
-    pub fn disk_usage_snapshot(&self) -> Option<DiskBufferUsageSnapshot> {
-        let mut usage = self.base.usage_snapshot()?;
-        if let Some(overflow) = self.overflow.as_ref() {
-            let overflow_usage = overflow.disk_usage_snapshot()?;
-            usage.event_count = usage.event_count.saturating_add(overflow_usage.event_count);
-            usage.byte_size = usage.byte_size.saturating_add(overflow_usage.byte_size);
-        }
-        Some(usage)
-    }
-}
-
-impl<T: Bufferable> BufferSender<T> {
-    #[cfg(test)]
-    pub(crate) fn get_base_ref(&self) -> &SenderAdapter<T> {
+    pub(crate) fn adapter(&self) -> &SenderAdapter<T> {
         &self.base
     }
 
-    #[cfg(test)]
-    pub(crate) fn get_overflow_ref(&self) -> Option<&BufferSender<T>> {
-        self.overflow.as_ref().map(AsRef::as_ref)
-    }
-
-    #[async_recursion]
-    pub async fn send(
+    pub(crate) async fn send(
         &mut self,
-        mut item: T,
+        item: T,
         send_reference: Option<Instant>,
     ) -> crate::Result<()> {
-        if let Some(instrumentation) = self.custom_instrumentation.as_ref() {
-            instrumentation.on_send(&mut item);
-        }
-        let mut item_sizing = self
+        let mut sizing = self
             .usage_instrumentation
             .as_ref()
             .map(|_| (item.event_count(), item.size_of()));
-
         let accounting = match self.when_full {
             WhenFull::Block => match self.base.send(item).await? {
                 TryWriteOutcome::Written => UsageAccounting::Accepted,
@@ -377,119 +271,157 @@ impl<T: Bufferable> BufferSender<T> {
             },
             WhenFull::DropNewest => match self.base.try_send(item).await? {
                 TryWriteOutcome::Written => UsageAccounting::Accepted,
-                TryWriteOutcome::Full(rest) => {
-                    // A disk stage may have written part of the item before filling up.
-                    if item_sizing.is_some() {
-                        item_sizing = Some((rest.event_count(), rest.size_of()));
+                TryWriteOutcome::Full(item) => {
+                    // A disk write can accept part of a batch before running out of space.
+                    if sizing.is_some() {
+                        sizing = Some((item.event_count(), item.size_of()));
+                    }
+                    if let Some(handle) = &self.drop_instrumentation {
+                        UsageAccounting::Dropped { intentional: true }.record(
+                            handle,
+                            item.event_count(),
+                            item.size_of(),
+                        );
                     }
                     UsageAccounting::Dropped { intentional: true }
                 }
                 TryWriteOutcome::Dropped => UsageAccounting::Dropped { intentional: false },
             },
-            WhenFull::Overflow => {
-                // An item the base stage can never encode is routed to the overflow stage
-                // intact, whatever the current occupancy. Deciding this here, rather than
-                // letting the backend filter it, is what makes the behaviour
-                // state-independent: previously an over-nested item was pruned while the
-                // disk had room and forwarded whole once the disk reported full, so the
-                // same item took different paths at 99% and 100%.
-                //
-                // The check is gated on the base stage actually having a wire-format
-                // constraint. A memory stage overflowing to disk can store an over-nested
-                // item perfectly well, so diverting it past memory would send an item the
-                // base could have kept to a stage that must drop it.
-                if self.base.requires_encodable_items() && !item.is_fully_encodable() {
-                    self.overflow
-                        .as_mut()
-                        .unwrap_or_else(|| unreachable!("overflow must exist"))
-                        .send(item, send_reference)
-                        .await?;
-                    UsageAccounting::NotAccepted
-                } else {
-                    match self.base.try_send(item).await? {
-                        TryWriteOutcome::Written => UsageAccounting::Accepted,
-                        TryWriteOutcome::Full(item) => {
-                            self.overflow
-                                .as_mut()
-                                .unwrap_or_else(|| unreachable!("overflow must exist"))
-                                .send(item, send_reference)
-                                .await?;
-                            UsageAccounting::NotAccepted
-                        }
-                        TryWriteOutcome::Dropped => UsageAccounting::Dropped { intentional: false },
-                    }
-                }
-            }
         };
-
-        // Backend filter drops are accounted directly through the backend's own
-        // usage handle (e.g. disk-v2's ledger), so they show up in the buffer
-        // stage's `received` / `dropped` metrics even when the `BufferSender`
-        // does not carry instrumentation. This block only reports fullness-driven
-        // drops captured via `was_dropped`.
-        if let Some(instrumentation) = self.usage_instrumentation.as_ref()
-            && let Some((item_count, item_size)) = item_sizing
-        {
-            accounting.record(instrumentation, item_count, item_size);
-        }
-        if let Some(send_duration) = self.send_duration.as_ref()
-            && let Some(send_reference) = send_reference
-        {
-            send_duration.emit(send_reference.elapsed());
-        }
-
+        self.record(accounting, sizing, send_reference);
         Ok(())
     }
 
-    #[async_recursion]
-    pub async fn flush(&mut self) -> crate::Result<()> {
-        self.base.flush().await?;
-        if let Some(overflow) = self.overflow.as_mut() {
-            overflow.flush().await?;
-        }
+    /// Tries to accept an item, returning it unchanged if the buffer is full.
+    pub(crate) async fn try_send(
+        &mut self,
+        item: T,
+        send_reference: Option<Instant>,
+    ) -> crate::Result<Option<T>> {
+        let sizing = self
+            .usage_instrumentation
+            .as_ref()
+            .map(|_| (item.event_count(), item.size_of()));
+        let accounting = match self.base.try_send(item).await? {
+            TryWriteOutcome::Written => UsageAccounting::Accepted,
+            TryWriteOutcome::Full(item) => {
+                self.record(UsageAccounting::NotAccepted, sizing, send_reference);
+                return Ok(Some(item));
+            }
+            TryWriteOutcome::Dropped => UsageAccounting::Dropped { intentional: false },
+        };
+        self.record(accounting, sizing, send_reference);
+        Ok(None)
+    }
 
-        Ok(())
+    fn record(
+        &self,
+        accounting: UsageAccounting,
+        sizing: Option<(usize, usize)>,
+        send_reference: Option<Instant>,
+    ) {
+        if let Some(instrumentation) = &self.usage_instrumentation
+            && let Some((count, size)) = sizing
+        {
+            accounting.record(instrumentation, count, size);
+        }
+        if let Some(duration) = &self.send_duration
+            && let Some(reference) = send_reference
+        {
+            duration.emit(reference.elapsed());
+        }
+    }
+
+    pub(crate) async fn flush(&mut self) -> crate::Result<()> {
+        self.base.flush().await
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::num::{NonZeroU64, NonZeroUsize};
+#[derive(Clone, Debug)]
+enum Sender<T: Bufferable> {
+    Single(StageSender<T>),
+    Overflow(OverflowSender<T>),
+}
 
-    use tempfile::tempdir;
-    use tracing::Span;
+/// Sends events to the configured buffer and invokes optional instrumentation once per event.
+#[derive(Clone, derive_more::Debug)]
+pub struct BufferSender<T: Bufferable> {
+    inner: Sender<T>,
+    #[debug(skip)]
+    custom_instrumentation: Option<Arc<dyn BufferInstrumentation<T>>>,
+}
 
-    use super::SenderAdapter;
-    use crate::{BufferConfig, BufferType, MemoryBufferSize, WhenFull, test::SizedRecord};
+impl<T: Bufferable> BufferSender<T> {
+    #[must_use]
+    pub fn new(base: SenderAdapter<T>, when_full: WhenFull) -> Self {
+        Self::from_stage(StageSender::new(base, when_full))
+    }
 
-    #[tokio::test]
-    async fn busy_disk_stage_makes_diagnostic_snapshot_unavailable() {
-        let config = BufferConfig::Chained(vec![
-            BufferType::Memory {
-                size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-                when_full: WhenFull::Overflow,
-            },
-            BufferType::DiskV2 {
-                max_size: NonZeroU64::new(268_435_488).unwrap(),
-                when_full: WhenFull::Block,
-            },
-        ]);
-        let data_dir = tempdir().unwrap();
-        let (sender, _receiver) = config
-            .build::<SizedRecord>(
-                Some(data_dir.path().to_path_buf()),
-                "busy".into(),
-                Span::none(),
-            )
-            .await
-            .unwrap();
-        let overflow = sender.overflow.as_ref().unwrap();
-        let writer = match &overflow.base {
-            SenderAdapter::DiskV2(writer) => writer,
-            SenderAdapter::InMemory(_) => unreachable!(),
-        };
-        let _guard = writer.lock().await;
+    pub(crate) fn from_stage(sender: StageSender<T>) -> Self {
+        Self {
+            inner: Sender::Single(sender),
+            custom_instrumentation: None,
+        }
+    }
 
-        assert_eq!(sender.disk_usage_snapshot(), None);
+    pub(crate) fn from_overflow(sender: OverflowSender<T>) -> Self {
+        Self {
+            inner: Sender::Overflow(sender),
+            custom_instrumentation: None,
+        }
+    }
+
+    pub fn with_custom_instrumentation(&mut self, instrumentation: impl BufferInstrumentation<T>) {
+        self.custom_instrumentation = Some(Arc::new(instrumentation));
+    }
+
+    /// Returns disk usage without waiting for a busy writer.
+    #[must_use]
+    pub fn disk_usage_snapshot(&self) -> Option<DiskBufferUsageSnapshot> {
+        match &self.inner {
+            Sender::Single(sender) => sender.adapter().usage_snapshot(),
+            Sender::Overflow(sender) => sender.disk_usage_snapshot(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_base_ref(&self) -> &SenderAdapter<T> {
+        match &self.inner {
+            Sender::Single(sender) => sender.adapter(),
+            Sender::Overflow(_) => {
+                unreachable!("capacity helpers only accept single memory buffers")
+            }
+        }
+    }
+
+    /// Sends an item using the configured full-buffer policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying buffer cannot accept the write.
+    pub async fn send(
+        &mut self,
+        mut item: T,
+        send_reference: Option<Instant>,
+    ) -> crate::Result<()> {
+        if let Some(instrumentation) = &self.custom_instrumentation {
+            instrumentation.on_send(&mut item);
+        }
+        match &mut self.inner {
+            Sender::Single(sender) => sender.send(item, send_reference).await,
+            Sender::Overflow(sender) => sender.send(item, send_reference).await,
+        }
+    }
+
+    /// Flushes pending disk writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing buffered records to disk fails.
+    pub async fn flush(&mut self) -> crate::Result<()> {
+        match &mut self.inner {
+            Sender::Single(sender) => sender.flush().await,
+            Sender::Overflow(sender) => sender.flush().await,
+        }
     }
 }

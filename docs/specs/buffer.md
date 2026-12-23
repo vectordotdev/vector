@@ -30,7 +30,7 @@ Vector buffers MUST be instrumented for optimal observability and monitoring.
 ### Terms And Definitions
 
 - `byte_size` - Refers to the byte size of events from a buffer's perspective. For memory buffers, `byte_size` represents the in-memory byte size of events. For disk buffers, `byte_size` represents the serialized byte size of events.
-- `buffer_type` - One of `memory`, `disk`. Buffer metrics MUST be tagged with `buffer_type` unless otherwise specified.
+- `buffer_type` - One of `memory`, `disk`, `overflow`. Overflow buffers report memory and disk usage separately with `stage` labels `0` and `1`, respectively. Buffer metrics MUST be tagged with `buffer_type` unless otherwise specified.
 
 ### Events
 

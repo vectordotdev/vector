@@ -1120,6 +1120,26 @@ mod test {
     use vector_config::schema::generate_root_schema;
 
     #[test]
+    fn generated_overflow_buffer_limits_are_coerced_and_deserialize() {
+        let schema = serde_json::to_value(
+            generate_root_schema::<vector_lib::buffers::BufferConfig>().unwrap(),
+        )
+        .unwrap();
+        for memory_limit in ["max_events", "max_size"] {
+            let mut value = json!({
+                "type": "overflow",
+                "memory": {memory_limit: "500"},
+                "disk": {"max_size": "268435488"},
+                "when_full": "drop_newest",
+            });
+            ValueCoercer::new(&schema).coerce(&mut value).unwrap();
+            assert_eq!(value["memory"][memory_limit], json!(500));
+            assert_eq!(value["disk"]["max_size"], json!(268_435_488));
+            serde_json::from_value::<vector_lib::buffers::BufferConfig>(value).unwrap();
+        }
+    }
+
+    #[test]
     fn generated_demo_logs_variant_alias_deserializes() {
         let schema =
             serde_json::to_value(generate_root_schema::<ConfigBuilder>().unwrap()).unwrap();

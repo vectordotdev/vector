@@ -6,12 +6,9 @@ use metrics_util::{debugging::DebuggingRecorder, layers::Layer};
 use tracing::Span;
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 use vector_buffers::{
-    BufferType, Bufferable, EventCount,
+    BufferConfig, Bufferable, EventCount,
     encoding::FixedEncodable,
-    topology::{
-        builder::TopologyBuilder,
-        channel::{BufferReceiver, BufferSender},
-    },
+    topology::channel::{BufferReceiver, BufferSender},
 };
 use vector_common::{
     byte_size_of::ByteSizeOf,
@@ -130,7 +127,7 @@ impl<const N: usize> FixedEncodable for Message<N> {
 ///
 /// Panics if the benchmark buffer cannot be configured or built.
 pub async fn setup<const N: usize>(
-    variant: BufferType,
+    variant: BufferConfig,
     total_events: usize,
     data_dir: Option<PathBuf>,
     id: String,
@@ -144,12 +141,8 @@ pub async fn setup<const N: usize>(
         messages.push(Message::new(i as u64));
     }
 
-    let mut builder = TopologyBuilder::default();
-    variant
-        .add_to_builder(&mut builder, data_dir, id)
-        .expect("should not fail to add variant to builder");
-    let (tx, rx) = builder
-        .build(String::from("benches"), Span::none())
+    let (tx, rx) = variant
+        .build(data_dir, id, Span::none())
         .await
         .expect("should not fail to build topology");
 

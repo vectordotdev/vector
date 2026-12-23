@@ -8,12 +8,10 @@ use std::{
 use futures::StreamExt as _;
 use tokio::{pin, sync::Barrier, time::sleep};
 use tokio_test::{assert_pending, task::spawn};
-use vector_common::finalization::{
-    AddBatchNotifier as _, BatchNotifier, BatchStatus, Finalizable as _,
-};
+use vector_common::finalization::{AddBatchNotifier as _, BatchNotifier, BatchStatus};
 
 use crate::{
-    BufferConfig, BufferType, Bufferable, MemoryBufferSize, WhenFull,
+    BufferConfig, Bufferable, MemoryBufferSize, WhenFull,
     buffer_usage_data::BufferUsageHandle,
     test::{SizedRecord, acknowledge},
     topology::{
@@ -24,66 +22,19 @@ use crate::{
 };
 
 #[tokio::test]
-async fn stream_finish_waits_for_overflow_acknowledgements() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = BufferConfig::Chained(vec![
-        BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-            when_full: WhenFull::Overflow,
-        },
-        BufferType::DiskV2 {
-            max_size: NonZeroU64::new(268_435_488).unwrap(),
-            when_full: WhenFull::Block,
-        },
-    ]);
-    let (mut tx, rx) = config
-        .build::<SizedRecord>(
-            Some(dir.path().to_path_buf()),
-            "overflow".into(),
-            tracing::Span::none(),
-        )
-        .await
-        .unwrap();
-    for size in [32, 64, 96] {
-        tx.send(SizedRecord::new(size), None).await.unwrap();
-    }
-    tx.flush().await.unwrap();
-    drop(tx);
-
-    let mut stream = rx.into_stream();
-    let mut finalizers = Vec::new();
-    while let Some(mut record) = stream.next().await {
-        finalizers.push(record.take_finalizers());
-    }
-    assert_eq!(finalizers.len(), 3);
-    assert!(stream.next().await.is_none());
-    let mut finish = spawn(stream.finish());
-    assert_pending!(finish.poll());
-    for finalizer in finalizers {
-        acknowledge(finalizer).await;
-    }
-    tokio::time::timeout(Duration::from_secs(1), finish)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(stream.next().await.is_none());
-    stream.finish().await.unwrap();
-}
-
-#[tokio::test]
 async fn stream_finish_preserves_idle_and_pending_receivers() {
     for stage in [
-        BufferType::Memory {
+        BufferConfig::Memory {
             size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(2).unwrap()),
             when_full: WhenFull::Block,
         },
-        BufferType::DiskV2 {
+        BufferConfig::DiskV2 {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
             when_full: WhenFull::Block,
         },
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut tx, rx) = BufferConfig::Single(stage)
+        let (mut tx, rx) = stage
             .build::<SizedRecord>(
                 Some(dir.path().to_path_buf()),
                 "reuse".into(),
@@ -115,53 +66,6 @@ async fn stream_finish_preserves_idle_and_pending_receivers() {
 }
 
 #[tokio::test]
-async fn receiver_close_holds_back_unreturned_record_from_overflow_stage() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = BufferConfig::Chained(vec![
-        BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-            when_full: WhenFull::Overflow,
-        },
-        BufferType::DiskV2 {
-            max_size: NonZeroU64::new(268_435_488).unwrap(),
-            when_full: WhenFull::Block,
-        },
-    ]);
-    let (mut tx, mut rx) = build_sized_buffer(&config, dir.path(), "overflow").await;
-    // The first record fills the memory stage, so the second overflows to the disk stage.
-    for size in [32, 64] {
-        tx.send(SizedRecord::new(size), None).await.unwrap();
-    }
-    tx.flush().await.unwrap();
-
-    let mut by_stage = [None, None];
-    for _ in 0..2 {
-        let (record, stage) = rx.next_with_stage().await.unwrap();
-        by_stage[stage] = Some(record);
-    }
-    let [Some(memory), Some(disk)] = by_stage else {
-        panic!("expected one record from each stage");
-    };
-    assert_eq!(memory, SizedRecord::new(32));
-    assert_eq!(disk, SizedRecord::new(64));
-    acknowledge(memory).await;
-
-    tokio::time::timeout(Duration::from_secs(1), rx.close(Some((1, 1))))
-        .await
-        .unwrap()
-        .unwrap();
-    drop(rx);
-    drop(disk);
-    drop(tx);
-
-    let (tx, rx) = build_sized_buffer(&config, dir.path(), "overflow").await;
-    drop(tx);
-    let mut stream = rx.into_stream();
-    assert_eq!(stream.next().await, Some(SizedRecord::new(64)));
-    assert!(stream.next().await.is_none());
-}
-
-#[tokio::test]
 async fn stream_close_holds_back_record_that_completes_read_in_progress() {
     assert_close_completes_read_in_progress(true).await;
 }
@@ -176,10 +80,10 @@ async fn stream_close_completes_read_in_progress_at_writer_close() {
 /// The read completes when the writer writes a second record (`write_second`) or closes.
 async fn assert_close_completes_read_in_progress(write_second: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let config = BufferConfig::Single(BufferType::DiskV2 {
+    let config = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
     let (tx, rx) = build_sized_buffer(&config, dir.path(), "close").await;
     let mut tx = Some(tx);
     let mut stream = rx.into_stream();
@@ -232,12 +136,11 @@ async fn assert_send_ok_with_capacities<T>(
     sender: &mut BufferSender<T>,
     value: impl Into<T>,
     base_expected: Option<usize>,
-    overflow_expected: Option<usize>,
 ) where
     T: Bufferable,
 {
     assert!(sender.send(value.into(), None).await.is_ok());
-    assert_current_send_capacity(sender, base_expected, overflow_expected);
+    assert_current_send_capacity(sender, base_expected);
 }
 
 async fn blocking_send_and_drain_receiver<T, V>(
@@ -305,13 +208,13 @@ where
 #[tokio::test]
 async fn test_sender_block() {
     // Get a non-overflow buffer in blocking mode with a capacity of 3.
-    let (mut tx, rx, _) = build_buffer(3, WhenFull::Block, None);
+    let (mut tx, rx, _) = build_buffer(3, WhenFull::Block);
 
     // We should be able to send three messages through unimpeded.
-    assert_current_send_capacity(&mut tx, Some(3), None);
-    assert_send_ok_with_capacities(&mut tx, 1, Some(2), None).await;
-    assert_send_ok_with_capacities(&mut tx, 2, Some(1), None).await;
-    assert_send_ok_with_capacities(&mut tx, 3, Some(0), None).await;
+    assert_current_send_capacity(&mut tx, Some(3));
+    assert_send_ok_with_capacities(&mut tx, 1, Some(2)).await;
+    assert_send_ok_with_capacities(&mut tx, 2, Some(1)).await;
+    assert_send_ok_with_capacities(&mut tx, 3, Some(0)).await;
 
     // Our next send _should_ block.  `assert_sender_blocking_send_and_recv` spawns a receiver
     // task which waits for a small period of time, and we track how long our next send blocks
@@ -328,19 +231,19 @@ async fn test_sender_block() {
 #[tokio::test]
 async fn test_sender_drop_newest() {
     // Get a non-overflow buffer in "drop newest" mode with a capacity of 3.
-    let (mut tx, rx, _) = build_buffer(3, WhenFull::DropNewest, None);
+    let (mut tx, rx, _) = build_buffer(3, WhenFull::DropNewest);
 
     // We should be able to send three messages through unimpeded.
-    assert_current_send_capacity(&mut tx, Some(3), None);
-    assert_send_ok_with_capacities(&mut tx, 1, Some(2), None).await;
-    assert_send_ok_with_capacities(&mut tx, 2, Some(1), None).await;
-    assert_send_ok_with_capacities(&mut tx, 3, Some(0), None).await;
+    assert_current_send_capacity(&mut tx, Some(3));
+    assert_send_ok_with_capacities(&mut tx, 1, Some(2)).await;
+    assert_send_ok_with_capacities(&mut tx, 2, Some(1)).await;
+    assert_send_ok_with_capacities(&mut tx, 3, Some(0)).await;
 
     // Then, since we're in "drop newest" mode, we could continue to send without issue or being
     // blocked, but we would except those items to, well.... be dropped.
-    assert_send_ok_with_capacities(&mut tx, 7, Some(0), None).await;
-    assert_send_ok_with_capacities(&mut tx, 8, Some(0), None).await;
-    assert_send_ok_with_capacities(&mut tx, 9, Some(0), None).await;
+    assert_send_ok_with_capacities(&mut tx, 7, Some(0)).await;
+    assert_send_ok_with_capacities(&mut tx, 8, Some(0)).await;
+    assert_send_ok_with_capacities(&mut tx, 9, Some(0)).await;
 
     // Then, when we collect all of the messages from the receiver, we should only get back the
     // first three of them.
@@ -350,68 +253,15 @@ async fn test_sender_drop_newest() {
 }
 
 #[tokio::test]
-async fn test_sender_overflow_block() {
-    // Get an overflow buffer, where the overflow buffer is in blocking mode, and both the base
-    // and overflow buffers have a capacity of 2.
-    let (mut tx, rx, _) = build_buffer(2, WhenFull::Overflow, Some(WhenFull::Block));
-
-    // We should be able to send four message through unimpeded -- two for the base sender, and
-    // two for the overflow sender.
-    assert_current_send_capacity(&mut tx, Some(2), Some(2));
-    assert_send_ok_with_capacities(&mut tx, 1, Some(1), Some(2)).await;
-    assert_send_ok_with_capacities(&mut tx, 2, Some(0), Some(2)).await;
-    assert_send_ok_with_capacities(&mut tx, 3, Some(0), Some(1)).await;
-    assert_send_ok_with_capacities(&mut tx, 4, Some(0), Some(0)).await;
-
-    // Our next send _should_ block.  `assert_sender_blocking_send_and_recv` spawns a receiver
-    // task which waits for a small period of time, and we track how long our next send blocks
-    // for, which should be greater than the time that the receiver task waits.  This asserts
-    // that the send is blocking, and that it's dependent on the receiver.
-    //
-    // It also drops the sender and receives all remaining messages on the receiver, returning
-    // them to us to check.
-    let mut results = blocking_send_and_drain_receiver(tx, rx, 5).await;
-    results.sort_unstable();
-    assert_eq!(results, vec![1, 2, 3, 4, 5]);
-}
-
-#[tokio::test]
-async fn test_sender_overflow_drop_newest() {
-    // Get an overflow buffer, where the overflow buffer is in "drop newest" mode, and both the
-    // base and overflow buffers have a capacity of 2.
-    let (mut tx, rx, _) = build_buffer(2, WhenFull::Overflow, Some(WhenFull::DropNewest));
-
-    // We should be able to send four message through unimpeded -- two for the base sender, and
-    // two for the overflow sender.
-    assert_current_send_capacity(&mut tx, Some(2), Some(2));
-    assert_send_ok_with_capacities(&mut tx, 7, Some(1), Some(2)).await;
-    assert_send_ok_with_capacities(&mut tx, 8, Some(0), Some(2)).await;
-    assert_send_ok_with_capacities(&mut tx, 2, Some(0), Some(1)).await;
-    assert_send_ok_with_capacities(&mut tx, 1, Some(0), Some(0)).await;
-
-    // Then, since we're in "drop newest" mode on the overflow side, we could continue to send
-    // without issue or being blocked, but we would except those items to, well.... be dropped.
-    assert_send_ok_with_capacities(&mut tx, 5, Some(0), Some(0)).await;
-    assert_send_ok_with_capacities(&mut tx, 6, Some(0), Some(0)).await;
-    assert_send_ok_with_capacities(&mut tx, 3, Some(0), Some(0)).await;
-
-    // Then, when we collect all of the messages from the receiver, we should only get back the
-    // first four of them.
-    let mut results: Vec<u64> = drain_receiver(tx, rx).await;
-    results.sort_unstable();
-    assert_eq!(results, vec![1, 2, 7, 8]);
-}
-
-#[tokio::test]
 async fn test_buffer_metrics_normal() {
     // Get a regular blocking buffer.
-    let (mut tx, rx, handle) = build_buffer(5, WhenFull::Block, None);
+    let (mut tx, rx, handle) = build_buffer(5, WhenFull::Block);
 
     // Send three items through, and make sure the buffer usage stats reflect that.
-    assert_current_send_capacity(&mut tx, Some(5), None);
-    assert_send_ok_with_capacities(&mut tx, 7, Some(4), None).await;
-    assert_send_ok_with_capacities(&mut tx, 8, Some(3), None).await;
-    assert_send_ok_with_capacities(&mut tx, 2, Some(2), None).await;
+    assert_current_send_capacity(&mut tx, Some(5));
+    assert_send_ok_with_capacities(&mut tx, 7, Some(4)).await;
+    assert_send_ok_with_capacities(&mut tx, 8, Some(3)).await;
+    assert_send_ok_with_capacities(&mut tx, 2, Some(2)).await;
 
     let snapshot = handle.snapshot();
     assert_eq!(3, snapshot.received_event_count);
@@ -432,13 +282,13 @@ async fn test_buffer_metrics_normal() {
 #[tokio::test]
 async fn test_buffer_metrics_drop_newest() {
     // Get a buffer that drops the newest items when full.
-    let (mut tx, rx, handle) = build_buffer(2, WhenFull::DropNewest, None);
+    let (mut tx, rx, handle) = build_buffer(2, WhenFull::DropNewest);
 
     // Send three items through, and make sure the buffer usage stats reflect that.
-    assert_current_send_capacity(&mut tx, Some(2), None);
-    assert_send_ok_with_capacities(&mut tx, 7, Some(1), None).await;
-    assert_send_ok_with_capacities(&mut tx, 8, Some(0), None).await;
-    assert_send_ok_with_capacities(&mut tx, 2, Some(0), None).await;
+    assert_current_send_capacity(&mut tx, Some(2));
+    assert_send_ok_with_capacities(&mut tx, 7, Some(1)).await;
+    assert_send_ok_with_capacities(&mut tx, 8, Some(0)).await;
+    assert_send_ok_with_capacities(&mut tx, 2, Some(0)).await;
 
     let snapshot = handle.snapshot();
     assert_eq!(3, snapshot.received_event_count);
@@ -454,36 +304,6 @@ async fn test_buffer_metrics_drop_newest() {
     assert_eq!(3, snapshot.received_event_count);
     assert_eq!(2, snapshot.sent_event_count);
     assert_eq!(1, snapshot.dropped_event_count_intentional);
-}
-
-#[tokio::test]
-async fn test_buffer_metrics_overflow_block() {
-    // Get an overflow buffer, where the overflow buffer is in blocking mode, and both the base
-    // and overflow buffers have a capacity of 2.
-    let (mut tx, rx, handle) = build_buffer(2, WhenFull::Overflow, Some(WhenFull::Block));
-
-    // Send four items through, and make sure the buffer usage stats reflect each item entering
-    // exactly one stage: two in the base buffer and two in the overflow buffer.
-    assert_current_send_capacity(&mut tx, Some(2), Some(2));
-    assert_send_ok_with_capacities(&mut tx, 7, Some(1), Some(2)).await;
-    assert_send_ok_with_capacities(&mut tx, 8, Some(0), Some(2)).await;
-    assert_send_ok_with_capacities(&mut tx, 2, Some(0), Some(1)).await;
-    assert_send_ok_with_capacities(&mut tx, 1, Some(0), Some(0)).await;
-
-    let snapshot = handle.snapshot();
-    assert_eq!(4, snapshot.received_event_count);
-    assert_eq!(0, snapshot.sent_event_count);
-    assert_eq!(0, snapshot.dropped_event_count_intentional);
-
-    // Then, when we collect all of the messages from the receiver, the metrics should also reflect that.
-    let mut results: Vec<u64> = drain_receiver(tx, rx).await;
-    results.sort_unstable();
-    assert_eq!(results, vec![1, 2, 7, 8]);
-
-    let snapshot = handle.snapshot();
-    assert_eq!(4, snapshot.received_event_count);
-    assert_eq!(4, snapshot.sent_event_count);
-    assert_eq!(0, snapshot.dropped_event_count_intentional);
 }
 
 #[tokio::test]
@@ -532,29 +352,4 @@ async fn in_memory_block_marks_finalizer_errored_on_disconnected_receiver() {
     assert!(err.to_string().contains("receiver disconnected"), "{err}");
     assert!(!format!("{err:?}").contains("SizedRecord"), "{err:?}");
     assert_eq!(receiver.await, BatchStatus::Errored);
-}
-
-#[tokio::test]
-async fn in_memory_overflow_to_disk_drops_without_overflowing_on_disconnected_receiver() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = BufferConfig::Chained(vec![
-        BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(2).unwrap()),
-            when_full: WhenFull::Overflow,
-        },
-        BufferType::DiskV2 {
-            max_size: NonZeroU64::new(268_435_488).unwrap(),
-            when_full: WhenFull::Block,
-        },
-    ]);
-    let (mut tx, rx) = build_sized_buffer(&config, dir.path(), "overflow-disconnect").await;
-    drop(rx);
-
-    let (batch, receiver) = BatchNotifier::new_with_receiver();
-    let mut record = SizedRecord::new(32);
-    record.add_batch_notifier(batch);
-
-    tx.send(record, None).await.unwrap();
-    assert_eq!(receiver.await, BatchStatus::Errored);
-    assert_eq!(tx.disk_usage_snapshot().unwrap().event_count, 0);
 }

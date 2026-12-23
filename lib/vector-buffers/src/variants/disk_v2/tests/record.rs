@@ -1,5 +1,8 @@
 use std::io::Cursor;
 
+use tokio::io::AsyncWriteExt as _;
+use tokio_test::{assert_pending, task::spawn};
+
 use crate::{
     test::SizedRecord,
     variants::disk_v2::{reader::RecordReader, writer::RecordWriter},
@@ -48,4 +51,36 @@ async fn record_reader_always_returns_none_when_no_data() {
         .await
         .expect("read should not fail");
     assert!(read_token.is_none());
+}
+
+#[tokio::test]
+async fn cancelled_read_resumes_inside_the_same_record() {
+    let mut writer = RecordWriter::new(Cursor::new(Vec::new()), 0, 16_384, u64::MAX, 2048);
+    let record = SizedRecord::new(73);
+    writer.write_record(314, record.clone()).await.unwrap();
+    writer
+        .write_record(315, SizedRecord::new(42))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    let bytes = writer.get_ref().get_ref();
+    let (mut input, output) = tokio::io::duplex(bytes.len());
+    let mut reader = RecordReader::<_, SizedRecord>::new(output);
+
+    // A memory read can win the overflow race after disk consumed the length and
+    // part of the payload. Repeat to check that progress survives multiple polls.
+    for chunk in bytes[..32].chunks(16) {
+        input.write_all(chunk).await.unwrap();
+        assert_pending!(spawn(reader.try_next_record(true)).poll());
+    }
+
+    input.write_all(&bytes[32..]).await.unwrap();
+    drop(input);
+    let token = reader.try_next_record(true).await.unwrap().unwrap();
+    assert_eq!(token.record_id(), 314);
+    assert_eq!(reader.read_record(token).unwrap(), record);
+    let token = reader.try_next_record(true).await.unwrap().unwrap();
+    assert_eq!(token.record_id(), 315);
+    assert_eq!(reader.read_record(token).unwrap(), SizedRecord::new(42));
+    assert!(reader.try_next_record(true).await.unwrap().is_none());
 }

@@ -132,6 +132,14 @@ individual sinks to change that behavior, choosing between memory and disk for
 where to store the buffered events, setting a maximum size, and deciding what
 should happen when the buffer is full (backpressure or load shedding).
 
+The buffer crate keeps overflow composition in
+[`topology/overflow.rs`](../lib/vector-buffers/src/topology/overflow.rs). It owns exactly
+one memory stage and one disk stage, tries memory before disk, and reads both fairly.
+The stage senders and receivers handle instrumentation and ordinary buffer operations;
+the memory queue and disk storage do not implement overflow policy. Changes to routing,
+combined EOF, or overflow shutdown behavior belong with the coordinator and its tests.
+Disk encoding, persistence, and acknowledgement behavior stay in the disk implementation.
+
 Disk buffers in particular add some complexity in topology construction due to
 the fact that they're persistent across both config reloads and process
 restarts. They are built normally with their corresponding sink most of the

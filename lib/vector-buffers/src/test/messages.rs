@@ -289,3 +289,89 @@ impl FixedEncodable for MultiEventRecord {
         Ok(MultiEventRecord::new(event_count))
     }
 }
+
+/// A bufferable carrying a self-declared `event_count` of `events`, whose
+/// `filter_unencodable` shrinks it to `post_filter` events (or drops it entirely
+/// when `post_filter == 0`). Lets the test pin "before vs after filter" sizing
+/// without needing the full `EventArray` machinery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FilterableBatch {
+    pub(crate) events: u32,
+    pub(crate) post_filter: u32,
+}
+
+impl AddBatchNotifier for FilterableBatch {
+    fn add_batch_notifier(&mut self, batch: BatchNotifier) {
+        drop(batch);
+    }
+}
+
+// This fixture carries no finalizers -- it exists only to pin event counts either side of
+// the filter -- so both impls are inert, matching `add_batch_notifier` above. They are
+// required because `Bufferable` gained a `GroupedFinalizable` bound, which is satisfied for
+// any `MergeFinalizable` via a blanket impl.
+impl Finalizable for FilterableBatch {
+    fn take_finalizers(&mut self) -> EventFinalizers {
+        EventFinalizers::default()
+    }
+}
+
+impl MergeFinalizable for FilterableBatch {
+    fn merge_finalizers(&mut self, finalizers: EventFinalizers) {
+        drop(finalizers);
+    }
+}
+impl ByteSizeOf for FilterableBatch {
+    fn allocated_bytes(&self) -> usize {
+        0
+    }
+}
+impl EventCount for FilterableBatch {
+    fn event_count(&self) -> usize {
+        self.events as usize
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct CodecError;
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl error::Error for CodecError {}
+
+impl FixedEncodable for FilterableBatch {
+    type EncodeError = CodecError;
+    type DecodeError = CodecError;
+    fn encode<B: BufMut>(self, buf: &mut B) -> Result<(), Self::EncodeError> {
+        if buf.remaining_mut() < 8 {
+            return Err(CodecError);
+        }
+        buf.put_u32(self.events);
+        buf.put_u32(self.post_filter);
+        Ok(())
+    }
+    fn decode<B: Buf>(mut buf: B) -> Result<Self, Self::DecodeError> {
+        Ok(FilterableBatch {
+            events: buf.get_u32(),
+            post_filter: buf.get_u32(),
+        })
+    }
+    fn encoded_size(&self) -> Option<usize> {
+        Some(8)
+    }
+}
+
+impl Bufferable for FilterableBatch {
+    fn filter_unencodable(self) -> Option<Self> {
+        if self.post_filter == 0 {
+            None
+        } else {
+            Some(FilterableBatch {
+                events: self.post_filter,
+                post_filter: self.post_filter,
+            })
+        }
+    }
+}

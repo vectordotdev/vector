@@ -9,7 +9,7 @@ use futures::StreamExt;
 use tokio::{sync::oneshot::channel, time::sleep};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use vector_lib::{
-    buffers::{BufferConfig, BufferType, MemoryBufferSize, WhenFull},
+    buffers::{BufferConfig, DiskBufferSize, MemoryBufferSize, WhenFull},
     config::ComponentKey,
     event::{Event, EventContainer, LogEvent},
     extra_context::ExtraContext,
@@ -232,17 +232,17 @@ async fn topology_disk_buffer_conflict() {
     old_config.add_sink("out", &["in"], prom_exporter_sink(address_0, 1));
 
     let sink_key = ComponentKey::from("out");
-    old_config.sinks[&sink_key].buffer = BufferConfig::Single(BufferType::DiskV2 {
+    old_config.sinks[&sink_key].buffer = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
 
     let mut new_config = old_config.clone();
     new_config.sinks[&sink_key].inner = prom_exporter_sink(address_1, 1).into();
-    new_config.sinks[&sink_key].buffer = BufferConfig::Single(BufferType::DiskV2 {
+    new_config.sinks[&sink_key].buffer = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
 
     reload_sink_test(
         old_config.build().unwrap(),
@@ -379,17 +379,17 @@ async fn topology_disk_buffer_config_change_does_not_stall() {
     old_config.add_sink("out", &["in"], prom_exporter_sink(address, 1));
 
     let sink_key = ComponentKey::from("out");
-    old_config.sinks[&sink_key].buffer = BufferConfig::Single(BufferType::DiskV2 {
+    old_config.sinks[&sink_key].buffer = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(268_435_488).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
 
     // Change only the disk buffer's max_size.
     let mut new_config = old_config.clone();
-    new_config.sinks[&sink_key].buffer = BufferConfig::Single(BufferType::DiskV2 {
+    new_config.sinks[&sink_key].buffer = BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(536_870_912).unwrap(),
         when_full: WhenFull::Block,
-    });
+    };
 
     let (mut topology, crash) = start_topology(old_config.build().unwrap(), true).await;
     let mut crash_stream = UnboundedReceiverStream::new(crash);
@@ -424,8 +424,8 @@ async fn topology_disk_buffer_config_change_does_not_stall() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn topology_disk_buffer_config_change_chained_does_not_stall() {
-    // Same as above but with a chained memory → disk overflow buffer to verify
+async fn topology_disk_buffer_config_change_overflow_does_not_stall() {
+    // Same as above but with a memory → disk overflow buffer to verify
     // that the writer-drop notification is collected from overflow stages too.
     test_util::trace_init();
 
@@ -433,34 +433,29 @@ async fn topology_disk_buffer_config_change_chained_does_not_stall() {
 
     let data_dir = tempfile::tempdir().unwrap();
 
-    let memory_stage = BufferType::Memory {
-        size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
-        when_full: WhenFull::Overflow,
-    };
-
     let mut old_config = Config::builder();
     old_config.global.data_dir = Some(data_dir.path().to_path_buf());
     old_config.add_source("in", internal_metrics_source());
     old_config.add_sink("out", &["in"], prom_exporter_sink(address, 1));
 
     let sink_key = ComponentKey::from("out");
-    old_config.sinks[&sink_key].buffer = BufferConfig::Chained(vec![
-        memory_stage,
-        BufferType::DiskV2 {
+    old_config.sinks[&sink_key].buffer = BufferConfig::Overflow {
+        memory: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
+        disk: DiskBufferSize {
             max_size: NonZeroU64::new(268_435_488).unwrap(),
-            when_full: WhenFull::Block,
         },
-    ]);
+        when_full: WhenFull::Block,
+    };
 
-    // Change only the disk overflow stage's max_size.
+    // Change only the disk capacity.
     let mut new_config = old_config.clone();
-    new_config.sinks[&sink_key].buffer = BufferConfig::Chained(vec![
-        memory_stage,
-        BufferType::DiskV2 {
+    new_config.sinks[&sink_key].buffer = BufferConfig::Overflow {
+        memory: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
+        disk: DiskBufferSize {
             max_size: NonZeroU64::new(536_870_912).unwrap(),
-            when_full: WhenFull::Block,
         },
-    ]);
+        when_full: WhenFull::Block,
+    };
 
     let (mut topology, crash) = start_topology(old_config.build().unwrap(), true).await;
     let mut crash_stream = UnboundedReceiverStream::new(crash);
