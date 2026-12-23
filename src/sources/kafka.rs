@@ -287,7 +287,11 @@ impl KafkaSourceConfig {
         self.librdkafka_options
             .as_ref()
             .and_then(|options| options.get("group.protocol"))
-            .is_some_and(|protocol| protocol.eq_ignore_ascii_case("consumer"))
+            .is_some_and(|protocol| {
+                protocol
+                    .trim_start_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+                    .eq_ignore_ascii_case("consumer")
+            })
     }
 }
 
