@@ -22,7 +22,9 @@ use crate::{
     test_util::{
         self,
         addr::next_addr,
-        components::{SOURCE_TAGS, assert_source_compliance},
+        components::{
+            COMPONENT_ERROR_TAGS, SOURCE_TAGS, assert_source_compliance, assert_source_error,
+        },
     },
 };
 use chrono::{DateTime, TimeZone, Utc};
@@ -213,6 +215,153 @@ fn create_test_traces_request() -> ExportTraceServiceRequest {
 #[test]
 fn generate_config() {
     test_util::test_generate_config::<OpentelemetryConfig>();
+}
+
+/// A resource large enough that copying it into 1000 items exceeds the expansion limit.
+fn large_resource() -> OtelResource {
+    OtelResource {
+        attributes: vec![KeyValue {
+            key: "padding".to_owned(),
+            value: Some(AnyValue {
+                value: Some(StringValue("x".repeat(256 * 1024))),
+            }),
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn rejects_over_expansion_limit_logs_request() {
+    let env = build_otlp_test_env(LOGS, None).await;
+    test_util::wait_for_tcp(env.config.http.address).await;
+    let mut client = LogsServiceClient::connect(format!("http://{}", env.grpc_addr))
+        .await
+        .unwrap();
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(large_resource()),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord::default(); 1000],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let encoded = request.encode_to_vec();
+    assert!(encoded.len() < 512 * 1024);
+
+    let error = client.export(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/logs", env.config.http.address))
+        .header("Content-Type", "application/x-protobuf")
+        .body(encoded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    client.export(create_test_logs_request()).await.unwrap();
+    assert_eq!(test_util::collect_ready(env.output).len(), 1);
+}
+
+/// gRPC errors are sent with HTTP status 200, so the gRPC rejection itself must report the
+/// component error.
+#[tokio::test]
+async fn grpc_expansion_rejection_emits_component_error() {
+    assert_source_error(&COMPONENT_ERROR_TAGS, async {
+        let env = build_otlp_test_env(LOGS, None).await;
+        let mut client = LogsServiceClient::connect(format!("http://{}", env.grpc_addr))
+            .await
+            .unwrap();
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(large_resource()),
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord::default(); 1000],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let error = client.export(request).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejects_over_expansion_limit_traces_request() {
+    let env = build_otlp_test_env(TRACES, None).await;
+    test_util::wait_for_tcp(env.config.http.address).await;
+    let mut client = TraceServiceClient::connect(format!("http://{}", env.grpc_addr))
+        .await
+        .unwrap();
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(large_resource()),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span::default(); 1000],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let encoded = request.encode_to_vec();
+
+    let error = client.export(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/traces", env.config.http.address))
+        .header("Content-Type", "application/x-protobuf")
+        .body(encoded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(test_util::collect_ready(env.output).len(), 0);
+}
+
+#[tokio::test]
+async fn rejects_over_expansion_limit_metrics_request() {
+    let env = build_otlp_test_env(METRICS, None).await;
+    test_util::wait_for_tcp(env.config.http.address).await;
+    let mut client = MetricsServiceClient::connect(format!("http://{}", env.grpc_addr))
+        .await
+        .unwrap();
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            resource: Some(large_resource()),
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![Metric {
+                    name: "gauge".to_owned(),
+                    data: Some(Data::Gauge(Gauge {
+                        data_points: vec![NumberDataPoint::default(); 1000],
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let encoded = request.encode_to_vec();
+
+    let error = client.export(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/metrics", env.config.http.address))
+        .header("Content-Type", "application/x-protobuf")
+        .body(encoded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(test_util::collect_ready(env.output).len(), 0);
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@ use vector_core::event::{
     metric::{Bucket, Quantile, TagValue},
 };
 
-use super::common::tag_set_to_any_value;
+use super::common::{duplicated_size, encoded_len_or_zero, tag_set_to_any_value};
 use super::proto::{
     collector::metrics::v1::ExportMetricsServiceRequest,
     common::v1::{AnyValue, InstrumentationScope, KeyValue},
@@ -27,6 +27,26 @@ const RESOURCE_PREFIX: &str = "resource.";
 const SCOPE_PREFIX: &str = "scope.";
 
 impl ResourceMetrics {
+    /// Returns the encoded bytes of resource, scope, and metric name data that
+    /// [`Self::into_event_iter`] copies into its events.
+    ///
+    /// OTLP encodes these once per group or metric, but each data point event receives its own
+    /// copy. Compare this against a limit before conversion.
+    #[must_use]
+    pub fn expanded_metadata_size(&self) -> usize {
+        let resource_len = encoded_len_or_zero(self.resource.as_ref());
+        self.scope_metrics
+            .iter()
+            .fold(0, |total: usize, scope_metrics| {
+                let scope_len =
+                    resource_len.saturating_add(encoded_len_or_zero(scope_metrics.scope.as_ref()));
+                scope_metrics.metrics.iter().fold(total, |total, metric| {
+                    let shared_len = scope_len.saturating_add(metric.name.len());
+                    total.saturating_add(duplicated_size(shared_len, data_point_count(metric)))
+                })
+            })
+    }
+
     pub fn into_event_iter(self) -> impl Iterator<Item = Event> {
         let resource = self.resource;
 
@@ -477,6 +497,18 @@ impl ToF64 for Option<NumberDataPointValue> {
     }
 }
 
+/// Number of data points, each of which becomes one metric event.
+fn data_point_count(metric: &Metric) -> usize {
+    match &metric.data {
+        Some(Data::Gauge(gauge)) => gauge.data_points.len(),
+        Some(Data::Sum(sum)) => sum.data_points.len(),
+        Some(Data::Histogram(histogram)) => histogram.data_points.len(),
+        Some(Data::ExponentialHistogram(histogram)) => histogram.data_points.len(),
+        Some(Data::Summary(summary)) => summary.data_points.len(),
+        None => 0,
+    }
+}
+
 fn push_key_value(attributes: &mut Vec<KeyValue>, key: String, value: AnyValue) {
     if key.trim().is_empty() {
         return;
@@ -904,6 +936,51 @@ mod tests {
     use super::super::common::str_to_key_value;
     use super::*;
     use vector_core::event::MetricValue;
+
+    #[test]
+    fn expanded_metadata_size_counts_shared_data_per_data_point() {
+        use prost::Message;
+
+        let resource = Resource {
+            attributes: vec![str_to_key_value("host", TagValue::from("x".repeat(1024)))],
+            ..Default::default()
+        };
+        let scope = InstrumentationScope {
+            name: "scope".to_owned(),
+            ..Default::default()
+        };
+        let shared_len = resource.encoded_len() + scope.encoded_len();
+        let resource_metrics = ResourceMetrics {
+            resource: Some(resource),
+            scope_metrics: vec![ScopeMetrics {
+                scope: Some(scope),
+                metrics: vec![
+                    Metric {
+                        name: "gauge".to_owned(),
+                        data: Some(Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint::default(); 2],
+                        })),
+                        ..Default::default()
+                    },
+                    Metric {
+                        name: "summary".to_owned(),
+                        data: Some(Data::Summary(Summary {
+                            data_points: vec![SummaryDataPoint::default(); 3],
+                        })),
+                        ..Default::default()
+                    },
+                    Metric::default(),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resource_metrics.expanded_metadata_size(),
+            2 * (shared_len + "gauge".len()) + 3 * (shared_len + "summary".len())
+        );
+    }
 
     fn number_data_point(data: Data) -> NumberDataPoint {
         match data {

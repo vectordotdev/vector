@@ -14,7 +14,9 @@ use vrl::{
     value::ObjectMap,
 };
 
-use super::common::{kv_list_into_value, object_into_kv_list, to_hex};
+use super::common::{
+    duplicated_size, encoded_len_or_zero, kv_list_into_value, object_into_kv_list, to_hex,
+};
 use crate::proto::{
     collector::logs::v1::ExportLogsServiceRequest,
     common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value::Value as PBValue},
@@ -39,6 +41,21 @@ pub const TIMESTAMP_KEY: &str = "timestamp";
 pub const EVENT_NAME_KEY: &str = "event_name";
 
 impl ResourceLogs {
+    /// Returns the encoded bytes of resource and scope data that [`Self::into_event_iter`] copies
+    /// into its events.
+    ///
+    /// OTLP encodes the resource and scope once per group, but each log record event receives its
+    /// own copy. Compare this against a limit before conversion.
+    #[must_use]
+    pub fn expanded_metadata_size(&self) -> usize {
+        let resource_len = encoded_len_or_zero(self.resource.as_ref());
+        self.scope_logs.iter().fold(0, |total: usize, scope_logs| {
+            let shared_len =
+                resource_len.saturating_add(encoded_len_or_zero(scope_logs.scope.as_ref()));
+            total.saturating_add(duplicated_size(shared_len, scope_logs.log_records.len()))
+        })
+    }
+
     pub fn into_event_iter(self, log_namespace: LogNamespace) -> impl Iterator<Item = Event> {
         let now = Utc::now();
         let schema = log_schema();
@@ -995,6 +1012,33 @@ mod tests {
 
     use super::*;
     use crate::proto::common::v1::{ArrayValue, KeyValueList};
+
+    #[test]
+    fn expanded_metadata_size_counts_shared_data_per_record() {
+        let resource = Resource {
+            attributes: vec![kv("host", PBValue::StringValue("x".repeat(1024)))],
+            ..Default::default()
+        };
+        let scope = InstrumentationScope {
+            name: "scope".to_owned(),
+            ..Default::default()
+        };
+        let shared_len = resource.encoded_len() + scope.encoded_len();
+        let resource_logs = ResourceLogs {
+            resource: Some(resource),
+            scope_logs: vec![
+                ScopeLogs {
+                    scope: Some(scope),
+                    log_records: vec![LogRecord::default(); 3],
+                    ..Default::default()
+                },
+                ScopeLogs::default(),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(resource_logs.expanded_metadata_size(), 3 * shared_len);
+    }
 
     fn kv(key: &str, value: PBValue) -> KeyValue {
         KeyValue {
