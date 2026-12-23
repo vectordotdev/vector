@@ -1,11 +1,11 @@
 use std::{future::ready, net::SocketAddr, num::NonZeroU64, path::PathBuf, time::Duration};
 use vector_lib::internal_event::{emit, register};
 
+use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
 use listenfd::ListenFd;
 use smallvec::SmallVec;
-use tokio_util::udp::UdpFramed;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     codecs::{
@@ -36,7 +36,9 @@ use crate::{
     },
     net,
     shutdown::ShutdownSignal,
-    sources::util::net::{SocketListenAddr, TcpNullAcker, TcpSource, try_bind_udp_socket},
+    sources::util::net::{
+        SocketListenAddr, TcpNullAcker, TcpSource, UdpSocketReceiver, try_bind_udp_socket,
+    },
     tcp::TcpKeepaliveConfig,
     tls::{MaybeTlsSettings, TlsSourceConfig},
 };
@@ -345,6 +347,9 @@ impl TcpSource for SyslogTcpSource {
     }
 }
 
+// Match tokio_util::udp::UdpFramed's 64 KiB datagram read buffer.
+const MAX_UDP_DATAGRAM_BYTES: usize = 64 * 1024;
+
 pub fn udp(
     addr: SocketListenAddr,
     max_length: Option<usize>,
@@ -370,6 +375,8 @@ pub fn udp(
             warn!(message = "Failed configuring receive buffer size on UDP socket.", %error);
         }
 
+        let mut receiver = UdpSocketReceiver::new(socket);
+
         info!(
             message = "Listening.",
             addr = %addr,
@@ -382,7 +389,26 @@ pub fn udp(
             Deserializer::Syslog(SyslogDeserializerConfig::from_source(SyslogConfig::NAME).build()),
         );
 
-        let mut stream = UdpFramed::new(socket, BytesDecoder::new())
+        let datagram_stream = async_stream::stream! {
+            let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
+            let mut received_datagram = false;
+            loop {
+                match receiver.recv_from(&mut buf).await {
+                    Ok((byte_size, received_from)) => {
+                        // Match BytesDecoder's handling of empty datagrams after the first.
+                        if byte_size == 0 && received_datagram {
+                            continue;
+                        }
+                        received_datagram = true;
+                        let payload = Bytes::copy_from_slice(&buf[..byte_size]);
+                        yield Ok((payload, received_from));
+                    }
+                    Err(error) => yield Err(error),
+                }
+            }
+        };
+
+        let mut stream = datagram_stream
             .take_until(shutdown)
             .filter_map(|frame| {
                 let frame = match frame {
@@ -399,7 +425,7 @@ pub fn udp(
                             .deserializer_parse(payload)
                             .map(|decoded| (decoded, received_from))
                     }
-                    Err(error) => Err(DecodeError::FramingError(error)),
+                    Err(error) => Err(DecodeError::FramingError(Box::new(error))),
                 };
                 ready(match frame {
                     Ok(((mut events, byte_size), received_from)) => {
