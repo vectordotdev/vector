@@ -171,7 +171,6 @@ impl TracerGroup {
     ) -> Self {
         let resource = event.resource();
         let attributes = &resource.attributes;
-        let tracer_version = key.tracer_version.clone();
         let tags = key.tags.clone();
         Self {
             hostname: resource.host.clone().unwrap_or_default(),
@@ -181,7 +180,7 @@ impl TracerGroup {
                 .into_owned(),
             language_version: project_attr(attributes, keys::PROCESS_RUNTIME_VERSION, reporter)
                 .into_owned(),
-            tracer_version,
+            tracer_version: tracer_version(event, reporter),
             runtime_id: project_attr(attributes, keys::RUNTIME_ID, reporter).into_owned(),
             app_version: project_attr(attributes, keys::SERVICE_VERSION, reporter).into_owned(),
             tags,
@@ -339,7 +338,7 @@ struct TracerKey {
     host: Option<String>,
     environment: Option<String>,
     attributes: [Option<AttrValue>; TRACER_ATTRIBUTE_KEYS.len()],
-    tracer_version: String,
+    prefix_tracer_version: bool,
     tags: BTreeMap<String, String>,
 }
 
@@ -400,7 +399,7 @@ fn tracer_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -
         host: resource.host.clone(),
         environment: resource.environment.clone(),
         attributes: TRACER_ATTRIBUTE_KEYS.map(|key| resource.attributes.get(key).cloned()),
-        tracer_version: tracer_version(event, reporter),
+        prefix_tracer_version: event.datadog().agent().is_none(),
         tags: normalize_tags(&event.datadog().tracer.tags, reporter),
     }
 }
@@ -970,17 +969,26 @@ mod tests {
             .attributes
             .insert("telemetry.sdk.version", AttrValue::String(String::new()));
 
-        let mut null = event(1, Some("c"), vec![span(3, "c")]);
-        null.resource_mut()
+        let mut null_first = event(1, Some("c"), vec![span(3, "c")]);
+        null_first
+            .resource_mut()
             .attributes
             .insert("telemetry.sdk.version", AttrValue::Null);
 
-        let (groups, issues) = group(vec![missing, empty, null]);
+        let mut null_second = event(2, Some("c"), vec![span(4, "c")]);
+        null_second
+            .resource_mut()
+            .attributes
+            .insert("telemetry.sdk.version", AttrValue::Null);
+
+        let (groups, issues) = group(vec![missing, empty, null_first, null_second]);
         let payload = groups[0].encode();
         assert_eq!(payload.tracer_payloads.len(), 3);
         assert_eq!(payload.tracer_payloads[0].tracer_version, "otlp-");
         assert_eq!(payload.tracer_payloads[1].tracer_version, "otlp-");
         assert_eq!(payload.tracer_payloads[2].tracer_version, "otlp-");
+        assert_eq!(payload.tracer_payloads[2].chunks.len(), 2);
+        // Null `telemetry.sdk.version` is reported once per TracerPayload, not per event.
         assert_eq!(issues.malformed_attributes, 1);
         assert_eq!(issues.unexpected.len(), 0);
     }
