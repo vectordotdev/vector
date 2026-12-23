@@ -21,7 +21,7 @@ use vector_lib::{
     configurable::configurable_component,
     event::{Event, LogEvent},
     extra_context::ExtraContext,
-    finalization::{EventFinalizers, EventStatus, Finalizable as _},
+    finalization::{BatchNotifier, BatchStatus, EventFinalizers, EventStatus, Finalizable as _},
     lookup::event_path,
     partition::{PartitionDecision, Partitioner},
     sink::{PreparationError, StreamSink, VectorSink},
@@ -498,6 +498,13 @@ fn disk_buffer_config() -> BufferConfig {
     })
 }
 
+fn one_event_buffer() -> BufferConfig {
+    BufferConfig::Single(BufferType::Memory {
+        size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
+        when_full: WhenFull::Block,
+    })
+}
+
 fn sink_outer_with_buffer(
     input: &str,
     config: ShutdownSinkConfig,
@@ -527,25 +534,82 @@ async fn recv_msg(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
         .unwrap()
 }
 
+/// Removes a source and its only sink in one reload while events are still queued upstream of the
+/// sink.
+///
+/// The removed source must drain those events into the removed sink rather than dropping them.
+#[tokio::test]
+async fn topology_removed_source_drains_queued_events_into_removed_sink() {
+    crate::test_util::trace_init();
+    let (mut input, source) = basic_source();
+    let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let mut initial = Config::builder();
+    initial.add_source("in", source);
+    initial.add_sink_outer(
+        "out",
+        sink_outer_with_buffer(
+            "in",
+            ShutdownSinkConfig::single(ShutdownSink::GatedFirst {
+                received: received_tx,
+                first_gate: Some(gate_rx),
+            }),
+            one_event_buffer(),
+        ),
+    );
+    let (topology, _) = start_topology(initial.build().unwrap(), false).await;
+
+    // Queue events behind the sink's held first event and its full one-event buffer.
+    let (batch, status) = BatchNotifier::new_with_receiver();
+    let messages = (0..6).map(|i| format!("queued {i}")).collect::<Vec<_>>();
+    for message in &messages {
+        let event = Event::Log(LogEvent::from(message.as_str())).with_batch_notifier(&batch);
+        timeout(Duration::from_secs(5), input.send_event(event))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    drop(batch);
+    assert_eq!(recv_msg(&mut received_rx).await, messages[0]);
+
+    let (_other_input, other_source) = basic_source();
+    let (_other_events, other_sink) = basic_sink(1);
+    let mut next = Config::builder();
+    next.add_source("other_in", other_source);
+    next.add_sink("other_out", &["other_in"], other_sink);
+
+    let reload = spawn_reload(topology, next.build().unwrap());
+    tokio::task::yield_now().await;
+    gate_tx.send(()).unwrap();
+    let (topology, res) = timeout(Duration::from_secs(5), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    res.unwrap();
+
+    for message in &messages[1..] {
+        assert_eq!(recv_msg(&mut received_rx).await, *message);
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(5), status).await.unwrap(),
+        BatchStatus::Delivered
+    );
+    drop(input);
+    topology.stop().await;
+}
+
 /// Removes a resource-conflicting sink in the same reload that changes its upstream transform and
 /// changes a sibling sink whose reused buffer is full.
 ///
 /// The old transform stalls trying to send to the sibling's full reused buffer until `spawn_diff`,
-/// so `shutdown_diff` must remove the removed sink from the transform's fanout before dropping the
-/// transform's control channel.
+/// so `shutdown_diff` must make the transform abandon the removed sink once it has waited long
+/// enough, and the events the transform sends afterwards must fail their acknowledgements.
 #[tokio::test]
 async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_sibling_sink() {
     crate::test_util::trace_init();
     let dir = tempfile::tempdir().unwrap();
     let (mut input, source) = basic_source();
     let shared_resource = Resource::SystemFdOffset(1);
-
-    let sibling_buffer = || {
-        BufferConfig::Single(BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(1).unwrap()),
-            when_full: WhenFull::Block,
-        })
-    };
 
     let mut base = Config::builder();
     base.set_data_dir(dir.path());
@@ -569,7 +633,7 @@ async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_si
                 received: sibling_v1_tx,
                 first_gate: Some(sibling_gate_rx),
             }),
-            sibling_buffer(),
+            one_event_buffer(),
         ),
     );
     initial.add_sink_outer(
@@ -588,16 +652,18 @@ async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_si
 
     // Fill `sibling`'s 1-event buffer while `sibling` holds its first event in flight so
     // `transform` stalls sending to `sibling` while still holding `out`'s buffer sender.
+    let (batch, status) = BatchNotifier::new_with_receiver();
     let mut stalled_sends = 0;
     while stalled_sends < 2 {
         let sent = timeout(
             Duration::from_millis(200),
-            input.send_event(Event::Log(LogEvent::from("fill"))),
+            input.send_event(Event::Log(LogEvent::from("fill")).with_batch_notifier(&batch)),
         )
         .await
         .is_ok();
         stalled_sends = if sent { 0 } else { stalled_sends + 1 };
     }
+    drop(batch);
     assert_eq!(recv_msg(&mut sibling_v1_rx).await, "fill");
     assert_eq!(recv_msg(&mut received_rx).await, "fill");
 
@@ -614,7 +680,7 @@ async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_si
         NoopTransformConfig::from(TransformType::Function),
     );
     let mut sibling_v2 = SinkOuter::new(vec![String::from("transform")], sibling_v2_sink);
-    sibling_v2.buffer = sibling_buffer();
+    sibling_v2.buffer = one_event_buffer();
     next.add_sink_outer("sibling", sibling_v2);
     next.add_sink_outer(
         "replacement",
@@ -628,6 +694,7 @@ async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_si
         ),
     );
 
+    topology.set_removed_sink_drain_timeout(Duration::from_millis(500));
     let reload = spawn_reload(topology, next.build().unwrap());
     tokio::task::yield_now().await;
     gate_tx.send(()).unwrap();
@@ -641,4 +708,8 @@ async fn topology_conflicting_removed_sink_behind_changed_transform_with_full_si
     drop(input);
     tokio::spawn(sibling_v2_events.for_each(|_| async {}));
     topology.stop().await;
+    assert_eq!(
+        timeout(Duration::from_secs(5), status).await.unwrap(),
+        BatchStatus::Errored
+    );
 }

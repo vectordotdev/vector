@@ -12,10 +12,11 @@ use indexmap::IndexMap;
 use tokio::sync::mpsc;
 use tokio_util::sync::ReusableBoxFuture;
 use vector_buffers::topology::channel::BufferSender;
+use vector_common::internal_event::{self, ComponentEventsDropped, UNINTENTIONAL};
 
 use crate::{
     config::ComponentKey,
-    event::{EventArray, EventContainer},
+    event::{EventArray, EventContainer, EventStatus},
     utilization::UtilizationComponentSender,
 };
 
@@ -25,6 +26,12 @@ pub enum ControlMessage {
 
     /// Removes a sink from the fanout.
     Remove(ComponentKey),
+
+    /// Removes a sink from the fanout that is still owed events the upstream has not yet sent.
+    ///
+    /// Every event sent afterwards is marked as errored, since it no longer reaches the abandoned
+    /// sink, and is reported as dropped.
+    Abandon(ComponentKey),
 
     /// Pauses a sink in the fanout.
     ///
@@ -42,6 +49,7 @@ impl fmt::Debug for ControlMessage {
         match self {
             Self::Add(id, _) => write!(f, "Add({id:?})"),
             Self::Remove(id) => write!(f, "Remove({id:?})"),
+            Self::Abandon(id) => write!(f, "Abandon({id:?})"),
             Self::Pause(id) => write!(f, "Pause({id:?})"),
             Self::Replace(id, _) => write!(f, "Replace({id:?})"),
         }
@@ -56,6 +64,8 @@ pub struct Fanout {
     senders: IndexMap<ComponentKey, Option<Sender>>,
     control_channel: mpsc::UnboundedReceiver<ControlMessage>,
     upstream_component: ComponentKey,
+    /// Whether any sink has been abandoned, so subsequent events must fail their acknowledgements.
+    abandoned: bool,
 }
 
 impl Fanout {
@@ -66,6 +76,7 @@ impl Fanout {
             senders: IndexMap::default(),
             control_channel: control_rx,
             upstream_component,
+            abandoned: false,
         };
 
         (fanout, control_tx)
@@ -149,6 +160,10 @@ impl Fanout {
         match message {
             ControlMessage::Add(id, sink) => self.add(id, sink),
             ControlMessage::Remove(id) => self.remove(&id),
+            ControlMessage::Abandon(id) => {
+                self.remove(&id);
+                self.abandoned = true;
+            }
             ControlMessage::Pause(id) => self.pause(&id),
             ControlMessage::Replace(id, sink) => self.replace(&id, sink),
         }
@@ -251,7 +266,7 @@ impl Fanout {
     /// returned detailing the cause.
     pub async fn send(
         &mut self,
-        events: EventArray,
+        mut events: EventArray,
         send_reference: Option<Instant>,
     ) -> crate::Result<()> {
         // First, process any available control messages in a non-blocking fashion.
@@ -281,6 +296,10 @@ impl Fanout {
                 downstream_count = self.senders.len(),
             );
             return Ok(());
+        }
+
+        if self.abandoned {
+            Self::abandon_events(&mut events);
         }
 
         // Nothing to send if we have no sender.
@@ -320,6 +339,12 @@ impl Fanout {
                         Some(ControlMessage::Remove(id)) => {
                             send_group.remove(&id);
                         },
+                        // The in-flight send to the abandoned sink is detached and still
+                        // completes, so only subsequent sends are abandoned.
+                        Some(ControlMessage::Abandon(id)) => {
+                            send_group.remove(&id);
+                            self.abandoned = true;
+                        },
                         Some(ControlMessage::Pause(id)) => {
                             send_group.pause(&id);
                         },
@@ -344,6 +369,17 @@ impl Fanout {
         }
 
         Ok(())
+    }
+
+    /// Fails the acknowledgements of events that can no longer reach an abandoned sink.
+    fn abandon_events(events: &mut EventArray) {
+        for event in events.iter_events_mut() {
+            event.metadata().update_status(EventStatus::Errored);
+        }
+        internal_event::emit(ComponentEventsDropped::<UNINTENTIONAL> {
+            count: events.len(),
+            reason: "Sink was removed during a reload before its upstream drained.",
+        });
     }
 }
 
@@ -559,7 +595,7 @@ mod tests {
     use super::{ControlMessage, Fanout};
     use crate::{
         config::ComponentKey,
-        event::{Event, EventArray, EventContainer, LogEvent},
+        event::{BatchNotifier, BatchStatus, Event, EventArray, EventContainer, LogEvent},
         test_util::{collect_ready, collect_ready_events},
         utilization::UtilizationEmitter,
     };
@@ -809,6 +845,28 @@ mod tests {
                 expected_events[i]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fanout_abandon_fails_later_acknowledgements() {
+        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4, 4]);
+        control
+            .send(ControlMessage::Abandon(ComponentKey::from("1")))
+            .expect("sending control message should not fail");
+
+        let (batch, status) = BatchNotifier::new_with_receiver();
+        let event = Event::from(LogEvent::from("abandoned")).with_batch_notifier(&batch);
+        drop(batch);
+        fanout
+            .send(event.into(), None)
+            .await
+            .expect("should not fail");
+
+        // The remaining sink still receives the event, but the abandoned sink does not.
+        let received = receivers[0].next().await.expect("must receive event");
+        assert!(receivers[1].next().await.is_none());
+        drop(received);
+        assert_eq!(status.await, BatchStatus::Errored);
     }
 
     #[tokio::test]
