@@ -28,7 +28,7 @@
 
       {{/* Author(s) info */}}
       <div class="mb-5">
-        {{ partial  "author-with-avatar.html" . }}
+        {{ partial "author-with-avatar.html" (dict "authors" .Params.authors "compact" false) }}
       </div>
 
       {{ with .Params.badges }}

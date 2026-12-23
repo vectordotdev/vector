@@ -17,7 +17,7 @@
 
   <div class="blog-byline mt-5 text-base font-normal text-gray-500 dark:text-gray-300">
     {{ if .Params.authors }}
-    {{ partial "author-with-avatar.html" . }}
+    {{ partial "author-with-avatar.html" (dict "authors" .Params.authors "compact" true) }}
     {{ end }}
     <div class="flex shrink-0 items-center gap-2 whitespace-nowrap">
       {{ if .Params.authors }}
