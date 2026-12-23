@@ -6,7 +6,10 @@
 //! id join only that chunk. Events without one join the earliest matching chunk that
 //! does not yet contain the service.
 
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 use super::{
     dd_proto, keys,
@@ -173,12 +176,14 @@ impl TracerGroup {
         Self {
             hostname: resource.host.clone().unwrap_or_default(),
             env: resource.environment.clone().unwrap_or_default(),
-            container_id: project_attr(attributes, keys::CONTAINER_ID, reporter),
-            language_name: project_attr(attributes, keys::TELEMETRY_SDK_LANGUAGE, reporter),
-            language_version: project_attr(attributes, keys::PROCESS_RUNTIME_VERSION, reporter),
+            container_id: project_attr(attributes, keys::CONTAINER_ID, reporter).into_owned(),
+            language_name: project_attr(attributes, keys::TELEMETRY_SDK_LANGUAGE, reporter)
+                .into_owned(),
+            language_version: project_attr(attributes, keys::PROCESS_RUNTIME_VERSION, reporter)
+                .into_owned(),
             tracer_version,
-            runtime_id: project_attr(attributes, keys::RUNTIME_ID, reporter),
-            app_version: project_attr(attributes, keys::SERVICE_VERSION, reporter),
+            runtime_id: project_attr(attributes, keys::RUNTIME_ID, reporter).into_owned(),
+            app_version: project_attr(attributes, keys::SERVICE_VERSION, reporter).into_owned(),
             tags,
             key,
             chunks: Vec::new(),
@@ -415,7 +420,7 @@ fn tracer_version(event: &TraceEvent, reporter: &mut impl TraceConversionReporte
     if event.datadog().agent().is_none() && !raw.starts_with(OTLP_TRACER_VERSION_PREFIX) {
         format!("{OTLP_TRACER_VERSION_PREFIX}{raw}")
     } else {
-        raw
+        raw.into_owned()
     }
 }
 
@@ -460,19 +465,19 @@ fn write_sampling_mechanism(
     }
 }
 
-fn project_attr(
-    attributes: &Attributes,
+fn project_attr<'a>(
+    attributes: &'a Attributes,
     key: &str,
     reporter: &mut impl TraceConversionReporter,
-) -> String {
+) -> Cow<'a, str> {
     match attributes.get(key) {
-        None => String::new(),
+        None => Cow::Borrowed(""),
         Some(AttrValue::Null) => {
             reporter.report(TraceConversionIssue::MalformedAttribute);
-            String::new()
+            Cow::Borrowed("")
         }
-        Some(AttrValue::String(value)) => value.clone(),
-        Some(other) => dd_value_to_string(other),
+        Some(AttrValue::String(value)) => Cow::Borrowed(value.as_str()),
+        Some(other) => Cow::Owned(dd_value_to_string(other)),
     }
 }
 
