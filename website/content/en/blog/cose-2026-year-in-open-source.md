@@ -14,26 +14,26 @@ We’re Datadog’s Community Open Source Engineering (COSE) team and we steward
 We wrote about how the team got started in our [first-year retrospective]({{< ref "/blog/cose-first-year" >}}).
 When you open an issue about a stuck pipeline, ask for an integration, or send a patch, you help shape
 what we work on and what ships.
-In 2026, more people opened their first Vector PR, and several long-standing requests made it into releases.
+In 2026, more people opened their first PR to Vector or VRL, and several long-standing requests made it into releases.
 
-## Vector’s growing contributor community
+## The growing Vector and VRL contributor community
 
-We’re happy to see more people open their first Vector PR and more contributors come back.
+We’re happy to see more people open their first PR to either project and more contributors come back.
 
 {{< changelog-card >}}
 
 <figure class="stat-figure not-prose">
   <ul role="list">
     <li>
-      <strong class="stat-number">+88%</strong>
+      <strong class="stat-number">+89%</strong>
       <span>More contributors than in 2025</span>
     </li>
     <li>
-      <strong class="stat-number">360</strong>
+      <strong class="stat-number">380</strong>
       <span>Contributors opened a PR</span>
     </li>
     <li>
-      <strong class="stat-number">295</strong>
+      <strong class="stat-number">313</strong>
       <span>First-time contributors</span>
     </li>
   </ul>
@@ -41,15 +41,15 @@ We’re happy to see more people open their first Vector PR and more contributor
 
 {{< /changelog-card >}}
 
-Of this year’s first-time contributors, **83 came back with a second PR**.
+Of this year’s first-time contributors, **91 opened a second PR**.
 
 <div class="overflow-x-auto">
 
-| Year | Unique PR authors | First-time authors | Returning authors |
+| Year | PR authors | First-time authors | Returning authors |
 | --- | ---: | ---: | ---: |
-| 2024 | 178 | 131 | 47 |
-| 2025 | 191 | 144 | 47 |
-| 2026 | **360** | **295** | **65** |
+| 2024 | 187 | 139 | 48 |
+| 2025 | 201 | 149 | 52 |
+| 2026 | **380** | **313** | **67** |
 
 </div>
 
@@ -67,8 +67,11 @@ you could pick up fixes and new features sooner.
       <span>Vector releases in 2026</span>
     </li>
     <li>
-      <strong class="stat-number"><a href="https://github.com/vectordotdev/vector/pulls?q=is%3Apr+is%3Amerged+base%3Amaster+merged%3A2026-01-01..2026-12-22">1,747</a></strong>
-      <span>Merged pull requests</span>
+      <strong class="stat-number">2,155</strong>
+      <span>Merged pull requests in
+        <a href="https://github.com/vectordotdev/vector/pulls?q=is%3Apr+is%3Amerged+base%3Amaster+merged%3A2026-01-01..2026-12-22">Vector</a> and
+        <a href="https://github.com/vectordotdev/vrl/pulls?q=is%3Apr+is%3Amerged+base%3Amain+merged%3A2026-01-01..2026-12-22">VRL</a>
+      </span>
     </li>
   </ul>
 </figure>
@@ -147,7 +150,7 @@ Please keep opening [issues](https://github.com/vectordotdev/vector/issues/new/c
 tell us what happened and what you expected. Keep asking for features you’d like to see. We’ll read what
 you share, even if it takes us a while to get to it.
 
-{{< contributor-cloud data="cose-2026-retro" id="vector-contributors" caption="2026 Vector PR authors" layout="avatars" >}}
+{{< contributor-cloud data="cose-2026-retro" id="vector-contributors" caption="2026 Vector and VRL PR authors" layout="avatars" >}}
 
 ## Thank you
 
@@ -160,4 +163,4 @@ Here’s to another great year! 🎄🎉
 - [Vector release notes]({{< ref "/releases" >}})
 - [VRL changelog](https://github.com/vectordotdev/vrl/blob/main/CHANGELOG.md)
 - [Vector GitHub dashboard](https://vectordotdev.github.io/github-tools/vector/)
-- [December 23 GitHub data collection](https://github.com/vectordotdev/github-tools/blob/976d3794bb0a8836e8e186013680c984881e2c1f/data/vectordotdev_vector/collection-metadata/issues.json)
+- [December 23 GitHub data collection for Vector](https://github.com/vectordotdev/github-tools/blob/976d3794bb0a8836e8e186013680c984881e2c1f/data/vectordotdev_vector/collection-metadata/issues.json) and [VRL](https://github.com/vectordotdev/github-tools/blob/976d3794bb0a8836e8e186013680c984881e2c1f/data/vectordotdev_vrl/collection-metadata/issues.json)
