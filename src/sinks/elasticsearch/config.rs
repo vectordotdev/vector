@@ -901,7 +901,17 @@ impl ElasticsearchConfig {
         }
 
         let request_limits = self.request.tower.into_settings();
-        let health_config = self.endpoint_health.clone().unwrap_or_default();
+        let health_config = self.endpoint_health.clone().unwrap_or_else(|| {
+            let mut health_config = HealthConfig::default();
+            // With a single endpoint there is nothing to fail over to, so waiting longer than the
+            // regular retries do would only delay recovery.
+            if self.endpoint.is_some() || self.endpoints.len() == 1 {
+                health_config.retry_max_duration_secs = health_config
+                    .retry_max_duration_secs
+                    .min(request_limits.retry_max_duration);
+            }
+            health_config
+        });
 
         Ok(ValidatedElasticsearch {
             request_limits,
@@ -973,6 +983,49 @@ mod tests {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<ElasticsearchConfig>();
+    }
+
+    #[test]
+    fn single_endpoint_caps_health_backoff_at_request_backoff() {
+        use std::time::Duration;
+
+        use crate::config::ValidatedSink;
+
+        let max_backoff = |config: &str| {
+            serde_yaml::from_str::<ElasticsearchConfig>(config)
+                .unwrap()
+                .validate()
+                .unwrap()
+                .health_config
+                .retry_max_duration_secs
+        };
+
+        assert_eq!(
+            max_backoff(r#"endpoints: ["http://a:9200"]"#),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            max_backoff(r#"{endpoints: ["http://a:9200"], request: {retry_max_duration_secs: 5}}"#),
+            Duration::from_secs(5)
+        );
+        // The cap only ever shortens the default.
+        assert_eq!(
+            max_backoff(
+                r#"{endpoints: ["http://a:9200"], request: {retry_max_duration_secs: 7200}}"#
+            ),
+            Duration::from_hours(1)
+        );
+        // Explicit settings win, and several endpoints keep the long default.
+        assert_eq!(
+            max_backoff(
+                r#"{endpoints: ["http://a:9200"], distribution: {retry_max_duration_secs: 60}}"#
+            ),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            max_backoff(r#"endpoints: ["http://a:9200", "http://b:9200"]"#),
+            Duration::from_hours(1)
+        );
     }
 
     #[test]
