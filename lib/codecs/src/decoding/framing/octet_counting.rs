@@ -240,8 +240,10 @@ impl OctetCountingDecoder {
             self.octet_decoding = Some(State::NotDiscarding);
         }
 
-        self.octet_decoding
-            .map(|state| self.octet_decode(state, src))
+        let state = self.octet_decoding?;
+        // This may consume bytes that the newline fallback has already scanned.
+        self.newline_scan_pos = 0;
+        Some(self.octet_decode(state, src))
     }
 
     /// Newline fallback on raw bytes. Enforces `max_length` incrementally:
@@ -272,7 +274,7 @@ impl OctetCountingDecoder {
                 self.newline_scan_pos = 0;
                 return Ok(None);
             } else {
-                // The buffer may have shrunk (e.g. via `decode_eof`); clamp the cursor.
+                // The buffer may have shrunk; clamp the cursor.
                 self.newline_scan_pos = self.newline_scan_pos.min(src.len());
                 let Some(offset) = memchr(b'\n', &src[self.newline_scan_pos..]) else {
                     // Partial line: only scan newly arrived bytes next call
@@ -335,7 +337,11 @@ impl tokio_util::codec::Decoder for OctetCountingDecoder {
             ret.map_err(Into::into)
         } else {
             // Octet counting isn't used so fallback to newline codec.
-            match self.newline_decode(buf)? {
+            let frame = self.newline_decode(buf)?;
+            // Any scanned remainder is consumed below, and the reader may still
+            // resume after EOF.
+            self.newline_scan_pos = 0;
+            match frame {
                 Some(bytes) => Ok(Some(strip_trailing_carriage_return(bytes))),
                 None => self.other.decode_eof(buf).map(|line| {
                     line.map(strip_trailing_carriage_return)
@@ -592,6 +598,40 @@ mod tests {
 
         buffer.put(&b"end\nok\nfine\n"[..]);
         for expected in ["ok", "fine"] {
+            assert_eq!(
+                Ok(Some(expected.into())),
+                decoder.decode(&mut buffer).map_err(|_| false)
+            );
+        }
+    }
+
+    #[test]
+    fn non_octet_decode_keeps_frame_when_resuming_after_eof() {
+        let mut decoder = OctetCountingDecoder::new_with_max_length(16);
+        let mut buffer = BytesMut::from("\r");
+        assert_eq!(Ok(None), decoder.decode_eof(&mut buffer).map_err(|_| false));
+
+        buffer.put(&b"\nvalid\n"[..]);
+        for expected in ["", "valid"] {
+            assert_eq!(
+                Ok(Some(expected.into())),
+                decoder.decode(&mut buffer).map_err(|_| false)
+            );
+        }
+    }
+
+    #[test]
+    fn non_octet_decode_keeps_frame_after_failed_octet_decode() {
+        let mut decoder = OctetCountingDecoder::new_with_max_length(16);
+
+        // The newline fallback skips the oversized line and scans the start of
+        // the next one, which then looks like an octet count.
+        let mut buffer = BytesMut::from("an oversized first line\n2026-12-");
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+
+        buffer.put(&b"23 started\nvalid\n"[..]);
+        assert!(decoder.decode(&mut buffer).is_err());
+        for expected in ["started", "valid"] {
             assert_eq!(
                 Ok(Some(expected.into())),
                 decoder.decode(&mut buffer).map_err(|_| false)
