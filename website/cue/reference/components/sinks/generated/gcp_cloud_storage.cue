@@ -83,6 +83,22 @@ generated: components: sinks: gcp_cloud_storage: configuration: {
 		required:    false
 		type:        _schemaDefinitions["vector::sinks::util::batch::BatchConfig<vector::sinks::util::batch::BulkSizeBasedDefaultBatchSettings>"]
 	}
+	batch_encoding: {
+		description: """
+			Batch encoding configuration for columnar formats.
+
+			When set, events are encoded together as a batch in a columnar format (Parquet)
+			instead of the standard per-event framing-based encoding. The columnar format handles
+			its own internal compression, so the top-level `compression` setting is bypassed and
+			`content_encoding` cannot be set.
+
+			The `encoding` option is still required when this is set, so provide a placeholder such as
+			`encoding.codec: text`. The codec and `framing` are not used to encode events in this mode, but
+			`encoding.only_fields`, `encoding.except_fields`, and `encoding.timestamp_format` still apply.
+			"""
+		required: false
+		type:     _schemaDefinitions["derived::466e71b29a04b1b79567cf0b"]
+	}
 	bucket: {
 		description: "The GCS bucket name."
 		required:    true
@@ -141,6 +157,8 @@ generated: components: sinks: gcp_cloud_storage: configuration: {
 			Directly comparable to the `Content-Encoding` HTTP header.
 
 			If not specified, the compression scheme used dictates this value.
+
+			This cannot be set when `batch_encoding` is configured.
 			"""
 		required: false
 		type: string: examples: ["gzip", "zstd"]

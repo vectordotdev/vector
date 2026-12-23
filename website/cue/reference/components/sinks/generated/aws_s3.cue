@@ -106,65 +106,7 @@ generated: components: sinks: aws_s3: configuration: {
 			its own internal compression, so the top-level `compression` setting is bypassed.
 			"""
 		required: false
-		type: object: options: {
-			codec: {
-				description: "The codec to use for batch encoding events."
-				required:    true
-				type: string: enum: parquet: """
-					Encodes events in [Apache Parquet][apache_parquet] columnar format.
-
-					[apache_parquet]: https://parquet.apache.org/
-					"""
-			}
-			compression: {
-				description: "Compression codec applied per column page inside the Parquet file."
-				required:    false
-				type: object: options: {
-					algorithm: {
-						description: "Compression codec applied per column page inside the Parquet file."
-						required:    false
-						type: string: {
-							default: "snappy"
-							enum: {
-								gzip:   "Gzip compression. Level must be between 1 and 9."
-								lz4:    "LZ4 raw compression"
-								none:   "No compression"
-								snappy: "Snappy compression (no level)."
-								zstd:   "Zstd compression. Level must be between 1 and 21."
-							}
-						}
-					}
-					level: {
-						description:   "Compression level (1–21). This is the range Vector supports; higher values compress more but are slower."
-						relevant_when: #"algorithm = "zstd" or algorithm = "gzip""#
-						required:      true
-						type: uint: {}
-					}
-				}
-			}
-			schema_file: {
-				description: """
-					Path to a native Parquet schema file (`.schema`).
-
-					Required unless `schema_mode` is `auto_infer`. The file must contain a valid
-					Parquet message type definition.
-					"""
-				required: false
-				type: string: {}
-			}
-			schema_mode: {
-				description: "Controls how events with fields not present in the schema are handled."
-				required:    false
-				type: string: {
-					default: "relaxed"
-					enum: {
-						auto_infer: "Auto infer schema based on the batch. No schema file needed."
-						relaxed:    "Missing fields become null. Extra fields are silently dropped."
-						strict:     "Missing fields become null. Extra fields cause an error."
-					}
-				}
-			}
-		}
+		type:     _schemaDefinitions["derived::466e71b29a04b1b79567cf0b"]
 	}
 	bucket: {
 		description: """
