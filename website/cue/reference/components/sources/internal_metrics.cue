@@ -430,6 +430,22 @@ components: sources: internal_metrics: {
 			default_namespace: "vector"
 			tags:              _component_tags
 		}
+		component_batch_flushes_total: {
+			description:       "The number of batches released by a sink batcher, tagged by flush reason."
+			type:              "counter"
+			default_namespace: "vector"
+			tags: _component_tags & {
+				reason: {
+					description: "Why the batch was released."
+					required:    true
+					enum: {
+						size:     "The batch reached `batch.max_events` or `batch.max_bytes`."
+						timeout:  "The batch reached `batch.timeout_secs`."
+						shutdown: "The sink's input ended, for example on shutdown or reload."
+					}
+				}
+			}
+		}
 		component_discarded_events_total: {
 			description:       "The number of events dropped by this component."
 			type:              "counter"
@@ -569,6 +585,12 @@ components: sources: internal_metrics: {
 					required:    false
 				}
 			}
+		}
+		component_sent_batch_events: {
+			description:       "Each observation counts the events in a sink driver request reported as delivered. Client libraries may group multiple driver requests into one outbound batch."
+			type:              "histogram"
+			default_namespace: "vector"
+			tags:              _component_tags
 		}
 		component_sent_events_total: {
 			description:       "The total number of events emitted by this component."

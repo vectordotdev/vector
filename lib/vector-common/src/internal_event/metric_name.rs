@@ -15,6 +15,7 @@ pub enum CounterName {
     ComponentTimedOutEventsTotal,
     ComponentTimedOutRequestsTotal,
     ComponentLoadShedRequestsTotal,
+    ComponentBatchFlushesTotal,
     BufferReceivedEventsTotal,
     BufferReceivedBytesTotal,
     BufferSentEventsTotal,
@@ -158,6 +159,7 @@ pub enum HistogramName {
     HttpClientErrorRttSeconds,
     SourceBufferUtilization,
     TransformBufferUtilization,
+    ComponentSentBatchEvents,
 }
 
 impl HistogramName {
@@ -193,6 +195,7 @@ impl HistogramName {
             Self::HttpClientErrorRttSeconds => "http_client_error_rtt_seconds",
             Self::SourceBufferUtilization => "source_buffer_utilization",
             Self::TransformBufferUtilization => "transform_buffer_utilization",
+            Self::ComponentSentBatchEvents => "component_sent_batch_events",
         }
     }
 }
@@ -383,6 +386,7 @@ impl CounterName {
             Self::ComponentTimedOutEventsTotal => "component_timed_out_events_total",
             Self::ComponentTimedOutRequestsTotal => "component_timed_out_requests_total",
             Self::ComponentLoadShedRequestsTotal => "component_load_shed_requests_total",
+            Self::ComponentBatchFlushesTotal => "component_batch_flushes_total",
             Self::BufferReceivedEventsTotal => "buffer_received_events_total",
             Self::BufferReceivedBytesTotal => "buffer_received_bytes_total",
             Self::BufferSentEventsTotal => "buffer_sent_events_total",
