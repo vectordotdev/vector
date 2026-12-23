@@ -4,11 +4,9 @@ use bytes::{Buf, Bytes, BytesMut};
 use memchr::memchr;
 use tokio_util::codec::{Decoder, LinesCodecError};
 use tracing::trace;
-use vector_common::internal_event::emit;
 use vector_config::configurable_component;
 
 use super::{BoxedFramingError, CharacterDelimitedDecoder};
-use crate::internal_events::DecoderFrameTooLongError;
 
 /// Config used to build a `OctetCountingDecoder`.
 #[configurable_component]
@@ -46,9 +44,6 @@ pub struct OctetCountingDecoderOptions {
 pub struct OctetCountingDecoder {
     other: CharacterDelimitedDecoder,
     octet_decoding: Option<State>,
-    /// Whether the newline-delimited fallback is currently discarding the
-    /// remainder of an oversized, non-terminated frame.
-    newline_discarding: bool,
     /// How far the newline fallback has scanned for a delimiter, so
     /// partial frames are not rescanned from the start on every call.
     newline_scan_pos: usize,
@@ -68,7 +63,6 @@ impl OctetCountingDecoder {
         Self {
             other: CharacterDelimitedDecoder::new(b'\n'),
             octet_decoding: None,
-            newline_discarding: false,
             newline_scan_pos: 0,
         }
     }
@@ -79,7 +73,6 @@ impl OctetCountingDecoder {
         Self {
             other: CharacterDelimitedDecoder::new_with_max_length(b'\n', max_length),
             octet_decoding: None,
-            newline_discarding: false,
             newline_scan_pos: 0,
         }
     }
@@ -244,65 +237,33 @@ impl OctetCountingDecoder {
             .map(|state| self.octet_decode(state, src))
     }
 
-    /// Newline fallback on raw bytes. Enforces `max_length` incrementally,
-    /// unlike the underlying decoder (which only checks at the delimiter):
-    /// past the limit with no newline in sight, discard up to the next
-    /// newline (as `LinesCodec` did), so a never-terminating sender cannot
-    /// grow the buffer unbounded.
+    /// Newline fallback on raw bytes. The underlying decoder owns the
+    /// `max_length` handling, including discarding the rest of an oversized,
+    /// non-terminated frame as it arrives (as `LinesCodec` did), so a
+    /// never-terminating sender cannot grow the buffer unbounded. Keeping
+    /// that state in one place matters: two layers each skipping "the rest
+    /// of the frame" would consume a valid line after it.
+    ///
+    /// This layer only avoids rescanning a partial line from the start on
+    /// every call.
     fn newline_decode(&mut self, src: &mut BytesMut) -> Result<Option<Bytes>, BoxedFramingError> {
-        loop {
-            if self.newline_discarding {
-                // Discard the remainder of the oversized frame up to its newline.
-                match memchr(b'\n', src) {
-                    Some(pos) => {
-                        src.advance(pos + 1);
-                        self.newline_discarding = false;
-                        // Loop back through the length check: the bytes after
-                        // the discarded frame may already be an oversized
-                        // partial tail that must not wait for more reads.
-                        self.newline_scan_pos = 0;
-                        continue;
-                    }
-                    None => src.advance(src.len()),
-                }
-                self.newline_scan_pos = 0;
-            } else {
-                // The buffer may have shrunk (e.g. via `decode_eof`); clamp the cursor.
-                self.newline_scan_pos = self.newline_scan_pos.min(src.len());
-                if memchr(b'\n', &src[self.newline_scan_pos..]).is_none() {
-                    // Partial line: only scan newly arrived bytes next call
-                    // (the old `LinesCodec` `next_index` cursor).
-                    self.newline_scan_pos = src.len();
-                    if src.len() > self.other.max_length() {
-                        // Over the limit with no delimiter: drop the buffer and
-                        // discard the rest of this frame as it arrives.
-                        emit(DecoderFrameTooLongError {
-                            length: src.len(),
-                            max_length: self.other.max_length(),
-                        });
-                        src.advance(src.len());
-                        self.newline_discarding = true;
-                        self.newline_scan_pos = 0;
-                    }
-                    return Ok(None);
-                }
-                // Complete line available; the underlying decoder rescans
-                // for the delimiter once (linear, same as framing itself).
-                self.newline_scan_pos = 0;
-            }
-            let before = src.len();
-            let frame = self.other.decode(src)?;
-            if frame.is_some() {
-                return Ok(frame);
-            }
-            if src.len() == before {
-                // No progress without more input.
+        if !self.other.is_discarding() {
+            // The buffer may have shrunk (e.g. via `decode_eof`); clamp the cursor.
+            self.newline_scan_pos = self.newline_scan_pos.min(src.len());
+            if src.len() <= self.other.max_length()
+                && memchr(b'\n', &src[self.newline_scan_pos..]).is_none()
+            {
+                // Partial line within the limit: only scan newly arrived bytes
+                // next call (the old `LinesCodec` `next_index` cursor).
+                self.newline_scan_pos = src.len();
                 return Ok(None);
             }
-            // The decoder skipped an oversized line and left a remainder:
-            // re-check it now so an oversized partial tail enters discard
-            // mode instead of waiting for (and buffering) more reads.
         }
+
+        let frame = self.other.decode(src)?;
+        // Without a frame, whatever the decoder left behind holds no newline.
+        self.newline_scan_pos = if frame.is_some() { 0 } else { src.len() };
+        Ok(frame)
     }
 }
 
@@ -479,7 +440,7 @@ mod tests {
             buffer.is_empty(),
             "oversized unterminated frame must be consumed"
         );
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
 
         // The rest of the oversized frame is discarded up to its newline...
         buffer.put(&b"tail of the oversized frame\n"[..]);
@@ -502,7 +463,7 @@ mod tests {
         // oversized frame.
         buffer.put(&vec![b'x'; 100][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
 
         // The tail of the discarded frame, its newline, and a complete
         // well-formed line arriving together: framing must resume within
@@ -512,7 +473,7 @@ mod tests {
             Ok(Some("<57>resumed".into())),
             decoder.decode(&mut buffer).map_err(|_| false)
         );
-        assert!(!decoder.newline_discarding);
+        assert!(!decoder.other.is_discarding());
     }
 
     #[test]
@@ -541,7 +502,7 @@ mod tests {
         buffer.put(&vec![b'y'; 4096][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty(), "oversized partial tail must be consumed");
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
 
         // The rest of the discarded frame is dropped up to its newline...
         buffer.put(&b"tail\n"[..]);
@@ -572,7 +533,7 @@ mod tests {
         );
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty());
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
     }
 
     #[test]
@@ -589,7 +550,49 @@ mod tests {
         buffer.put(&vec![b'y'; 100][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty());
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
+    }
+
+    #[test]
+    fn non_octet_decode_keeps_frame_after_split_oversized_tail() {
+        let mut decoder = OctetCountingDecoder::new_with_max_length(4);
+        let mut buffer = BytesMut::new();
+
+        // An oversized line, then an oversized partial tail that keeps arriving
+        // across reads: only one layer may skip the rest of that frame, or the
+        // valid line after it is lost.
+        buffer.put(&b"xxxxx\nyyyyy"[..]);
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+        buffer.put(&b"zzzzz"[..]);
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+        assert!(buffer.is_empty());
+
+        buffer.put(&b"tail\nok\n"[..]);
+        assert_eq!(
+            Ok(Some("ok".into())),
+            decoder.decode(&mut buffer).map_err(|_| false)
+        );
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+    }
+
+    #[test]
+    fn non_octet_decode_keeps_frame_after_bare_delimiter_of_oversized_tail() {
+        let mut decoder = OctetCountingDecoder::new_with_max_length(4);
+        let mut buffer = BytesMut::new();
+
+        // As above, but the oversized frame ends with a delimiter that arrives
+        // on its own, directly followed by a valid line.
+        buffer.put(&b"xxxxx\nyyyyy"[..]);
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+        buffer.put(&b"zzzzz"[..]);
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
+
+        buffer.put(&b"\nok\n"[..]);
+        assert_eq!(
+            Ok(Some("ok".into())),
+            decoder.decode(&mut buffer).map_err(|_| false)
+        );
+        assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
     }
 
     #[test]
@@ -611,7 +614,7 @@ mod tests {
         // EOF while in discard mode must not emit a frame nor panic.
         let mut buffer = BytesMut::from(&vec![b'x'; 100][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
         assert_eq!(Ok(None), decoder.decode_eof(&mut buffer).map_err(|_| false));
     }
 
@@ -623,7 +626,7 @@ mod tests {
         // Enter discard mode with an unterminated oversized frame.
         buffer.put(&vec![b'x'; 100][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
 
         // The frame's newline followed by another oversized partial tail:
         // leaving discard mode must re-check the tail in the same call
@@ -632,7 +635,7 @@ mod tests {
         buffer.put(&vec![b'y'; 4096][..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty());
-        assert!(decoder.newline_discarding);
+        assert!(decoder.other.is_discarding());
 
         // Framing resumes once the discarded tail's newline arrives.
         buffer.put(&b"tail2\n<57>ok\n"[..]);
@@ -653,7 +656,7 @@ mod tests {
         buffer.put(&b"\n"[..]);
         assert_eq!(Ok(None), decoder.decode(&mut buffer).map_err(|_| false));
         assert!(buffer.is_empty());
-        assert!(!decoder.newline_discarding);
+        assert!(!decoder.other.is_discarding());
 
         buffer.put(&b"<57>ok\n"[..]);
         assert_eq!(
