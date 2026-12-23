@@ -225,15 +225,11 @@ impl Reduce {
 
     // TODO: Once #18219 is done, remove this: it only mirrors how a VRL condition rebuilds a
     // legacy scalar log as `{message: root}`, so the router picks the same shard as one task would.
-    fn scalar_message_key(&self) -> Option<OwnedTargetPath> {
-        let rebuilds_scalars = [&self.starts_when, &self.ends_when]
+    fn rebuilds_scalars(&self) -> bool {
+        [&self.starts_when, &self.ends_when]
             .into_iter()
             .flatten()
-            .any(|condition| matches!(condition, Condition::Vrl(_)));
-        log_schema()
-            .message_key_target_path()
-            .filter(|_| rebuilds_scalars)
-            .cloned()
+            .any(|condition| matches!(condition, Condition::Vrl(_)))
     }
 
     fn flush_into(&mut self, emitter: &mut Emitter<Event>) {
@@ -438,7 +434,7 @@ impl TaskTransform<Event> for ShardedReduce {
 
         let partitioner = ShardPartitioner {
             hasher: RandomState::new(),
-            scalar_message_key: self.reduce.scalar_message_key(),
+            rebuilds_scalars: self.reduce.rebuilds_scalars(),
             group_by: self.reduce.group_by,
             shards: self.shards.get(),
         };
@@ -524,7 +520,7 @@ async fn route_unbatched(
 
 struct ShardPartitioner {
     hasher: RandomState,
-    scalar_message_key: Option<OwnedTargetPath>,
+    rebuilds_scalars: bool,
     group_by: Vec<OwnedTargetPath>,
     shards: usize,
 }
@@ -543,18 +539,19 @@ impl Partitioner for ShardPartitioner {
         event: &Event,
     ) -> Result<PartitionDecision<usize>, PreparationError<Self::Error>> {
         let log = event.as_log();
-        let scalar_message_key = self
-            .scalar_message_key
-            .as_ref()
-            .filter(|_| !log.value().is_object() && log.namespace() == LogNamespace::Legacy);
+        let rebuilt = (self.rebuilds_scalars
+            && !log.value().is_object()
+            && log.namespace() == LogNamespace::Legacy)
+            .then(|| {
+                let mut rebuilt = LogEvent::new_with_metadata(log.metadata().clone());
+                rebuilt.maybe_insert(log_schema().message_key_target_path(), log.value().clone());
+                rebuilt
+            });
+        let log = rebuilt.as_ref().unwrap_or(log);
         let mut state = self.hasher.build_hasher();
         self.group_by
             .iter()
-            .map(|field| {
-                scalar_message_key
-                    .filter(|key| field == *key)
-                    .map_or_else(|| log.get(field), |_| Some(log.value()))
-            })
+            .map(|field| log.get(field))
             .for_each(|value| value.hash(&mut state));
 
         Ok(PartitionDecision::Route(
@@ -1147,41 +1144,45 @@ mod test {
     /// the same shard, as the condition rebuilds the scalar as `{message: root}` there.
     #[test]
     fn vrl_condition_routes_scalar_with_its_message() {
-        let config = serde_yaml::from_str::<ReduceConfig>(indoc! {"
-            group_by: [message, \"%tenant\"]
-            ends_when:
-              type: vrl
-              source: exists(.done)
-        "})
-        .unwrap();
-        let reduce = Reduce::new(
-            &config,
-            &TableRegistry::default(),
-            &MetricsStorage::default(),
-        )
-        .unwrap();
-        let mut scalar = LogEvent::from(Value::from("x"));
-        let mut object = LogEvent::from(Value::from(btreemap! {
-            "message" => "x",
-            "done" => true,
-        }));
-        for log in [&mut scalar, &mut object] {
-            log.insert(vrl::metadata_path!("tenant"), "a");
-        }
-        let (scalar, object) = (Event::from(scalar), Event::from(object));
+        let cases = [
+            (
+                "[message, \"%tenant\"]",
+                btreemap! { "message" => "x", "done" => true },
+            ),
+            ("[\".\"]", btreemap! { "message" => "x" }),
+        ];
+        for (group_by, object) in cases {
+            let config = serde_yaml::from_str::<ReduceConfig>(&format!(
+                "group_by: {group_by}\nends_when:\n  type: vrl\n  source: exists(.done)"
+            ))
+            .unwrap();
+            let reduce = Reduce::new(
+                &config,
+                &TableRegistry::default(),
+                &MetricsStorage::default(),
+            )
+            .unwrap();
+            let mut scalar = LogEvent::from(Value::from("x"));
+            let mut object = LogEvent::from(Value::from(object));
+            for log in [&mut scalar, &mut object] {
+                log.insert(vrl::metadata_path!("tenant"), "a");
+            }
+            let (scalar, object) = (Event::from(scalar), Event::from(object));
 
-        // Several hashers, so that a wrong key can't land on the same shard by chance.
-        for _ in 0..8 {
-            let partitioner = ShardPartitioner {
-                hasher: RandomState::new(),
-                scalar_message_key: reduce.scalar_message_key(),
-                group_by: reduce.group_by.clone(),
-                shards: 128,
-            };
-            assert_eq!(
-                partitioner.partition(&scalar).ok(),
-                partitioner.partition(&object).ok()
-            );
+            // Several hashers, so that a wrong key can't land on the same shard by chance.
+            for _ in 0..8 {
+                let partitioner = ShardPartitioner {
+                    hasher: RandomState::new(),
+                    rebuilds_scalars: reduce.rebuilds_scalars(),
+                    group_by: reduce.group_by.clone(),
+                    shards: 128,
+                };
+                assert_eq!(
+                    partitioner.partition(&scalar).ok(),
+                    partitioner.partition(&object).ok(),
+                    "group_by: {group_by}"
+                );
+            }
         }
     }
 
