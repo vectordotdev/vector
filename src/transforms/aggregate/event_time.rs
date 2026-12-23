@@ -1,5 +1,5 @@
 use std::collections::{HashMap, hash_map::Entry};
-use vector_lib::internal_event::{Count, InternalEventHandle, emit};
+use vector_lib::internal_event::emit;
 
 use chrono::{DateTime, Utc};
 use vector_lib::event::{
@@ -38,7 +38,7 @@ impl Aggregate {
 
         // Mean/Stdev ignore absolute non-gauge values (no passthrough, no bucket).
         if Self::is_silently_ignored(self.config.mode, &data) {
-            self.events_recorded.emit(Count(1));
+            self.events_recorded.emit();
             return None;
         }
 
@@ -102,7 +102,7 @@ impl Aggregate {
             "only storable metrics reach event-time bucketing"
         );
         self.record_into_bucket(bucket_key, series, data, metadata);
-        self.events_recorded.emit(Count(1));
+        self.events_recorded.emit();
         None
     }
 
@@ -207,7 +207,7 @@ impl Aggregate {
                                     metadata,
                                 );
                             } else {
-                                self.updates_failed.emit(Count(1));
+                                self.updates_failed.emit();
                                 Self::replace_entry(entry.get_mut(), data, metadata);
                             }
                         }
@@ -311,7 +311,7 @@ impl Aggregate {
                     if updated {
                         existing.1.merge(metadata);
                     } else {
-                        self.updates_failed.emit(Count(1));
+                        self.updates_failed.emit();
                         Self::replace_entry(existing, data, metadata);
                     }
                 }
@@ -342,7 +342,7 @@ impl Aggregate {
         // kind must not gate the update or mixed-kind series get undercounted.
         existing.1.merge(metadata);
         if !existing.0.update(&count_data) {
-            self.updates_failed.emit(Count(1));
+            self.updates_failed.emit();
         }
     }
 
@@ -389,7 +389,7 @@ impl Aggregate {
                             existing.1.merge(metadata);
                         }
                     } else {
-                        self.updates_failed.emit(Count(1));
+                        self.updates_failed.emit();
                         Self::replace_entry(existing, data, metadata);
                     }
                 }
@@ -464,7 +464,7 @@ impl Aggregate {
                             && metric.data().kind == prev_entry.kind
                             && !metric.subtract(prev_entry)
                         {
-                            self.updates_failed.emit(Count(1));
+                            self.updates_failed.emit();
                         }
                         output.push(Event::Metric(metric));
                         // Retain data only — drop metadata/finalizers so
@@ -493,7 +493,7 @@ impl Aggregate {
                         let (mut final_sum, mut final_metadata) = entries.first().unwrap().clone();
                         for (data, metadata) in entries.iter().skip(1) {
                             if !final_sum.update(data) {
-                                self.updates_failed.emit(Count(1));
+                                self.updates_failed.emit();
                                 continue 'outer;
                             }
                             final_metadata.merge(metadata.clone());
