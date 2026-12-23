@@ -3,7 +3,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use snafu::{ResultExt, Snafu};
@@ -47,7 +47,9 @@ use crate::{
 
 const DROPPED: &str = "dropped";
 type CacheKey = (TableRegistry, schema::Definition);
-type CacheValue = (Program, String, MeaningList);
+// Share the compilation across schema queries without cloning the expression tree.
+// Runtime builds still compile independently on a fresh config clone.
+type CacheValue = Arc<(Program, String, MeaningList, OnceLock<(Kind, Kind)>)>;
 
 /// Configuration for the `remap` transform.
 #[configurable_component(transform(
@@ -187,7 +189,7 @@ impl RemapConfig {
         enrichment_tables: TableRegistry,
         metrics_storage: MetricsStorage,
         merged_schema_definition: schema::Definition,
-    ) -> Result<(Program, String, MeaningList)> {
+    ) -> Result<CacheValue> {
         if let Some((_, res)) = self
             .cache
             .lock()
@@ -226,14 +228,17 @@ impl RemapConfig {
         config.set_custom(metrics_storage);
         config.set_custom(MeaningList::default());
 
+        #[cfg(test)]
+        tests::COMPILATIONS.set(tests::COMPILATIONS.get() + 1);
         let res = compile_vrl(&source, &vector_vrl_functions::all(), &state, config)
             .map_err(|diagnostics| format_vrl_diagnostics(&source, diagnostics))
             .map(|result| {
-                (
+                Arc::new((
                     result.program,
                     format_vrl_diagnostics(&source, result.warnings),
                     result.config.get_custom::<MeaningList>().unwrap().clone(),
-                )
+                    OnceLock::new(),
+                ))
             });
 
         self.cache
@@ -316,25 +321,33 @@ impl TransformConfig for RemapConfig {
                 context.metrics_storage.clone(),
                 merged_definition,
             )
-            .map(|(program, _, meaning_list)| (program.final_type_info().state, meaning_list.0))
-            .map_err(|_| ());
+            .ok();
 
         let mut dropped_definitions = HashMap::new();
         let mut default_definitions = HashMap::new();
 
         for (output_id, input_definition) in input_definitions {
-            let default_definition = compiled.clone().map_or_else(
-                |()| {
+            let default_definition = compiled.as_deref().map_or_else(
+                || {
                     Definition::new_with_default_metadata(
                         // The program failed to compile, so it can "never" return a value
                         Kind::never(),
                         input_definition.log_namespaces().clone(),
                     )
                 },
-                |(state, meaning)| {
+                |(program, _, meanings, kinds)| {
+                    let (event, metadata) = kinds.get_or_init(|| {
+                        #[cfg(test)]
+                        tests::TYPE_TRAVERSALS.set(tests::TYPE_TRAVERSALS.get() + 1);
+                        let state = program.final_type_info().state;
+                        (
+                            state.external.target_kind().clone(),
+                            state.external.metadata_kind().clone(),
+                        )
+                    });
                     let mut new_type_def = Definition::new(
-                        state.external.target_kind().clone(),
-                        state.external.metadata_kind().clone(),
+                        event.clone(),
+                        metadata.clone(),
                         input_definition.log_namespaces().clone(),
                     );
 
@@ -346,9 +359,9 @@ impl TransformConfig for RemapConfig {
                     }
 
                     // Apply any semantic meanings set in the VRL program
-                    for (id, path) in meaning {
+                    for (id, path) in &meanings.0 {
                         // currently only event paths are supported
-                        new_type_def = new_type_def.with_meaning(path, &id);
+                        new_type_def = new_type_def.with_meaning(path.clone(), id);
                     }
                     new_type_def
                 },
@@ -490,16 +503,17 @@ where
     ///
     /// Returns an error if the VRL program cannot be compiled.
     pub fn new(config: &RemapConfig, context: &TransformContext) -> crate::Result<(Self, String)> {
-        let (program, warnings, _) = config.compile_vrl_program(
+        let compiled = config.compile_vrl_program(
             context.enrichment_tables.clone(),
             context.metrics_storage.clone(),
             context.merged_schema_definition.clone(),
         )?;
+        let (program, warnings, ..) = compiled.as_ref();
 
         Ok((
             Remap {
                 component_key: context.key.clone(),
-                program,
+                program: program.clone(),
                 timezone: config
                     .timezone
                     .unwrap_or_else(|| context.globals.timezone()),
@@ -509,7 +523,7 @@ where
                 runner: std::marker::PhantomData,
                 metric_tag_values: config.metric_tag_values,
             },
-            warnings,
+            warnings.clone(),
         ))
     }
 
@@ -717,7 +731,9 @@ pub enum BuildError {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         collections::{HashMap, HashSet},
+        fs,
         sync::Arc,
     };
 
@@ -730,18 +746,195 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{ConfigBuilder, build_unit_tests},
+        config::{ConfigBuilder, ConfigDiff, build_unit_tests},
         event::{
             LogEvent, Metric, TraceEvent, TraceLayout, Value,
             metric::{MetricKind, MetricValue, StatisticKind},
         },
         metrics::Controller,
         schema,
-        test_util::components::{
-            COMPONENT_MULTIPLE_OUTPUTS_TESTS, assert_transform_compliance, init_test,
+        test_util::{
+            components::{
+                COMPONENT_MULTIPLE_OUTPUTS_TESTS, assert_transform_compliance, init_test,
+            },
+            mock::{backpressure_sink, backpressure_source},
         },
+        topology::builder::TopologyPiecesBuilder,
         transforms::{OutputBuffer, test::create_topology},
     };
+
+    // These tests build synchronously on the calling test thread.
+    thread_local! {
+        pub(super) static COMPILATIONS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static TYPE_TRAVERSALS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn schema_queries_share_the_compilation_and_infer_types_lazily() {
+        let config = RemapConfig {
+            source: Some(".x = 42".to_owned()),
+            ..Default::default()
+        };
+        let context = TransformContext::default();
+        let compile = || {
+            config
+                .compile_vrl_program(
+                    context.enrichment_tables.clone(),
+                    context.metrics_storage.clone(),
+                    context.merged_schema_definition.clone(),
+                )
+                .unwrap()
+        };
+        let first = compile();
+        let (_, _, _, kinds) = first.as_ref();
+        config.validate_with_context(&context).unwrap();
+        assert!(kinds.get().is_none());
+        config.outputs(
+            &context,
+            &[(OutputId::dummy(), context.merged_schema_definition.clone())],
+        );
+        assert!(kinds.get().is_some());
+        assert!(Arc::ptr_eq(&first, &compile()));
+    }
+
+    #[tokio::test]
+    async fn final_types_are_inferred_once_per_remap_during_a_build() {
+        let config = |source: &str| RemapConfig {
+            source: Some(source.to_owned()),
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            let mut builder = ConfigBuilder::default();
+            builder.schema.enabled = enabled;
+            builder.add_source("input", backpressure_source(&Arc::default()));
+            // Discover branch outputs before the branches themselves are built.
+            builder.add_transform("join", &["left", "right"], config(".joined = true"));
+            builder.add_transform("left", &["input"], config(".side = 1"));
+            builder.add_transform("right", &["input"], config(".side = 2"));
+            builder.add_sink("sink", &["join"], backpressure_sink(1));
+            let topology = builder.build().unwrap();
+            let diff = ConfigDiff::initial(&topology);
+            COMPILATIONS.set(0);
+            TYPE_TRAVERSALS.set(0);
+            Box::pin(TopologyPiecesBuilder::new(&topology, &diff).build())
+                .await
+                .unwrap();
+
+            // Each runtime must still bind its own program.
+            assert_eq!(COMPILATIONS.get(), 6);
+            assert_eq!(TYPE_TRAVERSALS.get(), 3);
+        }
+    }
+
+    #[test]
+    fn cached_types_keep_per_input_meanings_and_namespaces() {
+        let remap = RemapConfig {
+            source: Some(
+                r#"del(.old)
+            .new = "ok"
+            set_semantic_meaning(.new, "added")"#
+                    .to_owned(),
+            ),
+            ..Default::default()
+        };
+        let context = TransformContext::default();
+        let inputs = [LogNamespace::Legacy, LogNamespace::Vector].map(|namespace| {
+            let id: OutputId = match namespace {
+                LogNamespace::Legacy => "legacy".into(),
+                LogNamespace::Vector => "vector".into(),
+            };
+            let definition =
+                Definition::new_with_default_metadata(Kind::object(BTreeMap::new()), [namespace])
+                    .with_event_field(&owned_value_path!("old"), Kind::bytes(), Some("removed"))
+                    .with_event_field(&owned_value_path!("keep"), Kind::bytes(), Some("kept"));
+            (id, definition)
+        });
+        TYPE_TRAVERSALS.set(0);
+        for enabled in [true, false] {
+            let schemas = remap.outputs(&context, &inputs)[0].schema_definitions(enabled);
+            for (id, input) in &inputs {
+                let output = &schemas[id];
+                assert_eq!(output.log_namespaces(), input.log_namespaces());
+                assert_eq!(output.meaning_path("kept"), input.meaning_path("kept"));
+                assert!(output.meaning_path("added").is_some());
+                assert!(output.meaning_path("removed").is_none());
+            }
+        }
+        assert_eq!(TYPE_TRAVERSALS.get(), 1);
+        remap.outputs(&context, &inputs[..1]);
+        assert_eq!(TYPE_TRAVERSALS.get(), 2);
+        // The clone starts empty, and populating it leaves the original cache intact.
+        let mut cloned = remap.clone();
+        assert!(cloned.cache.get_mut().unwrap().is_empty());
+        cloned.outputs(&context, &inputs);
+        remap.outputs(&context, &inputs);
+        assert_eq!(TYPE_TRAVERSALS.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn schema_inference_does_not_bind_the_runtime_metric_store() {
+        let config = RemapConfig {
+            source: Some(r#".metric = get_vector_metric("test_metric")"#.to_owned()),
+            ..Default::default()
+        };
+        let mut context = TransformContext::default();
+        let set_metric = |storage: &MetricsStorage, value| {
+            storage.cache.store(Arc::new(vec![Metric::new(
+                "test_metric",
+                MetricKind::Absolute,
+                MetricValue::Gauge { value },
+            )]));
+        };
+        set_metric(&context.metrics_storage, 1.0);
+        config.outputs(
+            &context,
+            &[(OutputId::dummy(), context.merged_schema_definition.clone())],
+        );
+        context.metrics_storage = MetricsStorage::default();
+        let Transform::Synchronous(transform) = config.build(&context).await.unwrap() else {
+            panic!("expected synchronous remap");
+        };
+        set_metric(&context.metrics_storage, 2.0);
+        let mut outputs = TransformOutputsBuf::new_with_capacity(
+            vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
+            1,
+        );
+        transform
+            .create_executor()
+            .transform_all(Event::from(LogEvent::from("test")).into(), &mut outputs);
+        let log = outputs.drain().next().unwrap().into_log();
+        assert_eq!(
+            log.get(event_path!("metric", "value")),
+            Some(&Value::from(2.0))
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_output_types_do_not_hide_missing_runtime_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.vrl");
+        let context = TransformContext::default();
+        let inputs = [(OutputId::dummy(), context.merged_schema_definition.clone())];
+        for config in [
+            RemapConfig {
+                file: Some(path.clone()),
+                ..Default::default()
+            },
+            RemapConfig {
+                files: Some(vec![path.clone()]),
+                ..Default::default()
+            },
+        ] {
+            fs::write(&path, ".x = true").unwrap();
+            let before = config.outputs(&context, &inputs)[0].schema_definitions(true);
+            fs::remove_file(&path).unwrap();
+            assert!(config.build(&context).await.is_err());
+            let after = config.outputs(&context, &inputs)[0].schema_definitions(true);
+            assert_eq!(before, after);
+            fs::write(&path, ".x = false").unwrap();
+            config.build(&context).await.unwrap();
+        }
+    }
 
     fn test_default_schema_definition() -> schema::Definition {
         schema::Definition::empty_legacy_namespace().with_event_field(
