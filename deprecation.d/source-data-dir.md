@@ -9,8 +9,9 @@ is deprecated. Existing overrides still work and emit a warning. Use the
 
 To migrate, stop Vector and keep the source ID unchanged. If checkpoints need to move from
 `<source data_dir>/<source ID>` to `<global data_dir>/<source ID>`, first copy the checkpoints
-you want to keep to a temporary directory outside both paths. Back up any existing destination
-state, then place the copied checkpoint files directly in the destination. Remove the source-level
-`data_dir` and restart Vector.
+you want to keep to a temporary directory outside both paths. Move any existing destination
+directory aside, then restore the copied files into a fresh destination directory. Remove the
+source-level `data_dir`. Before restarting, make sure the account running Vector can read and
+write the restored files and write to the destination directory.
 
 [global-data-dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
