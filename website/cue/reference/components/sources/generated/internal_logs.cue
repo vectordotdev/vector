@@ -14,6 +14,31 @@ generated: components: sources: internal_logs: configuration: {
 		required: false
 		type: string: {}
 	}
+	level: {
+		description: """
+			The maximum verbosity of log events to expose.
+
+			If unset, the source receives the log events selected by the log filter Vector was
+			started with (`VECTOR_LOG`, `--verbose`, and `--quiet`), including any target-specific
+			directives.
+
+			If set, log events at this severity level and above are delivered to this source,
+			independently of that startup log filter.
+
+			This setting takes effect once the configuration has been loaded. The few events emitted
+			before that, during early startup, are captured at the startup log level (with a floor of
+			`info`), so exposing `debug` or `trace` events from early startup additionally requires
+			starting Vector with a verbose startup log level (for example, `VECTOR_LOG=debug`).
+			"""
+		required: false
+		type: string: enum: {
+			debug: "Expose log events at the `DEBUG` level and above."
+			error: "Expose only log events at the `ERROR` level."
+			info:  "Expose log events at the `INFO` level and above."
+			trace: "Expose all log events."
+			warn:  "Expose log events at the `WARN` level and above."
+		}
+	}
 	pid_key: {
 		description: """
 			Overrides the name of the log field used to add the current process ID to each event.
