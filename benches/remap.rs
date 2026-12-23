@@ -1,13 +1,19 @@
 use std::{collections::HashMap, sync::Arc};
 
 use chrono::{DateTime, Utc};
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
+};
 use vector::{
     config::{DataType, TransformContext, TransformOutput},
-    event::{Event, LogEvent, Value},
+    event::{
+        Event, LogEvent, Metric, Value,
+        metric::{MetricKind, MetricTags, MetricValue},
+    },
     transforms::{
         ErasedSyncTransform, StatefulTransform, TransformOutputsBuf,
-        remap::{AstRunner, Remap, RemapConfig},
+        remap::{AstRunner, MetricEditModeConfig, Remap, RemapConfig},
     },
 };
 use vrl::{event_path, prelude::*};
@@ -17,7 +23,7 @@ criterion_group!(
     // encapsulates CI noise we saw in
     // https://github.com/vectordotdev/vector/issues/5394
     config = Criterion::default().noise_threshold(0.02);
-    targets = benchmark_remap, benchmark_remap_huge
+    targets = benchmark_remap, benchmark_remap_huge, benchmark_remap_metrics
 );
 criterion_main!(benches);
 
@@ -260,4 +266,93 @@ fn benchmark_remap_huge(c: &mut Criterion) {
         });
     }
     group.finish();
+}
+
+fn benchmark_remap_metrics(c: &mut Criterion) {
+    const BOTH_MODES: &[(&str, MetricEditModeConfig)] = &[
+        ("legacy", MetricEditModeConfig::Legacy),
+        ("atomic", MetricEditModeConfig::Atomic),
+    ];
+    let tags = (0..100)
+        .map(|index| (format!("tag_{index}"), "value".to_owned()))
+        .collect::<MetricTags>();
+    let tagged = Metric::new(
+        "requests",
+        MetricKind::Incremental,
+        MetricValue::Counter { value: 1.0 },
+    )
+    .with_tags(Some(tags));
+    let mut with_env = tagged.clone();
+    with_env.replace_tag("env".to_owned(), "prod".to_owned());
+    let mut merged = with_env.clone();
+    merged.replace_tag("region".to_owned(), "us".to_owned());
+    let cases = vec![
+        (
+            "set_tag".to_owned(),
+            r#".tags.env = "prod""#,
+            tagged.clone(),
+            with_env,
+        ),
+        (
+            "merge_tags".to_owned(),
+            r#".tags = merge(object(.tags) ?? {}, {"env": "prod", "region": "us"})"#,
+            tagged,
+            merged,
+        ),
+    ];
+
+    let mut group = c.benchmark_group("remap/metrics");
+    for (name, source, metric, expected) in cases {
+        for &(mode_name, metric_edit_mode) in BOTH_MODES {
+            for (config_name, drop_on_error) in [("default", false), ("drop_on_error", true)] {
+                let config = RemapConfig {
+                    source: Some(source.to_owned()),
+                    metric_edit_mode,
+                    drop_on_error,
+                    drop_on_abort: true,
+                    ..Default::default()
+                };
+                let id = format!("{name}/{mode_name}/{config_name}");
+                bench_metric_edit(&mut group, &id, &config, &metric, &expected);
+            }
+        }
+    }
+    group.finish();
+}
+
+fn bench_metric_edit(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: &str,
+    config: &RemapConfig,
+    metric: &Metric,
+    expected: &Metric,
+) {
+    let (tform, _) = Remap::new_ast(config, &TransformContext::default()).unwrap();
+    let mut state = tform.new_state();
+    let run = |state: &mut AstRunner, event: Event| {
+        let mut outputs = TransformOutputsBuf::new_with_capacity(
+            vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
+            1,
+        );
+        tform.transform(state, event, &mut outputs);
+        outputs.take_primary()
+    };
+
+    // The edit must apply, or the benchmark measures an ignored write.
+    let output: Vec<_> = run(&mut state, Event::Metric(metric.clone()))
+        .into_events()
+        .collect();
+    assert_eq!(output.len(), 1, "{id}");
+    let edited = output[0].as_metric();
+    assert_eq!(edited.series(), expected.series(), "{id}");
+    assert_eq!(edited.value(), expected.value(), "{id}");
+
+    let event = Event::Metric(metric.clone());
+    group.bench_function(id, |b| {
+        b.iter_batched(
+            || event.clone(),
+            |event| run(&mut state, event),
+            BatchSize::SmallInput,
+        );
+    });
 }
