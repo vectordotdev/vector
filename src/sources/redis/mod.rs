@@ -1,3 +1,5 @@
+use std::{mem::discriminant, num::NonZeroUsize};
+
 use chrono::Utc;
 use futures::StreamExt;
 use snafu::{ResultExt, Snafu};
@@ -13,7 +15,9 @@ use vector_lib::{
     internal_event::{
         ByteSize, BytesReceived, CountByteSize, InternalEventHandle as _, Protocol, Registered,
     },
+    json_size::JsonSize,
     lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
+    source_sender::chunk_size_events,
 };
 use vrl::value::Kind;
 
@@ -52,10 +56,37 @@ pub enum DataTypeConfig {
 
 /// Options for the Redis `list` data type.
 #[configurable_component]
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "lowercase")]
 pub struct ListOption {
     method: Method,
+
+    /// The maximum number of entries to read from the list per batch.
+    ///
+    /// The source blocks until at least one entry is available, then reads up to `batch_size - 1`
+    /// more without waiting, so each batch costs two Redis commands (a blocking pop and a counted
+    /// pop) and batches only fill up when entries are queued. Values greater than
+    /// `1` use the `count` argument of `LPOP`/`RPOP`, which requires Redis 6.2 or newer. Older
+    /// servers reject it; the source then logs a warning and reads one entry at a time.
+    ///
+    /// Entries are removed from the list as they are read, so up to `batch_size` entries can be
+    /// lost if Vector stops unexpectedly before they are processed.
+    #[serde(default = "default_batch_size")]
+    #[configurable(metadata(docs::examples = 100))]
+    batch_size: NonZeroUsize,
+}
+
+const fn default_batch_size() -> NonZeroUsize {
+    NonZeroUsize::MIN
+}
+
+impl Default for ListOption {
+    fn default() -> Self {
+        Self {
+            method: Method::default(),
+            batch_size: default_batch_size(),
+        }
+    }
 }
 
 /// Method for getting events from the `list` data type.
@@ -181,10 +212,7 @@ impl SourceConfig for RedisSourceConfig {
         };
 
         match self.data_type {
-            DataTypeConfig::List => {
-                let method = self.list.unwrap_or_default().method;
-                handler.watch(method).await
-            }
+            DataTypeConfig::List => handler.watch(self.list.unwrap_or_default()).await,
             DataTypeConfig::Channel => handler.subscribe(connection_info).await,
         }
     }
@@ -233,52 +261,98 @@ struct InputHandler {
 }
 
 impl InputHandler {
+    /// Redis has already removed the whole reply. Count its bytes up front and account for
+    /// every decoded event, including those left unsent if downstream closes mid-batch.
+    async fn handle_lines(&mut self, lines: Vec<String>) -> Result<(), ()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let byte_size = lines.iter().map(String::len).sum();
+        self.bytes_received.emit(ByteSize(byte_size));
+        self.forward_lines(lines).await
+    }
+
     async fn handle_line(&mut self, line: String) -> Result<(), ()> {
-        let now = Utc::now();
-
         self.bytes_received.emit(ByteSize(line.len()));
+        self.forward_lines(std::iter::once(line)).await
+    }
 
-        let mut stream = DecoderFramedRead::new(line.as_ref(), self.decoder.clone());
-        while let Some(next) = stream.next().await {
-            match next {
-                Ok((events, _byte_size)) => {
-                    let count = events.len();
-                    let byte_size = events.estimated_json_encoded_size_of();
-                    self.events_received.emit(CountByteSize(count, byte_size));
+    async fn forward_lines(&mut self, lines: impl IntoIterator<Item = String>) -> Result<(), ()> {
+        let now = Utc::now();
+        let lines = lines.into_iter();
+        let chunk_size = chunk_size_events();
+        let mut decoded = Vec::with_capacity(lines.size_hint().0.min(chunk_size));
+        let mut received = 0;
+        let mut byte_size = JsonSize::zero();
+        let mut sent = 0;
+        let mut closed = false;
 
-                    let events = events.into_iter().map(|mut event| {
-                        if let Event::Log(ref mut log) = event {
-                            self.log_namespace.insert_standard_vector_source_metadata(
-                                log,
-                                RedisSourceConfig::NAME,
-                                now,
-                            );
-
-                            self.log_namespace.insert_source_metadata(
-                                RedisSourceConfig::NAME,
-                                log,
-                                self.redis_key.as_ref().map(LegacyKey::InsertIfEmpty),
-                                path!(KEY),
-                                self.key.as_str(),
-                            );
+        for line in lines {
+            let mut stream = DecoderFramedRead::new(line.as_ref(), self.decoder.clone());
+            while let Some(next) = stream.next().await {
+                match next {
+                    Ok((events, _byte_size)) => {
+                        received += events.len();
+                        byte_size += events.estimated_json_encoded_size_of();
+                        // Keep counting the rest of the reply without buffering it.
+                        if closed {
+                            continue;
                         }
+                        for mut event in events {
+                            // send_batch can partially forward mixed event types. Keep each
+                            // send to one array so we know exactly how many were accepted.
+                            if decoded.len() == chunk_size
+                                || decoded
+                                    .last()
+                                    .is_some_and(|last| discriminant(last) != discriminant(&event))
+                            {
+                                let count = decoded.len();
+                                if self.cx.out.send_batch(decoded.drain(..)).await.is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                                sent += count;
+                            }
+                            if let Event::Log(log) = &mut event {
+                                self.log_namespace.insert_standard_vector_source_metadata(
+                                    log,
+                                    RedisSourceConfig::NAME,
+                                    now,
+                                );
 
-                        event
-                    });
+                                self.log_namespace.insert_source_metadata(
+                                    RedisSourceConfig::NAME,
+                                    log,
+                                    self.redis_key.as_ref().map(LegacyKey::InsertIfEmpty),
+                                    path!(KEY),
+                                    self.key.as_str(),
+                                );
+                            }
 
-                    if (self.cx.out.send_batch(events).await).is_err() {
-                        emit(StreamClosedError { count });
-                        return Err(());
+                            decoded.push(event);
+                        }
                     }
-                }
-                Err(error) => {
-                    // Error is logged by `vector_lib::codecs::Decoder`, no further
-                    // handling is needed here.
-                    if !error.can_continue() {
-                        break;
+                    Err(error) => {
+                        // Error is logged by `vector_lib::codecs::Decoder`, no further
+                        // handling is needed here.
+                        if !error.can_continue() {
+                            break;
+                        }
                     }
                 }
             }
+        }
+
+        // Record one histogram sample for the reply, regardless of frame or send boundaries.
+        if received != 0 {
+            self.events_received
+                .emit(CountByteSize(received, byte_size));
+        }
+        if closed || (!decoded.is_empty() && self.cx.out.send_batch(decoded).await.is_err()) {
+            emit(StreamClosedError {
+                count: received - sent,
+            });
+            return Err(());
         }
         Ok(())
     }
@@ -286,11 +360,227 @@ impl InputHandler {
 
 #[cfg(test)]
 mod test {
+    use vector_lib::codecs::decoding::{
+        NativeJsonDeserializerConfig, NewlineDelimitedDecoderConfig,
+    };
+    use vector_lib::event::EventContainer;
+
     use super::*;
 
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<RedisSourceConfig>();
+    }
+
+    fn parse_list_option(yaml: &str) -> Result<ListOption, serde_yaml::Error> {
+        serde_yaml::from_str(yaml)
+    }
+
+    #[test]
+    fn list_batch_size_defaults_to_one() {
+        let list = parse_list_option("method: lpop").unwrap();
+        assert_eq!(list.batch_size.get(), 1);
+    }
+
+    #[test]
+    fn list_batch_size_is_configurable() {
+        let list = parse_list_option("method: rpop\nbatch_size: 100").unwrap();
+        assert_eq!(list.method, Method::Rpop);
+        assert_eq!(list.batch_size.get(), 100);
+    }
+
+    #[test]
+    fn list_batch_size_rejects_zero() {
+        assert!(parse_list_option("method: lpop\nbatch_size: 0").is_err());
+    }
+
+    #[test]
+    fn list_option_default_has_batch_size_one() {
+        assert_eq!(ListOption::default().batch_size.get(), 1);
+    }
+
+    fn test_input_handler(tx: crate::SourceSender) -> InputHandler {
+        let log_namespace = LogNamespace::Legacy;
+        let decoder = DecodingConfig::new(
+            default_framing_message_based(),
+            default_decoding(),
+            log_namespace,
+        )
+        .build()
+        .unwrap();
+        InputHandler {
+            client: redis::Client::open("redis://127.0.0.1:6379/0").unwrap(),
+            bytes_received: register(BytesReceived::from(Protocol::from("tcp"))),
+            events_received: register(EventsReceived),
+            key: "test-key".to_owned(),
+            redis_key: None,
+            decoder,
+            log_namespace,
+            cx: SourceContext::new_test(tx, None),
+        }
+    }
+
+    fn counter_total(name: &str) -> f64 {
+        vector_lib::metrics::Controller::get()
+            .expect("metrics controller must be initialized")
+            .capture_metrics()
+            .into_iter()
+            .filter(|m| m.name() == name)
+            .map(|m| match m.value() {
+                crate::event::metric::MetricValue::Counter { value } => *value,
+                other => panic!("unexpected metric value: {other:?}"),
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn handle_lines_reports_all_dropped_events_when_downstream_is_closed() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+
+        let (tx, rx) = crate::SourceSender::new_test();
+        drop(rx);
+        let mut handler = test_input_handler(tx);
+
+        let lines = vec![
+            "1".to_owned(),
+            "2".to_owned(),
+            "3".to_owned(),
+            "4".to_owned(),
+        ];
+        assert!(handler.handle_lines(lines).await.is_err());
+        assert_eq!(counter_total("component_discarded_events_total"), 4.0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn handle_lines_reports_only_unsent_events_when_downstream_closes_mid_batch() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+
+        let chunk_size = chunk_size_events();
+        let (tx, mut rx) = crate::SourceSender::new_test_sender_with_options(chunk_size, None);
+        let mut handler = test_input_handler(tx);
+
+        let lines: Vec<String> = (0..(chunk_size + 3)).map(|i| i.to_string()).collect();
+        let mut handle_fut = Box::pin(handler.handle_lines(lines));
+
+        let first_chunk = tokio::select! {
+            biased;
+            res = &mut handle_fut => panic!("handle_lines finished before second chunk blocked: {res:?}"),
+            item = rx.next() => item.expect("expected first chunk"),
+        };
+        assert_eq!(first_chunk.events.len(), chunk_size);
+        drop(rx);
+
+        assert!(handle_fut.await.is_err());
+        assert_eq!(counter_total("component_discarded_events_total"), 3.0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn received_histogram_records_one_sample_per_reply() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+        let (tx, _rx) = crate::SourceSender::new_test();
+        let mut handler = test_input_handler(tx);
+        handler.decoder = DecodingConfig::new(
+            FramingConfig::NewlineDelimited(NewlineDelimitedDecoderConfig::default()),
+            default_decoding(),
+            handler.log_namespace,
+        )
+        .build()
+        .unwrap();
+        handler.handle_line("a\nb\n".to_owned()).await.unwrap();
+        handler
+            .handle_lines(vec!["c\n".to_owned(), "d\ne\n".to_owned()])
+            .await
+            .unwrap();
+
+        let histogram = vector_lib::metrics::Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .into_iter()
+            .find(|m| m.name() == "component_received_events_count")
+            .unwrap();
+        let crate::event::metric::MetricValue::AggregatedHistogram { count, sum, .. } =
+            histogram.value()
+        else {
+            panic!("expected histogram");
+        };
+        assert_eq!(*count, 2);
+        assert_eq!(*sum, Some(5.0));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn framed_value_stops_decoding_when_output_is_full() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+        let size = chunk_size_events();
+        let (tx, mut rx) = crate::SourceSender::new_test_sender_with_options(size, None);
+        let mut handler = test_input_handler(tx);
+        handler.decoder = DecodingConfig::new(
+            FramingConfig::NewlineDelimited(NewlineDelimitedDecoderConfig::default()),
+            default_decoding(),
+            handler.log_namespace,
+        )
+        .build()
+        .unwrap();
+
+        let mut pending = Box::pin(handler.handle_line("line\n".repeat(3 * size)));
+        let first = tokio::select! {
+            biased;
+            result = &mut pending => panic!("expected backpressure, got {result:?}"),
+            item = rx.next() => item.unwrap(),
+        };
+        assert_eq!(first.events.len(), size);
+        let chunk = f64::from(u32::try_from(size).unwrap());
+        assert_eq!(counter_total("component_received_events_total"), 0.0);
+        drop(rx);
+        assert!(pending.await.is_err());
+        assert_eq!(
+            counter_total("component_received_events_total"),
+            3.0 * chunk
+        );
+        assert_eq!(
+            counter_total("component_discarded_events_total"),
+            2.0 * chunk
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn mixed_frames_exclude_forwarded_logs_from_dropped_count() {
+        vector_lib::metrics::init_test();
+        vector_lib::metrics::Controller::get().unwrap().reset();
+        let (tx, mut rx) = crate::SourceSender::new_test_sender_with_options(1, None);
+        let mut handler = test_input_handler(tx);
+        handler.decoder = DecodingConfig::new(
+            FramingConfig::NewlineDelimited(NewlineDelimitedDecoderConfig::default()),
+            DeserializerConfig::NativeJson(NativeJsonDeserializerConfig::default()),
+            handler.log_namespace,
+        )
+        .build()
+        .unwrap();
+        let line = r#"{"log":{"message":"first"}}
+{"metric":{"name":"second","kind":"absolute","counter":{"value":1}}}
+{"log":{"message":"third"}}"#;
+        let mut pending = Box::pin(handler.handle_line(line.to_owned()));
+        let first = tokio::select! {
+            biased;
+            result = &mut pending => panic!("expected backpressure, got {result:?}"),
+            item = rx.next() => item.unwrap(),
+        };
+        assert!(matches!(
+            first.events,
+            vector_lib::event::EventArray::Logs(_)
+        ));
+        drop(rx);
+        assert!(pending.await.is_err());
+        assert_eq!(counter_total("component_received_events_total"), 3.0);
+        assert_eq!(counter_total("component_discarded_events_total"), 2.0);
     }
 }
 
@@ -304,7 +594,7 @@ mod integration_test {
         time::Duration,
     };
 
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use redis::AsyncCommands;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -347,6 +637,7 @@ mod integration_test {
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Rpop,
+                ..Default::default()
             }),
             url: redis_url(),
             key: key.clone(),
@@ -388,6 +679,7 @@ mod integration_test {
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Rpop,
+                ..Default::default()
             }),
             url: redis_url(),
             key: key.clone(),
@@ -429,6 +721,7 @@ mod integration_test {
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Lpop,
+                ..Default::default()
             }),
             url: redis_url(),
             key: key.clone(),
@@ -454,8 +747,59 @@ mod integration_test {
         );
     }
 
+    async fn assert_list_batches_in_order(method: Method, expected: Vec<String>) {
+        let client = redis::Client::open(redis_url()).unwrap();
+        let mut conn = client.get_connection_manager().await.unwrap();
+
+        let key = format!("test-key-{}", random_string(10));
+        for i in 1..=1000 {
+            let _: i64 = conn.rpush(&key, i.to_string()).await.unwrap();
+        }
+
+        let config = RedisSourceConfig {
+            data_type: DataTypeConfig::List,
+            list: Some(ListOption {
+                method,
+                batch_size: NonZeroUsize::new(100).unwrap(),
+            }),
+            url: redis_url(),
+            key: key.clone(),
+            redis_key: None,
+            framing: default_framing_message_based(),
+            decoding: default_decoding(),
+            log_namespace: Some(false),
+        };
+
+        let events = run_and_assert_source_compliance_n(config, 1000, &SOURCE_TAGS).await;
+
+        let messages: Vec<String> = events
+            .iter()
+            .map(|event| {
+                event.as_log()[log_schema().message_key().unwrap().to_string()]
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(messages, expected);
+
+        let remaining: usize = conn.llen(&key).await.unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn redis_source_list_lpop_in_batches() {
+        let expected = (1..=1000).map(|i| i.to_string()).collect();
+        assert_list_batches_in_order(Method::Lpop, expected).await;
+    }
+
+    #[tokio::test]
+    async fn redis_source_list_rpop_in_batches() {
+        let expected = (1..=1000).rev().map(|i| i.to_string()).collect();
+        assert_list_batches_in_order(Method::Rpop, expected).await;
+    }
+
     /// Holds a pop reply after Redis removes the entry, then shuts down before delivering it.
-    async fn assert_no_entries_lost_on_shutdown(method: Method) {
+    async fn assert_no_entries_lost_on_shutdown(method: Method, batch_size: usize) {
         let client = redis::Client::open(redis_url()).unwrap();
         let mut conn = client.get_connection_manager().await.unwrap();
         let key = format!("test-key-{}", random_string(10));
@@ -464,7 +808,10 @@ mod integration_test {
         let proxy = freezable_redis_proxy().await;
         let config = RedisSourceConfig {
             data_type: DataTypeConfig::List,
-            list: Some(ListOption { method }),
+            list: Some(ListOption {
+                method,
+                batch_size: NonZeroUsize::new(batch_size).unwrap(),
+            }),
             url: proxy.url.clone(),
             key: key.clone(),
             redis_key: None,
@@ -515,12 +862,169 @@ mod integration_test {
 
     #[tokio::test]
     async fn redis_source_list_lpop_loses_no_entries_on_shutdown() {
-        assert_no_entries_lost_on_shutdown(Method::Lpop).await;
+        assert_no_entries_lost_on_shutdown(Method::Lpop, 1).await;
     }
 
     #[tokio::test]
     async fn redis_source_list_rpop_loses_no_entries_on_shutdown() {
-        assert_no_entries_lost_on_shutdown(Method::Rpop).await;
+        assert_no_entries_lost_on_shutdown(Method::Rpop, 1).await;
+    }
+
+    #[tokio::test]
+    async fn redis_source_list_in_batches_loses_no_entries_on_shutdown() {
+        assert_no_entries_lost_on_shutdown(Method::Lpop, 10).await;
+    }
+
+    /// Holds the counted pop's reply past the blocking pop's shutdown grace period, then releases
+    /// it: the first entry must be delivered while the reply is held, and the whole batch, which
+    /// Redis has already removed, must still be delivered.
+    #[tokio::test]
+    async fn redis_source_list_in_batches_delivers_slow_batch_on_shutdown() {
+        let client = redis::Client::open(redis_url()).unwrap();
+        let mut conn = client.get_connection_manager().await.unwrap();
+        if !list::integration_test::server_supports_pop_count(&mut conn).await {
+            return;
+        }
+        let key = format!("test-key-{}", random_string(10));
+        for value in ["1", "2", "3", "4", "5"] {
+            let _: i64 = conn.rpush(&key, value).await.unwrap();
+        }
+
+        let proxy = freezable_redis_proxy().await;
+        let config = RedisSourceConfig {
+            data_type: DataTypeConfig::List,
+            list: Some(ListOption {
+                method: Method::Lpop,
+                batch_size: NonZeroUsize::new(5).unwrap(),
+            }),
+            url: proxy.url.clone(),
+            key: key.clone(),
+            redis_key: None,
+            framing: default_framing_message_based(),
+            decoding: default_decoding(),
+            log_namespace: Some(false),
+        };
+        let (tx, mut rx) = SourceSender::new_test();
+        let (cx, shutdown) = SourceContext::new_shutdown(&ComponentKey::from("redis"), tx);
+        let mut source = config.build(cx).await.unwrap();
+
+        // Let the blocking pop's reply through, then hold the counted pop's reply.
+        proxy.frozen.store(true, Ordering::SeqCst);
+        for reply in ["blocking pop", "counted pop"] {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    () = proxy.reply_held.notified() => {}
+                    result = &mut source => panic!("source stopped before the {reply} reply: {result:?}"),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("proxy did not capture the {reply} reply"));
+            if reply == "blocking pop" {
+                proxy.release_reply.notify_one();
+            }
+        }
+        let remaining: usize = conn.llen(&key).await.unwrap();
+        assert_eq!(remaining, 0, "Redis must have removed the whole batch");
+        let message = |event: Event| {
+            event.as_log()[log_schema().message_key().unwrap().to_string()]
+                .to_string_lossy()
+                .into_owned()
+        };
+        let first = rx
+            .next()
+            .now_or_never()
+            .expect("the first entry was not delivered while the counted pop was in flight")
+            .unwrap();
+        assert_eq!(message(first), "1");
+
+        // Keep the batch reply in flight for longer than the blocking pop's grace period.
+        let shutdown = shutdown.shutdown_all(Some(Instant::now() + Duration::from_secs(30)));
+        tokio::time::timeout(Duration::from_secs(6), &mut source)
+            .await
+            .expect_err("source abandoned the in-flight batch during shutdown")
+            .to_string();
+        proxy.frozen.store(false, Ordering::SeqCst);
+        proxy.release_reply.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (result, ()) = tokio::join!(source, shutdown);
+            result.unwrap();
+        })
+        .await
+        .expect("source did not finish after the batch reply was released");
+        let messages: Vec<String> = rx.map(message).collect().await;
+        assert_eq!(messages, ["2", "3", "4", "5"]);
+    }
+
+    /// On servers without `LPOP key count` (older than Redis 6.2), holds the rejected count
+    /// probe's reply, shuts down, then releases it: the source must not start the pipelined
+    /// fallback after shutdown, so the entries behind the first one stay in the list.
+    #[tokio::test]
+    async fn redis_source_list_fallback_does_not_read_after_shutdown() {
+        let client = redis::Client::open(redis_url()).unwrap();
+        let mut conn = client.get_connection_manager().await.unwrap();
+        if list::integration_test::server_supports_pop_count(&mut conn).await {
+            return;
+        }
+        let key = format!("test-key-{}", random_string(10));
+        for value in ["1", "2", "3"] {
+            let _: i64 = conn.rpush(&key, value).await.unwrap();
+        }
+
+        let proxy = freezable_redis_proxy().await;
+        let config = RedisSourceConfig {
+            data_type: DataTypeConfig::List,
+            list: Some(ListOption {
+                method: Method::Lpop,
+                batch_size: NonZeroUsize::new(10).unwrap(),
+            }),
+            url: proxy.url.clone(),
+            key: key.clone(),
+            redis_key: None,
+            framing: default_framing_message_based(),
+            decoding: default_decoding(),
+            log_namespace: Some(false),
+        };
+        let (tx, rx) = SourceSender::new_test();
+        let (cx, shutdown) = SourceContext::new_shutdown(&ComponentKey::from("redis"), tx);
+        let mut source = config.build(cx).await.unwrap();
+
+        // Hold the blocking pop's reply, let it through, then hold the count probe's reply.
+        proxy.frozen.store(true, Ordering::SeqCst);
+        for reply in ["blocking pop", "count probe"] {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    () = proxy.reply_held.notified() => {}
+                    result = &mut source => panic!("source stopped before the {reply} reply: {result:?}"),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("proxy did not capture the {reply} reply"));
+            if reply == "blocking pop" {
+                proxy.release_reply.notify_one();
+            }
+        }
+        let remaining: usize = conn.llen(&key).await.unwrap();
+        assert_eq!(
+            remaining, 2,
+            "only the blocking pop may have removed an entry"
+        );
+
+        let shutdown = shutdown.shutdown_all(Some(Instant::now() + Duration::from_secs(10)));
+        assert!(futures::poll!(&mut source).is_pending());
+        proxy.frozen.store(false, Ordering::SeqCst);
+        proxy.release_reply.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (result, ()) = tokio::join!(source, shutdown);
+            result.unwrap();
+        })
+        .await
+        .expect("source did not finish after the probe reply was released");
+        let events = rx.collect::<Vec<_>>().await;
+        assert_eq!(events.len(), 1, "no entries may be read after shutdown");
+        let remaining: usize = conn.llen(&key).await.unwrap();
+        assert_eq!(remaining, 2, "no pipelined pops may be sent after shutdown");
     }
 
     struct RedisProxy {
@@ -585,13 +1089,15 @@ mod integration_test {
         }
     }
 
-    #[tokio::test]
-    async fn redis_source_list_shutdown_is_bounded_when_replies_stop() {
+    /// Stops the source while its blocking pop's reply never arrives (the list is empty and
+    /// replies are frozen), and checks that shutdown still finishes.
+    async fn assert_shutdown_is_bounded_when_replies_stop(batch_size: usize) {
         let proxy = freezable_redis_proxy().await;
         let config = RedisSourceConfig {
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Lpop,
+                batch_size: NonZeroUsize::new(batch_size).unwrap(),
             }),
             url: proxy.url,
             key: format!("test-key-{}", random_string(10)),
@@ -623,6 +1129,16 @@ mod integration_test {
             stopped.is_ok(),
             "source did not stop while its Redis connection was unresponsive"
         );
+    }
+
+    #[tokio::test]
+    async fn redis_source_list_shutdown_is_bounded_when_replies_stop() {
+        assert_shutdown_is_bounded_when_replies_stop(1).await;
+    }
+
+    #[tokio::test]
+    async fn redis_source_list_in_batches_shutdown_is_bounded_when_replies_stop() {
+        assert_shutdown_is_bounded_when_replies_stop(100).await;
     }
 
     #[tokio::test]
