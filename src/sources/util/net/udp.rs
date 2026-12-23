@@ -29,16 +29,15 @@ pub async fn try_bind_udp_socket(
     }
 }
 
-/// Tracks the kernel's cumulative `SO_RXQ_OVFL` counter (`u32`, wrapping) and yields the
-/// incremental number of packets dropped since the previous observation.
+/// Computes per-datagram deltas from the kernel's wrapping `u32` `SO_RXQ_OVFL` counter.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Default)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct RxqOvflTracker {
     last_total: u32,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl RxqOvflTracker {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) const fn update(&mut self, cumulative_drops: u32) -> u32 {
         let delta = cumulative_drops.wrapping_sub(self.last_total);
         self.last_total = cumulative_drops;
@@ -46,8 +45,7 @@ impl RxqOvflTracker {
     }
 }
 
-/// Wraps a bound [`UdpSocket`] to report kernel receive-buffer packet drops (`SO_RXQ_OVFL`) on
-/// Linux while delegating directly to [`UdpSocket::recv_from`] on other platforms.
+/// Wraps a [`UdpSocket`] to report Linux `SO_RXQ_OVFL` receive-buffer drops on each read.
 #[derive(Debug)]
 pub struct UdpSocketReceiver {
     socket: UdpSocket,
@@ -58,10 +56,6 @@ pub struct UdpSocketReceiver {
 }
 
 impl UdpSocketReceiver {
-    /// Wraps `socket` and enables `SO_RXQ_OVFL` reporting on Linux.
-    ///
-    /// Failure to enable `SO_RXQ_OVFL` is logged as a warning and does not prevent receiving
-    /// datagrams.
     #[must_use]
     #[cfg_attr(
         not(target_os = "linux"),
@@ -87,14 +81,9 @@ impl UdpSocketReceiver {
         }
     }
 
-    /// Receives a single datagram into `buf` and returns its byte length and peer address.
-    ///
-    /// On Linux, any receive-buffer packet drops reported via `SO_RXQ_OVFL` on this datagram are
-    /// emitted as a [`crate::internal_events::SocketPacketsDropped`] internal event.
-    ///
     /// # Errors
     ///
-    /// Returns any I/O error reported by the underlying socket receive call.
+    /// Returns any I/O error from the underlying socket receive call.
     pub async fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         #[cfg(target_os = "linux")]
         {
@@ -241,25 +230,21 @@ mod tests {
 
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
-        // Set a minimal receive buffer so a burst of datagrams reliably overflows the kernel queue.
         crate::net::set_receive_buffer_size(&socket, 4096).unwrap();
 
         let mut receiver = UdpSocketReceiver::new(socket);
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-        // Flood the receive buffer before reading so the kernel drops packets.
         let payload = [b'x'; 1024];
         for _ in 0..2000 {
             let _ = sender.send_to(&payload, addr).await;
         }
 
-        // Read datagrams until at least one arrives after the overflow.
         let mut buf = [0u8; 2048];
         let (n, peer) = receiver.recv_from(&mut buf).await.unwrap();
         assert_eq!(n, payload.len());
         assert_eq!(peer, sender.local_addr().unwrap());
 
-        // Drain a few more in case the first queued datagram predated the overflow.
         for _ in 0..32 {
             match tokio::time::timeout(
                 std::time::Duration::from_millis(50),
