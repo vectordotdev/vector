@@ -391,9 +391,15 @@ pub fn udp(
 
         let datagram_stream = async_stream::stream! {
             let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
+            let mut received_datagram = false;
             loop {
                 match receiver.recv_from(&mut buf).await {
                     Ok((byte_size, received_from)) => {
+                        // Match BytesDecoder's handling of empty datagrams after the first.
+                        if byte_size == 0 && received_datagram {
+                            continue;
+                        }
+                        received_datagram = true;
                         let payload = Bytes::copy_from_slice(&buf[..byte_size]);
                         yield Ok((payload, received_from));
                     }

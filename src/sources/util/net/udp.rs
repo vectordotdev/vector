@@ -33,14 +33,22 @@ pub async fn try_bind_udp_socket(
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Default)]
 pub(crate) struct RxqOvflTracker {
-    last_total: u32,
+    last_total: Option<u32>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl RxqOvflTracker {
     pub(crate) const fn update(&mut self, cumulative_drops: u32) -> u32 {
-        let delta = cumulative_drops.wrapping_sub(self.last_total);
-        self.last_total = cumulative_drops;
+        let Some(last) = self.last_total else {
+            self.last_total = Some(cumulative_drops);
+            return cumulative_drops;
+        };
+        let delta = cumulative_drops.wrapping_sub(last);
+        // Reject stale out-of-order snapshots (more than half the u32 range ahead = behind).
+        if delta == 0 || delta > i32::MAX as u32 {
+            return 0;
+        }
+        self.last_total = Some(cumulative_drops);
         delta
     }
 }
@@ -76,8 +84,9 @@ impl UdpSocketReceiver {
             socket,
             #[cfg(target_os = "linux")]
             rxq_ovfl: RxqOvflTracker::default(),
+            // Reserve space for both SO_RXQ_OVFL and a nanosecond timestamp on inherited sockets.
             #[cfg(target_os = "linux")]
-            cmsg_buf: nix::cmsg_space!(u32),
+            cmsg_buf: nix::cmsg_space!(u32, [i64; 2]),
         }
     }
 
@@ -93,9 +102,7 @@ impl UdpSocketReceiver {
             use tokio::io::Interest;
             use vector_lib::internal_event::emit;
 
-            use crate::internal_events::{
-                RECEIVE_BUFFER_OVERFLOW, SocketMode, SocketPacketsDropped,
-            };
+            use crate::internal_events::{SocketMode, SocketPacketsDropped};
 
             let fd = self.socket.as_raw_fd();
             let cmsg_buf = &mut self.cmsg_buf;
@@ -137,7 +144,6 @@ impl UdpSocketReceiver {
                     emit(SocketPacketsDropped {
                         mode: SocketMode::Udp,
                         count: u64::from(delta),
-                        reason: RECEIVE_BUFFER_OVERFLOW,
                     });
                 }
             }
@@ -183,6 +189,14 @@ mod tests {
         assert_eq!(tracker.update(3), 6);
     }
 
+    #[test]
+    fn rxq_ovfl_tracker_ignores_out_of_order_snapshots() {
+        let mut tracker = RxqOvflTracker::default();
+        assert_eq!(tracker.update(101), 101);
+        assert_eq!(tracker.update(100), 0);
+        assert_eq!(tracker.update(102), 1);
+    }
+
     fn read_udp_dropped_packets_total(controller: &vector_lib::metrics::Controller) -> f64 {
         use vector_lib::event::metric::MetricValue;
 
@@ -192,7 +206,6 @@ mod tests {
             .filter(|m| {
                 m.name() == "socket_dropped_packets_total"
                     && m.tag_value("mode").as_deref() == Some("udp")
-                    && m.tag_value("reason").as_deref() == Some("receive_buffer_overflow")
             })
             .filter_map(|m| match m.value() {
                 MetricValue::Counter { value } => Some(*value),
@@ -205,7 +218,7 @@ mod tests {
     fn socket_packets_dropped_emits_counter_with_expected_tags() {
         use vector_lib::{internal_event::emit, metrics::Controller};
 
-        use crate::internal_events::{RECEIVE_BUFFER_OVERFLOW, SocketMode, SocketPacketsDropped};
+        use crate::internal_events::{SocketMode, SocketPacketsDropped};
 
         crate::metrics::init_test();
         let controller = Controller::get().expect("metrics controller should be initialized");
@@ -214,7 +227,6 @@ mod tests {
         emit(SocketPacketsDropped {
             mode: SocketMode::Udp,
             count: 7,
-            reason: RECEIVE_BUFFER_OVERFLOW,
         });
         assert_eq!(read_udp_dropped_packets_total(controller) - before, 7.0);
     }
