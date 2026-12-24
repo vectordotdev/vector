@@ -18,7 +18,6 @@ jobs:
       attestations: write # Required by the reusable publish workflow's release job.
     uses: ./.github/workflows/publish.yml
     with:
-      git_ref: ${{ github.ref }}
       channel: release
     secrets: inherit
   reset-website:

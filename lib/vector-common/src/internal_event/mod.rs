@@ -49,6 +49,14 @@ pub trait RegisterInternalEvent: NamedInternalEvent + Sized {
 pub trait InternalEventHandle: Sized {
     type Data: Sized;
     fn emit(&self, data: Self::Data);
+
+    /// Emits `Count(1)` on handles whose data converts from a [`Count`].
+    fn emit_one(&self)
+    where
+        Self::Data: From<Count>,
+    {
+        self.emit(Count(1).into());
+    }
 }
 
 #[cfg(any(test, feature = "test"))]

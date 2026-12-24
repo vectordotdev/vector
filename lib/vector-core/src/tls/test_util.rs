@@ -50,3 +50,36 @@ pub(super) fn extract_common_name(cert: &X509Ref) -> String {
         .to_string()
         .unwrap()
 }
+
+/// Runs `test_name` in a child process and returns `true` in the parent.
+///
+/// For tests that change process-wide state, such as the Rustls provider or the TLS cipher
+/// policy, which cannot be reset between test cases.
+pub(super) fn run_in_subprocess(test_name: &str) -> bool {
+    run_in_subprocess_with_env(test_name, &[])
+}
+
+/// Runs `test_name` in a child process with extra environment variables and returns `true` in the
+/// parent.
+pub(super) fn run_in_subprocess_with_env(test_name: &str, env: &[(&str, &str)]) -> bool {
+    if std::env::var("__VECTOR_CORE_TLS_SUBPROCESS_TEST").is_ok() {
+        return false;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.env("__VECTOR_CORE_TLS_SUBPROCESS_TEST", "1").args([
+        "--exact",
+        test_name,
+        "--nocapture",
+    ]);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "subprocess test failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    true
+}

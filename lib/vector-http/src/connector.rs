@@ -29,6 +29,9 @@ use vector_core::{
     tls::{MaybeTlsSettings, TlsSettings, tls_connector_builder},
 };
 
+#[cfg(unix)]
+use hyperlocal::UnixConnector;
+
 use crate::{ConnectionOptions, jittered_duration};
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -103,6 +106,11 @@ pub(crate) struct RoutePlanner {
     https: Option<ProxyEndpoint>,
 }
 
+#[cfg(unix)]
+const SCHEME_HELP: &str = "destination URI scheme must be http, https or unix";
+#[cfg(not(unix))]
+const SCHEME_HELP: &str = "destination URI scheme must be http or https";
+
 impl RoutePlanner {
     pub(crate) fn new(config: &ProxyConfig) -> Result<Self, BoxError> {
         let (http, https) = if config.enabled {
@@ -129,14 +137,29 @@ impl RoutePlanner {
         })
     }
 
+    fn scheme_supported(scheme: &str) -> bool {
+        match scheme {
+            "http" | "https" => true,
+            #[cfg(unix)]
+            "unix" => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn route(&self, destination: &Uri) -> Result<Route, BoxError> {
         let scheme = destination
             .scheme_str()
             .ok_or_else(|| invalid_input("destination URI must contain a scheme"))?;
-        if scheme != "http" && scheme != "https" {
-            return Err(invalid_input(
-                "destination URI scheme must be http or https",
-            ));
+
+        if !Self::scheme_supported(scheme) {
+            return Err(invalid_input(SCHEME_HELP));
+        }
+
+        #[cfg(unix)]
+        if scheme == "unix" {
+            return Ok(Route::Unix {
+                destination: destination.clone(),
+            });
         }
 
         if !self.config.enabled || self.bypasses_proxy(destination) {
@@ -181,6 +204,10 @@ impl RoutePlanner {
 }
 
 pub(crate) enum Route {
+    #[cfg(unix)]
+    Unix {
+        destination: Uri,
+    },
     Direct {
         destination: Uri,
     },
@@ -337,6 +364,10 @@ impl Service<Uri> for HttpProxyConnector {
         Box::pin(async move {
             let connect = async move {
                 match route? {
+                    #[cfg(unix)]
+                    Route::Unix { destination } => {
+                        Ok(BoxedIo::new(UnixConnector.call(destination).await?))
+                    }
                     Route::Direct { destination } => {
                         direct.call(destination).await.map(BoxedIo::new)
                     }
@@ -707,12 +738,19 @@ mod tests {
     use http_body_util::BodyExt as _;
     use hyper_openssl::client::legacy::MaybeHttpsStream;
     use hyper_util::rt::TokioIo;
+    #[cfg(unix)]
+    use hyperlocal::Uri as UnixUri;
     use socket2::SockRef;
+    #[cfg(unix)]
+    use tempfile::tempdir;
+    #[cfg(unix)]
+    use tokio::net::UnixListener;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _, duplex},
         net::TcpListener,
         time::Instant,
     };
+
     use tower::Service as _;
     use vector_core::{
         config::proxy::ProxyConfig,
@@ -739,6 +777,8 @@ mod tests {
                 ..
             } => (proxy, authorization),
             Route::Direct { .. } => panic!("{destination} must be proxied"),
+            #[cfg(unix)]
+            Route::Unix { .. } => panic!("{destination} must be proxied"),
         }
     }
 
@@ -757,6 +797,23 @@ mod tests {
         let (proxy, authorization) = proxy_route(&config, "https://example.com/");
         assert_eq!(proxy, "https://2.3.4.5:9876/");
         assert!(authorization.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_sockets_bypass_the_proxy() {
+        let config = ProxyConfig {
+            http: Some("http://1.2.3.4:5678".into()),
+            https: Some("https://2.3.4.5:9876".into()),
+            ..Default::default()
+        };
+
+        let destination: Uri = UnixUri::new("/tmp/vector.sock", "/metrics").into();
+        let route = RoutePlanner::new(&config)
+            .unwrap()
+            .route(&destination)
+            .unwrap();
+        assert!(matches!(route, Route::Unix { .. }));
     }
 
     #[test]
@@ -970,5 +1027,61 @@ mod tests {
             .unwrap();
         assert_eq!(read, 0);
         drop(client);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_pooled_connections_unix_are_closed_in_the_background() {
+        // Clean up once dropped
+        let dir = tempdir().unwrap();
+        let addr = dir.path().join("vector_pooled_closed.sock");
+
+        // Accept the TCP connection and hold it open.
+        // Answer one keep-alive request, then report what the next read of the idle connection
+        // returns: `0` once the client closes it.
+        let listener = UnixListener::bind(&addr).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(
+                    read, 0,
+                    "the client closed the connection before the request"
+                );
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            stream.read(&mut buffer).await.unwrap()
+        });
+
+        let client = HttpClient::new(MaybeTls::Raw(()), &ProxyConfig::default()).unwrap();
+        let uri_request = UnixUri::new(&addr, "/");
+        let request = Request::get(uri_request).body(empty_body()).unwrap();
+        let response = client.send(request).await.unwrap();
+        response.into_body().collect().await.unwrap();
+        // Let the connection return to the pool before the clock is paused.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // The pool's default idle timeout is 90 seconds. The background check runs once per
+        // timeout, and evicts connections idle for longer than it, so the second check does.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(181)).await;
+        tokio::time::resume();
+
+        let read = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the idle connection should be closed without another request")
+            .unwrap();
+        assert_eq!(read, 0);
+        drop(client);
+
+        // Clean up unix socket
+        tokio::fs::remove_file(addr).await.unwrap();
+        drop(dir);
     }
 }

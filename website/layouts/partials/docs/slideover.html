@@ -1,5 +1,5 @@
 <!-- This example requires Tailwind CSS v2.0+ -->
-<section x-show="slideover" @keydown.window.escape="slideover = false" class="fixed inset-0 overflow-hidden z-10" aria-labelledby="slide-over-title" role="dialog" aria-modal="true">
+<section x-cloak x-show="slideover" @keydown.window.escape="slideover = false" class="fixed inset-0 overflow-hidden z-10" aria-labelledby="slide-over-title" role="dialog" aria-modal="true">
   <div class="absolute inset-0 overflow-hidden">
     {{/* Background overlay */}}
     <div @click="slideover = false" class="absolute inset-0 bg-black opacity-80" aria-hidden="true"></div>

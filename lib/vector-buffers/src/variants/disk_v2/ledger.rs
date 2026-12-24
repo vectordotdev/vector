@@ -1,11 +1,11 @@
 use std::{
     fmt, io, mem,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytecheck::CheckBytes;
@@ -35,6 +35,35 @@ use super::{
 use crate::buffer_usage_data::BufferUsageHandle;
 
 pub const LEDGER_LEN: usize = align16(mem::size_of::<ArchivedLedgerState>());
+
+/// How often [`wait_for_disk_buffer_lock_release`] checks whether the lock has been released.
+const LOCK_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+fn lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("buffer.lock")
+}
+
+/// Waits for at most `timeout` until nothing holds the lock of the disk buffer in `data_dir`.
+///
+/// A buffer's background tasks can keep its lock for a moment after its reader and writer are
+/// dropped. Returns `false` if the lock is still held when `timeout` passes. A lock file that cannot
+/// be opened counts as released, so that opening the buffer reports the error.
+pub async fn wait_for_disk_buffer_lock_release(data_dir: &Path, timeout: Duration) -> bool {
+    let path = lock_path(data_dir);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // The probe's own lock, if it takes one, is released when the lock file is dropped.
+        let held = matches!(
+            LockFile::open(&path).and_then(|mut lock| lock.try_lock()),
+            Ok(false)
+        );
+        let now = tokio::time::Instant::now();
+        if !held || now >= deadline {
+            return !held;
+        }
+        tokio::time::sleep_until(deadline.min(now + LOCK_RELEASE_POLL_INTERVAL)).await;
+    }
+}
 
 /// Error that occurred during calls to [`Ledger`].
 #[derive(Debug, Snafu)]
@@ -264,6 +293,8 @@ where
     writer_notify: Notify,
     // Tracks when writer has fully shutdown.
     writer_done: AtomicBool,
+    // Tracks when the reader has been dropped, after which a writer waiting for space never wakes.
+    reader_closed: AtomicBool,
     // Number of pending record acknowledgements that have yeet to be consumed by the reader.
     pending_acks: AtomicU64,
     // The file ID offset of the reader past the acknowledged reader file ID.
@@ -596,6 +627,18 @@ where
         self.writer_done.load(Ordering::Acquire)
     }
 
+    /// Marks the reader as closed and wakes a writer waiting for it, so that the writer can fail
+    /// instead of waiting for space the reader will never free.
+    pub fn mark_reader_closed(&self) {
+        self.reader_closed.store(true, Ordering::Release);
+        self.notify_reader_waiters();
+    }
+
+    /// Returns `true` if the reader was marked as closed.
+    pub fn is_reader_closed(&self) -> bool {
+        self.reader_closed.load(Ordering::Acquire)
+    }
+
     /// Increments the pending acknowledgement counter by the given amount.
     pub fn increment_pending_acks(&self, amount: u64) {
         self.pending_acks.fetch_add(amount, Ordering::AcqRel);
@@ -758,8 +801,7 @@ where
         // TODO: It'd be nice to incorporate this within `Filesystem` to fully encapsulate _all_
         // file I/O, but the code is so specific, including the drop guard for the lock file, that I
         // don't know if it's worth it.
-        let ledger_lock_path = config.data_dir.join("buffer.lock");
-        let mut lock = LockFile::open(&ledger_lock_path).context(IoSnafu)?;
+        let mut lock = LockFile::open(&lock_path(&config.data_dir)).context(IoSnafu)?;
         if !lock.try_lock().context(IoSnafu)? {
             return Err(LedgerLoadCreateError::LedgerLockAlreadyHeld);
         }
@@ -831,6 +873,7 @@ where
             reader_notify: Notify::new(),
             writer_notify: Notify::new(),
             writer_done: AtomicBool::new(false),
+            reader_closed: AtomicBool::new(false),
             pending_acks: AtomicU64::new(0),
             unacked_reader_file_id_offset: AtomicU16::new(0),
             data_file_cleanup: DataFileCleanupState::new(cleanup_reader_file_id),

@@ -9,9 +9,13 @@
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 use indoc::indoc;
+use serde_json::Value;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
-use crate::config::{ConfigBuilder, Format, loading::ConfigBuilderLoader};
+use crate::config::{
+    ConfigBuilder, Format,
+    loading::{ConfigBuilderLoader, ignored_fields},
+};
 
 const CONFIG: &str = indoc! {r#"
     sources:
@@ -170,4 +174,22 @@ fn invalid_configurations_keep_their_error_without_deprecation_warnings() {
         "{errors:?}"
     );
     assert!(!logs.contains("DEPRECATED:"), "{logs}");
+}
+
+#[test]
+fn component_types_without_schema_skip_diagnostics() {
+    let mut value: Value = serde_yaml::from_str(CONFIG).unwrap();
+    assert_eq!(ignored_fields::component_type_without_schema(&value), None);
+
+    value["transforms"] = serde_json::json!({
+        "custom": {"type": "transform_without_schema", "inputs": ["files"], "unknown_option": 42}
+    });
+    assert_eq!(
+        ignored_fields::component_type_without_schema(&value),
+        Some("transform_without_schema")
+    );
+    assert_eq!(
+        ignored_fields::find(value.as_object().unwrap(), None),
+        Vec::<String>::new()
+    );
 }
