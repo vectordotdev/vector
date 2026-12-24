@@ -85,6 +85,14 @@ pub const SOURCETYPE: &str = "splunk_sourcetype";
 
 const X_SPLUNK_REQUEST_CHANNEL: &str = "x-splunk-request-channel";
 
+/// Source metadata field names used in the `Vector` log namespace.
+const HOST: &str = "host";
+const INDEX_METADATA: &str = "index";
+const SOURCE_METADATA: &str = "source";
+const SOURCETYPE_METADATA: &str = "sourcetype";
+/// Event field holding a non-string `line` value from the `/event` endpoint.
+const LINE: &str = "line";
+
 /// Configuration for the `splunk_hec` source.
 #[configurable_component(source("splunk_hec", "Receive logs from Splunk."))]
 #[derive(Clone, Debug)]
@@ -324,7 +332,7 @@ impl SourceConfig for SplunkConfig {
             LogNamespace::Legacy => {
                 let definition = vector_lib::schema::Definition::empty_legacy_namespace()
                     .with_event_field(
-                        &owned_value_path!("line"),
+                        &owned_value_path!(LINE),
                         Kind::object(Collection::empty())
                             .or_array(Collection::empty())
                             .or_undefined(),
@@ -370,7 +378,7 @@ impl SourceConfig for SplunkConfig {
                         .host_key()
                         .cloned()
                         .map(LegacyKey::InsertIfEmpty),
-                    &owned_value_path!("host"),
+                    &owned_value_path!(HOST),
                     Kind::bytes(),
                     Some(meaning::HOST),
                 )
@@ -411,7 +419,7 @@ impl SourceConfig for SplunkConfig {
                         owned_value_path!(INDEX),
                         event_has_decoder,
                     )),
-                    &owned_value_path!("index"),
+                    &owned_value_path!(INDEX_METADATA),
                     Kind::bytes(),
                     None,
                 )
@@ -421,7 +429,7 @@ impl SourceConfig for SplunkConfig {
                         owned_value_path!(SOURCE),
                         event_has_decoder,
                     )),
-                    &owned_value_path!("source"),
+                    &owned_value_path!(SOURCE_METADATA),
                     Kind::bytes(),
                     Some(meaning::SERVICE),
                 )
@@ -432,7 +440,7 @@ impl SourceConfig for SplunkConfig {
                         owned_value_path!(SOURCETYPE),
                         event_has_decoder,
                     )),
-                    &owned_value_path!("sourcetype"),
+                    &owned_value_path!(SOURCETYPE_METADATA),
                     Kind::bytes(),
                     None,
                 ),
@@ -992,7 +1000,7 @@ impl<'de, R: JsonRead<'de>> From<EventIteratorGenerator<'de, R>> for EventIterat
                 // 2. The x-forwarded-for header is present in the incoming request
                 // 3. Use the `remote`: SocketAddr value provided by warp
                 DefaultExtractor::new_with(
-                    "host",
+                    HOST,
                     log_schema().host_key().cloned().into(),
                     f.remote_addr
                         .or_else(|| f.remote.map(|addr| addr.to_string()))
@@ -1000,12 +1008,20 @@ impl<'de, R: JsonRead<'de>> From<EventIteratorGenerator<'de, R>> for EventIterat
                     f.log_namespace,
                 )
                 .with_legacy_key_strategy(extractor_strategy),
-                DefaultExtractor::new("index", OptionalValuePath::new(INDEX), f.log_namespace)
-                    .with_legacy_key_strategy(extractor_strategy),
-                DefaultExtractor::new("source", OptionalValuePath::new(SOURCE), f.log_namespace)
-                    .with_legacy_key_strategy(extractor_strategy),
                 DefaultExtractor::new(
-                    "sourcetype",
+                    INDEX_METADATA,
+                    OptionalValuePath::new(INDEX),
+                    f.log_namespace,
+                )
+                .with_legacy_key_strategy(extractor_strategy),
+                DefaultExtractor::new(
+                    SOURCE_METADATA,
+                    OptionalValuePath::new(SOURCE),
+                    f.log_namespace,
+                )
+                .with_legacy_key_strategy(extractor_strategy),
+                DefaultExtractor::new(
+                    SOURCETYPE_METADATA,
                     OptionalValuePath::new(SOURCETYPE),
                     f.log_namespace,
                 )
@@ -1427,7 +1443,7 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
                     match line {
                         // This don't quite fit the meaning of a event::schema().message_key
                         JsonValue::Array(_) | JsonValue::Object(_) => {
-                            log.insert(event_path!("line"), line);
+                            log.insert(event_path!(LINE), line);
                         }
                         _ => {
                             log.maybe_insert(log_schema().message_key_target_path(), line);
@@ -1858,7 +1874,7 @@ fn raw_event(
             if decoder_in_use && matches!(log_namespace, LogNamespace::Vector) {
                 log.try_insert(metadata_path!(SplunkConfig::NAME, CHANNEL), channel.clone());
                 if let Some(ref h) = host {
-                    log.try_insert(metadata_path!(SplunkConfig::NAME, "host"), h.clone());
+                    log.try_insert(metadata_path!(SplunkConfig::NAME, HOST), h.clone());
                 }
             } else {
                 let channel_legacy_key = if decoder_in_use {
@@ -1878,7 +1894,7 @@ fn raw_event(
                         SplunkConfig::NAME,
                         log,
                         log_schema().host_key().map(LegacyKey::InsertIfEmpty),
-                        lookup::path!("host"),
+                        lookup::path!(HOST),
                         host.clone(),
                     );
                 }

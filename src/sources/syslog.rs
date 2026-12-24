@@ -41,6 +41,12 @@ use crate::{
     tls::{MaybeTlsSettings, TlsSourceConfig},
 };
 
+/// Field names inserted or read by the `syslog` source.
+const SOURCE_IP: &str = "source_ip";
+const HOSTNAME: &str = "hostname";
+const HOST: &str = "host";
+const TIMESTAMP: &str = "timestamp";
+
 /// Configuration for the `syslog` source.
 #[configurable_component(source("syslog", "Collect logs sent via Syslog."))]
 #[derive(Clone, Debug)]
@@ -474,14 +480,14 @@ fn enrich_syslog_event(
         log_namespace.insert_source_metadata(
             SyslogConfig::NAME,
             log,
-            Some(LegacyKey::Overwrite(path!("source_ip"))),
-            path!("source_ip"),
+            Some(LegacyKey::Overwrite(path!(SOURCE_IP))),
+            path!(SOURCE_IP),
             default_host.clone(),
         );
     }
 
     let parsed_hostname = log
-        .get(event_path!("hostname"))
+        .get(event_path!(HOSTNAME))
         .map(|hostname| Value::from(hostname.coerce_to_bytes()));
 
     if let Some(parsed_host) = parsed_hostname.or(default_host) {
@@ -491,7 +497,7 @@ fn enrich_syslog_event(
             SyslogConfig::NAME,
             log,
             legacy_host_key,
-            path!("host"),
+            path!(HOST),
             parsed_host,
         );
     }
@@ -500,7 +506,7 @@ fn enrich_syslog_event(
 
     if log_namespace == LogNamespace::Legacy {
         let timestamp = log
-            .get(event_path!("timestamp"))
+            .get(event_path!(TIMESTAMP))
             .and_then(|timestamp| timestamp.as_timestamp().copied())
             .unwrap_or_else(Utc::now);
         log.maybe_insert(log_schema().timestamp_key_target_path(), timestamp);
