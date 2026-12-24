@@ -4,12 +4,14 @@ mod experiment_no_truncations;
 
 use std::{fs, path::PathBuf, str, thread};
 
-use async_compression::tokio::bufread::GzipEncoder;
+use async_compression::tokio::bufread::{GzipEncoder, ZstdEncoder};
 use bytes::{Bytes, BytesMut};
 use quickcheck::{Arbitrary, Gen};
 use tokio::{io::AsyncReadExt as _, time::Instant};
 
-use super::{EOF_READ_BACKOFF_MAX, EOF_READ_BACKOFF_MIN, FileReader, FileWatcher, is_gzipped};
+use super::{
+    Compression, EOF_READ_BACKOFF_MAX, EOF_READ_BACKOFF_MIN, FileReader, FileWatcher, is_compressed,
+};
 
 // Welcome.
 //
@@ -218,6 +220,46 @@ async fn gzip_multi_stream_reads_all_members() {
     assert_eq!(lines, vec!["first", "second"]);
 }
 
+#[tokio::test]
+async fn zstd_multi_stream_reads_all_members() {
+    async fn encode(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        ZstdEncoder::new(data).read_to_end(&mut out).await.unwrap();
+        out
+    }
+
+    let dir = tempfile::TempDir::new().expect("could not create tempdir");
+    let path = dir.path().join("multi.gz");
+
+    let mut bytes = encode(b"first\n").await;
+    bytes.extend(encode(b"second\n").await);
+    fs::write(&path, &bytes).unwrap();
+
+    let mut fw = FileWatcher::new(
+        path,
+        file_source_common::ReadFrom::Beginning,
+        None,
+        100_000,
+        Bytes::from("\n"),
+    )
+    .await
+    .expect("FileWatcher::new failed");
+
+    let mut lines = Vec::new();
+    for _ in 0..10 {
+        fw.track_read_attempt();
+        let result = fw.read_line().await.expect("read_line error");
+        if let Some(raw) = result.raw_line {
+            lines.push(String::from_utf8(raw.bytes.to_vec()).unwrap());
+        }
+        if lines.len() == 2 {
+            break;
+        }
+    }
+
+    assert_eq!(lines, vec!["first", "second"]);
+}
+
 fn watcher_for_timing() -> FileWatcher {
     let now = Instant::now();
 
@@ -321,7 +363,7 @@ async fn updating_path_resets_eof_backoff() {
 }
 
 #[tokio::test]
-async fn is_gzipped_handles_one_byte_short_reads() {
+async fn is_compressed_detects_gzip_with_one_byte_reads() {
     use std::{
         io::{self, Cursor, SeekFrom},
         pin::Pin,
@@ -366,16 +408,19 @@ async fn is_gzipped_handles_one_byte_short_reads() {
         .unwrap();
 
     let mut reader = BufReader::new(OneByteReader(Cursor::new(gz.clone())));
-    assert!(is_gzipped(&mut reader).await.unwrap());
-    // Verify reader was rewound to offset 0 so no header bytes were consumed.
+    assert!(matches!(
+        is_compressed(&mut reader).await.unwrap(),
+        Some(Compression::Gzip)
+    ));
+    // Verify the probe leaves all bytes available to read.
     let mut after = Vec::new();
     reader.read_to_end(&mut after).await.unwrap();
     assert_eq!(after, gz);
 
-    // 0-byte, 1-byte (0x1f), and plain-text files return false without erroring.
+    // 0-byte, 1-byte (0x1f), and plain-text files return no compression without erroring.
     for data in [vec![], vec![0x1f], b"plain\n".to_vec()] {
         let mut r = BufReader::new(OneByteReader(Cursor::new(data.clone())));
-        assert!(!is_gzipped(&mut r).await.unwrap());
+        assert!(is_compressed(&mut r).await.unwrap().is_none());
         let mut rest = Vec::new();
         r.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, data);
