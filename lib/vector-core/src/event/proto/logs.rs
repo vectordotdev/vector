@@ -1,5 +1,5 @@
 //! Converts logs directly to and from the wire format of [`EventArray`](super::EventArray). The
-//! generated types would copy every event into a second tree.
+//! generated types would rebuild every event as a second tree.
 
 use bytes::{BufMut, Bytes};
 use prost::{
