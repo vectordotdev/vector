@@ -11,7 +11,10 @@ use vector_config::component::GenerateConfig;
 use vector_lib::{codecs::encoding::SerializerConfig, configurable::configurable_component};
 
 use crate::{
-    config::{AcknowledgementsConfig, DataType, Input, SinkConfig, SinkContext, ValidatedSink},
+    config::{
+        AcknowledgementsConfig, DataType, Input, SinkConfig, SinkContext, ValidatedSink,
+        loading::SecretBindings,
+    },
     sinks::{
         Healthcheck, VectorSink,
         http::config::{HttpSinkConfig, ValidatedHttp},
@@ -22,7 +25,11 @@ use crate::{
 #[configurable_component(sink("opentelemetry", "Deliver OTLP data over HTTP or gRPC."))]
 #[derive(Clone, Debug)]
 #[serde(from = "OpenTelemetryConfigInput", into = "OpenTelemetryConfigInput")]
-pub struct OpenTelemetryConfig(FlatOpenTelemetryConfig);
+pub struct OpenTelemetryConfig {
+    transport: FlatOpenTelemetryConfig,
+    // Preserve the input scope so the HTTP config can bind its original fields.
+    legacy_http_layout: bool,
+}
 
 /// The canonical flat configuration for the OpenTelemetry sink.
 #[configurable_component]
@@ -90,7 +97,10 @@ impl<'de> Deserialize<'de> for OpenTelemetryConfigInput {
 impl From<OpenTelemetryConfigInput> for OpenTelemetryConfig {
     fn from(input: OpenTelemetryConfigInput) -> Self {
         match input {
-            OpenTelemetryConfigInput::Flat(config) => Self(config),
+            OpenTelemetryConfigInput::Flat(transport) => Self {
+                transport,
+                legacy_http_layout: false,
+            },
             OpenTelemetryConfigInput::Legacy(LegacyOpenTelemetryConfig {
                 protocol: Protocol::Http(config),
             }) => {
@@ -99,7 +109,10 @@ impl From<OpenTelemetryConfigInput> for OpenTelemetryConfig {
                                sink is deprecated. Use `protocol: http` and move the other settings under \
                                `protocol` to the sink's top level.",
                 );
-                Self(FlatOpenTelemetryConfig::Http(config))
+                Self {
+                    transport: FlatOpenTelemetryConfig::Http(config),
+                    legacy_http_layout: true,
+                }
             }
         }
     }
@@ -107,7 +120,7 @@ impl From<OpenTelemetryConfigInput> for OpenTelemetryConfig {
 
 impl From<OpenTelemetryConfig> for OpenTelemetryConfigInput {
     fn from(config: OpenTelemetryConfig) -> Self {
-        Self::Flat(config.0)
+        Self::Flat(config.transport)
     }
 }
 
@@ -126,22 +139,32 @@ impl GenerateConfig for OpenTelemetryConfig {
 #[async_trait::async_trait]
 #[typetag::serde(name = "opentelemetry")]
 impl SinkConfig for OpenTelemetryConfig {
+    fn bind_secrets(&mut self, secrets: &mut SecretBindings<'_>) -> crate::Result<()> {
+        match &mut self.transport {
+            FlatOpenTelemetryConfig::Http(config) if self.legacy_http_layout => {
+                config.bind_secrets(&mut secrets.scoped("protocol"))
+            }
+            FlatOpenTelemetryConfig::Http(config) => config.bind_secrets(secrets),
+            FlatOpenTelemetryConfig::Grpc(_) => Ok(()),
+        }
+    }
+
     fn confinement_config(&self) -> Option<&crate::template::ConfinementConfig> {
-        Some(match &self.0 {
+        Some(match &self.transport {
             FlatOpenTelemetryConfig::Http(config) => &config.confinement,
             FlatOpenTelemetryConfig::Grpc(config) => &config.confinement,
         })
     }
 
     fn input(&self) -> Input {
-        match &self.0 {
+        match &self.transport {
             FlatOpenTelemetryConfig::Http(config) => config.input(),
             FlatOpenTelemetryConfig::Grpc(_) => Input::new(DataType::Log | DataType::Metric),
         }
     }
 
     fn acknowledgements(&self) -> &AcknowledgementsConfig {
-        match &self.0 {
+        match &self.transport {
             FlatOpenTelemetryConfig::Http(config) => config.acknowledgements(),
             FlatOpenTelemetryConfig::Grpc(config) => &config.acknowledgements,
         }
@@ -158,7 +181,7 @@ impl ValidatedSink for OpenTelemetryConfig {
     type Validated = ValidatedOpenTelemetry;
 
     fn validate(&self) -> crate::Result<Self::Validated> {
-        match &self.0 {
+        match &self.transport {
             FlatOpenTelemetryConfig::Http(config) => {
                 config.validate().map(ValidatedOpenTelemetry::Http)
             }
@@ -173,7 +196,7 @@ impl ValidatedSink for OpenTelemetryConfig {
         validated: &Self::Validated,
         cx: SinkContext,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
-        match (&self.0, validated) {
+        match (&self.transport, validated) {
             (FlatOpenTelemetryConfig::Http(config), ValidatedOpenTelemetry::Http(validated)) => {
                 warn_on_invalid_otlp_batching(config);
                 Box::pin(config.build_from_validated(validated, cx, Self::NAME)).await

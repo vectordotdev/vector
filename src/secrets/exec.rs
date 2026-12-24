@@ -112,6 +112,10 @@ struct ExecQuery {
 struct ExecResponse {
     value: Option<String>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl SecretBackend for ExecBackend {
@@ -120,6 +124,21 @@ impl SecretBackend for ExecBackend {
         secret_keys: HashSet<String>,
         signal_rx: &mut signal::SignalRx,
     ) -> crate::Result<HashMap<String, String>> {
+        Ok(self
+            .retrieve_values(secret_keys, signal_rx)
+            .await?
+            .into_iter()
+            .map(|(key, value)| (key, value.value.into()))
+            .collect())
+    }
+}
+
+impl ExecBackend {
+    pub(super) async fn retrieve_values(
+        &self,
+        secret_keys: HashSet<String>,
+        signal_rx: &mut signal::SignalRx,
+    ) -> crate::Result<HashMap<String, super::SecretValue>> {
         let mut output = query_backend(
             &self.command,
             self.protocol.new_query(secret_keys.clone()),
@@ -137,7 +156,14 @@ impl SecretBackend for ExecBackend {
                     if v.is_empty() {
                         return Err(format!("secret for key '{k}' was empty").into());
                     }
-                    secrets.insert(k, v);
+                    secrets.insert(
+                        k,
+                        super::SecretValue {
+                            value: v.into(),
+                            refresh_at: secret.refresh_at,
+                            expires_at: secret.expires_at,
+                        },
+                    );
                 } else {
                     return Err(format!("secret for key '{k}' was empty").into());
                 }

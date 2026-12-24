@@ -63,6 +63,7 @@ fn benchmark_http(c: &mut Criterion) {
                                 compression: *compression,
                                 method: Default::default(),
                                 auth: Option::default(),
+                                bearer_secret: None,
                                 payload_prefix: String::default(),
                                 payload_suffix: String::default(),
                                 batch,

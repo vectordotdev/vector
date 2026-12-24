@@ -1,24 +1,24 @@
 use std::{
-    collections::{HashMap, HashSet},
-    sync::LazyLock,
+    any::{Any, TypeId},
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::{Arc, LazyLock},
 };
 
 use futures::TryFutureExt;
 use indexmap::IndexMap;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
-use vector_lib::config::ComponentKey;
+use tokio::sync::Mutex;
+use vector_lib::{config::ComponentKey, sensitive_string::SensitiveString};
 
+use super::merge::ConfigNode;
 use crate::{
-    config::{
-        SecretBackend,
-        loading::{
-            deserialize_config_map,
-            loader::{ConfigLoader, ConfigScope, LoadMode, ParsedInputs},
-            representation::ConfigMap,
-        },
+    config::loading::{
+        deserialize_config_map,
+        loader::{ConfigLoader, ConfigScope, LoadMode, ParsedInputs},
+        representation::ConfigMap,
     },
-    secrets::SecretBackends,
+    secrets::{RefreshableSecret, SecretBackends, SecretValue},
     signal,
 };
 
@@ -34,6 +34,11 @@ use crate::{
 pub static COLLECTOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"SECRET\[([[:word:]\-]+)\.([[:word:].\-/]+)\]").unwrap());
 
+pub(super) fn whole_reference(value: &str) -> Option<&str> {
+    let reference = value.strip_prefix("SECRET[")?.strip_suffix(']')?;
+    (COLLECTOR.find(value)?.as_str() == value).then_some(reference)
+}
+
 pub(super) const SECRET_KEY: &str = "secret";
 
 /// Helper type for specifically deserializing secrets backends.
@@ -41,6 +46,129 @@ pub(super) const SECRET_KEY: &str = "secret";
 pub(crate) struct SecretBackendOuter {
     #[serde(default)]
     pub(crate) secret: IndexMap<ComponentKey, SecretBackends>,
+}
+
+#[derive(Default)]
+pub(super) struct ResolvedSecrets {
+    pub(super) values: HashMap<String, String>,
+    refreshable: HashMap<String, RefreshableValue>,
+    generation: SecretGeneration,
+}
+
+struct RefreshableValue {
+    backend: Arc<Mutex<SecretBackends>>,
+    key: String,
+    initial: SecretValue,
+    prepared: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+}
+
+impl ResolvedSecrets {
+    pub(super) fn has_refreshable(&self) -> bool {
+        !self.refreshable.is_empty()
+    }
+
+    pub(super) fn bind_component(
+        &mut self,
+        node: &ConfigNode,
+        signals: &signal::SignalHandler,
+        bind: impl FnOnce(&mut SecretBindings<'_>) -> crate::Result<()>,
+    ) -> crate::Result<Option<SecretGeneration>> {
+        let mut generation = None;
+        bind(&mut SecretBindings {
+            node: Some(node),
+            secrets: self,
+            signals,
+            generation: &mut generation,
+        })?;
+        Ok(generation)
+    }
+}
+
+/// Identifies the backend instances used by a configuration load.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SecretGeneration(Arc<()>);
+
+impl PartialEq for SecretGeneration {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Prepares a secret for a consumer. Consumers using the same format and
+/// backend key share one prepared secret and refresh worker.
+#[doc(hidden)]
+pub trait SecretFormat: 'static {
+    /// Representation read by the consumer.
+    type Value: Clone + Send + Sync + 'static;
+
+    /// Validates and prepares each value retrieved from the backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the consumer cannot use the value.
+    fn prepare(value: &SensitiveString) -> crate::Result<Self::Value>;
+}
+
+/// Access to refreshable secrets at the component's original config fields.
+#[doc(hidden)]
+pub struct SecretBindings<'a> {
+    node: Option<&'a ConfigNode>,
+    secrets: &'a mut ResolvedSecrets,
+    signals: &'a signal::SignalHandler,
+    generation: &'a mut Option<SecretGeneration>,
+}
+
+impl SecretBindings<'_> {
+    /// Narrows bindings to a nested configuration field.
+    #[must_use]
+    pub fn scoped(&mut self, field: &str) -> SecretBindings<'_> {
+        SecretBindings {
+            node: self.node.and_then(|node| node.get(field)),
+            secrets: self.secrets,
+            signals: self.signals,
+            generation: self.generation,
+        }
+    }
+
+    /// Binds an exact secret reference when its backend supplied a refresh deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the initial secret cannot be prepared.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cache contains a prepared value of the wrong type for the format.
+    pub fn bind<F: SecretFormat>(
+        &mut self,
+        path: &[&str],
+    ) -> crate::Result<Option<RefreshableSecret<F::Value>>> {
+        let reference = self
+            .node
+            .and_then(|node| path.iter().try_fold(node, |node, field| node.get(field)))
+            .and_then(ConfigNode::secret_reference);
+        let Some(secret) =
+            reference.and_then(|reference| self.secrets.refreshable.get_mut(reference))
+        else {
+            return Ok(None);
+        };
+
+        let prepared = match secret.prepared.entry(TypeId::of::<F>()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Box::new(RefreshableSecret::new(
+                Arc::clone(&secret.backend),
+                secret.key.clone(),
+                self.signals.clone_tx(),
+                &secret.initial,
+                F::prepare,
+            )?)),
+        };
+        let prepared = prepared
+            .downcast_ref::<RefreshableSecret<F::Value>>()
+            .expect("secret format determines the prepared value type");
+        *self.generation = Some(self.secrets.generation.clone());
+        Ok(Some(prepared.clone()))
+    }
 }
 
 /// Loader for secrets backends.
@@ -114,25 +242,31 @@ impl SecretBackendLoader {
         Ok(self)
     }
 
-    /// Retrieve secrets from backends.
-    /// Returns an empty `HashMap` if there are no secrets to retrieve.
+    #[cfg(test)]
     pub(crate) async fn retrieve_secrets(
-        mut self,
+        self,
         signal_handler: &mut signal::SignalHandler,
     ) -> Result<HashMap<String, String>, String> {
+        Ok(self.resolve(signal_handler).await?.values)
+    }
+
+    pub(super) async fn resolve(
+        mut self,
+        signal_handler: &signal::SignalHandler,
+    ) -> Result<ResolvedSecrets, String> {
         if self.secret_keys.is_empty() {
             debug!(message = "No secret placeholder found, skipping secret resolution.");
-            return Ok(HashMap::new());
+            return Ok(ResolvedSecrets::default());
         }
 
         debug!(message = "Secret placeholders found, retrieving secrets from configured backends.");
-        let mut secrets: HashMap<String, String> = HashMap::new();
+        let mut secrets = ResolvedSecrets::default();
         let mut signal_rx = signal_handler.subscribe();
 
-        for (backend_name, keys) in &self.secret_keys {
-            let backend = self
+        for (backend_name, keys) in self.secret_keys {
+            let mut backend = self
                 .backends
-                .get_mut(&ComponentKey::from(backend_name.clone()))
+                .shift_remove(&ComponentKey::from(backend_name.clone()))
                 .ok_or_else(|| {
                     format!(
                         "Backend \"{backend_name}\" is required for secret retrieval but was not found in config."
@@ -141,15 +275,30 @@ impl SecretBackendLoader {
 
             debug!(message = "Retrieving secrets from a backend.", backend = ?backend_name, keys = ?keys);
             let backend_secrets = backend
-                .retrieve(keys.clone(), &mut signal_rx)
+                .retrieve_values(keys, &mut signal_rx)
                 .map_err(|e| {
                     format!("Error while retrieving secret from backend \"{backend_name}\": {e}.")
                 })
                 .await?;
 
-            for (k, v) in backend_secrets {
-                trace!(message = "Successfully retrieved a secret.", backend = ?backend_name, key = ?k);
-                secrets.insert(format!("{backend_name}.{k}"), v);
+            let backend = Arc::new(Mutex::new(backend));
+            for (key, initial) in backend_secrets {
+                trace!(message = "Successfully retrieved a secret.", backend = ?backend_name, ?key);
+                let reference = format!("{backend_name}.{key}");
+                secrets
+                    .values
+                    .insert(reference.clone(), initial.value.inner().to_owned());
+                if initial.refresh_at.is_some() || initial.expires_at.is_some() {
+                    secrets.refreshable.insert(
+                        reference,
+                        RefreshableValue {
+                            backend: Arc::clone(&backend),
+                            key,
+                            initial,
+                            prepared: HashMap::new(),
+                        },
+                    );
+                }
             }
         }
 
@@ -270,9 +419,65 @@ mod tests {
     use indoc::indoc;
 
     use super::{
+        ConfigNode, RefreshableValue, ResolvedSecrets, SecretBackends, SecretFormat, SecretValue,
         collect_secret_keys, collect_secret_keys_from_map, interpolate,
         interpolate_config_map_with_secrets,
     };
+
+    #[test]
+    fn components_share_a_prepared_secret_for_the_same_reference_and_format() {
+        struct RawString;
+
+        impl SecretFormat for RawString {
+            type Value = String;
+
+            fn prepare(
+                value: &vector_lib::sensitive_string::SensitiveString,
+            ) -> crate::Result<String> {
+                Ok(value.inner().to_owned())
+            }
+        }
+
+        let backend: SecretBackends =
+            serde_json::from_value(serde_json::json!({"type": "test", "replacement": "value"}))
+                .unwrap();
+        let mut secrets = ResolvedSecrets::default();
+        secrets.refreshable.insert(
+            "backend.key".into(),
+            RefreshableValue {
+                backend: std::sync::Arc::new(tokio::sync::Mutex::new(backend)),
+                key: "key".into(),
+                initial: SecretValue {
+                    refresh_at: Some(chrono::Utc::now()),
+                    ..SecretValue::from("value".to_owned())
+                },
+                prepared: HashMap::new(),
+            },
+        );
+        let mut first = ConfigNode::from(serde_json::json!({"field": "SECRET[backend.key]"}));
+        let mut second =
+            ConfigNode::from(serde_json::json!({"nested": {"field": "SECRET[backend.key]"}}));
+        first.remember_secret_references(super::whole_reference);
+        second.remember_secret_references(super::whole_reference);
+        let (signals, _) = crate::signal::SignalHandler::new();
+        let mut first_binding = None;
+        secrets
+            .bind_component(&first, &signals, |bindings| {
+                first_binding = bindings.bind::<RawString>(&["field"])?;
+                Ok(())
+            })
+            .unwrap();
+        let mut second_binding = None;
+        secrets
+            .bind_component(&second, &signals, |bindings| {
+                second_binding = bindings.scoped("nested").bind::<RawString>(&["field"])?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(first_binding.is_some());
+        assert_eq!(first_binding, second_binding);
+    }
 
     #[test]
     fn assembly_observes_overwritten_secrets_but_not_shadowed_folders() {
