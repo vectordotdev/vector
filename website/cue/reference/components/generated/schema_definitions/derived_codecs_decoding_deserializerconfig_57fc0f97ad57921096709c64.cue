@@ -1,6 +1,6 @@
 package metadata
 
-_schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32": object: options: {
+_schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::57fc0f97ad57921096709c64": object: options: {
 	avro: {
 		description:   "Apache Avro-specific encoder options."
 		relevant_when: #"codec = "avro""#
@@ -91,15 +91,6 @@ _schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66cae
 
 					[protobuf]: https://protobuf.dev/
 					"""
-				syslog: """
-					Decodes the raw bytes as a Syslog message.
-
-					Decodes either as the [RFC 3164][rfc3164]-style format ("old" style) or the
-					[RFC 5424][rfc5424]-style format ("new" style, includes structured data).
-
-					[rfc3164]: https://www.ietf.org/rfc/rfc3164.txt
-					[rfc5424]: https://www.ietf.org/rfc/rfc5424.txt
-					"""
 				vrl: """
 					Decodes the raw bytes as a string and passes them as input to a [VRL][vrl] program.
 
@@ -159,12 +150,6 @@ _schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66cae
 				traces:  "OTLP traces signal (ExportTraceServiceRequest)"
 			}
 		}
-	}
-	syslog: {
-		description:   "Syslog-specific decoding options."
-		relevant_when: #"codec = "syslog""#
-		required:      false
-		type:          _schemaDefinitions["codecs::decoding::format::influxdb::InfluxdbDeserializerOptions"]
 	}
 	vrl: {
 		description:   "VRL-specific decoding options."
