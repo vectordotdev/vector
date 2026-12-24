@@ -387,6 +387,9 @@ where
                 let byte_size = event.size_of();
                 let json_size = event.estimated_json_encoded_size_of();
                 let mut metric = event.into_metric();
+                if crate::sinks::util::buffer::metrics::reject_native_histogram(&mut metric) {
+                    return ready(None);
+                }
                 let finalizers = metric.metadata_mut().take_finalizers();
                 ready(normalizer.normalize(metric).map(|metric| NormalizedMetric {
                     metric,
@@ -553,6 +556,7 @@ fn get_type_and_fields(
             let fields = encode_distribution(samples, quantiles);
             ("distribution", fields)
         }
+        MetricValue::NativeHistogram(_) => ("native_histogram", None),
         MetricValue::Sketch { sketch } => match sketch {
             MetricSketch::AgentDDSketch(ddsketch) => {
                 // Hard-coded quantiles because InfluxDB can't natively do anything useful with the

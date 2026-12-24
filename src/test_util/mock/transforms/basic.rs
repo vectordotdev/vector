@@ -99,7 +99,8 @@ impl FunctionTransform for BasicTransform {
                     }
                     MetricValue::AggregatedHistogram { .. }
                     | MetricValue::AggregatedSummary { .. }
-                    | MetricValue::Sketch { .. } => None,
+                    | MetricValue::Sketch { .. }
+                    | MetricValue::NativeHistogram(_) => None,
                     MetricValue::Set { .. } => {
                         let mut values = BTreeSet::new();
                         values.insert(self.suffix.clone());

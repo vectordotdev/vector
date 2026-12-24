@@ -1,0 +1,3 @@
+remote_write:
+  - url: http://runner:9103/api/v1/write
+    send_native_histograms: true
