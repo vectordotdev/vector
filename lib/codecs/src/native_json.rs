@@ -1,8 +1,10 @@
-use std::sync::LazyLock;
+use std::{collections::HashSet, sync::LazyLock};
 
 use chrono::{TimeZone, Utc};
 use http::HeaderValue;
-use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, ReflectMessage, Value};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, ReflectMessage, Value,
+};
 use vector_core::event::{Event, proto};
 
 const SOURCE_EVENT_ID_BYTES: usize = 16;
@@ -231,18 +233,71 @@ fn validate_timestamp(seconds: i64, nanos: i32) -> Result<(), &'static str> {
     }
 }
 
+/// Full names of the messages that declare a deprecated field or can contain, at any depth, a
+/// message that does. Every other message is left untouched by [`omit_deprecated_fields`].
+///
+/// Without this, every event value (each one a nested `Value` message) would be walked field by
+/// field, which made the walk one of the most expensive steps of native JSON encoding.
+static MESSAGES_WITH_DEPRECATED_FIELDS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let messages: Vec<MessageDescriptor> = DESCRIPTOR_POOL.all_messages().collect();
+    let mut found: HashSet<String> = messages
+        .iter()
+        .filter(|message| message.fields().any(|field| is_deprecated(&field)))
+        .map(|message| message.full_name().to_owned())
+        .collect();
+    // Propagate to the messages that can contain one of them until nothing changes.
+    loop {
+        let before = found.len();
+        for message in &messages {
+            if !found.contains(message.full_name())
+                && message.fields().any(|field| {
+                    nested_message(&field).is_some_and(|nested| found.contains(nested.full_name()))
+                })
+            {
+                found.insert(message.full_name().to_owned());
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+});
+
+fn is_deprecated(field: &FieldDescriptor) -> bool {
+    field
+        .field_descriptor_proto()
+        .options
+        .as_ref()
+        .and_then(|options| options.deprecated)
+        .unwrap_or(false)
+}
+
+/// The message type held by a field, including the value type of a map field.
+fn nested_message(field: &FieldDescriptor) -> Option<MessageDescriptor> {
+    match field.kind() {
+        Kind::Message(message) if field.is_map() => match message.map_entry_value_field().kind() {
+            Kind::Message(value) => Some(value),
+            _ => None,
+        },
+        Kind::Message(message) => Some(message),
+        _ => None,
+    }
+}
+
 fn omit_deprecated_fields(message: &mut DynamicMessage) {
-    let fields = message.descriptor().fields().collect::<Vec<_>>();
-    for field in fields {
-        if field
-            .field_descriptor_proto()
-            .options
-            .as_ref()
-            .and_then(|options| options.deprecated)
-            .unwrap_or(false)
-        {
+    let descriptor = message.descriptor();
+    if !MESSAGES_WITH_DEPRECATED_FIELDS.contains(descriptor.full_name()) {
+        return;
+    }
+    for field in descriptor.fields() {
+        if !message.has_field(&field) {
+            continue;
+        }
+        if is_deprecated(&field) {
             message.clear_field(&field);
-        } else if message.has_field(&field) {
+        } else if nested_message(&field)
+            .is_some_and(|nested| MESSAGES_WITH_DEPRECATED_FIELDS.contains(nested.full_name()))
+        {
             omit_deprecated_nested_fields(message.get_field_mut(&field));
         }
     }
@@ -254,5 +309,105 @@ fn omit_deprecated_nested_fields(value: &mut Value) {
         Value::List(values) => values.iter_mut().for_each(omit_deprecated_nested_fields),
         Value::Map(values) => values.values_mut().for_each(omit_deprecated_nested_fields),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The previous implementation, which visits every set field of every message.
+    fn omit_deprecated_fields_everywhere(message: &mut DynamicMessage) {
+        let fields = message.descriptor().fields().collect::<Vec<_>>();
+        for field in fields {
+            if is_deprecated(&field) {
+                message.clear_field(&field);
+            } else if message.has_field(&field) {
+                match message.get_field_mut(&field) {
+                    Value::Message(message) => omit_deprecated_fields_everywhere(message),
+                    Value::List(values) => values.iter_mut().for_each(|value| {
+                        if let Value::Message(message) = value {
+                            omit_deprecated_fields_everywhere(message);
+                        }
+                    }),
+                    Value::Map(values) => values.values_mut().for_each(|value| {
+                        if let Value::Message(message) = value {
+                            omit_deprecated_fields_everywhere(message);
+                        }
+                    }),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn wrapper(json: serde_json::Value) -> DynamicMessage {
+        DynamicMessage::deserialize(EVENT_WRAPPER_DESCRIPTOR.clone(), json).unwrap()
+    }
+
+    #[test]
+    fn deprecated_fields_are_only_searched_where_they_can_occur() {
+        for name in [
+            "event.EventWrapper",
+            "event.Log",
+            "event.Metric",
+            "event.Trace",
+        ] {
+            assert!(MESSAGES_WITH_DEPRECATED_FIELDS.contains(name), "{name}");
+        }
+        for name in [
+            "event.Value",
+            "event.ValueMap",
+            "event.ValueArray",
+            "event.Metadata",
+        ] {
+            assert!(!MESSAGES_WITH_DEPRECATED_FIELDS.contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn omits_the_same_fields_as_a_full_walk() {
+        let value = serde_json::json!({
+            "map": {"fields": {
+                "nested": {"array": {"items": [{"rawBytes": "aGk="}, {"integer": "1"}]}},
+                "flag": {"boolean": true}
+            }}
+        });
+        let inputs = [
+            serde_json::json!({"log": {
+                "fields": {"deprecated": {"rawBytes": "aGk="}},
+                "value": value,
+                "metadata": {"integer": "7"},
+                "metadataFull": {"value": value}
+            }}),
+            serde_json::json!({"trace": {
+                "fields": {"kept": value},
+                "metadata": {"integer": "7"}
+            }}),
+            serde_json::json!({"metric": {
+                "name": "requests",
+                "tagsV1": {"host": "a"},
+                "tagsV2": {"host": {"values": [{"value": "a"}]}},
+                "counter": {"value": 1.0},
+                "metadata": {"integer": "7"},
+                "metadataFull": {"value": value}
+            }}),
+            serde_json::json!({"metric": {
+                "name": "latency",
+                "distribution1": {"values": [1.0], "sampleRates": [1]}
+            }}),
+        ];
+        for input in inputs {
+            let mut expected = wrapper(input.clone());
+            omit_deprecated_fields_everywhere(&mut expected);
+            let mut actual = wrapper(input.clone());
+            omit_deprecated_fields(&mut actual);
+            assert_eq!(expected, actual, "{input}");
+            assert_ne!(
+                wrapper(input.clone()),
+                actual,
+                "nothing was omitted from {input}"
+            );
+        }
     }
 }
