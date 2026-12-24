@@ -1,11 +1,17 @@
 pub mod logs;
 pub mod metrics;
+#[cfg(feature = "e2e-tests-opentelemetry")]
+pub mod otlp_traces;
 pub mod traces;
 
+use base64::{Engine, prelude::BASE64_STANDARD};
+use datadog_proto::trace::AgentPayload;
+use prost::Message;
 use reqwest::{Client, Method};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use tracing::trace;
+use vector_common::decompression::CappedDecoder;
 
 fn fake_intake_vector_address() -> String {
     std::env::var("FAKE_INTAKE_VECTOR_ENDPOINT")
@@ -75,4 +81,28 @@ where
         .json::<R>()
         .await
         .expect("Parsing fakeintake payloads failed")
+}
+
+fn decode_agent_payloads(response: &FakeIntakeResponseRaw) -> Result<Vec<AgentPayload>, String> {
+    response
+        .payloads
+        .iter()
+        .map(|payload| {
+            let body = BASE64_STANDARD
+                .decode(&payload.data)
+                .map_err(|error| format!("invalid base64 payload: {error}"))?;
+            let body = match payload.encoding.as_str() {
+                "" | "identity" => body,
+                "gzip" => CappedDecoder::gzip(body.as_slice())
+                    .decompress()
+                    .map_err(|error| format!("invalid gzip payload: {error}"))?,
+                "zstd" => CappedDecoder::zstd(body.as_slice())
+                    .and_then(CappedDecoder::decompress)
+                    .map_err(|error| format!("invalid zstd payload: {error}"))?,
+                encoding => return Err(format!("unsupported payload encoding: {encoding}")),
+            };
+            AgentPayload::decode(body.as_slice())
+                .map_err(|error| format!("invalid AgentPayload: {error}"))
+        })
+        .collect()
 }

@@ -1,0 +1,45 @@
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  file:
+    path: /output/opentelemetry-datadog-traces/input.jsonl
+    flush_interval: 100ms
+  otlphttp/vector:
+    endpoint: http://vector:4318
+    sending_queue:
+      enabled: false
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+  otlphttp/agent:
+    endpoint: http://datadog-agent:4318
+    sending_queue:
+      enabled: false
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+  debug:
+    verbosity: basic
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file, otlphttp/vector, otlphttp/agent]
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+    logs:
+      receivers: [otlp]
+      exporters: [debug]

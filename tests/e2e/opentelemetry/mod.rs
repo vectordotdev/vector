@@ -175,7 +175,9 @@ pub async fn assert_component_received_events_total(expected_count: usize) {
     );
 }
 
-fn parse_export_traces_request(content: &str) -> Result<ExportTraceServiceRequest, String> {
+pub(crate) fn parse_export_traces_request(
+    content: &str,
+) -> Result<ExportTraceServiceRequest, String> {
     // The file may contain multiple lines, each with a JSON object containing an array of resourceSpans
     let mut merged_request = ExportTraceServiceRequest {
         resource_spans: Vec::new(),
