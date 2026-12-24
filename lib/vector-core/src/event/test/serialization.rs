@@ -1034,3 +1034,23 @@ fn eventarray_encode_recoverable_returns_oversized_array() {
         .unwrap();
     assert_eq!(buffer, encoded);
 }
+
+#[test]
+fn direct_log_codec_matches_generated_code() {
+    fn inner(logs: Vec<(Value, EventMetadata)>) {
+        let logs: Vec<_> = logs
+            .into_iter()
+            .map(|(value, metadata)| LogEvent::from_parts(value, metadata))
+            .collect();
+        let generated = proto::EventArray::from(EventArray::Logs(logs.clone())).encode_to_vec();
+        assert_eq!(proto::logs::encode(&logs), generated);
+        assert_eq!(
+            EventArray::Logs(proto::logs::decode(&generated).unwrap()),
+            proto::EventArray::decode(&*generated)
+                .unwrap()
+                .try_into()
+                .unwrap()
+        );
+    }
+    QuickCheck::new().quickcheck(inner as fn(_));
+}
