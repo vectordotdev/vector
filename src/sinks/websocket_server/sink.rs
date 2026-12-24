@@ -381,6 +381,7 @@ impl StreamSink<Event, SinkError> for WebSocketListenerSink {
         let bytes_sent = register(BytesSent::from(Protocol("websocket".into())));
         let events_sent = register(EventsSent::from(Output(None)));
         let encode_as_binary = self.encoder.serializer().is_binary();
+        let skips_empty_output = self.encoder.serializer().skips_events_with_empty_output();
 
         let listener = self.tls.bind(&self.address).await.map_err(SinkError::new)?;
 
@@ -415,6 +416,11 @@ impl StreamSink<Event, SinkError> for WebSocketListenerSink {
 
             let mut bytes = BytesMut::new();
             match self.encoder.encode(event, &mut bytes) {
+                Ok(()) if bytes.is_empty() && skips_empty_output => {
+                    // The serializer skipped this event and already reported it as discarded, so
+                    // there is nothing to send or buffer.
+                    finalizers.update_status(EventStatus::Rejected);
+                }
                 Ok(()) => {
                     finalizers.update_status(EventStatus::Delivered);
 
