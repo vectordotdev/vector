@@ -54,6 +54,7 @@ fn build_file_benchmark_environment(
         sinks::file::FileSinkConfig {
             path: output.try_into().unwrap(),
             idle_timeout: Duration::from_secs(30),
+            sync_on_idle_close: true,
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: sinks::file::Compression::None,
             acknowledgements: Default::default(),
@@ -131,6 +132,7 @@ fn benchmark_files_no_partitions(c: &mut Criterion) {
                     sinks::file::FileSinkConfig {
                         path: output.try_into().unwrap(),
                         idle_timeout: Duration::from_secs(30),
+                        sync_on_idle_close: true,
                         encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
                         compression: sinks::file::Compression::None,
                         acknowledgements: Default::default(),
