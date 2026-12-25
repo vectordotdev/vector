@@ -1,0 +1,43 @@
+name: Collect E2E Evidence
+description: Collect Docker volume evidence, write validation summaries, and upload the evidence artifact for the multiservice OpenTelemetry trace E2E test
+
+runs:
+  using: composite
+  steps:
+    - name: Collect multiservice trace evidence
+      id: collect
+      shell: bash
+      run: |
+        evidence_dir="target/otel-traces-multiservice-evidence"
+        mkdir -p "${evidence_dir}"
+
+        revision=$(git rev-parse HEAD)
+        echo "${revision}" > "${evidence_dir}/revision.txt"
+        echo "revision=${revision}" >> "$GITHUB_OUTPUT"
+
+        cp -R tests/e2e/opentelemetry-traces-multiservice/config tests/e2e/opentelemetry-traces-multiservice/data "${evidence_dir}/"
+
+        if docker volume inspect opentelemetry_traces_multiservice_evidence >/dev/null 2>&1; then
+          docker run --rm \
+            -v opentelemetry_traces_multiservice_evidence:/output/opentelemetry-traces-multiservice:ro \
+            -v "${PWD}/${evidence_dir}:/evidence" \
+            alpine:3.20 sh -c 'if [ -d /output/opentelemetry-traces-multiservice ]; then cp -R /output/opentelemetry-traces-multiservice/. /evidence/; fi'
+        fi
+
+        shopt -s nullglob
+        summaries=("${evidence_dir}"/*/summary.md)
+        if [ "${#summaries[@]}" -gt 0 ]; then
+          cat "${summaries[@]}" >> "$GITHUB_STEP_SUMMARY"
+        elif [ -f "${evidence_dir}/runner.log" ]; then
+          echo 'Multiservice trace test did not produce a validation summary. See runner.log and the failed job steps.' >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo 'Multiservice trace test did not produce a validation summary. See the failed job steps.' >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload multiservice trace evidence
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: otel-traces-multiservice-${{ steps.collect.outputs.revision || github.sha }}
+        path: target/otel-traces-multiservice-evidence/
+        retention-days: 14

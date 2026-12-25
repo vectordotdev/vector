@@ -78,7 +78,7 @@ components: transforms: aws_ec2_metadata: {
 				description: "The `account-id` that launched the EC2 instance."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["123456789"]
 				}
 			}

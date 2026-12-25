@@ -23,23 +23,6 @@ generated: components: sources: aws_kinesis_firehose: configuration: {
 		required: false
 		type: array: items: type: string: examples: ["A94A8FE5CCB19BA61C4C08", "B94B8FE5CCB19BA61C4C12"]
 	}
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	address: {
 		description: "The socket address to listen for connections on."
 		required:    true

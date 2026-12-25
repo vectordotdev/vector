@@ -10,7 +10,6 @@ sources:
 
   datadog_agent:
     type: "datadog_agent"
-    acknowledgements: false
     address: "0.0.0.0:8282"
 
 ##

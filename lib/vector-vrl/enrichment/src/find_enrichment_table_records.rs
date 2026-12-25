@@ -202,7 +202,7 @@ impl Function for FindEnrichmentTableRecords {
             wildcard,
             enrichment_tables: registry.as_readonly(),
         }
-        .as_expr())
+        .into())
     }
 }
 

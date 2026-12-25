@@ -10,7 +10,7 @@ generated: components: sinks: clickhouse: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: """
@@ -119,7 +119,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    false
 		type: string: {
 			examples: ["mydatabase"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	date_time_best_effort: {
@@ -248,7 +248,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    true
 		type: string: {
 			examples: ["mytable"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {

@@ -10,7 +10,7 @@ generated: components: sinks: loki: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: """
@@ -275,7 +275,7 @@ generated: components: sinks: loki: configuration: {
 		required: false
 		type: string: {
 			examples: ["some_tenant_id", "{{ event_field }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {
