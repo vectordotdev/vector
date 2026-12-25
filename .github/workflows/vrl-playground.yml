@@ -1,0 +1,91 @@
+name: VRL Playground Container
+
+on:
+  pull_request:
+    paths: &playground-paths
+      - '.github/workflows/vrl-playground.yml'
+      - '.cargo/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'LICENSE'
+      - 'lib/**'
+      - 'rust-toolchain.toml'
+  push:
+    branches: [master]
+    paths: *playground-paths
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test VRL playground image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: docker build -f lib/vector-vrl/web-playground/Dockerfile -t vector-vrl-web-playground .
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Run playground end-to-end test in Chromium
+        run: |
+          npm install --prefix "$RUNNER_TEMP/playground-e2e" --no-audit --no-fund playwright@1.65.1
+          "$RUNNER_TEMP/playground-e2e/node_modules/.bin/playwright" install --with-deps chromium
+
+          container=$(docker run --rm -d -p 127.0.0.1:8080:80 vector-vrl-web-playground)
+          trap 'docker stop "$container"' EXIT
+          curl --fail --silent --show-error --retry 10 --retry-connrefused http://127.0.0.1:8080/ --output /dev/null
+
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const { chromium } = require(`${process.env.RUNNER_TEMP}/playground-e2e/node_modules/playwright`);
+
+          async function testPlayground() {
+            const browser = await chromium.launch();
+            try {
+              const page = await browser.newPage();
+              const response = await page.goto('http://127.0.0.1:8080/', { waitUntil: 'domcontentloaded' });
+              assert.equal(response.status(), 200);
+              await page.waitForFunction(() => window.vrlPlayground);
+              await page.evaluate(() => {
+                window.vrlPlayground.programEditor.setValue('.message = "hello from Docker"');
+                window.vrlPlayground.eventEditor.setValue('{}');
+              });
+              await page.locator('#run-code-btn').click();
+              const output = await page.evaluate(() => window.vrlPlayground.outputEditor.getValue());
+              assert.deepEqual(JSON.parse(output), { message: 'hello from Docker' });
+            } finally {
+              await browser.close();
+            }
+          }
+
+          testPlayground().catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          JS
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the tested image
+        if: github.event_name == 'push'
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}/vrl-playground:${GITHUB_SHA}"
+          docker tag vector-vrl-web-playground "$image"
+          docker push "$image"
