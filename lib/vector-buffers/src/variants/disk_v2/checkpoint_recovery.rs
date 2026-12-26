@@ -51,8 +51,8 @@ use super::{
     io::AsyncFile,
     reader::{BufferReader, ReadToken, ReaderError, RecordReader, decode_record_payload},
     record::{
-        RecordStatus, suffix_contains_complete_valid_record, try_as_record_archive,
-        validate_record_archive,
+        RecordStatus, SuffixScanOutcome, suffix_contains_complete_valid_record,
+        try_as_record_archive, validate_record_archive,
     },
 };
 use crate::Bufferable;
@@ -1049,22 +1049,12 @@ where
                     if let Some(record_bytes) = e.consumed_record_bytes() {
                         if scan.corrupt_record_is_provably_post_checkpoint() {
                             let record_start_offset = scan.current_offset();
-                            if self
-                                .record_suffix_contains_complete_valid_record(
-                                    scan.file.path,
-                                    record_start_offset,
-                                )
-                                .await?
-                            {
-                                return Err(self.unrecoverable_checkpoint_error(
-                                    scan.file.id,
-                                    scan.file.path,
-                                    self.ledger().state().get_last_reader_record_id(),
-                                    format!(
-                                        "corrupt record at offset {record_start_offset} is followed by a complete valid record; refusing to truncate the file"
-                                    ),
-                                ));
-                            }
+                            self.ensure_truncation_suffix_safe(
+                                scan,
+                                record_start_offset,
+                                "corrupt record",
+                            )
+                            .await?;
                             warn!(
                                 data_file_id = scan.file.id,
                                 truncate_at = record_start_offset,
@@ -1090,22 +1080,12 @@ where
 
                     if e.is_bad_read() {
                         let record_start_offset = scan.current_offset();
-                        if self
-                            .record_suffix_contains_complete_valid_record(
-                                scan.file.path,
-                                record_start_offset,
-                            )
-                            .await?
-                        {
-                            return Err(self.unrecoverable_checkpoint_error(
-                                scan.file.id,
-                                scan.file.path,
-                                self.ledger().state().get_last_reader_record_id(),
-                                format!(
-                                    "incomplete record at offset {record_start_offset} is followed by a complete valid record; refusing to truncate the file"
-                                ),
-                            ));
-                        }
+                        self.ensure_truncation_suffix_safe(
+                            scan,
+                            record_start_offset,
+                            "incomplete record",
+                        )
+                        .await?;
                         warn!(
                             data_file_id = scan.file.id,
                             truncate_at = record_start_offset,
@@ -1216,13 +1196,45 @@ where
         Some(truncate_at)
     }
 
-    /// Returns whether a complete, checksum-valid frame starts at or after the incomplete frame
-    /// offset, in which case truncation at that offset could discard intact unread data.
-    async fn record_suffix_contains_complete_valid_record(
+    /// Ensures truncating at `record_start_offset` cannot discard a complete valid later frame
+    /// and that the bounded suffix scan completed its classification.
+    async fn ensure_truncation_suffix_safe(
+        &self,
+        scan: &CheckpointBoundaryScan<'_>,
+        record_start_offset: u64,
+        record_description: &str,
+    ) -> Result<(), ReaderError<T>> {
+        let outcome = self
+            .record_suffix_scan_outcome(scan.file.path, record_start_offset)
+            .await?;
+        match outcome {
+            SuffixScanOutcome::NotFound => Ok(()),
+            SuffixScanOutcome::Found => Err(self.unrecoverable_checkpoint_error(
+                scan.file.id,
+                scan.file.path,
+                self.ledger().state().get_last_reader_record_id(),
+                format!(
+                    "{record_description} at offset {record_start_offset} is followed by a complete valid record; refusing to truncate the file"
+                ),
+            )),
+            SuffixScanOutcome::BudgetExhausted => Err(self.unrecoverable_checkpoint_error(
+                scan.file.id,
+                scan.file.path,
+                self.ledger().state().get_last_reader_record_id(),
+                format!(
+                    "suffix scan work budget exhausted while checking {record_description} at offset {record_start_offset}; refusing to truncate the file"
+                ),
+            )),
+        }
+    }
+
+    /// Classifies the suffix at or after a candidate truncation offset with the shared bounded
+    /// valid-record scan.
+    async fn record_suffix_scan_outcome(
         &self,
         data_file_path: &Path,
         record_start_offset: u64,
-    ) -> Result<bool, ReaderError<T>> {
+    ) -> Result<SuffixScanOutcome, ReaderError<T>> {
         let data_file_mmap = self
             .ledger()
             .filesystem()
@@ -1230,7 +1242,7 @@ where
             .await
             .map_err(|source| ReaderError::Io { source })?;
         let Ok(start) = usize::try_from(record_start_offset) else {
-            return Ok(false);
+            return Ok(SuffixScanOutcome::BudgetExhausted);
         };
         Ok(suffix_contains_complete_valid_record(
             data_file_mmap.as_ref(),

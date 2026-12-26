@@ -4987,3 +4987,353 @@ async fn writer_validation_corrupt_delimiter_does_not_discard_intact_suffix() {
     })
     .await;
 }
+
+async fn prepare_writer_size_after_reader_truncation_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, PathBuf) {
+    let config = DiskBufferConfigBuilder::from_path(data_dir)
+        .max_data_file_size(224)
+        .max_record_size(224)
+        .build()
+        .expect("writer-size fixture config should build");
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("writer-size fixture ledger should load"),
+    );
+    let writer_path = ledger.get_current_writer_data_file_path();
+    let next_writer_path = ledger.get_next_writer_data_file_path();
+    let data_file = ledger
+        .filesystem()
+        .open_file_writable_atomic(&writer_path)
+        .await
+        .expect("writer-size fixture data file should be created");
+    let mut writer = RecordWriter::new(
+        data_file,
+        0,
+        ledger.config().write_buffer_size,
+        ledger.config().max_data_file_size,
+        ledger.config().max_record_size,
+    );
+    for record_id in [1_u64, 2] {
+        let (bytes_written, flush_result) = writer
+            .write_record(record_id, SizedRecord::new(64))
+            .await
+            .expect("writer-size fixture record should write");
+        assert_eq!(flush_result, None);
+        assert_eq!(bytes_written, 112);
+    }
+    writer
+        .flush()
+        .await
+        .expect("writer-size fixture writer flush should succeed");
+    writer
+        .sync_all()
+        .await
+        .expect("writer-size fixture writer sync should succeed");
+    drop(writer);
+
+    // SAFETY: This fixture sets the durable writer checkpoint to cover only record 1.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(2);
+    }
+    ledger
+        .flush()
+        .expect("writer-size fixture ledger flush should succeed");
+    assert_eq!(ledger.state().get_last_reader_record_id(), 0);
+    assert_eq!(ledger.state().get_next_writer_record_id(), 2);
+    drop(ledger);
+
+    corrupt_record_checksum(&writer_path, 112, 224).await;
+    assert_eq!(
+        tokio::fs::metadata(&writer_path)
+            .await
+            .expect("writer-size fixture metadata should load")
+            .len(),
+        224
+    );
+    (writer_path, next_writer_path)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn reader_truncation_refreshes_writer_size_counters() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (writer_path, next_writer_path) =
+                prepare_writer_size_after_reader_truncation_fixture(data_dir.clone()).await;
+            let (mut writer, mut reader, ledger) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir.clone(), 224),
+            )
+            .await
+            .expect("writer-size recovery must not hang")
+            .expect("writer-size recovery should preserve record 1");
+            assert_eq!(ledger.get_current_writer_file_id(), 0);
+            assert_eq!(ledger.get_current_reader_file_id(), 0);
+            assert_eq!(ledger.get_total_buffer_size(), 112);
+            assert_eq!(
+                tokio::fs::metadata(&writer_path)
+                    .await
+                    .expect("writer-size recovered metadata should load")
+                    .len(),
+                112,
+                "reader boundary scan should truncate the corrupt post-checkpoint record"
+            );
+
+            writer
+                .write_record(SizedRecord::new(64))
+                .await
+                .expect("first recovered write should succeed");
+            writer
+                .flush()
+                .await
+                .expect("first recovered flush should succeed");
+            assert_eq!(
+                ledger.get_current_writer_file_id(),
+                0,
+                "the first write fits in the truncated current data file and must not roll over"
+            );
+            assert_eq!(
+                tokio::fs::metadata(&writer_path)
+                    .await
+                    .expect("writer-size metadata after first write should load")
+                    .len(),
+                224
+            );
+            assert!(
+                !tokio::fs::try_exists(&next_writer_path)
+                    .await
+                    .expect("checking next writer file should not fail"),
+                "unnecessary rollover must not create the next data file"
+            );
+            assert_eq!(ledger.get_total_buffer_size(), 224);
+
+            writer
+                .write_record(SizedRecord::new(64))
+                .await
+                .expect("second recovered write should succeed");
+            writer
+                .flush()
+                .await
+                .expect("second recovered flush should succeed");
+            assert_eq!(
+                ledger.get_current_writer_file_id(),
+                1,
+                "a write that genuinely exceeds the data-file limit must still roll over"
+            );
+            assert_eq!(
+                tokio::fs::metadata(&writer_path)
+                    .await
+                    .expect("full writer file metadata should load")
+                    .len(),
+                224
+            );
+            assert_eq!(
+                tokio::fs::metadata(&next_writer_path)
+                    .await
+                    .expect("next writer file metadata should load")
+                    .len(),
+                112
+            );
+            assert_eq!(ledger.get_total_buffer_size(), 336);
+
+            writer.close();
+            let mut records = Vec::new();
+            loop {
+                match timeout(Duration::from_secs(5), reader.next())
+                    .await
+                    .expect("writer-size read must not hang")
+                {
+                    Ok(Some(record)) => records.push(record),
+                    Ok(None) => break,
+                    Err(error) => panic!("unexpected writer-size read error: {error}"),
+                }
+            }
+            assert_eq!(
+                records,
+                vec![
+                    SizedRecord::new(64),
+                    SizedRecord::new(64),
+                    SizedRecord::new(64)
+                ]
+            );
+            for record in records {
+                acknowledge(record).await;
+            }
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("writer-size finalization must not hang")
+                .expect("writer-size finalization should succeed");
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 3);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 4);
+        }
+    })
+    .await;
+}
+
+async fn prepare_ambiguous_torn_suffix_fixture(data_dir: PathBuf) -> (PathBuf, Vec<u8>, Vec<u8>) {
+    const FILE_SIZE: usize = 16 * 1024;
+    const CHUNK_LEN: u64 = 2048;
+
+    let config = DiskBufferConfigBuilder::from_path(data_dir.clone())
+        .max_data_file_size(u64::try_from(FILE_SIZE).expect("file size should fit into u64"))
+        .max_record_size(FILE_SIZE)
+        .build()
+        .expect("suffix-scan fixture config should build");
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("suffix-scan fixture ledger should load"),
+    );
+    let writer_path = ledger.get_current_writer_data_file_path();
+    let data_file = ledger
+        .filesystem()
+        .open_file_writable_atomic(&writer_path)
+        .await
+        .expect("suffix-scan fixture data file should be created");
+    let mut writer = RecordWriter::new(
+        data_file,
+        0,
+        ledger.config().write_buffer_size,
+        ledger.config().max_data_file_size,
+        ledger.config().max_record_size,
+    );
+    for record_id in [1_u64, 2] {
+        let (bytes_written, flush_result) = writer
+            .write_record(record_id, SizedRecord::new(64))
+            .await
+            .expect("suffix-scan fixture record should write");
+        assert_eq!(flush_result, None);
+        assert_eq!(bytes_written, 112);
+    }
+    writer
+        .flush()
+        .await
+        .expect("suffix-scan fixture writer flush should succeed");
+    writer
+        .sync_all()
+        .await
+        .expect("suffix-scan fixture writer sync should succeed");
+    drop(writer);
+
+    // SAFETY: This fixture constructs acknowledged records 1 and 2 with the writer
+    // checkpoint at next-record 3 and an incomplete torn record thereafter.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(3);
+    }
+    ledger.state().increment_last_reader_record_id(2);
+    ledger
+        .flush()
+        .expect("suffix-scan fixture ledger flush should succeed");
+    drop(ledger);
+
+    let base_len = usize::try_from(
+        tokio::fs::metadata(&writer_path)
+            .await
+            .expect("suffix-scan fixture metadata should load")
+            .len(),
+    )
+    .expect("fixture base length should fit into usize");
+    assert_eq!(base_len, 224);
+    let append_len = FILE_SIZE - base_len;
+    let mut tail = Vec::with_capacity(append_len);
+    tail.extend_from_slice(
+        &u64::try_from(append_len)
+            .expect("append length should fit into u64")
+            .to_be_bytes(),
+    );
+    let pattern = CHUNK_LEN.to_be_bytes();
+    while tail.len() < append_len {
+        let remaining = append_len - tail.len();
+        let take = remaining.min(pattern.len());
+        tail.extend_from_slice(&pattern[..take]);
+    }
+
+    let mut data_file = OpenOptions::new()
+        .append(true)
+        .open(&writer_path)
+        .await
+        .expect("suffix-scan fixture file should open for append");
+    data_file
+        .write_all(&tail)
+        .await
+        .expect("suffix-scan fixture tail should write");
+    data_file
+        .sync_all()
+        .await
+        .expect("suffix-scan fixture tail sync should succeed");
+
+    let bytes_before = tokio::fs::read(&writer_path)
+        .await
+        .expect("suffix-scan fixture bytes should read");
+    let ledger_before = tokio::fs::read(data_dir.join("buffer.db"))
+        .await
+        .expect("suffix-scan fixture ledger bytes should read");
+    (writer_path, bytes_before, ledger_before)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn suffix_scan_budget_exhaustion_fails_closed_without_truncation() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (writer_path, bytes_before, ledger_before) =
+                prepare_ambiguous_torn_suffix_fixture(data_dir.clone()).await;
+            let result = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir.clone(), 16 * 1024),
+            )
+            .await
+            .expect("suffix-scan recovery must not hang");
+            let error = match result {
+                Err(error) => error,
+                Ok((_writer, _reader, ledger)) => {
+                    let file_len_after = tokio::fs::metadata(&writer_path)
+                        .await
+                        .expect("suffix-scan metadata should load")
+                        .len();
+                    panic!(
+                        "ambiguous torn suffix was silently accepted/truncated: reader_file={} writer_file={} total_buffer_size={} last_reader={} writer_next={} bytes_before={} bytes_after={file_len_after}",
+                        ledger.get_current_reader_file_id(),
+                        ledger.get_current_writer_file_id(),
+                        ledger.get_total_buffer_size(),
+                        ledger.state().get_last_reader_record_id(),
+                        ledger.state().get_next_writer_record_id(),
+                        bytes_before.len(),
+                    );
+                }
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("suffix scan work budget exhausted"),
+                "{message}"
+            );
+            assert!(message.contains("refusing to truncate"), "{message}");
+            assert_eq!(
+                tokio::fs::read(&writer_path)
+                    .await
+                    .expect("suffix-scan fixture bytes should reread"),
+                bytes_before,
+                "budget exhaustion must leave the data file byte-for-byte unchanged"
+            );
+            assert_eq!(
+                tokio::fs::read(data_dir.join("buffer.db"))
+                    .await
+                    .expect("suffix-scan fixture ledger bytes should reread"),
+                ledger_before,
+                "budget exhaustion must leave the ledger unchanged"
+            );
+        }
+    })
+    .await;
+}

@@ -306,6 +306,10 @@ where
                 .context(ReaderSeekFailedSnafu)?;
             unread_buffer_size = recovered.unread_buffer_size;
         }
+        writer
+            .refresh_current_data_file_size()
+            .await
+            .context(WriterSeekFailedSnafu)?;
         if recovered.reader_starts_after_checkpoint {
             reader.mark_startup_after_durable_checkpoint();
         }

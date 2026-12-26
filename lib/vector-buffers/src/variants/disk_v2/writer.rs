@@ -31,7 +31,8 @@ use super::{
     io::Filesystem,
     ledger::Ledger,
     record::{
-        Record, RecordStatus, suffix_contains_complete_valid_record, validate_record_archive,
+        Record, RecordStatus, SuffixScanOutcome, suffix_contains_complete_valid_record,
+        validate_record_archive,
     },
 };
 
@@ -1325,15 +1326,33 @@ where
                             .open_mmap_readable(&data_file_path)
                             .await
                             .context(IoSnafu)?;
-                        if usize::try_from(scan.preserved_bytes).is_ok_and(|start| {
-                            suffix_contains_complete_valid_record(data_file_mmap.as_ref(), start)
-                        }) {
+                        let Ok(start) = usize::try_from(scan.preserved_bytes) else {
                             return Err(WriterError::FailedToValidate {
                                 reason: format!(
-                                    "incomplete record at offset {} is followed by a complete valid record; refusing to truncate the data file",
+                                    "suffix scan offset {} cannot be represented; refusing to truncate the data file",
                                     scan.preserved_bytes
                                 ),
                             });
+                        };
+                        match suffix_contains_complete_valid_record(data_file_mmap.as_ref(), start)
+                        {
+                            SuffixScanOutcome::NotFound => {}
+                            SuffixScanOutcome::Found => {
+                                return Err(WriterError::FailedToValidate {
+                                    reason: format!(
+                                        "incomplete record at offset {} is followed by a complete valid record; refusing to truncate the data file",
+                                        scan.preserved_bytes
+                                    ),
+                                });
+                            }
+                            SuffixScanOutcome::BudgetExhausted => {
+                                return Err(WriterError::FailedToValidate {
+                                    reason: format!(
+                                        "suffix scan work budget exhausted while checking incomplete record at offset {}; refusing to truncate the data file",
+                                        scan.preserved_bytes
+                                    ),
+                                });
+                            }
                         }
                     }
                     match Self::handle_reconciliation_read_error(
@@ -1537,6 +1556,33 @@ where
 
         self.ready_to_write = true;
 
+        Ok(())
+    }
+
+    /// Re-synchronizes the writer's in-memory data-file size counters with the physical file.
+    ///
+    /// Reader-side startup reconciliation can truncate the writer's current data file after writer
+    /// validation (for example, removing a complete corrupt frame beyond the durable writer
+    /// checkpoint). Both counters must reflect the shortened file so capacity checks and rollover
+    /// decisions do not use discarded bytes.
+    pub(super) async fn refresh_current_data_file_size(&mut self) -> Result<(), WriterError<T>> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+
+        let data_file_path = self.ledger.get_current_writer_data_file_path();
+        let actual_size = self
+            .ledger
+            .filesystem()
+            .open_file_readable(&data_file_path)
+            .await?
+            .metadata()
+            .await?
+            .len();
+        if let Some(writer) = self.writer.as_mut() {
+            writer.current_data_file_size = actual_size;
+        }
+        self.data_file_size = actual_size;
         Ok(())
     }
 
