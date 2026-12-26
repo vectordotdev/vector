@@ -3,7 +3,10 @@
 //! Descriptions come from the configuration schema, so they stay in sync with the reference docs.
 //! JSON output is left untouched because JSON has no comment syntax.
 
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
 use regex::Regex;
 use serde_json::Value;
@@ -60,28 +63,48 @@ struct ComponentDocs {
 /// Documentation for a generated configuration, keyed by top-level field and component name.
 #[derive(Debug, Default)]
 pub(super) struct ConfigDocs {
+    enabled: bool,
     globals: HashMap<String, String>,
     components: HashMap<(ComponentKind, String), ComponentDocs>,
 }
 
 impl ConfigDocs {
-    pub(super) fn new() -> Self {
+    /// Creates the documentation for a configuration rendered in `format`.
+    ///
+    /// JSON has no comments, so the configuration schema is only generated for YAML and TOML.
+    pub(super) fn new(format: Format) -> Self {
+        if format == Format::Json {
+            return Self::default();
+        }
         let globals = ROOT_SCHEMA
             .as_ref()
             .map(|root| {
                 let mut fields = HashMap::new();
-                collect_field_descriptions(root, root, &mut fields, 0);
+                collect_field_descriptions(root, root, None, &mut fields, 0);
                 fields
             })
             .unwrap_or_default();
         Self {
+            enabled: true,
             globals,
             components: HashMap::new(),
         }
     }
 
-    /// Registers the component called `name` of type `component_type`.
-    pub(super) fn add_component(&mut self, kind: ComponentKind, name: &str, component_type: &str) {
+    /// Registers the component called `name`, whose generated configuration is `example`.
+    ///
+    /// The example selects which alternatives of the schema apply, for example the `type` of the
+    /// component or the `mode` of a `socket` source.
+    pub(super) fn add_component(
+        &mut self,
+        kind: ComponentKind,
+        name: &str,
+        component_type: &str,
+        example: &Value,
+    ) {
+        if !self.enabled {
+            return;
+        }
         let mut docs = ComponentDocs::default();
         let mut description = None;
 
@@ -89,13 +112,9 @@ impl ConfigDocs {
             && let Some(outer) = find_property(root, root, kind.section(), 0)
                 .and_then(|section| section.get("additionalProperties"))
         {
-            collect_field_descriptions(root, outer, &mut docs.fields, 0);
-            if let Some(variant) = find_variant(root, outer, component_type, 0) {
-                let mut variant_fields = HashMap::new();
-                collect_field_descriptions(root, variant, &mut variant_fields, 0);
-                docs.fields.extend(variant_fields);
-                description = schema_description(root, variant);
-            }
+            collect_field_descriptions(root, outer, Some(example), &mut docs.fields, 0);
+            description = find_variant(root, outer, component_type, 0)
+                .and_then(|variant| schema_description(root, variant));
         }
         docs.fields.remove("type");
 
@@ -158,32 +177,29 @@ impl ConfigDocs {
     fn annotate_toml(&self, rendered: &str) -> String {
         let mut out = Vec::new();
         let mut table: Vec<String> = Vec::new();
-        let mut in_multiline_string = false;
+        let mut documented_arrays = HashSet::new();
+        let mut multiline_string = None;
 
         for line in rendered.lines() {
-            if in_multiline_string {
-                in_multiline_string = toggles_multiline_string(line) != in_multiline_string;
-                out.push(line.to_owned());
-                continue;
-            }
-
-            if let Some(header) = line.strip_prefix('[') {
-                let array = header.starts_with('[');
-                let header = header.trim_start_matches('[');
-                let header = header.trim_end().trim_end_matches(']');
-                if let Some(path) = parse_dotted_key(header) {
-                    table = path;
-                    if !array {
-                        self.push_comment(&mut out, "", &table);
+            if multiline_string.is_none() {
+                if let Some(header) = line.strip_prefix('[') {
+                    let array = header.starts_with('[');
+                    let header = header.trim_start_matches('[');
+                    let header = header.trim_end().trim_end_matches(']');
+                    if let Some(path) = parse_dotted_key(header) {
+                        table = path;
+                        if !array || documented_arrays.insert(table.clone()) {
+                            self.push_comment(&mut out, "", &table);
+                        }
                     }
+                } else if let Some(key) = toml_key(line) {
+                    let mut path = table.clone();
+                    path.extend(key);
+                    self.push_comment(&mut out, "", &path);
                 }
-            } else if let Some(key) = toml_key(line) {
-                let mut path = table.clone();
-                path.extend(key);
-                self.push_comment(&mut out, "", &path);
             }
 
-            in_multiline_string = toggles_multiline_string(line);
+            multiline_string = scan_toml_strings(line, multiline_string);
             out.push(line.to_owned());
         }
 
@@ -268,9 +284,13 @@ fn subschemas<'a>(schema: &'a Value, keyword: &str) -> impl Iterator<Item = &'a 
 
 /// Collects the descriptions of the properties of `schema`, following references and `allOf`
 /// composition, which is how flattened fields are represented.
+///
+/// Flattened enums are represented as `oneOf` or `anyOf` alternatives. When an `example` is
+/// given, the alternatives whose tag fields (such as `type` or `mode`) match it are included too.
 fn collect_field_descriptions(
     root: &Value,
     schema: &Value,
+    example: Option<&Value>,
     fields: &mut HashMap<String, String>,
     depth: usize,
 ) {
@@ -286,8 +306,55 @@ fn collect_field_descriptions(
         }
     }
     for subschema in subschemas(schema, "allOf") {
-        collect_field_descriptions(root, subschema, fields, depth + 1);
+        collect_field_descriptions(root, subschema, example, fields, depth + 1);
     }
+    if let Some(example) = example {
+        for subschema in subschemas(schema, "oneOf").chain(subschemas(schema, "anyOf")) {
+            if matches_tags(root, subschema, example) {
+                collect_field_descriptions(root, subschema, Some(example), fields, depth + 1);
+            }
+        }
+    }
+}
+
+/// Returns whether every constant-valued property of `schema` matches the value in `example`.
+fn matches_tags(root: &Value, schema: &Value, example: &Value) -> bool {
+    let mut tags = Vec::new();
+    collect_tags(root, schema, &mut tags, 0);
+    tags.iter()
+        .all(|(name, value)| example.get(*name) == Some(*value))
+}
+
+fn collect_tags<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    tags: &mut Vec<(&'a str, &'a Value)>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let schema = resolve(root, schema, depth);
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, property) in properties {
+            if let Some(value) = const_value(resolve(root, property, depth)) {
+                tags.push((name, value));
+            }
+        }
+    }
+    for subschema in subschemas(schema, "allOf") {
+        collect_tags(root, subschema, tags, depth + 1);
+    }
+}
+
+fn const_value(schema: &Value) -> Option<&Value> {
+    schema.get("const").or_else(|| {
+        schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .filter(|values| values.len() == 1)
+            .and_then(|values| values.first())
+    })
 }
 
 fn find_property<'a>(
@@ -321,13 +388,9 @@ fn find_variant<'a>(
         return None;
     }
     let schema = resolve(root, schema, depth);
-    let tag_matches = find_property(root, schema, "type", 0).is_some_and(|tag| {
-        tag.get("const").and_then(Value::as_str) == Some(component_type)
-            || tag
-                .get("enum")
-                .and_then(Value::as_array)
-                .is_some_and(|values| values.len() == 1 && values[0] == component_type)
-    });
+    let tag_matches = find_property(root, schema, "type", 0)
+        .and_then(const_value)
+        .is_some_and(|tag| tag == component_type);
     if tag_matches {
         return Some(schema);
     }
@@ -340,15 +403,16 @@ fn find_variant<'a>(
 /// Returns the summary of a schema, flattened into a single line.
 ///
 /// Doc comments are split into a `title` (their first paragraph) and a `description` (the rest), so
-/// the title is preferred, falling back to the first paragraph of the description.
+/// the title is preferred, falling back to the first paragraph of the description. The field's own
+/// documentation is preferred over the documentation of the type it references.
 fn schema_description(root: &Value, schema: &Value) -> Option<String> {
-    let resolved = resolve(root, schema, 0);
-    let text = ["title", "description"].iter().find_map(|keyword| {
-        schema
-            .get(keyword)
-            .or_else(|| resolved.get(keyword))
-            .and_then(Value::as_str)
-    })?;
+    let text = [schema, resolve(root, schema, 0)]
+        .into_iter()
+        .find_map(|candidate| {
+            ["title", "description"]
+                .into_iter()
+                .find_map(|keyword| candidate.get(keyword).and_then(Value::as_str))
+        })?;
     let paragraph = text.split("\n\n").next()?;
     let flattened = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
     let flattened = MARKDOWN_REFERENCE_LINK.replace_all(&flattened, "$1");
@@ -373,8 +437,46 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn toggles_multiline_string(line: &str) -> bool {
-    (line.matches("\"\"\"").count() + line.matches("'''").count()) % 2 == 1
+/// Scans a line of TOML and returns the quote character (`"` or `'`) of the multiline string still
+/// open at its end, if any.
+///
+/// `open` is the multiline string open at the start of the line. Escapes in basic strings are
+/// honored, and single-line strings are skipped so that their content is never mistaken for a
+/// delimiter.
+fn scan_toml_strings(line: &str, open: Option<char>) -> Option<char> {
+    let mut open = open;
+    let mut single_line: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (open, single_line, c) {
+            (Some('"'), _, '\\') | (None, Some('"'), '\\') => {
+                chars.next();
+            }
+            (Some(delimiter), _, c) if c == delimiter => {
+                let mut quotes = 1;
+                while chars.next_if_eq(&delimiter).is_some() {
+                    quotes += 1;
+                }
+                if quotes >= 3 {
+                    open = None;
+                }
+            }
+            (None, Some(quote), c) if c == quote => single_line = None,
+            (None, None, '"' | '\'') => {
+                let mut quotes = 1;
+                while chars.next_if_eq(&c).is_some() {
+                    quotes += 1;
+                }
+                match quotes {
+                    1 => single_line = Some(c),
+                    2 | 6 => {}
+                    _ => open = Some(c),
+                }
+            }
+            _ => {}
+        }
+    }
+    open
 }
 
 /// Returns the key of a TOML `key = value` line written at the start of the line.
@@ -439,7 +541,7 @@ fn yaml_key(content: &str) -> Option<(String, &str)> {
     let (key, value) = content
         .split_once(": ")
         .or_else(|| content.strip_suffix(':').map(|key| (key, "")))?;
-    if key.is_empty() || key.starts_with(['-', '#', '[', '{', '?', '&', '*', '!', '|', '>']) {
+    if key.is_empty() || key.starts_with(['#', '[', '{', '?', '&', '*', '!', '|', '>']) {
         return None;
     }
     Some((key.to_owned(), value.trim_start()))
@@ -541,6 +643,143 @@ mod tests {
                     type: demo
             "}
         );
+    }
+
+    #[test]
+    fn toml_ignores_delimiters_inside_strings() {
+        let rendered = indoc::indoc! {r#"
+            [sources."my.source"]
+            message = "a \"\"\" b ''' c"
+            decoding = """
+            '''
+            message = "not a key"
+            \"""
+            data_dir = "not a key\""""
+            type = "demo"
+        "#};
+
+        assert_eq!(
+            docs().annotate(rendered, Format::Toml, false),
+            indoc::indoc! {r#"
+                # Collect logs.
+                [sources."my.source"]
+                # The message.
+                message = "a \"\"\" b ''' c"
+                # The decoding.
+                decoding = """
+                '''
+                message = "not a key"
+                \"""
+                data_dir = "not a key\""""
+                type = "demo"
+            "#}
+        );
+    }
+
+    #[test]
+    fn toml_documents_the_first_array_table_only() {
+        let rendered = indoc::indoc! {r#"
+            [sources."my.source"]
+            type = "demo"
+
+            [[sources."my.source".decoding]]
+            codec = "bytes"
+
+            [[sources."my.source".decoding]]
+            codec = "json"
+        "#};
+
+        assert_eq!(
+            docs().annotate(rendered, Format::Toml, false),
+            indoc::indoc! {r#"
+                # Collect logs.
+                [sources."my.source"]
+                type = "demo"
+
+                # The decoding.
+                [[sources."my.source".decoding]]
+                codec = "bytes"
+
+                [[sources."my.source".decoding]]
+                codec = "json"
+            "#}
+        );
+    }
+
+    #[test]
+    fn yaml_handles_names_starting_with_a_hyphen() {
+        let mut docs = docs();
+        let source = docs
+            .components
+            .remove(&(ComponentKind::Source, "my.source".to_owned()))
+            .unwrap();
+        docs.components
+            .insert((ComponentKind::Source, "-edge".to_owned()), source);
+        let rendered = indoc::indoc! {r"
+            sources:
+              -edge:
+                message: hello
+        "};
+
+        assert_eq!(
+            docs.annotate(rendered, Format::Yaml, false),
+            indoc::indoc! {r"
+                sources:
+                  # Collect logs.
+                  -edge:
+                    # The message.
+                    message: hello
+            "}
+        );
+    }
+
+    #[test]
+    fn prefers_field_docs_and_follows_matching_alternatives() {
+        let root = serde_json::json!({
+            "definitions": {
+                "Template": {
+                    "title": "A templated string.",
+                    "type": "string"
+                },
+                "Mode": {
+                    "oneOf": [
+                        {
+                            "properties": {
+                                "mode": { "const": "tcp", "description": "Listen on TCP." },
+                                "address": { "title": "The TCP address." }
+                            }
+                        },
+                        {
+                            "properties": {
+                                "mode": { "const": "udp", "description": "Listen on UDP." },
+                                "address": { "title": "The UDP address." }
+                            }
+                        }
+                    ]
+                }
+            },
+            "allOf": [
+                {
+                    "properties": {
+                        "topic": {
+                            "$ref": "#/definitions/Template",
+                            "description": "The topic to write to."
+                        },
+                        "other": { "$ref": "#/definitions/Template" }
+                    }
+                },
+                { "$ref": "#/definitions/Mode" }
+            ]
+        });
+        let example = serde_json::json!({ "mode": "udp" });
+
+        let mut fields = HashMap::new();
+        collect_field_descriptions(&root, &root, Some(&example), &mut fields, 0);
+
+        assert_eq!(fields["topic"], "The topic to write to.");
+        assert_eq!(fields["other"], "A templated string.");
+        assert_eq!(fields["mode"], "Listen on UDP.");
+        assert_eq!(fields["address"], "The UDP address.");
     }
 
     #[test]

@@ -135,7 +135,7 @@ pub(crate) fn generate_example(opts: &Opts) -> Result<String, Vec<String>> {
         .collect();
 
     let mut config = Config::default();
-    let mut docs = ConfigDocs::new();
+    let mut docs = ConfigDocs::new(opts.format);
 
     let mut errs = Vec::new();
 
@@ -160,7 +160,6 @@ pub(crate) fn generate_example(opts: &Opts) -> Result<String, Vec<String>> {
                 (format!("source{i}"), source_expr.clone())
             };
             source_names.push(name.clone());
-            docs.add_component(ComponentKind::Source, &name, &source_type);
 
             let mut example = match SourceDescription::example(&source_type) {
                 Ok(example) => strip_nulls(example),
@@ -172,7 +171,8 @@ pub(crate) fn generate_example(opts: &Opts) -> Result<String, Vec<String>> {
             example
                 .as_object_mut()
                 .expect("examples are always tables")
-                .insert("type".to_string(), Value::String(source_type));
+                .insert("type".to_string(), Value::String(source_type.clone()));
+            docs.add_component(ComponentKind::Source, &name, &source_type, &example);
 
             sources.insert(name, example);
         }
@@ -203,7 +203,6 @@ pub(crate) fn generate_example(opts: &Opts) -> Result<String, Vec<String>> {
                 (format!("transform{i}"), transform_expr.clone())
             };
             transform_names.push(name.clone());
-            docs.add_component(ComponentKind::Transform, &name, &transform_type);
 
             let targets = if i == 0 {
                 source_names.clone()
@@ -228,7 +227,8 @@ pub(crate) fn generate_example(opts: &Opts) -> Result<String, Vec<String>> {
             example
                 .as_object_mut()
                 .expect("examples are always tables")
-                .insert("type".to_string(), Value::String(transform_type));
+                .insert("type".to_string(), Value::String(transform_type.clone()));
+            docs.add_component(ComponentKind::Transform, &name, &transform_type, &example);
 
             transforms.insert(
                 name,
@@ -263,7 +263,6 @@ pub(crate) fn generate_example(opts: &Opts) -> Result<String, Vec<String>> {
             } else {
                 (format!("sink{i}"), sink_expr.clone())
             };
-            docs.add_component(ComponentKind::Sink, &name, &sink_type);
 
             let mut example = match SinkDescription::example(&sink_type) {
                 Ok(example) => strip_nulls(example),
@@ -275,7 +274,8 @@ pub(crate) fn generate_example(opts: &Opts) -> Result<String, Vec<String>> {
             example
                 .as_object_mut()
                 .expect("examples are always tables")
-                .insert("type".to_string(), Value::String(sink_type));
+                .insert("type".to_string(), Value::String(sink_type.clone()));
+            docs.add_component(ComponentKind::Sink, &name, &sink_type, &example);
 
             sinks.insert(
                 name,
@@ -811,6 +811,7 @@ mod tests {
                 interval: 1.0
                 # The total number of lines to output.
                 count: 9223372036854775807
+                # Randomly generated HTTP server logs in JSON format.
                 format: json
                 # Framing configuration.
                 framing:
