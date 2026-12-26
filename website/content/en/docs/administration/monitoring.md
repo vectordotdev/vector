@@ -92,7 +92,7 @@ command-line flags or the `VECTOR_LOG` environment variable. The table below det
 VECTOR_LOG=info,vector::sinks::util::retries=debug vector --config /etc/vector/vector.yaml
 ```
 
-See the [EnvFilter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#usage-notes) for the full filter grammar.
+See the [`Targets` documentation](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/targets/struct.Targets.html#examples) for the supported filter directives. Only target/level directives are supported; span and field directives are not.
 
 #### Stack traces
 
