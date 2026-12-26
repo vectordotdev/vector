@@ -30,7 +30,10 @@ use super::{
     common::{DiskBufferConfig, create_crc32c_hasher},
     io::Filesystem,
     ledger::Ledger,
-    record::{Record, RecordStatus, validate_record_archive},
+    record::{
+        Record, RecordStatus, SuffixScanOutcome, suffix_contains_complete_valid_record,
+        validate_record_archive,
+    },
 };
 
 use crate::{
@@ -912,7 +915,6 @@ struct WriterCheckpointScan {
     checkpoint_next_record_id: u64,
     reconciled_next_record_id: u64,
     preserved_bytes: u64,
-    last_decodable_record_next_id: Option<u64>,
 }
 
 impl WriterCheckpointScan {
@@ -921,13 +923,7 @@ impl WriterCheckpointScan {
             checkpoint_next_record_id,
             reconciled_next_record_id: checkpoint_next_record_id,
             preserved_bytes: 0,
-            last_decodable_record_next_id: None,
         }
-    }
-
-    fn corrupt_record_is_post_checkpoint(&self) -> bool {
-        self.reconciled_next_record_id == 1
-            || self.last_decodable_record_next_id == Some(self.reconciled_next_record_id)
     }
 
     fn preserve_corrupt_record(&mut self, record_bytes: u64) {
@@ -935,14 +931,12 @@ impl WriterCheckpointScan {
     }
 
     fn preserve_undecodable_record(&mut self, record_bytes: u64) {
-        self.last_decodable_record_next_id = None;
         self.preserved_bytes += record_bytes;
     }
 
     fn preserve_decodable_record(&mut self, record_id: u64, record_events: u64, record_bytes: u64) {
         let record_next = record_id + record_events;
         self.reconciled_next_record_id = self.reconciled_next_record_id.max(record_next);
-        self.last_decodable_record_next_id = Some(record_next);
         self.preserved_bytes += record_bytes;
     }
 
@@ -1220,17 +1214,9 @@ where
         error: &ReaderError<T>,
     ) -> Result<WriterCheckpointScanAction, WriterError<T>> {
         if let Some(record_bytes) = error.consumed_record_bytes() {
-            if scan.corrupt_record_is_post_checkpoint() {
-                warn!(
-                    data_file_path = data_file_path.to_string_lossy().as_ref(),
-                    truncate_at = scan.preserved_bytes,
-                    record_bytes,
-                    %error,
-                    "Truncating complete corrupt record proven to be beyond the durable writer checkpoint."
-                );
-                return Ok(WriterCheckpointScanAction::Stop);
-            }
-
+            // Always preserve a complete corrupt frame while scanning. Continuing past it lets
+            // reconciliation discover any intact later frames; the reader checkpoint pass will
+            // truncate a trailing post-checkpoint corrupt frame that has no valid suffix.
             warn!(
                 data_file_path = data_file_path.to_string_lossy().as_ref(),
                 record_start_offset = scan.preserved_bytes,
@@ -1333,6 +1319,42 @@ where
                 }
                 Ok(None) => break,
                 Err(error) => {
+                    if error.is_bad_read() && error.consumed_record_bytes().is_none() {
+                        let data_file_mmap = self
+                            .ledger
+                            .filesystem()
+                            .open_mmap_readable(&data_file_path)
+                            .await
+                            .context(IoSnafu)?;
+                        let Ok(start) = usize::try_from(scan.preserved_bytes) else {
+                            return Err(WriterError::FailedToValidate {
+                                reason: format!(
+                                    "suffix scan offset {} cannot be represented; refusing to truncate the data file",
+                                    scan.preserved_bytes
+                                ),
+                            });
+                        };
+                        match suffix_contains_complete_valid_record(data_file_mmap.as_ref(), start)
+                        {
+                            SuffixScanOutcome::NotFound => {}
+                            SuffixScanOutcome::Found => {
+                                return Err(WriterError::FailedToValidate {
+                                    reason: format!(
+                                        "incomplete record at offset {} is followed by a complete valid record; refusing to truncate the data file",
+                                        scan.preserved_bytes
+                                    ),
+                                });
+                            }
+                            SuffixScanOutcome::BudgetExhausted => {
+                                return Err(WriterError::FailedToValidate {
+                                    reason: format!(
+                                        "suffix scan work budget exhausted while checking incomplete record at offset {}; refusing to truncate the data file",
+                                        scan.preserved_bytes
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     match Self::handle_reconciliation_read_error(
                         &mut scan,
                         &data_file_path,
@@ -1534,6 +1556,33 @@ where
 
         self.ready_to_write = true;
 
+        Ok(())
+    }
+
+    /// Re-synchronizes the writer's in-memory data-file size counters with the physical file.
+    ///
+    /// Reader-side startup reconciliation can truncate the writer's current data file after writer
+    /// validation (for example, removing a complete corrupt frame beyond the durable writer
+    /// checkpoint). Both counters must reflect the shortened file so capacity checks and rollover
+    /// decisions do not use discarded bytes.
+    pub(super) async fn refresh_current_data_file_size(&mut self) -> Result<(), WriterError<T>> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+
+        let data_file_path = self.ledger.get_current_writer_data_file_path();
+        let actual_size = self
+            .ledger
+            .filesystem()
+            .open_file_readable(&data_file_path)
+            .await?
+            .metadata()
+            .await?
+            .len();
+        if let Some(writer) = self.writer.as_mut() {
+            writer.current_data_file_size = actual_size;
+        }
+        self.data_file_size = actual_size;
         Ok(())
     }
 

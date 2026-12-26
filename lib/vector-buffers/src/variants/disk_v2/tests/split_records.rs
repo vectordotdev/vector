@@ -1,6 +1,6 @@
 //! Splitting records whose encoded form exceeds the maximum record size.
 
-use std::{error, fmt, mem, time::Duration};
+use std::{error, fmt, mem, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::{Buf, BufMut};
 use futures::future::join_all;
@@ -20,17 +20,37 @@ use super::{
 };
 use crate::{
     Bufferable, EventCount, WhenFull,
+    buffer_usage_data::BufferUsageHandle,
     encoding::{EncodeFailure, FixedEncodable},
-    test::{install_tracing_helpers, with_temp_dir},
+    test::{acknowledge, install_tracing_helpers, with_temp_dir},
     topology::channel::{BufferSender, SenderAdapter},
     variants::disk_v2::{
-        BufferReader, Filesystem, TryWriteOutcome, WriterError, common::MAX_FILE_ID,
+        Buffer, BufferError, BufferReader, BufferWriter, DiskBufferConfigBuilder, Filesystem,
+        Ledger, ProductionFilesystem, TryWriteOutcome, WriterError, common::MAX_FILE_ID,
         writer::split_oversized_record,
     },
 };
 
 /// Bytes of payload carried by a regular item in these tests.
 const ITEM_LEN: u32 = 100;
+
+async fn try_create_split_buffer(
+    data_dir: PathBuf,
+    max_record_size: usize,
+) -> Result<
+    (
+        BufferWriter<Batch, ProductionFilesystem>,
+        BufferReader<Batch, ProductionFilesystem>,
+        Arc<Ledger<ProductionFilesystem>>,
+    ),
+    BufferError<Batch>,
+> {
+    let config = DiskBufferConfigBuilder::from_path(data_dir)
+        .max_record_size(max_record_size)
+        .build()
+        .expect("creating split buffer config should not fail");
+    Buffer::<Batch>::from_config_inner(config, BufferUsageHandle::noop()).await
+}
 
 /// A batch of numbered items, each carrying `len` bytes of payload and its own finalizers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -512,4 +532,210 @@ async fn blocking_reader_closure_counts_current_and_pending() {
 #[tokio::test]
 async fn nonblocking_reader_closure_counts_current_and_pending() {
     assert_reader_closure_counts_current_and_pending(false).await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn reader_ahead_recovery_accepts_split_record_boundaries() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let max_record_size = get_corrected_max_record_size(&Batch::of(&[ITEM_LEN, ITEM_LEN]));
+            let (mut writer, mut reader, ledger, _usage) =
+                create_buffer_v2_with_max_record_size_and_usage::<_, Batch>(
+                    data_dir.clone(),
+                    max_record_size,
+                )
+                .await;
+
+            let bytes_written = writer
+                .write_record(Batch::of(&[ITEM_LEN; 6]))
+                .await
+                .expect("split record write should succeed");
+            assert!(bytes_written > 0);
+            writer.flush().await.expect("writer flush should succeed");
+            assert_eq!(
+                ledger.state().get_next_writer_record_id(),
+                7,
+                "six items split into three two-event physical records with IDs 1..=6"
+            );
+
+            let first = timeout(Duration::from_secs(5), read_next_some(&mut reader))
+                .await
+                .expect("first split piece should be readable");
+            assert_eq!(first.ids(), vec![0, 1]);
+            acknowledge(first).await;
+            tokio::task::yield_now().await;
+
+            let second = timeout(Duration::from_secs(5), read_next_some(&mut reader))
+                .await
+                .expect("second split piece should be readable");
+            assert_eq!(second.ids(), vec![2, 3]);
+            assert_eq!(
+                ledger.state().get_last_reader_record_id(),
+                2,
+                "acknowledging split piece 0-1 must advance the durable checkpoint to ID 2"
+            );
+            let remaining_bytes = ledger.get_total_buffer_size();
+            assert!(remaining_bytes > 0);
+            drop(second);
+
+            assert_eq!(ledger.get_current_writer_file_id(), 0);
+            assert_eq!(ledger.get_next_writer_file_id(), 1);
+            ledger.increment_acked_reader_file_id();
+            assert_eq!(ledger.get_current_reader_file_id(), 1);
+            assert_eq!(
+                ledger.get_current_reader_file_id(),
+                ledger.get_next_writer_file_id()
+            );
+            ledger.flush().expect("ledger flush should succeed");
+            drop(reader);
+            drop(writer);
+            drop(ledger);
+
+            let (mut writer, mut reader, ledger) = timeout(
+                Duration::from_secs(5),
+                try_create_split_buffer(data_dir, max_record_size),
+            )
+            .await
+            .expect("split reader-ahead recovery must not hang")
+            .expect("split reader-ahead recovery should succeed");
+            assert_eq!(
+                ledger.get_current_reader_file_id(),
+                0,
+                "the reader file checkpoint should rewind to the writer file"
+            );
+            assert_eq!(ledger.get_current_writer_file_id(), 0);
+            assert_eq!(
+                ledger.state().get_last_reader_record_id(),
+                2,
+                "the durable split-piece checkpoint should be preserved"
+            );
+            assert_eq!(ledger.state().get_next_writer_record_id(), 7);
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                remaining_bytes,
+                "unread split pieces accounting should survive recovery"
+            );
+
+            let third = timeout(Duration::from_secs(5), read_next_some(&mut reader))
+                .await
+                .expect("first recovered split piece should be readable");
+            assert_eq!(
+                third.ids(),
+                vec![2, 3],
+                "the acknowledged split piece 0-1 must not be redelivered"
+            );
+            acknowledge(third).await;
+            tokio::task::yield_now().await;
+
+            let fourth = timeout(Duration::from_secs(5), read_next_some(&mut reader))
+                .await
+                .expect("second recovered split piece should be readable");
+            assert_eq!(fourth.ids(), vec![4, 5]);
+            assert_eq!(
+                ledger.state().get_last_reader_record_id(),
+                4,
+                "acknowledging split piece 2-3 must advance the durable checkpoint to ID 4"
+            );
+            acknowledge(fourth).await;
+            writer.close();
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("split recovery EOF must not hang")
+                .expect("split recovery EOF should not fail");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("split recovery finalization must not hang")
+                .expect("split recovery finalization should succeed");
+            assert_eq!(ledger.state().get_last_reader_record_id(), 6);
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn split_record_checkpoint_inside_physical_piece_fails_in_production_startup() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let max_record_size = get_corrected_max_record_size(&Batch::of(&[ITEM_LEN, ITEM_LEN]));
+            let (mut writer, reader, ledger, _usage) =
+                create_buffer_v2_with_max_record_size_and_usage::<_, Batch>(
+                    data_dir.clone(),
+                    max_record_size,
+                )
+                .await;
+            writer
+                .write_record(Batch::of(&[ITEM_LEN; 6]))
+                .await
+                .expect("split record write should succeed");
+            writer.flush().await.expect("writer flush should succeed");
+            assert_eq!(ledger.state().get_next_writer_record_id(), 7);
+
+            let writer_path = ledger.get_current_writer_data_file_path();
+            let writer_len_before = tokio::fs::metadata(&writer_path)
+                .await
+                .expect("split writer metadata should load")
+                .len();
+
+            // Test-only invalid state: checkpoint 3 falls inside split physical piece 3..=4.
+            ledger.state().increment_last_reader_record_id(3);
+            ledger.flush().expect("ledger flush should succeed");
+            drop(reader);
+            drop(writer);
+            drop(ledger);
+
+            let result = timeout(
+                Duration::from_secs(5),
+                try_create_split_buffer(data_dir.clone(), max_record_size),
+            )
+            .await
+            .expect("split overlap recovery must not hang");
+            let Err(error) = result else {
+                panic!("checkpoint inside a split physical record must be rejected");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("cannot recover disk buffer checkpoint"),
+                "{message}"
+            );
+            assert!(
+                message.contains("reader record checkpoint falls inside record 3..=4"),
+                "{message}"
+            );
+            assert!(message.contains("reader record checkpoint 3"), "{message}");
+            assert_eq!(
+                tokio::fs::metadata(&writer_path)
+                    .await
+                    .expect("split writer metadata should load")
+                    .len(),
+                writer_len_before,
+                "rejecting an overlapping split checkpoint must not truncate the writer file"
+            );
+
+            let config = DiskBufferConfigBuilder::from_path(data_dir)
+                .max_record_size(max_record_size)
+                .build()
+                .expect("creating split buffer config should not fail");
+            let ledger = Arc::new(
+                Ledger::load_or_create(config, BufferUsageHandle::noop())
+                    .await
+                    .expect("ledger should reload after rejected split recovery"),
+            );
+            assert_eq!(ledger.get_current_reader_file_id(), 0);
+            assert_eq!(ledger.get_current_writer_file_id(), 0);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 3);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 7);
+        }
+    })
+    .await;
 }

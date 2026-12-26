@@ -3,7 +3,7 @@ use std::{mem, ptr::addr_of};
 use bytecheck::{CheckBytes, ErrorBox, StructCheckError};
 use crc32fast::Hasher;
 use rkyv::{
-    Archive, Archived, Serialize,
+    AlignedVec, Archive, Archived, Serialize,
     boxed::ArchivedBox,
     with::{CopyOptimize, RefAsBox},
 };
@@ -152,6 +152,104 @@ fn generate_checksum(checksummer: &Hasher, id: u64, metadata: u32, payload: &[u8
     checksummer.update(&metadata.to_be_bytes()[..]);
     checksummer.update(payload);
     checksummer.finalize()
+}
+
+/// Result of checking a recovery suffix for a complete valid record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SuffixScanOutcome {
+    /// A complete, checksum-valid frame was found at or after the scan start.
+    Found,
+    /// The entire suffix was scanned without finding a complete valid frame.
+    NotFound,
+    /// The bounded scan work budget was exhausted before the suffix could be classified.
+    BudgetExhausted,
+}
+
+/// Minimum total candidate payload bytes copied while scanning a recovery suffix.
+///
+/// The budget scales with the suffix buffer length (allowing at least one candidate as large as
+/// the file) while bounding repeated overlapping copies. Exhausting the budget must make recovery
+/// fail closed instead of treating the suffix as safe to discard.
+const MIN_SUFFIX_SCAN_COPY_BUDGET: usize = 1024 * 1024;
+
+/// Maximum number of candidate frames validated during one suffix scan.
+const MAX_SUFFIX_SCAN_CANDIDATES: usize = 64 * 1024;
+
+/// Maximum number of delimiter positions examined during one suffix scan.
+///
+/// This is the default maximum data-file size, so a complete default-sized file can still be
+/// scanned; larger buffers fail closed if no valid suffix is established within the budget.
+const MAX_SUFFIX_SCAN_OFFSETS: usize = 128 * 1024 * 1024;
+
+fn suffix_scan_copy_budget(buf_len: usize) -> usize {
+    buf_len.saturating_mul(2).max(MIN_SUFFIX_SCAN_COPY_BUDGET)
+}
+
+/// Checks whether any complete, checksum-valid frame starts at or after `start`.
+///
+/// Recovery uses this only to refuse an irreversible truncation when an incomplete frame might be
+/// hiding a later intact record. It is deliberately conservative and bounded: candidate payload
+/// copies and validations are capped so adversarial length words cannot cause quadratic work.
+pub(super) fn suffix_contains_complete_valid_record(buf: &[u8], start: usize) -> SuffixScanOutcome {
+    if start >= buf.len() {
+        return SuffixScanOutcome::NotFound;
+    }
+
+    let copy_budget = suffix_scan_copy_budget(buf.len());
+    let mut copied_bytes = 0usize;
+    let mut candidate_checks = 0usize;
+    let mut offsets_examined = 0usize;
+    let mut aligned = AlignedVec::new();
+    let mut offset = start;
+    while offset + 8 <= buf.len() {
+        if offsets_examined >= MAX_SUFFIX_SCAN_OFFSETS {
+            return SuffixScanOutcome::BudgetExhausted;
+        }
+        offsets_examined += 1;
+        let length = u64::from_be_bytes(
+            buf[offset..offset + 8]
+                .try_into()
+                .expect("slice is exactly eight bytes"),
+        );
+        let Ok(record_len) = usize::try_from(length) else {
+            offset += 1;
+            continue;
+        };
+        let Some(payload_start) = offset.checked_add(8) else {
+            break;
+        };
+        let Some(payload_end) = payload_start.checked_add(record_len) else {
+            offset += 1;
+            continue;
+        };
+
+        if record_len > 0 && payload_end <= buf.len() {
+            if candidate_checks >= MAX_SUFFIX_SCAN_CANDIDATES {
+                return SuffixScanOutcome::BudgetExhausted;
+            }
+            let Some(next_copied) = copied_bytes.checked_add(record_len) else {
+                return SuffixScanOutcome::BudgetExhausted;
+            };
+            if next_copied > copy_budget {
+                return SuffixScanOutcome::BudgetExhausted;
+            }
+            copied_bytes = next_copied;
+            candidate_checks += 1;
+
+            aligned.clear();
+            aligned.extend_from_slice(&buf[payload_start..payload_end]);
+            if matches!(
+                validate_record_archive(aligned.as_slice(), &Hasher::new()),
+                RecordStatus::Valid { .. }
+            ) {
+                return SuffixScanOutcome::Found;
+            }
+        }
+
+        offset += 1;
+    }
+
+    SuffixScanOutcome::NotFound
 }
 
 /// Checks whether the given buffer contains a valid [`Record`] archive.

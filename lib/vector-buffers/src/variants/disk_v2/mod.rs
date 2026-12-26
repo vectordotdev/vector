@@ -273,27 +273,45 @@ where
         let ledger = Arc::new(ledger);
 
         let mut writer = BufferWriter::new(Arc::clone(&ledger));
+
+        let finalizer = ledger.spawn_finalizer();
+        let mut reader = BufferReader::new(Arc::clone(&ledger), finalizer);
+
+        // Capture this before writer validation: `validate_last_write` may create the current
+        // writer file when it was missing, and reconciliation must not mistake that empty file for
+        // original checkpointed data.
+        let writer_file_size_before_validation = reader
+            .writer_data_file_size()
+            .await
+            .context(ReaderSeekFailedSnafu)?;
+
         writer
             .validate_last_write()
             .await
             .context(WriterSeekFailedSnafu)?;
 
-        let finalizer = ledger.spawn_finalizer();
-
-        let mut reader = BufferReader::new(Arc::clone(&ledger), finalizer);
-        let mut unread_buffer_size = reader
-            .reconcile_checkpoint_window()
+        let mut recovered = reader
+            .reconcile_checkpoint_window(writer_file_size_before_validation)
             .await
             .context(ReaderSeekFailedSnafu)?;
+        let mut unread_buffer_size = recovered.unread_buffer_size;
         if writer
             .align_with_reader_ahead_checkpoint(unread_buffer_size)
             .await
             .context(WriterSeekFailedSnafu)?
         {
-            unread_buffer_size = reader
-                .reconcile_checkpoint_window()
+            recovered = reader
+                .reconcile_checkpoint_window(writer_file_size_before_validation)
                 .await
                 .context(ReaderSeekFailedSnafu)?;
+            unread_buffer_size = recovered.unread_buffer_size;
+        }
+        writer
+            .refresh_current_data_file_size()
+            .await
+            .context(WriterSeekFailedSnafu)?;
+        if recovered.reader_starts_after_checkpoint {
+            reader.mark_startup_after_durable_checkpoint();
         }
         reader
             .seek_to_next_record()
