@@ -84,7 +84,15 @@ command-line flags or the `VECTOR_LOG` environment variable. The table below det
 | `-q` flag | Raises the log level to `warn` |
 | `-qq` flag | Raises the log level to `error` |
 | `-qqq` flag | Disables logging |
-| `VECTOR_LOG=<level>` environment variable | Set the log level. Must be one of `trace`, `debug`, `info`, `warn`, `error`, `off`. |
+| `VECTOR_LOG=<filter>` environment variable | Set the log level, or a tracing filter (see below). A bare level must be one of `trace`, `debug`, `info`, `warn`, `error`, `off`. |
+
+`VECTOR_LOG` also accepts comma-separated tracing filter directives in `target=level` form, so you can raise verbosity for one part of Vector without enabling debug logging everywhere. A bare level sets the default, and more specific targets override it. For example, to keep the default at `info` while logging sink retries at `debug`:
+
+```shell
+VECTOR_LOG=info,vector::sinks::util::retries=debug vector --config /etc/vector/vector.yaml
+```
+
+See the [EnvFilter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#usage-notes) for the full filter grammar.
 
 #### Stack traces
 
