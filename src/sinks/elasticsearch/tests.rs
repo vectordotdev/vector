@@ -12,7 +12,9 @@ use crate::{
         elasticsearch::{
             BulkAction, BulkConfig, DataStreamConfig, Distribution, ElasticsearchApiVersion,
             ElasticsearchAuthConfig, ElasticsearchCommon, ElasticsearchConfig, ElasticsearchMode,
-            VersionType, sink::process_log,
+            VersionType,
+            encoder::DocumentMetadata,
+            sink::{IdKey, process_log},
         },
         util::{HttpEndpoint, auth::Auth, encoding::Encoder},
     },
@@ -127,12 +129,13 @@ async fn encoding_with_external_versioning_with_version_set_includes_version() {
     log.insert(event_path!("my_field"), "1337");
     log.insert(event_path!("my_id"), "42");
 
+    let id_key = config.id_key.as_ref().map(IdKey::new);
     let mut encoded = vec![];
     let (encoded_size, _json_size) = es
         .request_builder
         .encoder
         .encode_input(
-            vec![process_log(log, &es.mode, config.id_key.as_ref(), &config.encoding).unwrap()],
+            vec![process_log(log, &es.mode, id_key.as_ref(), &config.encoding).unwrap()],
             &mut encoded,
         )
         .unwrap();
@@ -177,12 +180,13 @@ async fn encoding_with_external_gte_versioning_with_version_set_includes_version
     log.insert(event_path!("my_field"), "1337");
     log.insert(event_path!("my_id"), "42");
 
+    let id_key = config.id_key.as_ref().map(IdKey::new);
     let mut encoded = vec![];
     let (encoded_size, _json_size) = es
         .request_builder
         .encoder
         .encode_input(
-            vec![process_log(log, &es.mode, config.id_key.as_ref(), &config.encoding).unwrap()],
+            vec![process_log(log, &es.mode, id_key.as_ref(), &config.encoding).unwrap()],
             &mut encoded,
         )
         .unwrap();
@@ -192,6 +196,78 @@ async fn encoding_with_external_gte_versioning_with_version_set_includes_version
 "#;
     assert_expected_is_encoded(expected, &encoded);
     assert_eq!(encoded.len(), encoded_size);
+}
+
+#[tokio::test]
+async fn id_key_accepts_strings_and_integers() {
+    let config = ElasticsearchConfig {
+        bulk: BulkConfig {
+            index: parse_template("vector"),
+            ..Default::default()
+        },
+        id_key: Some("my_id".into()),
+        endpoints: vec![HttpEndpoint::parse("https://example.com").unwrap()],
+        api_version: ElasticsearchApiVersion::V8,
+        ..Default::default()
+    };
+    let es = ElasticsearchCommon::parse_single(&config)
+        .await
+        .expect("config creation failed");
+
+    // Returns the document ID, and whether the value was reported as unusable.
+    let document_id = |id: Value| {
+        let id_key = config.id_key.as_ref().map(IdKey::new);
+        let mut log = LogEvent::from("hello there");
+        log.insert(event_path!("my_id"), id);
+        let event = process_log(log, &es.mode, id_key.as_ref(), &config.encoding).unwrap();
+        let id = match event.document_metadata {
+            DocumentMetadata::Id(id) => Some(id),
+            DocumentMetadata::WithoutId => None,
+            DocumentMetadata::IdAndVersion(..) => panic!("unexpected version"),
+        };
+        (id, id_key.unwrap().invalid_type_logged())
+    };
+
+    assert_eq!(document_id("42".into()), (Some("42".into()), false));
+    assert_eq!(document_id(42.into()), (Some("42".into()), false));
+    assert_eq!(
+        document_id(i64::MIN.into()),
+        (Some("-9223372036854775808".into()), false)
+    );
+    assert_eq!(document_id(Value::Null), (None, false));
+    assert_eq!(document_id(true.into()), (None, true));
+}
+
+#[tokio::test]
+async fn id_key_is_checked_after_datastream_timestamp_remap() {
+    use chrono::Utc;
+
+    use crate::config::log_schema;
+
+    let config = ElasticsearchConfig {
+        id_key: Some("timestamp".into()),
+        endpoints: vec![HttpEndpoint::parse("https://example.com").unwrap()],
+        mode: ElasticsearchMode::DataStream,
+        api_version: ElasticsearchApiVersion::V8,
+        ..Default::default()
+    };
+    let es = ElasticsearchCommon::parse_single(&config).await.unwrap();
+    let id_key = config.id_key.as_ref().map(IdKey::new);
+
+    let mut log = LogEvent::from("hello there");
+    log.insert(
+        (PathPrefix::Event, log_schema().timestamp_key().unwrap()),
+        Utc::now(),
+    );
+    let event = process_log(log, &es.mode, id_key.as_ref(), &config.encoding).unwrap();
+
+    // `timestamp` is now `@timestamp`, so the event has no ID and there is nothing to report.
+    assert!(event.log.contains(event_path!("@timestamp")));
+    assert!(matches!(
+        event.document_metadata,
+        DocumentMetadata::WithoutId
+    ));
+    assert!(!id_key.unwrap().invalid_type_logged());
 }
 
 fn data_stream_body(
