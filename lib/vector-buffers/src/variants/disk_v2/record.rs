@@ -3,7 +3,7 @@ use std::{mem, ptr::addr_of};
 use bytecheck::{CheckBytes, ErrorBox, StructCheckError};
 use crc32fast::Hasher;
 use rkyv::{
-    Archive, Archived, Serialize,
+    AlignedVec, Archive, Archived, Serialize,
     boxed::ArchivedBox,
     with::{CopyOptimize, RefAsBox},
 };
@@ -152,6 +152,52 @@ fn generate_checksum(checksummer: &Hasher, id: u64, metadata: u32, payload: &[u8
     checksummer.update(&metadata.to_be_bytes()[..]);
     checksummer.update(payload);
     checksummer.finalize()
+}
+
+/// Checks whether any complete, checksum-valid frame starts at or after `start`.
+///
+/// Recovery uses this only to refuse an irreversible truncation when an incomplete frame might be
+/// hiding a later intact record. It is deliberately conservative.
+pub(super) fn suffix_contains_complete_valid_record(buf: &[u8], start: usize) -> bool {
+    if start >= buf.len() {
+        return false;
+    }
+
+    let mut aligned = AlignedVec::new();
+    let mut offset = start;
+    while offset + 8 <= buf.len() {
+        let length = u64::from_be_bytes(
+            buf[offset..offset + 8]
+                .try_into()
+                .expect("slice is exactly eight bytes"),
+        );
+        let Ok(record_len) = usize::try_from(length) else {
+            offset += 1;
+            continue;
+        };
+        let Some(payload_start) = offset.checked_add(8) else {
+            break;
+        };
+        let Some(payload_end) = payload_start.checked_add(record_len) else {
+            offset += 1;
+            continue;
+        };
+
+        if record_len > 0 && payload_end <= buf.len() {
+            aligned.clear();
+            aligned.extend_from_slice(&buf[payload_start..payload_end]);
+            if matches!(
+                validate_record_archive(aligned.as_slice(), &Hasher::new()),
+                RecordStatus::Valid { .. }
+            ) {
+                return true;
+            }
+        }
+
+        offset += 1;
+    }
+
+    false
 }
 
 /// Checks whether the given buffer contains a valid [`Record`] archive.

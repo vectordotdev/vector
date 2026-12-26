@@ -50,7 +50,10 @@ use super::{
     common::{MAX_FILE_ID, data_file_id_in_range, parse_data_file_id},
     io::AsyncFile,
     reader::{BufferReader, ReadToken, ReaderError, RecordReader, decode_record_payload},
-    record::{RecordStatus, try_as_record_archive, validate_record_archive},
+    record::{
+        RecordStatus, suffix_contains_complete_valid_record, try_as_record_archive,
+        validate_record_archive,
+    },
 };
 use crate::Bufferable;
 
@@ -178,11 +181,12 @@ impl CheckpointBoundaryScanResult {
             && skip_through_record_id
                 .checked_add(1)
                 .is_some_and(|next_expected_id| next_record_id == Some(next_expected_id));
-        let checkpoint_is_before_next_valid_record =
-            next_record_id.is_none_or(|record_id| skip_through_record_id < record_id);
+        let checkpoint_is_at_or_after_next_valid_record =
+            next_record_id.is_some_and(|record_id| record_id <= skip_through_record_id);
 
-        if (checkpoint_is_after_last_valid_record || next_valid_record_starts_after_checkpoint)
-            && checkpoint_is_before_next_valid_record
+        if checkpoint_is_after_last_valid_record
+            || next_valid_record_starts_after_checkpoint
+            || checkpoint_is_at_or_after_next_valid_record
         {
             self.acknowledged_prefix_bytes = self.logical_file_size;
         }
@@ -333,6 +337,7 @@ where
             .await?;
         let mut unread_buffer_size = 0;
         let mut reader_starts_after_checkpoint = false;
+        let mut reader_file_acknowledged_prefix_bytes = None;
         let mut writer_file_acknowledged_prefix_bytes = None;
         let effective_reader_position = checkpoint_data_file_ids
             .iter()
@@ -379,7 +384,10 @@ where
             } else if data_file_id == effective_reader_file_id {
                 let scan = CheckpointBoundaryScan::reader(boundary_file, reader_last_record_id);
                 let scan = self.reconcile_checkpoint_boundary_data_file(scan).await?;
-                scan.recovered_bytes()
+                let (unread_bytes, acknowledged_prefix_bytes) =
+                    scan.recovered_bytes_with_acknowledged_prefix();
+                reader_file_acknowledged_prefix_bytes = Some(acknowledged_prefix_bytes);
+                unread_bytes
             } else if data_file_id == writer_file_id {
                 let scan = CheckpointBoundaryScan::writer(boundary_file, writer_next_record_id);
                 let scan = self.reconcile_checkpoint_boundary_data_file(scan).await?;
@@ -421,6 +429,11 @@ where
         // then persist the rewound reader file checkpoint before the normal seek resumes at that
         // record. This preserves every unread record instead of waiting for a file the initialized
         // writer will not create until rollover.
+        let acknowledged_prefix_bytes = if effective_reader_file_id == writer_file_id {
+            writer_file_acknowledged_prefix_bytes
+        } else {
+            reader_file_acknowledged_prefix_bytes
+        };
         if is_reader_ahead_recovery && unread_buffer_size > 0 {
             reader_starts_after_checkpoint = self
                 .validate_reader_ahead_checkpoint(
@@ -442,14 +455,14 @@ where
                 reader_starts_after_checkpoint,
                 "Rewound reader file checkpoint to the file containing the durable record checkpoint."
             );
-        } else if reader_file_id == writer_file_id
+        } else if reader_file_id == effective_reader_file_id
             && unread_buffer_size > 0
-            && writer_file_acknowledged_prefix_bytes == Some(0)
+            && acknowledged_prefix_bytes == Some(0)
         {
-            // The reader file checkpoint already points to the writer file, but the durable record
-            // checkpoint belongs to an earlier, non-retained file. An empty acknowledged prefix
-            // means every frame in this file is unread, so startup seek must not consume leading
-            // corrupt frames before normal dropped-read accounting is active.
+            // The reader file checkpoint already points to the first retained file, but the
+            // durable record checkpoint belongs to an earlier, non-retained file. An empty
+            // acknowledged prefix means every frame in this file is unread, so startup seek must
+            // not consume leading corrupt frames before normal dropped-read accounting is active.
             reader_starts_after_checkpoint = true;
             debug!(
                 reader_file_id,
@@ -1036,6 +1049,22 @@ where
                     if let Some(record_bytes) = e.consumed_record_bytes() {
                         if scan.corrupt_record_is_provably_post_checkpoint() {
                             let record_start_offset = scan.current_offset();
+                            if self
+                                .record_suffix_contains_complete_valid_record(
+                                    scan.file.path,
+                                    record_start_offset,
+                                )
+                                .await?
+                            {
+                                return Err(self.unrecoverable_checkpoint_error(
+                                    scan.file.id,
+                                    scan.file.path,
+                                    self.ledger().state().get_last_reader_record_id(),
+                                    format!(
+                                        "corrupt record at offset {record_start_offset} is followed by a complete valid record; refusing to truncate the file"
+                                    ),
+                                ));
+                            }
                             warn!(
                                 data_file_id = scan.file.id,
                                 truncate_at = record_start_offset,
@@ -1061,6 +1090,22 @@ where
 
                     if e.is_bad_read() {
                         let record_start_offset = scan.current_offset();
+                        if self
+                            .record_suffix_contains_complete_valid_record(
+                                scan.file.path,
+                                record_start_offset,
+                            )
+                            .await?
+                        {
+                            return Err(self.unrecoverable_checkpoint_error(
+                                scan.file.id,
+                                scan.file.path,
+                                self.ledger().state().get_last_reader_record_id(),
+                                format!(
+                                    "incomplete record at offset {record_start_offset} is followed by a complete valid record; refusing to truncate the file"
+                                ),
+                            ));
+                        }
                         warn!(
                             data_file_id = scan.file.id,
                             truncate_at = record_start_offset,
@@ -1169,6 +1214,28 @@ where
             "Record crosses writer checkpoint; truncating file."
         );
         Some(truncate_at)
+    }
+
+    /// Returns whether a complete, checksum-valid frame starts at or after the incomplete frame
+    /// offset, in which case truncation at that offset could discard intact unread data.
+    async fn record_suffix_contains_complete_valid_record(
+        &self,
+        data_file_path: &Path,
+        record_start_offset: u64,
+    ) -> Result<bool, ReaderError<T>> {
+        let data_file_mmap = self
+            .ledger()
+            .filesystem()
+            .open_mmap_readable(data_file_path)
+            .await
+            .map_err(|source| ReaderError::Io { source })?;
+        let Ok(start) = usize::try_from(record_start_offset) else {
+            return Ok(false);
+        };
+        Ok(suffix_contains_complete_valid_record(
+            data_file_mmap.as_ref(),
+            start,
+        ))
     }
 
     /// Returns the current writer file size before writer validation can create it.

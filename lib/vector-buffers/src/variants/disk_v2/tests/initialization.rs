@@ -7,7 +7,11 @@ use std::{
 
 use bytes::{Buf, BufMut};
 use memmap2::MmapMut;
-use tokio::{fs::OpenOptions, time::timeout};
+use tokio::{
+    fs::OpenOptions,
+    io::{AsyncSeekExt, AsyncWriteExt},
+    time::timeout,
+};
 use tracing::Instrument;
 use vector_common::{
     byte_size_of::ByteSizeOf,
@@ -4359,6 +4363,626 @@ async fn wrapped_reader_ahead_partial_ack_recovery_skips_acknowledged_prefix() {
                 .expect("wrapped partial-ack finalization should succeed");
             assert_eq!(ledger.state().get_last_reader_record_id(), 10);
             assert_eq!(ledger.get_total_buffer_size(), 0);
+        }
+    })
+    .await;
+}
+
+async fn write_sized_records_direct(
+    ledger: &Arc<Ledger<ProductionFilesystem>>,
+    data_file_id: u16,
+    records: &[(u64, u32)],
+) -> Vec<u64> {
+    let data_file_path = ledger.get_data_file_path(data_file_id);
+    let data_file = ledger
+        .filesystem()
+        .open_file_writable_atomic(&data_file_path)
+        .await
+        .expect("direct data file should be created");
+    let mut writer = RecordWriter::new(
+        data_file,
+        0,
+        ledger.config().write_buffer_size,
+        ledger.config().max_data_file_size,
+        ledger.config().max_record_size,
+    );
+    let mut record_bytes = Vec::with_capacity(records.len());
+    for &(record_id, payload_size) in records {
+        let (bytes_written, flush_result) = writer
+            .write_record(record_id, SizedRecord::new(payload_size))
+            .await
+            .expect("direct record should write");
+        assert_eq!(flush_result, None);
+        record_bytes.push(u64::try_from(bytes_written).expect("record size should fit into u64"));
+    }
+    writer
+        .flush()
+        .await
+        .expect("direct writer flush should succeed");
+    writer
+        .sync_all()
+        .await
+        .expect("direct writer sync should succeed");
+    record_bytes
+}
+
+async fn corrupt_record_length_delimiter(
+    data_file_path: &Path,
+    record_start: usize,
+    replacement: u64,
+) {
+    let mut data_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data_file_path)
+        .await
+        .expect("open should not fail");
+    data_file
+        .seek(std::io::SeekFrom::Start(
+            u64::try_from(record_start).expect("record offset should fit into u64"),
+        ))
+        .await
+        .expect("seek should not fail");
+    data_file
+        .write_all(&replacement.to_be_bytes())
+        .await
+        .expect("delimiter write should not fail");
+    data_file.sync_all().await.expect("sync should not fail");
+}
+
+async fn prepare_reader_ahead_corrupt_delimiter_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("b01 ledger should load"),
+    );
+    ledger.state().increment_writer_file_id();
+    ledger.increment_acked_reader_file_id();
+    ledger.increment_acked_reader_file_id();
+    assert_eq!(ledger.get_current_writer_file_id(), 1);
+    assert_eq!(ledger.get_current_reader_file_id(), 2);
+
+    let record_bytes =
+        write_sized_records_direct(&ledger, 1, &[(1, 8), (2, 9), (3, 10), (4, 11)]).await;
+    // SAFETY: This fixture constructs the durable writer checkpoint explicitly.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(5);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger.flush().expect("b01 ledger flush should succeed");
+
+    let writer_path = ledger.get_data_file_path(1);
+    let reader_path = ledger.get_data_file_path(2);
+    assert!(
+        !tokio::fs::try_exists(&reader_path)
+            .await
+            .expect("checking b01 reader file should not fail")
+    );
+    let file_len = tokio::fs::metadata(&writer_path)
+        .await
+        .expect("b01 writer metadata should load")
+        .len();
+    assert_eq!(file_len, record_bytes.iter().sum::<u64>());
+    drop(ledger);
+
+    let corrupt_start = record_bytes[0] + record_bytes[1];
+    let corrupt_start_usize =
+        usize::try_from(corrupt_start).expect("corrupt offset should fit into usize");
+    let replacement = file_len - corrupt_start;
+    corrupt_record_length_delimiter(&writer_path, corrupt_start_usize, replacement).await;
+    let bytes_before = tokio::fs::read(&writer_path)
+        .await
+        .expect("b01 writer bytes should read");
+    let ledger_before = tokio::fs::read(data_dir_path(&writer_path))
+        .await
+        .expect("b01 ledger bytes should read");
+
+    (writer_path, reader_path, bytes_before, ledger_before)
+}
+
+fn data_dir_path(writer_path: &Path) -> PathBuf {
+    writer_path
+        .parent()
+        .expect("data file should have a parent")
+        .join("buffer.db")
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn reader_ahead_corrupt_delimiter_does_not_discard_intact_suffix() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (writer_path, reader_path, bytes_before, ledger_before) =
+                prepare_reader_ahead_corrupt_delimiter_fixture(data_dir.clone()).await;
+            let result = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir.clone(), 4096),
+            )
+            .await
+            .expect("b01 recovery must not hang");
+            let error = match result {
+                Err(error) => error,
+                Ok((_writer, _reader, ledger)) => {
+                    let file_len_after = tokio::fs::metadata(&writer_path)
+                        .await
+                        .expect("b01 writer metadata should load")
+                        .len();
+                    panic!(
+                        "corrupt delimiter before intact record 4 was accepted: reader_file={} writer_file={} total_buffer_size={} last_reader={} writer_next={} bytes_before={} bytes_after={file_len_after}",
+                        ledger.get_current_reader_file_id(),
+                        ledger.get_current_writer_file_id(),
+                        ledger.get_total_buffer_size(),
+                        ledger.state().get_last_reader_record_id(),
+                        ledger.state().get_next_writer_record_id(),
+                        bytes_before.len(),
+                    );
+                }
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("cannot recover disk buffer checkpoint"),
+                "{message}"
+            );
+            assert!(message.contains("refusing to truncate"), "{message}");
+            assert_eq!(
+                tokio::fs::read(&writer_path)
+                    .await
+                    .expect("b01 writer bytes should read"),
+                bytes_before,
+                "failed recovery must leave the file byte-for-byte unchanged"
+            );
+            assert_eq!(
+                tokio::fs::read(data_dir.join("buffer.db"))
+                    .await
+                    .expect("b01 ledger bytes should read"),
+                ledger_before,
+                "failed recovery must leave the ledger unchanged"
+            );
+            assert!(
+                !tokio::fs::try_exists(&reader_path)
+                    .await
+                    .expect("checking b01 reader file should not fail")
+            );
+        }
+    })
+    .await;
+}
+
+async fn prepare_older_reader_corrupt_frame_fixture(data_dir: PathBuf) -> [u64; 3] {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("b02 ledger should load"),
+    );
+    ledger.state().increment_writer_file_id();
+    ledger.state().increment_writer_file_id();
+    ledger.increment_acked_reader_file_id();
+    assert_eq!(ledger.get_current_writer_file_id(), 2);
+    assert_eq!(ledger.get_current_reader_file_id(), 1);
+    assert!(
+        !tokio::fs::try_exists(ledger.get_data_file_path(0))
+            .await
+            .expect("checking b02 file 0 should not fail")
+    );
+
+    let file1_bytes = write_sized_records_direct(&ledger, 1, &[(3, 8), (4, 9)]).await;
+    let file2_bytes = write_sized_records_direct(&ledger, 2, &[(5, 10)]).await;
+    // SAFETY: This fixture constructs the durable writer checkpoint explicitly.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(6);
+    }
+    ledger.state().increment_last_reader_record_id(2);
+    ledger.flush().expect("b02 ledger flush should succeed");
+    assert_eq!(ledger.state().get_last_reader_record_id(), 2);
+    assert_eq!(ledger.state().get_next_writer_record_id(), 6);
+
+    let file1_path = ledger.get_data_file_path(1);
+    let [b3, b4] = [file1_bytes[0], file1_bytes[1]];
+    let b5 = file2_bytes[0];
+    drop(ledger);
+
+    corrupt_record_checksum(
+        &file1_path,
+        0,
+        usize::try_from(b3).expect("b02 first record size should fit into usize"),
+    )
+    .await;
+
+    [b3, b4, b5]
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn older_reader_file_leading_corrupt_frame_has_no_phantom_bytes() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let [corrupt_bytes, valid_bytes_two, valid_bytes_three] =
+                prepare_older_reader_corrupt_frame_fixture(data_dir.clone()).await;
+            let (mut writer, mut reader, ledger, usage) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer_with_usage(data_dir.clone(), 4096),
+            )
+            .await
+            .expect("b02 recovery must not hang")
+            .expect("b02 recovery should succeed");
+            assert_eq!(ledger.get_current_reader_file_id(), 1);
+            assert_eq!(ledger.get_current_writer_file_id(), 2);
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                corrupt_bytes + valid_bytes_two + valid_bytes_three,
+                "startup must account for the corrupt leading frame and all valid unread records"
+            );
+
+            writer.close();
+            let error = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("b02 first read must not hang")
+                .expect_err(
+                    "leading corrupt unread frame must surface through the normal read path",
+                );
+            assert!(
+                matches!(
+                    error,
+                    crate::variants::disk_v2::ReaderError::Checksum { .. }
+                ),
+                "unexpected b02 error: {error}"
+            );
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                valid_bytes_two + valid_bytes_three,
+                "corrupt frame bytes must be removed exactly once"
+            );
+            assert_eq!(usage.snapshot().dropped_event_byte_size, corrupt_bytes);
+
+            let record_two = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("b02 second read must not hang")
+                .expect("b02 second read should not fail")
+                .expect("b02 first valid unread record must remain available");
+            assert_eq!(record_two, SizedRecord::new(9));
+            let record_three = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("b02 third read must not hang")
+                .expect("b02 third read should not fail")
+                .expect("b02 second valid unread record must remain available");
+            assert_eq!(record_three, SizedRecord::new(10));
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                valid_bytes_two + valid_bytes_three
+            );
+
+            acknowledge(record_two).await;
+            acknowledge(record_three).await;
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("b02 EOF must not hang")
+                .expect("b02 EOF should not fail");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("b02 finalization must not hang")
+                .expect("b02 finalization should succeed");
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 5);
+            assert_eq!(usage.snapshot().dropped_event_byte_size, corrupt_bytes);
+
+            drop(reader);
+            drop(writer);
+            drop(ledger);
+            let (mut writer, mut reader, ledger) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir, 4096),
+            )
+            .await
+            .expect("b02 restart must not hang")
+            .expect("b02 restart should succeed");
+            assert_eq!(ledger.state().get_last_reader_record_id(), 5);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 6);
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                0,
+                "restart after full acknowledgement must not re-account the corrupt frame"
+            );
+            writer.close();
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("b02 restart EOF must not hang")
+                .expect("b02 restart EOF should not fail");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("b02 restart finalization must not hang")
+                .expect("b02 restart finalization should succeed");
+            assert_eq!(ledger.state().get_last_reader_record_id(), 5);
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+        }
+    })
+    .await;
+}
+
+async fn prepare_stale_writer_corrupt_then_intact_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, Vec<u64>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("b03 ledger should load"),
+    );
+    ledger.state().increment_writer_file_id();
+    ledger.increment_acked_reader_file_id();
+    ledger.increment_acked_reader_file_id();
+    assert_eq!(ledger.get_current_writer_file_id(), 1);
+    assert_eq!(ledger.get_current_reader_file_id(), 2);
+
+    let file1_path = ledger.get_data_file_path(1);
+    let record_bytes =
+        write_sized_records_direct(&ledger, 1, &[(1, 8), (2, 9), (3, 10), (4, 11), (5, 12)]).await;
+    let full_len = record_bytes.iter().sum::<u64>();
+    let torn_len = full_len - 8;
+    set_file_length(&file1_path, full_len, torn_len)
+        .await
+        .expect("b03 torn tail truncation should succeed");
+
+    // SAFETY: This fixture constructs the stale durable writer checkpoint explicitly.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(3);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger.flush().expect("b03 ledger flush should succeed");
+    assert_eq!(ledger.state().get_last_reader_record_id(), 1);
+    assert_eq!(ledger.state().get_next_writer_record_id(), 3);
+    drop(ledger);
+
+    let corrupt_start = record_bytes[0] + record_bytes[1];
+    let corrupt_end = corrupt_start + record_bytes[2];
+    corrupt_record_checksum(
+        &file1_path,
+        usize::try_from(corrupt_start).expect("b03 corrupt start should fit into usize"),
+        usize::try_from(corrupt_end).expect("b03 corrupt end should fit into usize"),
+    )
+    .await;
+
+    (file1_path, record_bytes)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn reader_ahead_stale_writer_corrupt_then_intact_suffix() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (writer_path, record_bytes) =
+                prepare_stale_writer_corrupt_then_intact_fixture(data_dir.clone()).await;
+            let expected_unread = record_bytes[1] + record_bytes[2] + record_bytes[3];
+            let expected_file_len = record_bytes[0] + expected_unread;
+
+            let (mut writer, mut reader, ledger) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir.clone(), 4096),
+            )
+            .await
+            .expect("b03 recovery must not hang")
+            .expect("b03 recovery should preserve the intact suffix");
+            assert_eq!(ledger.get_current_reader_file_id(), 1);
+            assert_eq!(ledger.get_current_writer_file_id(), 1);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 1);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 5);
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                expected_unread,
+                "recovery must count the corrupt frame and both remaining valid unread records"
+            );
+            assert_eq!(
+                tokio::fs::metadata(&writer_path)
+                    .await
+                    .expect("b03 writer metadata should load")
+                    .len(),
+                expected_file_len,
+                "writer validation must preserve the corrupt frame and the intact later record"
+            );
+
+            writer.close();
+            let mut corrupt_errors = 0u32;
+            let mut valid_records = Vec::new();
+            loop {
+                match timeout(Duration::from_secs(5), reader.next())
+                    .await
+                    .expect("b03 read must not hang")
+                {
+                    Ok(Some(record)) => valid_records.push(record),
+                    Ok(None) => break,
+                    Err(crate::variants::disk_v2::ReaderError::Checksum { .. }) => {
+                        corrupt_errors += 1;
+                        assert_eq!(
+                            ledger.get_total_buffer_size(),
+                            record_bytes[1] + record_bytes[3],
+                            "the corrupt frame bytes must be removed exactly once"
+                        );
+                    }
+                    Err(error) => panic!("unexpected b03 read error: {error}"),
+                }
+            }
+            assert_eq!(corrupt_errors, 1);
+            assert_eq!(
+                valid_records,
+                vec![SizedRecord::new(9), SizedRecord::new(11)],
+                "records 2 and 4 must both survive recovery"
+            );
+            for record in valid_records {
+                acknowledge(record).await;
+            }
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("b03 EOF must not hang")
+                .expect("b03 EOF should not fail");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("b03 finalization must not hang")
+                .expect("b03 finalization should succeed");
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 4);
+
+            drop(reader);
+            drop(writer);
+            drop(ledger);
+            let (mut writer, mut reader, ledger) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir, 4096),
+            )
+            .await
+            .expect("b03 restart must not hang")
+            .expect("b03 restart should succeed");
+            assert_eq!(ledger.state().get_last_reader_record_id(), 4);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 5);
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                0,
+                "restart after acknowledgement must not re-account the corrupt interior frame"
+            );
+            assert_eq!(
+                tokio::fs::metadata(&writer_path)
+                    .await
+                    .expect("b03 restarted writer metadata should load")
+                    .len(),
+                expected_file_len
+            );
+            writer.close();
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("b03 restart EOF must not hang")
+                .expect("b03 restart EOF should not fail");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("b03 restart finalization must not hang")
+                .expect("b03 restart finalization should succeed");
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+        }
+    })
+    .await;
+}
+
+async fn prepare_reader_ahead_corrupt_delimiter_torn_tail_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, Vec<u8>, Vec<u8>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("b01 torn-tail ledger should load"),
+    );
+    ledger.state().increment_writer_file_id();
+    ledger.increment_acked_reader_file_id();
+    ledger.increment_acked_reader_file_id();
+
+    let writer_path = ledger.get_data_file_path(1);
+    let record_bytes =
+        write_sized_records_direct(&ledger, 1, &[(1, 8), (2, 9), (3, 10), (4, 11), (5, 12)]).await;
+    let full_len = record_bytes.iter().sum::<u64>();
+    let torn_len = full_len - 8;
+    set_file_length(&writer_path, full_len, torn_len)
+        .await
+        .expect("b01 torn-tail truncation should succeed");
+
+    // SAFETY: This fixture constructs the durable writer checkpoint explicitly.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(5);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger
+        .flush()
+        .expect("b01 torn-tail ledger flush should succeed");
+    assert_eq!(ledger.get_current_writer_file_id(), 1);
+    assert_eq!(ledger.get_current_reader_file_id(), 2);
+    drop(ledger);
+
+    let corrupt_start = record_bytes[0] + record_bytes[1];
+    let corrupt_start_usize =
+        usize::try_from(corrupt_start).expect("corrupt offset should fit into usize");
+    let replacement = torn_len - corrupt_start;
+    corrupt_record_length_delimiter(&writer_path, corrupt_start_usize, replacement).await;
+    let bytes_before = tokio::fs::read(&writer_path)
+        .await
+        .expect("b01 torn-tail writer bytes should read");
+    let ledger_before = tokio::fs::read(data_dir_path(&writer_path))
+        .await
+        .expect("b01 torn-tail ledger bytes should read");
+
+    (writer_path, bytes_before, ledger_before)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn writer_validation_corrupt_delimiter_does_not_discard_intact_suffix() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (writer_path, bytes_before, ledger_before) =
+                prepare_reader_ahead_corrupt_delimiter_torn_tail_fixture(data_dir.clone()).await;
+            let result = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir.clone(), 4096),
+            )
+            .await
+            .expect("b01 torn-tail validation must not hang");
+            let error = match result {
+                Err(error) => error,
+                Ok((_writer, _reader, ledger)) => {
+                    let file_len_after = tokio::fs::metadata(&writer_path)
+                        .await
+                        .expect("b01 torn-tail writer metadata should load")
+                        .len();
+                    panic!(
+                        "writer validation accepted/truncated corrupt delimiter before intact record 4: reader_file={} writer_file={} total_buffer_size={} last_reader={} writer_next={} bytes_before={} bytes_after={file_len_after}",
+                        ledger.get_current_reader_file_id(),
+                        ledger.get_current_writer_file_id(),
+                        ledger.get_total_buffer_size(),
+                        ledger.state().get_last_reader_record_id(),
+                        ledger.state().get_next_writer_record_id(),
+                        bytes_before.len(),
+                    );
+                }
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("failed to validate the last written record"),
+                "{message}"
+            );
+            assert!(message.contains("refusing to truncate"), "{message}");
+            assert_eq!(
+                tokio::fs::read(&writer_path)
+                    .await
+                    .expect("b01 torn-tail writer bytes should read"),
+                bytes_before,
+                "failed writer validation must leave the file byte-for-byte unchanged"
+            );
+            assert_eq!(
+                tokio::fs::read(data_dir.join("buffer.db"))
+                    .await
+                    .expect("b01 torn-tail ledger bytes should read"),
+                ledger_before,
+                "failed writer validation must leave the ledger unchanged"
+            );
         }
     })
     .await;
