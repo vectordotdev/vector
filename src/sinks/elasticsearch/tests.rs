@@ -12,7 +12,7 @@ use crate::{
         elasticsearch::{
             BulkAction, BulkConfig, DataStreamConfig, Distribution, ElasticsearchApiVersion,
             ElasticsearchAuthConfig, ElasticsearchCommon, ElasticsearchConfig, ElasticsearchMode,
-            VersionType, sink::process_log,
+            VersionType, encoder::DocumentMetadata, sink::process_log,
         },
         util::{HttpEndpoint, auth::Auth, encoding::Encoder},
     },
@@ -192,6 +192,44 @@ async fn encoding_with_external_gte_versioning_with_version_set_includes_version
 "#;
     assert_expected_is_encoded(expected, &encoded);
     assert_eq!(encoded.len(), encoded_size);
+}
+
+#[tokio::test]
+async fn id_key_accepts_strings_and_integers() {
+    let config = ElasticsearchConfig {
+        bulk: BulkConfig {
+            index: parse_template("vector"),
+            ..Default::default()
+        },
+        id_key: Some("my_id".into()),
+        endpoints: vec![HttpEndpoint::parse("https://example.com").unwrap()],
+        api_version: ElasticsearchApiVersion::V8,
+        ..Default::default()
+    };
+    let es = ElasticsearchCommon::parse_single(&config)
+        .await
+        .expect("config creation failed");
+
+    let document_id = |id: Value| {
+        let mut log = LogEvent::from("hello there");
+        log.insert(event_path!("my_id"), id);
+        let event = process_log(log, &es.mode, config.id_key.as_ref(), &config.encoding).unwrap();
+        match event.document_metadata {
+            DocumentMetadata::Id(id) => Some(id),
+            DocumentMetadata::WithoutId => None,
+            DocumentMetadata::IdAndVersion(..) => panic!("unexpected version"),
+        }
+    };
+
+    assert_eq!(document_id("42".into()).as_deref(), Some("42"));
+    assert_eq!(document_id(42.into()).as_deref(), Some("42"));
+    assert_eq!(
+        document_id(i64::MIN.into()).as_deref(),
+        Some("-9223372036854775808")
+    );
+    // Other types have no obvious text form, so the event is sent without an ID.
+    assert_eq!(document_id(true.into()), None);
+    assert_eq!(document_id(Value::Null), None);
 }
 
 fn data_stream_body(

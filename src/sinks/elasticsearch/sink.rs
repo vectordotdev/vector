@@ -111,6 +111,24 @@ where
     }
 }
 
+/// Converts the value of `id_key` to a document ID, which is always a string in Elasticsearch.
+fn document_id(id: Value) -> Option<String> {
+    match id {
+        Value::Integer(id) => Some(id.to_string()),
+        Value::Null => None,
+        id => {
+            let document_id = id.to_str_lossy().map(Into::into);
+            if document_id.is_none() {
+                warn!(
+                    message = "The value of `id_key` must be a string or an integer. Sending the event without a document ID.",
+                    kind = id.kind_str(),
+                );
+            }
+            document_id
+        }
+    }
+}
+
 /// Any `None` values returned from this function will already result in a `TemplateRenderingError`
 /// being emitted, so no further `EventsDropped` event needs emitting.
 pub(super) fn process_log(
@@ -129,7 +147,7 @@ pub(super) fn process_log(
 
     let id = id_key_field
         .and_then(|key| log.remove((PathPrefix::Event, key)))
-        .and_then(|id| id.to_str_lossy().map(Into::into));
+        .and_then(document_id);
     let document_metadata = match (id, mode.version_type(), mode.version(&log)) {
         (None, _, _) => DocumentMetadata::WithoutId,
         (Some(id), _, None) => DocumentMetadata::Id(id),
