@@ -181,10 +181,7 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                     if !strict_path || tail.as_str().is_empty() {
                         Ok(())
                     } else {
-                        Err(warp::reject::custom(ErrorMessage::new(
-                            StatusCode::NOT_FOUND,
-                            "Not found".to_string(),
-                        )))
+                        Err(warp::reject::not_found())
                     }
                 })
                 .untuple_one()
@@ -253,22 +250,35 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
 
                         handle_request(events, acknowledgements, response_code, cx.out.clone())
                     },
-                );
+                )
+                .or_else(|r: Rejection| async move {
+                    // The client sent a wrong path or method, which is not an error of this
+                    // component. `http_server_responses_sent_total` counts these by status.
+                    let is_unmatched = r.is_not_found() || r.find::<MethodNotAllowed>().is_some();
+
+                    // Report other errors here and not in `recover` below, where the rejection can
+                    // also contain a `MethodNotAllowed` from the `/ping` route.
+                    if !is_unmatched && r.find::<ErrorMessage>().is_none() {
+                        emit(HttpInternalError {
+                            message: &format!("Internal error: {r:?}"),
+                        });
+                    }
+                    Err(r)
+                });
 
             let ping = warp::path("ping").and(warp::get()).map(|| "pong");
             let routes = svc.or(ping).recover(|r: Rejection| async move {
-                if let Some(e_msg) = r.find::<ErrorMessage>() {
-                    let json = warp::reply::json(e_msg);
-                    Ok(warp::reply::with_status(json, e_msg.status_code()))
-                } else if r.is_not_found() || r.find::<MethodNotAllowed>().is_some() {
-                    // The client sent a wrong path or method, which is not an error of this
-                    // component. `http_server_responses_sent_total` counts these by status.
-                    Err(r)
+                let error_reply = |e_msg: &ErrorMessage| {
+                    warp::reply::with_status(warp::reply::json(e_msg), e_msg.status_code())
+                };
+                if r.is_not_found() {
+                    Ok(error_reply(&ErrorMessage::new(
+                        StatusCode::NOT_FOUND,
+                        "Not found".to_string(),
+                    )))
+                } else if let Some(e_msg) = r.find::<ErrorMessage>() {
+                    Ok(error_reply(e_msg))
                 } else {
-                    //other internal error - will return 500 internal server error
-                    emit(HttpInternalError {
-                        message: &format!("Internal error: {r:?}"),
-                    });
                     Err(r)
                 }
             });
