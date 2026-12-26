@@ -177,25 +177,23 @@ impl ConfigDocs {
     fn annotate_toml(&self, rendered: &str) -> String {
         let mut out = Vec::new();
         let mut table: Vec<String> = Vec::new();
-        let mut documented_arrays = HashSet::new();
+        let mut documented = HashSet::new();
         let mut multiline_string = None;
 
         for line in rendered.lines() {
             if multiline_string.is_none() {
-                if let Some(header) = line.strip_prefix('[') {
-                    let array = header.starts_with('[');
+                let path = if let Some(header) = line.strip_prefix('[') {
                     let header = header.trim_start_matches('[');
                     let header = header.trim_end().trim_end_matches(']');
-                    if let Some(path) = parse_dotted_key(header) {
-                        table = path;
-                        if !array || documented_arrays.insert(table.clone()) {
-                            self.push_comment(&mut out, "", &table);
-                        }
+                    parse_dotted_key(header).inspect(|path| table.clone_from(path))
+                } else {
+                    toml_key(line).map(|key| [table.as_slice(), &key].concat())
+                };
+                if let Some(path) = path {
+                    let field = documented_field(&path);
+                    if documented.insert(field.to_vec()) {
+                        self.push_comment(&mut out, "", field);
                     }
-                } else if let Some(key) = toml_key(line) {
-                    let mut path = table.clone();
-                    path.extend(key);
-                    self.push_comment(&mut out, "", &path);
                 }
             }
 
@@ -249,6 +247,19 @@ impl ConfigDocs {
 
         join_lines(&out, rendered)
     }
+}
+
+/// Returns the prefix of a TOML key path whose documentation applies to it: the global option, the
+/// component, or the top-level component field.
+///
+/// Nested tables, such as the elements of an array of tables or the entries of a map whose parent
+/// table is implicit, are documented once, before the first of them.
+fn documented_field(path: &[String]) -> &[String] {
+    let depth = match path.first() {
+        Some(section) if ComponentKind::from_section(section).is_some() => 3,
+        _ => 1,
+    };
+    path.get(..depth).unwrap_or(path)
 }
 
 fn join_lines(lines: &[String], original: &str) -> String {
@@ -719,6 +730,36 @@ mod tests {
                 codec = "bytes"
 
                 [[sources."my.source".decoding]]
+                codec = "json"
+            "#}
+        );
+    }
+
+    #[test]
+    fn toml_documents_fields_with_implicit_parent_tables_once() {
+        let rendered = indoc::indoc! {r#"
+            [sources."my.source"]
+            type = "demo"
+
+            [sources."my.source".decoding.foo]
+            codec = "bytes"
+
+            [sources."my.source".decoding.bar]
+            codec = "json"
+        "#};
+
+        assert_eq!(
+            docs().annotate(rendered, Format::Toml, false),
+            indoc::indoc! {r#"
+                # Collect logs.
+                [sources."my.source"]
+                type = "demo"
+
+                # The decoding.
+                [sources."my.source".decoding.foo]
+                codec = "bytes"
+
+                [sources."my.source".decoding.bar]
                 codec = "json"
             "#}
         );
