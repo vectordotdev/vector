@@ -18,7 +18,7 @@ use warp::{
         path::{FullPath, Tail},
     },
     http::{HeaderMap, StatusCode},
-    reject::Rejection,
+    reject::{MethodNotAllowed, Rejection},
 };
 
 use super::encoding::{capped_body, decompress_body};
@@ -157,7 +157,7 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
         let enable_source_ip = self.enable_source_ip();
 
         Ok(Box::pin(async move {
-            let mut filter: BoxedFilter<()> = match method {
+            let method_filter: BoxedFilter<()> = match method {
                 HttpMethod::Head => warp::head().boxed(),
                 HttpMethod::Get => warp::get().boxed(),
                 HttpMethod::Put => warp::put().boxed(),
@@ -167,20 +167,20 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                 HttpMethod::Options => warp::options().boxed(),
             };
 
+            let mut path_filter: BoxedFilter<()> = warp::any().boxed();
             for s in path.split('/').filter(|&x| !x.is_empty()) {
-                filter = filter.and(warp::path(s.to_string())).boxed();
+                path_filter = path_filter.and(warp::path(s.to_string())).boxed();
             }
             let body_filter = capped_body();
 
-            let svc = filter
+            // Every route must check the path before the method. Otherwise, a request for an unknown
+            // path is rejected for its method, and gets a 405 instead of a 404.
+            let svc = path_filter
                 .and(warp::path::tail())
                 .and_then(move |tail: Tail| async move {
                     if !strict_path || tail.as_str().is_empty() {
                         Ok(())
                     } else {
-                        emit(HttpInternalError {
-                            message: "Path not found.",
-                        });
                         Err(warp::reject::custom(ErrorMessage::new(
                             StatusCode::NOT_FOUND,
                             "Not found".to_string(),
@@ -188,6 +188,7 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                     }
                 })
                 .untuple_one()
+                .and(method_filter)
                 .and(warp::path::full())
                 .and(warp::header::optional::<String>("content-encoding"))
                 .and(warp::header::headers_cloned())
@@ -254,11 +255,15 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                     },
                 );
 
-            let ping = warp::get().and(warp::path("ping")).map(|| "pong");
+            let ping = warp::path("ping").and(warp::get()).map(|| "pong");
             let routes = svc.or(ping).recover(|r: Rejection| async move {
                 if let Some(e_msg) = r.find::<ErrorMessage>() {
                     let json = warp::reply::json(e_msg);
                     Ok(warp::reply::with_status(json, e_msg.status_code()))
+                } else if r.is_not_found() || r.find::<MethodNotAllowed>().is_some() {
+                    // The client sent a wrong path or method, which is not an error of this
+                    // component. `http_server_responses_sent_total` counts these by status.
+                    Err(r)
                 } else {
                     //other internal error - will return 500 internal server error
                     emit(HttpInternalError {
