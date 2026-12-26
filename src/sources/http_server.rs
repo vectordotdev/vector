@@ -528,7 +528,8 @@ mod tests {
         common::http::server_auth::HttpServerAuthConfig,
         components::validation::prelude::*,
         config::{SourceConfig, SourceContext, log_schema},
-        event::{Event, EventStatus, Value},
+        event::{Event, EventStatus, MetricValue, Value},
+        metrics::Controller,
         sources::http_server::HttpMethod,
         test_util::{
             addr::next_addr,
@@ -1404,6 +1405,185 @@ mod tests {
             404,
             send_with_path(addr, "{\"key1\":\"value1\"}", "/event/path").await
         );
+    }
+
+    async fn source_with_path(
+        path: &'static str,
+        method: &'static str,
+        strict_path: bool,
+    ) -> (impl Stream<Item = Event>, SocketAddr) {
+        source(
+            vec![],
+            vec![],
+            "vector_http_path",
+            "vector_remote_ip",
+            path,
+            method,
+            StatusCode::OK,
+            None,
+            strict_path,
+            EventStatus::Delivered,
+            true,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Total number of errors the component has reported, across all tags.
+    fn component_errors() -> f64 {
+        Controller::get()
+            .unwrap()
+            .capture_metrics()
+            .iter()
+            .filter(|metric| metric.name() == "component_errors_total")
+            .map(|metric| match metric.value() {
+                MetricValue::Counter { value } => *value,
+                value => panic!("component_errors_total is not a counter: {value:?}"),
+            })
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn http_wrong_path_is_404_and_wrong_method_is_405() {
+        components::init_test();
+        let (_rx, addr) = source_with_path("/ingest", "POST", true).await;
+
+        for (method, path, status) in [
+            // The path does not exist, whatever the method.
+            ("POST", "/other", 404),
+            ("GET", "/other", 404),
+            ("POST", "/", 404),
+            ("POST", "/ingest/extra", 404),
+            ("GET", "/ingest/extra", 404),
+            // The path exists, but not for this method.
+            ("GET", "/ingest", 405),
+            ("POST", "/ping", 405),
+            // Both routes still work.
+            ("POST", "/ingest", 200),
+            ("GET", "/ping", 200),
+        ] {
+            assert_eq!(
+                status,
+                send_request(addr, method, "", path).await,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_wrong_method_is_405_below_non_strict_path() {
+        components::init_test();
+        let (_rx, addr) = source_with_path("/ingest", "POST", false).await;
+
+        assert_eq!(405, send_request(addr, "GET", "", "/ingest/extra").await);
+        assert_eq!(200, send_request(addr, "POST", "", "/ingest/extra").await);
+        assert_eq!(404, send_request(addr, "POST", "", "/other").await);
+    }
+
+    #[tokio::test]
+    async fn http_wrong_path_or_method_is_not_a_component_error() {
+        components::init_test();
+        let (_rx, addr) = source_with_path("/ingest", "POST", true).await;
+
+        for (method, path) in [
+            ("POST", "/other"),
+            ("GET", "/ingest"),
+            ("POST", "/ingest/extra"),
+        ] {
+            let status = send_request(addr, method, "", path).await;
+            assert!((400..500).contains(&status), "{method} {path}: {status}");
+            assert_eq!(0.0, component_errors(), "{method} {path}");
+        }
+
+        // A request that matches the source but cannot be processed is still an error.
+        let mut headers = HeaderMap::new();
+        headers.insert("content-encoding", "unknown".parse().unwrap());
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/ingest"))
+            .headers(headers)
+            .body("test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(415, response.status().as_u16());
+        assert_eq!(1.0, component_errors());
+    }
+
+    #[tokio::test]
+    async fn http_ping_with_wrong_method_is_405() {
+        components::init_test();
+        // The source route also covers `/ping` here, up to the `strict_path` check.
+        let (_rx, addr) = source_with_path("/", "POST", true).await;
+
+        for (method, path, status) in [
+            ("GET", "/ping", 200),
+            ("POST", "/ping", 405),
+            ("PUT", "/ping", 405),
+            ("PUT", "/", 405),
+            ("PUT", "/other", 404),
+            ("POST", "/other", 404),
+        ] {
+            assert_eq!(
+                status,
+                send_request(addr, method, "", path).await,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(0.0, component_errors());
+    }
+
+    #[tokio::test]
+    async fn http_unknown_path_has_json_body() {
+        components::init_test();
+        let (_rx, addr) = source_with_path("/ingest", "POST", true).await;
+
+        for path in ["/other", "/ingest/extra"] {
+            let response = reqwest::Client::new()
+                .post(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(404, response.status().as_u16(), "{path}");
+            assert_eq!(
+                r#"{"code":404,"message":"Not found"}"#,
+                response.text().await.unwrap(),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_invalid_request_on_ping_path_is_a_component_error() {
+        components::init_test();
+        // The `/ping` route rejects the method of every request that this source accepts.
+        let (_rx, addr) = source_with_path("/ping", "POST", true).await;
+
+        assert_eq!(200, send_request(addr, "POST", "", "/ping").await);
+        assert_eq!(405, send_request(addr, "PUT", "", "/ping").await);
+        assert_eq!(0.0, component_errors());
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/ping"))
+            .header(
+                "content-encoding",
+                http::HeaderValue::from_bytes(b"\xff").unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(400, response.status().as_u16());
+        assert_eq!(1.0, component_errors());
+    }
+
+    #[tokio::test]
+    async fn http_ping_is_not_a_component_error() {
+        components::init_test();
+        // The source route is tried first, and rejects the path before `/ping` accepts it.
+        let (_rx, addr) = source_with_path("/", "GET", true).await;
+
+        assert_eq!(200, send_request(addr, "GET", "", "/ping").await);
+        assert_eq!(0.0, component_errors());
     }
 
     #[tokio::test]
