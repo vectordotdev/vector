@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{cell::Cell, fmt};
 use vector_lib::internal_event::emit;
 
 use vector_lib::lookup::lookup_v2::ConfigValuePath;
@@ -71,9 +71,8 @@ where
     )]
     pub async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let mode = self.mode;
-        let id_key_field = self.id_key_field.as_ref();
+        let id_key = self.id_key_field.as_ref().map(IdKey::new);
         let transformer = self.transformer.clone();
-        let mut invalid_id_logged = false;
 
         input
             .scan(self.metric_to_log, |metric_to_log, event| {
@@ -90,18 +89,7 @@ where
             })
             .filter_map(|x| async move { x })
             .filter_map(move |log| {
-                // Log this only once. The sink may receive Vector's own logs, and then a warning
-                // for each event could trigger the next one without end.
-                if !invalid_id_logged
-                    && let Some(kind) = id_key_field.and_then(|key| invalid_id_kind(&log, key))
-                {
-                    invalid_id_logged = true;
-                    warn!(
-                        message = "The value of `id_key` must be a string or an integer. Events with other types are sent without a document ID. This is only logged once.",
-                        kind,
-                    );
-                }
-                future::ready(process_log(log, &mode, id_key_field, &transformer))
+                future::ready(process_log(log, &mode, id_key.as_ref(), &transformer))
             })
             .batched(self.batch_settings.as_byte_size_config())
             .request_builder(
@@ -123,23 +111,43 @@ where
     }
 }
 
-/// Converts the value of `id_key` to a document ID, which is always a string in Elasticsearch.
-fn document_id(id: &Value) -> Option<String> {
-    match id {
-        Value::Integer(id) => Some(id.to_string()),
-        id => id.to_str_lossy().map(Into::into),
-    }
+/// The `id_key` of a sink, and whether the sink has logged a value that cannot be used as an ID.
+pub(super) struct IdKey<'a> {
+    field: &'a ConfigValuePath,
+    invalid_type_logged: Cell<bool>,
 }
 
-/// Returns the type of the `id_key` value if it cannot be used as a document ID. A missing or null
-/// value is a valid way to send an event without one.
-pub(super) fn invalid_id_kind<'a>(
-    log: &'a LogEvent,
-    id_key_field: &ConfigValuePath,
-) -> Option<&'a str> {
-    match log.get((PathPrefix::Event, id_key_field))? {
-        Value::Bytes(_) | Value::String(_) | Value::Integer(_) | Value::Null => None,
-        id => Some(id.kind_str()),
+impl<'a> IdKey<'a> {
+    pub(super) const fn new(field: &'a ConfigValuePath) -> Self {
+        Self {
+            field,
+            invalid_type_logged: Cell::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn invalid_type_logged(&self) -> bool {
+        self.invalid_type_logged.get()
+    }
+
+    /// Removes the value from the event and converts it to a document ID, which is always a string
+    /// in Elasticsearch. A missing or null value is a valid way to send an event without one.
+    fn take_document_id(&self, log: &mut LogEvent) -> Option<String> {
+        let value = log.remove((PathPrefix::Event, self.field))?;
+        let id = match &value {
+            Value::Null => return None,
+            Value::Integer(id) => Some(id.to_string()),
+            value => value.to_str_lossy().map(Into::into),
+        };
+        // Log this only once. The sink may receive Vector's own logs, and then a warning for each
+        // event could trigger the next one without end.
+        if id.is_none() && !self.invalid_type_logged.replace(true) {
+            warn!(
+                message = "The value of `id_key` must be a string or an integer. Events with other types are sent without a document ID. This is only logged once.",
+                kind = value.kind_str(),
+            );
+        }
+        id
     }
 }
 
@@ -148,7 +156,7 @@ pub(super) fn invalid_id_kind<'a>(
 pub(super) fn process_log(
     mut log: LogEvent,
     mode: &ElasticsearchCommonMode,
-    id_key_field: Option<&ConfigValuePath>,
+    id_key: Option<&IdKey<'_>>,
     transformer: &Transformer,
 ) -> Option<ProcessedEvent> {
     let index = mode.index(&log)?;
@@ -159,9 +167,7 @@ pub(super) fn process_log(
         cfg.remap_timestamp(&mut log);
     }
 
-    let id = id_key_field
-        .and_then(|key| log.remove((PathPrefix::Event, key)))
-        .and_then(|id| document_id(&id));
+    let id = id_key.and_then(|key| key.take_document_id(&mut log));
     let document_metadata = match (id, mode.version_type(), mode.version(&log)) {
         (None, _, _) => DocumentMetadata::WithoutId,
         (Some(id), _, None) => DocumentMetadata::Id(id),
