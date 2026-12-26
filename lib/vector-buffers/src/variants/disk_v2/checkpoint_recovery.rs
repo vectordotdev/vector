@@ -90,6 +90,7 @@ impl CheckpointRecord {
 struct CheckpointBoundaryScanResult {
     logical_file_size: u64,
     acknowledged_prefix_bytes: u64,
+    first_known_record_id: Option<u64>,
     last_checkpoint_record_id: Option<u64>,
     last_checkpoint_record_next_id: Option<u64>,
     has_trailing_corrupt_records: bool,
@@ -142,6 +143,9 @@ impl CheckpointBoundaryScanResult {
             self.acknowledged_prefix_bytes = record_end_offset;
         }
         self.logical_file_size = record_end_offset;
+        if self.first_known_record_id.is_none() {
+            self.first_known_record_id = Some(record.id);
+        }
         self.last_checkpoint_record_id = Some(record.checkpoint_last_id());
         self.last_checkpoint_record_next_id = record.next_id;
         self.has_trailing_corrupt_records = false;
@@ -280,6 +284,10 @@ impl<'a> CheckpointBoundaryScan<'a> {
         self.result.reader_checkpoint_overlap
     }
 
+    fn first_known_record_id(&self) -> Option<u64> {
+        self.result.first_known_record_id
+    }
+
     fn recovered_bytes(mut self) -> u64 {
         if let Some(acknowledged_through_record_id) = self.acknowledged_through_record_id {
             self.result.unread_bytes(acknowledged_through_record_id)
@@ -339,6 +347,7 @@ where
         let mut reader_starts_after_checkpoint = false;
         let mut reader_file_acknowledged_prefix_bytes = None;
         let mut writer_file_acknowledged_prefix_bytes = None;
+        let mut reader_boundary_first_known_record_id = None;
         let effective_reader_position = checkpoint_data_file_ids
             .iter()
             .position(|&data_file_id| data_file_id == effective_reader_file_id)
@@ -377,6 +386,7 @@ where
                     writer_next_record_id,
                 );
                 let scan = self.reconcile_checkpoint_boundary_data_file(scan).await?;
+                reader_boundary_first_known_record_id = scan.first_known_record_id();
                 let (unread_bytes, acknowledged_prefix_bytes) =
                     scan.recovered_bytes_with_acknowledged_prefix();
                 writer_file_acknowledged_prefix_bytes = Some(acknowledged_prefix_bytes);
@@ -384,6 +394,7 @@ where
             } else if data_file_id == effective_reader_file_id {
                 let scan = CheckpointBoundaryScan::reader(boundary_file, reader_last_record_id);
                 let scan = self.reconcile_checkpoint_boundary_data_file(scan).await?;
+                reader_boundary_first_known_record_id = scan.first_known_record_id();
                 let (unread_bytes, acknowledged_prefix_bytes) =
                     scan.recovered_bytes_with_acknowledged_prefix();
                 reader_file_acknowledged_prefix_bytes = Some(acknowledged_prefix_bytes);
@@ -459,18 +470,38 @@ where
             && unread_buffer_size > 0
             && acknowledged_prefix_bytes == Some(0)
         {
-            // The reader file checkpoint already points to the first retained file, but the
-            // durable record checkpoint belongs to an earlier, non-retained file. An empty
-            // acknowledged prefix means every frame in this file is unread, so startup seek must
-            // not consume leading corrupt frames before normal dropped-read accounting is active.
-            reader_starts_after_checkpoint = true;
-            debug!(
-                reader_file_id,
-                writer_file_id,
-                reader_last_record_id,
-                unread_buffer_size,
-                "Reader file contains no acknowledged prefix after the durable checkpoint."
-            );
+            // A zero acknowledged-prefix byte count is only positive evidence that every frame is
+            // unread when we know the checkpoint precedes this file (zero record checkpoint) or
+            // at least one decoded record ID proves the file's first known record is after the
+            // checkpoint. If every frame is corrupt, no record ID could be recovered: that absence
+            // of evidence must not be mistaken for proof. The sole exception is when this is the
+            // writer's current file and no later file can resolve the prefix; preserve every frame
+            // for normal dropped-read accounting rather than silently discarding it. No valid
+            // record can be redelivered or wrap acknowledgements in that corrupt-only case.
+            let corrupt_only_current_writer_tail = effective_reader_file_id == writer_file_id;
+            let has_positive_start_evidence = reader_last_record_id == 0
+                || reader_boundary_first_known_record_id.is_some()
+                || corrupt_only_current_writer_tail;
+            if has_positive_start_evidence {
+                reader_starts_after_checkpoint = true;
+                debug!(
+                    reader_file_id,
+                    writer_file_id,
+                    reader_last_record_id,
+                    reader_boundary_first_known_record_id,
+                    unread_buffer_size,
+                    corrupt_only_current_writer_tail,
+                    "Reader file starts after the durable checkpoint; skipping startup replay."
+                );
+            } else {
+                let data_file_path = self.ledger().get_data_file_path(effective_reader_file_id);
+                return Err(self.unrecoverable_checkpoint_error(
+                    effective_reader_file_id,
+                    &data_file_path,
+                    reader_last_record_id,
+                    "reader file contains only unclassifiable records and has no positive record-boundary evidence that it starts after the durable checkpoint",
+                ));
+            }
         }
 
         Ok(ReconciledCheckpointWindow {
@@ -823,6 +854,10 @@ where
     }
 
     /// Finds the first checkpointed file that may contain records the reader has not acknowledged.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Resolving an unclassifiable corrupt-only predecessor requires carrying its file ID across subsequent boundary classifications until a known record ID can prove whether it is acknowledged."
+    )]
     async fn find_checkpoint_reader_file_id(
         &self,
         checkpoint_data_file_ids: &[u16],
@@ -833,15 +868,41 @@ where
         // record-level checkpoint when file completion was not flushed before shutdown. Walk from
         // the durable reader file toward the writer and stop at the first file that may still
         // contain unread data.
+        //
+        // A corrupt-only file has no decoded record ID from which to tell an acknowledged prefix
+        // from an unread suffix. Hold it as unresolved until a later file yields a known record
+        // ID: record IDs increase across the file window, so a later record ID at or before the
+        // durable checkpoint's next ID proves every earlier corrupt frame is fully acknowledged.
+        // A later record ID beyond that point leaves the corrupt boundary ambiguous and recovery
+        // must fail closed rather than guess.
+        let mut unresolved_corrupt_files: Vec<u16> = Vec::new();
+        let checkpoint_next_record_id = reader_last_record_id.checked_add(1);
+        let is_before_or_at_checkpoint_next =
+            |record_id: u64| checkpoint_next_record_id.is_some_and(|next_id| record_id <= next_id);
+
         for &data_file_id in checkpoint_data_file_ids {
+            let data_file_path = self.ledger().get_data_file_path(data_file_id);
             if data_file_id == writer_file_id {
                 // The writer file is the final file in the durable checkpoint window. Even if all
                 // of its records are already acknowledged, the caller must scan it as a boundary
                 // file so any post-checkpoint tail can be truncated.
-                return Ok(data_file_id);
+                if unresolved_corrupt_files.is_empty() {
+                    return Ok(data_file_id);
+                }
+                let writer_first_record_id = self
+                    .first_known_record_id_in_data_file(&data_file_path)
+                    .await?;
+                if writer_first_record_id.is_some_and(is_before_or_at_checkpoint_next) {
+                    return Ok(data_file_id);
+                }
+                return Err(self.unclassified_corrupt_predecessor_error(
+                    unresolved_corrupt_files[0],
+                    reader_last_record_id,
+                    data_file_id,
+                    writer_first_record_id,
+                ));
             }
 
-            let data_file_path = self.ledger().get_data_file_path(data_file_id);
             match self
                 .classify_checkpoint_data_file(data_file_id, &data_file_path)
                 .await?
@@ -850,6 +911,9 @@ where
                 DataFileClassification::KnownLastRecord { last_record_id }
                     if last_record_id <= reader_last_record_id =>
                 {
+                    // This file and every earlier unresolved corrupt-only file precede the
+                    // acknowledged record range.
+                    unresolved_corrupt_files.clear();
                     debug!(
                         data_file_id,
                         reader_last_record_id,
@@ -857,7 +921,24 @@ where
                         "Data file is fully acknowledged; excluding it from recovered buffer size."
                     );
                 }
-                DataFileClassification::KnownLastRecord { .. } => return Ok(data_file_id),
+                DataFileClassification::KnownLastRecord { .. } => {
+                    if !unresolved_corrupt_files.is_empty() {
+                        let first_record_id = self
+                            .first_known_record_id_in_data_file(&data_file_path)
+                            .await?;
+                        if first_record_id.is_some_and(is_before_or_at_checkpoint_next) {
+                            unresolved_corrupt_files.clear();
+                        } else {
+                            return Err(self.unclassified_corrupt_predecessor_error(
+                                unresolved_corrupt_files[0],
+                                reader_last_record_id,
+                                data_file_id,
+                                first_record_id,
+                            ));
+                        }
+                    }
+                    return Ok(data_file_id);
+                }
                 DataFileClassification::NeedsBoundaryScan => {
                     let boundary_file = CheckpointBoundaryFile {
                         id: data_file_id,
@@ -865,15 +946,94 @@ where
                     };
                     let scan = CheckpointBoundaryScan::reader(boundary_file, reader_last_record_id);
                     let scan = self.reconcile_checkpoint_boundary_data_file(scan).await?;
+                    let first_known_record_id = scan.first_known_record_id();
                     let unread_bytes = scan.recovered_bytes();
-                    if unread_bytes > 0 {
-                        return Ok(data_file_id);
+                    if unread_bytes == 0 {
+                        if first_known_record_id.is_some() {
+                            unresolved_corrupt_files.clear();
+                        }
+                        continue;
+                    }
+
+                    match first_known_record_id {
+                        Some(first_record_id) => {
+                            if !unresolved_corrupt_files.is_empty() {
+                                if is_before_or_at_checkpoint_next(first_record_id) {
+                                    unresolved_corrupt_files.clear();
+                                } else {
+                                    return Err(self.unclassified_corrupt_predecessor_error(
+                                        unresolved_corrupt_files[0],
+                                        reader_last_record_id,
+                                        data_file_id,
+                                        Some(first_record_id),
+                                    ));
+                                }
+                            }
+                            return Ok(data_file_id);
+                        }
+                        None if reader_last_record_id == 0 => {
+                            // Nothing has been acknowledged, so a corrupt-only file at the start of
+                            // the window is unambiguously entirely unread.
+                            return Ok(data_file_id);
+                        }
+                        None => unresolved_corrupt_files.push(data_file_id),
                     }
                 }
             }
         }
 
         Ok(writer_file_id)
+    }
+
+    fn unclassified_corrupt_predecessor_error(
+        &self,
+        unresolved_file_id: u16,
+        reader_last_record_id: u64,
+        later_file_id: u16,
+        later_first_record_id: Option<u64>,
+    ) -> ReaderError<T> {
+        let unresolved_path = self.ledger().get_data_file_path(unresolved_file_id);
+        let reason = match later_first_record_id {
+            Some(first_record_id) => format!(
+                "corrupt-only predecessor data file has no decoded record boundary and later data file {later_file_id} begins with record {first_record_id}, beyond the durable reader checkpoint; refusing to guess its acknowledged prefix"
+            ),
+            None => format!(
+                "corrupt-only predecessor data file has no decoded record boundary and later data file {later_file_id} provides no decoded first record to classify it"
+            ),
+        };
+        self.unrecoverable_checkpoint_error(
+            unresolved_file_id,
+            &unresolved_path,
+            reader_last_record_id,
+            reason,
+        )
+    }
+
+    /// Reads until the first structurally valid record token to recover its record ID without
+    /// decoding the payload or mutating the data file.
+    async fn first_known_record_id_in_data_file(
+        &self,
+        data_file_path: &Path,
+    ) -> Result<Option<u64>, ReaderError<T>> {
+        let data_file = match self
+            .ledger()
+            .filesystem()
+            .open_file_readable(data_file_path)
+            .await
+        {
+            Ok(data_file) => data_file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(ReaderError::Io { source }),
+        };
+        let mut record_reader = RecordReader::<FS::File, T>::new(data_file);
+        loop {
+            match record_reader.try_next_record(true).await {
+                Ok(Some(token)) => return Ok(Some(token.record_id())),
+                Ok(None) => return Ok(None),
+                Err(error) if error.consumed_record_bytes().is_some() => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Uses the final record to cheaply determine whether a file is fully acknowledged or needs

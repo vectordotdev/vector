@@ -1046,6 +1046,7 @@ where
         // update `self.last_reader_record_id`, so basically... just keep reading records until
         // we're past the last record we had acknowledged.
         while self.last_reader_record_id < ledger_last {
+            let reader_file_id_before_next = self.ledger.get_current_reader_file_id();
             match self.next().await {
                 Ok(maybe_record) => {
                     if maybe_record.is_none() {
@@ -1068,12 +1069,16 @@ where
                     // we're now marked as being on file ID 4 while the writer is still on file ID
                     // 3.
                     //
-                    // From that, we can determine that when we've hit a bad read error, that if our
-                    // file ID is greater than the writer's file ID, we're now essentially
-                    // synchronized.
-                    let (reader_file_id, writer_file_id) =
-                        self.ledger.get_current_reader_writer_file_id();
-                    if reader_file_id > writer_file_id {
+                    // From that, we can determine that when we've hit a bad read error that rolled
+                    // the reader to the writer's next file ID, we're now essentially synchronized.
+                    // Require that the reader file actually advanced: a complete corrupt frame
+                    // returns a bad-read error without rolling, and modulo file IDs can make a
+                    // numeric comparison (or an equality check against the next file ID) match a
+                    // reader file that is still earlier in a wrapped window.
+                    let reader_file_id = self.ledger.get_current_reader_file_id();
+                    if reader_file_id != reader_file_id_before_next
+                        && reader_file_id == self.ledger.get_next_writer_file_id()
+                    {
                         break;
                     }
                 }
