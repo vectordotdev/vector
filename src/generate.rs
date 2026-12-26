@@ -811,7 +811,7 @@ mod tests {
                 interval: 1.0
                 # The total number of lines to output.
                 count: 9223372036854775807
-                # Randomly generated HTTP server logs in JSON format.
+                # The format of the randomly generated output.
                 format: json
                 # Framing configuration.
                 framing:

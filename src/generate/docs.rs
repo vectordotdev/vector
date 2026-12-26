@@ -10,7 +10,7 @@ use std::{
 
 use regex::Regex;
 use serde_json::Value;
-use vector_lib::configurable::schema::generate_root_schema;
+use vector_lib::configurable::{constants, schema::generate_root_schema};
 
 use crate::config::{ConfigBuilder, Format};
 
@@ -286,7 +286,8 @@ fn subschemas<'a>(schema: &'a Value, keyword: &str) -> impl Iterator<Item = &'a 
 /// composition, which is how flattened fields are represented.
 ///
 /// Flattened enums are represented as `oneOf` or `anyOf` alternatives. When an `example` is
-/// given, the alternatives whose tag fields (such as `type` or `mode`) match it are included too.
+/// given, the alternatives whose tag fields (such as `type` or `mode`) match it are included too,
+/// and the tag field itself is described by the enum's tag description.
 fn collect_field_descriptions(
     root: &Value,
     schema: &Value,
@@ -309,6 +310,18 @@ fn collect_field_descriptions(
         collect_field_descriptions(root, subschema, example, fields, depth + 1);
     }
     if let Some(example) = example {
+        if let Some(metadata) = schema.get(constants::METADATA)
+            && let Some(tag) = metadata
+                .get(constants::DOCS_META_ENUM_TAG_FIELD)
+                .and_then(Value::as_str)
+            && example.get(tag).is_some()
+            && let Some(description) = metadata
+                .get(constants::DOCS_META_ENUM_TAG_DESCRIPTION)
+                .and_then(Value::as_str)
+                .and_then(summarize)
+        {
+            fields.entry(tag.to_owned()).or_insert(description);
+        }
         for subschema in subschemas(schema, "oneOf").chain(subschemas(schema, "anyOf")) {
             if matches_tags(root, subschema, example) {
                 collect_field_descriptions(root, subschema, Some(example), fields, depth + 1);
@@ -413,6 +426,11 @@ fn schema_description(root: &Value, schema: &Value) -> Option<String> {
                 .into_iter()
                 .find_map(|keyword| candidate.get(keyword).and_then(Value::as_str))
         })?;
+    summarize(text)
+}
+
+/// Returns the first paragraph of a doc string, flattened into a single line.
+fn summarize(text: &str) -> Option<String> {
     let paragraph = text.split("\n\n").next()?;
     let flattened = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
     let flattened = MARKDOWN_REFERENCE_LINK.replace_all(&flattened, "$1");
@@ -742,6 +760,10 @@ mod tests {
                     "type": "string"
                 },
                 "Mode": {
+                    "_metadata": {
+                        "docs::enum_tag_field": "mode",
+                        "docs::enum_tag_description": "The type of socket to use."
+                    },
                     "oneOf": [
                         {
                             "properties": {
@@ -778,7 +800,7 @@ mod tests {
 
         assert_eq!(fields["topic"], "The topic to write to.");
         assert_eq!(fields["other"], "A templated string.");
-        assert_eq!(fields["mode"], "Listen on UDP.");
+        assert_eq!(fields["mode"], "The type of socket to use.");
         assert_eq!(fields["address"], "The UDP address.");
     }
 
