@@ -73,6 +73,7 @@ where
         let mode = self.mode;
         let id_key_field = self.id_key_field.as_ref();
         let transformer = self.transformer.clone();
+        let mut invalid_id_logged = false;
 
         input
             .scan(self.metric_to_log, |metric_to_log, event| {
@@ -89,6 +90,17 @@ where
             })
             .filter_map(|x| async move { x })
             .filter_map(move |log| {
+                // Log this only once. The sink may receive Vector's own logs, and then a warning
+                // for each event could trigger the next one without end.
+                if !invalid_id_logged
+                    && let Some(kind) = id_key_field.and_then(|key| invalid_id_kind(&log, key))
+                {
+                    invalid_id_logged = true;
+                    warn!(
+                        message = "The value of `id_key` must be a string or an integer. Events with other types are sent without a document ID. This is only logged once.",
+                        kind,
+                    );
+                }
                 future::ready(process_log(log, &mode, id_key_field, &transformer))
             })
             .batched(self.batch_settings.as_byte_size_config())
@@ -112,20 +124,22 @@ where
 }
 
 /// Converts the value of `id_key` to a document ID, which is always a string in Elasticsearch.
-fn document_id(id: Value) -> Option<String> {
+fn document_id(id: &Value) -> Option<String> {
     match id {
         Value::Integer(id) => Some(id.to_string()),
-        Value::Null => None,
-        id => {
-            let document_id = id.to_str_lossy().map(Into::into);
-            if document_id.is_none() {
-                warn!(
-                    message = "The value of `id_key` must be a string or an integer. Sending the event without a document ID.",
-                    kind = id.kind_str(),
-                );
-            }
-            document_id
-        }
+        id => id.to_str_lossy().map(Into::into),
+    }
+}
+
+/// Returns the type of the `id_key` value if it cannot be used as a document ID. A missing or null
+/// value is a valid way to send an event without one.
+pub(super) fn invalid_id_kind<'a>(
+    log: &'a LogEvent,
+    id_key_field: &ConfigValuePath,
+) -> Option<&'a str> {
+    match log.get((PathPrefix::Event, id_key_field))? {
+        Value::Bytes(_) | Value::String(_) | Value::Integer(_) | Value::Null => None,
+        id => Some(id.kind_str()),
     }
 }
 
@@ -147,7 +161,7 @@ pub(super) fn process_log(
 
     let id = id_key_field
         .and_then(|key| log.remove((PathPrefix::Event, key)))
-        .and_then(document_id);
+        .and_then(|id| document_id(&id));
     let document_metadata = match (id, mode.version_type(), mode.version(&log)) {
         (None, _, _) => DocumentMetadata::WithoutId,
         (Some(id), _, None) => DocumentMetadata::Id(id),
