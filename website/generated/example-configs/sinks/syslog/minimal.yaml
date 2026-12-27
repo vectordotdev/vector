@@ -3,5 +3,5 @@ sinks:
     type: syslog
     inputs:
       - my-source-or-transform-id
-    address: 92.12.333.224:5000
+    address: 192.0.2.1:5000
     mode: tcp

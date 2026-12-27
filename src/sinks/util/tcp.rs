@@ -61,8 +61,8 @@ pub struct TcpSinkConfig {
     /// Both IP address and hostname are accepted formats.
     ///
     /// The address _must_ include a port.
-    #[configurable(metadata(docs::examples = "92.12.333.224:5000"))]
-    #[configurable(metadata(docs::examples = "https://somehost:5000"))]
+    #[configurable(metadata(docs::examples = "192.0.2.1:5000"))]
+    #[configurable(metadata(docs::examples = "logs.example.com:5000"))]
     address: String,
 
     keepalive: Option<TcpKeepaliveConfig>,

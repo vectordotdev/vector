@@ -22,7 +22,7 @@ generated: components: sinks: syslog: configuration: {
 			"""
 		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      true
-		type: string: examples: ["92.12.333.224:5000", "https://somehost:5000"]
+		type: string: examples: ["192.0.2.1:5000", "logs.example.com:5000"]
 	}
 	framing: {
 		description: """
