@@ -553,6 +553,36 @@ fn resource_attributes_win_and_distinct_dimension_names_are_preserved() {
     assert_eq!(tags.get("server"), Some("ledger"));
 }
 
+#[test]
+fn otlp_points_share_the_collection_time_of_their_flush() {
+    for size in [0, 32] {
+        let mut graph = Graph::new(ServiceGraphConfig {
+            exponential_histogram_max_size: size,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        graph.record(&event(1, SpanKind::Client, "shop"), now);
+        graph.record(&event(1, SpanKind::Server, "store"), now);
+        graph.finish();
+
+        assert_eq!(graph.metrics.ready.len(), 3);
+        let timestamp = metric(&graph, REQUESTS).timestamp().unwrap();
+        let expected = u64::try_from(timestamp.timestamp_nanos_opt().unwrap()).unwrap();
+        assert_ne!(expected, 0);
+        for metric in graph.metrics.ready {
+            let request = metric_event_to_export_request(metric).unwrap();
+            let exported = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+            let actual = match exported.data.as_ref().unwrap() {
+                Data::Sum(sum) => sum.data_points[0].time_unix_nano,
+                Data::Histogram(h) => h.data_points[0].time_unix_nano,
+                Data::ExponentialHistogram(h) => h.data_points[0].time_unix_nano,
+                _ => panic!("unexpected service graph metric"),
+            };
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
 fn exponential_point(metric: &Metric) -> ExponentialHistogramDataPoint {
     let request = metric_event_to_export_request(metric.clone()).unwrap();
     let exported = &request.resource_metrics[0].scope_metrics[0].metrics[0];
@@ -560,7 +590,10 @@ fn exponential_point(metric: &Metric) -> ExponentialHistogramDataPoint {
     let Some(Data::ExponentialHistogram(histogram)) = &exported.data else {
         panic!("expected native OTLP exponential histogram");
     };
-    assert_eq!(histogram.aggregation_temporality, AggregationTemporality::Delta as i32);
+    assert_eq!(
+        histogram.aggregation_temporality,
+        AggregationTemporality::Delta as i32
+    );
     assert_eq!(histogram.data_points.len(), 1);
     histogram.data_points[0].clone()
 }

@@ -166,6 +166,12 @@ impl Metrics {
         reason = "Vector counters store f64 values"
     )]
     pub(super) fn flush(&mut self) {
+        if self.series.is_empty() {
+            return;
+        }
+        // OTLP requires a collection time. A flush can also be triggered by
+        // capacity or shutdown, so use the actual time for the entire batch.
+        let timestamp = chrono::Utc::now();
         for (labels, series) in self.series.drain() {
             let failed = labels.failed == Some(true);
             let tags = labels.into_tags();
@@ -173,6 +179,7 @@ impl Metrics {
             let mut emit = |name, value, metadata| {
                 self.ready.push(
                     Metric::new_with_metadata(name, MetricKind::Incremental, value, metadata)
+                        .with_timestamp(Some(timestamp))
                         .with_tags(Some(tags.clone())),
                 );
             };

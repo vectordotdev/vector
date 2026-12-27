@@ -232,3 +232,49 @@ pub(super) fn data_point(metric: &Metric) -> Option<ExponentialHistogramDataPoin
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_downscaling_preserves_each_observation() {
+        // Grow the range in both directions, then insert inside the range.
+        // Re-count original samples against the final explicit bounds, without
+        // using the exponential index calculation to build expected counts.
+        let mut samples = vec![Duration::ZERO, Duration::from_secs(1)];
+        for exponent in 0..=29 {
+            samples.push(Duration::from_nanos(1_000_000_000 >> exponent));
+            samples.push(Duration::from_secs(1 << exponent));
+        }
+        for i in 1..=512 {
+            samples.push(Duration::from_micros(i * i * i));
+        }
+
+        for limit in [2, 3, 7, 32, 160, 1024, 16_384] {
+            for _ in 0..2 {
+                let mut histogram = DurationHistogram::new(limit);
+                samples.reverse();
+                for &sample in &samples {
+                    histogram.observe(sample);
+                }
+                let MetricValue::AggregatedHistogram { buckets, count, .. } =
+                    histogram.into_value(&mut EventMetadata::default())
+                else {
+                    panic!("expected a histogram");
+                };
+                assert_eq!(count, u64::try_from(samples.len()).unwrap());
+                assert!(buckets.len() <= limit + 1);
+                assert!(buckets.windows(2).all(|p| p[0].upper_limit < p[1].upper_limit));
+                let mut expected = vec![0_u64; buckets.len()];
+                for sample in &samples {
+                    let seconds = sample.as_secs_f64();
+                    let i = buckets.partition_point(|b| b.upper_limit < seconds);
+                    expected[i] += 1;
+                }
+                let actual: Vec<_> = buckets.iter().map(|b| b.count).collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
