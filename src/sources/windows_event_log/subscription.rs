@@ -682,7 +682,7 @@ impl EventLogSubscription {
                             } else {
                                 system_fields.channel.clone()
                             };
-                            let provider_name = system_fields.provider_name.clone();
+                            let provider_name = system_fields.provider_name.as_str();
                             let task_val = system_fields.task;
                             let opcode_val = system_fields.opcode;
                             let keywords_val = system_fields.keywords;
@@ -694,7 +694,7 @@ impl EventLogSubscription {
                                     metadata::resolve_event_metadata(
                                         &mut self.publisher_cache,
                                         event_handle,
-                                        &provider_name,
+                                        provider_name,
                                         task_val,
                                         opcode_val,
                                         keywords_val,
@@ -706,7 +706,7 @@ impl EventLogSubscription {
                                     metadata::format_event_message(
                                         &mut self.publisher_cache,
                                         event_handle,
-                                        &provider_name,
+                                        provider_name,
                                     )
                                 } else {
                                     None

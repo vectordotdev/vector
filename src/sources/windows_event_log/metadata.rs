@@ -43,12 +43,14 @@ pub(super) fn resolve_event_metadata(
     let opcode_name = resolve(Field::Opcode { task, opcode });
     let keyword_str = resolve(Field::Keywords(keywords));
 
-    let keyword_names = keyword_str.map_or_default(|s| {
+    let keyword_names = if let Some(s) = keyword_str {
         s.split(';')
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect()
-    });
+    } else {
+        Vec::new()
+    };
 
     (task_name, opcode_name, keyword_names)
 }

@@ -59,7 +59,8 @@ impl<H> PublisherCache<H> {
 
 pub(super) struct Publisher<H> {
     pub(super) handle: H,
-    labels: LruCache<Field, Option<String>>,
+    labels: LruCache<Field, Result<String, Instant>>,
+    retry_open_at: Option<Instant>,
     hits: Counter,
     misses: Counter,
 }
@@ -73,6 +74,7 @@ impl<H> Publisher<H> {
         Self {
             handle,
             labels,
+            retry_open_at: None,
             hits,
             misses,
         }
@@ -94,18 +96,39 @@ impl<H> Publisher<H> {
         ) {
             return None;
         }
-        if let Some(value) = self.labels.get(&field) {
+        // A render failure is indistinguishable from a missing label. Retry
+        // both after a delay, without reopening on every unlabelled event.
+        if let Some(value) = self.labels.get(&field)
+            && !matches!(value, Err(retry_at) if Instant::now() >= *retry_at)
+        {
             self.hits.increment(1);
-            return value.clone();
+            return value.as_ref().ok().cloned();
         }
 
         self.misses.increment(1);
         let value = match field {
             Field::Keywords(_) => format(&self.handle),
-            // A transient failure opening the publisher should be retried.
-            Field::Task(_) | Field::Opcode { .. } => format(&open()?),
+            Field::Task(_) | Field::Opcode { .. } => {
+                // Opening failed for the publisher, not an individual field.
+                // Keep serving cached names and using the shared handle.
+                if self
+                    .retry_open_at
+                    .is_some_and(|retry| Instant::now() < retry)
+                {
+                    return None;
+                }
+                let Some(handle) = open() else {
+                    self.retry_open_at = Some(Instant::now() + RETRY_INTERVAL);
+                    return None;
+                };
+                self.retry_open_at = None;
+                format(&handle)
+            }
         };
-        self.labels.put(field, value.clone());
+        self.labels.put(
+            field,
+            value.clone().ok_or_else(|| Instant::now() + RETRY_INTERVAL),
+        );
         value
     }
 }
@@ -175,12 +198,54 @@ mod tests {
     }
 
     #[test]
-    fn failed_open_does_not_poison_cache() {
+    fn failed_render_is_retried_after_backoff() {
         let mut publisher = Publisher::new(0, Counter::noop(), Counter::noop());
         let field = Field::Task(1);
+        assert_eq!(publisher.resolve(field, || Some(1), |_| None), None);
+        assert_eq!(
+            publisher.resolve(field, || unreachable!(), |_| unreachable!()),
+            None
+        );
+        publisher.labels.put(field, Err(Instant::now()));
+        let retry = publisher.resolve(field, || Some(2), |handle| Some(handle.to_string()));
+        assert_eq!(retry.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn failed_fresh_open_backs_off_across_fields_and_keeps_cached_labels() {
+        let mut publisher = Publisher::new(0, Counter::noop(), Counter::noop());
+        let field = Field::Task(1);
+        let cached = Field::Task(2);
+        publisher.resolve(cached, || Some(2), |_| Some("cached".to_string()));
         let missing = publisher.resolve(field, || None, |_| unreachable!());
         assert_eq!(missing, None);
+        assert_eq!(
+            publisher.resolve(
+                Field::Opcode { task: 1, opcode: 1 },
+                || unreachable!(),
+                |_| unreachable!()
+            ),
+            None
+        );
+        assert_eq!(
+            publisher
+                .resolve(cached, || unreachable!(), |_| unreachable!())
+                .as_deref(),
+            Some("cached")
+        );
+        assert_eq!(
+            publisher
+                .resolve(
+                    Field::Keywords(1),
+                    || unreachable!(),
+                    |h| Some(h.to_string())
+                )
+                .as_deref(),
+            Some("0")
+        );
+        publisher.retry_open_at = Some(Instant::now());
         let retried = publisher.resolve(field, || Some(1), |handle| Some(handle.to_string()));
+        assert!(publisher.retry_open_at.is_none());
         assert_eq!(retried.as_deref(), Some("1"));
     }
 

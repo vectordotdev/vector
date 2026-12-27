@@ -35,5 +35,6 @@ try {
     }
 } catch {
     & wevtutil.exe um fixture.man
+    if ($LASTEXITCODE) { throw "Could not unregister $Provider after write failure: $_" }
     throw
 }

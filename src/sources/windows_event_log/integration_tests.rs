@@ -1692,13 +1692,31 @@ async fn test_checkpoint_resume_no_duplicate_record_ids() {
 }
 
 /// Unregister only the temporary provider made by this test, even on panic.
-struct MetadataProvider(std::path::PathBuf);
+struct MetadataProvider(Option<std::path::PathBuf>);
+
+impl MetadataProvider {
+    fn unregister(&mut self) -> std::io::Result<()> {
+        if let Some(manifest) = &self.0 {
+            let status = Command::new("wevtutil.exe")
+                .arg("um")
+                .arg(manifest)
+                .status()?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!(
+                    "wevtutil um {} exited with {status}",
+                    manifest.display()
+                )));
+            }
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
 
 impl Drop for MetadataProvider {
     fn drop(&mut self) {
-        let status = Command::new("wevtutil.exe").arg("um").arg(&self.0).status();
-        if !matches!(&status, Ok(code) if code.success()) {
-            warn!(?status, manifest = %self.0.display(), "Failed to unregister test provider.");
+        if let Err(error) = self.unregister() {
+            warn!(%error, "Failed to unregister test provider.");
         }
     }
 }
@@ -1731,7 +1749,7 @@ async fn test_metadata_names_follow_each_event() {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-    let provider = MetadataProvider(dir.path().join("fixture.man"));
+    let mut provider = MetadataProvider(Some(dir.path().join("fixture.man")));
     let config = WindowsEventLogConfig {
         data_dir: Some(dir.path().to_path_buf()),
         channels: vec![format!("{name}/Operational")],
@@ -1740,9 +1758,27 @@ async fn test_metadata_names_follow_each_event() {
         event_timeout_ms: 500,
         ..Default::default()
     };
-    let events = run_and_assert_source_compliance(config, Duration::from_secs(5), &[]).await;
-    drop(provider);
+    let (tx, mut rx) = SourceSender::new_test();
+    let (trigger, shutdown, _done) = ShutdownSignal::new_wired();
+    let mut cx = SourceContext::new_test(tx, None);
+    cx.shutdown = shutdown;
+    let source = tokio::spawn(config.build(cx).await.expect("build metadata source"));
+    // Time out collection only. Dropping the source future can leave a
+    // blocking subscription task holding the publisher's resource DLL.
+    let events = tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.by_ref().take(4).collect::<Vec<_>>(),
+    )
+    .await;
+    trigger.cancel();
+    source
+        .await
+        .expect("join metadata source")
+        .expect("stop metadata source");
+    provider.unregister().expect("unregister test provider");
     dir.close().expect("remove Windows metadata fixture");
+    let events = events.expect("collect four metadata events");
+    assert!(rx.next().await.is_none(), "unexpected extra metadata event");
     let expected = [
         (101, 1, "Reading", 11, "Read block"),
         (102, 2, "Writing", 11, "Write block"),
