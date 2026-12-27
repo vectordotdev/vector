@@ -156,7 +156,7 @@ impl<'a> ConfigDecanter<'a> {
                 proc_id,
                 msg_id,
             },
-            structured_data: self.get_structured_data(),
+            structured_data: self.get_structured_data(&config.rfc),
             message: self.get_payload(),
         }
     }
@@ -166,11 +166,21 @@ impl<'a> ConfigDecanter<'a> {
             .map(|v| v.to_string_lossy().into_owned())
     }
 
-    fn get_structured_data(&self) -> Option<StructuredData> {
-        self.log
-            .get(event_path!("structured_data"))
-            .and_then(|v| v.as_object().cloned())
-            .map(StructuredData::from)
+    fn get_structured_data(&self, rfc: &SyslogRFC) -> Option<StructuredData> {
+        let fields = self.log.get(event_path!("structured_data"))?.as_object()?;
+        match rfc {
+            SyslogRFC::Rfc3164 => {
+                // This format cannot transmit structured data. Check for its
+                // presence without cloning, flattening, or renaming fields.
+                if !fields.is_empty() {
+                    debug!(
+                        "Structured data present but ignored - RFC 3164 does not support structured data. Consider using RFC 5424 instead."
+                    );
+                }
+                None
+            }
+            SyslogRFC::Rfc5424 => Some(StructuredData::from(fields)),
+        }
     }
 
     fn get_timestamp(&self) -> DateTime<Utc> {
@@ -589,18 +599,7 @@ impl SyslogMessage {
 
         match rfc {
             SyslogRFC::Rfc3164 => {
-                result.push_str(&self.tag.encode_rfc_3164());
-
-                // RFC 3164 does not support structured data
-                if self
-                    .structured_data
-                    .as_ref()
-                    .is_some_and(|sd| !sd.elements.is_empty())
-                {
-                    debug!(
-                        "Structured data present but ignored - RFC 3164 does not support structured data. Consider using RFC 5424 instead."
-                    );
-                }
+                self.tag.write_rfc_3164(&mut result);
 
                 if !self.message.is_empty() {
                     result.push(' ');
@@ -608,11 +607,11 @@ impl SyslogMessage {
                 }
             }
             SyslogRFC::Rfc5424 => {
-                result.push_str(&self.tag.encode_rfc_5424());
+                self.tag.write_rfc_5424(&mut result);
                 result.push(' ');
 
                 match &self.structured_data {
-                    Some(sd) => result.push_str(&sd.encode()),
+                    Some(sd) => sd.write_to(&mut result),
                     None => result.push_str(NIL_VALUE),
                 }
 
@@ -639,35 +638,30 @@ struct Tag {
 }
 
 impl Tag {
-    fn encode_rfc_3164(&self) -> String {
-        // The TAG is limited to `RFC3164_TAG_MAX_LENGTH` characters, including
-        // the terminating ':'. When the full tag does not fit, truncate the
-        // app_name and keep "[proc_id]" intact; if even that is impossible,
-        // drop the proc_id entirely rather than emit a corrupted, unbalanced
-        // "app[123:" tag.
-        if let Some(proc_id) = self.proc_id.as_deref() {
-            let tag = format!("{}[{proc_id}]:", self.app_name);
-            if tag.chars().count() <= RFC3164_TAG_MAX_LENGTH {
-                return tag;
-            }
-
-            let bracket_chars = proc_id.chars().count() + "[]:".len();
-            if bracket_chars < RFC3164_TAG_MAX_LENGTH {
-                let mut app_name = self.app_name.clone();
-                truncate_chars(&mut app_name, RFC3164_TAG_MAX_LENGTH - bracket_chars);
-                return format!("{app_name}[{proc_id}]:");
-            }
+    fn write_rfc_3164(&self, output: &mut String) {
+        // The sanitized fields are ASCII. Keep the entire [proc_id] suffix
+        // only when it leaves room for at least one app character and ':'.
+        let proc_id = self
+            .proc_id
+            .as_deref()
+            .filter(|pid| pid.len() + "[]:".len() < RFC3164_TAG_MAX_LENGTH);
+        let suffix_len = proc_id.map_or(1, |pid| pid.len() + "[]:".len());
+        let limit = RFC3164_TAG_MAX_LENGTH - suffix_len;
+        output.extend(self.app_name.chars().take(limit));
+        if let Some(pid) = proc_id {
+            output.push('[');
+            output.push_str(pid);
+            output.push(']');
         }
-
-        let mut app_name = self.app_name.clone();
-        truncate_chars(&mut app_name, RFC3164_TAG_MAX_LENGTH - 1);
-        format!("{app_name}:")
+        output.push(':');
     }
 
-    fn encode_rfc_5424(&self) -> String {
-        let proc_id_str = self.proc_id.as_deref().unwrap_or(NIL_VALUE);
-        let msg_id_str = self.msg_id.as_deref().unwrap_or(NIL_VALUE);
-        format!("{} {proc_id_str} {msg_id_str}", self.app_name)
+    fn write_rfc_5424(&self, output: &mut String) {
+        output.push_str(&self.app_name);
+        output.push(' ');
+        output.push_str(self.proc_id.as_deref().unwrap_or(NIL_VALUE));
+        output.push(' ');
+        output.push_str(self.msg_id.as_deref().unwrap_or(NIL_VALUE));
     }
 }
 
@@ -678,42 +672,46 @@ struct StructuredData {
 }
 
 impl StructuredData {
-    fn encode(&self) -> String {
+    fn write_to(&self, output: &mut String) {
         if self.elements.is_empty() {
-            NIL_VALUE.to_string()
-        } else {
-            self.elements
-                .iter()
-                .fold(String::new(), |mut acc, (sd_id, sd_params)| {
-                    acc.push('[');
-                    acc.push_str(sd_id);
-                    for (key, value) in sd_params {
-                        acc.push(' ');
-                        acc.push_str(key);
-                        acc.push_str("=\"");
-                        acc.push_str(&escape_sd_value(value));
-                        acc.push('"');
-                    }
-                    acc.push(']');
-                    acc
-                })
+            output.push_str(NIL_VALUE);
+            return;
+        }
+
+        for (sd_id, params) in &self.elements {
+            output.push('[');
+            output.push_str(sd_id);
+            for (key, value) in params {
+                output.push(' ');
+                output.push_str(key);
+                output.push_str("=\"");
+                output.push_str(&escape_sd_value(value));
+                output.push('"');
+            }
+            output.push(']');
         }
     }
 }
 
-impl From<ObjectMap> for StructuredData {
-    fn from(mut fields: ObjectMap) -> Self {
+impl From<&ObjectMap> for StructuredData {
+    fn from(fields: &ObjectMap) -> Self {
         let mut elements = SdFields::default();
+        let mut pending = Vec::new();
 
-        // Insert literal IDs first. A shortened or sanitized name must never
-        // take another element's ID, even if it sorts before the original.
-        for (id, value) in fields.extract_if(|id, _| is_valid_sd_name(id)) {
-            elements.values.insert(id.into(), sd_params(value));
+        // Reserve literal IDs before assigning aliases. Borrow the input so
+        // we only copy the keys and values retained in the output.
+        for (id, value) in fields {
+            if is_valid_sd_name(id) {
+                elements
+                    .values
+                    .insert(id.as_str().to_owned(), sd_params(value));
+            } else {
+                pending.push((id, value));
+            }
         }
 
-        for (sd_id, value) in fields {
-            let sd_id_str: String = sd_id.into();
-            let (local, enterprise) = split_sd_id(&sd_id_str);
+        for (id, value) in pending {
+            let (local, enterprise) = split_sd_id(id);
             let Some(name) = sanitize_sd_name(local) else {
                 debug!("Dropping structured-data element whose SD-ID is empty after sanitization.");
                 continue;
@@ -728,19 +726,26 @@ impl From<ObjectMap> for StructuredData {
     }
 }
 
-fn sd_params(value: Value) -> BTreeMap<String, String> {
-    let Value::Object(mut obj) = value else {
+fn sd_params(value: &Value) -> BTreeMap<String, String> {
+    let Value::Object(obj) = value else {
         return BTreeMap::from([("value".to_owned(), value.to_string_lossy().into_owned())]);
     };
 
     // Literal parameters also take priority over flattened paths and aliases.
     let mut params = SdFields::default();
-    for (key, value) in obj.extract_if(|key, value| {
-        !matches!(value, Value::Object(_)) && is_valid_sd_name(key)
-    }) {
-        params.values.insert(key.into(), sd_param_value(&value));
+    let mut pending = Vec::new();
+    for (key, value) in obj {
+        if !matches!(value, Value::Object(_)) && is_valid_sd_name(key) {
+            params
+                .values
+                .insert(key.as_str().to_owned(), sd_param_value(value));
+        } else {
+            pending.push((key, value));
+        }
     }
-    flatten_object(obj, "", &mut params);
+    for (key, value) in pending {
+        flatten_param(key, value, "", &mut params);
+    }
     params.values
 }
 
@@ -751,24 +756,17 @@ fn sd_param_value(value: &Value) -> String {
     }
 }
 
-/// Flatten nested objects using dotted parameter names.
-fn flatten_object(obj: ObjectMap, prefix: &str, result: &mut SdFields<String>) {
-    for (key, value) in obj {
-        let key_str: String = key.into();
-        let Some(sanitized_key) = sanitize_sd_name(&key_str) else {
-            // An unnamed object contributes no path segment, but its children
-            // can still have valid names. Unnamed leaves cannot be encoded.
-            if let Value::Object(nested) = value {
-                flatten_object(nested, prefix, result);
-            }
-            continue;
-        };
-
-        let full_key = join_sd_name(prefix, sanitized_key);
-        match value {
-            Value::Object(nested) => flatten_object(nested, &full_key, result),
-            leaf => result.insert(full_key, "", sd_param_value(&leaf)),
+fn flatten_param(key: &str, value: &Value, prefix: &str, result: &mut SdFields<String>) {
+    let name = sanitize_sd_name(key).map(|leaf| join_sd_name(prefix, leaf));
+    if let Value::Object(children) = value {
+        // An unnamed object contributes no path segment, but its children
+        // can still have valid names. Unnamed leaves cannot be encoded.
+        let prefix = name.as_deref().unwrap_or(prefix);
+        for (key, child) in children {
+            flatten_param(key, child, prefix, result);
         }
+    } else if let Some(name) = name {
+        result.insert(name, "", sd_param_value(value));
     }
 }
 
@@ -983,6 +981,15 @@ mod tests {
         // RFC 3164 does not support structured data, so it's ignored
         let expected = "<26>Aug 28 18:30:00 test-host.com my-app[12345]: original message";
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn only_rfc5424_prepares_structured_data() {
+        let log = create_test_log();
+        let decanter = ConfigDecanter::new(&log);
+        assert!(decanter.get_structured_data(&SyslogRFC::Rfc3164).is_none());
+        let data = decanter.get_structured_data(&SyslogRFC::Rfc5424).unwrap();
+        assert_eq!(data.elements["metrics"]["retries"], "3");
     }
 
     #[test]
@@ -1255,6 +1262,21 @@ mod tests {
         let output = run_encode(config, Event::Log(log));
         let expected_tag = " this-is-a-very-very-long-applic: ";
         assert!(output.contains(expected_tag), "got: {output}");
+    }
+
+    #[test]
+    fn rfc3164_keeps_a_complete_pid_only_if_one_app_character_fits() {
+        let longest = format!("a[{}]:", "7".repeat(28));
+        for (length, expected) in [(28, longest.as_str()), (29, "app:")] {
+            let tag = Tag {
+                app_name: "app".to_owned(),
+                proc_id: Some("7".repeat(length)),
+                msg_id: None,
+            };
+            let mut output = String::new();
+            tag.write_rfc_3164(&mut output);
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]

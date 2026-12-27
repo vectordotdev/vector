@@ -96,3 +96,8 @@ name = "codecs"
 path = "benches/codecs/main.rs"
 harness = false
 required-features = ["opentelemetry"]
+
+[[bench]]
+name = "syslog"
+harness = false
+required-features = ["syslog"]
