@@ -475,6 +475,8 @@ pub fn parse_request(
         let Some(name) = labels.remove(METRIC_NAME_LABEL) else {
             return Err(ParserError::RequestNoNameLabel);
         };
+        // In the Prometheus data model, an empty label value is the same as no label.
+        labels.retain(|_, value| !value.is_empty());
 
         for sample in timeseries.samples {
             groups.insert_sample(&name, &labels, &sample)?;
@@ -845,6 +847,27 @@ mod test {
     fn parse_request_untyped() {
         let parsed = parse_request(
             write_request!([], [ [__name__ => "one", big => "small"] => [123 @ 1_395_066_367_500] ]),
+            MetadataConflictStrategy::Ignore,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.len(), 1);
+        match_group!(parsed[0], "one", Untyped => |metrics: &MetricMap<SimpleMetric>| {
+            assert_eq!(metrics.len(), 1);
+            assert_eq!(
+                metrics.get_index(0).unwrap(),
+                simple_metric!(Some(1_395_066_367_500), labels!(big => "small"), 123.0)
+            );
+        });
+    }
+
+    #[test]
+    fn parse_request_ignores_empty_labels() {
+        let parsed = parse_request(
+            write_request!(
+                [],
+                [ [__name__ => "one", big => "small", namespace => ""] => [123 @ 1_395_066_367_500] ]
+            ),
             MetadataConflictStrategy::Ignore,
         )
         .unwrap();
