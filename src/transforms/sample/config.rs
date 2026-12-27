@@ -13,7 +13,7 @@ use crate::{
     conditions::AnyCondition,
     config::{
         DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput,
+        TransformOutput, TransformValidation,
     },
     schema,
     template::UnconfinedTemplate,
@@ -277,21 +277,24 @@ impl TransformConfig for SampleConfig {
             .map_err(|e| vec![e.to_string()])
     }
 
-    fn validate_with_context(
-        &self,
-        context: &TransformContext,
-    ) -> Result<Vec<String>, Vec<String>> {
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
         match self
             .exclude
             .as_ref()
             .map(|c| c.validate(&context.enrichment_tables, &context.metrics_storage))
         {
-            Some(Err(e)) => Err(vec![format!("exclude: {e}")]),
-            Some(Ok(warnings)) => Ok(warnings
-                .into_iter()
-                .map(|w| format!("exclude: {w}"))
-                .collect()),
-            None => Ok(Vec::new()),
+            Some(Err(e)) => TransformValidation {
+                warnings: Vec::new(),
+                errors: vec![format!("exclude: {e}")],
+            },
+            Some(Ok(warnings)) => TransformValidation {
+                warnings: warnings
+                    .into_iter()
+                    .map(|w| format!("exclude: {w}"))
+                    .collect(),
+                errors: Vec::new(),
+            },
+            None => TransformValidation::default(),
         }
     }
 

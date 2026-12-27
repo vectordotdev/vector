@@ -5,7 +5,7 @@ use crate::{
     conditions::AnyCondition,
     config::{
         DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput,
+        TransformOutput, TransformValidation,
     },
     schema,
     transforms::Transform,
@@ -92,10 +92,7 @@ impl TransformConfig for WindowConfig {
         )]
     }
 
-    fn validate_with_context(
-        &self,
-        context: &TransformContext,
-    ) -> Result<Vec<String>, Vec<String>> {
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         if let Some(result) = self
@@ -115,10 +112,6 @@ impl TransformConfig for WindowConfig {
             Ok(w) => warnings.extend(w.into_iter().map(|w| format!("flush_when: {w}"))),
             Err(e) => errors.push(format!("flush_when: {e}")),
         }
-        if errors.is_empty() {
-            Ok(warnings)
-        } else {
-            Err(errors)
-        }
+        TransformValidation { warnings, errors }
     }
 }

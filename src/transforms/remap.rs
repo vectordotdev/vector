@@ -36,7 +36,7 @@ use crate::{
     Result,
     config::{
         ComponentKey, DataType, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput, log_schema,
+        TransformOutput, TransformValidation, log_schema,
     },
     event::{Event, LogEvent, TargetEvents, VrlTarget},
     format_vrl_diagnostics,
@@ -279,23 +279,22 @@ impl TransformConfig for RemapConfig {
         Ok(transform)
     }
 
-    fn validate_with_context(
-        &self,
-        context: &TransformContext,
-    ) -> std::result::Result<Vec<String>, Vec<String>> {
-        self.compile_vrl_program(
-            context.enrichment_tables.clone(),
-            context.metrics_storage.clone(),
-            context.merged_schema_definition.clone(),
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
+        TransformValidation::from_result(
+            self.compile_vrl_program(
+                context.enrichment_tables.clone(),
+                context.metrics_storage.clone(),
+                context.merged_schema_definition.clone(),
+            )
+            .map(|(_, warnings, _)| {
+                if warnings.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![warnings]
+                }
+            })
+            .map_err(|e| e.to_string()),
         )
-        .map(|(_, warnings, _)| {
-            if warnings.is_empty() {
-                Vec::new()
-            } else {
-                vec![warnings]
-            }
-        })
-        .map_err(|e| vec![e.to_string()])
     }
 
     fn input(&self) -> Input {

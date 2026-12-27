@@ -6,7 +6,7 @@ use crate::{
     conditions::{AnyCondition, ConditionConfig, VrlConfig},
     config::{
         DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput,
+        TransformOutput, TransformValidation,
     },
     schema,
     sinks::prelude::configurable_component,
@@ -134,10 +134,7 @@ impl TransformConfig for ExclusiveRouteConfig {
         }
     }
 
-    fn validate_with_context(
-        &self,
-        context: &TransformContext,
-    ) -> Result<Vec<String>, Vec<String>> {
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         for route in &self.routes {
@@ -154,11 +151,7 @@ impl TransformConfig for ExclusiveRouteConfig {
             }
         }
 
-        if errors.is_empty() {
-            Ok(warnings)
-        } else {
-            Err(errors)
-        }
+        TransformValidation { warnings, errors }
     }
 
     fn outputs(

@@ -11,7 +11,8 @@ use vrl::{
 use crate::{
     conditions::AnyCondition,
     config::{
-        DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput, schema,
+        DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput,
+        TransformValidation, schema,
     },
     schema::Definition,
     transforms::{
@@ -253,10 +254,7 @@ impl TransformConfig for ReduceConfig {
         }
     }
 
-    fn validate_with_context(
-        &self,
-        context: &TransformContext,
-    ) -> Result<Vec<String>, Vec<String>> {
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         if let Some(result) = self
@@ -279,11 +277,7 @@ impl TransformConfig for ReduceConfig {
                 Err(e) => errors.push(format!("starts_when: {e}")),
             }
         }
-        if errors.is_empty() {
-            Ok(warnings)
-        } else {
-            Err(errors)
-        }
+        TransformValidation { warnings, errors }
     }
 }
 

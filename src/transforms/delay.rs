@@ -13,7 +13,10 @@ use vector_lib::{
 
 use crate::{
     conditions::{AnyCondition, Condition},
-    config::{DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput},
+    config::{
+        DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput,
+        TransformValidation,
+    },
     event::Event,
     schema,
     transforms::{TaskTransform, Transform},
@@ -117,14 +120,21 @@ impl TransformConfig for DelayConfig {
         }
     }
 
-    fn validate_with_context(
-        &self,
-        context: &TransformContext,
-    ) -> Result<Vec<String>, Vec<String>> {
-        self.condition.as_ref().map_or(Ok(Vec::new()), |c| {
-            c.validate(&context.enrichment_tables, &context.metrics_storage)
-                .map_err(|e| vec![format!("condition: {e}")])
-        })
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
+        self.condition
+            .as_ref()
+            .map_or_else(TransformValidation::default, |c| {
+                TransformValidation::from_result(
+                    c.validate(&context.enrichment_tables, &context.metrics_storage)
+                        .map(|warnings| {
+                            warnings
+                                .into_iter()
+                                .map(|w| format!("condition: {w}"))
+                                .collect()
+                        })
+                        .map_err(|e| format!("condition: {e}")),
+                )
+            })
     }
 }
 

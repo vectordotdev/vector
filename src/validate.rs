@@ -328,27 +328,28 @@ fn validate_transforms(opts: &Opts, config: &Config, fmt: &mut Formatter) -> boo
             ..Default::default()
         };
 
-        match transform.inner.validate_with_context(&context) {
-            Ok(transform_warnings) => {
-                warnings.extend(
-                    transform_warnings
-                        .into_iter()
-                        .map(|warning| format!("Transform \"{key}\": {warning}")),
-                );
-            }
-            Err(transform_errors) => {
-                errors.extend(
-                    transform_errors
-                        .into_iter()
-                        .map(|err| format!("Transform \"{key}\": {err}")),
-                );
-            }
-        }
+        let validation = transform.inner.validate_with_context(&context);
+        warnings.extend(
+            validation
+                .warnings
+                .into_iter()
+                .map(|warning| format!("Transform \"{key}\": {warning}")),
+        );
+        errors.extend(
+            validation
+                .errors
+                .into_iter()
+                .map(|err| format!("Transform \"{key}\": {err}")),
+        );
     }
 
     if !errors.is_empty() {
         fmt.title("Transform errors");
         fmt.sub_error(errors);
+        if !warnings.is_empty() {
+            fmt.title("Transform warnings");
+            fmt.sub_warning(warnings);
+        }
         return false;
     }
 

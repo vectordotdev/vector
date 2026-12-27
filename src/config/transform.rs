@@ -27,6 +27,30 @@ use super::{ComponentKey, OutputId, dot_graph::GraphConfig, schema::Options as S
 
 pub type BoxedTransform = Box<dyn TransformConfig>;
 
+/// Diagnostics from validating a transform: non-fatal warnings and fatal
+/// errors are carried together so neither list is dropped when both occur.
+#[derive(Debug, Default)]
+pub struct TransformValidation {
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl TransformValidation {
+    #[must_use]
+    pub fn from_result(result: Result<Vec<String>, String>) -> Self {
+        match result {
+            Ok(warnings) => Self {
+                warnings,
+                errors: Vec::new(),
+            },
+            Err(error) => Self {
+                warnings: Vec::new(),
+                errors: vec![error],
+            },
+        }
+    }
+}
+
 impl Configurable for BoxedTransform {
     fn referenceable_name() -> Option<&'static str> {
         Some("vector::transforms::Transforms")
@@ -271,18 +295,11 @@ pub trait TransformConfig: DynClone + NamedComponent + core::fmt::Debug + Send +
     /// Only called from `vector validate` (via `validate_transforms`), not during normal startup
     /// because `build()` performs equivalent checks with real resources.
     ///
-    /// On success, returns any non-fatal compilation warnings (for example
-    /// VRL warnings) so `vector validate --deny-warnings` can fail on them.
-    ///
-    /// # Errors
-    ///
-    /// If validation does not succeed, an error variant containing a list of all validation errors
-    /// is returned.
-    fn validate_with_context(
-        &self,
-        _context: &TransformContext,
-    ) -> Result<Vec<String>, Vec<String>> {
-        Ok(Vec::new())
+    /// Returns non-fatal compilation warnings (for example VRL warnings, so
+    /// `vector validate --deny-warnings` can fail on them) together with any
+    /// validation errors, so warnings are not dropped when errors also occur.
+    fn validate_with_context(&self, _context: &TransformContext) -> TransformValidation {
+        TransformValidation::default()
     }
 
     /// Whether or not concurrency should be enabled for this transform.
