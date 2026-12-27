@@ -1,10 +1,44 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use vector_lib::event::{
     EventFinalizers, EventMetadata, Metric, MetricKind, MetricTags, MetricValue, metric::Bucket,
 };
 
 use super::ServiceGraphConfig;
+
+/// Dimensions are in config order, always client then server. Build the
+/// output tag map once per series per flush instead of once per request.
+#[derive(Eq, Hash, PartialEq)]
+pub(super) struct Labels {
+    pub(super) client: String,
+    pub(super) server: String,
+    pub(super) connection: &'static str,
+    pub(super) failed: Option<bool>,
+    pub(super) virtual_side: Option<&'static str>,
+    pub(super) dimensions: Vec<(Arc<str>, String)>,
+}
+
+impl Labels {
+    fn into_tags(self) -> MetricTags {
+        let mut tags = MetricTags::from([
+            ("client".into(), self.client),
+            ("server".into(), self.server),
+            ("connection_type".into(), self.connection.into()),
+        ]);
+        if let Some(failed) = self.failed {
+            tags.insert("failed".into(), failed.to_string());
+        }
+        if let Some(side) = self.virtual_side {
+            tags.insert("virtual_node".into(), side);
+        }
+        tags.extend(
+            self.dimensions
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value)),
+        );
+        tags
+    }
+}
 
 #[derive(Default)]
 struct Histogram {
@@ -52,7 +86,7 @@ struct Series {
 
 #[derive(Default)]
 pub(super) struct Metrics {
-    series: HashMap<MetricTags, Series>,
+    series: HashMap<Labels, Series>,
     pub(super) ready: Vec<Metric>,
 }
 
@@ -60,7 +94,7 @@ impl Metrics {
     fn series(
         &mut self,
         config: &ServiceGraphConfig,
-        tags: MetricTags,
+        tags: Labels,
         finalizers: EventFinalizers,
     ) -> &mut Series {
         if self.series.len() >= config.max_series && !self.series.contains_key(&tags) {
@@ -74,7 +108,7 @@ impl Metrics {
     pub(super) fn observe(
         &mut self,
         config: &ServiceGraphConfig,
-        tags: MetricTags,
+        tags: Labels,
         client: f64,
         server: f64,
         finalizers: EventFinalizers,
@@ -92,7 +126,7 @@ impl Metrics {
     pub(super) fn unmatched(
         &mut self,
         config: &ServiceGraphConfig,
-        tags: MetricTags,
+        tags: Labels,
         dropped: bool,
         finalizers: EventFinalizers,
     ) {
@@ -109,7 +143,9 @@ impl Metrics {
         reason = "Vector counters store f64 values"
     )]
     pub(super) fn flush(&mut self) {
-        for (tags, series) in self.series.drain() {
+        for (labels, series) in self.series.drain() {
+            let failed = labels.failed == Some(true);
+            let tags = labels.into_tags();
             let metadata = EventMetadata::default().with_finalizers(series.finalizers);
             let mut emit = |name, value| {
                 self.ready.push(
@@ -137,7 +173,7 @@ impl Metrics {
                 }
             }
             if series.requests > 0 {
-                if tags.get("failed") == Some("true") {
+                if failed {
                     emit(
                         "traces_service_graph_request_failed_total",
                         MetricValue::Counter {

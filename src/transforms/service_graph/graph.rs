@@ -1,30 +1,42 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
+use lru::LruCache;
 use tokio::time::Instant;
 use vector_lib::event::{
-    EventFinalizers, MetricTags,
+    EventFinalizers,
     typed_trace::{AttrValue, Resource, Span, SpanId, SpanKind, SpanStatus, TraceEvent, TraceId},
 };
 
-use super::{ServiceGraphConfig, dimension_label, metrics::Metrics};
+use super::{
+    ServiceGraphConfig,
+    metrics::{Labels, Metrics},
+};
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct Key {
-    trace: TraceId,
-    parent: SpanId,
-    messaging: bool,
+struct Id(TraceId, SpanId);
+
+/// One slot per pending endpoint. A linked consumer can wait on several producers.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Slot {
+    Request(Id),
+    Producer(Id),
+    Consumer { producer: Id, consumer: Id },
 }
 
 /// Keep only the fields used to build metrics, never a whole trace.
 #[derive(Clone)]
 struct Endpoint {
-    id: SpanId,
     service: String,
     kind: SpanKind,
     duration: f64,
     failed: bool,
-    dimensions: Vec<(String, String)>,
-    virtual_peer: Option<String>,
+    dimensions: Vec<(Arc<str>, String)>,
+    virtual_peer: Option<Cow<'static, str>>,
     finalizers: EventFinalizers,
 }
 
@@ -32,52 +44,52 @@ impl Endpoint {
     const fn outbound(&self) -> bool {
         matches!(self.kind, SpanKind::Client | SpanKind::Producer)
     }
-
-    fn tags(&self, peer: &str, connection: &str) -> MetricTags {
-        let (client, server) = if self.outbound() {
-            (self.service.as_str(), peer)
-        } else {
-            (peer, self.service.as_str())
-        };
-        MetricTags::from([
-            ("client".into(), client.to_owned()),
-            ("server".into(), server.to_owned()),
-            ("connection_type".into(), connection.to_owned()),
-        ])
-    }
 }
 
 struct Pending {
     received: Instant,
-    first: Endpoint,
-    // Multiple consumers may reference one producer before it arrives.
-    consumers: Vec<Endpoint>,
+    endpoint: Endpoint,
+    // Matched producers remain available for fan-out until their own deadline.
     matched: bool,
 }
 
 pub(super) struct Graph {
     pub(super) config: ServiceGraphConfig,
     pub(super) metrics: Metrics,
-    pending: HashMap<Key, Pending>,
-    size: usize,
+    // All slots have the same TTL. Only peek (never promote) on lookup so
+    // arrival order is also expiration order, even for duplicate spans.
+    pending: LruCache<Slot, Pending>,
+    consumers: HashMap<Id, HashSet<Id>>,
     ttl: Duration,
-    // Earliest possible expiration. Avoid scanning a full store on every miss.
-    oldest: Option<Instant>,
+    dimension_names: Vec<(Arc<str>, Arc<str>)>,
 }
 
 impl Graph {
     pub(super) fn new(config: ServiceGraphConfig) -> Self {
+        let dimension_names = config
+            .dimensions
+            .iter()
+            .map(|key| {
+                (
+                    format!("client_{key}").into(),
+                    format!("server_{key}").into(),
+                )
+            })
+            .collect();
         Self {
             ttl: Duration::from_millis(config.store.ttl_ms),
             config,
             metrics: Metrics::default(),
-            pending: HashMap::new(),
-            size: 0,
-            oldest: None,
+            // Enforce max_items explicitly so a full store rejects new spans
+            // instead of silently evicting existing ones. Allocate on demand.
+            pending: LruCache::unbounded(),
+            consumers: HashMap::new(),
+            dimension_names,
         }
     }
 
     pub(super) fn record(&mut self, trace: &TraceEvent, now: Instant) {
+        self.expire(now);
         let resource = trace.resource();
         let Some(service) = resource.service.as_deref().filter(|s| !s.is_empty()) else {
             return;
@@ -88,14 +100,15 @@ impl Graph {
                 SpanKind::Server | SpanKind::Consumer => false,
                 _ => continue,
             };
-            let side = if outbound { "client" } else { "server" };
             let dimensions = self
                 .config
                 .dimensions
                 .iter()
-                .filter_map(|key| {
+                .zip(&self.dimension_names)
+                .filter_map(|(key, (client, server))| {
                     let value = attribute(resource, span, key)?;
-                    Some((format!("{side}_{}", dimension_label(key)), value))
+                    let label = if outbound { client } else { server };
+                    Some((Arc::clone(label), value))
                 })
                 .collect();
             let virtual_peer = if self.config.virtual_node_peer_attributes.is_empty() {
@@ -107,14 +120,15 @@ impl Graph {
                             .virtual_node_peer_attributes
                             .iter()
                             .find_map(|key| scalar(span.attributes.get(key)?))
-                            .unwrap_or_else(|| "unknown".into()),
+                            .map_or(Cow::Borrowed("unknown"), Cow::Owned),
                     ),
-                    SpanKind::Server if span.parent_span_id.is_none() => Some("user".into()),
+                    SpanKind::Server if span.parent_span_id.is_none() => {
+                        Some(Cow::Borrowed("user"))
+                    }
                     _ => None,
                 }
             };
             let endpoint = Endpoint {
-                id: span.span_id,
                 service: service.to_owned(),
                 kind: span.kind,
                 duration: span.duration.as_secs_f64(),
@@ -131,106 +145,101 @@ impl Graph {
                     .find_map(|key| attribute(resource, span, key))
             {
                 let duration = endpoint.duration;
-                self.complete(endpoint, &db, duration, "database", "");
+                self.complete(endpoint, db, duration, "database", "");
                 continue;
             }
-            if span.kind == SpanKind::Consumer && !span.links.is_empty() {
-                for link in &span.links {
-                    let key = Key {
-                        trace: link.trace_id,
-                        parent: link.span_id,
-                        messaging: true,
-                    };
-                    self.insert(key, endpoint.clone(), now);
+            let id = Id(trace.trace_id(), span.span_id);
+            let parent = Id(
+                trace.trace_id(),
+                span.parent_span_id.unwrap_or(span.span_id),
+            );
+            match span.kind {
+                SpanKind::Producer => self.producer(id, endpoint, now),
+                SpanKind::Consumer => {
+                    // A batch can contain repeated links to the same producer.
+                    match span.links.as_slice() {
+                        [] => self.consumer(parent, id, endpoint, now),
+                        [link] => self.consumer(Id(link.trace_id, link.span_id), id, endpoint, now),
+                        links => {
+                            let mut seen = HashSet::new();
+                            for link in links {
+                                let producer = Id(link.trace_id, link.span_id);
+                                if seen.insert(producer) {
+                                    self.consumer(producer, id, endpoint.clone(), now);
+                                }
+                            }
+                        }
+                    }
                 }
-            } else {
-                let key = Key {
-                    trace: trace.trace_id(),
-                    parent: if outbound {
-                        span.span_id
-                    } else {
-                        span.parent_span_id.unwrap_or(span.span_id)
-                    },
-                    messaging: matches!(span.kind, SpanKind::Consumer | SpanKind::Producer),
-                };
-                self.insert(key, endpoint, now);
+                _ => self.request(if outbound { id } else { parent }, endpoint, now),
             }
         }
     }
 
-    fn insert(&mut self, key: Key, endpoint: Endpoint, now: Instant) {
-        // A full store must release expired entries before rejecting new keys.
-        if self.size >= self.config.store.max_items
-            && self
-                .oldest
-                .is_some_and(|start| now.duration_since(start) >= self.ttl)
-        {
-            self.expire(now);
-        }
-        // Enforce TTL even when the expiration timer has not fired yet.
-        if let Some(mut entry) = self.pending.remove(&key) {
-            self.size -= 1 + entry.consumers.len();
-            if now.duration_since(entry.received) >= self.ttl {
-                self.expired(entry);
-            } else if entry.first.outbound() != endpoint.outbound() {
-                let (client, server) = if endpoint.outbound() {
-                    (endpoint, entry.first)
-                } else {
-                    (entry.first, endpoint)
-                };
-                if key.messaging {
-                    self.pair(client.clone(), server);
-                    for consumer in entry.consumers {
-                        self.pair(client.clone(), consumer);
-                    }
-                    // Retain the producer for fan-out until the original deadline.
-                    self.pending.insert(
-                        key,
-                        Pending {
-                            first: client,
-                            matched: true,
-                            consumers: Vec::new(),
-                            received: entry.received,
-                        },
-                    );
-                    self.size += 1;
-                } else {
-                    self.pair(client, server);
-                }
-                return;
-            } else {
-                // A duplicate half must not match itself or reset the timeout.
-                self.size += 1 + entry.consumers.len();
-                if endpoint.kind == SpanKind::Consumer
-                    && endpoint.id != entry.first.id
-                    && !entry.consumers.iter().any(|s| s.id == endpoint.id)
-                {
-                    if self.size < self.config.store.max_items {
-                        entry.consumers.push(endpoint);
-                        self.size += 1;
-                    } else {
-                        self.unmatched(endpoint, true);
-                    }
-                }
-                self.pending.insert(key, entry);
+    fn request(&mut self, id: Id, endpoint: Endpoint, now: Instant) {
+        let slot = Slot::Request(id);
+        if let Some(other) = self.pending.peek(&slot) {
+            if other.endpoint.kind == endpoint.kind {
                 return;
             }
+            let other = self.pending.pop(&slot).expect("present above").endpoint;
+            if endpoint.outbound() {
+                self.pair(endpoint, other);
+            } else {
+                self.pair(other, endpoint);
+            }
+        } else {
+            self.store(slot, endpoint, now, false);
         }
-        if self.size >= self.config.store.max_items {
-            self.unmatched(endpoint, true);
+    }
+
+    fn producer(&mut self, id: Id, producer: Endpoint, now: Instant) {
+        let slot = Slot::Producer(id);
+        if self.pending.contains(&slot) {
             return;
         }
-        self.oldest.get_or_insert(now);
-        self.pending.insert(
-            key,
+        let waiting = self.consumers.remove(&id);
+        let matched = waiting.is_some();
+        if let Some(consumers) = waiting {
+            for consumer in consumers {
+                let slot = Slot::Consumer {
+                    producer: id,
+                    consumer,
+                };
+                let pending = self.pending.pop(&slot).expect("indexed consumer");
+                self.pair(producer.clone(), pending.endpoint);
+            }
+        }
+        self.store(slot, producer, now, matched);
+    }
+
+    fn consumer(&mut self, producer: Id, consumer: Id, endpoint: Endpoint, now: Instant) {
+        if let Some(pending) = self.pending.peek_mut(&Slot::Producer(producer)) {
+            pending.matched = true;
+            let client = pending.endpoint.clone();
+            self.pair(client, endpoint);
+            return;
+        }
+        let slot = Slot::Consumer { producer, consumer };
+        if !self.pending.contains(&slot) && self.store(slot, endpoint, now, false) {
+            self.consumers.entry(producer).or_default().insert(consumer);
+        }
+    }
+
+    fn store(&mut self, slot: Slot, endpoint: Endpoint, received: Instant, matched: bool) -> bool {
+        if self.pending.len() >= self.config.store.max_items {
+            self.unmatched(endpoint, true);
+            return false;
+        }
+        self.pending.put(
+            slot,
             Pending {
-                first: endpoint,
-                consumers: Vec::new(),
-                received: now,
-                matched: false,
+                received,
+                endpoint,
+                matched,
             },
         );
-        self.size += 1;
+        true
     }
 
     fn pair(&mut self, mut client: Endpoint, server: Endpoint) {
@@ -242,30 +251,37 @@ impl Graph {
         client.failed |= server.failed;
         client.dimensions.extend(server.dimensions);
         client.finalizers.merge(server.finalizers);
-        self.complete(client, &server.service, server.duration, connection, "");
+        self.complete(client, server.service, server.duration, connection, "");
     }
 
     fn complete(
         &mut self,
         endpoint: Endpoint,
-        peer: &str,
+        peer: String,
         peer_duration: f64,
-        connection: &str,
-        virtual_side: &str,
+        connection: &'static str,
+        virtual_side: &'static str,
     ) {
-        let mut tags = endpoint.tags(peer, connection);
-        tags.insert("failed".into(), endpoint.failed.to_string());
-        if self.config.virtual_node_extra_label {
-            tags.insert("virtual_node".into(), virtual_side.to_owned());
-        }
-        let (client, server) = if endpoint.outbound() {
-            (endpoint.duration, peer_duration)
+        let (client, server, client_duration, server_duration) = if endpoint.outbound() {
+            (endpoint.service, peer, endpoint.duration, peer_duration)
         } else {
-            (peer_duration, endpoint.duration)
+            (peer, endpoint.service, peer_duration, endpoint.duration)
         };
-        tags.extend(endpoint.dimensions);
-        self.metrics
-            .observe(&self.config, tags, client, server, endpoint.finalizers);
+        let labels = Labels {
+            client,
+            server,
+            connection,
+            failed: Some(endpoint.failed),
+            virtual_side: self.config.virtual_node_extra_label.then_some(virtual_side),
+            dimensions: endpoint.dimensions,
+        };
+        self.metrics.observe(
+            &self.config,
+            labels,
+            client_duration,
+            server_duration,
+            endpoint.finalizers,
+        );
     }
 
     fn unmatched(&mut self, endpoint: Endpoint, dropped: bool) {
@@ -274,63 +290,74 @@ impl Graph {
         } else {
             ""
         };
-        let tags = endpoint.tags("", connection);
+        let (client, server) = if endpoint.outbound() {
+            (endpoint.service, String::new())
+        } else {
+            (String::new(), endpoint.service)
+        };
+        let labels = Labels {
+            client,
+            server,
+            connection,
+            failed: None,
+            virtual_side: None,
+            dimensions: Vec::new(),
+        };
         self.metrics
-            .unmatched(&self.config, tags, dropped, endpoint.finalizers);
+            .unmatched(&self.config, labels, dropped, endpoint.finalizers);
     }
 
-    fn expired(&mut self, entry: Pending) {
-        if entry.matched {
+    fn expire_oldest(&mut self) {
+        let (slot, pending) = self.pending.pop_lru().expect("nonempty store");
+        if let Slot::Consumer { producer, consumer } = slot {
+            let consumers = self.consumers.get_mut(&producer).expect("indexed producer");
+            consumers.remove(&consumer);
+            if consumers.is_empty() {
+                self.consumers.remove(&producer);
+            }
+        }
+        if pending.matched {
             return;
         }
-        let mut endpoint = entry.first;
+        let mut endpoint = pending.endpoint;
         if let Some(peer) = endpoint.virtual_peer.take() {
             let side = if endpoint.outbound() {
                 "server"
             } else {
                 "client"
             };
-            self.complete(endpoint, &peer, 0.0, "virtual_node", side);
+            self.complete(endpoint, peer.into_owned(), 0.0, "virtual_node", side);
         } else {
             self.unmatched(endpoint, false);
-        }
-        for consumer in entry.consumers {
-            self.unmatched(consumer, false);
         }
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        let expired: Vec<_> = self
+        while self
             .pending
-            .extract_if(|_, entry| now.duration_since(entry.received) >= self.ttl)
-            .collect();
-        self.oldest = self.pending.values().map(|entry| entry.received).min();
-        for (_, entry) in expired {
-            self.size -= 1 + entry.consumers.len();
-            self.expired(entry);
+            .peek_lru()
+            .is_some_and(|(_, p)| now.duration_since(p.received) >= self.ttl)
+        {
+            self.expire_oldest();
         }
     }
 
     pub(super) fn finish(&mut self) {
-        for (_, entry) in std::mem::take(&mut self.pending) {
-            self.expired(entry);
+        while !self.pending.is_empty() {
+            self.expire_oldest();
         }
-        self.size = 0;
-        self.oldest = None;
         self.metrics.flush();
     }
 }
 
 fn attribute(resource: &Resource, span: &Span, key: &str) -> Option<String> {
-    if let Some(value) = span.attributes.get(key) {
-        return scalar(value);
-    }
-    match key {
+    let resource_value = match key {
         "service.name" => resource.service.clone(),
         "host.name" => resource.host.clone(),
         "deployment.environment.name" | "deployment.environment" => resource.environment.clone(),
-        _ => scalar(resource.attributes.get(key)?),
-    }
+        _ => resource.attributes.get(key).and_then(scalar),
+    };
+    resource_value.or_else(|| scalar(span.attributes.get(key)?))
 }
 
 fn scalar(value: &AttrValue) -> Option<String> {

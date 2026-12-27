@@ -48,13 +48,13 @@ fn generate_config() {
 }
 
 #[test]
-fn rejects_invalid_limits_and_ambiguous_dimensions() {
+fn rejects_invalid_limits_and_duplicate_dimensions() {
     let mut config = ServiceGraphConfig::default();
     assert!(config.validate().is_ok());
     config.store.max_items = 0;
     assert!(config.validate().is_err());
     config.store.max_items = 1;
-    config.dimensions = vec!["http.method".into(), "http_method".into()];
+    config.dimensions = vec!["http.method".into(), "http.method".into()];
     assert!(config.validate().is_err());
     config.dimensions.clear();
     for bounds in [
@@ -104,7 +104,7 @@ fn reversed_pairs_aggregate_with_dimensions_and_failure_on_either_side() {
         ("server", "cart"),
         ("failed", "true"),
         ("connection_type", ""),
-        ("client_http_method", "POST"),
+        ("client_http.method", "POST"),
         ("server_region", "us"),
     ] {
         assert_eq!(tags.get(key), Some(value));
@@ -362,22 +362,189 @@ fn series_limit_flushes_without_losing_the_next_edge() {
 }
 
 #[test]
-fn linked_consumer_correlates_across_traces() {
-    use vector_lib::event::typed_trace::SpanLink;
+fn consumer_and_producer_ttls_start_at_their_own_arrivals() {
     let mut graph = Graph::new(ServiceGraphConfig::default());
-    let now = Instant::now();
-    let mut consumer = event(2, SpanKind::Consumer, "worker");
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut consumer = event(1, SpanKind::Consumer, "worker");
+    graph.record(&consumer, at(0));
+    consumer.spans_mut()[0].span_id = SpanId::new(3).unwrap();
+    graph.record(&consumer, at(1800));
+    graph.expire(at(2000));
+    graph.record(&event(1, SpanKind::Producer, "queue"), at(2100));
+    consumer.spans_mut()[0].span_id = SpanId::new(4).unwrap();
+    graph.record(&consumer, at(4000));
+    graph.finish();
+    counter(&graph, UNPAIRED, 1.0);
+    counter(&graph, REQUESTS, 2.0);
+}
+
+fn linked_consumer(trace: u128) -> TraceEvent {
+    use vector_lib::event::typed_trace::{
+        Attributes, DroppedCount, OtlpSpanFlags, SpanLink, TraceState,
+    };
+    let mut consumer = event(trace, SpanKind::Consumer, "worker");
     consumer.spans_mut()[0].links.push(SpanLink {
         trace_id: TraceId::new(1).unwrap(),
         span_id: SpanId::new(1).unwrap(),
-        trace_state: Default::default(),
-        flags: Default::default(),
-        attributes: Default::default(),
-        dropped_attributes_count: Default::default(),
+        trace_state: TraceState::default(),
+        flags: OtlpSpanFlags::default(),
+        attributes: Attributes::default(),
+        dropped_attributes_count: DroppedCount::default(),
     });
-    graph.record(&consumer, now);
+    consumer
+}
+
+#[test]
+fn same_span_id_in_distinct_consumer_traces_is_not_a_duplicate() {
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let now = Instant::now();
+    graph.record(&linked_consumer(2), now);
+    graph.record(&linked_consumer(3), now);
     graph.record(&event(1, SpanKind::Producer, "queue"), now);
+    graph.finish();
+    counter(&graph, REQUESTS, 2.0);
+}
+
+#[test]
+fn repeated_links_to_one_producer_count_once() {
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let now = Instant::now();
+    let mut consumer = linked_consumer(2);
+    let links = &mut consumer.spans_mut()[0].links;
+    links.push(links[0].clone());
+    graph.record(&event(1, SpanKind::Producer, "queue"), now);
+    graph.record(&consumer, now);
+    graph.finish();
+    counter(&graph, REQUESTS, 1.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_input_expires_and_flushes_without_waiting_for_shutdown() {
+    let graph = Box::new(Graph::new(ServiceGraphConfig {
+        store_expiration_loop_ms: 100,
+        metrics_flush_interval_ms: 750,
+        ..Default::default()
+    }));
+    let input = futures::stream::iter([flattened()])
+        .chain(futures::stream::pending())
+        .boxed();
+    let mut output = graph.transform(input);
+    let start = Instant::now();
+    let first = tokio::time::timeout(Duration::from_secs(3), output.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.as_metric().name(), REQUESTS);
+    assert_eq!(
+        first.as_metric().tag_value("server").as_deref(),
+        Some("unknown")
+    );
+    assert_eq!(start.elapsed(), Duration::from_millis(2250));
+}
+
+#[tokio::test]
+async fn both_inputs_wait_for_all_metrics_and_observe_delivery_errors() {
+    use crate::event::{BatchNotifier, BatchStatus, EventStatus};
+
+    let (client, mut client_rx) = BatchNotifier::new_with_receiver();
+    let (server, mut server_rx) = BatchNotifier::new_with_receiver();
+    let input = futures::stream::iter([
+        flattened().with_batch_notifier(&client),
+        preserved().with_batch_notifier(&server),
+    ])
+    .boxed();
+    drop((client, server));
+    let graph = Box::new(Graph::new(ServiceGraphConfig::default()));
+    let mut output: Vec<_> = graph.transform(input).collect().await;
+    assert_eq!(output.len(), 3);
+    let last = output.pop().unwrap();
+    for metric in output {
+        metric.metadata().update_status(EventStatus::Delivered);
+    }
+    assert!(client_rx.try_recv().is_err());
+    assert!(server_rx.try_recv().is_err());
+    last.metadata().update_status(EventStatus::Errored);
+    drop(last);
+    assert_eq!(client_rx.try_recv(), Ok(BatchStatus::Errored));
+    assert_eq!(server_rx.try_recv(), Ok(BatchStatus::Errored));
+}
+
+#[test]
+fn duplicate_does_not_extend_deadline_or_evict_another_request() {
+    let start = Instant::now();
+    let mut config = ServiceGraphConfig::default();
+    config.store.max_items = 2;
+    let mut graph = Graph::new(config);
+    let first = event(1, SpanKind::Client, "shop");
+    graph.record(&first, start);
+    graph.record(
+        &event(2, SpanKind::Client, "shop"),
+        start + Duration::from_secs(1),
+    );
+    graph.record(&first, start + Duration::from_millis(1999));
+    graph.expire(start + Duration::from_secs(2));
+    graph.metrics.flush();
+    counter(&graph, REQUESTS, 1.0);
+    assert_eq!(
+        metric(&graph, REQUESTS)
+            .tag_value("connection_type")
+            .as_deref(),
+        Some("virtual_node")
+    );
+    graph.metrics.ready.clear();
+    graph.record(
+        &event(2, SpanKind::Server, "api"),
+        start + Duration::from_secs(2),
+    );
     graph.finish();
     counter(&graph, REQUESTS, 1.0);
     assert_eq!(graph.metrics.ready.len(), 3);
+}
+
+#[test]
+fn fan_out_at_capacity_drops_only_excess_and_reclaims_slots() {
+    let mut config = ServiceGraphConfig::default();
+    config.store.max_items = 256;
+    let mut graph = Graph::new(config);
+    let start = Instant::now();
+    for i in 2..=258 {
+        graph.record(&linked_consumer(i), start);
+    }
+    graph.record(&event(1, SpanKind::Producer, "queue"), start);
+    graph.record(&linked_consumer(259), start);
+    graph.expire(start + Duration::from_secs(2));
+    graph.finish();
+    counter(&graph, REQUESTS, 257.0);
+    counter(&graph, DROPPED, 1.0);
+    assert_eq!(graph.metrics.ready.len(), 4);
+}
+
+#[test]
+fn resource_attributes_win_and_distinct_dimension_names_are_preserved() {
+    let config = ServiceGraphConfig {
+        dimensions: vec!["http.method".into(), "http_method".into()],
+        ..Default::default()
+    };
+    config.validate().unwrap();
+    let mut graph = Graph::new(config);
+    let mut client = event(1, SpanKind::Client, "api");
+    client
+        .resource_mut()
+        .attributes
+        .insert("db.name", "ledger".into());
+    client
+        .resource_mut()
+        .attributes
+        .insert("http.method", "GET".into());
+    let attrs = &mut client.spans_mut()[0].attributes;
+    attrs.insert("db.name", "ignored".into());
+    attrs.insert("http.method", "POST".into());
+    attrs.insert("http_method", "other".into());
+    graph.record(&client, Instant::now());
+    graph.finish();
+    let tags = metric(&graph, REQUESTS).tags().unwrap();
+    assert_eq!(tags.get("client_http.method"), Some("GET"));
+    assert_eq!(tags.get("client_http_method"), Some("other"));
+    assert_eq!(tags.get("server"), Some("ledger"));
 }

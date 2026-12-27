@@ -1,0 +1,10 @@
+transforms:
+  my_transform_id:
+    type: service_graph
+    inputs:
+      - my-source-or-transform-id
+    max_series: 10000
+    measure_cpu_usage: false
+    metrics_flush_interval_ms: 60000
+    store_expiration_loop_ms: 2000
+    virtual_node_extra_label: false

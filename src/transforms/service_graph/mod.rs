@@ -43,7 +43,9 @@ pub struct ServiceGraphConfig {
     pub store: StoreConfig,
     /// Explicit upper bounds for latency histograms, in seconds.
     pub latency_histogram_buckets: Vec<f64>,
-    /// Additional span or resource attributes to include as client and server tags.
+    /// Additional scalar attributes to include as client and server tags.
+    /// Resource attributes take precedence over span attributes. Attribute names
+    /// are preserved, so `http.method` produces `client_http.method` on clients.
     /// Use low-cardinality attributes to limit the number of metric series.
     pub dimensions: Vec<String>,
     /// Ordered attributes identifying a database on a client span.
@@ -121,16 +123,12 @@ impl ServiceGraphConfig {
         }
         let mut labels = std::collections::HashSet::new();
         for dimension in &self.dimensions {
-            if dimension.is_empty() || !labels.insert(dimension_label(dimension)) {
+            if dimension.is_empty() || !labels.insert(dimension) {
                 return Err("dimensions must produce distinct nonempty tag names".into());
             }
         }
         Ok(())
     }
-}
-
-fn dimension_label(key: &str) -> String {
-    key.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_")
 }
 
 impl_generate_config_from_default!(ServiceGraphConfig);
