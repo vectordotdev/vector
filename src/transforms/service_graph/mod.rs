@@ -22,6 +22,7 @@ use crate::{
     transforms::{TaskTransform, Transform},
 };
 
+mod delivery;
 mod graph;
 mod metrics;
 #[cfg(test)]
@@ -74,8 +75,9 @@ pub struct ServiceGraphConfig {
 #[derive(Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct StoreConfig {
-    /// Maximum number of pending endpoints. Each distinct producer a consumer
-    /// waits for uses one slot. A full store still accepts matches.
+    /// Maximum number of pending endpoints. A consumer uses a slot per
+    /// distinct link with room for a fallback parent in the first slot.
+    /// A full store still accepts matches.
     pub max_items: usize,
     /// Maximum wait for a matching span in milliseconds, measured from arrival.
     pub ttl_ms: u64,

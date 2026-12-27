@@ -94,7 +94,9 @@ components: transforms: service_graph: {
 				A producer can match multiple consumers until its own timeout.
 				Vector remembers up to `store.max_items` recent producer and consumer
 				pairs to avoid counting repeated deliveries. Replays after eviction or
-				expiration can still count again.
+				expiration can still count again. With acknowledgements enabled,
+				retries of a failed pair can produce new metrics. A duplicate that
+				arrives during delivery shares the original result.
 				Each span needs a resource with a nonempty `service.name`.
 
 				For each edge, Vector emits `traces_service_graph_request_total`,
@@ -140,8 +142,10 @@ components: transforms: service_graph: {
 				to `user`. The missing side has zero duration.
 
 				Other unmatched spans increment `traces_service_graph_unpaired_spans_total`.
-				A consumer waiting for several producers uses one slot per candidate
-				and counts as unpaired only once, if none of them match.
+				A consumer waiting for several producers uses a slot per distinct
+				link. Its first slot can also track a fallback parent. When no candidate
+				matches, Vector counts the consumer once. If capacity prevented storing
+				all candidates, it counts as dropped instead of unpaired.
 				When the store is full, new spans that cannot be matched increment
 				`traces_service_graph_dropped_spans_total`. Shutdown expires pending spans
 				and flushes the remaining increments.

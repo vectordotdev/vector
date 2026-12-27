@@ -1184,3 +1184,185 @@ async fn expiry_at_the_flush_deadline_is_included_in_that_flush() {
     assert_eq!(event.as_metric().name(), REQUESTS);
     assert_eq!(start.elapsed(), Duration::from_secs(2));
 }
+
+#[test]
+fn replay_cannot_switch_from_the_original_parent_to_a_later_link() {
+    let now = Instant::now();
+    for parent_first in [true, false] {
+        let mut graph = Graph::new(ServiceGraphConfig::default());
+        let mut consumer = linked_consumer(2);
+        consumer.spans_mut()[0].parent_span_id = SpanId::new(1).ok();
+        let parent = event(2, SpanKind::Producer, "parent");
+        if parent_first {
+            graph.record(&parent, now);
+        }
+        graph.record(&consumer, now);
+        if !parent_first {
+            graph.record(&parent, now);
+        }
+        graph.record(&event(1, SpanKind::Producer, "late-link"), now);
+        graph.record(&consumer, now);
+        graph.finish();
+        counter(&graph, REQUESTS, 1.0);
+        assert_eq!(
+            metric(&graph, REQUESTS).tag_value("client").as_deref(),
+            Some("parent")
+        );
+        assert_eq!(
+            graph
+                .metrics
+                .ready
+                .iter()
+                .filter(|m| m.name() == REQUESTS)
+                .count(),
+            1
+        );
+        counter(&graph, UNPAIRED, 1.0);
+    }
+}
+
+#[test]
+fn a_single_slot_keeps_both_a_link_and_a_fallback_parent_eligible() {
+    for trace in [1, 2] {
+        let mut config = ServiceGraphConfig::default();
+        config.store.max_items = 1;
+        let mut graph = Graph::new(config);
+        let mut consumer = linked_consumer(2);
+        consumer.spans_mut()[0].parent_span_id = SpanId::new(1).ok();
+        let now = Instant::now();
+        graph.record(&consumer, now);
+        graph.record(&event(trace, SpanKind::Producer, "queue"), now);
+        graph.finish();
+        counter(&graph, REQUESTS, 1.0);
+        assert_eq!(graph.metrics.ready.len(), 3);
+    }
+}
+
+#[test]
+fn a_partially_tracked_consumer_counts_as_one_capacity_drop_unless_matched() {
+    for matched in [false, true] {
+        let mut config = ServiceGraphConfig::default();
+        config.store.max_items = 1;
+        let mut graph = Graph::new(config);
+        let mut consumer = linked_consumer(4);
+        for trace in [2, 3] {
+            let mut link = consumer.spans()[0].links[0].clone();
+            link.trace_id = TraceId::new(trace).unwrap();
+            consumer.spans_mut()[0].links.push(link);
+        }
+        let now = Instant::now();
+        graph.record(&consumer, now);
+        if matched {
+            graph.record(&event(1, SpanKind::Producer, "queue"), now);
+        }
+        graph.finish();
+        if matched {
+            counter(&graph, REQUESTS, 1.0);
+            assert_eq!(graph.metrics.ready.len(), 3);
+        } else {
+            counter(&graph, DROPPED, 1.0);
+            assert_eq!(graph.metrics.ready.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn consumer_retries_follow_in_flight_delivery_and_replace_failed_metrics() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    for producer_first in [true, false] {
+        let mut graph = Graph::new(ServiceGraphConfig::default());
+        let now = Instant::now();
+        let producer = event(1, SpanKind::Producer, "queue");
+        let send = |graph: &mut Graph| {
+            let (batch, rx) = BatchNotifier::new_with_receiver();
+            let mut consumer = linked_consumer(2);
+            *consumer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+            graph.record(&consumer, now);
+            rx
+        };
+        if producer_first {
+            graph.record(&producer, now);
+        }
+        let original = send(&mut graph);
+        if !producer_first {
+            graph.record(&producer, now);
+        }
+        graph.metrics.flush();
+        let mut duplicate = send(&mut graph);
+        assert!(duplicate.try_recv().is_err());
+        let last = graph.metrics.ready.pop().unwrap();
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Delivered);
+        }
+        last.metadata().update_status(EventStatus::Errored);
+        drop(last);
+        assert_eq!(original.await, BatchStatus::Errored);
+        assert_eq!(duplicate.await, BatchStatus::Errored);
+        let mut retry = send(&mut graph);
+        graph.metrics.flush();
+        assert!(retry.try_recv().is_err());
+        counter(&graph, REQUESTS, 1.0);
+        assert_eq!(graph.metrics.ready.len(), 3);
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Delivered);
+        }
+        assert_eq!(retry.await, BatchStatus::Delivered);
+        assert_eq!(send(&mut graph).await, BatchStatus::Delivered);
+        graph.finish();
+        assert_eq!(graph.metrics.ready.len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn pending_duplicates_wait_for_the_original_endpoint_delivery() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+    for kind in [SpanKind::Producer, SpanKind::Consumer, SpanKind::Client] {
+        let mut graph = Graph::new(ServiceGraphConfig::default());
+        let now = Instant::now();
+        let send = |graph: &mut Graph| {
+            let (batch, rx) = BatchNotifier::new_with_receiver();
+            let mut first = event(1, kind, "first");
+            *first.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+            graph.record(&first, now);
+            rx
+        };
+        let original = send(&mut graph);
+        let mut duplicate = send(&mut graph);
+        assert!(duplicate.try_recv().is_err());
+        let peer = match kind {
+            SpanKind::Producer => SpanKind::Consumer,
+            SpanKind::Consumer => SpanKind::Producer,
+            _ => SpanKind::Server,
+        };
+        graph.record(&event(1, peer, "peer"), now);
+        graph.finish();
+        counter(&graph, REQUESTS, 1.0);
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Rejected);
+        }
+        assert_eq!(original.await, BatchStatus::Rejected);
+        assert_eq!(duplicate.await, BatchStatus::Rejected);
+    }
+}
+
+#[tokio::test]
+async fn repeated_links_in_one_acknowledged_consumer_are_not_retries() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let now = Instant::now();
+    graph.record(&event(1, SpanKind::Producer, "queue"), now);
+    let (batch, rx) = BatchNotifier::new_with_receiver();
+    let mut consumer = linked_consumer(2);
+    *consumer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+    let links = &mut consumer.spans_mut()[0].links;
+    links.resize(metrics::MAX_FINALIZERS + 2, links[0].clone());
+    graph.record(&consumer, now);
+    drop((consumer, batch));
+    graph.finish();
+    counter(&graph, REQUESTS, 1.0);
+    for metric in graph.metrics.ready.drain(..) {
+        metric.metadata().update_status(EventStatus::Delivered);
+    }
+    assert_eq!(rx.await, BatchStatus::Delivered);
+}

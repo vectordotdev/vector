@@ -56,8 +56,9 @@ generated: components: transforms: service_graph: configuration: {
 		type: object: options: {
 			max_items: {
 				description: """
-					Maximum number of pending endpoints. Each distinct producer a consumer
-					waits for uses one slot. A full store still accepts matches.
+					Maximum number of pending endpoints. A consumer uses a slot per
+					distinct link with room for a fallback parent in the first slot.
+					A full store still accepts matches.
 					"""
 				required: false
 				type: uint: default: 1000
