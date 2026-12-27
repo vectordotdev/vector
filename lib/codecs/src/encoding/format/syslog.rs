@@ -335,14 +335,14 @@ fn join_sd_name(prefix: &str, leaf: String) -> String {
     joined
 }
 
-/// Keep the numeric enterprise suffix of a private SD-ID intact (RFC 5424 §6.3.2).
+/// Preserve the entire enterprise ID, including sub-identifiers (RFC 5424 §7.2.2).
 /// Parameter names do not have this convention.
 fn split_sd_id(id: &str) -> (&str, &str) {
-    if let Some((local, number)) = id.split_once('@')
+    if let Some((local, enterprise)) = id.split_once('@')
         && !local.is_empty()
-        && number.len() <= 10
-        && number.bytes().all(|byte| byte.is_ascii_digit())
-        && number.parse::<u32>().is_ok()
+        && enterprise
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     {
         id.split_at(local.len())
     } else {
@@ -350,33 +350,72 @@ fn split_sd_id(id: &str) -> (&str, &str) {
     }
 }
 
+/// When even the numeric suffix cannot fit, use the entire local part as a
+/// compact identifier. Never borrow bytes from the enterprise ID.
+fn compact_local_name(mut index: usize, limit: usize) -> Option<String> {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut name = String::new();
+    while index > 0 {
+        if name.len() == limit {
+            return None;
+        }
+        name.push(char::from(DIGITS[index % DIGITS.len()]));
+        index /= DIGITS.len();
+    }
+    Some(name)
+}
+
 /// A set of SD-IDs for one message, or parameter names for one element.
-/// Allocate counters only for collisions and discard them when the map is built.
 #[derive(Default)]
 struct SdFields<V> {
     values: BTreeMap<String, V>,
-    next_suffix: BTreeMap<String, usize>,
+    // Names with the same visible stem and enterprise ID share a sequence
+    // for each suffix width. More stems can converge at _10, _100, etc.
+    next_suffix: BTreeMap<(String, usize), usize>,
 }
 
 impl<V> SdFields<V> {
     fn insert(&mut self, mut name: String, enterprise: &str, value: V) {
+        let limit = SD_NAME_MAX_LENGTH.saturating_sub(enterprise.len());
+        if limit == 0 {
+            debug!("Dropping SD-ID with no room for a local name.");
+            return;
+        }
+
         // Sanitized names and enterprise numbers are ASCII, so byte offsets are safe.
-        name.truncate(SD_NAME_MAX_LENGTH - enterprise.len());
+        name.truncate(limit);
         let stem_len = name.len();
         name.push_str(enterprise);
-
         if self.values.contains_key(&name) {
-            let next = self.next_suffix.entry(name.clone()).or_insert(1);
+            name.truncate(stem_len);
+            let mut index = 1;
             loop {
-                let suffix = format!("_{next}{enterprise}");
+                let suffix = format!("_{index}");
+                name.truncate(limit.saturating_sub(suffix.len()));
+                let group = (format!("{name}{enterprise}"), suffix.len());
+                let next = self.next_suffix.entry(group).or_insert(index);
+                if *next > index {
+                    // Jump over occupied numbers and recompute the prefix if
+                    // the jump changed the number of digits.
+                    index = *next;
+                    continue;
+                }
                 *next += 1;
-                // A literal key may already occupy a generated name. As the
-                // counter grows, the space available to the stem only shrinks.
-                name.truncate(stem_len.min(SD_NAME_MAX_LENGTH - suffix.len()));
-                name.push_str(&suffix);
-                if !self.values.contains_key(&name) {
+
+                let candidate = if suffix.len() <= limit {
+                    format!("{name}{suffix}{enterprise}")
+                } else if let Some(local) = compact_local_name(index, limit) {
+                    format!("{local}{enterprise}")
+                } else {
+                    debug!("Dropping SD-ID after exhausting compact local names.");
+                    return;
+                };
+                // A literal name may already occupy a generated slot.
+                if !self.values.contains_key(&candidate) {
+                    name = candidate;
                     break;
                 }
+                index += 1;
             }
         }
 
@@ -1563,6 +1602,45 @@ mod tests {
     }
 
     #[test]
+    fn dotted_sd_ids_keep_all_sub_identifiers() {
+        let mut log = create_simple_log();
+        log.insert(
+            event_path!("structured_data"),
+            value!({
+                "app name@32473.1": {"id": "first"},
+                "app_name@32473.1": {"id": "second"},
+                "abcdefghijklmnopqrstuvwxA@32473.1": {"id": "long"},
+                "abcdefghijklmnopqrstuvwxB@32473.1": {"id": "longer"}
+            }),
+        );
+
+        let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
+        assert!(output.contains(r#"[app_name@32473.1 id="first"]"#));
+        assert!(output.contains(r#"[app_name_1@32473.1 id="second"]"#));
+        assert!(output.contains(r#"[abcdefghijklmnopqrstuvwx@32473.1 id="long"]"#));
+        assert!(output.contains(r#"[abcdefghijklmnopqrstuv_1@32473.1 id="longer"]"#));
+    }
+
+    #[test]
+    fn dotted_sd_ids_with_one_byte_for_the_local_name() {
+        let enterprise = "@32473.123456789.123456789.1234";
+        let mut fields = SdFields::default();
+        for i in 0..12 {
+            fields.insert(format!("app{i}"), enterprise, i);
+        }
+
+        assert_eq!(fields.values.len(), 12);
+        for name in fields.values.keys() {
+            assert_eq!(name.len(), SD_NAME_MAX_LENGTH);
+            assert!(name.ends_with(enterprise));
+        }
+
+        // A longer enterprise ID cannot fit even a single local character.
+        fields.insert("app".to_owned(), &format!("{enterprise}5"), 12);
+        assert_eq!(fields.values.len(), 12);
+    }
+
+    #[test]
     fn colliding_names_resume_after_occupied_suffixes() {
         let mut fields = SdFields::default();
         fields.insert("app_1".to_owned(), "@32473", 0);
@@ -1575,7 +1653,27 @@ mod tests {
         assert_eq!(fields.values["app_1@32473"], 0);
         assert_eq!(fields.values["app_2@32473"], 2);
         assert_eq!(fields.values["app_10000@32473"], 10_000);
-        assert_eq!(fields.next_suffix["app@32473"], 10_001);
+    }
+
+    #[test]
+    fn long_names_share_counters_by_visible_prefix() {
+        const ALPHABET: &[u8] =
+            b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&()*+-";
+        let prefix = "x".repeat(30);
+        let mut fields = SdFields::default();
+        for i in 0..5_000 {
+            let a = char::from(ALPHABET[i / ALPHABET.len()]);
+            let b = char::from(ALPHABET[i % ALPHABET.len()]);
+            let name = format!("{prefix}{a}{b}");
+            fields.insert(name.clone(), "", i);
+            fields.insert(name, "", i);
+        }
+
+        assert_eq!(fields.values.len(), 10_000);
+        // One shared cursor per suffix width, rather than one per input name.
+        assert_eq!(fields.next_suffix.len(), 4);
+        assert_eq!(fields.values[&format!("{prefix}_1")], 0);
+        assert_eq!(fields.values[&format!("{}_5000", "x".repeat(27))], 4_999);
     }
 
     #[test]
