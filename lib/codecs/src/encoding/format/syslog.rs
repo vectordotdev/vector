@@ -14,8 +14,8 @@ use vector_core::{
     event::{Event, LogEvent, Value},
     schema,
 };
-use vrl::event_path;
 use vrl::value::ObjectMap;
+use vrl::{event_path, metadata_path};
 
 /// Config used to build a `SyslogSerializer`.
 #[configurable_component]
@@ -72,6 +72,7 @@ pub struct SyslogSerializerOptions {
 #[derive(Debug, Clone)]
 pub struct SyslogSerializer {
     config: SyslogSerializerConfig,
+    use_source_structured_data: bool,
 }
 
 impl SyslogSerializer {
@@ -80,7 +81,17 @@ impl SyslogSerializer {
     pub fn new(conf: &SyslogSerializerConfig) -> Self {
         Self {
             config: conf.clone(),
+            use_source_structured_data: false,
         }
+    }
+
+    /// Let the dedicated syslog sink forward RFC 5424 structured data from the
+    /// namespaced syslog source. Other sinks may have filtered the event and
+    /// must not implicitly transmit source metadata.
+    #[must_use]
+    pub fn with_source_structured_data(mut self) -> Self {
+        self.use_source_structured_data = true;
+        self
     }
 }
 
@@ -92,7 +103,8 @@ impl Encoder<Event> for SyslogSerializer {
             return Err("Syslog serializer only supports log events.".into());
         };
 
-        let syslog_message = ConfigDecanter::new(&log_event).decant_config(&self.config.syslog);
+        let syslog_message = ConfigDecanter::new(&log_event, self.use_source_structured_data)
+            .decant_config(&self.config.syslog);
         let encoded = syslog_message.encode(&self.config.syslog.rfc);
         buffer.put_slice(encoded.as_bytes());
 
@@ -102,11 +114,15 @@ impl Encoder<Event> for SyslogSerializer {
 
 struct ConfigDecanter<'a> {
     log: &'a LogEvent,
+    use_source_structured_data: bool,
 }
 
 impl<'a> ConfigDecanter<'a> {
-    fn new(log: &'a LogEvent) -> Self {
-        Self { log }
+    fn new(log: &'a LogEvent, use_source_structured_data: bool) -> Self {
+        Self {
+            log,
+            use_source_structured_data,
+        }
     }
 
     fn decant_config(&self, config: &SyslogSerializerOptions) -> SyslogMessage {
@@ -167,20 +183,36 @@ impl<'a> ConfigDecanter<'a> {
     }
 
     fn get_structured_data(&self, rfc: &SyslogRFC) -> Option<StructuredData> {
-        let fields = self.log.get(event_path!("structured_data"))?.as_object()?;
+        let fields = self.log.get(event_path!("structured_data"));
         match rfc {
             SyslogRFC::Rfc3164 => {
                 // This format cannot transmit structured data. Check for its
                 // presence without cloning, flattening, or renaming fields.
-                if !fields.is_empty() {
+                if matches!(fields, Some(Value::Object(map)) if !map.is_empty()) {
                     debug!(
                         "Structured data present but ignored - RFC 3164 does not support structured data. Consider using RFC 5424 instead."
                     );
                 }
                 None
             }
-            SyslogRFC::Rfc5424 => Some(StructuredData::from(fields)),
+            // Check for an explicit value before checking its type. An empty
+            // object or null must suppress the original source metadata.
+            SyslogRFC::Rfc5424 => fields
+                .or_else(|| self.source_structured_data())?
+                .as_object()
+                .map(StructuredData::from),
         }
+    }
+
+    fn source_structured_data(&self) -> Option<&Value> {
+        if !self.use_source_structured_data {
+            return None;
+        }
+        let source = self.log.get(metadata_path!("vector", "source_type"))?;
+        if source.as_bytes()? != "syslog" {
+            return None;
+        }
+        self.log.get(metadata_path!("syslog", "structured_data"))
     }
 
     fn get_timestamp(&self) -> DateTime<Utc> {
@@ -986,7 +1018,7 @@ mod tests {
     #[test]
     fn only_rfc5424_prepares_structured_data() {
         let log = create_test_log();
-        let decanter = ConfigDecanter::new(&log);
+        let decanter = ConfigDecanter::new(&log, false);
         assert!(decanter.get_structured_data(&SyslogRFC::Rfc3164).is_none());
         let data = decanter.get_structured_data(&SyslogRFC::Rfc5424).unwrap();
         assert_eq!(data.elements["metrics"]["retries"], "3");
@@ -1078,7 +1110,7 @@ mod tests {
         let options = r#"facility = ".missing""#;
         let config = toml::from_str::<SyslogSerializerOptions>(options).unwrap();
         let log = create_simple_log();
-        let decanter = ConfigDecanter::new(&log);
+        let decanter = ConfigDecanter::new(&log, false);
         assert_eq!(decanter.get_facility(&config), Facility::User);
         assert_eq!(decanter.get_severity(&config), Severity::Informational);
     }
@@ -1152,7 +1184,7 @@ mod tests {
         )
         .unwrap();
 
-        let decanter = ConfigDecanter::new(&log);
+        let decanter = ConfigDecanter::new(&log, false);
         let message = decanter.decant_config(&config.syslog);
 
         assert_eq!(message.tag.app_name.len(), 48);
@@ -1513,10 +1545,13 @@ mod tests {
     }
 
     #[test]
-    fn vector_syslog_source_preserves_mapped_headers_and_message() {
+    fn vector_syslog_source_round_trip() {
         use crate::{SyslogDeserializerConfig, decoding::format::Deserializer};
 
-        let input = "<165>1 2025-08-28T18:30:00.123456Z host.example gateway 42 ID47 - forwarded";
+        let input = concat!(
+            "<165>1 2025-08-28T18:30:00.123456Z host.example gateway 42 ID47 ",
+            r#"[request@32473 id="abc"][trace@32473 span="xyz"] forwarded"#
+        );
         let source = SyslogDeserializerConfig::from_source("syslog");
         let namespace = LogNamespace::Vector;
         let mut events = source.build().parse(input.into(), namespace).unwrap();
@@ -1541,7 +1576,65 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(run_encode(config, event), input);
+        let mut sink = config.build().with_source_structured_data();
+        let mut buffer = BytesMut::new();
+        sink.encode(event.clone(), &mut buffer).unwrap();
+        assert_eq!(&buffer[..], input.as_bytes());
+
+        // Existing codec users only forward structured data on the event.
+        assert_eq!(
+            run_encode(config, event),
+            "<165>1 2025-08-28T18:30:00.123456Z host.example gateway 42 ID47 - forwarded"
+        );
+    }
+
+    #[test]
+    fn explicit_structured_data_overrides_syslog_source_metadata() {
+        let mut log = create_simple_log();
+        log.insert(metadata_path!("vector", "source_type"), "syslog");
+        log.insert(
+            metadata_path!("syslog", "structured_data"),
+            value!({"original": {"id": "abc"}}),
+        );
+        for (field, expected) in [
+            (value!({"edited": {"id": "xyz"}}), r#"[edited id="xyz"]"#),
+            (Value::Object(ObjectMap::new()), "-"),
+            (Value::Null, "-"),
+        ] {
+            log.insert(event_path!("structured_data"), field);
+            let mut output = String::new();
+            ConfigDecanter::new(&log, true)
+                .get_structured_data(&SyslogRFC::Rfc5424)
+                .unwrap_or_default()
+                .write_to(&mut output);
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn source_structured_data_is_scoped_to_namespaced_syslog_and_rfc5424() {
+        let mut log = create_simple_log();
+        log.insert(
+            metadata_path!("syslog", "structured_data"),
+            value!({"request": {"id": "abc"}}),
+        );
+        log.insert(event_path!("source_type"), "syslog");
+        let has_data = |log: &LogEvent, rfc| {
+            ConfigDecanter::new(log, true)
+                .get_structured_data(&rfc)
+                .is_some()
+        };
+        assert!(!has_data(&log, SyslogRFC::Rfc5424));
+        log.insert(metadata_path!("vector", "source_type"), "socket");
+        assert!(!has_data(&log, SyslogRFC::Rfc5424));
+        log.insert(metadata_path!("vector", "source_type"), "syslog");
+        assert!(!has_data(&log, SyslogRFC::Rfc3164));
+        assert!(has_data(&log, SyslogRFC::Rfc5424));
+        log.insert(
+            metadata_path!("vector", "source_type"),
+            Value::Bytes(bytes::Bytes::from_static(b"syslog")),
+        );
+        assert!(has_data(&log, SyslogRFC::Rfc5424));
     }
 
     #[test]

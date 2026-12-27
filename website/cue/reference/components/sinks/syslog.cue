@@ -73,6 +73,13 @@ components: sinks: syslog: {
 				RFC 3164 timestamps are emitted in UTC.
 				""",
 			"""
+				RFC 5424 uses the `.structured_data` event field. When that field
+				is absent on a log from the `syslog` source in the Vector namespace,
+				the sink forwards `%syslog.structured_data`. To suppress forwarding,
+				clear the source metadata or set `.structured_data` to an empty
+				object or null. RFC 3164 omits structured data.
+				""",
+			"""
 				This sink does not expose `except_fields`, `only_fields`, or
 				`timestamp_format` transformation options. Use the `socket` sink
 				with `encoding.codec = "syslog"` if you need field filtering or
