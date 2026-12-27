@@ -255,17 +255,17 @@ fn sanitize_printusascii_field(s: String, max_chars: usize) -> Option<String> {
     }
 }
 
-/// Sanitize SD-ID or PARAM-NAME according to RFC 5424
-/// Per RFC 5424, these NAMES must only contain printable ASCII (33-126)
-/// excluding '=', ' ', ']', '"'
-/// Invalid characters are replaced with '_'
-#[inline]
+fn is_sd_name_char(c: char) -> bool {
+    c.is_ascii_graphic() && !matches!(c, '=' | ']' | '"')
+}
+
+fn is_valid_sd_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= SD_NAME_MAX_LENGTH && name.chars().all(is_sd_name_char)
+}
+
+/// Replace characters forbidden in SD-IDs and PARAM-NAMEs by RFC 5424.
 fn sanitize_name(name: &str) -> Cow<'_, str> {
-    sanitize_with(
-        name,
-        |c| c.is_ascii_graphic() && !matches!(c, '=' | ']' | '"'),
-        '_',
-    )
+    sanitize_with(name, is_sd_name_char, '_')
 }
 
 /// Escape PARAM-VALUE according to RFC 5424
@@ -353,12 +353,20 @@ fn split_sd_id(id: &str) -> (&str, &str) {
 /// When even the numeric suffix cannot fit, use the entire local part as a
 /// compact identifier. Never borrow bytes from the enterprise ID.
 fn compact_local_name(mut index: usize, limit: usize) -> Option<String> {
-    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    // All printable local-name characters except '"', '=', ']' and the '@' separator.
+    const DIGITS: &[u8] = concat!(
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        r"!#$%&'()*+,-./:;<>?[\^_`{|}~",
+    )
+    .as_bytes();
+
     let mut name = String::new();
     while index > 0 {
         if name.len() == limit {
             return None;
         }
+        // Bijective numbering starts at 1 and includes '0' at every position.
+        index -= 1;
         name.push(char::from(DIGITS[index % DIGITS.len()]));
         index /= DIGITS.len();
     }
@@ -391,7 +399,15 @@ impl<V> SdFields<V> {
             let mut index = 1;
             loop {
                 let suffix = format!("_{index}");
-                name.truncate(limit.saturating_sub(suffix.len()));
+                if suffix.len() > limit {
+                    let Some(candidate) = self.next_compact_name(enterprise, limit) else {
+                        debug!("Dropping SD-ID after exhausting compact local names.");
+                        return;
+                    };
+                    name = candidate;
+                    break;
+                }
+                name.truncate(limit - suffix.len());
                 let group = (format!("{name}{enterprise}"), suffix.len());
                 let next = self.next_suffix.entry(group).or_insert(index);
                 if *next > index {
@@ -402,14 +418,7 @@ impl<V> SdFields<V> {
                 }
                 *next += 1;
 
-                let candidate = if suffix.len() <= limit {
-                    format!("{name}{suffix}{enterprise}")
-                } else if let Some(local) = compact_local_name(index, limit) {
-                    format!("{local}{enterprise}")
-                } else {
-                    debug!("Dropping SD-ID after exhausting compact local names.");
-                    return;
-                };
+                let candidate = format!("{name}{suffix}{enterprise}");
                 // A literal name may already occupy a generated slot.
                 if !self.values.contains_key(&candidate) {
                     name = candidate;
@@ -420,6 +429,23 @@ impl<V> SdFields<V> {
         }
 
         self.values.insert(name, value);
+    }
+
+    fn next_compact_name(&mut self, enterprise: &str, limit: usize) -> Option<String> {
+        // Width zero is a separate sequence, so trying _1 through _9 first
+        // does not skip the first nine compact names when two bytes fit.
+        let next = self
+            .next_suffix
+            .entry((enterprise.to_owned(), 0))
+            .or_insert(1);
+        while let Some(mut name) = compact_local_name(*next, limit) {
+            *next += 1;
+            name.push_str(enterprise);
+            if !self.values.contains_key(&name) {
+                return Some(name);
+            }
+        }
+        None
     }
 }
 
@@ -676,8 +702,14 @@ impl StructuredData {
 }
 
 impl From<ObjectMap> for StructuredData {
-    fn from(fields: ObjectMap) -> Self {
+    fn from(mut fields: ObjectMap) -> Self {
         let mut elements = SdFields::default();
+
+        // Insert literal IDs first. A shortened or sanitized name must never
+        // take another element's ID, even if it sorts before the original.
+        for (id, value) in fields.extract_if(|id, _| is_valid_sd_name(id)) {
+            elements.values.insert(id.into(), sd_params(value));
+        }
 
         for (sd_id, value) in fields {
             let sd_id_str: String = sd_id.into();
@@ -687,19 +719,35 @@ impl From<ObjectMap> for StructuredData {
                 continue;
             };
 
-            let mut params = SdFields::default();
-            match value {
-                Value::Object(obj) => flatten_object(obj, "", &mut params),
-                scalar => {
-                    params.insert("value".into(), "", scalar.to_string_lossy().into_owned());
-                }
-            }
-            elements.insert(name, enterprise, params.values);
+            elements.insert(name, enterprise, sd_params(value));
         }
 
         Self {
             elements: elements.values,
         }
+    }
+}
+
+fn sd_params(value: Value) -> BTreeMap<String, String> {
+    let Value::Object(mut obj) = value else {
+        return BTreeMap::from([("value".to_owned(), value.to_string_lossy().into_owned())]);
+    };
+
+    // Literal parameters also take priority over flattened paths and aliases.
+    let mut params = SdFields::default();
+    for (key, value) in obj.extract_if(|key, value| {
+        !matches!(value, Value::Object(_)) && is_valid_sd_name(key)
+    }) {
+        params.values.insert(key.into(), sd_param_value(&value));
+    }
+    flatten_object(obj, "", &mut params);
+    params.values
+}
+
+fn sd_param_value(value: &Value) -> String {
+    match value {
+        Value::Array(arr) => serde_json::to_string(arr).unwrap_or_else(|_| format!("{arr:?}")),
+        scalar => scalar.to_string_lossy().into_owned(),
     }
 }
 
@@ -719,11 +767,7 @@ fn flatten_object(obj: ObjectMap, prefix: &str, result: &mut SdFields<String>) {
         let full_key = join_sd_name(prefix, sanitized_key);
         match value {
             Value::Object(nested) => flatten_object(nested, &full_key, result),
-            Value::Array(arr) => {
-                let json = serde_json::to_string(&arr).unwrap_or_else(|_| format!("{arr:?}"));
-                result.insert(full_key, "", json);
-            }
-            scalar => result.insert(full_key, "", scalar.to_string_lossy().into_owned()),
+            leaf => result.insert(full_key, "", sd_param_value(&leaf)),
         }
     }
 }
@@ -1595,8 +1639,8 @@ mod tests {
         );
 
         let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
-        assert!(output.contains(r#"[app_name@32473 id="first"]"#));
-        assert!(output.contains(r#"[app_name_1@32473 id="second"]"#));
+        assert!(output.contains(r#"[app_name@32473 id="second"]"#));
+        assert!(output.contains(r#"[app_name_1@32473 id="first"]"#));
         assert!(output.contains(r#"[abcdefghijklmnopqrstuvwxyz@32473 id="long"]"#));
         assert!(output.contains(r#"[abcdefghijklmnopqrstuvwx_1@32473 id="longer"]"#));
     }
@@ -1615,29 +1659,72 @@ mod tests {
         );
 
         let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
-        assert!(output.contains(r#"[app_name@32473.1 id="first"]"#));
-        assert!(output.contains(r#"[app_name_1@32473.1 id="second"]"#));
+        assert!(output.contains(r#"[app_name@32473.1 id="second"]"#));
+        assert!(output.contains(r#"[app_name_1@32473.1 id="first"]"#));
         assert!(output.contains(r#"[abcdefghijklmnopqrstuvwx@32473.1 id="long"]"#));
         assert!(output.contains(r#"[abcdefghijklmnopqrstuv_1@32473.1 id="longer"]"#));
+    }
+
+    #[test]
+    fn literal_sd_ids_and_params_keep_their_original_values() {
+        let mut log = create_simple_log();
+        log.insert(
+            event_path!("structured_data"),
+            value!({
+                "abcdefghijklmnopqrstuvwx+@32473.1": {"id": "shortened"},
+                "abcdefghijklmnopqrstuvwx@32473.1": {"id": "literal"},
+                "abcdefghijklmnopqrstuv_1@32473.1": {"id": "reserved"},
+                "meta": {
+                    "app name": "sanitized",
+                    "app_name": "literal",
+                    "user": {"id": "nested"},
+                    "user.id": "flat"
+                }
+            }),
+        );
+
+        let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
+        assert!(output.contains(r#"[abcdefghijklmnopqrstuvwx@32473.1 id="literal"]"#));
+        assert!(output.contains(r#"[abcdefghijklmnopqrstuv_1@32473.1 id="reserved"]"#));
+        assert!(output.contains(r#"[abcdefghijklmnopqrstuv_2@32473.1 id="shortened"]"#));
+        assert!(output.contains(r#"app_name="literal" app_name_1="sanitized""#));
+        assert!(output.contains(r#"user.id="flat" user.id_1="nested""#));
     }
 
     #[test]
     fn dotted_sd_ids_with_one_byte_for_the_local_name() {
         let enterprise = "@32473.123456789.123456789.1234";
         let mut fields = SdFields::default();
-        for i in 0..12 {
+        for i in 0..90 {
             fields.insert(format!("app{i}"), enterprise, i);
         }
 
-        assert_eq!(fields.values.len(), 12);
+        assert_eq!(fields.values.len(), 90);
+        assert_eq!(fields.values[&format!("a{enterprise}")], 0);
+        assert_eq!(fields.values[&format!("0{enterprise}")], 1);
         for name in fields.values.keys() {
+            assert!(is_valid_sd_name(name));
             assert_eq!(name.len(), SD_NAME_MAX_LENGTH);
             assert!(name.ends_with(enterprise));
         }
 
-        // A longer enterprise ID cannot fit even a single local character.
-        fields.insert("app".to_owned(), &format!("{enterprise}5"), 12);
-        assert_eq!(fields.values.len(), 12);
+        // No more legal local characters, or no room for one at all.
+        fields.insert("app".to_owned(), enterprise, 90);
+        fields.insert("app".to_owned(), &format!("{enterprise}5"), 91);
+        assert_eq!(fields.values.len(), 90);
+    }
+
+    #[test]
+    fn compact_sd_ids_start_at_zero_after_numeric_suffixes() {
+        let enterprise = "@32473.123456789.123456789.123";
+        let mut fields = SdFields::default();
+        for i in 0..11 {
+            fields.insert(format!("app{i}"), enterprise, i);
+        }
+
+        assert_eq!(fields.values[&format!("ap{enterprise}")], 0);
+        assert_eq!(fields.values[&format!("_9{enterprise}")], 9);
+        assert_eq!(fields.values[&format!("0{enterprise}")], 10);
     }
 
     #[test]
@@ -1693,8 +1780,8 @@ mod tests {
 
         let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
         assert!(output.contains(r#"nested.key="value""#));
-        assert!(output.contains(r#"request_id="abc""#));
-        assert!(output.contains(r#"request_id_1="def""#));
+        assert!(output.contains(r#"request_id="def""#));
+        assert!(output.contains(r#"request_id_1="abc""#));
         assert!(output.contains(r#"[other request_id="ghi"]"#));
     }
 
