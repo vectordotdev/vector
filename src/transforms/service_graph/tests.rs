@@ -1067,6 +1067,8 @@ async fn malformed_span_and_unsupported_layout_do_not_discard_valid_siblings() {
 
 #[tokio::test]
 async fn capacity_flushes_a_single_preserved_trace_before_the_next_input() {
+    use futures::FutureExt;
+
     let graph = Box::new(Graph::new(ServiceGraphConfig {
         max_series: 1,
         ..Default::default()
@@ -1125,7 +1127,6 @@ async fn capacity_flushes_a_single_preserved_trace_before_the_next_input() {
         }
     }
     assert_eq!(conversion_errors("missing_service_name"), before);
-    use futures::FutureExt;
     assert!(output.next().now_or_never().is_none());
     assert_eq!(conversion_errors("missing_service_name"), before + 1.0);
 }
