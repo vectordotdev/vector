@@ -1,4 +1,7 @@
-use std::{collections::HashMap, convert::TryFrom};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::TryFrom,
+};
 
 use futures::{FutureExt, TryFutureExt};
 use vector_lib::{
@@ -39,6 +42,27 @@ use crate::{
 
 /// The field name for the timestamp required by data stream mode
 pub const DATA_STREAM_TIMESTAMP_KEY: &str = "@timestamp";
+
+/// Split `request.headers` for the Elasticsearch sink.
+///
+/// Only `{{ field }}` templates are dynamic. Values that [`Template`] treats as
+/// dynamic solely because of `%` (strftime or percent-encoding such as
+/// `tenant=caf%C3%A9`) stay static so bulk requests, version probes, and
+/// healthchecks all send the same literal header.
+pub(super) fn split_request_headers(
+    request: &RequestConfig,
+) -> (BTreeMap<String, String>, BTreeMap<String, Template>) {
+    let (mut static_headers, template_headers) = request.split_headers();
+    let mut field_templates = BTreeMap::new();
+    for (name, template) in template_headers {
+        if template.get_ref().contains("{{") {
+            field_templates.insert(name, template);
+        } else {
+            static_headers.insert(name, template.get_ref().to_string());
+        }
+    }
+    (static_headers, field_templates)
+}
 
 /// The Amazon OpenSearch service type, either managed or serverless; primarily, selects the
 /// correct AWS service to use when calculating the AWS v4 signature + disables features
@@ -885,7 +909,7 @@ impl ElasticsearchConfig {
             .confinement
             .dangerously_allow_unconfined_template_resolution
         {
-            let (_, template_headers) = self.request.split_headers();
+            let (_, template_headers) = split_request_headers(&self.request);
             for tpl in template_headers.values() {
                 tpl.clone().confine(
                     &self.confinement,
@@ -945,7 +969,7 @@ impl ElasticsearchConfig {
 
         let health_config = validated.health_config.clone();
 
-        let (static_headers, template_headers) = self.request.split_headers();
+        let (static_headers, template_headers) = split_request_headers(&self.request);
         let template_headers = template_headers
             .into_iter()
             .map(|(name, tpl)| {
@@ -956,7 +980,7 @@ impl ElasticsearchConfig {
                 )
                 .map(|tpl| (name, tpl))
             })
-            .collect::<crate::Result<std::collections::BTreeMap<_, _>>>()?;
+            .collect::<crate::Result<BTreeMap<_, _>>>()?;
 
         let services = commons
             .iter()
@@ -1010,6 +1034,25 @@ mod tests {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<ElasticsearchConfig>();
+    }
+
+    #[test]
+    fn percent_encoded_headers_stay_static() {
+        let mut request = RequestConfig::default();
+        request
+            .headers
+            .insert("Cookie".into(), "tenant=caf%C3%A9".into());
+        request
+            .headers
+            .insert("X-Env".into(), "env-{{ env }}".into());
+
+        let (static_headers, template_headers) = split_request_headers(&request);
+        assert_eq!(
+            static_headers.get("Cookie").map(String::as_str),
+            Some("tenant=caf%C3%A9")
+        );
+        assert!(template_headers.contains_key("X-Env"));
+        assert!(!template_headers.contains_key("Cookie"));
     }
 
     #[test]

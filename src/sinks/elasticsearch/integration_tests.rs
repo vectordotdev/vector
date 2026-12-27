@@ -90,7 +90,7 @@ impl ElasticsearchCommon {
             builder = builder.header("Content-Encoding", ce);
         }
 
-        let (static_headers, _) = self.request.split_headers();
+        let (static_headers, _) = super::config::split_request_headers(&self.request);
         for (header, value) in &static_headers {
             builder = builder.header(header.as_str(), value.as_str());
         }

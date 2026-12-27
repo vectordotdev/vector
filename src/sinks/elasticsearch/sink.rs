@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, convert::Infallible, fmt};
 use vector_lib::internal_event::emit;
 
 use vector_lib::lookup::lookup_v2::ConfigValuePath;
@@ -23,6 +23,25 @@ use crate::{
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PartitionKey {
     pub headers: BTreeMap<String, String>,
+}
+
+/// Event after header rendering and encoding transforms, carrying its partition key.
+struct KeyedProcessedEvent {
+    key: PartitionKey,
+    event: ProcessedEvent,
+}
+
+impl Finalizable for KeyedProcessedEvent {
+    fn take_finalizers(&mut self) -> EventFinalizers {
+        self.event.take_finalizers()
+    }
+}
+
+impl ByteSizeOf for KeyedProcessedEvent {
+    fn allocated_bytes(&self) -> usize {
+        // Batch limits must follow post-transform size (except_fields / only_fields).
+        self.event.allocated_bytes()
+    }
 }
 
 pub struct ElasticsearchSink<S> {
@@ -77,6 +96,7 @@ where
         let id_key_field = self.id_key_field;
         let transformer = self.transformer.clone();
         let batch_settings = self.batch_settings;
+        let template_headers = self.template_headers;
 
         input
             .scan(self.metric_to_log, |metric_to_log, event| {
@@ -92,22 +112,27 @@ where
                 }))
             })
             .filter_map(|x| async move { x })
-            // Partition by rendered `request.headers` templates before encoding so fields
-            // removed by `except_fields` (etc.) are still available for header templating.
+            // Render header templates from the original event, then transform so
+            // `batch.max_bytes` uses post-filter size while headers still see excluded fields.
+            .filter_map(move |log| {
+                let keyed = render_header_key(&template_headers, &log).and_then(|key| {
+                    process_log(log, &mode, id_key_field.as_ref(), &transformer).map(|event| {
+                        KeyedProcessedEvent { key, event }
+                    })
+                });
+                future::ready(keyed)
+            })
             .batched_partitioned(
-                HeaderPartitioner::new(self.template_headers),
+                KeyedEventPartitioner,
                 batch_settings.timeout,
                 |_| batch_settings.as_byte_size_config(),
             )
             .filter_map(|result| async move { result.ok() })
-            .filter_map(move |(key, logs)| {
-                let processed: Vec<_> = logs
-                    .into_iter()
-                    .filter_map(|log| {
-                        process_log(log, &mode, id_key_field.as_ref(), &transformer)
-                    })
-                    .collect();
-                future::ready((!processed.is_empty()).then_some((key, processed)))
+            .map(|(key, keyed)| {
+                (
+                    key,
+                    keyed.into_iter().map(|item| item.event).collect::<Vec<_>>(),
+                )
             })
             .request_builder(
                 default_request_builder_concurrency_limit(),
@@ -128,36 +153,39 @@ where
     }
 }
 
-struct HeaderPartitioner {
-    headers: BTreeMap<String, ConfinedTemplate>,
-}
-
-impl HeaderPartitioner {
-    const fn new(headers: BTreeMap<String, ConfinedTemplate>) -> Self {
-        Self { headers }
+fn render_header_key(
+    headers: &BTreeMap<String, ConfinedTemplate>,
+    event: &LogEvent,
+) -> Option<PartitionKey> {
+    let mut rendered = BTreeMap::new();
+    for (name, template) in headers {
+        match render_partition_value(template.render_string(event), "headers") {
+            Ok(PartitionDecision::Route(value)) => {
+                rendered.insert(name.clone(), value);
+            }
+            Ok(PartitionDecision::Discard) => return None,
+            Err(error) => {
+                // `render_partition_value` already emitted the template error.
+                let _ = error;
+                return None;
+            }
+        }
     }
+    Some(PartitionKey { headers: rendered })
 }
 
-impl Partitioner for HeaderPartitioner {
-    type Item = LogEvent;
+struct KeyedEventPartitioner;
+
+impl Partitioner for KeyedEventPartitioner {
+    type Item = KeyedProcessedEvent;
     type Key = PartitionKey;
-    type Error = crate::template::TemplateRenderingError;
+    type Error = Infallible;
 
     fn partition(
         &self,
         event: &Self::Item,
     ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
-        let mut headers = BTreeMap::new();
-        for (name, template) in &self.headers {
-            let PartitionDecision::Route(value) =
-                render_partition_value(template.render_string(event), "headers")?
-            else {
-                return Ok(PartitionDecision::Discard);
-            };
-            headers.insert(name.clone(), value);
-        }
-
-        Ok(PartitionDecision::Route(PartitionKey { headers }))
+        Ok(PartitionDecision::Route(event.key.clone()))
     }
 }
 
@@ -201,15 +229,13 @@ pub(super) fn process_log(
             ),
         },
     };
-    let log = {
-        let mut event = Event::from(log);
-        transformer.transform(&mut event);
-        event.into_log()
-    };
+
+    let mut event = Event::from(log);
+    transformer.transform(&mut event);
     Some(ProcessedEvent {
         index,
         bulk_action,
-        log,
+        log: event.into_log(),
         document_metadata,
     })
 }
