@@ -80,6 +80,7 @@ pub struct TcpMode {
 /// UDP configuration.
 #[configurable_component]
 #[derive(Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct UdpMode {
     #[serde(flatten)]
     pub config: UdpSinkConfig,
@@ -88,6 +89,7 @@ pub struct UdpMode {
 /// Unix Domain Socket configuration.
 #[configurable_component]
 #[derive(Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct UnixMode {
     #[serde(flatten)]
     pub config: UnixSinkConfig,
@@ -219,8 +221,8 @@ impl SyslogSinkConfig {
 impl SinkConfig for SyslogSinkConfig {
     fn input(&self) -> Input {
         let requirement = schema::Requirement::empty()
-            .optional_meaning("host", Kind::bytes())
-            .optional_meaning("service", Kind::bytes());
+            .optional_meaning("host", Kind::bytes().or_undefined())
+            .optional_meaning("service", Kind::bytes().or_undefined());
 
         Input::new(DataType::Log).with_schema_requirement(requirement)
     }
@@ -349,6 +351,54 @@ mod tests {
         serde_json::from_value::<SyslogSinkConfig>(config.clone()).expect("valid acknowledgements");
         config["acknowledgements"] = serde_json::json!(true);
         assert!(serde_json::from_value::<SyslogSinkConfig>(config).is_err());
+    }
+
+    #[test]
+    fn tls_is_only_valid_for_tcp() {
+        for mut config in [
+            serde_json::json!({"mode": "udp", "address": "127.0.0.1:514"}),
+            serde_json::json!({"mode": "unix_stream", "path": "/tmp/syslog.sock"}),
+            serde_json::json!({"mode": "unix", "path": "/tmp/syslog.sock"}),
+        ] {
+            serde_json::from_value::<SyslogSinkConfig>(config.clone()).expect("valid transport");
+            config["tls"] = serde_json::json!({"enabled": true});
+            let error = serde_json::from_value::<SyslogSinkConfig>(config).unwrap_err();
+            assert!(error.to_string().contains("tls"), "{error}");
+        }
+
+        let mut tcp = SyslogSinkConfig::generate_config();
+        tcp["tls"] = serde_json::json!({"enabled": true});
+        serde_json::from_value::<SyslogSinkConfig>(tcp).expect("TCP supports TLS");
+    }
+
+    #[test]
+    fn input_accepts_optional_syslog_metadata() {
+        use vector_lib::{config::LogNamespace, lookup::owned_value_path};
+
+        let config: SyslogSinkConfig =
+            serde_json::from_value(SyslogSinkConfig::generate_config()).unwrap();
+        let input = config.input();
+        let requirement = input.schema_requirement();
+        let definition =
+            schema::Definition::new_with_default_metadata(Kind::bytes(), [LogNamespace::Vector])
+                .with_metadata_field(
+                    &owned_value_path!("syslog", "hostname"),
+                    Kind::bytes().or_undefined(),
+                    Some("host"),
+                )
+                .with_metadata_field(
+                    &owned_value_path!("syslog", "appname"),
+                    Kind::bytes().or_undefined(),
+                    Some("service"),
+                );
+
+        assert_eq!(requirement.validate(&definition, true), Ok(()));
+        let invalid = definition.with_metadata_field(
+            &owned_value_path!("syslog", "hostname"),
+            Kind::integer(),
+            Some("host"),
+        );
+        assert!(requirement.validate(&invalid, true).is_err());
     }
 
     #[test]
