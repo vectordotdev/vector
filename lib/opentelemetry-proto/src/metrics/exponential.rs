@@ -68,7 +68,7 @@ impl DurationHistogram {
             self.counts.push_front(0);
             self.offset -= 1;
         }
-        let slot = usize::try_from(index - self.offset).expect("index is at or above offset");
+        let slot = index.abs_diff(self.offset) as usize;
         if slot >= self.counts.len() {
             self.counts.resize(slot + 1, 0);
         }
@@ -90,7 +90,7 @@ impl DurationHistogram {
         let parity = usize::from(self.offset & 1 != 0);
         let mut length = 0;
         for i in 0..self.counts.len() {
-            let target = (i + parity) / 2;
+            let target = i.midpoint(parity);
             let count = self.counts[i];
             if target == length {
                 self.counts[target] = count;
@@ -120,8 +120,7 @@ impl DurationHistogram {
             count: self.zero_count,
         });
         let mut count = self.zero_count;
-        for (i, observations) in self.counts.into_iter().enumerate() {
-            let index = self.offset + i32::try_from(i).expect("bounded histogram size");
+        for (index, observations) in (self.offset..).zip(self.counts) {
             buckets.push(Bucket {
                 upper_limit: upper_bound(index, scale),
                 count: observations,
@@ -265,7 +264,11 @@ mod tests {
                 };
                 assert_eq!(count, u64::try_from(samples.len()).unwrap());
                 assert!(buckets.len() <= limit + 1);
-                assert!(buckets.windows(2).all(|p| p[0].upper_limit < p[1].upper_limit));
+                assert!(
+                    buckets
+                        .windows(2)
+                        .all(|p| p[0].upper_limit < p[1].upper_limit)
+                );
                 let mut expected = vec![0_u64; buckets.len()];
                 for sample in &samples {
                     let seconds = sample.as_secs_f64();

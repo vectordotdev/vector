@@ -633,12 +633,14 @@ fn exponential_latency_matches_alloy_in_both_arrival_orders() {
         assert_eq!(positive.offset, -20);
         assert_eq!(
             positive.bucket_counts,
-            [1, 0, 1, 1, 2, 1, 2, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 2, 1, 1, 0, 0, 1, 0, 1, 2]
+            [
+                1, 0, 1, 1, 2, 1, 2, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 2, 1, 1, 0, 0, 1, 0, 1, 2
+            ]
         );
         let server = exponential_point(metric(&graph, SERVER));
         assert_eq!(server.scale, 0);
         assert_eq!(server.zero_count, 21);
-        assert!(server.positive.unwrap().bucket_counts.is_empty());
+        assert_eq!(server.positive.unwrap().bucket_counts, Vec::<u64>::new());
     }
 }
 

@@ -326,7 +326,13 @@ impl Graph {
             } else {
                 "client"
             };
-            self.complete(endpoint, peer.into_owned(), Duration::ZERO, "virtual_node", side);
+            self.complete(
+                endpoint,
+                peer.into_owned(),
+                Duration::ZERO,
+                "virtual_node",
+                side,
+            );
         } else {
             self.unmatched(endpoint, false);
         }
