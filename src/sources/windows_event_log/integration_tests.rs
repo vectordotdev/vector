@@ -1707,7 +1707,13 @@ impl Drop for MetadataProvider {
 /// same opcode number under different tasks. The last reuses the first labels.
 #[tokio::test]
 async fn test_metadata_names_follow_each_event() {
-    let dir = temp_data_dir();
+    // The Event Log service must be able to read the resource DLL. The
+    // administrator's per-user temporary directory can deny that access.
+    let program_files = std::env::var_os("ProgramFiles").expect("locate Program Files");
+    let dir = tempfile::Builder::new()
+        .prefix("Vector-Metadata-")
+        .tempdir_in(program_files)
+        .expect("create provider directory as Administrator");
     let name = format!("Vector-Metadata-Test-{}", uuid::Uuid::new_v4());
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/integration/windows-event-log/metadata.ps1");
@@ -1725,7 +1731,7 @@ async fn test_metadata_names_follow_each_event() {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-    let _provider = MetadataProvider(dir.path().join("fixture.man"));
+    let provider = MetadataProvider(dir.path().join("fixture.man"));
     let config = WindowsEventLogConfig {
         data_dir: Some(dir.path().to_path_buf()),
         channels: vec![format!("{name}/Operational")],
@@ -1735,6 +1741,8 @@ async fn test_metadata_names_follow_each_event() {
         ..Default::default()
     };
     let events = run_and_assert_source_compliance(config, Duration::from_secs(5), &[]).await;
+    drop(provider);
+    dir.close().expect("remove Windows metadata fixture");
     let expected = [
         (101, 1, "Reading", 11, "Read block"),
         (102, 2, "Writing", 11, "Write block"),

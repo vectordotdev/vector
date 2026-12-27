@@ -29,8 +29,9 @@ $dll = (Resolve-Path fixture.dll).Path
 & wevtutil.exe im fixture.man "/rf:$dll" "/mf:$dll"
 if ($LASTEXITCODE) { throw 'Could not register test provider' }
 try {
+    # On Windows Server, empty writes can succeed without producing a record.
     foreach ($id in 101, 102, 103, 101) {
-        New-WinEvent -ProviderName $Provider -Id $id
+        New-WinEvent -ProviderName $Provider -Id $id -Payload 'Native test'
     }
 } catch {
     & wevtutil.exe um fixture.man

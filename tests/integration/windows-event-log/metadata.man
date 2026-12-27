@@ -22,12 +22,17 @@
             </opcodes>
           </task>
         </tasks>
+        <templates>
+          <template tid="Fields">
+            <data name="Text" inType="win:UnicodeString"/>
+          </template>
+        </templates>
         <events>
-          <event value="101" symbol="ReadEvent" channel="Operational" level="win:Informational"
+          <event value="101" template="Fields" symbol="ReadEvent" channel="Operational" level="win:Informational"
               task="ReadTask" opcode="ReadOp" message="$(string.event)"/>
-          <event value="102" symbol="WriteEvent" channel="Operational" level="win:Informational"
+          <event value="102" template="Fields" symbol="WriteEvent" channel="Operational" level="win:Informational"
               task="WriteTask" opcode="WriteOp" message="$(string.event)"/>
-          <event value="103" symbol="FlushEvent" channel="Operational" level="win:Informational"
+          <event value="103" template="Fields" symbol="FlushEvent" channel="Operational" level="win:Informational"
               task="WriteTask" opcode="FlushOp" message="$(string.event)"/>
         </events>
       </provider>
