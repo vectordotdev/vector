@@ -335,31 +335,53 @@ fn join_sd_name(prefix: &str, leaf: String) -> String {
     joined
 }
 
-fn deduped_key<V>(map: &BTreeMap<String, V>, base: String) -> String {
-    if !map.contains_key(&base) {
-        return base;
+/// Keep the numeric enterprise suffix of a private SD-ID intact (RFC 5424 §6.3.2).
+/// Parameter names do not have this convention.
+fn split_sd_id(id: &str) -> (&str, &str) {
+    if let Some((local, number)) = id.split_once('@')
+        && !local.is_empty()
+        && number.len() <= 10
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.parse::<u32>().is_ok()
+    {
+        id.split_at(local.len())
+    } else {
+        (id, "")
     }
-
-    for index in 1usize.. {
-        let suffix = format!("_{index}");
-        let mut candidate = base.clone();
-        truncate_chars(
-            &mut candidate,
-            SD_NAME_MAX_LENGTH.saturating_sub(suffix.len()),
-        );
-        candidate.push_str(&suffix);
-
-        if !map.contains_key(&candidate) {
-            return candidate;
-        }
-    }
-
-    unreachable!("usize iteration should produce a unique structured-data name")
 }
 
-fn insert_structured_param(result: &mut BTreeMap<String, String>, key: String, value: String) {
-    let key = deduped_key(result, key);
-    result.insert(key, value);
+/// A set of SD-IDs for one message, or parameter names for one element.
+/// Allocate counters only for collisions and discard them when the map is built.
+#[derive(Default)]
+struct SdFields<V> {
+    values: BTreeMap<String, V>,
+    next_suffix: BTreeMap<String, usize>,
+}
+
+impl<V> SdFields<V> {
+    fn insert(&mut self, mut name: String, enterprise: &str, value: V) {
+        // Sanitized names and enterprise numbers are ASCII, so byte offsets are safe.
+        name.truncate(SD_NAME_MAX_LENGTH - enterprise.len());
+        let stem_len = name.len();
+        name.push_str(enterprise);
+
+        if self.values.contains_key(&name) {
+            let next = self.next_suffix.entry(name.clone()).or_insert(1);
+            loop {
+                let suffix = format!("_{next}{enterprise}");
+                *next += 1;
+                // A literal key may already occupy a generated name. As the
+                // counter grows, the space available to the stem only shrinks.
+                name.truncate(stem_len.min(SD_NAME_MAX_LENGTH - suffix.len()));
+                name.push_str(&suffix);
+                if !self.values.contains_key(&name) {
+                    break;
+                }
+            }
+        }
+
+        self.values.insert(name, value);
+    }
 }
 
 /// Resolves a facility or severity from an event value.
@@ -616,65 +638,53 @@ impl StructuredData {
 
 impl From<ObjectMap> for StructuredData {
     fn from(fields: ObjectMap) -> Self {
-        let mut elements = BTreeMap::new();
+        let mut elements = SdFields::default();
 
         for (sd_id, value) in fields {
             let sd_id_str: String = sd_id.into();
-            let Some(final_id) = sanitize_sd_name(&sd_id_str) else {
+            let (local, enterprise) = split_sd_id(&sd_id_str);
+            let Some(name) = sanitize_sd_name(local) else {
                 debug!("Dropping structured-data element whose SD-ID is empty after sanitization.");
                 continue;
             };
-            let final_id = deduped_key(&elements, final_id);
 
-            let sd_params = match value {
-                Value::Object(obj) => {
-                    let mut map = BTreeMap::new();
-                    flatten_object(obj, String::new(), &mut map);
-                    map
-                }
+            let mut params = SdFields::default();
+            match value {
+                Value::Object(obj) => flatten_object(obj, "", &mut params),
                 scalar => {
-                    let mut map = BTreeMap::new();
-                    map.insert("value".to_string(), scalar.to_string_lossy().to_string());
-                    map
+                    params.insert("value".into(), "", scalar.to_string_lossy().into_owned());
                 }
-            };
-            elements.insert(final_id, sd_params);
+            }
+            elements.insert(name, enterprise, params.values);
         }
 
-        Self { elements }
+        Self {
+            elements: elements.values,
+        }
     }
 }
 
-/// Helper function to flatten nested objects with dot notation
-// https://github.com/vectordotdev/vector/issues/23659
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "Keep the existing owned-argument API during the lint rollout."
-)]
-fn flatten_object(obj: ObjectMap, prefix: String, result: &mut BTreeMap<String, String>) {
+/// Flatten nested objects using dotted parameter names.
+fn flatten_object(obj: ObjectMap, prefix: &str, result: &mut SdFields<String>) {
     for (key, value) in obj {
         let key_str: String = key.into();
         let Some(sanitized_key) = sanitize_sd_name(&key_str) else {
-            debug!("Dropping structured-data param whose name is empty after sanitization.");
+            // An unnamed object contributes no path segment, but its children
+            // can still have valid names. Unnamed leaves cannot be encoded.
+            if let Value::Object(nested) = value {
+                flatten_object(nested, prefix, result);
+            }
             continue;
         };
 
-        let full_key = join_sd_name(&prefix, sanitized_key);
-
+        let full_key = join_sd_name(prefix, sanitized_key);
         match value {
-            Value::Object(nested) => {
-                flatten_object(nested, full_key, result);
-            }
+            Value::Object(nested) => flatten_object(nested, &full_key, result),
             Value::Array(arr) => {
-                if let Ok(json) = serde_json::to_string(&arr) {
-                    insert_structured_param(result, full_key, json);
-                } else {
-                    insert_structured_param(result, full_key, format!("{arr:?}"));
-                }
+                let json = serde_json::to_string(&arr).unwrap_or_else(|_| format!("{arr:?}"));
+                result.insert(full_key, "", json);
             }
-            scalar => {
-                insert_structured_param(result, full_key, scalar.to_string_lossy().to_string());
-            }
+            scalar => result.insert(full_key, "", scalar.to_string_lossy().into_owned()),
         }
     }
 }
@@ -1530,6 +1540,64 @@ mod tests {
         assert!(output.contains(r#"foo_bar="value1""#));
         assert!(output.contains(r#"has_quote="value2""#));
         assert!(output.contains(r#"user_name="alice""#));
+    }
+
+    #[test]
+    fn private_sd_ids_keep_the_enterprise_number() {
+        let mut log = create_simple_log();
+        log.insert(
+            event_path!("structured_data"),
+            value!({
+                "app name@32473": {"id": "first"},
+                "app_name@32473": {"id": "second"},
+                "abcdefghijklmnopqrstuvwxyzXYZ@32473": {"id": "long"},
+                "abcdefghijklmnopqrstuvwxyzZZZ@32473": {"id": "longer"}
+            }),
+        );
+
+        let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
+        assert!(output.contains(r#"[app_name@32473 id="first"]"#));
+        assert!(output.contains(r#"[app_name_1@32473 id="second"]"#));
+        assert!(output.contains(r#"[abcdefghijklmnopqrstuvwxyz@32473 id="long"]"#));
+        assert!(output.contains(r#"[abcdefghijklmnopqrstuvwx_1@32473 id="longer"]"#));
+    }
+
+    #[test]
+    fn colliding_names_resume_after_occupied_suffixes() {
+        let mut fields = SdFields::default();
+        fields.insert("app_1".to_owned(), "@32473", 0);
+        for i in 1..=10_000 {
+            fields.insert("app".to_owned(), "@32473", i);
+        }
+
+        assert_eq!(fields.values.len(), 10_001);
+        assert_eq!(fields.values["app@32473"], 1);
+        assert_eq!(fields.values["app_1@32473"], 0);
+        assert_eq!(fields.values["app_2@32473"], 2);
+        assert_eq!(fields.values["app_10000@32473"], 10_000);
+        assert_eq!(fields.next_suffix["app@32473"], 10_001);
+    }
+
+    #[test]
+    fn empty_object_keys_preserve_children_and_share_parameter_counters() {
+        let mut log = create_simple_log();
+        log.insert(
+            event_path!("structured_data"),
+            value!({
+                "meta": {
+                    "": {"request_id": "abc"},
+                    "request_id": "def",
+                    "nested": {"": {"": {"key": "value"}}}
+                },
+                "other": {"request_id": "ghi"}
+            }),
+        );
+
+        let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
+        assert!(output.contains(r#"nested.key="value""#));
+        assert!(output.contains(r#"request_id="abc""#));
+        assert!(output.contains(r#"request_id_1="def""#));
+        assert!(output.contains(r#"[other request_id="ghi"]"#));
     }
 
     #[test]
