@@ -850,24 +850,19 @@ pub enum Facility {
 #[configurable_component]
 pub enum Severity {
     /// Emergency
-    #[strum(serialize = "emergency", serialize = "emerg", serialize = "panic")]
     Emergency = 0,
     /// Alert
     Alert = 1,
     /// Critical
-    #[strum(serialize = "critical", serialize = "crit")]
     Critical = 2,
     /// Error
-    #[strum(serialize = "error", serialize = "err")]
     Error = 3,
     /// Warning
-    #[strum(serialize = "warning", serialize = "warn")]
     Warning = 4,
     /// Notice
     Notice = 5,
     /// Informational
     #[default]
-    #[strum(serialize = "informational", serialize = "info")]
     Informational = 6,
     /// Debug
     Debug = 7,
@@ -991,58 +986,63 @@ mod tests {
     }
 
     #[test]
-    fn test_parsing_logic() {
-        let mut log = LogEvent::from("test message");
-        let config_fac =
-            toml::from_str::<SyslogSerializerOptions>(r#"facility = ".syslog_facility""#).unwrap();
-        let config_sev =
-            toml::from_str::<SyslogSerializerOptions>(r#"severity = ".syslog_severity""#).unwrap();
+    fn numeric_priorities_cover_every_facility_and_severity() {
+        let config = toml::from_str::<SyslogSerializerConfig>(
+            r#"
+            [syslog]
+            facility = ".fac"
+            severity = ".sev"
+            "#,
+        )
+        .unwrap();
 
-        log.insert(event_path!("syslog_facility"), "daemon");
-        log.insert(event_path!("syslog_severity"), "critical");
-        let decanter = ConfigDecanter::new(&log);
-        let facility = decanter.get_facility(&config_fac);
-        let severity = decanter.get_severity(&config_sev);
-        assert_eq!(facility, Facility::Daemon);
-        assert_eq!(severity, Severity::Critical);
+        for pri in 0_u8..=191 {
+            let (facility, severity) = (pri / 8, pri % 8);
+            let expected = format!("<{pri}>1 ");
+            for (fac, sev) in [
+                (Value::from(facility), Value::from(severity)),
+                (
+                    Value::from(facility.to_string()),
+                    Value::from(severity.to_string()),
+                ),
+            ] {
+                let mut log = create_simple_log();
+                log.insert(event_path!("fac"), fac);
+                log.insert(event_path!("sev"), sev);
+                let output = run_encode(config.clone(), Event::Log(log));
+                assert!(
+                    output.starts_with(&expected),
+                    "expected {expected}, got {output}"
+                );
+            }
+        }
+    }
 
-        //check uppercase
-        log.insert(event_path!("syslog_facility"), "DAEMON");
-        log.insert(event_path!("syslog_severity"), "CRITICAL");
-        let decanter = ConfigDecanter::new(&log);
-        let facility = decanter.get_facility(&config_fac);
-        let severity = decanter.get_severity(&config_sev);
-        assert_eq!(facility, Facility::Daemon);
-        assert_eq!(severity, Severity::Critical);
+    #[test]
+    fn out_of_range_priorities_are_rejected() {
+        for value in [Value::from(-1), Value::from(24), Value::from("24")] {
+            assert_eq!(parse_facility(&value), None);
+        }
+        for value in [Value::from(-1), Value::from(8), Value::from("8")] {
+            assert_eq!(parse_severity(&value), None);
+        }
+    }
 
-        log.insert(event_path!("syslog_facility"), Value::from(3u8));
-        log.insert(event_path!("syslog_severity"), Value::from(2u8));
-        let decanter = ConfigDecanter::new(&log);
-        let facility = decanter.get_facility(&config_fac);
-        let severity = decanter.get_severity(&config_sev);
-        assert_eq!(facility, Facility::Daemon);
-        assert_eq!(severity, Severity::Critical);
-
-        log.insert(event_path!("syslog_facility"), "3");
-        log.insert(event_path!("syslog_severity"), "2");
-        let decanter = ConfigDecanter::new(&log);
-        let facility = decanter.get_facility(&config_fac);
-        let severity = decanter.get_severity(&config_sev);
-        assert_eq!(facility, Facility::Daemon);
-        assert_eq!(severity, Severity::Critical);
-
+    #[test]
+    fn named_priorities_and_aliases_are_case_insensitive() {
         for (name, expected) in [
             ("kern", Facility::Kern),
             ("kernel", Facility::Kern),
+            ("daemon", Facility::Daemon),
+            ("DAEMON", Facility::Daemon),
             ("audit", Facility::Security),
             ("alert", Facility::LogAlert),
             ("log-alert", Facility::LogAlert),
             ("clockd", Facility::SolarisCron),
             ("local7", Facility::Local7),
         ] {
-            log.insert(event_path!("syslog_facility"), name);
-            let decanter = ConfigDecanter::new(&log);
-            assert_eq!(decanter.get_facility(&config_fac), expected);
+            let value = Value::from(name);
+            assert_eq!(parse_facility(&value), Some(expected), "{name}");
         }
 
         for (name, expected) in [
@@ -1053,6 +1053,7 @@ mod tests {
             ("CRIT", Severity::Critical),
             ("crit", Severity::Critical),
             ("critical", Severity::Critical),
+            ("CRITICAL", Severity::Critical),
             ("err", Severity::Error),
             ("error", Severity::Error),
             ("warn", Severity::Warning),
@@ -1060,19 +1061,19 @@ mod tests {
             ("info", Severity::Informational),
             ("informational", Severity::Informational),
         ] {
-            log.insert(event_path!("syslog_severity"), name);
-            let decanter = ConfigDecanter::new(&log);
-            assert_eq!(decanter.get_severity(&config_sev), expected);
+            let value = Value::from(name);
+            assert_eq!(parse_severity(&value), Some(expected), "{name}");
         }
+    }
 
-        //check defaults with empty config
-        let empty_config =
-            toml::from_str::<SyslogSerializerOptions>(r#"facility = ".missing_field""#).unwrap();
+    #[test]
+    fn missing_priority_fields_use_defaults() {
+        let options = r#"facility = ".missing""#;
+        let config = toml::from_str::<SyslogSerializerOptions>(options).unwrap();
+        let log = create_simple_log();
         let decanter = ConfigDecanter::new(&log);
-        let default_facility = decanter.get_facility(&empty_config);
-        let default_severity = decanter.get_severity(&empty_config);
-        assert_eq!(default_facility, Facility::User);
-        assert_eq!(default_severity, Severity::Informational);
+        assert_eq!(decanter.get_facility(&config), Facility::User);
+        assert_eq!(decanter.get_severity(&config), Severity::Informational);
     }
 
     #[test]
@@ -1490,6 +1491,51 @@ mod tests {
     }
 
     #[test]
+    fn vector_syslog_source_preserves_mapped_headers_and_message() {
+        use crate::{SyslogDeserializerConfig, decoding::format::Deserializer};
+
+        let input = "<165>1 2025-08-28T18:30:00.123456Z host.example gateway 42 ID47 - forwarded";
+        let source = SyslogDeserializerConfig::from_source("syslog");
+        let namespace = LogNamespace::Vector;
+        let mut events = source.build().parse(input.into(), namespace).unwrap();
+        assert_eq!(events.len(), 1);
+        let mut event = events.pop().unwrap();
+        let log = event.as_mut_log();
+        namespace.insert_standard_vector_source_metadata(log, "syslog", Utc::now());
+        let schema = source
+            .schema_definition(namespace)
+            .with_standard_vector_source_metadata();
+        event
+            .metadata_mut()
+            .set_schema_definition(&Arc::new(schema));
+
+        let config = toml::from_str::<SyslogSerializerConfig>(
+            r#"
+            [syslog]
+            facility = "%syslog.facility"
+            severity = "%syslog.severity"
+            proc_id = "%syslog.procid"
+            msg_id = "%syslog.msgid"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(run_encode(config, event), input);
+    }
+
+    #[test]
+    fn structured_data_escapes_only_reserved_value_characters() {
+        let mut log = create_simple_log();
+        log.insert(
+            event_path!("structured_data"),
+            value!({"audit@32473": {"detail": "a\\b\"c]d", "text": "café"}}),
+        );
+
+        let output = run_encode(SyslogSerializerConfig::default(), Event::Log(log));
+        let expected = r#"[audit@32473 detail="a\\b\"c\]d" text="café"] original message"#;
+        assert!(output.ends_with(expected), "{output}");
+    }
+
+    #[test]
     fn test_structured_data_with_scalars() {
         let config = toml::from_str::<SyslogSerializerConfig>(
             r#"
@@ -1761,6 +1807,27 @@ mod tests {
         assert_eq!(fields.next_suffix.len(), 4);
         assert_eq!(fields.values[&format!("{prefix}_1")], 0);
         assert_eq!(fields.values[&format!("{}_5000", "x".repeat(27))], 4_999);
+    }
+
+    #[test]
+    fn suffixes_share_a_sequence_when_their_prefixes_converge() {
+        let prefix = "x".repeat(29);
+        let mut fields = SdFields::default();
+        fields.insert(format!("{prefix}_10"), "", "literal");
+        for leaf in ["a", "b"] {
+            for _ in 0..11 {
+                fields.insert(format!("{prefix}{leaf}yz"), "", leaf);
+            }
+        }
+
+        // Each stem can use _1 through _9. At two digits the distinguishing
+        // character no longer fits, and _10 belongs to the literal field.
+        assert_eq!(fields.values.len(), 23);
+        assert_eq!(fields.values[&format!("{prefix}a_9")], "a");
+        assert_eq!(fields.values[&format!("{prefix}b_9")], "b");
+        assert_eq!(fields.values[&format!("{prefix}_10")], "literal");
+        assert_eq!(fields.values[&format!("{prefix}_11")], "a");
+        assert_eq!(fields.values[&format!("{prefix}_12")], "b");
     }
 
     #[test]

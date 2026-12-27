@@ -5,9 +5,9 @@ use std::{
 };
 
 use futures::stream;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use vector_lib::event::{Event, LogEvent, ObjectMap, Value};
-use vrl::event_path;
+use vrl::{event_path, value};
 
 use super::SyslogSinkConfig;
 use crate::{
@@ -16,12 +16,11 @@ use crate::{
         components::{SINK_TAGS, assert_sink_compliance},
         random_string, trace_init, wait_for_tcp,
     },
-    tls::{self, TlsConfig, TlsEnableableConfig},
+    tls,
 };
 
-// These tests exercise receiver-visible interoperability with a real rsyslog
-// instance. Unit tests cover exact wire bytes; integration tests stay focused on
-// common deployment shapes that operators are likely to run.
+// The receivers report the fields they parsed, so these tests check what
+// rsyslog and syslog-ng actually understood from the wire.
 const TCP_LINE_DEFAULT: &str = "rsyslog:5515";
 
 fn syslog_udp_address() -> String {
@@ -34,6 +33,24 @@ fn syslog_tcp_line_address() -> String {
 
 fn syslog_tcp_octet_address() -> String {
     std::env::var("SYSLOG_TCP_OCTET_ADDRESS").unwrap_or_else(|_| "rsyslog:5516".to_owned())
+}
+
+fn rsyslog_octet_config() -> SyslogSinkConfig {
+    toml::from_str(&format!(
+        r#"
+        mode = "tcp"
+        address = "{}"
+        framing.method = "octet_counting"
+        syslog.rfc = "rfc5424"
+        syslog.app_name = ".app"
+        syslog.proc_id = ".pid"
+        syslog.msg_id = ".mid"
+        syslog.facility = ".facility"
+        syslog.severity = ".severity"
+        "#,
+        syslog_tcp_octet_address(),
+    ))
+    .expect("config should parse")
 }
 
 fn syslog_ng_tcp_tls_address() -> String {
@@ -76,9 +93,14 @@ async fn run_sink(config: SyslogSinkConfig, event: Event) {
         let (sink, healthcheck) = SinkConfig::build(&config, context)
             .await
             .expect("sink should build");
-        healthcheck.await.expect("healthcheck should pass");
-        sink.run(stream::once(ready(event.into())))
+        timeout(Duration::from_secs(15), healthcheck)
             .await
+            .expect("syslog healthcheck timed out")
+            .expect("healthcheck should pass");
+        let input = stream::once(ready(event.into()));
+        timeout(Duration::from_secs(15), sink.run(input))
+            .await
+            .expect("syslog send timed out")
             .expect("sink should run");
     })
     .await;
@@ -114,10 +136,13 @@ impl ParsedRecord {
 async fn wait_for_record(file_name: &str, needle: &str) -> ParsedRecord {
     let path = syslog_log_dir().join(file_name);
     let started = Instant::now();
-    let mut contents = String::new();
 
     while started.elapsed() <= Duration::from_secs(15) {
-        contents = std::fs::read_to_string(&path).unwrap_or_default();
+        let contents = match tokio::fs::read_to_string(&path).await {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => panic!("failed to read {}: {error}", path.display()),
+        };
         let record = contents
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -130,10 +155,7 @@ async fn wait_for_record(file_name: &str, needle: &str) -> ParsedRecord {
         sleep(Duration::from_millis(100)).await;
     }
 
-    panic!(
-        "timed out waiting for {needle:?} in {}; contents:\n{contents}",
-        path.display()
-    );
+    panic!("timed out waiting for {needle:?} in {}", path.display());
 }
 
 /// Asserts that the receiver parsed the PRI, HOSTNAME, APP-NAME, and MSG that
@@ -286,19 +308,7 @@ async fn tcp_octet_counting_rfc5424_reaches_rsyslog() {
     wait_for_rsyslog().await;
 
     let message = format!("tcp-octet-rfc5424-{}", random_string(12));
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        framing.method = "octet_counting"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_tcp_octet_address(),
-    ))
-    .expect("config should parse");
+    let config = rsyslog_octet_config();
 
     run_sink(config, log_event(&message, "local2", "crit")).await;
 
@@ -306,8 +316,8 @@ async fn tcp_octet_counting_rfc5424_reaches_rsyslog() {
     assert_received_syslog(&record, 146, &message);
 }
 
-/// Verifies that `proc_id`, `msg_id`, and `structured_data` configured at the
-/// sink level are routed through the encoder and arrive intact at rsyslog.
+/// Verifies that configured header paths and the structured_data field
+/// are routed through the encoder and arrive intact at rsyslog.
 /// This catches regressions in the field-path plumbing inside `decant_config`
 /// or its inputs, which the codec-only unit tests can't see.
 #[tokio::test]
@@ -321,21 +331,7 @@ async fn tcp_octet_counting_rfc5424_with_proc_id_msg_id_structured_data_reaches_
     let msg_id = format!("msg-{id}");
     let sd_param_value = format!("retry-{id}");
 
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        framing.method = "octet_counting"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.proc_id = ".pid"
-        syslog.msg_id = ".mid"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_tcp_octet_address(),
-    ))
-    .expect("config should parse");
+    let config = rsyslog_octet_config();
 
     let mut event = log_event(&message, "local2", "info");
     let log = event.as_mut_log();
@@ -369,6 +365,40 @@ async fn tcp_octet_counting_rfc5424_with_proc_id_msg_id_structured_data_reaches_
 }
 
 #[tokio::test]
+async fn rsyslog_preserves_literal_and_normalized_names() {
+    trace_init();
+    wait_for_rsyslog().await;
+
+    let message = format!("tcp-octet-aliases-{}", random_string(12));
+    let config = rsyslog_octet_config();
+
+    let mut event = log_event(&message, "18", "6");
+    event.as_mut_log().insert(
+        event_path!("structured_data"),
+        value!({
+            "app name@32473.1": {"id": "renamed"},
+            "app_name@32473.1": {
+                "request id": "normalized",
+                "request_id": "original"
+            },
+            "app_name_1@32473.1": {"id": "reserved"}
+        }),
+    );
+    run_sink(config, event).await;
+
+    let record = wait_for_record("tcp-octet.log", &message).await;
+    assert_received_syslog(&record, 150, &message);
+    assert_eq!(
+        record.field("structured_data"),
+        concat!(
+            r#"[app_name@32473.1 request_id="original" request_id_1="normalized"]"#,
+            r#"[app_name_1@32473.1 id="reserved"]"#,
+            r#"[app_name_2@32473.1 id="renamed"]"#
+        )
+    );
+}
+
+#[tokio::test]
 async fn tcp_octet_counting_rfc5424_multiline_reaches_rsyslog() {
     trace_init();
     wait_for_rsyslog().await;
@@ -377,19 +407,7 @@ async fn tcp_octet_counting_rfc5424_multiline_reaches_rsyslog() {
     let first_line = format!("tcp-octet-multiline-{id}-first");
     let second_line = format!("tcp-octet-multiline-{id}-second");
     let message = format!("{first_line}\n{second_line}");
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        framing.method = "octet_counting"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_tcp_octet_address(),
-    ))
-    .expect("config should parse");
+    let config = rsyslog_octet_config();
 
     run_sink(config, log_event(&message, "local2", "crit")).await;
 
@@ -415,10 +433,15 @@ async fn tcp_tls_octet_counting_rfc5424_to_syslog_ng() {
     wait_for_syslog_ng_tls().await;
 
     let message = format!("tcp-tls-rfc5424-{}", random_string(12));
-    let mut config: SyslogSinkConfig = toml::from_str(&format!(
+    // Resolve the Docker service by its network name and verify the name
+    // on the shared test certificate. Keep both client verification defaults.
+    let config: SyslogSinkConfig = toml::from_str(&format!(
         r#"
         mode = "tcp"
         address = "{}"
+        tls.enabled = true
+        tls.ca_file = "{}"
+        tls.server_name = "localhost"
         framing.method = "octet_counting"
         syslog.rfc = "rfc5424"
         syslog.app_name = ".app"
@@ -426,29 +449,9 @@ async fn tcp_tls_octet_counting_rfc5424_to_syslog_ng() {
         syslog.severity = ".severity"
         "#,
         syslog_ng_tcp_tls_address(),
+        tls::TEST_PEM_INTERMEDIATE_CA_PATH,
     ))
-    .expect("config should parse");
-
-    if let super::Mode::Tcp(tcp_mode) = &mut config.mode {
-        // Trust the project test CA but skip hostname verification, since
-        // the syslog-ng cert is for `localhost` not `syslog-ng`.
-        tcp_mode.config = crate::sinks::util::tcp::TcpSinkConfig::new(
-            syslog_ng_tcp_tls_address(),
-            None,
-            Some(TlsEnableableConfig {
-                enabled: Some(true),
-                options: TlsConfig {
-                    verify_certificate: Some(true),
-                    verify_hostname: Some(false),
-                    ca_file: Some(tls::TEST_PEM_INTERMEDIATE_CA_PATH.into()),
-                    ..TlsConfig::default()
-                },
-            }),
-            None,
-        );
-    } else {
-        panic!("expected TCP mode after config parse");
-    }
+    .expect("TLS config should parse");
 
     run_sink(config, log_event(&message, "local3", "warning")).await;
 

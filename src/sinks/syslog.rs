@@ -336,7 +336,7 @@ mod tests {
             components::{SINK_TAGS, assert_sink_compliance, run_and_assert_sink_compliance},
             random_lines_with_stream, trace_init,
         },
-        tls::{self, MaybeTlsSettings, TlsConfig, TlsEnableableConfig},
+        tls::{self, MaybeTlsSettings, TlsEnableableConfig},
     };
 
     #[test]
@@ -642,6 +642,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn octet_counting_appends_independent_frames() {
+        let framing = SyslogFramingConfig {
+            method: SyslogFramingMethod::OctetCounting,
+        };
+        let serializer = SyslogSerializerConfig::default().build();
+        let mut encoder = Encoder::<Framer>::new(framing.build(), serializer.into());
+        let mut output = BytesMut::new();
+        let messages = ["first", "line one\n第二行", "last"];
+        for message in messages {
+            encoder
+                .encode_into(Event::Log(LogEvent::from(message)), &mut output)
+                .unwrap();
+        }
+
+        let frames = decode_octet_counted_frames(&output);
+        assert_eq!(frames.len(), messages.len());
+        for (frame, message) in frames.iter().zip(messages) {
+            assert!(frame.starts_with("<14>1 "), "{frame:?}");
+            assert!(frame.ends_with(message), "{frame:?}");
+        }
+    }
+
     #[tokio::test]
     async fn tcp_syslog_octet_counting() {
         trace_init();
@@ -686,6 +709,62 @@ mod tests {
         );
     }
 
+    fn tls_client_config(
+        addr: SocketAddr,
+        server_name: &str,
+        ca_file: Option<&str>,
+    ) -> SyslogSinkConfig {
+        serde_json::from_value(serde_json::json!({
+            "mode": "tcp",
+            "address": addr.to_string(),
+            "tls": {
+                "enabled": true,
+                "server_name": server_name,
+                "ca_file": ca_file
+            },
+            "framing": {"method": "octet_counting"}
+        }))
+        .expect("TLS config should parse")
+    }
+
+    #[tokio::test]
+    async fn tls_healthcheck_rejects_wrong_name_and_untrusted_ca() {
+        let (_guard, addr) = next_addr();
+        let config = TlsEnableableConfig::test_config();
+        let server = MaybeTlsSettings::from_config(Some(&config), true).unwrap();
+        let mut listener = server.bind(&addr).await.expect("TLS receiver should bind");
+
+        // Change one trust condition at a time. Use the one-shot healthcheck
+        // because a running sink retries failed connections.
+        for (name, ca) in [
+            ("wrong.invalid", Some(tls::TEST_PEM_INTERMEDIATE_CA_PATH)),
+            ("localhost", None),
+        ] {
+            let config = tls_client_config(addr, name, ca);
+            let (_sink, healthcheck) = SinkConfig::build(&config, SinkContext::default())
+                .await
+                .unwrap();
+            let accept = async {
+                let mut peer = listener.accept().await.unwrap();
+                peer.handshake().await
+            };
+            let handshake = async { tokio::join!(healthcheck, accept) };
+            let (client, peer) = timeout(Duration::from_secs(10), handshake)
+                .await
+                .expect("TLS handshake timed out");
+            let error = client.expect_err("unverified peer passed healthcheck");
+            let cause = error.source().expect("missing TCP error source");
+            assert!(
+                matches!(
+                    cause.downcast_ref::<tls::TlsError>(),
+                    Some(tls::TlsError::Handshake { .. })
+                ),
+                "expected a TLS handshake error for {name}, got {error}"
+            );
+            assert!(peer.is_err(), "unexpected handshake success for {name}");
+        }
+    }
+
     #[tokio::test]
     async fn tcp_tls_syslog_octet_counting_rfc5425() {
         trace_init();
@@ -693,36 +772,17 @@ mod tests {
         let (_guard, addr) = next_addr();
         let receiver = spawn_tls_tcp_receiver(addr).await;
 
-        let config = SyslogSinkConfig {
-            mode: Mode::Tcp(TcpMode {
-                config: TcpSinkConfig::new(
-                    addr.to_string(),
-                    None,
-                    Some(TlsEnableableConfig {
-                        enabled: Some(true),
-                        options: TlsConfig {
-                            verify_certificate: Some(false),
-                            verify_hostname: Some(false),
-                            ca_file: Some(tls::TEST_PEM_CRT_PATH.into()),
-                            ..TlsConfig::default()
-                        },
-                    }),
-                    None,
-                ),
-                framing: SyslogFramingConfig {
-                    method: SyslogFramingMethod::OctetCounting,
-                },
-            }),
-            syslog: SyslogSerializerOptions::default(),
-            acknowledgements: AcknowledgementsConfig::default(),
-        };
-
+        let ca = Some(tls::TEST_PEM_INTERMEDIATE_CA_PATH);
+        let config = tls_client_config(addr, "localhost", ca);
         let event = Event::Log(LogEvent::from("tls syslog test"));
 
         assert_sink_compliance(&SINK_TAGS, async move {
             let context = SinkContext::default();
             let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
-            sink.run(stream::once(ready(event.into()))).await
+            let input = stream::once(ready(event.into()));
+            timeout(Duration::from_secs(10), sink.run(input))
+                .await
+                .expect("TLS send timed out")
         })
         .await
         .expect("Running sink failed");
@@ -800,7 +860,8 @@ mod tests {
     async fn unix_stream_syslog() {
         trace_init();
 
-        let out_path = temp_uds_path("syslog_unix_stream_test");
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("syslog.sock");
         let mut receiver = CountReceiver::receive_lines_unix(out_path.clone());
 
         let config = SyslogSinkConfig {
@@ -973,11 +1034,6 @@ mod tests {
             received.iter().any(|line| line.ends_with(last.as_str())),
             "the second peer did not receive the final message"
         );
-    }
-
-    #[cfg(unix)]
-    fn temp_uds_path(name: &str) -> std::path::PathBuf {
-        tempfile::tempdir().unwrap().keep().join(name)
     }
 
     async fn spawn_tcp_receiver(addr: SocketAddr) -> JoinHandle<Vec<u8>> {
