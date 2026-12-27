@@ -1,10 +1,5 @@
-use std::{
-    num::{NonZeroU32, NonZeroUsize},
-    sync::Arc,
-};
-use vector_lib::internal_event::emit;
-
-use lru::LruCache;
+use std::{num::NonZeroU32, sync::Arc};
+use vector_lib::internal_event::{CounterName, emit};
 
 use governor::{
     Quota, RateLimiter,
@@ -42,9 +37,6 @@ use crate::internal_events::WindowsEventLogBookmarkError;
 #[cfg(test)]
 static DRAIN_STEP_HOOK: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(HANDLE) + Send + Sync>>> =
     std::sync::Mutex::new(None);
-
-/// Maximum number of cached publisher metadata handles.
-const PUBLISHER_CACHE_CAPACITY: usize = 256;
 
 /// RAII wrapper for `EvtOpenPublisherMetadata` handles.
 /// Calls `EvtClose` on drop to prevent handle leaks when evicted from LRU cache.
@@ -120,12 +112,8 @@ pub(super) struct EventLogSubscription {
     rate_limiter: Option<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>,
     shutdown_event: HANDLE,
     render_buffer: Vec<u8>,
-    /// Cached `EvtOpenPublisherMetadata` handles keyed by provider name.
-    /// Bounded LRU; evicted handles are closed via `PublisherHandle::drop`.
-    publisher_cache: LruCache<String, PublisherHandle>,
-    /// Cached `EvtFormatMessage` results. Outer key is provider name (looked up
-    /// via `&str` — zero allocation on the hot path), inner LRU is bounded per provider.
-    format_cache: super::format_cache::FormatCache,
+    /// Publisher handles and their cached task, opcode and keyword names.
+    publisher_cache: super::format_cache::PublisherCache<PublisherHandle>,
     /// SID-to-username resolver with LRU cache.
     sid_resolver: SidResolver,
     /// Reusable UTF-16 decode buffer to avoid per-event allocations.
@@ -414,8 +402,10 @@ impl EventLogSubscription {
             rate_limiter,
             shutdown_event,
             render_buffer: vec![0u8; 16_384],
-            publisher_cache: LruCache::new(NonZeroUsize::new(PUBLISHER_CACHE_CAPACITY).unwrap()),
-            format_cache: super::format_cache::FormatCache::new(),
+            publisher_cache: super::format_cache::PublisherCache::new(
+                vector_lib::counter!(CounterName::WindowsEventLogCacheHitsTotal),
+                vector_lib::counter!(CounterName::WindowsEventLogCacheMissesTotal),
+            ),
             sid_resolver: SidResolver::new(),
             decode_buffer: vec![0u16; 8192],
             round_robin_index: 0,
@@ -703,7 +693,6 @@ impl EventLogSubscription {
                                 } else {
                                     metadata::resolve_event_metadata(
                                         &mut self.publisher_cache,
-                                        &mut self.format_cache,
                                         event_handle,
                                         &provider_name,
                                         task_val,

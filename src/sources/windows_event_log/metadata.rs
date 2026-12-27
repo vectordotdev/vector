@@ -1,4 +1,3 @@
-use lru::LruCache;
 use windows::Win32::System::EventLog::{
     EVT_HANDLE, EvtFormatMessage, EvtFormatMessageEvent, EvtFormatMessageKeyword,
     EvtFormatMessageOpcode, EvtFormatMessageTask, EvtOpenPublisherMetadata,
@@ -6,31 +5,29 @@ use windows::Win32::System::EventLog::{
 use windows::core::HSTRING;
 
 use super::{
-    format_cache::{Field, FormatCache},
+    format_cache::{Field, PublisherCache},
     subscription::PublisherHandle,
 };
 
 /// Resolves task, opcode, and keyword names from provider metadata via `EvtFormatMessage`.
 pub(super) fn resolve_event_metadata(
-    publisher_cache: &mut LruCache<String, PublisherHandle>,
-    format_cache: &mut FormatCache,
+    publisher_cache: &mut PublisherCache<PublisherHandle>,
     event_handle: EVT_HANDLE,
     provider_name: &str,
     task: u16,
     opcode: u8,
     keywords: u64,
 ) -> (Option<String>, Option<String>, Vec<String>) {
-    let publisher = get_or_open_publisher(publisher_cache, provider_name);
-
-    if publisher.0 == 0 {
+    if task == 0 && opcode == 0 && keywords == 0 {
         return (None, None, Vec::new());
     }
+    let Some(publisher) = publisher_cache.get_or_open(provider_name, open_publisher) else {
+        return (None, None, Vec::new());
+    };
 
     let mut resolve = |field| {
-        format_cache.resolve(
-            provider_name,
+        publisher.resolve(
             field,
-            publisher,
             || open_publisher(provider_name),
             |publisher| {
                 let flag = match field {
@@ -62,15 +59,6 @@ fn open_publisher(provider_name: &str) -> Option<PublisherHandle> {
     unsafe { EvtOpenPublisherMetadata(None, &provider, None, 0, 0) }
         .ok()
         .map(|handle| PublisherHandle(handle.0))
-}
-
-fn get_or_open_publisher<'a>(
-    cache: &'a mut LruCache<String, PublisherHandle>,
-    provider_name: &str,
-) -> &'a PublisherHandle {
-    cache.get_or_insert_ref(provider_name, || {
-        open_publisher(provider_name).unwrap_or(PublisherHandle(0))
-    })
 }
 
 fn format_metadata_field(
@@ -122,17 +110,12 @@ fn format_metadata_field(
 
 /// Renders a human-readable event message using the Windows `EvtFormatMessage` API.
 pub(super) fn format_event_message(
-    publisher_cache: &mut LruCache<String, PublisherHandle>,
+    publisher_cache: &mut PublisherCache<PublisherHandle>,
     event_handle: EVT_HANDLE,
     provider_name: &str,
 ) -> Option<String> {
-    let raw_handle = get_or_open_publisher(publisher_cache, provider_name).0;
-
-    if raw_handle == 0 {
-        return None;
-    }
-
-    let metadata_handle = EVT_HANDLE(raw_handle);
+    let publisher = publisher_cache.get_or_open(provider_name, open_publisher)?;
+    let metadata_handle = EVT_HANDLE(publisher.handle.0);
     let flags = EvtFormatMessageEvent.0;
     let max_size = 64 * 1024;
 
