@@ -1599,7 +1599,10 @@ mod entity_reference_tests {
         let result = extract_event_data(xml, &config);
 
         assert_eq!(
-            result.structured_data.get("ScriptBlockText").map(String::as_str),
+            result
+                .structured_data
+                .get("ScriptBlockText")
+                .map(String::as_str),
             Some("if (a < b) && c"),
             "entity references and the whitespace around them must reach the value"
         );
@@ -1652,5 +1655,77 @@ mod entity_reference_tests {
         assert_eq!(fields.computer, "host & domain");
         assert_eq!(fields.channel, "Security & Audit");
         assert_eq!(fields.event_id, 4624);
+    }
+}
+
+#[cfg(test)]
+mod whitespace_budget_tests {
+    use super::*;
+
+    #[test]
+    fn test_whitespace_fragments_do_not_exhaust_parse_budget() {
+        let config = WindowsEventLogConfig::default();
+        // `prefix ` + 250 repetitions of `&amp; ` + `suffix`: the spaces around the
+        // references surface as extra Text events once reader trimming is off, and
+        // keeping them off the iteration guard is what lets `</Data>` still be seen.
+        let xml = format!(
+            "<Event><EventData><Data>prefix {}suffix</Data><Data>after</Data></EventData></Event>",
+            "&amp; ".repeat(250)
+        );
+
+        let result = extract_event_data(&xml, &config);
+
+        assert_eq!(
+            result.string_inserts.len(),
+            2,
+            "later fields must survive the extra whitespace-only text events"
+        );
+        assert_eq!(
+            result.string_inserts[0],
+            format!("prefix {}suffix", "& ".repeat(250)),
+            "inter-reference spaces must reach the value"
+        );
+        assert_eq!(result.string_inserts[1], "after");
+    }
+
+    #[test]
+    fn test_indentation_does_not_exhaust_event_budget() {
+        let config = WindowsEventLogConfig::default();
+        let mut xml = String::from("<Event>\n  <EventData>\n");
+        for _ in 0..90 {
+            xml.push_str("    <Data>left &amp; right</Data>\n");
+        }
+        xml.push_str("  </EventData>\n</Event>");
+
+        let result = extract_event_data(&xml, &config);
+
+        assert_eq!(
+            result.string_inserts.len(),
+            90,
+            "indented values below the 100-field cap must not be lost to the event budget"
+        );
+        assert_eq!(result.string_inserts[89], "left & right");
+    }
+
+    #[test]
+    fn test_data_edge_nonbreaking_space_is_preserved() {
+        let config = WindowsEventLogConfig::default();
+        let xml = "<Event><EventData>\
+                   <Data Name=\"edge\">\u{00A0}value\u{00A0}</Data>\
+                   <Data>\u{00A0}tail\u{00A0}</Data>\
+                   </EventData></Event>";
+
+        let result = extract_event_data(&xml, &config);
+
+        assert_eq!(
+            result.structured_data.get("edge").map(String::as_str),
+            Some("\u{00A0}value\u{00A0}"),
+            "a non-breaking space is not XML whitespace and must survive at the value edges"
+        );
+        assert_eq!(
+            result.string_inserts.as_slice(),
+            ["\u{00A0}tail\u{00A0}"],
+            "named and unnamed Data values must trim only XML whitespace"
+        );
     }
 }
