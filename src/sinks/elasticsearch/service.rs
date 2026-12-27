@@ -161,9 +161,10 @@ impl HttpRequestBuilder {
         for (header, value) in &self.static_headers {
             let header = HeaderName::from_bytes(header.as_bytes())
                 .map_err(|e| format!("Invalid header name '{header}': {e}"))?;
+            // Omit the raw value from the error — it may contain credentials.
             let value = HeaderValue::from_bytes(value.as_bytes())
-                .map_err(|e| format!("Invalid header value '{value}': {e}"))?;
-            headers.insert(header, value);
+                .map_err(|e| format!("Invalid header value for '{header}': {e}"))?;
+            headers.append(header, value);
         }
 
         // Rendered template values can include bytes HTTP rejects (e.g. newlines).
@@ -172,8 +173,8 @@ impl HttpRequestBuilder {
             let header = HeaderName::from_bytes(header.as_bytes())
                 .map_err(|e| format!("Invalid header name '{header}': {e}"))?;
             let value = HeaderValue::from_bytes(value.as_bytes())
-                .map_err(|e| format!("Invalid header value '{value}': {e}"))?;
-            headers.insert(header, value);
+                .map_err(|e| format!("Invalid header value for '{header}': {e}"))?;
+            headers.append(header, value);
         }
 
         let mut request = builder

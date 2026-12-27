@@ -39,8 +39,9 @@ impl Finalizable for KeyedProcessedEvent {
 
 impl ByteSizeOf for KeyedProcessedEvent {
     fn allocated_bytes(&self) -> usize {
-        // Batch limits must follow post-transform size (except_fields / only_fields).
-        self.event.allocated_bytes()
+        // Batch limits must follow post-transform size (except_fields / only_fields),
+        // and count retained rendered header strings that stay on the keyed event.
+        self.event.allocated_bytes() + self.key.headers.allocated_bytes()
     }
 }
 
@@ -115,12 +116,21 @@ where
             // Render header templates from the original event, then transform so
             // `batch.max_bytes` uses post-filter size while headers still see excluded fields.
             .filter_map(move |log| {
-                let keyed = render_header_key(&template_headers, &log).and_then(|key| {
-                    process_log(log, &mode, id_key_field.as_ref(), &transformer).map(|event| {
-                        KeyedProcessedEvent { key, event }
-                    })
-                });
-                future::ready(keyed)
+                future::ready(match render_header_key(&template_headers, &log) {
+                    Ok(Some(key)) => process_log(
+                        log,
+                        &mode,
+                        id_key_field.as_ref(),
+                        &transformer,
+                    )
+                    .map(|event| KeyedProcessedEvent { key, event }),
+                    Ok(None) => None, // confinement discard (already logged)
+                    Err(error) => {
+                        // Mark acknowledgements Rejected — do not silently Deliver.
+                        let _ = error.record_failure(log.metadata().finalizers());
+                        None
+                    }
+                })
             })
             .batched_partitioned(
                 KeyedEventPartitioner,
@@ -156,22 +166,17 @@ where
 fn render_header_key(
     headers: &BTreeMap<String, ConfinedTemplate>,
     event: &LogEvent,
-) -> Option<PartitionKey> {
+) -> Result<Option<PartitionKey>, PreparationError<crate::template::TemplateRenderingError>> {
     let mut rendered = BTreeMap::new();
     for (name, template) in headers {
-        match render_partition_value(template.render_string(event), "headers") {
-            Ok(PartitionDecision::Route(value)) => {
+        match render_partition_value(template.render_string(event), "headers")? {
+            PartitionDecision::Route(value) => {
                 rendered.insert(name.clone(), value);
             }
-            Ok(PartitionDecision::Discard) => return None,
-            Err(error) => {
-                // `render_partition_value` already emitted the template error.
-                let _ = error;
-                return None;
-            }
+            PartitionDecision::Discard => return Ok(None),
         }
     }
-    Some(PartitionKey { headers: rendered })
+    Ok(Some(PartitionKey { headers: rendered }))
 }
 
 struct KeyedEventPartitioner;
