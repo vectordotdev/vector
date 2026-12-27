@@ -1683,3 +1683,62 @@ async fn test_checkpoint_resume_no_duplicate_record_ids() {
         );
     }
 }
+
+/// Unregister only the temporary provider made by this test, even on panic.
+struct MetadataProvider(std::path::PathBuf);
+
+impl Drop for MetadataProvider {
+    fn drop(&mut self) {
+        let _ = Command::new("wevtutil.exe").arg("um").arg(&self.0).status();
+    }
+}
+
+/// Exercise #27059 with real publisher handles. The first two events use the
+/// same opcode number under different tasks. The last reuses the first labels.
+#[tokio::test]
+async fn test_metadata_names_follow_each_event() {
+    let dir = temp_data_dir();
+    let name = format!("Vector-Metadata-Test-{}", uuid::Uuid::new_v4());
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/integration/windows-event-log/metadata.ps1");
+    let result = Command::new("powershell.exe")
+        .current_dir(dir.path())
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(script)
+        .arg("-Provider")
+        .arg(&name)
+        .output()
+        .expect("start Windows metadata fixture");
+    assert!(
+        result.status.success(),
+        "Failed to install test provider: {} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let _provider = MetadataProvider(dir.path().join("fixture.man"));
+    let config = WindowsEventLogConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        channels: vec![format!("{name}/Operational")],
+        read_existing_events: true,
+        batch_size: 2,
+        event_timeout_ms: 500,
+        ..Default::default()
+    };
+    let events = run_and_assert_source_compliance(config, Duration::from_secs(5), &[]).await;
+    let expected = [
+        (101, 1, "Reading", 11, "Read block"),
+        (102, 2, "Writing", 11, "Write block"),
+        (103, 2, "Writing", 12, "Flush buffers"),
+        (101, 1, "Reading", 11, "Read block"),
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (event, (id, task, task_name, opcode, opcode_name)) in events.iter().zip(expected) {
+        let log = event.as_log();
+        for (key, value) in [("event_id", id), ("task", task), ("opcode", opcode)] {
+            assert_eq!(log.get(event_path!(key)).unwrap().as_integer(), Some(value));
+        }
+        for (key, value) in [("task_name", task_name), ("opcode_name", opcode_name)] {
+            assert_eq!(log.get(event_path!(key)).unwrap().to_string_lossy(), value);
+        }
+    }
+}
