@@ -49,7 +49,10 @@ impl TransformConfig for FilterConfig {
         )?)))
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
+    fn validate_with_context(
+        &self,
+        context: &TransformContext,
+    ) -> Result<Vec<String>, Vec<String>> {
         self.condition
             .validate(&context.enrichment_tables, &context.metrics_storage)
             .map_err(|e| vec![e.to_string()])

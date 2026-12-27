@@ -271,12 +271,18 @@ pub trait TransformConfig: DynClone + NamedComponent + core::fmt::Debug + Send +
     /// Only called from `vector validate` (via `validate_transforms`), not during normal startup
     /// because `build()` performs equivalent checks with real resources.
     ///
+    /// On success, returns any non-fatal compilation warnings (for example
+    /// VRL warnings) so `vector validate --deny-warnings` can fail on them.
+    ///
     /// # Errors
     ///
     /// If validation does not succeed, an error variant containing a list of all validation errors
     /// is returned.
-    fn validate_with_context(&self, _context: &TransformContext) -> Result<(), Vec<String>> {
-        Ok(())
+    fn validate_with_context(
+        &self,
+        _context: &TransformContext,
+    ) -> Result<Vec<String>, Vec<String>> {
+        Ok(Vec::new())
     }
 
     /// Whether or not concurrency should be enabled for this transform.

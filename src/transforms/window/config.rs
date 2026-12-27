@@ -92,23 +92,31 @@ impl TransformConfig for WindowConfig {
         )]
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
+    fn validate_with_context(
+        &self,
+        context: &TransformContext,
+    ) -> Result<Vec<String>, Vec<String>> {
         let mut errors = Vec::new();
-        if let Some(Err(e)) = self
+        let mut warnings = Vec::new();
+        if let Some(result) = self
             .forward_when
             .as_ref()
             .map(|c| c.validate(&context.enrichment_tables, &context.metrics_storage))
         {
-            errors.push(format!("forward_when: {e}"));
+            match result {
+                Ok(w) => warnings.extend(w.into_iter().map(|w| format!("forward_when: {w}"))),
+                Err(e) => errors.push(format!("forward_when: {e}")),
+            }
         }
-        if let Err(e) = self
+        match self
             .flush_when
             .validate(&context.enrichment_tables, &context.metrics_storage)
         {
-            errors.push(format!("flush_when: {e}"));
+            Ok(w) => warnings.extend(w.into_iter().map(|w| format!("flush_when: {w}"))),
+            Err(e) => errors.push(format!("flush_when: {e}")),
         }
         if errors.is_empty() {
-            Ok(())
+            Ok(warnings)
         } else {
             Err(errors)
         }

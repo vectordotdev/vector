@@ -158,6 +158,64 @@ fn validate_ignored_fields_honors_deny_warnings() {
 }
 
 #[test]
+fn validate_deny_warnings_vrl_transform_warnings() {
+    // Regression test for #24629: a VRL compilation warning (E900, unused
+    // variable) in a remap transform must fail validation when
+    // `--deny-warnings` is given, and pass without it.
+    const REMAP_CONFIG: &str = indoc! {r#"
+        sources:
+          in:
+            type: demo_logs
+            format: shuffle
+            lines: ["log"]
+        transforms:
+          remapped:
+            inputs: ["in"]
+            type: remap
+            source: |-
+              parsed, err = parse_json(.message)
+              .parsed = parsed
+        sinks:
+          out:
+            inputs: ["remapped"]
+            type: blackhole
+    "#};
+    // Same for a VRL condition warning in a filter transform.
+    const FILTER_CONFIG: &str = indoc! {r#"
+        sources:
+          in:
+            type: demo_logs
+            format: shuffle
+            lines: ["log"]
+        transforms:
+          filtered:
+            inputs: ["in"]
+            type: filter
+            condition: |-
+              unused = 1
+              true
+        sinks:
+          out:
+            inputs: ["filtered"]
+            type: blackhole
+    "#};
+    for config in [REMAP_CONFIG, FILTER_CONFIG] {
+        for (args, expected) in [
+            (vec!["--no-environment"], exitcode::OK),
+            (
+                vec!["--no-environment", "--deny-warnings"],
+                exitcode::CONFIG,
+            ),
+        ] {
+            let output = validate_output_with_args(config, &args);
+            assert_eq!(output.status.code(), Some(expected));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("E900"), "{stdout}");
+        }
+    }
+}
+
+#[test]
 fn validate_failing_healthcheck() {
     assert_eq!(validate(FAILING_HEALTHCHECK), exitcode::CONFIG);
 }

@@ -117,8 +117,11 @@ impl TransformConfig for DelayConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        self.condition.as_ref().map_or(Ok(()), |c| {
+    fn validate_with_context(
+        &self,
+        context: &TransformContext,
+    ) -> Result<Vec<String>, Vec<String>> {
+        self.condition.as_ref().map_or(Ok(Vec::new()), |c| {
             c.validate(&context.enrichment_tables, &context.metrics_storage)
                 .map_err(|e| vec![format!("condition: {e}")])
         })

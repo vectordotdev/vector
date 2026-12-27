@@ -282,13 +282,19 @@ impl TransformConfig for RemapConfig {
     fn validate_with_context(
         &self,
         context: &TransformContext,
-    ) -> std::result::Result<(), Vec<String>> {
+    ) -> std::result::Result<Vec<String>, Vec<String>> {
         self.compile_vrl_program(
             context.enrichment_tables.clone(),
             context.metrics_storage.clone(),
             context.merged_schema_definition.clone(),
         )
-        .map(|_| ())
+        .map(|(_, warnings, _)| {
+            if warnings.is_empty() {
+                Vec::new()
+            } else {
+                vec![warnings]
+            }
+        })
         .map_err(|e| vec![e.to_string()])
     }
 

@@ -134,21 +134,28 @@ impl TransformConfig for ExclusiveRouteConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        let errors: Vec<String> = self
-            .routes
-            .iter()
-            .filter_map(|route| {
-                route
-                    .condition
-                    .validate(&context.enrichment_tables, &context.metrics_storage)
-                    .err()
-                    .map(|e| format!("route \"{}\": {e}", route.name))
-            })
-            .collect();
+    fn validate_with_context(
+        &self,
+        context: &TransformContext,
+    ) -> Result<Vec<String>, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        for route in &self.routes {
+            match route
+                .condition
+                .validate(&context.enrichment_tables, &context.metrics_storage)
+            {
+                Ok(route_warnings) => warnings.extend(
+                    route_warnings
+                        .into_iter()
+                        .map(|w| format!("route \"{}\": {w}", route.name)),
+                ),
+                Err(e) => errors.push(format!("route \"{}\": {e}", route.name)),
+            }
+        }
 
         if errors.is_empty() {
-            Ok(())
+            Ok(warnings)
         } else {
             Err(errors)
         }

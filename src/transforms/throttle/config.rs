@@ -107,15 +107,21 @@ impl TransformConfig for ThrottleConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        if let Some(Err(e)) = self
+    fn validate_with_context(
+        &self,
+        context: &TransformContext,
+    ) -> Result<Vec<String>, Vec<String>> {
+        match self
             .exclude
             .as_ref()
             .map(|c| c.validate(&context.enrichment_tables, &context.metrics_storage))
         {
-            Err(vec![format!("exclude: {e}")])
-        } else {
-            Ok(())
+            Some(Err(e)) => Err(vec![format!("exclude: {e}")]),
+            Some(Ok(warnings)) => Ok(warnings
+                .into_iter()
+                .map(|w| format!("exclude: {w}"))
+                .collect()),
+            None => Ok(Vec::new()),
         }
     }
 }

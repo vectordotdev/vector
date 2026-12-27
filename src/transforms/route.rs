@@ -145,20 +145,25 @@ impl TransformConfig for RouteConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        let errors: Vec<String> = self
-            .route
-            .iter()
-            .filter_map(|(name, condition)| {
-                condition
-                    .validate(&context.enrichment_tables, &context.metrics_storage)
-                    .err()
-                    .map(|e| format!("route \"{name}\": {e}"))
-            })
-            .collect();
+    fn validate_with_context(
+        &self,
+        context: &TransformContext,
+    ) -> Result<Vec<String>, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        for (name, condition) in &self.route {
+            match condition.validate(&context.enrichment_tables, &context.metrics_storage) {
+                Ok(route_warnings) => warnings.extend(
+                    route_warnings
+                        .into_iter()
+                        .map(|w| format!("route \"{name}\": {w}")),
+                ),
+                Err(e) => errors.push(format!("route \"{name}\": {e}")),
+            }
+        }
 
         if errors.is_empty() {
-            Ok(())
+            Ok(warnings)
         } else {
             Err(errors)
         }
