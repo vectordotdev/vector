@@ -75,9 +75,12 @@ components: sinks: syslog: {
 			"""
 				RFC 5424 uses the `.structured_data` event field. When that field
 				is absent on a log from the `syslog` source in the Vector namespace,
-				the sink forwards `%syslog.structured_data`. To suppress forwarding,
-				clear the source metadata or set `.structured_data` to an empty
-				object or null. RFC 3164 omits structured data.
+				the sink forwards `%syslog.structured_data`.
+
+				To omit structured data from a raw namespaced syslog event, use
+				`del(%syslog.structured_data)` in a `remap` transform. The message
+				is a string at the event root, so assigning `.structured_data`
+				would replace the message. RFC 3164 always omits structured data.
 				""",
 			"""
 				This sink does not expose `except_fields`, `only_fields`, or
