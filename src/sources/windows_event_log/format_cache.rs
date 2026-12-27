@@ -26,7 +26,7 @@ impl FormatCache {
         }
     }
 
-    /// On a reused publisher handle, EvtFormatMessage can return the task or
+    /// On a reused publisher handle, `EvtFormatMessage` can return the task or
     /// opcode of an earlier event (#27059). Give each such lookup a fresh
     /// handle, scoped to both calls (size and render) for that field.
     pub(super) fn resolve<H>(

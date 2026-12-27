@@ -46,14 +46,12 @@ pub(super) fn resolve_event_metadata(
     let opcode_name = resolve(Field::Opcode { task, opcode });
     let keyword_str = resolve(Field::Keywords(keywords));
 
-    let keyword_names = keyword_str
-        .map(|s| {
-            s.split(';')
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let keyword_names = keyword_str.map_or_default(|s| {
+        s.split(';')
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect()
+    });
 
     (task_name, opcode_name, keyword_names)
 }
@@ -81,6 +79,7 @@ fn format_metadata_field(
     flags: u32,
 ) -> Option<String> {
     let mut buffer_used: u32 = 0;
+    // SAFETY: both handles remain live during the size query and buffer_used is writable.
     let _ = unsafe {
         EvtFormatMessage(
             metadata_handle,
@@ -89,7 +88,7 @@ fn format_metadata_field(
             None,
             flags,
             None,
-            &mut buffer_used,
+            &raw mut buffer_used,
         )
     };
 
@@ -99,6 +98,7 @@ fn format_metadata_field(
 
     let mut buffer = vec![0u16; buffer_used as usize];
     let mut actual_used: u32 = 0;
+    // SAFETY: the same live handles are used with the sized UTF-16 buffer and a valid output pointer.
     let result = unsafe {
         EvtFormatMessage(
             metadata_handle,
@@ -107,7 +107,7 @@ fn format_metadata_field(
             None,
             flags,
             Some(&mut buffer),
-            &mut actual_used,
+            &raw mut actual_used,
         )
     };
 
@@ -137,6 +137,7 @@ pub(super) fn format_event_message(
     let max_size = 64 * 1024;
 
     let mut buffer_used: u32 = 0;
+    // SAFETY: both handles remain live during the size query and buffer_used is writable.
     let _ = unsafe {
         EvtFormatMessage(
             metadata_handle,
@@ -145,7 +146,7 @@ pub(super) fn format_event_message(
             None,
             flags,
             None,
-            &mut buffer_used,
+            &raw mut buffer_used,
         )
     };
 
@@ -155,6 +156,7 @@ pub(super) fn format_event_message(
 
     let mut buffer = vec![0u16; buffer_used as usize];
     let mut actual_used: u32 = 0;
+    // SAFETY: the same live handles are used with the sized UTF-16 buffer and a valid output pointer.
     let result = unsafe {
         EvtFormatMessage(
             metadata_handle,
@@ -163,7 +165,7 @@ pub(super) fn format_event_message(
             None,
             flags,
             Some(&mut buffer),
-            &mut actual_used,
+            &raw mut actual_used,
         )
     };
 
