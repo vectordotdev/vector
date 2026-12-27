@@ -174,10 +174,10 @@ async fn test_backlog_drain_no_duplicates() {
     let mut record_ids = HashSet::new();
     let mut duplicate_count = 0;
     for event in &events {
-        if let Some(rid) = event.as_log().get(event_path!("record_id")) {
-            if !record_ids.insert(rid.to_string_lossy()) {
-                duplicate_count += 1;
-            }
+        if let Some(rid) = event.as_log().get(event_path!("record_id"))
+            && !record_ids.insert(rid.to_string_lossy())
+        {
+            duplicate_count += 1;
         }
     }
     assert_eq!(
@@ -1113,7 +1113,7 @@ async fn test_acknowledgements_checkpoint_after_delivery() {
 
         // Abort the source (simulates shutdown)
         handle.abort();
-        let _ = handle.await;
+        drop(handle.await);
 
         assert!(
             event_count > 0,
@@ -1257,7 +1257,7 @@ async fn test_rejected_ack_does_not_advance_checkpoint() {
         }
 
         handle.abort();
-        let _ = handle.await;
+        drop(handle.await);
 
         assert!(
             phase1_count > 0,
@@ -1342,10 +1342,10 @@ async fn test_stress_burst_ingestion() {
     let mut record_ids = HashSet::new();
     let mut dups = 0;
     for event in &events {
-        if let Some(rid) = event.as_log().get(event_path!("record_id")) {
-            if !record_ids.insert(rid.to_string_lossy()) {
-                dups += 1;
-            }
+        if let Some(rid) = event.as_log().get(event_path!("record_id"))
+            && !record_ids.insert(rid.to_string_lossy())
+        {
+            dups += 1;
         }
     }
     assert_eq!(
@@ -1428,7 +1428,7 @@ async fn test_resubscribe_after_log_clear() {
     }
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
-            let _ = Command::new("powershell")
+            let status = Command::new("powershell")
                 .args([
                     "-NoProfile",
                     "-Command",
@@ -1438,6 +1438,13 @@ async fn test_resubscribe_after_log_clear() {
                     ),
                 ])
                 .status();
+            if !matches!(&status, Ok(code) if code.success()) {
+                warn!(
+                    ?status,
+                    log = self.log_name,
+                    "Failed to remove test event log."
+                );
+            }
         }
     }
     let _cleanup = CleanupGuard {
@@ -1494,11 +1501,11 @@ async fn test_resubscribe_after_log_clear() {
                 tokio::select! {
                     event = rx.next() => {
                         if let Some(event) = event {
-                            if let Some(msg) = event.as_log().get(event_path!("message")) {
-                                if msg.to_string_lossy().contains("post-clear-event") {
-                                    found_post_clear = true;
-                                    break;
-                                }
+                            if let Some(msg) = event.as_log().get(event_path!("message"))
+                                && msg.to_string_lossy().contains("post-clear-event")
+                            {
+                                found_post_clear = true;
+                                break;
                             }
                         } else {
                             break;
@@ -1511,7 +1518,7 @@ async fn test_resubscribe_after_log_clear() {
             }
 
             handle.abort();
-            let _ = handle.await;
+            drop(handle.await);
 
             assert!(
                 found_post_clear,
@@ -1522,7 +1529,7 @@ async fn test_resubscribe_after_log_clear() {
         _ => {
             // wevtutil cl failed — skip gracefully
             handle.abort();
-            let _ = handle.await;
+            drop(handle.await);
         }
     }
 }
@@ -1689,7 +1696,10 @@ struct MetadataProvider(std::path::PathBuf);
 
 impl Drop for MetadataProvider {
     fn drop(&mut self) {
-        let _ = Command::new("wevtutil.exe").arg("um").arg(&self.0).status();
+        let status = Command::new("wevtutil.exe").arg("um").arg(&self.0).status();
+        if !matches!(&status, Ok(code) if code.success()) {
+            warn!(?status, manifest = %self.0.display(), "Failed to unregister test provider.");
+        }
     }
 }
 
