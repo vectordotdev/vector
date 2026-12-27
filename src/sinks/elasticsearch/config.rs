@@ -878,6 +878,23 @@ impl ElasticsearchConfig {
         // `ElasticsearchCommon::parse_many`).
         self.common_mode(distribution.component_name())?;
 
+        // Pure confinement checks for templated `request.headers` so
+        // `vector validate --no-environment` catches unconfined header templates.
+        // Skipped under the full opt-out, where `confine` only emits a warning.
+        if !self
+            .confinement
+            .dangerously_allow_unconfined_template_resolution
+        {
+            let (_, template_headers) = self.request.split_headers();
+            for tpl in template_headers.values() {
+                tpl.clone().confine(
+                    &self.confinement,
+                    distribution.component_name(),
+                    "request.headers",
+                )?;
+            }
+        }
+
         // Mirror the pure batch-settings and versioning checks from
         // `ElasticsearchCommon::parse_config` so configs that deterministically
         // fail at build time are rejected here instead.
@@ -928,12 +945,26 @@ impl ElasticsearchConfig {
 
         let health_config = validated.health_config.clone();
 
+        let (static_headers, template_headers) = self.request.split_headers();
+        let template_headers = template_headers
+            .into_iter()
+            .map(|(name, tpl)| {
+                tpl.confine(
+                    &self.confinement,
+                    distribution.component_name(),
+                    "request.headers",
+                )
+                .map(|tpl| (name, tpl))
+            })
+            .collect::<crate::Result<std::collections::BTreeMap<_, _>>>()?;
+
         let services = commons
             .iter()
             .map(|common| {
                 let endpoint = common.base_url.clone();
 
-                let http_request_builder = HttpRequestBuilder::new(common, self);
+                let http_request_builder =
+                    HttpRequestBuilder::new(common, self, static_headers.clone());
                 let service = ElasticsearchService::new(client.clone(), http_request_builder);
 
                 (endpoint, service)
@@ -950,7 +981,13 @@ impl ElasticsearchConfig {
             1,
         );
 
-        let sink = ElasticsearchSink::new(&common, self, service, validated.batch_settings);
+        let sink = ElasticsearchSink::new(
+            &common,
+            self,
+            service,
+            validated.batch_settings,
+            template_headers,
+        );
 
         let stream = VectorSink::from_event_streamsink(sink);
 

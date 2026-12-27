@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -25,9 +26,7 @@ use crate::{
     internal_events::{EndpointBytesSent, SinkRequestBuildError},
     sinks::{
         elasticsearch::{encoder::ProcessedEvent, request_builder::ElasticsearchRequestBuilder},
-        util::{
-            Compression, ElementCount, auth::Auth, http::RequestConfig, uri::protocol_endpoint,
-        },
+        util::{Compression, ElementCount, auth::Auth, uri::protocol_endpoint},
     },
 };
 
@@ -40,6 +39,8 @@ pub struct ElasticsearchRequest {
     pub metadata: RequestMetadata,
     pub original_events: Vec<ProcessedEvent>, //store original_events for reconstruct request when retrying
     pub elasticsearch_request_builder: ElasticsearchRequestBuilder,
+    /// Per-batch rendered values for dynamic (`request.headers`) templates.
+    pub headers: BTreeMap<String, String>,
 }
 
 impl ByteSizeOf for ElasticsearchRequest {
@@ -103,17 +104,22 @@ pub struct HttpRequestBuilder {
     pub auth: Option<Auth>,
     pub service_type: crate::sinks::elasticsearch::OpenSearchServiceType,
     pub compression: Compression,
-    pub http_request_config: RequestConfig,
+    /// Non-templated `request.headers` values applied to every bulk request.
+    pub static_headers: BTreeMap<String, String>,
 }
 
 impl HttpRequestBuilder {
-    pub fn new(common: &ElasticsearchCommon, config: &ElasticsearchConfig) -> HttpRequestBuilder {
+    pub fn new(
+        common: &ElasticsearchCommon,
+        config: &ElasticsearchConfig,
+        static_headers: BTreeMap<String, String>,
+    ) -> HttpRequestBuilder {
         HttpRequestBuilder {
             bulk_uri: common.bulk_uri.clone(),
             auth: common.auth.clone(),
             service_type: common.service_type.clone(),
             compression: config.compression,
-            http_request_config: config.request.clone(),
+            static_headers,
         }
     }
 
@@ -147,7 +153,11 @@ impl HttpRequestBuilder {
             builder = builder.header("Accept-Encoding", ae);
         }
 
-        for (header, value) in &self.http_request_config.headers {
+        for (header, value) in &self.static_headers {
+            builder = builder.header(header.as_str(), value.as_str());
+        }
+
+        for (header, value) in &es_req.headers {
             builder = builder.header(header.as_str(), value.as_str());
         }
 

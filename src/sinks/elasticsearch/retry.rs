@@ -181,6 +181,7 @@ impl RetryLogic for ElasticsearchRetryLogic {
                                                 original_events: failed_events,
                                                 elasticsearch_request_builder: req
                                                     .elasticsearch_request_builder,
+                                                headers: req.headers,
                                             }
                                         },
                                     ));

@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 use vector_lib::internal_event::emit;
 
 use vector_lib::lookup::lookup_v2::ConfigValuePath;
@@ -11,18 +11,18 @@ use super::{
 use crate::{
     sinks::{
         elasticsearch::{
-            BulkAction, ElasticsearchCommonMode, encoder::ProcessedEvent,
+            ElasticsearchCommonMode, encoder::ProcessedEvent,
             request_builder::ElasticsearchRequestBuilder, service::ElasticsearchRequest,
         },
         prelude::*,
+        util::partitioner::render_partition_value,
     },
     transforms::metric_to_log::MetricToLog,
 };
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PartitionKey {
-    pub index: String,
-    pub bulk_action: BulkAction,
+    pub headers: BTreeMap<String, String>,
 }
 
 pub struct ElasticsearchSink<S> {
@@ -33,6 +33,7 @@ pub struct ElasticsearchSink<S> {
     pub metric_to_log: MetricToLog,
     pub mode: ElasticsearchCommonMode,
     pub id_key_field: Option<ConfigValuePath>,
+    pub template_headers: BTreeMap<String, ConfinedTemplate>,
 }
 
 impl<S> ElasticsearchSink<S> {
@@ -41,6 +42,7 @@ impl<S> ElasticsearchSink<S> {
         config: &ElasticsearchConfig,
         service: S,
         batch_settings: BatcherSettings,
+        template_headers: BTreeMap<String, ConfinedTemplate>,
     ) -> Self {
         ElasticsearchSink {
             batch_settings,
@@ -50,6 +52,7 @@ impl<S> ElasticsearchSink<S> {
             metric_to_log: common.metric_to_log.clone(),
             mode: common.mode.clone(),
             id_key_field: config.id_key.clone(),
+            template_headers,
         }
     }
 }
@@ -71,8 +74,9 @@ where
     )]
     pub async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let mode = self.mode;
-        let id_key_field = self.id_key_field.as_ref();
+        let id_key_field = self.id_key_field;
         let transformer = self.transformer.clone();
+        let batch_settings = self.batch_settings;
 
         input
             .scan(self.metric_to_log, |metric_to_log, event| {
@@ -88,10 +92,23 @@ where
                 }))
             })
             .filter_map(|x| async move { x })
-            .filter_map(move |log| {
-                future::ready(process_log(log, &mode, id_key_field, &transformer))
+            // Partition by rendered `request.headers` templates before encoding so fields
+            // removed by `except_fields` (etc.) are still available for header templating.
+            .batched_partitioned(
+                HeaderPartitioner::new(self.template_headers),
+                batch_settings.timeout,
+                |_| batch_settings.as_byte_size_config(),
+            )
+            .filter_map(|result| async move { result.ok() })
+            .filter_map(move |(key, logs)| {
+                let processed: Vec<_> = logs
+                    .into_iter()
+                    .filter_map(|log| {
+                        process_log(log, &mode, id_key_field.as_ref(), &transformer)
+                    })
+                    .collect();
+                future::ready((!processed.is_empty()).then_some((key, processed)))
             })
-            .batched(self.batch_settings.as_byte_size_config())
             .request_builder(
                 default_request_builder_concurrency_limit(),
                 self.request_builder,
@@ -108,6 +125,39 @@ where
             .into_driver(self.service)
             .run()
             .await
+    }
+}
+
+struct HeaderPartitioner {
+    headers: BTreeMap<String, ConfinedTemplate>,
+}
+
+impl HeaderPartitioner {
+    const fn new(headers: BTreeMap<String, ConfinedTemplate>) -> Self {
+        Self { headers }
+    }
+}
+
+impl Partitioner for HeaderPartitioner {
+    type Item = LogEvent;
+    type Key = PartitionKey;
+    type Error = crate::template::TemplateRenderingError;
+
+    fn partition(
+        &self,
+        event: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        let mut headers = BTreeMap::new();
+        for (name, template) in &self.headers {
+            let PartitionDecision::Route(value) =
+                render_partition_value(template.render_string(event), "headers")?
+            else {
+                return Ok(PartitionDecision::Discard);
+            };
+            headers.insert(name.clone(), value);
+        }
+
+        Ok(PartitionDecision::Route(PartitionKey { headers }))
     }
 }
 
