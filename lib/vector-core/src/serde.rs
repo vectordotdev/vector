@@ -9,55 +9,40 @@ pub fn is_default<E: Default + PartialEq>(e: &E) -> bool {
     e == &E::default()
 }
 
-/// Enables deserializing from a value that could be a bool or a struct.
-///
-/// Example:
-/// healthcheck: bool
-/// healthcheck.enabled: bool
-/// Both are accepted.
+/// Deserializes a configuration object and rejects positional sequences.
 ///
 /// # Errors
 ///
-/// Returns the error from deserializing the underlying struct.
-pub fn bool_or_struct<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+/// Returns an error if the input is not a map or the underlying type cannot be deserialized.
+pub fn object_only<'de, T, D>(deserializer: D) -> Result<T, D::Error>
 where
-    T: Deserialize<'de> + From<bool>,
+    T: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    struct BoolOrStruct<T>(PhantomData<fn() -> T>);
+    struct Object<T>(PhantomData<fn() -> T>);
 
-    impl<'de, T> de::Visitor<'de> for BoolOrStruct<T>
-    where
-        T: Deserialize<'de> + From<bool>,
-    {
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
         type Value = T;
 
         fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("bool or map")
-        }
-
-        fn visit_bool<E>(self, value: bool) -> Result<T, E>
-        where
-            E: de::Error,
-        {
-            Ok(value.into())
+            formatter.write_str("a configuration object")
         }
 
         fn visit_map<M>(self, map: M) -> Result<T, M::Error>
         where
             M: de::MapAccess<'de>,
         {
-            Deserialize::deserialize(de::value::MapAccessDeserializer::new(map))
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
         }
     }
 
-    deserializer.deserialize_any(BoolOrStruct(PhantomData))
+    deserializer.deserialize_map(Object(PhantomData))
 }
 
 /// One ASCII character, represented as a string in configuration and a byte in codecs.
 #[derive(Clone, Copy, Configurable, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
-#[configurable(metadata(docs::type_override = "ascii_char"))]
+#[configurable(metadata(docs::type_override = "ascii_char", serde::string_only))]
 pub struct AsciiChar(#[configurable(validation(pattern = r"^[\x00-\x7F]$"))] char);
 
 impl AsciiChar {
@@ -161,5 +146,6 @@ mod tests {
         assert_eq!(property["minLength"], 1);
         assert_eq!(property["maxLength"], 1);
         assert_eq!(property["pattern"], r"^[\x00-\x7F]$");
+        assert_eq!(property["_metadata"]["serde::string_only"], true);
     }
 }

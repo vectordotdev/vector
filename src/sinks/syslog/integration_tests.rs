@@ -69,9 +69,8 @@ fn log_event(message: &str, facility: &str, severity: &str) -> Event {
 }
 
 async fn run_sink(config: SyslogSinkConfig, event: Event) {
-    // Build the sink inside `assert_sink_compliance` so the registered-event
-    // names from `register!(BytesSent::from(Protocol::UDP))` are captured
-    // after `init_test` clears the event recorder.
+    // Build after the compliance helper clears the recorder so it sees
+    // the events registered during sink construction.
     assert_sink_compliance(&SINK_TAGS, async move {
         let context = SinkContext::default();
         let (sink, healthcheck) = SinkConfig::build(&config, context)
@@ -442,7 +441,7 @@ async fn tcp_tls_octet_counting_rfc5424_to_syslog_ng() {
                     verify_certificate: Some(true),
                     verify_hostname: Some(false),
                     ca_file: Some(tls::TEST_PEM_INTERMEDIATE_CA_PATH.into()),
-                    ..Default::default()
+                    ..TlsConfig::default()
                 },
             }),
             None,

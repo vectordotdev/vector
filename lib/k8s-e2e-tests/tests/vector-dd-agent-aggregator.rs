@@ -1,4 +1,3 @@
-#![warn(clippy::pedantic)]
 #![allow(clippy::await_holding_lock)]
 
 use indoc::indoc;
@@ -36,6 +35,8 @@ async fn datadog_to_vector() -> Result<(), Box<dyn std::error::Error>> {
           clusterAgent:
             enabled: false
           kubeStateMetricsEnabled: false
+          dataPlane:
+            enabled: false
         agents:
           containers:
             agent:

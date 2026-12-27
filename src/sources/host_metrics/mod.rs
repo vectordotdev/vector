@@ -2,13 +2,11 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use vector_lib::internal_event::{emit, register};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use glob::{Pattern, PatternError};
-#[cfg(not(windows))]
-use heim::units::ratio::ratio;
-use heim::units::time::second;
 use serde_with::serde_as;
 use sysinfo::{Components, System};
 use tokio::time;
@@ -31,17 +29,21 @@ use crate::{
     shutdown::ShutdownSignal,
 };
 
-#[cfg(target_os = "linux")]
-mod cgroups;
 mod cpu;
 mod disk;
 mod filesystem;
+mod host;
+#[cfg(target_os = "linux")]
+mod linux;
 mod memory;
 mod network;
 mod process;
-#[cfg(target_os = "linux")]
-mod tcp;
 mod temperature;
+#[cfg(unix)]
+mod unix;
+
+#[cfg(target_os = "linux")]
+use self::linux::{LinuxRoots, cgroups, init_roots};
 
 /// Collector types.
 #[serde_as]
@@ -182,6 +184,7 @@ const fn default_scrape_interval() -> Duration {
     Duration::from_secs(15)
 }
 
+#[must_use]
 pub fn default_namespace() -> Option<String> {
     Some(String::from("host"))
 }
@@ -201,6 +204,10 @@ const fn example_collectors() -> [&'static str; 10] {
     ]
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Serde requires the optional field type in this default function."
+)]
 fn default_collectors() -> Option<Vec<Collector>> {
     let mut collectors = vec![
         Collector::Cpu,
@@ -266,6 +273,10 @@ fn example_cgroups() -> FilterList {
     }
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Non-Linux platforms omit cgroups outside schema generation. https://github.com/vectordotdev/vector/issues/23659"
+)]
 fn default_cgroups_config() -> Option<CGroupsConfig> {
     // Include the Linux-only default when generating docs on other platforms.
     if is_generating_root_schema() {
@@ -289,6 +300,7 @@ impl_generate_config_from_default!(HostMetricsConfig);
 #[typetag::serde(name = "host_metrics")]
 impl SourceConfig for HostMetricsConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+        #[cfg(target_os = "linux")]
         init_roots();
 
         #[cfg(not(target_os = "linux"))]
@@ -304,7 +316,9 @@ impl SourceConfig for HostMetricsConfig {
         let mut config = self.clone();
         config.namespace = config.namespace.filter(|namespace| !namespace.is_empty());
 
-        Ok(Box::pin(config.run(cx.out, cx.shutdown)))
+        Ok(crate::sources::source_with_error(
+            config.run(cx.out, cx.shutdown),
+        ))
     }
 
     fn outputs(&self, _global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -322,21 +336,25 @@ impl HostMetricsConfig {
         self.scrape_interval_secs = Duration::from_secs_f64(value);
     }
 
-    async fn run(self, mut out: SourceSender, shutdown: ShutdownSignal) -> Result<(), ()> {
+    async fn run(
+        self,
+        mut out: SourceSender,
+        shutdown: ShutdownSignal,
+    ) -> vector_lib::source_sender::SendResult {
         let duration = self.scrape_interval_secs;
         let mut interval = IntervalStream::new(time::interval(duration)).take_until(shutdown);
 
         let mut generator = HostMetrics::new(self);
 
-        let bytes_received = register!(BytesReceived::from(Protocol::NONE));
+        let bytes_received = register(BytesReceived::from(Protocol::NONE));
 
         while interval.next().await.is_some() {
             bytes_received.emit(ByteSize(0));
             let metrics = generator.capture_metrics().await;
             let count = metrics.len();
-            if (out.send_batch(metrics).await).is_err() {
-                emit!(StreamClosedError { count });
-                return Err(());
+            if let Err(error) = out.send_batch(metrics).await {
+                emit(StreamClosedError { count });
+                return Err(error);
             }
         }
 
@@ -359,34 +377,48 @@ pub struct HostMetrics {
     // every collection (see `temperature_metrics`).
     components: Components,
     #[cfg(target_os = "linux")]
+    procfs_root: PathBuf,
+    #[cfg(target_os = "linux")]
+    sysfs_root: PathBuf,
+    #[cfg(target_os = "linux")]
     root_cgroup: Option<cgroups::CGroupRoot>,
     events_received: Registered<EventsReceived>,
 }
 
 impl HostMetrics {
     #[cfg(not(target_os = "linux"))]
+    #[must_use]
     pub fn new(config: HostMetricsConfig) -> Self {
         Self {
             config,
             system: System::new(),
             components: Components::new_with_refreshed_list(),
-            events_received: register!(EventsReceived),
+            events_received: register(EventsReceived),
         }
     }
 
     #[cfg(target_os = "linux")]
+    #[must_use]
     pub fn new(config: HostMetricsConfig) -> Self {
+        Self::with_roots(config, init_roots())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_roots(config: HostMetricsConfig, roots: &LinuxRoots) -> Self {
         let cgroups = config.cgroups.clone().unwrap_or_default();
-        let root_cgroup = cgroups::CGroupRoot::new(&cgroups);
+        let root_cgroup = cgroups::CGroupRoot::new(&cgroups, &roots.sysfs);
         Self {
             config,
             system: System::new(),
             components: Components::new_with_refreshed_list(),
+            procfs_root: roots.procfs.clone(),
+            sysfs_root: roots.sysfs.clone(),
             root_cgroup,
-            events_received: register!(EventsReceived),
+            events_received: register(EventsReceived),
         }
     }
 
+    #[must_use]
     pub fn buffer(&self) -> MetricsBuffer {
         MetricsBuffer::new(self.config.namespace.clone())
     }
@@ -399,7 +431,10 @@ impl HostMetrics {
             self.cgroups_metrics(&mut buffer).await;
         }
         if self.config.has_collector(Collector::Cpu) {
+            #[cfg(target_os = "linux")]
             self.cpu_metrics(&mut buffer).await;
+            #[cfg(any(target_os = "macos", windows))]
+            Self::cpu_metrics(&mut buffer);
         }
         if self.config.has_collector(Collector::Process) {
             self.process_metrics(&mut buffer);
@@ -410,11 +445,16 @@ impl HostMetrics {
         if self.config.has_collector(Collector::Filesystem) {
             self.filesystem_metrics(&mut buffer).await;
         }
+        #[cfg(unix)]
         if self.config.has_collector(Collector::Load) {
-            self.loadavg_metrics(&mut buffer).await;
+            unix::loadavg_metrics(&mut buffer);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.config.has_collector(Collector::Host) {
-            self.host_metrics(&mut buffer).await;
+            #[cfg(target_os = "linux")]
+            host::host_metrics(&mut buffer, &self.procfs_root).await;
+            #[cfg(any(target_os = "macos", windows))]
+            host::host_metrics(&mut buffer);
         }
         if self.config.has_collector(Collector::Memory) {
             self.memory_metrics(&mut buffer).await;
@@ -440,67 +480,6 @@ impl HostMetrics {
         ));
         metrics
     }
-
-    pub async fn loadavg_metrics(&self, output: &mut MetricsBuffer) {
-        output.name = "load";
-        #[cfg(unix)]
-        match heim::cpu::os::unix::loadavg().await {
-            Ok(loadavg) => {
-                output.gauge(
-                    GaugeName::Load1,
-                    loadavg.0.get::<ratio>() as f64,
-                    MetricTags::default(),
-                );
-                output.gauge(
-                    GaugeName::Load5,
-                    loadavg.1.get::<ratio>() as f64,
-                    MetricTags::default(),
-                );
-                output.gauge(
-                    GaugeName::Load15,
-                    loadavg.2.get::<ratio>() as f64,
-                    MetricTags::default(),
-                );
-            }
-            Err(error) => {
-                emit!(HostMetricsScrapeDetailError {
-                    message: "Failed to load average info",
-                    error,
-                });
-            }
-        }
-    }
-
-    pub async fn host_metrics(&self, output: &mut MetricsBuffer) {
-        output.name = "host";
-        match heim::host::uptime().await {
-            Ok(time) => output.gauge(
-                GaugeName::Uptime,
-                time.get::<second>(),
-                MetricTags::default(),
-            ),
-            Err(error) => {
-                emit!(HostMetricsScrapeDetailError {
-                    message: "Failed to load host uptime info",
-                    error,
-                });
-            }
-        }
-
-        match heim::host::boot_time().await {
-            Ok(time) => output.gauge(
-                GaugeName::BootTime,
-                time.get::<second>(),
-                MetricTags::default(),
-            ),
-            Err(error) => {
-                emit!(HostMetricsScrapeDetailError {
-                    message: "Failed to load host boot time info",
-                    error,
-                });
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -524,6 +503,7 @@ impl MetricsBuffer {
     }
 
     /// Consumes the buffer, returning the collected metrics.
+    #[must_use]
     pub fn into_metrics(self) -> Vec<Metric> {
         self.metrics
     }
@@ -546,7 +526,7 @@ impl MetricsBuffer {
             .with_namespace(self.namespace.clone())
             .with_tags(Some(self.tags(tags)))
             .with_timestamp(Some(self.timestamp)),
-        )
+        );
     }
 
     fn gauge(&mut self, name: GaugeName, value: f64, tags: MetricTags) {
@@ -559,7 +539,7 @@ impl MetricsBuffer {
             .with_namespace(self.namespace.clone())
             .with_tags(Some(self.tags(tags)))
             .with_timestamp(Some(self.timestamp)),
-        )
+        );
     }
 }
 
@@ -568,7 +548,7 @@ where
     E: std::error::Error,
 {
     result
-        .map_err(|error| emit!(HostMetricsScrapeDetailError { message, error }))
+        .map_err(|error| emit(HostMetricsScrapeDetailError { message, error }))
         .ok()
 }
 
@@ -579,48 +559,8 @@ where
     filter_result_sync(result, message)
 }
 
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "#[cfg(linux)] calls non-const methods"
-    )
-)]
-fn init_roots() {
-    #[cfg(target_os = "linux")]
-    {
-        use std::sync::Once;
-
-        static INIT: Once = Once::new();
-
-        INIT.call_once(|| {
-            match std::env::var_os("PROCFS_ROOT") {
-                Some(procfs_root) => {
-                    info!(
-                        message = "PROCFS_ROOT is set in envvars. Using custom for procfs.",
-                        custom = ?procfs_root
-                    );
-                    heim::os::linux::set_procfs_root(std::path::PathBuf::from(&procfs_root));
-                }
-                None => info!("PROCFS_ROOT is unset. Using default '/proc' for procfs root."),
-            };
-
-            match std::env::var_os("SYSFS_ROOT") {
-                Some(sysfs_root) => {
-                    info!(
-                        message = "SYSFS_ROOT is set in envvars. Using custom for sysfs.",
-                        custom = ?sysfs_root
-                    );
-                    heim::os::linux::set_sysfs_root(std::path::PathBuf::from(&sysfs_root));
-                }
-                None => info!("SYSFS_ROOT is unset. Using default '/sys' for sysfs root."),
-            }
-        });
-    };
-}
-
 impl FilterList {
-    fn contains<T, M>(&self, value: &Option<T>, matches: M) -> bool
+    fn contains<T: ?Sized, M>(&self, value: Option<&T>, matches: M) -> bool
     where
         M: Fn(&PatternWrapper, &T) -> bool,
     {
@@ -633,9 +573,8 @@ impl FilterList {
             (Some(includes), Some(value)) => includes.iter().any(|pattern| matches(pattern, value)),
         }) && match (&self.excludes, value) {
             // No excludes, list excludes nothing
-            (None, _) => true,
             // No value, never excluded
-            (Some(_), None) => true,
+            (None, _) | (Some(_), None) => true,
             // Otherwise find the given value
             (Some(excludes), Some(value)) => {
                 !excludes.iter().any(|pattern| matches(pattern, value))
@@ -644,11 +583,11 @@ impl FilterList {
     }
 
     fn contains_str(&self, value: Option<&str>) -> bool {
-        self.contains(&value, |pattern, s| pattern.matches_str(s))
+        self.contains(value, PatternWrapper::matches_str)
     }
 
     fn contains_path(&self, value: Option<&Path>) -> bool {
-        self.contains(&value, |pattern, path| pattern.matches_path(path))
+        self.contains(value, PatternWrapper::matches_path)
     }
 
     #[cfg(test)]
@@ -861,14 +800,11 @@ mod tests {
         );
     }
 
-    // Windows does not produce load average metrics.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn generates_loadavg_metrics() {
+    #[cfg(unix)]
+    #[test]
+    fn generates_loadavg_metrics() {
         let mut buffer = MetricsBuffer::new(None);
-        HostMetrics::new(HostMetricsConfig::default())
-            .loadavg_metrics(&mut buffer)
-            .await;
+        unix::loadavg_metrics(&mut buffer);
         let metrics = buffer.into_metrics();
         assert_eq!(metrics.len(), 3);
         assert!(all_gauges(&metrics));
@@ -881,15 +817,57 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]
     async fn generates_host_metrics() {
-        let mut buffer = MetricsBuffer::new(None);
-        HostMetrics::new(HostMetricsConfig::default())
-            .host_metrics(&mut buffer)
-            .await;
-        let metrics = buffer.into_metrics();
+        let mut host = HostMetrics::new(HostMetricsConfig {
+            collectors: Some(vec![Collector::Host]),
+            ..Default::default()
+        });
+        let metrics = host.capture_metrics().await;
         assert_eq!(metrics.len(), 2);
         assert!(all_gauges(&metrics));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn host_metrics_use_the_configured_procfs_root() {
+        let procfs = tempfile::tempdir().unwrap();
+        tokio::fs::write(procfs.path().join("uptime"), "42.25 123.00\n")
+            .await
+            .unwrap();
+        tokio::fs::write(procfs.path().join("stat"), "btime 10000\n")
+            .await
+            .unwrap();
+
+        let roots = LinuxRoots {
+            procfs: procfs.path().to_path_buf(),
+            sysfs: procfs.path().join("sys"),
+        };
+        let config = HostMetricsConfig {
+            collectors: Some(vec![Collector::Host]),
+            ..Default::default()
+        };
+        let mut host = HostMetrics::with_roots(config, &roots);
+        let metrics = host.capture_metrics().await;
+        let gauges: Vec<_> = metrics
+            .iter()
+            .map(|metric| (metric.name(), metric.value()))
+            .collect();
+        assert_eq!(
+            gauges,
+            [
+                ("uptime", &MetricValue::Gauge { value: 42.25 }),
+                ("boot_time", &MetricValue::Gauge { value: 10_000.0 }),
+            ]
+        );
+
+        tokio::fs::write(procfs.path().join("uptime"), "malformed\n")
+            .await
+            .unwrap();
+        let metrics = host.capture_metrics().await;
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].name(), "boot_time");
     }
 
     pub(super) fn all_counters(metrics: &[Metric]) -> bool {
@@ -910,8 +888,7 @@ mod tests {
                 .tags()
                 .unwrap()
                 .get(tag)
-                .map(|value| !matches(value))
-                .unwrap_or(false)
+                .is_some_and(|value| !matches(value))
         })
     }
 
@@ -968,7 +945,7 @@ mod tests {
             let filtered_metrics_with = get_metrics(filter).await;
 
             assert!(filtered_metrics_with.len() <= all_metrics.len());
-            assert!(!filtered_metrics_with.is_empty());
+            assert_ne!(filtered_metrics_with, [] as [vector_lib::event::Metric; 0]);
             assert!(all_tags_match(&filtered_metrics_with, tag, |s| s == key));
 
             let filter = FilterList {
@@ -1018,6 +995,6 @@ mod tests {
         let events =
             run_and_assert_source_compliance(config, Duration::from_secs(2), &SOURCE_TAGS).await;
 
-        assert!(!events.is_empty());
+        assert_ne!(events, [] as [vector_lib::event::Event; 0]);
     }
 }

@@ -4,11 +4,11 @@ components: sinks: syslog: {
 	title: "Syslog"
 
 	classes: {
-		delivery:      "best_effort"
-		development:   "beta"
-		egress_method: "stream"
+		delivery:          "best_effort"
+		development:       "beta"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -42,7 +42,7 @@ components: sinks: syslog: {
 						}
 						direction: "outgoing"
 						protocols: ["tcp", "udp", "unix"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}

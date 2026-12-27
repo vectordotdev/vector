@@ -4,8 +4,6 @@ sources:
     address: 0.0.0.0:8080
     decoding:
       codec: json
-    acknowledgements:
-      enabled: true
 
   metrics:
     type: internal_metrics

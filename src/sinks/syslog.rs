@@ -42,7 +42,7 @@ pub struct SyslogSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -267,7 +267,7 @@ impl ValidatedSink for SyslogSinkConfig {
     async fn build(
         &self,
         validated: &ValidatedSyslog,
-        _cx: SinkContext,
+        cx: SinkContext,
     ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
         let serializer = self.build_serializer();
         // No user-configurable transformer: the syslog serializer handles all
@@ -278,7 +278,13 @@ impl ValidatedSink for SyslogSinkConfig {
         match (validated, &self.mode) {
             (ValidatedSyslog::Tcp { host, port }, Mode::Tcp(TcpMode { config, framing })) => {
                 let encoder = Encoder::<Framer>::new(framing.build(), serializer.into());
-                config.build_with_address(host.clone(), *port, transformer, encoder)
+                config.build_with_address(
+                    host.clone(),
+                    *port,
+                    transformer,
+                    encoder,
+                    cx.input_detach,
+                )
             }
             (ValidatedSyslog::Udp, Mode::Udp(UdpMode { config })) => {
                 let encoder = Encoder::<()>::new(serializer.into());
@@ -291,6 +297,7 @@ impl ValidatedSink for SyslogSinkConfig {
                     transformer,
                     encoder,
                     super::util::service::net::UnixMode::Stream,
+                    cx.input_detach,
                 )
             }
             #[cfg(not(unix))]
@@ -336,6 +343,15 @@ mod tests {
     }
 
     #[test]
+    fn acknowledgements_require_an_object() {
+        let mut config = SyslogSinkConfig::generate_config();
+        config["acknowledgements"] = serde_json::json!({"enabled": true});
+        serde_json::from_value::<SyslogSinkConfig>(config.clone()).expect("valid acknowledgements");
+        config["acknowledgements"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<SyslogSinkConfig>(config).is_err());
+    }
+
+    #[test]
     fn validate_rejects_invalid_addresses() {
         for mode in ["tcp", "udp"] {
             let config: SyslogSinkConfig = toml::from_str(&format!(
@@ -366,7 +382,7 @@ mod tests {
         // Point to our local test listener instead of the default address.
         config.mode = Mode::Tcp(TcpMode {
             config: TcpSinkConfig::from_address(addr.to_string()),
-            framing: Default::default(),
+            framing: SyslogFramingConfig::default(),
         });
 
         let context = SinkContext::default();
@@ -386,10 +402,10 @@ mod tests {
         let config = SyslogSinkConfig {
             mode: Mode::Tcp(TcpMode {
                 config: TcpSinkConfig::from_address(addr.to_string()),
-                framing: Default::default(),
+                framing: SyslogFramingConfig::default(),
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let mut event = Event::Log(LogEvent::from("test syslog message"));
@@ -539,10 +555,10 @@ mod tests {
         let config = SyslogSinkConfig {
             mode: Mode::Tcp(TcpMode {
                 config: TcpSinkConfig::from_address(addr.to_string()),
-                framing: Default::default(),
+                framing: SyslogFramingConfig::default(),
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let (lines, events) = random_lines_with_stream(10, 100, None);
@@ -593,7 +609,9 @@ mod tests {
         ))
         .expect("config should parse");
 
-        let event = Event::Log(LogEvent::from("line one\nline two"));
+        // A multibyte character distinguishes a byte count from a character count.
+        let message = "line one\n第二行";
+        let event = Event::Log(LogEvent::from(message));
 
         assert_sink_compliance(&SINK_TAGS, async move {
             let context = SinkContext::default();
@@ -607,7 +625,7 @@ mod tests {
         let frames = decode_octet_counted_frames(&output);
         assert_eq!(frames.len(), 1, "Expected one octet-counted frame");
         assert!(
-            frames[0].contains("line one\nline two"),
+            frames[0].ends_with(message),
             "Multiline message was not preserved in one frame: {:?}",
             frames[0]
         );
@@ -636,7 +654,7 @@ mod tests {
                             verify_certificate: Some(false),
                             verify_hostname: Some(false),
                             ca_file: Some(tls::TEST_PEM_CRT_PATH.into()),
-                            ..Default::default()
+                            ..TlsConfig::default()
                         },
                     }),
                     None,
@@ -645,8 +663,8 @@ mod tests {
                     method: SyslogFramingMethod::OctetCounting,
                 },
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let event = Event::Log(LogEvent::from("tls syslog test"));
@@ -689,8 +707,8 @@ mod tests {
             mode: Mode::Udp(UdpMode {
                 config: UdpSinkConfig::from_address(addr.to_string()),
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let context = SinkContext::default();
@@ -738,10 +756,10 @@ mod tests {
         let config = SyslogSinkConfig {
             mode: Mode::UnixStream(UnixMode {
                 config: UnixSinkConfig::new(out_path),
-                framing: Default::default(),
+                framing: SyslogFramingConfig::default(),
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let event = Event::Log(LogEvent::from("unix syslog test"));
@@ -781,10 +799,10 @@ mod tests {
         let config = SyslogSinkConfig {
             mode: Mode::Tcp(TcpMode {
                 config: TcpSinkConfig::from_address(addr.to_string()),
-                framing: Default::default(),
+                framing: SyslogFramingConfig::default(),
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let (batch, mut receiver) = BatchNotifier::new_with_receiver();
@@ -824,8 +842,8 @@ mod tests {
             mode: Mode::Udp(UdpMode {
                 config: UdpSinkConfig::from_address(addr.to_string()),
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let (batch, mut ack_receiver) = BatchNotifier::new_with_receiver();
@@ -863,21 +881,21 @@ mod tests {
         let (_guard, addr) = next_addr();
         let config = SyslogSinkConfig {
             mode: Mode::Tcp(TcpMode {
-                config: TcpSinkConfig::from_address(addr.to_string()),
-                framing: Default::default(),
+                // Keep events in flight when the first peer disconnects.
+                config: TcpSinkConfig::new(addr.to_string(), None, None, Some(16 * 1024)),
+                framing: SyslogFramingConfig::default(),
             }),
-            syslog: Default::default(),
-            acknowledgements: Default::default(),
+            syslog: SyslogSerializerOptions::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let context = SinkContext::default();
         let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
 
-        let (_, events) = random_lines_with_stream(1000, 10000, None);
+        let (lines, events) = random_lines_with_stream(1000, 10_000, None);
         let sink_handle = tokio::spawn(run_and_assert_sink_compliance(sink, events, &SINK_TAGS));
 
         // First listener: drain a handful of events then drop the connection.
-        let mut count = 20usize;
         TcpListenerStream::new(TcpListener::bind(addr).await.unwrap())
             .next()
             .await
@@ -885,14 +903,7 @@ mod tests {
             .map(|socket| FramedRead::new(socket, LinesCodec::new()))
             .unwrap()
             .map(|x| x.unwrap())
-            .take_while(|_| {
-                ready(if count > 0 {
-                    count -= 1;
-                    true
-                } else {
-                    false
-                })
-            })
+            .take(20)
             .collect::<Vec<_>>()
             .await;
 
@@ -900,19 +911,18 @@ mod tests {
             sleep(Duration::from_secs(1)).await;
         }
 
-        // Second listener: if the sink failed to reconnect this never connects
-        // and the test hangs out to its tokio timeout.
-        assert!(
-            timeout(
-                Duration::from_secs(5),
-                CountReceiver::receive_lines(addr).connected()
-            )
+        let mut receiver = CountReceiver::receive_lines(addr);
+        timeout(Duration::from_secs(5), receiver.connected())
             .await
-            .is_ok(),
-            "syslog sink did not reconnect after the TCP peer closed"
-        );
+            .expect("syslog sink did not reconnect after the TCP peer closed");
 
         sink_handle.await.unwrap();
+        let received = receiver.await;
+        let last = lines.last().unwrap();
+        assert!(
+            received.iter().any(|line| line.ends_with(last.as_str())),
+            "the second peer did not receive the final message"
+        );
     }
 
     #[cfg(unix)]

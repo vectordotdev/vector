@@ -4,33 +4,33 @@ releases: "0.17.0": {
 	date: "2021-10-05"
 
 	description: """
-	The Vector team is pleased to announce version 0.17.0!
+		The Vector team is pleased to announce version 0.17.0!
 
-	Be sure to check out the [upgrade guide](/highlights/2021-10-08-0-17-upgrade-guide) for breaking changes in this release.
+		Be sure to check out the [upgrade guide](/highlights/2021-10-08-0-17-upgrade-guide) for breaking changes in this release.
 
-	This release includes:
+		This release includes:
 
-	* One new component:
-		* [`splunk_hec_metrics` sink](\(urls.vector_splunk_hec_metrics_sink)) for sending metrics to Splunk
-	* [Adaptive Concurrency](/highlights/2021-10-06-arc-default) enabled by default to maximize throughput for HTTP-based sinks
-	* An enhancement to the [`host_metrics`](\(urls.vector_host_metrics_source)) to fetch memory and CPU metrics for cgroups
-	* New VRL functions: [find](\(urls.vrl_functions)/#find), [unique](\(urls.vrl_functions)/#unique), and, a set of functions for dynamically looking up event fields, [get](\(urls.vrl_functions)/#get), [set](\(urls.vrl_functions)/#set), and [remove](\(urls.vrl_functions)/#remove).
+		* One new component:
+			* [`splunk_hec_metrics` sink](\(urls.vector_splunk_hec_metrics_sink)) for sending metrics to Splunk
+		* [Adaptive Concurrency](/highlights/2021-10-06-arc-default) enabled by default to maximize throughput for HTTP-based sinks
+		* An enhancement to the [`host_metrics`](\(urls.vector_host_metrics_source)) to fetch memory and CPU metrics for cgroups
+		* New VRL functions: [find](\(urls.vrl_functions)/#find), [unique](\(urls.vrl_functions)/#unique), and, a set of functions for dynamically looking up event fields, [get](\(urls.vrl_functions)/#get), [set](\(urls.vrl_functions)/#set), and [remove](\(urls.vrl_functions)/#remove).
 
-	It also contains a number of additional enhancements and bug fixes. Check out the
-	[highlights](/releases/0.17.0#highlights) and [changelog](/releases/0.17.0#changelog) for more details.
+		It also contains a number of additional enhancements and bug fixes. Check out the
+		[highlights](/releases/0.17.0#highlights) and [changelog](/releases/0.17.0#changelog) for more details.
 
-	## Known issues
+		## Known issues
 
-	- `events_out_total` and `processed_events_total` ceased being published by
-	  sources and transforms. This will be fixed in a subsequent release, but
-	  these metrics have also been replaced by `component_sent_events_total`
-	  which is being implemented for all components.
-	"""
+		- `events_out_total` and `processed_events_total` ceased being published by
+		  sources and transforms. This will be fixed in a subsequent release, but
+		  these metrics have also been replaced by `component_sent_events_total`
+		  which is being implemented for all components.
+		"""
 
 	whats_next: [
 
 		{
-			title:       "Component metric standardization"
+			title: "Component metric standardization"
 			description: """
 				We are in the process of ensuring that all Vector components report a consistent set of metrics to make
 				it easier to monitor the performance of Vector.  These metrics are outlined in this new [instrumentation
@@ -38,7 +38,7 @@ releases: "0.17.0": {
 				"""
 		},
 		{
-			title:       "VRL iteration support"
+			title: "VRL iteration support"
 			description: """
 				A common request from users when the incoming log event shape is unknown, to be able to iterate over the
 				keys and values in those log events. We recently published an [RFC](\(urls.vector_rfc_8381)) for this and
@@ -257,7 +257,7 @@ releases: "0.17.0": {
 		{sha: "c28a682dde7dfb5e75b7f0112bdd2c0fb3a4665c", date: "2021-09-24 22:23:26 UTC", description: "Move byte_size_of to core_common", pr_number: 9341, scopes: [], type: "chore", breaking_change: false, author: "Will", files_count: 8, insertions_count: 28, deletions_count: 27},
 		{sha: "d8454e575b5eb9511fff4d11961babfb0f4d0a15", date: "2021-09-24 20:43:49 UTC", description: "bump actions/github-script from 4.1 to 5", pr_number: 9345, scopes: ["ci"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 4, deletions_count: 4},
 		{sha: "b383758a92e7477b56351e8979b701e6e6e7d14e", date: "2021-09-25 01:43:52 UTC", description: "Actually run cue and markdown checks on CI", pr_number: 9343, scopes: ["external docs"], type: "chore", breaking_change: false, author: "Bruce Guenter", files_count: 5, insertions_count: 81, deletions_count: 74},
-		{sha: "8e5fd7ca34ea6209922b1fadbb870ce580013a30", date: "2021-09-27 22:13:05 UTC", description: "refactor PathIter to avoid regex + allocations (plus a bonus change)", pr_number: 9348, scopes: ["architecture"], type: "chore", breaking_change: false, author: "Toby Lawrence", files_count: 24, insertions_count: 369, deletions_count: 209},
+		{sha: "8e5fd7ca34ea6209922b1fadbb870ce580013a30", date: "2021-09-27 22:13:05 UTC", description: "refactor PathIter to avoid regex + allocations (plus a bonus change)", pr_number: 9348, scopes: ["architecture"], type: "perf", breaking_change: false, author: "Toby Lawrence", files_count: 24, insertions_count: 369, deletions_count: 209},
 		{sha: "68965243e33e5dbaaf18c8666f9268fa41f3f08c", date: "2021-09-27 22:40:53 UTC", description: "bump libc from 0.2.102 to 0.2.103", pr_number: 9356, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},
 		{sha: "7fede570cbd1aeca458daaf70a32f14f932b6387", date: "2021-09-27 23:18:50 UTC", description: "Change sidebar ordering of VRL and config docs", pr_number: 9271, scopes: ["external docs"], type: "fix", breaking_change: false, author: "Luc Perkins", files_count: 6, insertions_count: 181, deletions_count: 148},
 		{sha: "16336c367ed178e044b70a96a649b495e0b3d00d", date: "2021-09-28 00:29:05 UTC", description: "Add `tally` function", pr_number: 9015, scopes: ["vrl"], type: "enhancement", breaking_change: false, author: "Jesse Szwedko", files_count: 118, insertions_count: 234, deletions_count: 115},

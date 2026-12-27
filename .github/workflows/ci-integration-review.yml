@@ -19,7 +19,11 @@
 #
 #     /ci-run-integration-all
 #
-# 4. Run all CI (including all integration tests)
+# 4. Run the trace model E2E tests (datadog-traces and opentelemetry-traces-multiservice)
+#
+#     /ci-run-e2e-trace-model
+#
+# 5. Run all CI (including all integration tests)
 #
 #     /ci-run-all
 #
@@ -48,11 +52,15 @@ env:
   PROFILE: debug
 
 jobs:
+  check-secrets:
+    if: startsWith(github.event.review.body, '/ci-run-integration') || startsWith(github.event.review.body, '/ci-run-e2e') || contains(github.event.review.body, '/ci-run-all')
+    uses: ./.github/workflows/check-fork-secrets.yml
+
   prep-pr:
     name: (PR review) Signal pending to PR
+    needs: check-secrets
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    if: startsWith(github.event.review.body, '/ci-run-integration') || startsWith(github.event.review.body, '/ci-run-e2e') || contains(github.event.review.body, '/ci-run-all')
     permissions:
       statuses: write # Required to set commit status to pending
     steps:
@@ -64,10 +72,10 @@ jobs:
           private_key: ${{ secrets.GH_APP_DATADOG_VECTOR_CI_APP_PRIVATE_KEY }}
       - name: Get PR review author
         id: comment
-        uses: tspascoal/get-user-teams-membership@b2546c5affc730fd8e3d8483ae9ad3621938c2f9 # v4.0.2
+        uses: tspascoal/get-user-teams-membership@239f45b779d25e70c2e669134c6ed90826f008a1 # v4.0.3
         with:
           username: ${{ github.actor }}
-          team: "Vector,Observability Pipelines"
+          team: "Vector,Observability Pipelines,Single Machine Performance"
           GITHUB_TOKEN: ${{ steps.generate_token.outputs.token }}
 
       - name: Validate author membership
@@ -92,6 +100,8 @@ jobs:
       checkout_ref: ${{ github.event.review.commit_id }}
 
   integration-tests:
+    # Skip the matrix for commands that do not target integration tests instead of starting no-op jobs.
+    if: startsWith(github.event.review.body, '/ci-run-integration') || startsWith(github.event.review.body, '/ci-run-all')
     needs:
       - prep-pr
       - build-test-runner
@@ -165,6 +175,8 @@ jobs:
 
       - uses: ./.github/actions/dd-token
         if: steps.run_condition.outputs.should_run == 'true'
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         if: steps.run_condition.outputs.should_run == 'true'
@@ -179,6 +191,13 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           commit_sha: ${{ github.event.review.commit_id }}
 
+      # Only the aws environment pulls from public.ecr.aws.
+      - name: Login to ECR Public
+        if: steps.run_condition.outputs.should_run == 'true' && matrix.service == 'aws'
+        uses: ./.github/actions/ecr-public-login
+        with:
+          role-to-assume: ${{ vars.ECR_PUBLIC_PULL_ROLE_ARN }}
+
       - name: Integration Tests - ${{ matrix.service }}
         if: steps.run_condition.outputs.should_run == 'true'
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
@@ -188,11 +207,17 @@ jobs:
           command: vdev integration run ${{ matrix.service }} ${{ runner.debug == '1' && '--always-show-logs' || '' }}
 
   e2e-tests:
+    # The dedicated command also starts with the ordinary opentelemetry-traces command.
+    if: |
+      github.repository == 'vectordotdev/vector'
+      && (startsWith(github.event.review.body, '/ci-run-e2e') || startsWith(github.event.review.body, '/ci-run-all'))
+      && !startsWith(github.event.review.body, '/ci-run-e2e-opentelemetry-traces-multiservice')
     needs:
       - prep-pr
       - build-test-runner
     runs-on: ubuntu-24.04-8core
-    timeout-minutes: 30
+    # Fits all three 15-minute retry attempts in the step below.
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read # Required to pull test runner image from GHCR
@@ -204,6 +229,7 @@ jobs:
           [
             "datadog-logs",
             "datadog-metrics",
+            "datadog-traces",
             "opentelemetry-logs",
             "opentelemetry-metrics",
             "opentelemetry-metrics-native",
@@ -216,7 +242,8 @@ jobs:
           REVIEW_BODY: ${{ github.event.review.body }}
           SERVICE: ${{ matrix.service }}
         run: |
-          if [[ "$REVIEW_BODY" == /ci-run-e2e-all* ]] || [[ "$REVIEW_BODY" == /ci-run-all* ]] || [[ "$REVIEW_BODY" == "/ci-run-e2e-${SERVICE}"* ]]; then
+          if [[ "$REVIEW_BODY" == /ci-run-e2e-all* ]] || [[ "$REVIEW_BODY" == /ci-run-all* ]] || [[ "$REVIEW_BODY" == "/ci-run-e2e-${SERVICE}"* ]] || \
+             { [[ "$REVIEW_BODY" == /ci-run-e2e-trace-model* ]] && [[ "$SERVICE" == datadog-traces ]]; }; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -230,6 +257,8 @@ jobs:
 
       - uses: ./.github/actions/dd-token
         if: steps.run_condition.outputs.should_run == 'true'
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         if: steps.run_condition.outputs.should_run == 'true'
@@ -248,18 +277,63 @@ jobs:
         if: steps.run_condition.outputs.should_run == 'true'
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         with:
-          timeout_minutes: 35
+          timeout_minutes: 15
           max_attempts: 3
           command: vdev e2e run ${{ matrix.service }} ${{ runner.debug == '1' && '--always-show-logs' || '' }}
+
+  otel-traces-multiservice:
+    name: Multiservice OpenTelemetry trace validation
+    if: github.repository == 'vectordotdev/vector' && (startsWith(github.event.review.body, '/ci-run-e2e-opentelemetry-traces-multiservice') || startsWith(github.event.review.body, '/ci-run-e2e-trace-model'))
+    needs:
+      - prep-pr
+      - build-test-runner
+    runs-on: ubuntu-24.04-8core
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read # Required to pull test runner image from GHCR
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: "recursive"
+          ref: ${{ github.event.review.commit_id }}
+
+      - uses: ./.github/actions/dd-token
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
+
+      - uses: ./.github/actions/setup
+        with:
+          vdev: true
+          datadog-ci: true
+
+      - name: Pull test runner image
+        uses: ./.github/actions/pull-test-runner
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          commit_sha: ${{ github.event.review.commit_id }}
+
+      - name: Multiservice OpenTelemetry trace validation
+        run: |
+          mkdir -p target/otel-traces-multiservice-evidence
+          set -o pipefail
+          vdev e2e run opentelemetry-traces-multiservice --always-show-logs 2>&1 | tee target/otel-traces-multiservice-evidence/runner.log
+
+      - name: Collect and upload multiservice trace evidence
+        if: always()
+        uses: ./.github/actions/collect-e2e-evidence
 
   update-pr-status:
     name: Signal result to PR
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs:
+      - check-secrets
       - integration-tests
       - e2e-tests
-    if: always() && (startsWith(github.event.review.body, '/ci-run-integration') || contains(github.event.review.body, '/ci-run-all') || contains(github.event.review.body, '/ci-run-e2e'))
+      - otel-traces-multiservice
+    if: always() && needs.check-secrets.result == 'success'
     permissions:
       statuses: write # Required to set final commit status
     env:
@@ -274,10 +348,10 @@ jobs:
 
       - name: Validate issue comment
         if: github.event_name == 'pull_request_review'
-        uses: tspascoal/get-user-teams-membership@b2546c5affc730fd8e3d8483ae9ad3621938c2f9 # v4.0.2
+        uses: tspascoal/get-user-teams-membership@239f45b779d25e70c2e669134c6ed90826f008a1 # v4.0.3
         with:
           username: ${{ github.actor }}
-          team: "Vector,Observability Pipelines"
+          team: "Vector,Observability Pipelines,Single Machine Performance"
           GITHUB_TOKEN: ${{ steps.generate_token.outputs.token }}
 
       - name: (PR review) Submit PR result as success

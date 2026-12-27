@@ -20,7 +20,7 @@ generated: components: sinks: syslog: configuration: {
 
 			The address _must_ include a port.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      true
 		type: string: examples: ["92.12.333.224:5000", "https://somehost:5000"]
 	}
@@ -31,12 +31,10 @@ generated: components: sinks: syslog: configuration: {
 			Applies only to stream-oriented transports: TCP and Unix stream sockets. UDP
 			sends exactly one syslog message per datagram and does not use framing.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"unix_stream\""
+		relevant_when: #"mode = "tcp" or mode = "unix_stream""#
 		required:      false
 		type: object: {
-			examples: [{
-				method: "octet_counting"
-			}]
+			examples: [{method: "octet_counting"}]
 			options: method: {
 				description: "The framing method used to separate syslog messages in stream transports."
 				required:    false
@@ -44,17 +42,17 @@ generated: components: sinks: syslog: configuration: {
 					default: "newline_delimited"
 					enum: {
 						newline_delimited: """
-															Terminates each syslog message with a newline (LF) character.
+							Terminates each syslog message with a newline (LF) character.
 
-															This is RFC 6587 non-transparent framing. Use octet-counting if
-															messages can contain embedded newlines.
-															"""
+							This is RFC 6587 non-transparent framing. Use octet-counting if
+							messages can contain embedded newlines.
+							"""
 						octet_counting: """
-															Prefixes each syslog message with its byte length and a space.
+							Prefixes each syslog message with its byte length and a space.
 
-															This is RFC 6587 octet-counting framing. When used with TCP, TLS, and
-															RFC 5424 messages, this is the framing required by RFC 5425.
-															"""
+							This is RFC 6587 octet-counting framing. When used with TCP, TLS, and
+							RFC 5424 messages, this is the framing required by RFC 5425.
+							"""
 					}
 				}
 			}
@@ -62,7 +60,7 @@ generated: components: sinks: syslog: configuration: {
 	}
 	keepalive: {
 		description:   "TCP keepalive settings for socket-based components."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tcp::TcpKeepaliveConfig>"]
 	}
@@ -81,7 +79,7 @@ generated: components: sinks: syslog: configuration: {
 
 			This should be an absolute path.
 			"""
-		relevant_when: "mode = \"unix_stream\""
+		relevant_when: #"mode = "unix_stream""#
 		required:      true
 		type: string: examples: ["/path/to/socket"]
 	}
@@ -91,7 +89,7 @@ generated: components: sinks: syslog: configuration: {
 
 			If set, the value of the setting is passed via the `SO_SNDBUF` option.
 			"""
-		relevant_when: "mode = \"tcp\" or mode = \"udp\""
+		relevant_when: #"mode = "tcp" or mode = "udp""#
 		required:      false
 		type: uint: {
 			examples: [
@@ -128,7 +126,7 @@ generated: components: sinks: syslog: configuration: {
 					type: string: {}
 				}
 				facility: {
-					description: "Path to a field in the event to use for the facility. Defaults to \"user\"."
+					description: #"Path to a field in the event to use for the facility. Defaults to "user"."#
 					required:    false
 					type: string: {}
 				}
@@ -154,7 +152,7 @@ generated: components: sinks: syslog: configuration: {
 					}
 				}
 				severity: {
-					description: "Path to a field in the event to use for the severity. Defaults to \"informational\"."
+					description: #"Path to a field in the event to use for the severity. Defaults to "informational"."#
 					required:    false
 					type: string: {}
 				}
@@ -163,7 +161,7 @@ generated: components: sinks: syslog: configuration: {
 	}
 	tls: {
 		description:   "Configures the TLS options for incoming/outgoing connections."
-		relevant_when: "mode = \"tcp\""
+		relevant_when: #"mode = "tcp""#
 		required:      false
 		type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsEnableableConfig>"]
 	}

@@ -8,12 +8,12 @@ generated: components: transforms: tag_cardinality_limit: configuration: {
 			The larger the cache size, the less likely it is to have a false positive, or a case where
 			we allow a new value for tag even after we have reached the configured limits.
 			"""
-		relevant_when: "mode = \"probabilistic\""
+		relevant_when: #"mode = "probabilistic""#
 		required:      false
 		type: uint: default: 5120
 	}
 	internal_metrics: {
-		description: "Configuration of internal metrics for the TagCardinalityLimit transform."
+		description: "Configuration of internal metrics for the `TagCardinalityLimit` transform."
 		required:    false
 		type:        _schemaDefinitions["vector::transforms::tag_cardinality_limit::config::InternalMetricsConfig"]
 	}
@@ -88,12 +88,12 @@ generated: components: transforms: tag_cardinality_limit: configuration: {
 						The larger the cache size, the less likely it is to have a false positive, or a case where
 						we allow a new value for tag even after we have reached the configured limits.
 						"""
-					relevant_when: "mode = \"probabilistic\""
+					relevant_when: #"mode = "probabilistic""#
 					required:      false
 					type: uint: default: 5120
 				}
 				internal_metrics: {
-					description: "Configuration of internal metrics for the TagCardinalityLimit transform."
+					description: "Configuration of internal metrics for the `TagCardinalityLimit` transform."
 					required:    false
 					type:        _schemaDefinitions["vector::transforms::tag_cardinality_limit::config::InternalMetricsConfig"]
 				}
@@ -118,9 +118,9 @@ generated: components: transforms: tag_cardinality_limit: configuration: {
 						exact:             "Tracks cardinality exactly. See `Mode::Exact` for details."
 						exact_fingerprint: "Tracks cardinality using 64-bit hash fingerprints. See `Mode::ExactFingerprint` for details."
 						excluded: """
-																			Skip cardinality tracking for this metric. All tag values pass through and nothing is
-																			limited. Other fields in this per-metric configuration are ignored when this is selected.
-																			"""
+							Skip cardinality tracking for this metric. All tag values pass through and nothing is
+							limited. Other fields in this per-metric configuration are ignored when this is selected.
+							"""
 						probabilistic: "Tracks cardinality probabilistically. See `Mode::Probabilistic` for details."
 					}
 				}

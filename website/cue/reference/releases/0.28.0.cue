@@ -44,7 +44,7 @@ releases: "0.28.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["reload", "config"]
 			description: """
 				Vector reload better detects which components have changed, no longer reloading
@@ -52,20 +52,20 @@ releases: "0.28.0": {
 				keys or values changed.
 				"""
 			contributors: ["aholmberg"]
-			pr_numbers: [15868]
+			pr_numbers:   [15868]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["azure_blob sink"]
 			description: """
 				The `azure_blob` sink now allows setting a custom `endpoint` for use with
 				alternative Azure clouds like USGov and China.
 				"""
 			contributors: ["archoversight"]
-			pr_numbers: [15336]
+			pr_numbers:   [15336]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Loading of secrets in configuration now allows the same secret to be used multiple
@@ -75,17 +75,17 @@ releases: "0.28.0": {
 			pr_numbers: [15815]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["clickhouse sink"]
 			description: """
 				The `clickhouse` sink now supports a `date_time_best_effort` config option to
 				have ClickHouse parse a greater variety of timestamps (like RFC3339).
 				"""
 			contributors: ["DarkWanderer"]
-			pr_numbers: [15787]
+			pr_numbers:   [15787]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http sink"]
 			description: """
 				The `http` sink now supports `payload_prefix` and `payload_suffix` options to
@@ -94,21 +94,21 @@ releases: "0.28.0": {
 				envelope.
 				"""
 			contributors: ["jdiebold"]
-			pr_numbers: [15696]
+			pr_numbers:   [15696]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["buffers"]
 			description: """
 				The deprecated `disk_v1` buffer type was removed. See [the upgrade
 				guide](/highlights/2023-02-28-0-28-0-upgrade-guide/#disk_v1-removal) for details and how to migrate if you are using this buffer
 				type.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [15928]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_kinesis_firehose source"]
 			description: """
 				The `aws_kinesis_firehose` now has a `store_access_key`, similar to the `splunk_hec`
@@ -116,20 +116,20 @@ releases: "0.28.0": {
 				with in the event secrets. This can be read later in VRL to drive behavior.
 				"""
 			contributors: ["dizlv"]
-			pr_numbers: [15904]
+			pr_numbers:   [15904]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["reduce transform"]
 			description: """
 				The `reduce` transform now has a `max_events` option that can be used to limit the
 				total number of events in a reduced batch.
 				"""
 			contributors: ["jches"]
-			pr_numbers: [14817]
+			pr_numbers:   [14817]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["file source"]
 			description: """
 				Changing `max_line_bytes` on the `file` source no longer typically invalidates all
@@ -138,40 +138,40 @@ releases: "0.28.0": {
 				common.
 				"""
 			contributors: ["Ilmarii"]
-			pr_numbers: [15899]
+			pr_numbers:   [15899]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl: stdlib"]
 			description: """
 				`encode_gzip` and `decode_gzip` functions were added to VRL to interact with gzip'ed
 				data.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16039]
+			pr_numbers:   [16039]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp provider"]
 			description: """
 				Vector GCP sinks now correctly refresh authentication tokens when healthchecks
 				are disabled.
 				"""
 			contributors: ["punkerpunker"]
-			pr_numbers: [15827]
+			pr_numbers:   [15827]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kafka source"]
 			description: """
 				The `kafka` source now tries to commit offsets during shutdown to avoid duplicate
 				processing on start-up.
 				"""
 			contributors: ["aholmberg"]
-			pr_numbers: [15870]
+			pr_numbers:   [15870]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				Vector no longer panics when attempting to create more than 254 allocation groups
@@ -182,17 +182,17 @@ releases: "0.28.0": {
 			pr_numbers: [16201]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl: stdlib"]
 			description: """
 				`encode_zlib` and `decode_zlib` functions were added to VRL to interact with zlib
 				compressed data.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16059]
+			pr_numbers:   [16059]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["journald source"]
 			description: """
 				The deprecated `units` of the `journald` source was removed. `include_units` should
@@ -200,40 +200,40 @@ releases: "0.28.0": {
 				guide](/highlights/2023-02-28-0-28-0-upgrade-guide#journald-units) for
 				more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [16194]
 		},
 		{
-			type: "enhancement"
+			type:   "perf"
 			scopes: ["reduce transform"]
 			description: """
 				The `reduce` transform performance improved by only flushing when events were ready
 				to be flushed and avoiding repeated checks for stale events.
 				"""
 			contributors: ["dbcfd"]
-			pr_numbers: [9502]
+			pr_numbers:   [9502]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl: stdlib"]
 			description: """
 				A `seahash` function was added to VRL for a non-cryptographic fast hash.
 				"""
 			contributors: ["psemeniuk"]
-			pr_numbers: [16073]
+			pr_numbers:   [16073]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["pulsar sink"]
 			description: """
 				The `pulsar` sink now supports batching via the added `batch.max_events`
 				configuration option.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16063]
+			pr_numbers:   [16063]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["aws provider"]
 			description: """
 				Vector's AWS components now use OpenSSL for the TLS implementation rather than
@@ -243,11 +243,11 @@ releases: "0.28.0": {
 				details. [Let us know](https://vector.dev/community/) if you see any issue
 				related to this change.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [16335]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["vrl: stdlib"]
 			description: """
 				The deprecated VRL functions for accessing metadata were removed:
@@ -261,11 +261,11 @@ releases: "0.28.0": {
 				guide](/highlights/2023-02-28-0-28-0-upgrade-guide#metadata-functions-removal)
 				for more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [14821]
 		},
 		{
-			type: "docs"
+			type:   "docs"
 			scopes: ["aws_s3 source"]
 			description: """
 				The `strategy` field on the `aws_s3` source has been hidden from the docs given it
@@ -275,7 +275,7 @@ releases: "0.28.0": {
 			pr_numbers: [16417]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl: compiler"]
 			description: """
 				VRL now correctly calculates the type definitions of boolean expressions that
@@ -285,36 +285,36 @@ releases: "0.28.0": {
 			pr_numbers: [16391]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp_stackdriver_metrics sink"]
 			description: """
 				The `gcp_stackdriver_metrics` now correctly encodes metrics to send to GCP.
 				"""
 			contributors: ["jasonahills"]
-			pr_numbers: [16394]
+			pr_numbers:   [16394]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl: stdlib"]
 			description: """
 				`encode_zstd` and `decode_zstd` functions were added to VRL to interact with zstd
 				compressed data.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16060]
+			pr_numbers:   [16060]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["apex sink"]
 			description: """
 				The `apex` sink was dropped given that the service no longer exists. See [the upgrade
 				guide](/highlights/2023-02-28-0-28-0-upgrade-guide#apex-removal) for details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [16533]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["axiom sink"]
 			description: """
 				The `axiom` sink now always sets the `timestamp-field` header, which tells Axiom
@@ -326,7 +326,7 @@ releases: "0.28.0": {
 			pr_numbers: [16536]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kafka source"]
 			description: """
 				The `kafka` source is now capable of making consumer lag metrics available via the
@@ -335,17 +335,17 @@ releases: "0.28.0": {
 				tagged with the topic and partition id.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [15106]
+			pr_numbers:   [15106]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["redis source"]
 			description: """
 				The `redis` source now retries failed requests with an exponential back-off rather
 				than immediately (which can cause high resource usage).
 				"""
 			contributors: ["hargut"]
-			pr_numbers: [16518]
+			pr_numbers:   [16518]
 		},
 	]
 

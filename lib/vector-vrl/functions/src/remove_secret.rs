@@ -11,7 +11,7 @@ use vrl::prelude::*;
     reason = "Keep the fallible return convention used by VRL runtime helpers."
 )]
 fn remove_secret(ctx: &mut Context, key: Value) -> std::result::Result<Value, ExpressionError> {
-    let key_str = key.as_str().expect("argument must be a string");
+    let key_str = key.to_str_lossy().expect("argument must be a string");
     ctx.target_mut().remove_secret(key_str.as_ref());
     Ok(Value::Null)
 }
@@ -24,7 +24,7 @@ impl Function for RemoveSecret {
         "remove_secret"
     }
 
-    fn usage(&self) -> &'static str {
+    fn description(&self) -> &'static str {
         "Removes a secret from an event."
     }
 
@@ -60,7 +60,7 @@ impl Function for RemoveSecret {
         arguments: ArgumentList,
     ) -> Compiled {
         let key = arguments.required("key");
-        Ok(RemoveSecretFn { key }.as_expr())
+        Ok(RemoveSecretFn { key }.into())
     }
 }
 

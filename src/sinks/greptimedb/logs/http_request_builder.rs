@@ -1,26 +1,28 @@
 use std::collections::HashMap;
+use vector_lib::internal_event::emit;
 
 use bytes::Bytes;
-use http::StatusCode;
-use http_1::{
-    Request,
+use http::{
+    Request, StatusCode,
     header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
 };
 use snafu::ResultExt;
+use vector_http::empty_body;
 use vector_lib::codecs::encoding::Framer;
 
 use crate::{
     Error,
     codecs::{Encoder, Transformer},
     event::{Event, EventFinalizers, Finalizable},
-    http::{
-        Auth,
-        client_v1::{HttpClient, empty_body},
-    },
+    http::{Auth, HttpClient},
     sinks::{
-        HTTPV1RequestBuilderSnafu, HealthcheckError,
+        HTTPRequestBuilderSnafu, HealthcheckError,
         prelude::*,
-        util::{HttpEndpoint, http::HttpRequest, http_v1::HttpServiceRequestBuilder},
+        util::{
+            HttpEndpoint,
+            http::{HttpRequest, HttpServiceRequestBuilder},
+            partitioner::render_partition_value,
+        },
     },
 };
 
@@ -33,7 +35,7 @@ pub(super) struct PartitionKey {
     pub pipeline_version: Option<String>,
 }
 
-/// KeyPartitioner that partitions events by (dbname, table, pipeline_name, pipeline_version) pair.
+/// `KeyPartitioner` that partitions events by (dbname, table, `pipeline_name`, `pipeline_version`) pair.
 pub(super) struct KeyPartitioner {
     dbname: ConfinedTemplate,
     table: ConfinedTemplate,
@@ -42,7 +44,7 @@ pub(super) struct KeyPartitioner {
 }
 
 impl KeyPartitioner {
-    pub const fn new(
+    pub(super) const fn new(
         db: ConfinedTemplate,
         table: ConfinedTemplate,
         pipeline_name: ConfinedTemplate,
@@ -55,29 +57,32 @@ impl KeyPartitioner {
             pipeline_version,
         }
     }
-
-    fn render(template: &ConfinedTemplate, item: &Event, field: &'static str) -> Option<String> {
-        template
-            .render_string(item)
-            .map_err(|error| {
-                emit!(TemplateRenderingError {
-                    error,
-                    field: Some(field),
-                    drop_event: true,
-                });
-            })
-            .ok()
-    }
 }
 
 impl Partitioner for KeyPartitioner {
     type Item = Event;
-    type Key = Option<PartitionKey>;
+    type Key = PartitionKey;
+    type Error = crate::template::TemplateRenderingError;
 
-    fn partition(&self, item: &Self::Item) -> Self::Key {
-        let dbname = Self::render(&self.dbname, item, "dbname_key")?;
-        let table = Self::render(&self.table, item, "table_key")?;
-        let pipeline_name = Self::render(&self.pipeline_name, item, "pipeline_name")?;
+    fn partition(
+        &self,
+        item: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        let PartitionDecision::Route(dbname) =
+            render_partition_value(self.dbname.render_string(item), "dbname_key")?
+        else {
+            return Ok(PartitionDecision::Discard);
+        };
+        let PartitionDecision::Route(table) =
+            render_partition_value(self.table.render_string(item), "table_key")?
+        else {
+            return Ok(PartitionDecision::Discard);
+        };
+        let PartitionDecision::Route(pipeline_name) =
+            render_partition_value(self.pipeline_name.render_string(item), "pipeline_name")?
+        else {
+            return Ok(PartitionDecision::Discard);
+        };
 
         // pipeline_version is optional: a Confined render error drops the event;
         // any other render error omits the field and continues.
@@ -86,15 +91,15 @@ impl Partitioner for KeyPartitioner {
             Some(template) => match template.render_string(item) {
                 Ok(s) => Some(s),
                 Err(error @ crate::template::TemplateRenderingError::Confined { .. }) => {
-                    emit!(TemplateRenderingError {
+                    emit(TemplateRenderingError {
                         error,
                         field: Some("pipeline_version"),
                         drop_event: true,
                     });
-                    return None;
+                    return Ok(PartitionDecision::Discard);
                 }
                 Err(error) => {
-                    emit!(TemplateRenderingError {
+                    emit(TemplateRenderingError {
                         error,
                         field: Some("pipeline_version"),
                         drop_event: false,
@@ -104,12 +109,12 @@ impl Partitioner for KeyPartitioner {
             },
         };
 
-        Some(PartitionKey {
+        Ok(PartitionDecision::Route(PartitionKey {
             dbname,
             table,
             pipeline_name,
             pipeline_version,
-        })
+        }))
     }
 }
 
@@ -129,7 +134,7 @@ fn prepare_log_ingester_url(
     db: &str,
     table: &str,
     metadata: &PartitionKey,
-    extra_params: &Option<HashMap<String, String>>,
+    extra_params: Option<&HashMap<String, String>>,
 ) -> String {
     let path = endpoint
         .append_path("/v1/events/logs")
@@ -146,8 +151,8 @@ fn prepare_log_ingester_url(
         url_builder.append_pair("pipeline_version", pipeline_version);
     }
 
-    if let Some(extra_params) = extra_params.as_ref() {
-        for (key, value) in extra_params.iter() {
+    if let Some(extra_params) = extra_params {
+        for (key, value) in extra_params {
             url_builder.append_pair(key, value);
         }
     }
@@ -162,8 +167,13 @@ impl HttpServiceRequestBuilder<PartitionKey> for GreptimeDBLogsHttpRequestBuilde
         let db = metadata.dbname.clone();
 
         // prepare url
-        let url =
-            prepare_log_ingester_url(&self.endpoint, &db, &table, metadata, &self.extra_params);
+        let url = prepare_log_ingester_url(
+            &self.endpoint,
+            &db,
+            &table,
+            metadata,
+            self.extra_params.as_ref(),
+        );
 
         // prepare body
         let payload = request.take_payload();
@@ -173,7 +183,7 @@ impl HttpServiceRequestBuilder<PartitionKey> for GreptimeDBLogsHttpRequestBuilde
             .header(CONTENT_LENGTH, payload.len());
 
         if let Some(extra_headers) = self.extra_headers.as_ref() {
-            for (key, value) in extra_headers.iter() {
+            for (key, value) in extra_headers {
                 builder = builder.header(key, value);
             }
         }
@@ -184,10 +194,10 @@ impl HttpServiceRequestBuilder<PartitionKey> for GreptimeDBLogsHttpRequestBuilde
 
         let mut request = builder
             .body(payload)
-            .context(HTTPV1RequestBuilderSnafu)
+            .context(HTTPRequestBuilderSnafu)
             .map_err(crate::Error::from)?;
         if let Some(auth) = &self.auth {
-            auth.apply_v1(&mut request);
+            auth.apply(&mut request);
         }
 
         Ok(request)
@@ -195,7 +205,7 @@ impl HttpServiceRequestBuilder<PartitionKey> for GreptimeDBLogsHttpRequestBuilde
 }
 
 impl RequestBuilder<(PartitionKey, Vec<Event>)> for GreptimeDBLogsHttpRequestBuilder {
-    type Metadata = (PartitionKey, EventFinalizers);
+    type Metadata = PartitionKey;
     type Events = Vec<Event>;
     type Encoder = (Transformer, Encoder<Framer>);
     type Payload = Bytes;
@@ -213,21 +223,26 @@ impl RequestBuilder<(PartitionKey, Vec<Event>)> for GreptimeDBLogsHttpRequestBui
     fn split_input(
         &self,
         input: (PartitionKey, Vec<Event>),
-    ) -> (Self::Metadata, RequestMetadataBuilder, Self::Events) {
+    ) -> RequestParts<Self::Metadata, Self::Events> {
         let (key, mut events) = input;
 
         let finalizers = events.take_finalizers();
         let builder = RequestMetadataBuilder::from_events(&events);
-        ((key, finalizers), builder, events)
+        RequestParts {
+            metadata: key,
+            request_metadata_builder: builder,
+            events,
+            finalizers,
+        }
     }
 
     fn build_request(
         &self,
-        metadata: Self::Metadata,
+        key: Self::Metadata,
+        finalizers: EventFinalizers,
         request_metadata: RequestMetadata,
         payload: EncodeResult<Self::Payload>,
     ) -> Self::Request {
-        let (key, finalizers) = metadata;
         HttpRequest::new(
             payload.into_payload(),
             finalizers,
@@ -254,16 +269,14 @@ pub(super) async fn http_healthcheck(
     let mut request = Request::get(uri).body(empty_body())?;
 
     if let Some(auth) = auth {
-        auth.apply_v1(&mut request);
+        auth.apply(&mut request);
     }
 
     let response = client.send(request).await?;
 
-    let status = StatusCode::from_u16(response.status().as_u16())
-        .expect("HTTP status codes are valid u16 values");
-    match status {
+    match response.status() {
         StatusCode::OK => Ok(()),
-        status => Err(HealthcheckError::UnexpectedStatus { status }.into()),
+        status => Err(HealthcheckError::unexpected_status(status).into()),
     }
 }
 
@@ -290,7 +303,7 @@ mod tests {
                 .collect(),
         );
 
-        let url = prepare_log_ingester_url(&endpoint, db, table, &metadata, &extra_params);
+        let url = prepare_log_ingester_url(&endpoint, db, table, &metadata, extra_params.as_ref());
         let url = url::Url::parse(&url).unwrap();
         assert_eq!(
             url.path(),
