@@ -26,7 +26,8 @@ generated: components: transforms: service_graph: configuration: {
 		description: """
 			Maximum number of positive buckets in an adaptive base-2 latency histogram.
 			Zero uses the explicit bounds. Values from 2 to 16384 enable exponential
-			histograms for OTLP output and equivalent bucket bounds for other sinks.
+			histograms for OTLP output. Other sinks always receive the stable
+			explicit bounds. Memory use grows with bucket count and active series.
 			"""
 		required: false
 		type: uint: default: 0
@@ -54,8 +55,11 @@ generated: components: transforms: service_graph: configuration: {
 		required:    false
 		type: object: options: {
 			max_items: {
-				description: "Maximum number of pending spans. A full store still accepts matches."
-				required:    false
+				description: """
+					Maximum number of pending endpoints. Each distinct producer a consumer
+					waits for uses one slot. A full store still accepts matches.
+					"""
+				required: false
 				type: uint: default: 1000
 			}
 			ttl_ms: {

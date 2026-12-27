@@ -17,6 +17,26 @@ const SERVER: &str = "traces_service_graph_request_server";
 const UNPAIRED: &str = "traces_service_graph_unpaired_spans_total";
 const DROPPED: &str = "traces_service_graph_dropped_spans_total";
 
+impl Graph {
+    fn record(&mut self, trace: &TraceEvent, now: Instant) {
+        self.expire(now);
+        for span in trace.spans() {
+            for pair in self.record_span(trace, span, now) {
+                self.record_pair(pair);
+            }
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self.expire_one(Some(now)) {}
+    }
+
+    fn finish(&mut self) {
+        while self.expire_one(None) {}
+        self.metrics.flush();
+    }
+}
+
 fn event(trace: u128, kind: SpanKind, service: &str) -> TraceEvent {
     let mut event = TraceEvent::new(TraceId::new(trace).unwrap());
     event.resource_mut().service = Some(service.to_owned());
@@ -287,19 +307,26 @@ fn flattened() -> Event {
 }
 
 fn preserved() -> Event {
+    preserved_batch(vec![Value::Object(server_span())])
+}
+
+fn server_span() -> vrl::value::ObjectMap {
     use bytes::Bytes;
-    let mut trace = LegacyTrace::default();
-    trace
-        .metadata_mut()
-        .set_trace_layout(TraceLayout::OtlpResourceSpans);
-    let wire = vrl::objectmap! {
+    vrl::objectmap! {
         "traceId" => Value::Bytes(Bytes::copy_from_slice(&1_u128.to_be_bytes())),
         "spanId" => Value::Bytes(Bytes::copy_from_slice(&2_u64.to_be_bytes())),
         "parentSpanId" => Value::Bytes(Bytes::copy_from_slice(&1_u64.to_be_bytes())),
         "name" => "serve",
         "kind" => 2_i64,
-    };
-    let scope = vrl::objectmap! { "spans" => Value::Array(vec![Value::Object(wire)]) };
+    }
+}
+
+fn preserved_batch(spans: Vec<Value>) -> Event {
+    let mut trace = LegacyTrace::default();
+    trace
+        .metadata_mut()
+        .set_trace_layout(TraceLayout::OtlpResourceSpans);
+    let scope = vrl::objectmap! { "spans" => Value::Array(spans) };
     let attribute = vrl::objectmap! {
         "key" => "service.name",
         "value" => Value::Object(vrl::objectmap! { "stringValue" => "api" }),
@@ -388,6 +415,7 @@ fn linked_consumer(trace: u128) -> TraceEvent {
         Attributes, DroppedCount, OtlpSpanFlags, SpanLink, TraceState,
     };
     let mut consumer = event(trace, SpanKind::Consumer, "worker");
+    consumer.spans_mut()[0].parent_span_id = None;
     consumer.spans_mut()[0].links.push(SpanLink {
         trace_id: TraceId::new(1).unwrap(),
         span_id: SpanId::new(1).unwrap(),
@@ -527,7 +555,11 @@ fn fan_out_at_capacity_drops_only_excess_and_reclaims_slots() {
 #[test]
 fn resource_attributes_win_and_distinct_dimension_names_are_preserved() {
     let config = ServiceGraphConfig {
-        dimensions: vec!["http.method".into(), "http_method".into()],
+        dimensions: vec![
+            "http.method".into(),
+            "http_method".into(),
+            "host.name".into(),
+        ],
         ..Default::default()
     };
     config.validate().unwrap();
@@ -541,7 +573,12 @@ fn resource_attributes_win_and_distinct_dimension_names_are_preserved() {
         .resource_mut()
         .attributes
         .insert("http.method", "GET".into());
+    client
+        .resource_mut()
+        .attributes
+        .insert("host.name", 42_i64.into());
     let attrs = &mut client.spans_mut()[0].attributes;
+    attrs.insert("host.name", "ignored".into());
     attrs.insert("db.name", "ignored".into());
     attrs.insert("http.method", "POST".into());
     attrs.insert("http_method", "other".into());
@@ -551,6 +588,7 @@ fn resource_attributes_win_and_distinct_dimension_names_are_preserved() {
     assert_eq!(tags.get("client_http.method"), Some("GET"));
     assert_eq!(tags.get("client_http_method"), Some("other"));
     assert_eq!(tags.get("server"), Some("ledger"));
+    assert_eq!(tags.get("client_host.name"), Some("42"));
 }
 
 #[test]
@@ -708,11 +746,440 @@ fn edited_histogram_uses_explicit_otlp_buckets() {
     let MetricValue::AggregatedHistogram { buckets, .. } = client.value_mut() else {
         panic!("expected ordinary Vector buckets");
     };
-    buckets[1].upper_limit = 0.1;
+    buckets[1].upper_limit = 0.003;
     let request = metric_event_to_export_request(client).unwrap();
     let exported = &request.resource_metrics[0].scope_metrics[0].metrics[0];
     let Some(Data::Histogram(histogram)) = &exported.data else {
         panic!("a new layout invalidates the exponential hint");
     };
-    assert_eq!(histogram.data_points[0].explicit_bounds, [0.0, 0.1]);
+    assert_eq!(histogram.data_points[0].explicit_bounds[1], 0.003);
+    assert_eq!(exported.unit, "s");
+}
+
+#[test]
+fn duplicate_consumers_and_database_attributes_do_not_change_messaging_edges() {
+    for producer_first in [true, false] {
+        let mut graph = Graph::new(ServiceGraphConfig::default());
+        let now = Instant::now();
+        let mut producer = event(1, SpanKind::Producer, "queue");
+        producer.spans_mut()[0]
+            .attributes
+            .insert("db.name", "ignored".into());
+        let mut consumer = linked_consumer(1);
+        consumer.spans_mut()[0].parent_span_id = SpanId::new(1).ok();
+        // An unrelated link must not hide the actual producer parent or
+        // increment the unpaired counter when that link expires.
+        consumer.spans_mut()[0].links[0].trace_id = TraceId::new(2).unwrap();
+        if producer_first {
+            graph.record(&producer, now);
+        }
+        graph.record(&consumer, now);
+        if !producer_first {
+            graph.record(&producer, now);
+        }
+        graph.record(&consumer, now);
+        graph.finish();
+        counter(&graph, REQUESTS, 1.0);
+        assert_eq!(
+            metric(&graph, REQUESTS)
+                .tag_value("connection_type")
+                .as_deref(),
+            Some("messaging_system")
+        );
+        assert_eq!(graph.metrics.ready.len(), 3);
+    }
+}
+
+#[test]
+fn completed_pair_deduplication_ends_with_the_producer() {
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    for now in [Instant::now(), Instant::now() + Duration::from_secs(3)] {
+        graph.record(&event(1, SpanKind::Producer, "queue"), now);
+        for _ in 0..3 {
+            graph.record(&linked_consumer(2), now);
+        }
+    }
+    graph.finish();
+    counter(&graph, REQUESTS, 2.0);
+    assert_eq!(graph.metrics.ready.len(), 3);
+}
+
+#[test]
+fn missing_links_count_a_consumer_once_and_release_all_slots() {
+    let mut config = ServiceGraphConfig::default();
+    config.store.max_items = 3;
+    let mut graph = Graph::new(config);
+    let now = Instant::now();
+    let mut consumer = linked_consumer(4);
+    for trace in 2..=3 {
+        let mut link = consumer.spans()[0].links[0].clone();
+        link.trace_id = TraceId::new(trace).unwrap();
+        consumer.spans_mut()[0].links.push(link);
+    }
+    graph.record(&consumer, now);
+    graph.expire(now + Duration::from_secs(2));
+    graph.record(
+        &event(5, SpanKind::Client, "api"),
+        now + Duration::from_secs(3),
+    );
+    graph.record(
+        &event(5, SpanKind::Server, "store"),
+        now + Duration::from_secs(3),
+    );
+    graph.finish();
+    counter(&graph, UNPAIRED, 1.0);
+    counter(&graph, REQUESTS, 1.0);
+    assert_eq!(graph.metrics.ready.len(), 4);
+}
+
+#[test]
+fn adaptive_increments_merge_across_flushes_and_survive_disk_buffer_encoding() {
+    use vector_lib::{ByteSizeOf, buffers::encoding::Encodable, event::EventArray};
+    let mut graph = Graph::new(ServiceGraphConfig {
+        exponential_histogram_max_size: 32,
+        ..Default::default()
+    });
+    let mut increments = Vec::new();
+    for (seconds, offset) in [(1, -1), (2, 1_048_575)] {
+        let mut client = event(1, SpanKind::Client, "shop");
+        client.spans_mut()[0].duration = Duration::from_secs(seconds);
+        let now = Instant::now();
+        graph.record(&client, now);
+        graph.record(&event(1, SpanKind::Server, "store"), now);
+        graph.metrics.flush();
+        let increment = metric(&graph, CLIENT).clone();
+        assert!(increment.metadata().allocated_bytes() >= size_of::<u64>());
+        let mut buf = Vec::new();
+        EventArray::Metrics(vec![increment])
+            .encode(&mut buf)
+            .unwrap();
+        let EventArray::Metrics(metrics) =
+            EventArray::decode(EventArray::get_metadata(), buf.as_slice()).unwrap()
+        else {
+            panic!("expected a metric array");
+        };
+        let point = exponential_point(&metrics[0]);
+        assert_eq!(point.positive.unwrap().offset, offset);
+        increments.push(metrics[0].clone());
+        graph.metrics.ready.clear();
+    }
+    let mut first = increments.remove(0);
+    assert!(first.add(&increments[0]));
+    let MetricValue::AggregatedHistogram { count, sum, .. } = first.value() else {
+        panic!("expected aggregate");
+    };
+    assert_eq!(*count, 2);
+    assert_eq!(*sum, Some(3.0));
+    let request = metric_event_to_export_request(first).unwrap();
+    assert!(matches!(
+        request.resource_metrics[0].scope_metrics[0].metrics[0].data,
+        Some(Data::Histogram(_))
+    ));
+}
+
+#[test]
+fn redistributing_counts_invalidates_the_adaptive_snapshot() {
+    let mut graph = Graph::new(ServiceGraphConfig {
+        exponential_histogram_max_size: 2,
+        ..Default::default()
+    });
+    let now = Instant::now();
+    for seconds in [1, 2] {
+        let mut client = event(1, SpanKind::Client, "shop");
+        client.spans_mut()[0].duration = Duration::from_secs(seconds);
+        graph.record(&client, now);
+        graph.record(&event(1, SpanKind::Server, "store"), now);
+    }
+    graph.finish();
+    let mut client = metric(&graph, CLIENT).clone();
+    let MetricValue::AggregatedHistogram { buckets, .. } = client.value_mut() else {
+        panic!("expected a histogram");
+    };
+    buckets[10].count = 0;
+    buckets[12].count = 2;
+    let request = metric_event_to_export_request(client).unwrap();
+    let exported = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+    assert!(matches!(exported.data, Some(Data::Histogram(_))));
+    assert_eq!(exported.unit, "s");
+}
+
+#[test]
+fn overflow_reaches_datadog_sketches_and_otlp_in_both_modes() {
+    use vector_lib::{event::metric::MetricSketch, metrics::AgentDDSketch};
+    for size in [0, 32] {
+        let mut graph = Graph::new(ServiceGraphConfig {
+            exponential_histogram_max_size: size,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        let mut client = event(1, SpanKind::Client, "shop");
+        client.spans_mut()[0].duration = Duration::from_secs(20);
+        graph.record(&client, now);
+        graph.record(&event(1, SpanKind::Server, "store"), now);
+        graph.finish();
+        let client = metric(&graph, CLIENT);
+        let sketch = AgentDDSketch::transform_to_sketch(client.clone()).unwrap();
+        let MetricValue::Sketch {
+            sketch: MetricSketch::AgentDDSketch(sketch),
+        } = sketch.value()
+        else {
+            panic!("expected a sketch");
+        };
+        assert_eq!(sketch.count(), 1);
+        assert_eq!(sketch.sum(), Some(20.0));
+        let request = metric_event_to_export_request(client.clone()).unwrap();
+        let exported = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+        assert_eq!(exported.unit, "s");
+        match exported.data.as_ref().unwrap() {
+            Data::Histogram(h) => {
+                let point = &h.data_points[0];
+                assert_eq!(point.bucket_counts.last(), Some(&1));
+                assert_eq!(
+                    point.explicit_bounds,
+                    graph.config.latency_histogram_buckets
+                );
+            }
+            Data::ExponentialHistogram(h) => assert_eq!(h.data_points[0].count, 1),
+            _ => panic!("expected latency histogram"),
+        }
+        let request = metric_event_to_export_request(metric(&graph, REQUESTS).clone()).unwrap();
+        assert_eq!(
+            request.resource_metrics[0].scope_metrics[0].metrics[0].unit,
+            ""
+        );
+    }
+}
+
+#[test]
+fn a_hot_acknowledged_series_flushes_early_and_reports_failure_to_every_input() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let now = Instant::now();
+    let mut receivers = Vec::new();
+    for _ in 0..=metrics::MAX_FINALIZERS {
+        let (batch, rx) = BatchNotifier::new_with_receiver();
+        receivers.push(rx);
+        let mut client = event(1, SpanKind::Client, "shop");
+        *client.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+        graph.record(&client, now);
+        graph.record(&event(1, SpanKind::Server, "store"), now);
+    }
+    assert_eq!(graph.metrics.ready.len(), 3);
+    let last = graph.metrics.ready.pop().unwrap();
+    for metric in graph.metrics.ready.drain(..) {
+        metric.metadata().update_status(EventStatus::Delivered);
+    }
+    assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_err()));
+    last.metadata().update_status(EventStatus::Errored);
+    drop(last);
+    let mut next = receivers.pop().unwrap();
+    assert!(
+        receivers
+            .iter_mut()
+            .all(|rx| rx.try_recv() == Ok(BatchStatus::Errored))
+    );
+    assert!(next.try_recv().is_err());
+    graph.finish();
+    counter(&graph, REQUESTS, 1.0);
+    drop(graph);
+    assert_eq!(next.try_recv(), Ok(BatchStatus::Delivered));
+}
+
+#[tokio::test]
+async fn trace_inputs_and_metric_outputs_work_in_a_vector_topology() {
+    use crate::{
+        test_util::components::assert_transform_compliance, transforms::test::create_topology,
+    };
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+    Box::pin(assert_transform_compliance(async {
+        let config = ServiceGraphConfig {
+            metrics_flush_interval_ms: 0,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel(2);
+        let (topology, mut out) = create_topology(ReceiverStream::new(rx), config).await;
+        tx.send(flattened()).await.unwrap();
+        tx.send(preserved()).await.unwrap();
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let event = tokio::time::timeout(Duration::from_secs(5), out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let metric = event.into_metric();
+            assert_eq!(metric.tag_value("client").as_deref(), Some("caller"));
+            assert_eq!(metric.tag_value("server").as_deref(), Some("api"));
+            names.push(metric.name().to_owned());
+        }
+        names.sort();
+        assert_eq!(names, [CLIENT, SERVER, REQUESTS]);
+        drop(tx);
+        topology.stop().await;
+        assert_eq!(out.recv().await, None);
+    }))
+    .await;
+}
+
+fn conversion_errors(code: &str) -> f64 {
+    vector_lib::metrics::Controller::get()
+        .unwrap()
+        .capture_metrics()
+        .into_iter()
+        .filter(|m| {
+            m.name() == "component_errors_total"
+                && m.tag_value("error_code").as_deref() == Some(code)
+        })
+        .filter_map(|m| match m.value() {
+            MetricValue::Counter { value } => Some(*value),
+            _ => None,
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn malformed_span_and_unsupported_layout_do_not_discard_valid_siblings() {
+    vector_lib::metrics::init_test();
+    let layouts = conversion_errors("invalid_trace_layout");
+    let ids = conversion_errors("invalid_identifier");
+    let mut unrelated = flattened();
+    unrelated
+        .metadata_mut()
+        .set_trace_layout(TraceLayout::Datadog);
+    let mut invalid = server_span();
+    invalid.insert(
+        "spanId".into(),
+        Value::Bytes(bytes::Bytes::from_static(&[0; 8])),
+    );
+    let batch = preserved_batch(vec![Value::Object(invalid), Value::Object(server_span())]);
+    let graph = Box::new(Graph::new(ServiceGraphConfig::default()));
+    let input = futures::stream::iter([unrelated, flattened(), batch]).boxed();
+    let metrics: Vec<_> = graph.transform(input).collect().await;
+    assert_eq!(conversion_errors("invalid_trace_layout"), layouts + 1.0);
+    assert_eq!(conversion_errors("invalid_identifier"), ids + 1.0);
+    assert_eq!(metrics.len(), 3);
+    assert!(
+        metrics
+            .iter()
+            .all(|m| m.as_metric().tag_value("server").as_deref() == Some("api"))
+    );
+}
+
+#[tokio::test]
+async fn capacity_flushes_a_single_preserved_trace_before_the_next_input() {
+    let graph = Box::new(Graph::new(ServiceGraphConfig {
+        max_series: 1,
+        ..Default::default()
+    }));
+    let spans = (1_u64..=64)
+        .map(|id| {
+            let mut span = server_span();
+            span.insert(
+                "spanId".into(),
+                Value::Bytes(bytes::Bytes::copy_from_slice(&id.to_be_bytes())),
+            );
+            span.insert("kind".into(), Value::Integer(3));
+            let db = vrl::objectmap! {
+                "key" => "db.name",
+                "value" => Value::Object(vrl::objectmap! { "stringValue" => format!("db-{id}") }),
+            };
+            span.insert("attributes".into(), Value::Array(vec![Value::Object(db)]));
+            Value::Object(span)
+        })
+        .collect();
+    vector_lib::metrics::init_test();
+    let before = conversion_errors("missing_service_name");
+    let mut batch = preserved_batch(spans);
+    // A second resource group acts as a processing marker. Its error must
+    // not appear until downstream resumes polling past the first group.
+    let Value::Array(groups) = batch
+        .as_mut_trace()
+        .get_mut(vrl::event_path!("resourceSpans"))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let scope = vrl::objectmap! { "spans" => Value::Array(vec![Value::Object(server_span())]) };
+    groups.push(Value::Object(vrl::objectmap! {
+        "scopeSpans" => Value::Array(vec![Value::Object(scope)]),
+    }));
+    let input = futures::stream::iter([batch])
+        .chain(futures::stream::pending())
+        .boxed();
+    let mut output = graph.transform(input);
+    // The final series is still buffered when the first 63 have been emitted.
+    for id in 1..=63 {
+        let events = tokio::time::timeout(
+            Duration::from_secs(2),
+            output.by_ref().take(3).collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 3);
+        let db = format!("db-{id}");
+        for event in events {
+            assert_eq!(
+                event.as_metric().tag_value("server").as_deref(),
+                Some(db.as_str())
+            );
+        }
+    }
+    assert_eq!(conversion_errors("missing_service_name"), before);
+    use futures::FutureExt;
+    assert!(output.next().now_or_never().is_none());
+    assert_eq!(conversion_errors("missing_service_name"), before + 1.0);
+}
+
+#[test]
+fn matching_a_link_releases_the_unrelated_parent_slot() {
+    for producer_first in [true, false] {
+        let mut config = ServiceGraphConfig::default();
+        config.store.max_items = 2;
+        let mut graph = Graph::new(config);
+        let now = Instant::now();
+        let producer = event(1, SpanKind::Producer, "queue");
+        let mut consumer = linked_consumer(2);
+        consumer.spans_mut()[0].parent_span_id = SpanId::new(1).ok();
+        if producer_first {
+            graph.record(&producer, now);
+        }
+        graph.record(&consumer, now);
+        if !producer_first {
+            graph.record(&producer, now);
+        }
+        graph.record(&event(3, SpanKind::Client, "api"), now);
+        graph.record(&event(3, SpanKind::Server, "auth"), now);
+        graph.finish();
+        assert_eq!(graph.metrics.ready.len(), 6);
+        assert_eq!(
+            graph
+                .metrics
+                .ready
+                .iter()
+                .filter(|m| m.name() == REQUESTS)
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_at_the_flush_deadline_is_included_in_that_flush() {
+    let graph = Box::new(Graph::new(ServiceGraphConfig {
+        // The regular scan is later, so the flush itself must expire the client.
+        store_expiration_loop_ms: 3000,
+        metrics_flush_interval_ms: 2000,
+        ..Default::default()
+    }));
+    let input = futures::stream::iter([flattened()])
+        .chain(futures::stream::pending())
+        .boxed();
+    let start = Instant::now();
+    let mut output = graph.transform(input);
+    let event = tokio::time::timeout(Duration::from_millis(2100), output.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.as_metric().name(), REQUESTS);
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
 }

@@ -1,9 +1,12 @@
 //! OTLP base-2 exponential histograms for nonnegative durations.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
-use vector_core::event::{EventMetadata, Metric, MetricValue, metric::Bucket};
-use vrl::value::Value;
+use vector_core::event::{EventMetadata, Metric, MetricValue, metric::Bucket, proto};
 
 use crate::proto::metrics::v1::{
     ExponentialHistogramDataPoint, exponential_histogram_data_point::Buckets,
@@ -23,7 +26,6 @@ pub struct DurationHistogram {
     offset: i32,
     counts: VecDeque<u64>,
     zero_count: u64,
-    sum: f64,
     min: f64,
     max: f64,
 }
@@ -39,7 +41,6 @@ impl DurationHistogram {
             offset: 0,
             counts: VecDeque::new(),
             zero_count: 0,
-            sum: 0.0,
             min: f64::INFINITY,
             max: 0.0,
         }
@@ -48,7 +49,6 @@ impl DurationHistogram {
     /// Record one duration, keeping the number of buckets within the limit.
     pub fn observe(&mut self, duration: Duration) {
         let seconds = duration.as_secs_f64();
-        self.sum += seconds;
         self.min = self.min.min(seconds);
         self.max = self.max.max(seconds);
         if duration.is_zero() {
@@ -104,49 +104,36 @@ impl DurationHistogram {
         self.scale -= 1;
     }
 
-    /// Materialize ordinary Vector buckets for all sinks. Keep the layout in
-    /// event metadata so the OTLP encoder can recover the original scale and
-    /// offset without rounding logarithms or duplicating bucket counts.
-    #[must_use]
-    pub fn into_value(self, metadata: &mut EventMetadata) -> MetricValue {
-        let scale = if self.counts.is_empty() {
-            0
-        } else {
-            self.scale
-        };
-        let mut buckets = Vec::with_capacity(self.counts.len() + 1);
-        buckets.push(Bucket {
-            upper_limit: 0.0,
-            count: self.zero_count,
-        });
-        let mut count = self.zero_count;
-        for (index, observations) in (self.offset..).zip(self.counts) {
-            buckets.push(Bucket {
-                upper_limit: upper_bound(index, scale),
-                count: observations,
-            });
-            count += observations;
-        }
-        if let Ok(total) = i64::try_from(count) {
-            let hint = vrl::objectmap! {
-                "scale" => i64::from(scale),
-                "offset" => i64::from(self.offset),
-                "count" => total,
-                "min" => Value::from_f64_or_zero(self.min.min(self.max)),
-                "max" => Value::from_f64_or_zero(self.max),
-                "sum" => Value::from_f64_or_zero(self.sum),
-            };
-            metadata.value_mut().insert(
-                vrl::path!("vector", "otlp_duration_histogram"),
-                Value::Object(hint),
-            );
-        }
-        MetricValue::AggregatedHistogram {
-            buckets,
-            count,
-            sum: Some(self.sum),
-        }
+    /// Keep adaptive counts separate from the fixed boundaries used for
+    /// cross-flush aggregation. The explicit snapshot guards against edits.
+    pub fn attach(self, metadata: &mut EventMetadata, buckets: &[Bucket], sum: f64) {
+        metadata.set_duration_histogram(Arc::new(proto::DurationHistogram {
+            scale: if self.counts.is_empty() {
+                0
+            } else {
+                self.scale
+            },
+            offset: self.offset,
+            positive: self.counts.into(),
+            zero_count: self.zero_count,
+            min: self.min.min(self.max),
+            max: self.max,
+            sum,
+            explicit_buckets: buckets
+                .iter()
+                .map(|b| proto::HistogramBucket3 {
+                    upper_limit: b.upper_limit,
+                    count: b.count,
+                })
+                .collect(),
+        }));
     }
+}
+
+/// An empty marker shares a single allocation for all explicit durations.
+pub fn mark_seconds(metadata: &mut EventMetadata) {
+    static SECONDS: LazyLock<Arc<proto::DurationHistogram>> = LazyLock::new(Arc::default);
+    metadata.set_duration_histogram(Arc::clone(&SECONDS));
 }
 
 fn upper_bound(index: i32, scale: i32) -> f64 {
@@ -180,54 +167,72 @@ pub(super) fn data_point(metric: &Metric) -> Option<ExponentialHistogramDataPoin
     else {
         return None;
     };
-    let hint = metric
-        .metadata()
-        .value()
-        .get(vrl::path!("vector", "otlp_duration_histogram"))?
-        .as_object()?;
-    let scale = i32::try_from(hint.get("scale")?.as_integer()?).ok()?;
-    let offset = i32::try_from(hint.get("offset")?.as_integer()?).ok()?;
-    let min = hint.get("min")?.as_float()?.into_inner();
-    let max = hint.get("max")?.as_float()?.into_inner();
-    let (zero, positive) = buckets.split_first()?;
-    if !(-10..=MAX_SCALE).contains(&scale)
-        || positive.len() > *SIZE_RANGE.end()
-        || zero.upper_limit != 0.0
-        || !max.is_finite()
-        || min < 0.0
-        || min > max
-        || hint.get("count")?.as_integer()? != i64::try_from(*count).ok()?
-        || hint.get("sum")?.as_float()?.into_inner().to_bits() != sum.to_bits()
+    let hint = metric.metadata().duration_histogram()?;
+    if hint.explicit_buckets.is_empty()
+        || hint.explicit_buckets.len() != buckets.len()
+        || hint
+            .explicit_buckets
+            .iter()
+            .zip(buckets)
+            .any(|(original, current)| {
+                original.upper_limit.to_bits() != current.upper_limit.to_bits()
+                    || original.count != current.count
+            })
+        || !sum.is_finite()
+        || *sum < hint.max
+        || hint.sum.to_bits() != sum.to_bits()
+        || !(-10..=MAX_SCALE).contains(&hint.scale)
+        || hint.positive.len() > *SIZE_RANGE.end()
+        || !hint.min.is_finite()
+        || !hint.max.is_finite()
+        || hint.min < 0.0
+        || hint.min > hint.max
+        || (hint.min == 0.0) != (hint.zero_count > 0)
     {
         return None;
     }
-    let mut observed = zero.count;
-    for (i, bucket) in positive.iter().enumerate() {
-        let index = offset.checked_add(i32::try_from(i).ok()?)?;
-        let expected = upper_bound(index, scale);
-        if !expected.is_finite()
-            || expected <= 0.0
-            || bucket.upper_limit.to_bits() != expected.to_bits()
+    // Native protobuf inputs may carry externally supplied metadata.
+    let observed = hint
+        .positive
+        .iter()
+        .try_fold(hint.zero_count, |n, &v| n.checked_add(v))?;
+    if observed != *count
+        || buckets
+            .iter()
+            .try_fold(0_u64, |n, b| n.checked_add(b.count))?
+            != *count
+    {
+        return None;
+    }
+    if hint.positive.is_empty() {
+        if hint.max != 0.0 || hint.offset != 0 || hint.scale != 0 || *sum != 0.0 {
+            return None;
+        }
+    } else {
+        let last = hint
+            .offset
+            .checked_add(i32::try_from(hint.positive.len() - 1).ok()?)?;
+        if hint.positive.first() == Some(&0)
+            || hint.positive.last() == Some(&0)
+            || hint.max <= 0.0
+            || bucket_index(hint.max, hint.scale) != last
+            || (hint.min > 0.0 && bucket_index(hint.min, hint.scale) != hint.offset)
         {
             return None;
         }
-        observed = observed.checked_add(bucket.count)?;
-    }
-    if observed != *count {
-        return None;
     }
     Some(ExponentialHistogramDataPoint {
         count: *count,
         sum: Some(*sum),
-        scale,
-        zero_count: zero.count,
+        scale: hint.scale,
+        zero_count: hint.zero_count,
         positive: Some(Buckets {
-            offset,
-            bucket_counts: positive.iter().map(|b| b.count).collect(),
+            offset: hint.offset,
+            bucket_counts: hint.positive.clone(),
         }),
         negative: Some(Buckets::default()),
-        min: Some(min),
-        max: Some(max),
+        min: Some(hint.min),
+        max: Some(hint.max),
         ..Default::default()
     })
 }
@@ -235,6 +240,31 @@ pub(super) fn data_point(metric: &Metric) -> Option<ExponentialHistogramDataPoin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inconsistent_duration_sum_cannot_bypass_explicit_validation() {
+        use vector_core::event::MetricKind;
+
+        let mut histogram = DurationHistogram::new(32);
+        histogram.observe(Duration::from_secs(2));
+        let buckets = vec![Bucket {
+            upper_limit: 2.0,
+            count: 1,
+        }];
+        let mut metadata = EventMetadata::default();
+        histogram.attach(&mut metadata, &buckets, -1.0);
+        let metric = Metric::new_with_metadata(
+            "duration",
+            MetricKind::Incremental,
+            MetricValue::AggregatedHistogram {
+                buckets,
+                count: 1,
+                sum: Some(-1.0),
+            },
+            metadata,
+        );
+        assert!(data_point(&metric).is_none());
+    }
 
     #[test]
     fn repeated_downscaling_preserves_each_observation() {
@@ -257,25 +287,20 @@ mod tests {
                 for &sample in &samples {
                     histogram.observe(sample);
                 }
-                let MetricValue::AggregatedHistogram { buckets, count, .. } =
-                    histogram.into_value(&mut EventMetadata::default())
-                else {
-                    panic!("expected a histogram");
-                };
-                assert_eq!(count, u64::try_from(samples.len()).unwrap());
-                assert!(buckets.len() <= limit + 1);
-                assert!(
-                    buckets
-                        .windows(2)
-                        .all(|p| p[0].upper_limit < p[1].upper_limit)
-                );
-                let mut expected = vec![0_u64; buckets.len()];
-                for sample in &samples {
+                assert!(histogram.counts.len() <= limit);
+                assert_eq!(histogram.zero_count, 1);
+                let bounds: Vec<_> = (histogram.offset..)
+                    .take(histogram.counts.len())
+                    .map(|index| upper_bound(index, histogram.scale))
+                    .collect();
+                assert!(bounds.windows(2).all(|b| b[0] < b[1]));
+                let mut expected = vec![0_u64; bounds.len()];
+                for sample in samples.iter().filter(|s| !s.is_zero()) {
                     let seconds = sample.as_secs_f64();
-                    let i = buckets.partition_point(|b| b.upper_limit < seconds);
+                    let i = bounds.partition_point(|b| *b < seconds);
                     expected[i] += 1;
                 }
-                let actual: Vec<_> = buckets.iter().map(|b| b.count).collect();
+                let actual: Vec<_> = histogram.counts.into();
                 assert_eq!(actual, expected);
             }
         }

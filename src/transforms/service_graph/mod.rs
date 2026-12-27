@@ -11,11 +11,13 @@ use vector_lib::{
         Event,
         typed_trace::{TraceConversionIssue, TraceConversionReporter},
     },
+    internal_event::emit,
     opentelemetry::{metrics::exponential::SIZE_RANGE, typed_trace::legacy_to_typed},
 };
 
 use crate::{
     config::{DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput},
+    internal_events::ServiceGraphConversionError,
     schema,
     transforms::{TaskTransform, Transform},
 };
@@ -45,7 +47,8 @@ pub struct ServiceGraphConfig {
     pub latency_histogram_buckets: Vec<f64>,
     /// Maximum number of positive buckets in an adaptive base-2 latency histogram.
     /// Zero uses the explicit bounds. Values from 2 to 16384 enable exponential
-    /// histograms for OTLP output and equivalent bucket bounds for other sinks.
+    /// histograms for OTLP output. Other sinks always receive the stable
+    /// explicit bounds. Memory use grows with bucket count and active series.
     pub exponential_histogram_max_size: usize,
     /// Additional scalar attributes to include as client and server tags.
     /// Resource attributes take precedence over span attributes. Attribute names
@@ -71,7 +74,8 @@ pub struct ServiceGraphConfig {
 #[derive(Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct StoreConfig {
-    /// Maximum number of pending spans. A full store still accepts matches.
+    /// Maximum number of pending endpoints. Each distinct producer a consumer
+    /// waits for uses one slot. A full store still accepts matches.
     pub max_items: usize,
     /// Maximum wait for a matching span in milliseconds, measured from arrival.
     pub ttl_ms: u64,
@@ -118,6 +122,17 @@ impl ServiceGraphConfig {
             || self.max_series == 0
         {
             return Err("store.max_items, store.ttl_ms, store_expiration_loop_ms and max_series must be positive".into());
+        }
+        for interval in [
+            self.store_expiration_loop_ms,
+            self.metrics_flush_interval_ms,
+        ] {
+            if Instant::now()
+                .checked_add(Duration::from_millis(interval))
+                .is_none()
+            {
+                return Err("service graph timer interval is too large".into());
+            }
         }
         if self.exponential_histogram_max_size != 0 {
             if !SIZE_RANGE.contains(&self.exponential_histogram_max_size) {
@@ -175,11 +190,19 @@ struct ConversionReporter;
 
 impl TraceConversionReporter for ConversionReporter {
     fn report(&mut self, issue: TraceConversionIssue<'_>) {
-        warn!(
-            ?issue,
-            internal_log_rate_limit = true,
-            "Issue converting a service graph span."
-        );
+        // Normalization and partial losses (e.g. one bad link) do not
+        // discard the span. An empty grouping may follow rejected spans.
+        match issue {
+            TraceConversionIssue::RejectedSpan { .. } => emit(ServiceGraphConversionError {
+                error_code: "invalid_identifier",
+                reason: "Dropped a service graph span with an invalid identifier.",
+            }),
+            TraceConversionIssue::MalformedGrouping => emit(ServiceGraphConversionError {
+                error_code: "malformed_grouping",
+                reason: "Dropped a malformed OTLP resource or scope group.",
+            }),
+            _ => {}
+        }
     }
 }
 
@@ -200,31 +223,64 @@ impl TaskTransform<Event> for Graph {
             let immediate = self.config.metrics_flush_interval_ms == 0;
             let mut flush = timer(self.config.metrics_flush_interval_ms.max(1));
             loop {
-                tokio::select! {
-                    _ = expiry.tick() => self.expire(Instant::now()),
-                    _ = flush.tick(), if !immediate => self.metrics.flush(),
+                let (event, flush_due) = tokio::select! {
+                    _ = expiry.tick() => (None, false),
+                    _ = flush.tick(), if !immediate => (None, true),
                     event = input.next() => match event {
                         None => break,
-                        Some(Event::Trace(trace)) => {
-                            match legacy_to_typed(trace, &mut ConversionReporter) {
-                                Ok(traces) => {
-                                    let now = Instant::now();
-                                    for trace in traces {
-                                        self.record(&trace, now);
-                                    }
-                                }
-                                Err(error) => warn!(%error, internal_log_rate_limit = true, "Expected OpenTelemetry trace input."),
-                            }
-                        }
+                        Some(Event::Trace(trace)) => (Some(trace), false),
                         Some(_) => continue,
                     }
+                };
+                // Expire first even when both timers become ready together.
+                let now = Instant::now();
+                while self.expire_one(Some(now)) {
+                    for metric in self.metrics.ready.drain(..) {
+                        yield Event::Metric(metric);
+                    }
                 }
-                if immediate { self.metrics.flush(); }
+                if let Some(event) = event {
+                    match legacy_to_typed(event, &mut ConversionReporter) {
+                        Ok(traces) => {
+                            for trace in traces {
+                                if trace.resource().service.as_deref().is_none_or(str::is_empty) {
+                                    emit(ServiceGraphConversionError {
+                                        error_code: "missing_service_name",
+                                        reason: "Dropped a trace without a nonempty service.name.",
+                                    });
+                                    continue;
+                                }
+                                for span in trace.spans() {
+                                    for pair in self.record_span(&trace, span, now) {
+                                        self.record_pair(pair);
+                                        for metric in self.metrics.ready.drain(..) {
+                                            yield Event::Metric(metric);
+                                        }
+                                    }
+                                    // Apply downstream backpressure inside preserved batches.
+                                    for metric in self.metrics.ready.drain(..) {
+                                        yield Event::Metric(metric);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => emit(ServiceGraphConversionError {
+                            error_code: "invalid_trace_layout",
+                            reason: "Expected an OpenTelemetry trace in flattened or preserved layout.",
+                        }),
+                    }
+                }
+                if immediate || flush_due { self.metrics.flush(); }
                 for metric in self.metrics.ready.drain(..) {
                     yield Event::Metric(metric);
                 }
             }
-            self.finish();
+            while self.expire_one(None) {
+                for metric in self.metrics.ready.drain(..) {
+                    yield Event::Metric(metric);
+                }
+            }
+            self.metrics.flush();
             for metric in self.metrics.ready.drain(..) {
                 yield Event::Metric(metric);
             }

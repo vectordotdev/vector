@@ -849,6 +849,8 @@ fn metric_value_to_data(
 pub fn metric_event_to_export_request(
     metric: MetricEvent,
 ) -> Result<ExportMetricsServiceRequest, vector_common::Error> {
+    let seconds = matches!(metric.value(), MetricValue::AggregatedHistogram { .. })
+        && metric.metadata().duration_histogram().is_some();
     let exponential_point = exponential::data_point(&metric);
     let (series, data, _metadata) = metric.into_parts();
     let (time, kind, value) = data.into_parts();
@@ -882,23 +884,22 @@ pub fn metric_event_to_export_request(
         Some(namespace) => format!("{namespace}.{name}"),
         None => name,
     };
-    let (data, unit) = if let Some(mut point) = exponential_point {
+    let unit = if seconds {
+        "s".to_owned()
+    } else {
+        String::new()
+    };
+    let data = if let Some(mut point) = exponential_point {
         let converter = OTLPDataConverter::new(kind, timestamp_ns, start_time_ns, attributes);
         point.attributes = converter.attrs;
         point.time_unix_nano = timestamp_ns;
         point.start_time_unix_nano = start_time_ns;
-        (
-            Data::ExponentialHistogram(ExponentialHistogram {
-                data_points: vec![point],
-                aggregation_temporality: converter.temporality,
-            }),
-            "s".to_owned(),
-        )
+        Data::ExponentialHistogram(ExponentialHistogram {
+            data_points: vec![point],
+            aggregation_temporality: converter.temporality,
+        })
     } else {
-        (
-            metric_value_to_data(value, kind, timestamp_ns, start_time_ns, attributes)?,
-            String::new(),
-        )
+        metric_value_to_data(value, kind, timestamp_ns, start_time_ns, attributes)?
     };
 
     Ok(ExportMetricsServiceRequest {

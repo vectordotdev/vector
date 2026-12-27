@@ -86,8 +86,15 @@ components: transforms: service_graph: {
 			title: "Matching spans"
 			body: """
 				Vector matches a server span to its client by trace ID and parent span ID.
-				A consumer can identify a producer by its parent or by span links.
+				A consumer can match several producers through links. If no link
+				matches, the parent is also eligible. The first matching route
+				wins, so the parent never adds a second request to a linked edge.
+				Database attributes apply only to client spans. Producers remain
+				available for messaging even when they have database attributes.
 				A producer can match multiple consumers until its own timeout.
+				Vector remembers up to `store.max_items` recent producer and consumer
+				pairs to avoid counting repeated deliveries. Replays after eviction or
+				expiration can still count again.
 				Each span needs a resource with a nonempty `service.name`.
 
 				For each edge, Vector emits `traces_service_graph_request_total`,
@@ -100,9 +107,28 @@ components: transforms: service_graph: {
 
 				Each histogram tracks zero durations separately and merges adjacent
 				buckets when the positive range grows beyond the configured limit.
-				OTLP exports use native exponential histograms. Other sinks receive
-				equivalent explicit buckets. If another transform changes the bucket
-				layout or totals, OTLP export falls back to explicit buckets.
+				OTLP exports use native exponential histograms. Vector also records
+				each observation in fixed buckets so Prometheus can add increments
+				across flushes. These buckets include overflow for Datadog sketches.
+				If a transform edits the distribution, OTLP uses the fixed buckets.
+				Memory for adaptive counts grows with the number of active label
+				sets and the bucket limit. Start with 160 buckets and avoid dimensions
+				with many unique values, such as request IDs.
+				"""
+		}
+		delivery: {
+			title: "Flushing metrics and acknowledgements"
+			body: """
+				Vector emits incremental metrics at the configured interval, on shutdown,
+				or early to bound buffered series and pending acknowledgements. A flush
+				limits memory within Vector. It does not limit the number of distinct
+				series written to a backend.
+
+				With end-to-end acknowledgements, a sender can wait for span expiration,
+				the next expiration scan, the next flush and sink delivery. The default
+				flush interval is 60 seconds. Choose intervals that fit your exporter's
+				timeout. A sender that waits before sending the peer span can prevent
+				the spans from matching.
 				"""
 		}
 		expiration: {
@@ -114,6 +140,8 @@ components: transforms: service_graph: {
 				to `user`. The missing side has zero duration.
 
 				Other unmatched spans increment `traces_service_graph_unpaired_spans_total`.
+				A consumer waiting for several producers uses one slot per candidate
+				and counts as unpaired only once, if none of them match.
 				When the store is full, new spans that cannot be matched increment
 				`traces_service_graph_dropped_spans_total`. Shutdown expires pending spans
 				and flushes the remaining increments.

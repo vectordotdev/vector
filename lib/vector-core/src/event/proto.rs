@@ -705,6 +705,7 @@ impl From<EventMetadata> for Metadata {
             upstream_id,
             datadog_origin_metadata,
             datadog_metric_unit,
+            duration_histogram,
             source_event_id,
             trace_layout,
             ..
@@ -721,6 +722,7 @@ impl From<EventMetadata> for Metadata {
             secrets,
             source_event_id: source_event_id.map_or(vec![], std::convert::Into::into),
             datadog_metric_unit: datadog_metric_unit.map(|unit| unit.to_string()),
+            duration_histogram: duration_histogram.map(|h| Box::new(Arc::unwrap_or_clone(h))),
             trace_layout: encode_trace_layout(trace_layout),
         }
     }
@@ -738,6 +740,7 @@ impl TryFrom<Metadata> for EventMetadata {
             secrets,
             datadog_origin_metadata,
             datadog_metric_unit,
+            duration_histogram,
             source_event_id,
             trace_layout,
         } = value;
@@ -779,6 +782,7 @@ impl TryFrom<Metadata> for EventMetadata {
                 dropped_fields: ObjectMap::new(),
                 datadog_origin_metadata,
                 datadog_metric_unit: datadog_metric_unit.map(Arc::from),
+                duration_histogram: duration_histogram.map(Arc::from),
                 trace_layout: decode_trace_layout(trace_layout),
                 source_event_id,
             }),

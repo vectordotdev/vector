@@ -241,6 +241,21 @@ message Metadata {
   bytes source_event_id = 7;
   optional TraceLayout trace_layout = 8;
   optional string datadog_metric_unit = 9;
+  DurationHistogram duration_histogram = 10;
+}
+
+// An empty message marks an explicit histogram in seconds. When available,
+// the adaptive representation travels alongside the stable Vector buckets.
+// The original explicit buckets let an encoder detect downstream edits.
+message DurationHistogram {
+  sint32 scale = 1;
+  sint32 offset = 2;
+  repeated uint64 positive = 3;
+  uint64 zero_count = 4;
+  double min = 5;
+  double max = 6;
+  double sum = 7;
+  repeated HistogramBucket3 explicit_buckets = 8;
 }
 
 message Metric {

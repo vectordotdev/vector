@@ -4,7 +4,7 @@ use vector_lib::{
     event::{
         EventFinalizers, EventMetadata, Metric, MetricKind, MetricTags, MetricValue, metric::Bucket,
     },
-    opentelemetry::metrics::exponential::DurationHistogram,
+    opentelemetry::metrics::exponential::{self, DurationHistogram},
 };
 
 use super::ServiceGraphConfig;
@@ -43,63 +43,61 @@ impl Labels {
     }
 }
 
+/// Vector sinks merge increments by their explicit boundaries. Always keep
+/// those stable, even when OTLP also needs an adaptive representation.
 #[derive(Default)]
-enum Histogram {
-    #[default]
-    Empty,
-    Explicit {
-        buckets: Vec<Bucket>,
-        sum: f64,
-    },
-    Exponential(Box<DurationHistogram>),
+struct Histogram {
+    buckets: Vec<Bucket>,
+    sum: f64,
+    exponential: Option<Box<DurationHistogram>>,
 }
 
 impl Histogram {
     fn observe(&mut self, duration: Duration, config: &ServiceGraphConfig) {
-        if matches!(self, Self::Empty) {
-            *self = if config.exponential_histogram_max_size == 0 {
-                let buckets = config
-                    .latency_histogram_buckets
-                    .iter()
-                    .map(|&upper_limit| Bucket {
-                        upper_limit,
-                        count: 0,
-                    })
-                    .collect();
-                Self::Explicit { buckets, sum: 0.0 }
-            } else {
-                Self::Exponential(Box::new(DurationHistogram::new(
+        if self.buckets.is_empty() {
+            self.buckets = config
+                .latency_histogram_buckets
+                .iter()
+                .copied()
+                .chain([f64::INFINITY])
+                .map(|upper_limit| Bucket {
+                    upper_limit,
+                    count: 0,
+                })
+                .collect();
+            if config.exponential_histogram_max_size != 0 {
+                self.exponential = Some(Box::new(DurationHistogram::new(
                     config.exponential_histogram_max_size,
-                )))
-            };
-        }
-        match self {
-            Self::Explicit { buckets, sum } => {
-                let value = duration.as_secs_f64();
-                // Vector stores disjoint buckets, with overflow implicit in the total.
-                let i = buckets.partition_point(|b| b.upper_limit < value);
-                if let Some(bucket) = buckets.get_mut(i) {
-                    bucket.count += 1;
-                }
-                *sum += value;
+                )));
             }
-            Self::Exponential(histogram) => histogram.observe(duration),
-            Self::Empty => unreachable!("initialized above"),
+        }
+        let value = duration.as_secs_f64();
+        // Datadog constructs sketches from disjoint counts including overflow.
+        let i = self.buckets.partition_point(|b| b.upper_limit < value);
+        self.buckets[i].count += 1;
+        self.sum += value;
+        if let Some(histogram) = &mut self.exponential {
+            histogram.observe(duration);
         }
     }
 
     fn value(self, count: u64, metadata: &mut EventMetadata) -> MetricValue {
-        match self {
-            Self::Explicit { buckets, sum } => MetricValue::AggregatedHistogram {
-                buckets,
-                count,
-                sum: Some(sum),
-            },
-            Self::Exponential(histogram) => histogram.into_value(metadata),
-            Self::Empty => unreachable!("only completed requests have latency metrics"),
+        if let Some(histogram) = self.exponential {
+            histogram.attach(metadata, &self.buckets, self.sum);
+        } else {
+            exponential::mark_seconds(metadata);
+        }
+        MetricValue::AggregatedHistogram {
+            buckets: self.buckets,
+            count,
+            sum: Some(self.sum),
         }
     }
 }
+
+// Even a single hot series can retain many input acknowledgements during
+// a long flush interval. Limit the number of references held across series.
+pub(super) const MAX_FINALIZERS: usize = 8192;
 
 #[derive(Default)]
 struct Series {
@@ -114,6 +112,7 @@ struct Series {
 #[derive(Default)]
 pub(super) struct Metrics {
     series: HashMap<Labels, Series>,
+    finalizer_count: usize,
     pub(super) ready: Vec<Metric>,
 }
 
@@ -124,11 +123,16 @@ impl Metrics {
         tags: Labels,
         finalizers: EventFinalizers,
     ) -> &mut Series {
-        if self.series.len() >= config.max_series && !self.series.contains_key(&tags) {
+        if self.finalizer_count.saturating_add(finalizers.len()) > MAX_FINALIZERS
+            || (self.series.len() >= config.max_series && !self.series.contains_key(&tags))
+        {
             self.flush();
         }
         let series = self.series.entry(tags).or_default();
-        series.finalizers.merge(finalizers);
+        if series.finalizers != finalizers {
+            self.finalizer_count += finalizers.len();
+            series.finalizers.merge(finalizers);
+        }
         series
     }
 
@@ -171,6 +175,7 @@ impl Metrics {
         }
         // OTLP requires a collection time. A flush can also be triggered by
         // capacity or shutdown, so use the actual time for the entire batch.
+        self.finalizer_count = 0;
         let timestamp = chrono::Utc::now();
         for (labels, series) in self.series.drain() {
             let failed = labels.failed == Some(true);
