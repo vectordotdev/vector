@@ -2,6 +2,10 @@ use vector_lib::event::{
     Metric, MetricKind, MetricValue, TraceEvent as LegacyTrace, TraceLayout,
     typed_trace::{Span, SpanId, SpanKind, SpanStatus, TraceEvent, TraceId},
 };
+use vector_lib::opentelemetry::{
+    metrics::metric_event_to_export_request,
+    proto::metrics::v1::{AggregationTemporality, ExponentialHistogramDataPoint, metric::Data},
+};
 use vrl::value::Value;
 
 use super::*;
@@ -547,4 +551,133 @@ fn resource_attributes_win_and_distinct_dimension_names_are_preserved() {
     assert_eq!(tags.get("client_http.method"), Some("GET"));
     assert_eq!(tags.get("client_http_method"), Some("other"));
     assert_eq!(tags.get("server"), Some("ledger"));
+}
+
+fn exponential_point(metric: &Metric) -> ExponentialHistogramDataPoint {
+    let request = metric_event_to_export_request(metric.clone()).unwrap();
+    let exported = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+    assert_eq!(exported.unit, "s");
+    let Some(Data::ExponentialHistogram(histogram)) = &exported.data else {
+        panic!("expected native OTLP exponential histogram");
+    };
+    assert_eq!(histogram.aggregation_temporality, AggregationTemporality::Delta as i32);
+    assert_eq!(histogram.data_points.len(), 1);
+    histogram.data_points[0].clone()
+}
+
+#[test]
+fn exponential_latency_matches_alloy_in_both_arrival_orders() {
+    for reverse in [false, true] {
+        let mut graph = Graph::new(ServiceGraphConfig {
+            exponential_histogram_max_size: 32,
+            ..Default::default()
+        });
+        let mut durations = [
+            0, 1, 2, 3, 4, 5, 6, 8, 10, 50, 100, 200, 400, 800, 1000, 1400, 2000, 5000, 10_000,
+            15_000, 15_001,
+        ];
+        if reverse {
+            durations.reverse();
+        }
+        let now = Instant::now();
+        for ms in durations {
+            let mut client = event(1, SpanKind::Client, "load");
+            client.spans_mut()[0].duration = Duration::from_millis(ms);
+            let mut server = event(1, SpanKind::Server, "store");
+            server.spans_mut()[0].duration = Duration::ZERO;
+            graph.record(&client, now);
+            graph.record(&server, now);
+        }
+        graph.finish();
+        let client = exponential_point(metric(&graph, CLIENT));
+        assert_eq!(client.count, 21);
+        assert_eq!(client.zero_count, 1);
+        assert_eq!(client.scale, 1);
+        assert_eq!(client.min, Some(0.0));
+        assert_eq!(client.max, Some(15.001));
+        assert!((client.sum.unwrap() - 50.99).abs() < 1e-10);
+        let positive = client.positive.unwrap();
+        assert_eq!(positive.offset, -20);
+        assert_eq!(
+            positive.bucket_counts,
+            [1, 0, 1, 1, 2, 1, 2, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 2, 1, 1, 0, 0, 1, 0, 1, 2]
+        );
+        let server = exponential_point(metric(&graph, SERVER));
+        assert_eq!(server.scale, 0);
+        assert_eq!(server.zero_count, 21);
+        assert!(server.positive.unwrap().bucket_counts.is_empty());
+    }
+}
+
+#[test]
+fn exponential_histogram_limits_and_mode_selection() {
+    let mut config = ServiceGraphConfig::default();
+    for size in [0, 2, 32, 16_384] {
+        config.exponential_histogram_max_size = size;
+        assert!(config.validate().is_ok());
+    }
+    for size in [1, 16_385, usize::MAX] {
+        config.exponential_histogram_max_size = size;
+        assert!(config.validate().is_err());
+    }
+    config.exponential_histogram_max_size = 32;
+    config.latency_histogram_buckets = vec![0.5];
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn exponential_histograms_are_bounded_and_reset_at_flush() {
+    let mut graph = Graph::new(ServiceGraphConfig {
+        exponential_histogram_max_size: 2,
+        ..Default::default()
+    });
+    let now = Instant::now();
+    for duration in [
+        Duration::from_nanos(1),
+        Duration::MAX,
+        Duration::ZERO,
+        Duration::from_secs(1),
+    ] {
+        let mut client = event(1, SpanKind::Client, "shop");
+        client.spans_mut()[0].duration = duration;
+        graph.record(&client, now);
+        graph.record(&event(1, SpanKind::Server, "store"), now);
+    }
+    graph.metrics.flush();
+    let point = exponential_point(metric(&graph, CLIENT));
+    assert_eq!(point.positive.unwrap().bucket_counts, [2, 1]);
+    assert_eq!(point.zero_count, 1);
+    graph.metrics.ready.clear();
+    let mut client = event(2, SpanKind::Client, "shop");
+    client.spans_mut()[0].duration = Duration::from_secs(1);
+    graph.record(&client, now);
+    graph.record(&event(2, SpanKind::Server, "store"), now);
+    graph.finish();
+    let point = exponential_point(metric(&graph, CLIENT));
+    assert_eq!(point.count, 1);
+    assert_eq!(point.scale, 20);
+    assert_eq!(point.positive.unwrap().offset, -1);
+}
+
+#[test]
+fn edited_histogram_uses_explicit_otlp_buckets() {
+    let mut graph = Graph::new(ServiceGraphConfig {
+        exponential_histogram_max_size: 32,
+        ..Default::default()
+    });
+    let now = Instant::now();
+    graph.record(&event(1, SpanKind::Client, "shop"), now);
+    graph.record(&event(1, SpanKind::Server, "store"), now);
+    graph.finish();
+    let mut client = metric(&graph, CLIENT).clone();
+    let MetricValue::AggregatedHistogram { buckets, .. } = client.value_mut() else {
+        panic!("expected ordinary Vector buckets");
+    };
+    buckets[1].upper_limit = 0.1;
+    let request = metric_event_to_export_request(client).unwrap();
+    let exported = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+    let Some(Data::Histogram(histogram)) = &exported.data else {
+        panic!("a new layout invalidates the exponential hint");
+    };
+    assert_eq!(histogram.data_points[0].explicit_bounds, [0.0, 0.1]);
 }

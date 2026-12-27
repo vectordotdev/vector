@@ -11,7 +11,7 @@ use vector_lib::{
         Event,
         typed_trace::{TraceConversionIssue, TraceConversionReporter},
     },
-    opentelemetry::typed_trace::legacy_to_typed,
+    opentelemetry::{metrics::exponential::SIZE_RANGE, typed_trace::legacy_to_typed},
 };
 
 use crate::{
@@ -43,6 +43,10 @@ pub struct ServiceGraphConfig {
     pub store: StoreConfig,
     /// Explicit upper bounds for latency histograms, in seconds.
     pub latency_histogram_buckets: Vec<f64>,
+    /// Maximum number of positive buckets in an adaptive base-2 latency histogram.
+    /// Zero uses the explicit bounds. Values from 2 to 16384 enable exponential
+    /// histograms for OTLP output and equivalent bucket bounds for other sinks.
+    pub exponential_histogram_max_size: usize,
     /// Additional scalar attributes to include as client and server tags.
     /// Resource attributes take precedence over span attributes. Attribute names
     /// are preserved, so `http.method` produces `client_http.method` on clients.
@@ -90,6 +94,7 @@ impl Default for ServiceGraphConfig {
                 0.002, 0.004, 0.006, 0.008, 0.01, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.4, 2.0, 5.0,
                 10.0, 15.0,
             ],
+            exponential_histogram_max_size: 0,
             dimensions: Vec::new(),
             database_name_attributes: vec!["db.name".into()],
             virtual_node_peer_attributes: vec![
@@ -113,6 +118,18 @@ impl ServiceGraphConfig {
             || self.max_series == 0
         {
             return Err("store.max_items, store.ttl_ms, store_expiration_loop_ms and max_series must be positive".into());
+        }
+        if self.exponential_histogram_max_size != 0 {
+            if !SIZE_RANGE.contains(&self.exponential_histogram_max_size) {
+                return Err(
+                    "exponential_histogram_max_size must be zero or between 2 and 16384".into(),
+                );
+            }
+            if self.latency_histogram_buckets != Self::default().latency_histogram_buckets {
+                return Err(
+                    "custom latency_histogram_buckets cannot be combined with exponential_histogram_max_size".into(),
+                );
+            }
         }
         let bounds = &self.latency_histogram_buckets;
         if bounds.is_empty()

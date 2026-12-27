@@ -93,7 +93,16 @@ components: transforms: service_graph: {
 				For each edge, Vector emits `traces_service_graph_request_total`,
 				`traces_service_graph_request_client` and `traces_service_graph_request_server`.
 				An error on either side also increments `traces_service_graph_request_failed_total`.
-				The histograms use explicit bucket bounds in seconds.
+				Latency is measured in seconds. By default, histograms use the explicit
+				bounds in `latency_histogram_buckets`. Set `exponential_histogram_max_size`
+				to a value such as 160 to enable adaptive base-2 buckets. Leave the
+				explicit bounds at their defaults when using this option.
+
+				Each histogram tracks zero durations separately and merges adjacent
+				buckets when the positive range grows beyond the configured limit.
+				OTLP exports use native exponential histograms. Other sinks receive
+				equivalent explicit buckets. If another transform changes the bucket
+				layout or totals, OTLP export falls back to explicit buckets.
 				"""
 		}
 		expiration: {

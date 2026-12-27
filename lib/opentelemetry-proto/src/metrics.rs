@@ -17,6 +17,9 @@ use super::proto::{
     resource::v1::Resource,
 };
 
+/// Adaptive OTLP histograms for nonnegative durations.
+pub mod exponential;
+
 // Tag key for the scalar `InstrumentationScope::name` field.
 const SCOPE_NAME_KEY: &str = "scope.name";
 // Tag key for the scalar `InstrumentationScope::version` field.
@@ -846,6 +849,7 @@ fn metric_value_to_data(
 pub fn metric_event_to_export_request(
     metric: MetricEvent,
 ) -> Result<ExportMetricsServiceRequest, vector_common::Error> {
+    let exponential_point = exponential::data_point(&metric);
     let (series, data, _metadata) = metric.into_parts();
     let (time, kind, value) = data.into_parts();
     let tags = series.tags;
@@ -878,7 +882,24 @@ pub fn metric_event_to_export_request(
         Some(namespace) => format!("{namespace}.{name}"),
         None => name,
     };
-    let data = metric_value_to_data(value, kind, timestamp_ns, start_time_ns, attributes)?;
+    let (data, unit) = if let Some(mut point) = exponential_point {
+        let converter = OTLPDataConverter::new(kind, timestamp_ns, start_time_ns, attributes);
+        point.attributes = converter.attrs;
+        point.time_unix_nano = timestamp_ns;
+        point.start_time_unix_nano = start_time_ns;
+        (
+            Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: vec![point],
+                aggregation_temporality: converter.temporality,
+            }),
+            "s".to_owned(),
+        )
+    } else {
+        (
+            metric_value_to_data(value, kind, timestamp_ns, start_time_ns, attributes)?,
+            String::new(),
+        )
+    };
 
     Ok(ExportMetricsServiceRequest {
         resource_metrics: vec![ResourceMetrics {
@@ -888,7 +909,7 @@ pub fn metric_event_to_export_request(
                 metrics: vec![Metric {
                     name,
                     description: String::new(),
-                    unit: String::new(),
+                    unit,
                     metadata: vec![],
                     data: Some(data),
                 }],

@@ -3,6 +3,7 @@ transforms:
     type: service_graph
     inputs:
       - my-source-or-transform-id
+    exponential_histogram_max_size: 0
     max_series: 10000
     measure_cpu_usage: false
     metrics_flush_interval_ms: 60000

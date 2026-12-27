@@ -1,7 +1,10 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use vector_lib::event::{
-    EventFinalizers, EventMetadata, Metric, MetricKind, MetricTags, MetricValue, metric::Bucket,
+use vector_lib::{
+    event::{
+        EventFinalizers, EventMetadata, Metric, MetricKind, MetricTags, MetricValue, metric::Bucket,
+    },
+    opentelemetry::metrics::exponential::DurationHistogram,
 };
 
 use super::ServiceGraphConfig;
@@ -41,35 +44,59 @@ impl Labels {
 }
 
 #[derive(Default)]
-struct Histogram {
-    buckets: Vec<Bucket>,
-    sum: f64,
+enum Histogram {
+    #[default]
+    Empty,
+    Explicit {
+        buckets: Vec<Bucket>,
+        sum: f64,
+    },
+    Exponential(Box<DurationHistogram>),
 }
 
 impl Histogram {
-    fn observe(&mut self, value: f64, bounds: &[f64]) {
-        if self.buckets.is_empty() {
-            self.buckets = bounds
-                .iter()
-                .map(|&upper_limit| Bucket {
-                    upper_limit,
-                    count: 0,
-                })
-                .collect();
+    fn observe(&mut self, duration: Duration, config: &ServiceGraphConfig) {
+        if matches!(self, Self::Empty) {
+            *self = if config.exponential_histogram_max_size == 0 {
+                let buckets = config
+                    .latency_histogram_buckets
+                    .iter()
+                    .map(|&upper_limit| Bucket {
+                        upper_limit,
+                        count: 0,
+                    })
+                    .collect();
+                Self::Explicit { buckets, sum: 0.0 }
+            } else {
+                Self::Exponential(Box::new(DurationHistogram::new(
+                    config.exponential_histogram_max_size,
+                )))
+            };
         }
-        // Vector stores disjoint buckets, with overflow implicit in the total.
-        let i = self.buckets.partition_point(|b| b.upper_limit < value);
-        if let Some(bucket) = self.buckets.get_mut(i) {
-            bucket.count += 1;
+        match self {
+            Self::Explicit { buckets, sum } => {
+                let value = duration.as_secs_f64();
+                // Vector stores disjoint buckets, with overflow implicit in the total.
+                let i = buckets.partition_point(|b| b.upper_limit < value);
+                if let Some(bucket) = buckets.get_mut(i) {
+                    bucket.count += 1;
+                }
+                *sum += value;
+            }
+            Self::Exponential(histogram) => histogram.observe(duration),
+            Self::Empty => unreachable!("initialized above"),
         }
-        self.sum += value;
     }
 
-    fn value(self, count: u64) -> MetricValue {
-        MetricValue::AggregatedHistogram {
-            buckets: self.buckets,
-            count,
-            sum: Some(self.sum),
+    fn value(self, count: u64, metadata: &mut EventMetadata) -> MetricValue {
+        match self {
+            Self::Explicit { buckets, sum } => MetricValue::AggregatedHistogram {
+                buckets,
+                count,
+                sum: Some(sum),
+            },
+            Self::Exponential(histogram) => histogram.into_value(metadata),
+            Self::Empty => unreachable!("only completed requests have latency metrics"),
         }
     }
 }
@@ -109,18 +136,14 @@ impl Metrics {
         &mut self,
         config: &ServiceGraphConfig,
         tags: Labels,
-        client: f64,
-        server: f64,
+        client: Duration,
+        server: Duration,
         finalizers: EventFinalizers,
     ) {
         let series = self.series(config, tags, finalizers);
         series.requests += 1;
-        series
-            .client
-            .observe(client, &config.latency_histogram_buckets);
-        series
-            .server
-            .observe(server, &config.latency_histogram_buckets);
+        series.client.observe(client, config);
+        series.server.observe(server, config);
     }
 
     pub(super) fn unmatched(
@@ -147,15 +170,10 @@ impl Metrics {
             let failed = labels.failed == Some(true);
             let tags = labels.into_tags();
             let metadata = EventMetadata::default().with_finalizers(series.finalizers);
-            let mut emit = |name, value| {
+            let mut emit = |name, value, metadata| {
                 self.ready.push(
-                    Metric::new_with_metadata(
-                        name,
-                        MetricKind::Incremental,
-                        value,
-                        metadata.clone(),
-                    )
-                    .with_tags(Some(tags.clone())),
+                    Metric::new_with_metadata(name, MetricKind::Incremental, value, metadata)
+                        .with_tags(Some(tags.clone())),
                 );
             };
             for (name, count) in [
@@ -169,6 +187,7 @@ impl Metrics {
                         MetricValue::Counter {
                             value: count as f64,
                         },
+                        metadata.clone(),
                     );
                 }
             }
@@ -179,16 +198,17 @@ impl Metrics {
                         MetricValue::Counter {
                             value: series.requests as f64,
                         },
+                        metadata.clone(),
                     );
                 }
-                emit(
-                    "traces_service_graph_request_client",
-                    series.client.value(series.requests),
-                );
-                emit(
-                    "traces_service_graph_request_server",
-                    series.server.value(series.requests),
-                );
+                for (name, histogram) in [
+                    ("traces_service_graph_request_client", series.client),
+                    ("traces_service_graph_request_server", series.server),
+                ] {
+                    let mut latency_metadata = metadata.clone();
+                    let value = histogram.value(series.requests, &mut latency_metadata);
+                    emit(name, value, latency_metadata);
+                }
             }
         }
     }

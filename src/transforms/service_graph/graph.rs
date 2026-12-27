@@ -33,7 +33,7 @@ enum Slot {
 struct Endpoint {
     service: String,
     kind: SpanKind,
-    duration: f64,
+    duration: Duration,
     failed: bool,
     dimensions: Vec<(Arc<str>, String)>,
     virtual_peer: Option<Cow<'static, str>>,
@@ -131,7 +131,7 @@ impl Graph {
             let endpoint = Endpoint {
                 service: service.to_owned(),
                 kind: span.kind,
-                duration: span.duration.as_secs_f64(),
+                duration: span.duration,
                 failed: matches!(span.status, SpanStatus::Error(_)),
                 dimensions,
                 virtual_peer,
@@ -258,7 +258,7 @@ impl Graph {
         &mut self,
         endpoint: Endpoint,
         peer: String,
-        peer_duration: f64,
+        peer_duration: Duration,
         connection: &'static str,
         virtual_side: &'static str,
     ) {
@@ -326,7 +326,7 @@ impl Graph {
             } else {
                 "client"
             };
-            self.complete(endpoint, peer.into_owned(), 0.0, "virtual_node", side);
+            self.complete(endpoint, peer.into_owned(), Duration::ZERO, "virtual_node", side);
         } else {
             self.unmatched(endpoint, false);
         }

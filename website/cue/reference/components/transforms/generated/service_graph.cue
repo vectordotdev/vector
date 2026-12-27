@@ -22,6 +22,15 @@ generated: components: transforms: service_graph: configuration: {
 			items: type: string: {}
 		}
 	}
+	exponential_histogram_max_size: {
+		description: """
+			Maximum number of positive buckets in an adaptive base-2 latency histogram.
+			Zero uses the explicit bounds. Values from 2 to 16384 enable exponential
+			histograms for OTLP output and equivalent bucket bounds for other sinks.
+			"""
+		required: false
+		type: uint: default: 0
+	}
 	latency_histogram_buckets: {
 		description: "Explicit upper bounds for latency histograms, in seconds."
 		required:    false
