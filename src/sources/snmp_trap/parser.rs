@@ -97,14 +97,21 @@ impl<'a> Reader<'a> {
     }
 }
 
-// BER integers are minimal two's complement. Counter64 can need a ninth
-// octet to keep its sign positive, so range-check after decoding into i128.
-fn integer(bytes: &[u8]) -> Result<i128> {
-    let &first = bytes.first().ok_or(Malformed)?;
-    if bytes.len() > 9 || matches!(bytes, [0, 0..=127, ..] | [255, 128..=255, ..]) {
+// BER integers use minimal two's complement, even when the value is ignored.
+const fn validate_integer(bytes: &[u8]) -> Result<()> {
+    if matches!(bytes, [] | [0, 0..=127, ..] | [255, 128..=255, ..]) {
         return Err(Malformed);
     }
-    let sign = if first & 0x80 == 0 { 0 } else { -1 };
+    Ok(())
+}
+
+// Counter64 can need a ninth octet to keep its sign positive.
+fn integer(bytes: &[u8]) -> Result<i128> {
+    validate_integer(bytes)?;
+    if bytes.len() > 9 {
+        return Err(Malformed);
+    }
+    let sign = if bytes[0] & 0x80 == 0 { 0 } else { -1 };
     Ok(bytes
         .iter()
         .fold(sign, |v, &byte| (v << 8) | i128::from(byte)))
@@ -178,9 +185,11 @@ pub(super) fn parse_snmp_trap(
         (0, 0xa4) => parse_v1(&mut pdu, &mut log)?,
         (1, 0xa7) => {
             let request_id = pdu.integer()?;
-            // RFC 3416 section 4.2: ignore error-status and error-index
-            // for traps, but still check their syntax and ranges.
-            if !(0..=18).contains(&pdu.integer()?) || pdu.integer()? < 0 {
+            // Traps ignore both values (RFC 3416 sections 3 and 4.2).
+            // Naming error-status values does not restrict the INTEGER range.
+            // Only error-index is constrained to 0..=max-bindings (i32::MAX).
+            validate_integer(pdu.expect(0x02)?)?;
+            if pdu.integer()? < 0 {
                 return Err(Malformed);
             }
             log.insert(event_path!(field::REQUEST_ID), i64::from(request_id));

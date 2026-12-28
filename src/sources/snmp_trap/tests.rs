@@ -146,7 +146,28 @@ fn v2_requires_both_names_and_types_in_order() {
 }
 
 #[test]
-fn signed_request_ids_and_ignored_fields_are_range_checked() {
+fn error_status_requires_a_valid_integer_but_has_no_range_constraint() {
+    let trap = |status| {
+        let pdu = [tlv(2, &[42]), status, tlv(2, &[0]), tlv(0x30, &mandatory())].concat();
+        message(1, b"", 0xa7, &pdu)
+    };
+    for status in [tlv(2, &[19]), tlv(2, &[0xff]), tlv(2, &[1; 16])] {
+        let log = parse(&trap(status)).unwrap();
+        assert_eq!(log["request_id"], 42.into());
+        assert_eq!(log["uptime"], 123.into());
+    }
+    for status in [
+        tlv(4, &[0]),
+        tlv(2, &[]),
+        tlv(2, &[0, 1]),
+        tlv(2, &[0xff, 0xff]),
+    ] {
+        assert_eq!(parse(&trap(status)).unwrap_err(), ParseError::Malformed);
+    }
+}
+
+#[test]
+fn request_id_and_error_index_are_range_checked() {
     let trap =
         |id: &[u8], status, index| message(1, b"", 0xa7, &v2_pdu(id, status, index, &mandatory()));
     for id in [i32::MIN, -1, 0, i32::MAX] {
@@ -162,7 +183,6 @@ fn signed_request_ids_and_ignored_fields_are_range_checked() {
     }
     for packet in [
         trap(&[0, 128, 0, 0, 0], 0, 0),
-        trap(&[0], 19, 0),
         trap(&[0], 0, 255),
         trap(&[0, 1], 0, 0),
     ] {
