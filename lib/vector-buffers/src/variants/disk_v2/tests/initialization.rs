@@ -6120,6 +6120,574 @@ async fn wrapped_reader_file_equal_to_next_writer_does_not_break_startup_replay(
     .await;
 }
 
+async fn prepare_exact_checkpoint_boundary_then_corrupt_file_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, PathBuf, PathBuf, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("exact-boundary fixture ledger should load"),
+    );
+
+    let file0_bytes = write_sized_records_direct(&ledger, 0, &[(1, 8)]).await;
+    ledger.state().increment_writer_file_id();
+    let file1_bytes = write_sized_records_direct(&ledger, 1, &[(2, 9)]).await;
+    ledger.state().increment_writer_file_id();
+    let file2_bytes = write_sized_records_direct(&ledger, 2, &[(3, 10)]).await;
+    assert_eq!(ledger.get_current_writer_file_id(), 2);
+
+    // SAFETY: This fixture builds contiguous records 1..=3 across files 0..=2; file 0 ends
+    // exactly at durable reader checkpoint 1 while files 1 and 2 are unread.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(4);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger
+        .flush()
+        .expect("exact-boundary fixture ledger flush should succeed");
+    assert_eq!(ledger.get_current_reader_file_id(), 0);
+    assert_eq!(ledger.get_current_writer_file_id(), 2);
+    assert_eq!(ledger.state().get_last_reader_record_id(), 1);
+    assert_eq!(ledger.state().get_next_writer_record_id(), 4);
+
+    let file0_path = ledger.get_data_file_path(0);
+    let file1_path = ledger.get_data_file_path(1);
+    let file2_path = ledger.get_data_file_path(2);
+    drop(ledger);
+
+    let corrupt_end =
+        usize::try_from(file1_bytes[0]).expect("corrupt frame size should fit into usize");
+    corrupt_record_checksum(&file1_path, 0, corrupt_end).await;
+    (
+        file0_path,
+        file1_path,
+        file2_path,
+        file0_bytes,
+        file1_bytes,
+        file2_bytes,
+    )
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn exact_checkpoint_boundary_is_retained_for_following_corrupt_file() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (_file0_path, _file1_path, _file2_path, _file0_bytes, file1_bytes, file2_bytes) =
+                prepare_exact_checkpoint_boundary_then_corrupt_file_fixture(data_dir.clone()).await;
+
+            let (mut writer, mut reader, ledger, usage) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer_with_usage(data_dir, 4096),
+            )
+            .await
+            .expect("exact-boundary recovery must not hang")
+            .expect("exact checkpoint-ending boundary should make following corrupt file unread");
+
+            assert_eq!(ledger.get_current_writer_file_id(), 2);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 1);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 4);
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                file1_bytes[0] + file2_bytes[0],
+                "following corrupt file and valid unread record must both be counted"
+            );
+            assert_eq!(usage.snapshot().dropped_event_byte_size, 0);
+
+            writer.close();
+            let corrupt = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("corrupt unread read must not hang")
+                .expect_err("corrupt record 2 should surface through normal read accounting");
+            assert!(matches!(
+                corrupt,
+                crate::variants::disk_v2::ReaderError::Checksum { .. }
+            ));
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                file2_bytes[0],
+                "dropping the corrupt frame must remove only its own bytes"
+            );
+            assert_eq!(usage.snapshot().dropped_event_byte_size, file1_bytes[0]);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 1);
+
+            let third = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("valid record read must not hang")
+                .expect("valid record read should succeed")
+                .expect("record 3 should be delivered");
+            assert_eq!(third, SizedRecord::new(10));
+            acknowledge(third).await;
+
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("exact-boundary EOF must not hang")
+                .expect("exact-boundary EOF should succeed");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("exact-boundary finalization must not hang")
+                .expect("exact-boundary finalization should succeed");
+            assert_eq!(ledger.state().get_last_reader_record_id(), 3);
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+            assert_eq!(usage.snapshot().dropped_event_byte_size, file1_bytes[0]);
+        }
+    })
+    .await;
+}
+
+async fn prepare_wrapped_exact_boundary_then_corrupt_file_fixture(
+    data_dir: PathBuf,
+) -> (Vec<u64>, Vec<u64>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("wrapped exact-boundary fixture ledger should load"),
+    );
+    for _ in 0..(MAX_FILE_ID - 1) {
+        ledger.increment_acked_reader_file_id();
+    }
+    ledger.state().increment_writer_file_id();
+    assert_eq!(ledger.get_current_reader_file_id(), MAX_FILE_ID - 1);
+    assert_eq!(ledger.get_current_writer_file_id(), 1);
+
+    write_sized_records_direct(&ledger, 5, &[(1, 8)]).await;
+    let file0_path = ledger.get_data_file_path(0);
+    let file0_bytes = write_sized_records_direct(&ledger, 0, &[(2, 9)]).await;
+    let file1_bytes = write_sized_records_direct(&ledger, 1, &[(3, 10)]).await;
+
+    // SAFETY: Contiguous records 1..=3 cross the wrapped window file5 -> file0 -> file1;
+    // checkpoint 1 ends exactly at file 5.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(4);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger
+        .flush()
+        .expect("wrapped exact-boundary ledger flush should succeed");
+    drop(ledger);
+
+    let corrupt_end =
+        usize::try_from(file0_bytes[0]).expect("wrapped corrupt frame size should fit into usize");
+    corrupt_record_checksum(&file0_path, 0, corrupt_end).await;
+    (file0_bytes, file1_bytes)
+}
+
+#[tokio::test]
+async fn wrapped_exact_checkpoint_boundary_is_retained_for_following_corrupt_file() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (file0_bytes, file1_bytes) =
+                prepare_wrapped_exact_boundary_then_corrupt_file_fixture(data_dir.clone()).await;
+            let (mut writer, mut reader, ledger, usage) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer_with_usage(data_dir, 4096),
+            )
+            .await
+            .expect("wrapped exact-boundary recovery must not hang")
+            .expect("wrapped exact checkpoint boundary should recover following corrupt file");
+            assert_eq!(ledger.get_current_writer_file_id(), 1);
+            assert_eq!(ledger.state().get_last_reader_record_id(), 1);
+            assert_eq!(ledger.state().get_next_writer_record_id(), 4);
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                file0_bytes[0] + file1_bytes[0]
+            );
+            assert_eq!(usage.snapshot().dropped_event_byte_size, 0);
+
+            writer.close();
+            let corrupt = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("wrapped corrupt read must not hang")
+                .expect_err("corrupt record 2 should surface");
+            assert!(matches!(
+                corrupt,
+                crate::variants::disk_v2::ReaderError::Checksum { .. }
+            ));
+            assert_eq!(ledger.get_total_buffer_size(), file1_bytes[0]);
+            assert_eq!(usage.snapshot().dropped_event_byte_size, file0_bytes[0]);
+            let third = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("wrapped valid read must not hang")
+                .expect("wrapped valid read should succeed")
+                .expect("record 3 should be delivered");
+            assert_eq!(third, SizedRecord::new(10));
+            acknowledge(third).await;
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("wrapped EOF must not hang")
+                .expect("wrapped EOF should succeed");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("wrapped finalization must not hang")
+                .expect("wrapped finalization should succeed");
+            assert_eq!(ledger.state().get_last_reader_record_id(), 3);
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+            assert_eq!(usage.snapshot().dropped_event_byte_size, file0_bytes[0]);
+        }
+    })
+    .await;
+}
+
+async fn prepare_torn_trimmed_exact_boundary_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("torn exact-boundary fixture ledger should load"),
+    );
+    let file0_bytes = write_sized_records_direct(&ledger, 0, &[(1, 8)]).await;
+    let file0_path = ledger.get_data_file_path(0);
+    {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&file0_path)
+            .await
+            .expect("torn fixture file should open");
+        file.write_all(&[0x01, 0x02, 0x03])
+            .await
+            .expect("torn fixture tail should write");
+        file.sync_all()
+            .await
+            .expect("torn fixture tail sync should succeed");
+    }
+    ledger.state().increment_writer_file_id();
+    let file1_path = ledger.get_data_file_path(1);
+    let file1_bytes = write_sized_records_direct(&ledger, 1, &[(2, 9)]).await;
+    ledger.state().increment_writer_file_id();
+    let file2_bytes = write_sized_records_direct(&ledger, 2, &[(3, 10)]).await;
+    // SAFETY: The fixture writes contiguous records 1..=3 across files 0..=2, so the next writer
+    // record ID is 4 and the durable reader checkpoint 1 ends exactly at file 0.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(4);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger
+        .flush()
+        .expect("torn exact-boundary ledger flush should succeed");
+    drop(ledger);
+    let corrupt_end = usize::try_from(file1_bytes[0])
+        .expect("torn fixture corrupt frame size should fit into usize");
+    corrupt_record_checksum(&file1_path, 0, corrupt_end).await;
+    (file0_path, file0_bytes, file1_bytes, file2_bytes)
+}
+
+#[tokio::test]
+async fn torn_trimmed_exact_checkpoint_boundary_is_retained_for_following_corrupt_file() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (file0_path, file0_bytes, file1_bytes, file2_bytes) =
+                prepare_torn_trimmed_exact_boundary_fixture(data_dir.clone()).await;
+            let (mut writer, mut reader, ledger, usage) = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer_with_usage(data_dir, 4096),
+            )
+            .await
+            .expect("torn exact-boundary recovery must not hang")
+            .expect("torn-trimmed exact checkpoint boundary should recover following corrupt file");
+            assert_eq!(
+                tokio::fs::metadata(&file0_path)
+                    .await
+                    .expect("trimmed file metadata should load")
+                    .len(),
+                file0_bytes[0],
+                "torn tail must be trimmed to the exact boundary record"
+            );
+            assert_eq!(
+                ledger.get_total_buffer_size(),
+                file1_bytes[0] + file2_bytes[0]
+            );
+            assert_eq!(usage.snapshot().dropped_event_byte_size, 0);
+
+            writer.close();
+            let corrupt = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("torn-boundary corrupt read must not hang")
+                .expect_err("corrupt record 2 should surface");
+            assert!(matches!(
+                corrupt,
+                crate::variants::disk_v2::ReaderError::Checksum { .. }
+            ));
+            assert_eq!(ledger.get_total_buffer_size(), file2_bytes[0]);
+            assert_eq!(usage.snapshot().dropped_event_byte_size, file1_bytes[0]);
+            let third = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("torn-boundary valid read must not hang")
+                .expect("torn-boundary valid read should succeed")
+                .expect("record 3 should be delivered");
+            assert_eq!(third, SizedRecord::new(10));
+            acknowledge(third).await;
+            let eof = timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("torn-boundary EOF must not hang")
+                .expect("torn-boundary EOF should succeed");
+            assert_eq!(eof, None);
+            timeout(Duration::from_secs(5), reader.finish())
+                .await
+                .expect("torn-boundary finalization must not hang")
+                .expect("torn-boundary finalization should succeed");
+            assert_eq!(ledger.state().get_last_reader_record_id(), 3);
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+        }
+    })
+    .await;
+}
+
+async fn prepare_contradictory_exact_boundary_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, PathBuf, Vec<u8>, Vec<u8>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("contradictory fixture ledger should load"),
+    );
+    write_sized_records_direct(&ledger, 0, &[(1, 8)]).await;
+    ledger.state().increment_writer_file_id();
+    let writer_path = ledger.get_data_file_path(1);
+    write_sized_records_direct(&ledger, 1, &[(1, 9)]).await;
+    // SAFETY: This fixture deliberately builds a contradictory later file reusing record ID 1
+    // after an exact checkpoint boundary at record 1; the persisted writer position is synthetic.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(2);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger
+        .flush()
+        .expect("contradictory fixture ledger flush should succeed");
+    let reader_path = ledger.get_data_file_path(0);
+    drop(ledger);
+    let reader_bytes = tokio::fs::read(&reader_path)
+        .await
+        .expect("contradictory reader bytes should read");
+    let writer_bytes = tokio::fs::read(&writer_path)
+        .await
+        .expect("contradictory writer bytes should read");
+    (reader_path, writer_path, reader_bytes, writer_bytes)
+}
+
+async fn prepare_contradictory_exact_after_corrupt_only_fixture(
+    data_dir: PathBuf,
+) -> (PathBuf, Vec<(PathBuf, Vec<u8>)>) {
+    let config = conditional_buffer_config(data_dir.clone(), 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("contradictory corrupt-prefix fixture ledger should load"),
+    );
+    let file0_path = ledger.get_data_file_path(0);
+    write_sized_records_direct(&ledger, 0, &[(1, 8)]).await;
+    ledger.state().increment_writer_file_id();
+    let file1_path = ledger.get_data_file_path(1);
+    let file1_bytes = write_sized_records_direct(&ledger, 1, &[(2, 9)]).await;
+    ledger.state().increment_writer_file_id();
+    let file2_path = ledger.get_data_file_path(2);
+    let _file2_bytes = write_sized_records_direct(&ledger, 2, &[(1, 9), (2, 10)]).await;
+    // SAFETY: This fixture deliberately places duplicate record ID 1 after an exact checkpoint
+    // boundary and a corrupt-only intervening file; the persisted writer position is synthetic.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(3);
+    }
+    ledger.state().increment_last_reader_record_id(1);
+    ledger
+        .flush()
+        .expect("contradictory corrupt-prefix fixture ledger flush should succeed");
+    drop(ledger);
+
+    let corrupt_end = usize::try_from(file1_bytes[0])
+        .expect("contradictory corrupt-prefix frame size should fit into usize");
+    corrupt_record_checksum(&file1_path, 0, corrupt_end).await;
+    let mut snapshots = Vec::new();
+    for path in [
+        data_dir.join("buffer.db"),
+        file0_path,
+        file1_path,
+        file2_path,
+    ] {
+        let bytes = tokio::fs::read(&path)
+            .await
+            .expect("contradictory corrupt-prefix snapshot should read");
+        snapshots.push((path, bytes));
+    }
+    (data_dir, snapshots)
+}
+
+#[tokio::test]
+async fn exact_checkpoint_boundary_conflicting_after_corrupt_only_fails_closed() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (data_dir, snapshots) =
+                prepare_contradictory_exact_after_corrupt_only_fixture(data_dir).await;
+            let result = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir, 4096),
+            )
+            .await
+            .expect("contradictory corrupt-prefix recovery must not hang");
+            let Err(error) = result else {
+                panic!("contradictory record ordering after a corrupt-only file must fail closed");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("previously established exact checkpoint boundary"),
+                "{message}"
+            );
+            for (path, expected) in snapshots {
+                assert_eq!(
+                    tokio::fs::read(&path)
+                        .await
+                        .expect("contradictory corrupt-prefix reread should succeed"),
+                    expected,
+                    "contradictory corrupt-prefix failure must not mutate {path:?}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn exact_checkpoint_boundary_conflicting_with_later_record_fails_closed() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (reader_path, writer_path, reader_before, writer_before) =
+                prepare_contradictory_exact_boundary_fixture(data_dir.clone()).await;
+            let ledger_path = data_dir.join("buffer.db");
+            let ledger_before = tokio::fs::read(&ledger_path)
+                .await
+                .expect("contradictory ledger bytes should read");
+            let result = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir.clone(), 4096),
+            )
+            .await
+            .expect("contradictory recovery must not hang");
+            let Err(error) = result else {
+                panic!("contradictory record ordering after an exact boundary must fail closed");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("previously established exact checkpoint boundary"),
+                "{message}"
+            );
+            assert_eq!(
+                tokio::fs::read(&reader_path)
+                    .await
+                    .expect("contradictory reader reread should succeed"),
+                reader_before,
+                "contradictory failed recovery must not mutate the reader file"
+            );
+            assert_eq!(
+                tokio::fs::read(&writer_path)
+                    .await
+                    .expect("contradictory writer reread should succeed"),
+                writer_before,
+                "contradictory failed recovery must not mutate the writer file"
+            );
+            assert_eq!(
+                tokio::fs::read(&ledger_path)
+                    .await
+                    .expect("contradictory ledger reread should succeed"),
+                ledger_before,
+                "contradictory failed recovery must not mutate the ledger"
+            );
+        }
+    })
+    .await;
+}
+
+async fn prepare_ambiguous_corrupt_only_writer_fixture(data_dir: PathBuf) -> (PathBuf, Vec<u8>) {
+    let config = conditional_buffer_config(data_dir, 4096);
+    let ledger = Arc::new(
+        Ledger::load_or_create(config, BufferUsageHandle::noop())
+            .await
+            .expect("ambiguous-writer fixture ledger should load"),
+    );
+    write_sized_records_direct(&ledger, 0, &[(1, 8)]).await;
+    ledger.state().increment_writer_file_id();
+    let writer_path = ledger.get_data_file_path(1);
+    let writer_bytes = write_sized_records_direct(&ledger, 1, &[(2, 9)]).await;
+    // SAFETY: The fixture writes contiguous records 1 and 2 across files 0 and 1; the durable
+    // reader checkpoint 2 makes the corrupt-only writer file ambiguous without boundary evidence.
+    unsafe {
+        ledger.state().unsafe_set_writer_next_record_id(3);
+    }
+    ledger.state().increment_last_reader_record_id(2);
+    ledger
+        .flush()
+        .expect("ambiguous-writer fixture ledger flush should succeed");
+    drop(ledger);
+    let corrupt_end = usize::try_from(writer_bytes[0])
+        .expect("ambiguous writer corrupt frame size should fit into usize");
+    corrupt_record_checksum(&writer_path, 0, corrupt_end).await;
+    let before = tokio::fs::read(&writer_path)
+        .await
+        .expect("ambiguous writer bytes should read");
+    (writer_path, before)
+}
+
+#[tokio::test]
+async fn ambiguous_corrupt_only_writer_without_boundary_evidence_fails_closed() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (writer_path, writer_before) =
+                prepare_ambiguous_corrupt_only_writer_fixture(data_dir.clone()).await;
+            let result = timeout(
+                Duration::from_secs(5),
+                try_create_sized_buffer(data_dir.clone(), 4096),
+            )
+            .await
+            .expect("ambiguous writer recovery must not hang");
+            let Err(error) = result else {
+                panic!(
+                    "unclassifiable corrupt-only writer without boundary evidence must fail closed"
+                );
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("reader boundary file contains only unclassifiable records"),
+                "{message}"
+            );
+            assert_eq!(
+                tokio::fs::read(&writer_path)
+                    .await
+                    .expect("ambiguous writer reread should succeed"),
+                writer_before
+            );
+        }
+    })
+    .await;
+}
+
 async fn prepare_ambiguous_torn_suffix_fixture(data_dir: PathBuf) -> (PathBuf, Vec<u8>, Vec<u8>) {
     const FILE_SIZE: usize = 16 * 1024;
     const CHUNK_LEN: u64 = 2048;
