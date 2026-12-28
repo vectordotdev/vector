@@ -141,8 +141,8 @@ pub struct AwsS3Config {
 
     tls_options: Option<TlsConfig>,
 
-    // Client timeout configuration for S3 operations, such as `GetObject`. When none are set,
-    // the AWS SDK's defaults apply. These only cover the request up to the response headers;
+    // Client timeout configuration for S3 operations, such as `GetObject`. The AWS SDK's
+    // defaults apply to any that are unset. These only cover the request up to the response headers;
     // stalls while downloading an object body are handled by the AWS SDK's stalled stream
     // protection. Not an `Option`: serde discards errors from a flattened `Option`, which
     // would silently accept invalid values.
@@ -275,8 +275,7 @@ impl AwsS3Config {
             self.region.endpoint(),
             proxy,
             self.tls_options.as_ref(),
-            // An empty timeout configuration would disable the SDK's default connect timeout.
-            (!self.timeout.is_empty()).then_some(&self.timeout),
+            Some(&self.timeout),
         )
         .await
     }
@@ -468,6 +467,7 @@ fn object_key_to_compression(key: &str) -> Option<Compression> {
 mod test {
     use std::time::Duration;
 
+    use aws_smithy_types::timeout::TimeoutConfig;
     use tokio::io::AsyncReadExt;
 
     use super::*;
@@ -486,7 +486,9 @@ mod test {
     #[test]
     fn s3_timeout_config() {
         let config: AwsS3Config = serde_yaml::from_str("{}").unwrap();
-        assert!(config.timeout.is_empty());
+        assert_eq!(config.timeout.connect_timeout(), None);
+        assert_eq!(config.timeout.read_timeout(), None);
+        assert_eq!(config.timeout.operation_timeout(), None);
 
         let config: AwsS3Config = serde_yaml::from_str(indoc::indoc! {r"
             region: us-east-1
@@ -536,8 +538,8 @@ mod test {
             .create_s3_client(&ProxyConfig::default())
             .await
             .unwrap();
-        // No client-level timeout config, so the SDK's defaults (such as its connect
-        // timeout) are not overridden.
+        // The SDK treats an empty timeout configuration as disabled, so there must be none at
+        // all for its defaults (such as its connect timeout) to apply.
         assert!(client.config().timeout_config().is_none());
 
         let config: AwsS3Config = serde_yaml::from_str(indoc::indoc! {r"
@@ -552,8 +554,16 @@ mod test {
             .create_s3_client(&ProxyConfig::default())
             .await
             .unwrap();
-        let timeouts = client.config().timeout_config().expect("timeouts are set");
-        assert_eq!(timeouts.read_timeout(), Some(Duration::from_secs(30)));
+        // `TimeoutConfig` equality distinguishes unset timeouts, which fall back to the SDK's
+        // defaults, from explicitly disabled ones.
+        assert_eq!(
+            client.config().timeout_config(),
+            Some(
+                &TimeoutConfig::builder()
+                    .read_timeout(Duration::from_secs(30))
+                    .build()
+            )
+        );
     }
 
     /// Starts a TCP server that accepts connections but never responds, and returns its

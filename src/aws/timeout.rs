@@ -77,14 +77,6 @@ impl AwsTimeout {
     pub const fn read_timeout(&self) -> Option<u64> {
         self.read_timeout
     }
-
-    /// returns true when no timeout is configured
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.connect_timeout.is_none()
-            && self.operation_timeout.is_none()
-            && self.read_timeout.is_none()
-    }
 }
 
 #[cfg(test)]
