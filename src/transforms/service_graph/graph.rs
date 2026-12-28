@@ -269,11 +269,23 @@ impl Graph {
         let Some(service) = resource.service.as_deref().filter(|s| !s.is_empty()) else {
             return Vec::new();
         };
-        let outbound = match span.kind {
-            SpanKind::Client | SpanKind::Producer => true,
-            SpanKind::Server | SpanKind::Consumer => false,
+        let id = Id(trace.trace_id(), span.span_id);
+        let slot = match span.kind {
+            SpanKind::Client => Slot::Client(id),
+            SpanKind::Server => Slot::Server(id),
+            SpanKind::Producer => Slot::Producer(id),
+            SpanKind::Consumer => Slot::Consumer(id),
             _ => return Vec::new(),
         };
+        // A replay can gain a parent or database attributes. Keep the
+        // original request and its delivery before considering a new route.
+        if matches!(slot, Slot::Client(_) | Slot::Server(_))
+            && let Some(pending) = self.pending.peek_mut(&slot)
+        {
+            pending.follow(self.input, trace.metadata().finalizers(), &mut self.replay);
+            return Vec::new();
+        }
+        let outbound = matches!(slot, Slot::Client(_) | Slot::Producer(_));
         let dimensions = self
             .config
             .dimensions
@@ -320,21 +332,20 @@ impl Graph {
             self.complete(endpoint, db, duration, "database", "");
             return Vec::new();
         }
-        let id = Id(trace.trace_id(), span.span_id);
         let parent = span
             .parent_span_id
             .map(|parent| Id(trace.trace_id(), parent));
-        match span.kind {
-            SpanKind::Producer => self.producer(id, endpoint, now),
-            SpanKind::Consumer => {
+        match slot {
+            Slot::Producer(id) => self.producer(id, endpoint, now),
+            Slot::Consumer(id) => {
                 let links = span
                     .links
                     .iter()
                     .map(|link| Id(link.trace_id, link.span_id));
                 self.consumer(links, parent, id, endpoint, now)
             }
-            _ => {
-                self.request(id, parent, endpoint, now);
+            Slot::Client(_) | Slot::Server(_) => {
+                self.request(slot, parent, endpoint, now);
                 Vec::new()
             }
         }
@@ -344,9 +355,8 @@ impl Graph {
         self.pending.len() + self.extra_links >= self.config.store.max_items
     }
 
-    fn request(&mut self, id: Id, parent: Option<Id>, mut endpoint: Endpoint, now: Instant) {
-        let client = endpoint.kind == SpanKind::Client;
-        if client {
+    fn request(&mut self, slot: Slot, parent: Option<Id>, mut endpoint: Endpoint, now: Instant) {
+        if let Slot::Client(id) = slot {
             if let Some(servers) = self.servers.remove(&id) {
                 // Alloy uses the latest server's latency and labels, but a
                 // failure on any server makes the whole request a failure.
@@ -372,27 +382,19 @@ impl Graph {
             return;
         }
 
-        let slot = if client {
-            Slot::Client(id)
-        } else {
-            Slot::Server(id)
-        };
-        if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
-            return;
-        }
-
         if self.full() {
             self.unmatched(endpoint, true);
             return;
         }
-        let parent = if client { None } else { parent };
-        if let Some(parent) = parent {
+        let parent = if let (Slot::Server(id), Some(parent)) = (slot, parent) {
             self.servers
                 .entry(parent)
                 .and_modify(|servers| servers.push(id.1))
                 .or_insert_with(|| Servers::new(id.1));
-        }
+            Some(parent)
+        } else {
+            None
+        };
         self.pending.put(
             slot,
             Pending {

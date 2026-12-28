@@ -299,6 +299,69 @@ fn a_root_server_and_its_child_expire_independently_in_either_order() {
     }
 }
 
+#[tokio::test]
+async fn a_replayed_root_with_a_parent_still_follows_the_virtual_edge() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let now = Instant::now();
+    let mut server = event(1, SpanKind::Server, "api");
+    server.spans_mut()[0].parent_span_id = None;
+    graph.record(&server, now);
+    graph.record(&event(1, SpanKind::Client, "shop"), now);
+
+    let (batch, rx) = BatchNotifier::new_with_receiver();
+    *server.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+    server.spans_mut()[0].parent_span_id = SpanId::new(1).ok();
+    graph.record(&server, now);
+    drop((batch, server));
+    let mut actual = event(1, SpanKind::Server, "real");
+    actual.spans_mut()[0].span_id = SpanId::new(3).unwrap();
+    graph.record(&actual, now);
+    graph.finish();
+    let mut edges = Vec::new();
+    for metric in graph.metrics.ready.drain(..) {
+        let client = metric.tag_value("client").unwrap();
+        if metric.name() == REQUESTS {
+            edges.push((client.clone(), metric.tag_value("server").unwrap()));
+        }
+        metric.metadata().update_status(if client == "user" {
+            EventStatus::Errored
+        } else {
+            EventStatus::Delivered
+        });
+    }
+    edges.sort();
+    assert_eq!(
+        edges,
+        [
+            ("shop".to_owned(), "real".to_owned()),
+            ("user".to_owned(), "api".to_owned())
+        ]
+    );
+    assert_eq!(rx.await, BatchStatus::Errored);
+}
+
+#[test]
+fn a_replayed_client_cannot_turn_a_pending_request_into_a_database_call() {
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let now = Instant::now();
+    let mut client = event(1, SpanKind::Client, "shop");
+    graph.record(&client, now);
+    client.spans_mut()[0]
+        .attributes
+        .insert("db.name", "orders".into());
+    graph.record(&client, now);
+    graph.record(&event(1, SpanKind::Server, "api"), now);
+    graph.finish();
+    assert_eq!(graph.metrics.ready.len(), 3);
+    counter(&graph, REQUESTS, 1.0);
+    assert_eq!(
+        metric(&graph, REQUESTS).tag_value("server").as_deref(),
+        Some("api")
+    );
+}
+
 #[test]
 fn sibling_servers_use_the_last_latency_and_report_any_failure_to_all_inputs() {
     use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
