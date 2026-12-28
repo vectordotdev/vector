@@ -1,12 +1,12 @@
 //! Run with cargo bench -p codecs --features syslog --bench syslog.
 
-use std::fmt::Write;
+use std::fmt::Write as _;
 
 use bytes::BytesMut;
 use chrono::{DateTime, Utc};
 use codecs::{SyslogSerializer, SyslogSerializerConfig};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use tokio_util::codec::Encoder;
+use tokio_util::codec::Encoder as _;
 use vector_core::event::{Event, LogEvent, ObjectMap, Value};
 use vrl::{event_path, value};
 

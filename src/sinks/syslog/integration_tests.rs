@@ -1,12 +1,17 @@
 use std::{
     future::ready,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use futures::stream;
 use tokio::time::{sleep, timeout};
-use vector_lib::event::{Event, LogEvent, ObjectMap, Value};
+use vector_lib::{
+    codecs::{SyslogDeserializerConfig, decoding::format::Deserializer as _},
+    config::LogNamespace,
+    event::{Event, LogEvent, ObjectMap, Value},
+};
 use vrl::{event_path, value};
 
 use super::SyslogSinkConfig;
@@ -364,13 +369,6 @@ async fn tcp_octet_counting_rfc5424_with_proc_id_msg_id_structured_data_reaches_
 
 #[tokio::test]
 async fn namespaced_source_structured_data_reaches_rsyslog() {
-    use std::sync::Arc;
-
-    use vector_lib::{
-        codecs::{SyslogDeserializerConfig, decoding::format::Deserializer},
-        config::LogNamespace,
-    };
-
     trace_init();
     wait_for_rsyslog().await;
 

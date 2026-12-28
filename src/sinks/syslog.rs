@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use bytes::BytesMut;
 use vector_lib::{
     codecs::{
@@ -165,8 +167,6 @@ impl tokio_util::codec::Encoder<()> for OctetCountingEncoder {
     type Error = BoxedFramingError;
 
     fn encode(&mut self, (): (), buffer: &mut BytesMut) -> Result<(), Self::Error> {
-        use std::fmt::Write;
-
         // The buffer holds exactly one serialized message; prepend its byte
         // length and a space. Writing the digits via `fmt::Write` avoids a
         // `to_string` allocation per frame.
@@ -316,16 +316,20 @@ impl ValidatedSink for SyslogSinkConfig {
 mod tests {
     use std::{future::ready, net::SocketAddr, time::Duration};
 
-    use futures::{StreamExt, stream};
+    use futures::{StreamExt as _, stream};
     use tokio::{
-        io::AsyncReadExt,
+        io::AsyncReadExt as _,
         net::TcpListener,
         task::JoinHandle,
         time::{sleep, timeout},
     };
     use tokio_stream::wrappers::TcpListenerStream;
     use tokio_util::codec::{FramedRead, LinesCodec};
-    use vector_lib::event::{BatchNotifier, BatchStatus, Event, LogEvent};
+    use vector_lib::{
+        config::LogNamespace,
+        event::{BatchNotifier, BatchStatus, Event, LogEvent},
+        lookup::owned_value_path,
+    };
     use vrl::event_path;
 
     use super::*;
@@ -374,8 +378,6 @@ mod tests {
 
     #[test]
     fn input_accepts_optional_syslog_metadata() {
-        use vector_lib::{config::LogNamespace, lookup::owned_value_path};
-
         let config: SyslogSinkConfig =
             serde_json::from_value(SyslogSinkConfig::generate_config()).unwrap();
         let input = config.input();

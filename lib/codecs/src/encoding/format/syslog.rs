@@ -1,10 +1,8 @@
-use bytes::{BufMut, BytesMut};
-use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
+
+use bytes::{BufMut as _, BytesMut};
+use chrono::{DateTime, SecondsFormat, SubsecRound as _, Utc};
 use lookup::lookup_v2::ConfigTargetPath;
-use serde_json;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::fmt::Write;
 use strum::FromRepr;
 use tokio_util::codec::Encoder;
 use tracing::debug;
@@ -900,16 +898,19 @@ pub enum Severity {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::Arc;
+
     use bytes::BytesMut;
     use chrono::NaiveDate;
-    use std::sync::Arc;
     use vector_core::config::LogNamespace;
     use vector_core::event::Event::Metric;
     use vector_core::event::{Event, MetricKind, MetricValue, StatisticKind};
     use vrl::path::parse_target_path;
     use vrl::prelude::Kind;
     use vrl::{btreemap, event_path, value};
+
+    use super::*;
+    use crate::{SyslogDeserializerConfig, decoding::format::Deserializer as _};
 
     // https://github.com/vectordotdev/vector/issues/23659
     #[allow(
@@ -1546,8 +1547,6 @@ mod tests {
 
     #[test]
     fn vector_syslog_source_round_trip() {
-        use crate::{SyslogDeserializerConfig, decoding::format::Deserializer};
-
         let input = concat!(
             "<165>1 2025-08-28T18:30:00.123456Z host.example gateway 42 ID47 ",
             r#"[request@32473 id="abc"][trace@32473 span="xyz"] forwarded"#
