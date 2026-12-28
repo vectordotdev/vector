@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     net::Ipv6Addr,
     sync::Arc,
     time::Duration,
@@ -14,7 +15,9 @@ use serde_with::serde_as;
 use tokio::{sync::watch, time};
 use vector_http::{ConnectionOptions, HttpClient, empty_body};
 use vector_lib::{
-    configurable::configurable_component, internal_event::emit, shutdown::ShutdownSignal,
+    configurable::configurable_component,
+    internal_event::{Count, InternalEventHandle as _, emit, register},
+    shutdown::ShutdownSignal,
 };
 
 use crate::{
@@ -27,6 +30,7 @@ use crate::{
     sources::{
         Source,
         util::{
+            decompression::CappedDecoder,
             http_client::{build_headers, default_timeout, try_build_url},
             max_decompressed_size_bytes,
         },
@@ -112,6 +116,10 @@ impl HttpDiscoveryConfig {
             .headers_mut()
             .entry(header::ACCEPT)
             .or_insert(HeaderValue::from_static("application/json"));
+        request
+            .headers_mut()
+            .entry(header::ACCEPT_ENCODING)
+            .or_insert(HeaderValue::from_static("identity"));
         request.headers_mut().insert(
             "x-prometheus-refresh-interval-seconds",
             self.refresh_interval.as_secs().into(),
@@ -145,10 +153,20 @@ pub(super) struct Discovery {
     timeout: Duration,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Target {
     pub uri: Uri,
     pub tags: Arc<[(String, String)]>,
+    group_hash: u64,
+}
+
+// Hash the common parts of each group once, even for thousands of addresses.
+// Equality still compares the complete URI and labels, including across inventories.
+impl Hash for Target {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.uri.authority().hash(state);
+        self.group_hash.hash(state);
+    }
 }
 
 pub(super) type Snapshot = watch::Receiver<HashSet<Target>>;
@@ -162,6 +180,8 @@ impl Discovery {
     ) -> (Source, Snapshot) {
         let (tx, rx) = watch::channel(HashSet::new());
         let source = Box::pin(async move {
+            // Keep the target gauge registered even through long refreshes or outages.
+            let refreshed = register(PrometheusHttpDiscoveryRefreshed { group });
             let mut ticks = time::interval(self.interval);
             ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             let refresh = async {
@@ -175,7 +195,7 @@ impl Discovery {
                         Ok(targets) => {
                             let count = targets.len();
                             tx.send_replace(targets);
-                            emit(PrometheusHttpDiscoveryRefreshed { group, count });
+                            refreshed.emit(Count(count));
                         }
                         Err(error) => emit(PrometheusHttpDiscoveryError { group, error }),
                     }
@@ -219,7 +239,8 @@ impl Discovery {
                 reason: "expected Content-Type application/json",
             });
         }
-        let body = Limited::new(response.into_body(), max_decompressed_size_bytes())
+        let (parts, body) = response.into_parts();
+        let body = Limited::new(body, max_decompressed_size_bytes())
             .collect()
             .await
             .map_err(|error| {
@@ -234,6 +255,24 @@ impl Discovery {
                 }
             })?
             .to_bytes();
+        let mut encodings = parts.headers.get_all(header::CONTENT_ENCODING).iter();
+        let body = match (encodings.next(), encodings.next()) {
+            (None, _) => body,
+            (Some(value), None) if value.as_bytes().eq_ignore_ascii_case(b"identity") => body,
+            (Some(value), None) if value.as_bytes().eq_ignore_ascii_case(b"gzip") => {
+                CappedDecoder::gzip(body.as_ref())
+                    .decompress()
+                    .map_err(|_| Failure::InvalidResponse {
+                        reason: "invalid or oversized gzip response",
+                    })?
+                    .into()
+            }
+            _ => {
+                return Err(Failure::InvalidResponse {
+                    reason: "unsupported Content-Encoding",
+                });
+            }
+        };
         parse_targets(&body, query).map_err(|reason| Failure::InvalidResponse { reason })
     }
 }
@@ -305,7 +344,13 @@ fn parse_targets(body: &[u8], query: &QueryParameters) -> Result<HashSet<Target>
             uri = try_build_url(&uri, query).map_err(|_| "invalid scrape query")?;
         }
         let path = uri.path_and_query().expect("path is set above");
+        // Resolve shorter names before their exported_ counterparts.
+        tags.sort_by_key(|(name, _)| name.len());
         let tags: Arc<[_]> = tags.into();
+        let mut hasher = DefaultHasher::new();
+        (&scheme, path, &tags).hash(&mut hasher);
+        let group_hash = hasher.finish();
+        snapshot.reserve(targets.len());
         for address in targets {
             let invalid = "invalid target address, expected host[:port]";
             let authority: Authority = address.parse().map_err(|_| invalid)?;
@@ -321,6 +366,7 @@ fn parse_targets(body: &[u8], query: &QueryParameters) -> Result<HashSet<Target>
             snapshot.insert(Target {
                 uri,
                 tags: Arc::clone(&tags),
+                group_hash,
             });
         }
     }
@@ -420,10 +466,8 @@ mod tests {
                 "east",
             ),
         ] {
-            assert!(targets.contains(&Target {
-                uri: url.parse().unwrap(),
-                tags: Arc::from([(key.to_owned(), value.to_owned())])
-            }));
+            assert!(targets.iter().any(|target| target.uri == url
+                && target.tags.as_ref() == [(key.to_owned(), value.to_owned())]));
         }
     }
 
@@ -530,10 +574,26 @@ mod tests {
         assert!(snapshot.borrow().is_empty());
         let valid = r#"[{"targets":["good","other"]}]"#;
         let expected = parse_targets(valid.as_bytes(), &QueryParameters::new()).unwrap();
-        request.send(reply(200, json, valid)).unwrap();
+        let mut gzip = flate2::read::GzEncoder::new(valid.as_bytes(), flate2::Compression::fast());
+        let mut compressed = Vec::new();
+        std::io::Read::read_to_end(&mut gzip, &mut compressed).unwrap();
+        request
+            .send(
+                Response::builder()
+                    .header(header::CONTENT_TYPE, json)
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .body(Full::from(compressed))
+                    .unwrap(),
+            )
+            .unwrap();
         request = next_request(30).await;
         assert_eq!(*snapshot.borrow(), expected);
         for response in [
+            Response::builder()
+                .header(header::CONTENT_TYPE, json)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Full::from("[]"))
+                .unwrap(),
             reply(204, json, ""),
             reply(500, json, "[]"),
             reply(200, "text/plain", "[]"),

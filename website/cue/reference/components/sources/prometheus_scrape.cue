@@ -150,12 +150,15 @@ components: sources: prometheus_scrape: {
 				takes precedence over a generated `instance_tag` or `endpoint_tag` of the same name.
 				With `honor_labels: true`, the exporter's value wins. Otherwise Vector moves a
 				conflicting exporter value to `exported_<name>` and applies the target label.
+				For HTTP discovery, Vector repeats the `exported_` prefix until the name is free
+				in both the metric and the target labels.
 
 				Vector scrapes each distinct combination of final URL and ordinary labels once per
 				tick across HTTP groups. Different jobs on the same URL get separate requests.
 				Static and Kubernetes targets are scheduled separately.
 
-				The response body is subject to Vector's `VECTOR_MAX_DECOMPRESSED_SIZE_BYTES` limit.
+				Vector requests uncompressed JSON by default and also accepts gzip. Both the received
+				and decompressed response must fit within `VECTOR_MAX_DECOMPRESSED_SIZE_BYTES`.
 				An empty array (`[]`) clears that endpoint's targets. Requests in progress can finish.
 				If a refresh fails or any target is invalid, Vector keeps that endpoint's previous
 				list and retries at the next refresh. Before the first success the list is empty.

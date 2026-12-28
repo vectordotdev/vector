@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 
 #[cfg(feature = "sources-prometheus_scrape")]
-use vector_lib::internal_event::{GaugeName, LossyF64};
+use vector_lib::internal_event::{Count, GaugeName, LossyF64};
 #[cfg(feature = "sources-prometheus_scrape")]
 use vector_lib::prometheus::parser::ParserError;
 use vector_lib::{
@@ -161,23 +161,23 @@ impl InternalEvent for PrometheusKubernetesServiceDiscoveryWatcherError<'_> {
 }
 
 #[cfg(feature = "sources-prometheus_scrape")]
-#[derive(Debug, NamedInternalEvent)]
-pub(crate) struct PrometheusHttpDiscoveryRefreshed {
-    pub group: usize,
-    pub count: usize,
-}
+registered_event! {
+    PrometheusHttpDiscoveryRefreshed {
+        group: usize,
+    } => {
+        group: usize = self.group,
+        refreshes: metrics::Counter = counter!(CounterName::PrometheusHttpDiscoveryRefreshesTotal, "group" => self.group.to_string()),
+        targets: metrics::Gauge = vector_lib::gauge!(GaugeName::PrometheusHttpDiscoveryTargets, "group" => self.group.to_string()),
+    }
 
-#[cfg(feature = "sources-prometheus_scrape")]
-impl InternalEvent for PrometheusHttpDiscoveryRefreshed {
-    fn emit(self) {
+    fn emit(&self, count: Count) {
         debug!(
             message = "Refreshed Prometheus HTTP discovery targets.",
             group = self.group,
-            count = self.count
+            count = count.0
         );
-        counter!(CounterName::PrometheusHttpDiscoveryRefreshesTotal, "group" => self.group.to_string()).increment(1);
-        vector_lib::gauge!(GaugeName::PrometheusHttpDiscoveryTargets, "group" => self.group.to_string())
-            .set(LossyF64(self.count));
+        self.refreshes.increment(1);
+        self.targets.set(LossyF64(count.0));
     }
 }
 

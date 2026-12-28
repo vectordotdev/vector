@@ -467,26 +467,6 @@ impl PrometheusScrapeConfig {
     }
 }
 
-// InstanceInfo stores the scraped instance info and the tag to insert into the log event with. It
-// is used to join these two pieces of info to avoid storing the instance if instance_tag is not
-// configured
-#[derive(Clone)]
-struct InstanceInfo {
-    tag: String,
-    instance: String,
-    honor_label: bool,
-}
-
-// EndpointInfo stores the scraped endpoint info and the tag to insert into the log event with. It
-// is used to join these two pieces of info to avoid storing the endpoint if endpoint_tag is not
-// configured
-#[derive(Clone)]
-struct EndpointInfo {
-    tag: String,
-    endpoint: String,
-    honor_label: bool,
-}
-
 /// Captures the configuration options required to build request-specific context.
 #[derive(Clone)]
 struct PrometheusScrapeBuilder {
@@ -498,21 +478,17 @@ struct PrometheusScrapeBuilder {
 impl PrometheusScrapeBuilder {
     /// Builds the context with the instance info and endpoint info for the current request.
     fn context(&self, instance: String, endpoint: String) -> PrometheusScrapeContext {
-        let instance_info = self.instance_tag.as_ref().map(|tag| InstanceInfo {
-            tag: tag.clone(),
-            instance,
-            honor_label: self.honor_labels,
-        });
-        let endpoint_info = self.endpoint_tag.as_ref().map(|tag| EndpointInfo {
-            tag: tag.clone(),
-            endpoint,
-            honor_label: self.honor_labels,
-        });
+        let mut tags = Vec::new();
+        if let Some(tag) = &self.instance_tag {
+            tags.push((tag.clone(), instance));
+        }
+        if let Some(tag) = &self.endpoint_tag {
+            tags.push((tag.clone(), endpoint));
+        }
         PrometheusScrapeContext {
-            instance_info,
-            endpoint_info,
+            tags,
             honor_labels: self.honor_labels,
-            discovery_tags: Arc::default(),
+            http_labels: None,
         }
     }
 }
@@ -575,10 +551,10 @@ fn http_requests(
             let mut context = builder.build(&target.uri);
             // Resolve explicit labels before enrichment. Merging a key twice would
             // overwrite the exporter's original value in exported_<key>.
-            let has_label = |name: &str| target.tags.iter().any(|(tag, _)| tag == name);
-            context.instance_info = context.instance_info.filter(|i| !has_label(&i.tag));
-            context.endpoint_info = context.endpoint_info.filter(|e| !has_label(&e.tag));
-            context.discovery_tags = target.tags;
+            context
+                .tags
+                .retain(|(name, _)| !target.tags.iter().any(|(tag, _)| tag == name));
+            context.http_labels = Some(target.tags);
             (target.uri, context)
         })
 }
@@ -609,42 +585,42 @@ impl PrometheusScrapeBuilder {
         target: &kubernetes_service_discovery::Target,
     ) -> PrometheusScrapeContext {
         let mut context = self.context(target.instance.clone(), target.uri.to_string());
-        context.discovery_tags = target.discovery_tags().into();
+        context.tags.extend(target.discovery_tags());
         context
     }
 }
 
 /// Request-specific context required for decoding into events.
 struct PrometheusScrapeContext {
-    instance_info: Option<InstanceInfo>,
-    endpoint_info: Option<EndpointInfo>,
+    /// Generated instance and endpoint tags, plus any Pod metadata.
+    tags: Vec<(String, String)>,
     honor_labels: bool,
-    /// Tags from service discovery. Empty for static targets.
-    discovery_tags: Arc<[(String, String)]>,
+    /// HTTP discovery labels are shared across all targets in a group.
+    http_labels: Option<Arc<[(String, String)]>>,
 }
 
 impl HttpClientContext for PrometheusScrapeContext {
     fn enrich_events(&mut self, events: &mut Vec<Event>) {
+        let tags = self
+            .tags
+            .iter()
+            .chain(self.http_labels.as_deref().unwrap_or_default());
         for event in events.iter_mut() {
             let metric = event.as_mut_metric();
-            if let Some(InstanceInfo {
-                tag,
-                instance,
-                honor_label,
-            }) = &self.instance_info
-            {
-                super::merge_honor_label_tag(metric, tag, instance, *honor_label);
-            }
-            if let Some(EndpointInfo {
-                tag,
-                endpoint,
-                honor_label,
-            }) = &self.endpoint_info
-            {
-                super::merge_honor_label_tag(metric, tag, endpoint, *honor_label);
-            }
-            for (tag, value) in self.discovery_tags.iter() {
-                super::merge_honor_label_tag(metric, tag, value, self.honor_labels);
+            for (tag, value) in tags.clone() {
+                if self.http_labels.is_none() || self.honor_labels {
+                    super::merge_honor_label_tag(metric, tag, value, self.honor_labels);
+                } else if let Some(old) = metric.replace_tag(tag.clone(), value.clone()) {
+                    // HTTP SD can supply arbitrary labels. Reserve both the exporter's
+                    // existing names and target labels we haven't applied yet.
+                    let mut exported = format!("exported_{tag}");
+                    while metric.tags().is_some_and(|t| t.contains_key(&exported))
+                        || tags.clone().any(|(key, _)| key == &exported)
+                    {
+                        exported.insert_str(0, "exported_");
+                    }
+                    metric.replace_tag(exported, old);
+                }
             }
         }
     }
@@ -1628,6 +1604,37 @@ mod http_discovery_tests {
     use super::*;
     use crate::{SourceSender, test_util::http::spawn_blackhole_http_server};
 
+    #[test]
+    fn http_labels_preserve_occupied_exported_names() {
+        let mut context = PrometheusScrapeContext {
+            tags: vec![("instance".into(), "host".into())],
+            honor_labels: false,
+            http_labels: Some(Arc::from([
+                ("job".into(), "inventory".into()),
+                ("exported_job".into(), "other".into()),
+                ("exported_instance".into(), "logical".into()),
+            ])),
+        };
+        let mut events = parser::parse_text(
+            r#"up{job="a",exported_job="b",instance="c",exported_exported_instance="d"} 1"#,
+        )
+        .unwrap();
+        context.enrich_events(&mut events);
+        let metric = events[0].as_metric();
+        for (name, value) in [
+            ("job", "inventory"),
+            ("exported_job", "other"),
+            ("exported_exported_job", "a"),
+            ("exported_exported_exported_job", "b"),
+            ("instance", "host"),
+            ("exported_instance", "logical"),
+            ("exported_exported_instance", "d"),
+            ("exported_exported_exported_instance", "c"),
+        ] {
+            assert_eq!(metric.tag_value(name).as_deref(), Some(value), "{name}");
+        }
+    }
+
     type Pending = (Parts, oneshot::Sender<String>);
 
     async fn endpoint(content_type: &'static str) -> (Uri, mpsc::UnboundedReceiver<Pending>) {
@@ -1783,6 +1790,7 @@ mod http_discovery_tests {
             let Some(body) = next else { break };
             for (parts, response) in pending {
                 assert_eq!(parts.headers[header::ACCEPT], "application/json");
+                assert_eq!(parts.headers[header::ACCEPT_ENCODING], "identity");
                 assert_eq!(parts.headers["x-prometheus-refresh-interval-seconds"], "30");
                 if parts.uri.path() == "/" {
                     assert_eq!(parts.headers[header::AUTHORIZATION], "Bearer inventory");
