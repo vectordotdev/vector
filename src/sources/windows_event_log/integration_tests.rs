@@ -1737,7 +1737,15 @@ async fn test_metadata_names_follow_each_event() {
         .join("tests/integration/windows-event-log/metadata.ps1");
     let result = Command::new("powershell.exe")
         .current_dir(dir.path())
-        .args(["-NoProfile", "-NonInteractive", "-File"])
+        // Let this process run the local fixture on Windows clients.
+        // Machine and user Group Policy still take precedence.
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "RemoteSigned",
+            "-File",
+        ])
         .arg(script)
         .arg("-Provider")
         .arg(&name)

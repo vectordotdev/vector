@@ -26,15 +26,17 @@ if ($LASTEXITCODE) { throw 'Resource compilation failed' }
 if ($LASTEXITCODE) { throw 'Resource linking failed' }
 
 $dll = (Resolve-Path fixture.dll).Path
-& wevtutil.exe im fixture.man "/rf:$dll" "/mf:$dll"
-if ($LASTEXITCODE) { throw 'Could not register test provider' }
 try {
+    # Import can register the provider before channel activation fails.
+    & wevtutil.exe im fixture.man "/rf:$dll" "/mf:$dll"
+    if ($LASTEXITCODE) { throw 'Could not register test provider' }
+
     # On Windows Server, empty writes can succeed without producing a record.
     foreach ($id in 101, 102, 103, 101) {
         New-WinEvent -ProviderName $Provider -Id $id -Payload 'Native test'
     }
 } catch {
     & wevtutil.exe um fixture.man
-    if ($LASTEXITCODE) { throw "Could not unregister $Provider after write failure: $_" }
+    if ($LASTEXITCODE) { throw "Could not unregister $Provider after setup failure: $_" }
     throw
 }
