@@ -9,11 +9,11 @@ components: sources: internal_metrics: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -27,7 +27,7 @@ components: sources: internal_metrics: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -42,12 +42,12 @@ components: sources: internal_metrics: {
 			pid: {
 				description: "The process ID of the Vector instance."
 				required:    false
-				examples: ["4232"]
+				examples:    ["4232"]
 			}
 			host: {
 				description: "The hostname of the system Vector is running on."
 				required:    false
-				examples: [_values.local_host]
+				examples:    [_values.local_host]
 			}
 		}
 
@@ -574,25 +574,25 @@ components: sources: internal_metrics: {
 			description:       "The total number of events emitted by this component."
 			type:              "counter"
 			default_namespace: "vector"
-			tags: _component_tags & {output: _output}
+			tags:              _component_tags & {output: _output}
 		}
 		component_sent_event_bytes_total: {
 			description:       "The total number of event bytes emitted by this component."
 			type:              "counter"
 			default_namespace: "vector"
-			tags: _component_tags & {output: _output}
+			tags:              _component_tags & {output: _output}
 		}
 		datadog_logs_reserved_attribute_conflicts_total: {
 			description:       "The total number of conflicts encountered when relocating fields with semantic meaning to a Datadog reserved attribute."
 			type:              "counter"
 			default_namespace: "vector"
-			tags: _component_tags & {meaning: _meaning}
+			tags:              _component_tags & {meaning: _meaning}
 		}
 		internal_metrics_cardinality: {
 			description:       "The total number of metrics emitted from the internal metrics registry."
 			type:              "gauge"
 			default_namespace: "vector"
-			tags: {}
+			tags:              {}
 		}
 		kafka_queue_messages: {
 			description:       "Current number of messages in producer queues."
@@ -1209,12 +1209,12 @@ components: sources: internal_metrics: {
 		_component_id: {
 			description: "The Vector component ID."
 			required:    true
-			examples: ["my_source", "my_sink"]
+			examples:    ["my_source", "my_sink"]
 		}
 		_component_type: {
 			description: "The Vector component type."
 			required:    true
-			examples: ["file", "http", "honeycomb", "splunk_hec"]
+			examples:    ["file", "http", "honeycomb", "splunk_hec"]
 		}
 		_buffer_tags: _component_tags & {
 			buffer_id: _buffer_id
@@ -1242,7 +1242,7 @@ components: sources: internal_metrics: {
 		_endpoint: {
 			description: "The absolute path of originating file."
 			required:    true
-			examples: ["http://localhost:8080/server-status?auto"]
+			examples:    ["http://localhost:8080/server-status?auto"]
 		}
 		_error_type: {
 			description: "The type of the error"
@@ -1293,7 +1293,7 @@ components: sources: internal_metrics: {
 		_host: {
 			description: "The hostname of the originating system."
 			required:    true
-			examples: [_values.local_host]
+			examples:    [_values.local_host]
 		}
 		_meaning: {
 			description: "The semantic meaning."

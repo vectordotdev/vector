@@ -304,7 +304,6 @@ urls: {
 	keep:                                       "https://keephq.dev"
 	keep_platform:                              "https://platform.keephq.dev"
 	klog:                                       "\(github)/kubernetes/klog"
-	kubectl:                                    "\(kubernetes)/docs/reference/kubectl/overview/"
 	kubernetes:                                 "https://kubernetes.io"
 	kubernetes_accessing_api_from_pod:          "\(kubernetes)/docs/tasks/access-application-cluster/access-cluster/#accessing-the-api-from-a-pod"
 	kubernetes_api:                             "\(kubernetes)/docs/concepts/overview/kubernetes-api/"

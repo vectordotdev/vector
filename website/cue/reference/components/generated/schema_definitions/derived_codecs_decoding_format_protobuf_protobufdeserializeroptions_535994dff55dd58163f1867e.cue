@@ -16,7 +16,7 @@ _schemaDefinitions: "derived::codecs::decoding::format::protobuf::ProtobufDeseri
 		description: "The name of the message type to use for serializing."
 		required:    false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["package.Message"]
 		}
 	}

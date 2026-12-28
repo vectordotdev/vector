@@ -4,7 +4,12 @@
   "dependencies": {
     "@datadog/datadog-ci": "5.23.0",
     "@kjanat/actionlint": "1.17.0",
-    "markdownlint-cli2": "0.24.0",
+    "markdownlint-cli2": "0.24.1",
     "prettier": "3.8.1"
+  },
+  "overrides": {
+    "micromark-extension-math": {
+      "katex": "0.18.2"
+    }
   }
 }

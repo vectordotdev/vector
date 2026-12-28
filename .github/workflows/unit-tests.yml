@@ -50,6 +50,9 @@ on:
         required: false
         type: boolean
         default: false
+    secrets:
+      DATADOG_ORG_UUID:
+        required: false
 
 permissions:
   contents: read
@@ -72,6 +75,8 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - uses: ./.github/actions/dd-token
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         with:

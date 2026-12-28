@@ -14,7 +14,7 @@ releases: "0.22.3": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp_pubsub source"]
 			description: """
 				The `gcp_pubsub` source has improved throughput due to not only issuing requests to the server when it
@@ -23,7 +23,7 @@ releases: "0.22.3": {
 			pr_numbers: [13203]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider", "observability", "sinks"]
 			description: """
 				AWS sinks to longer include an `endpoint` tag on internal metrics. This was causing cardinality issues

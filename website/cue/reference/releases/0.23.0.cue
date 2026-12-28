@@ -46,7 +46,7 @@ releases: "0.23.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sinks", "codecs"]
 			description: """
 				Support was added for new encoding options to all sinks that support codecs, that mirror the decoding
@@ -57,16 +57,16 @@ releases: "0.23.0": {
 			pr_numbers: []
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source no longer leaks resources (Tokio tasks) during configuration reload.
 				"""
-			pr_numbers: [12766]
+			pr_numbers:   [12766]
 			contributors: ["nabokihms"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["config"]
 			description: """
 				Vector now has a mechanism for loading secrets into configuration by executing an external program. See
@@ -75,17 +75,17 @@ releases: "0.23.0": {
 			pr_numbers: [11985]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl stdlib"]
 			description: """
 				VRL's [`is_json`](/docs/reference/vrl/functions/#is_json) function now takes a `variant` argument making
 				it easier to assert the type of the JSON value; for example that the text is a JSON object.
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [12797]
+			pr_numbers:   [12797]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now annotates logs with node labels. This requires updating to the version
@@ -95,20 +95,20 @@ releases: "0.23.0": {
 				details.
 				"""
 			contributors: ["nabokihms"]
-			breaking: true
-			pr_numbers: [12730]
+			breaking:     true
+			pr_numbers:   [12730]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl stdlib"]
 			description: """
 				VRL's `parse_nginx_log` function now parses out the `upstream` value if it exists in the log line.
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [12819]
+			pr_numbers:   [12819]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["releasing"]
 			description: """
 				The Vector SystemD unit file installed by the Debian package no longer automatically starts Vector. This
@@ -116,11 +116,11 @@ releases: "0.23.0": {
 				matches the behavior of the RPM.
 				"""
 			contributors: ["akx"]
-			breaking: true
-			pr_numbers: [12650]
+			breaking:     true
+			pr_numbers:   [12650]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["geoip transform"]
 			description: """
 				The `geoip` transform now includes the following additional fields:
@@ -136,7 +136,7 @@ releases: "0.23.0": {
 			pr_numbers: [12803]
 		},
 		{
-			type: "enhancement"
+			type:   "perf"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now achieves a better compression ratio, when compression is enabled, due to
@@ -145,18 +145,18 @@ releases: "0.23.0": {
 			pr_numbers: [12810]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["azure_blob sink"]
 			description: """
 				The `azure_blob` sink now supports loading credentials from environment variables and via the managed
 				identity service. To use this, set the new [`storage_account`
 				parameter](/docs/reference/configuration/sinks/azure_blob/).
 				"""
-			pr_numbers: [12821, 12959]
+			pr_numbers:   [12821, 12959]
 			contributors: ["yvespp"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now sets the `Accept` header to `text/plain` when requesting metrics.
@@ -165,7 +165,7 @@ releases: "0.23.0": {
 			pr_numbers: [12870]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_agent source"]
 			description: """
 				The `datadog_agent` source is now able to accept traces from newer Datadog Agents (version >= 7.33).
@@ -173,7 +173,7 @@ releases: "0.23.0": {
 			pr_numbers: [12658]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl stdlib"]
 			description: """
 				VRL's `parse_nginx_log` function now correctly parses:
@@ -182,10 +182,10 @@ releases: "0.23.0": {
 				* log entries including the user field
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [12905, 13332]
+			pr_numbers:   [12905, 13332]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vector source"]
 			description: """
 				The `vector` source now reports the correct number of bytes received in `component_received_bytes_total`.
@@ -193,7 +193,7 @@ releases: "0.23.0": {
 			pr_numbers: [12910]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_ec2_metadata transform"]
 			description: """
 				The `aws_ec2_metadata` transform now has a lower default request timeout, 1 second rather than 60
@@ -203,7 +203,7 @@ releases: "0.23.0": {
 			pr_numbers: [12920]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["aws_cloudwatch_logs sink"]
 			description: """
 				The `aws_cloudwatch_logs` sink now allows configuration of request headers via the `headers` option.
@@ -212,10 +212,10 @@ releases: "0.23.0": {
 				logs to AWS CloudWatch Logs.
 				"""
 			contributors: ["hencrice"]
-			pr_numbers: [12866]
+			pr_numbers:   [12866]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				VRL's diagnostic error messages have had a number of improvements in this release which should help
@@ -228,7 +228,7 @@ releases: "0.23.0": {
 			pr_numbers: [12863, 12880, 12890]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "observability"]
 			description: """
 				VRL's `log` function now correctly independently rate limits multiple `log` calls in a single `remap`
@@ -237,7 +237,7 @@ releases: "0.23.0": {
 			pr_numbers: [12952]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["tag_cardinality_limit transform"]
 			description: """
 				The `tag_cardinality_limit` now correctly deserializes the `action` option. Previously it would return an
@@ -246,7 +246,7 @@ releases: "0.23.0": {
 			pr_numbers: [12979]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["splunk_hec_log sink"]
 			description: """
 				The `splunk_hec_logs` sink now has a new option to configure Vector to not set a timestamp on the event
@@ -256,7 +256,7 @@ releases: "0.23.0": {
 			pr_numbers: [12946]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				There were some situations where VRL didn't calculate the correct type definition of values which were
@@ -278,7 +278,7 @@ releases: "0.23.0": {
 			pr_numbers: [12981, 13201, 13208, 13164]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["file source", "kafka source", "journald source", "delivery"]
 			description: """
 				When end-to-end acknowledgements are enabled, the following sources now correctly handle negative acknowledgements by halting processing :
@@ -292,18 +292,18 @@ releases: "0.23.0": {
 			pr_numbers: [12901, 12913, 12936]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["vrl stdlib"]
 			description: """
 				The `parse_grok` function now always omits fields from the pattern that did not match the input, dropping the `remove_empty` parameter.
 
 				See the [upgrade guide](/highlights/2022-07-07-0-23-0-upgrade-guide#vrl-parse_grok) for details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [13008]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["delivery", "console sink", "nats sink", "websocket sink"]
 			description: """
 				The following sinks now allow configuration of end-to-end acknowledgements (via `acknowledgements`):
@@ -315,7 +315,7 @@ releases: "0.23.0": {
 			pr_numbers: [13022, 13147, 13289]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_traces sink"]
 			description: """
 				The `datadog_traces` sink now calculates statistics from incoming and forwards them to Datadog for use by the APM product.
@@ -323,7 +323,7 @@ releases: "0.23.0": {
 			pr_numbers: [12806]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffers"]
 			description: """
 				The disk buffers no longer panic on recoverable errors when reading from the buffer.
@@ -331,7 +331,7 @@ releases: "0.23.0": {
 			pr_numbers: [13180]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_agent source"]
 			description: """
 				The `datadog_agent` source now correctly parses the namespace of incoming metrics from the agent by
@@ -342,7 +342,7 @@ releases: "0.23.0": {
 			pr_numbers: [13176]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl stdlib"]
 			description: """
 				VRL's `parse_aws_cloudwatch_log_subscription_message` type definition was corrected so the `.events`
@@ -351,27 +351,27 @@ releases: "0.23.0": {
 			pr_numbers: [13189]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["socket source", "syslog source", "fluent source", "logstash source"]
 			description: """
 				TCP-based sources like the `socket` source can now be configured to annotate events with the TLS client
 				certificate of the connection the events came from via setting the `tls.peer_key` configuration option.
 				"""
 			contributors: ["JustinKnueppel"]
-			pr_numbers: [11905]
+			pr_numbers:   [11905]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl stdlib"]
 			description: """
 				VRL's `parse_int` function now correctly parses the string `0` as `0` without setting the base.
 				Previously it would return an error.
 				"""
 			contributors: ["shenxn"]
-			pr_numbers: [13216]
+			pr_numbers:   [13216]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["splunk_hec_logs sink"]
 			description: """
 				The `splunk_hec_logs` sink can now be configured to send to the [Splunk HEC raw
@@ -382,7 +382,7 @@ releases: "0.23.0": {
 			pr_numbers: [13041]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["syslog source", "vrl stdlib", "codecs"]
 			description: """
 				Vector's parsing of Syslog messages now preserves empty structured data elements rather than dropping
@@ -391,7 +391,7 @@ releases: "0.23.0": {
 			pr_numbers: [13256]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp_pubsub source"]
 			description: """
 				The `gcp_pubsub` source now sends heartbeats to the server to avoid inactivity timeouts. The default for
@@ -400,7 +400,7 @@ releases: "0.23.0": {
 			pr_numbers: [13224]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp_pubsub source"]
 			description: """
 				The `gcp_pubsub` source configuration options ending in `_seconds` were renamed to end in `_secs` to
@@ -410,7 +410,7 @@ releases: "0.23.0": {
 			pr_numbers: [13224]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_logs sink"]
 			description: """
 				The `datadog_logs` sink now correctly retries requests due to aborted connections.
@@ -418,25 +418,25 @@ releases: "0.23.0": {
 			pr_numbers: [13130]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["pulsar sink"]
 			description: """
 				The `pulsar` sink now allows authentication via OAuth2 via new `auth.oauth2` configuration option.
 				"""
 			contributors: ["fantapsody"]
-			pr_numbers: [10463]
+			pr_numbers:   [10463]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["pulsar sink"]
 			description: """
 				The `pulsar` sink now sends the event timestamp as the message timestamp, if the event has one.
 				"""
 			contributors: ["fantapsody"]
-			pr_numbers: [10463]
+			pr_numbers:   [10463]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["gcp_pubsub source"]
 			description: """
 				The performance of the `gcp_pubsub` source has been improved by automatically scaling up the number of
@@ -446,7 +446,7 @@ releases: "0.23.0": {
 			pr_numbers: [13240]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["gcp provider"]
 			description: """
 				All GCP components now correctly apply the `auth.api_key` option. This was previously only supported by
@@ -455,17 +455,17 @@ releases: "0.23.0": {
 			pr_numbers: [13324]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["reload", "shutdown"]
 			description: """
 				Vector no longer becomes unresponsive when receiving more than two SIGHUPs, instead it will warn when
 				the signal handler channel has overflowed.
 				"""
 			contributors: ["wjordan"]
-			pr_numbers: [13241]
+			pr_numbers:   [13241]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffers"]
 			description: """
 				Disk buffers now correctly apply the maximum size configured. Previously it could write an additional
@@ -474,18 +474,18 @@ releases: "0.23.0": {
 			pr_numbers: [13356]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["dnstap source"]
 			description: """
 				Bring supported dnstap proto definitions up-to-date with upstream adding support for DoT, DoH and
 				DNSCrypt SocketProtocol values.
 				"""
 			contributors: ["franklymrshankley"]
-			pr_numbers: [13227]
+			pr_numbers:   [13227]
 		},
 		{
-			type: "fix"
-			scopes: ["vrl stdlib", "syslog source"]
+			type:     "fix"
+			scopes:   ["vrl stdlib", "syslog source"]
 			breaking: true
 			description: """
 				The `syslog` source and VRL's `parse_syslog` structured data fields were made consistent in their
@@ -497,7 +497,7 @@ releases: "0.23.0": {
 		{
 			type:     "chore"
 			breaking: true
-			scopes: ["releasing"]
+			scopes:   ["releasing"]
 			breaking: true
 			description: """
 				Due to changes to the [tool we use for cross-compiling Vector](https://github.com/cross-rs/cross),

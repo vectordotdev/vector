@@ -8,7 +8,10 @@ use std::collections::HashSet;
 
 use serde_json::{Number, Value};
 use snafu::{OptionExt, Snafu};
-use vector_config::constants::{METADATA, SERDE_ALIASES, SERDE_STRING_ONLY, SERDE_VARIANT_ALIASES};
+use vector_config::constants::{
+    DOCS_META_ENUM_TAG_FIELD, DOCS_META_ENUM_TAGGING, METADATA, SERDE_ALIASES, SERDE_STRING_ONLY,
+    SERDE_UNTAGGED_DISCRIMINANT, SERDE_VARIANT_ALIASES,
+};
 
 use super::{ignored_fields, merge::ConfigNode};
 use crate::serde::{parse_integer, remove_digit_separators};
@@ -416,17 +419,22 @@ impl<'a> ValueCoercer<'a> {
             return Ok(());
         };
 
-        // If this oneOf is marked untagged, treat it like anyOf
-        let is_untagged = schema
-            .get("_metadata")
-            .and_then(|m| m.get("docs::enum_tagging"))
+        let metadata = schema.get(METADATA);
+        let is_untagged = metadata
+            .and_then(|m| m.get(DOCS_META_ENUM_TAGGING))
             .and_then(Value::as_str)
             == Some("untagged");
 
         if is_untagged {
-            self.coerce_any_of(value, variants)
+            let discriminant = metadata
+                .and_then(|m| m.get(SERDE_UNTAGGED_DISCRIMINANT))
+                .and_then(Value::as_str);
+            self.coerce_any_of(value, variants, discriminant)
         } else {
-            self.coerce_one_of(value, variants)
+            let tag = metadata
+                .and_then(|m| m.get(DOCS_META_ENUM_TAG_FIELD))
+                .and_then(Value::as_str);
+            self.coerce_one_of(value, variants, tag)
         }
     }
 
@@ -435,7 +443,11 @@ impl<'a> ValueCoercer<'a> {
         let Some(variants) = schema.get("anyOf").and_then(|v| v.as_array()) else {
             return Ok(());
         };
-        self.coerce_any_of(value, variants)
+        let discriminant = schema
+            .get(METADATA)
+            .and_then(|m| m.get(SERDE_UNTAGGED_DISCRIMINANT))
+            .and_then(Value::as_str);
+        self.coerce_any_of(value, variants, discriminant)
     }
 
     fn apply_enum(&self, value: &mut Value, schema: &Value) -> Result<(), Error> {
@@ -714,25 +726,24 @@ impl<'a> ValueCoercer<'a> {
     }
 
     /// Prefer shape-preserving variants, leaving final validation to serde.
-    fn coerce_one_of(&mut self, value: &mut Value, schemas: &[Value]) -> Result<(), Error> {
+    fn coerce_one_of(
+        &mut self,
+        value: &mut Value,
+        schemas: &[Value],
+        declared_tag: Option<&str>,
+    ) -> Result<(), Error> {
         let initial_len = self.path.len();
-        match self.coerce_any_of(value, schemas) {
+        match self.coerce_any_of(value, schemas, None) {
             Ok(()) => return Ok(()),
             Err(error @ Error::Merge { .. }) => return Err(error),
             Err(_) => {}
         }
 
-        // No variant succeeded. If the value carries a `type` discriminant that matches a known
-        // variant, re-run coercion strictly against that variant so callers get a path-aware
-        // coercion error (e.g. "expected integer at sources.my_source.count") rather than a
-        // silent pass-through. The configuration loader handles ignored-field diagnostics.
-        if let Some(type_val) = value
-            .as_object()
-            .and_then(|o| o.get("type"))
-            .and_then(|t| t.as_str())
-        {
+        // Replay the matching tagged variant to keep its field-level diagnostic.
+        let tag = declared_tag.unwrap_or("type");
+        if let Some(tag_value) = value.get(tag).and_then(Value::as_str) {
             for schema in schemas {
-                if self.schema_matches_type_discriminant(schema, type_val) {
+                if self.schema_matches_discriminant(schema, tag, tag_value) {
                     let mut candidate = value.clone();
                     let result = self.coerce_value(&mut candidate, schema);
                     self.path.truncate(initial_len);
@@ -750,9 +761,8 @@ impl<'a> ValueCoercer<'a> {
         .fail()
     }
 
-    /// Returns true if `schema` (after resolving any `$ref` and walking `allOf`) has a
-    /// `properties.type.const` equal to `expected`.
-    fn schema_matches_type_discriminant(&self, schema: &Value, expected: &str) -> bool {
+    /// Check a tag's constant or aliases through local references and flattened fields.
+    fn schema_matches_discriminant(&self, schema: &Value, field: &str, expected: &str) -> bool {
         let resolved = if let Some(ref_str) = schema.get("$ref").and_then(|r| r.as_str()) {
             match self.definition(ref_str) {
                 Some(def) => def,
@@ -764,7 +774,7 @@ impl<'a> ValueCoercer<'a> {
 
         if resolved
             .get("properties")
-            .and_then(|p| p.get("type"))
+            .and_then(|p| p.get(field))
             .is_some_and(|tag| {
                 tag.get("const").and_then(Value::as_str) == Some(expected)
                     || Self::matches_variant_alias(tag, expected)
@@ -777,7 +787,7 @@ impl<'a> ValueCoercer<'a> {
         if let Some(all_of) = resolved.get("allOf").and_then(|v| v.as_array())
             && all_of
                 .iter()
-                .any(|sub| self.schema_matches_type_discriminant(sub, expected))
+                .any(|sub| self.schema_matches_discriminant(sub, field, expected))
         {
             return true;
         }
@@ -798,7 +808,7 @@ impl<'a> ValueCoercer<'a> {
             schema
         };
 
-        if self.schema_matches_type_discriminant(resolved, expected) {
+        if self.schema_matches_discriminant(resolved, "type", expected) {
             return true;
         }
 
@@ -815,7 +825,12 @@ impl<'a> ValueCoercer<'a> {
     }
 
     /// Prefer a structurally compatible variant, failing if none can be coerced.
-    fn coerce_any_of(&mut self, value: &mut Value, schemas: &[Value]) -> Result<(), Error> {
+    fn coerce_any_of(
+        &mut self,
+        value: &mut Value,
+        schemas: &[Value],
+        discriminant: Option<&str>,
+    ) -> Result<(), Error> {
         let initial_len = self.path.len();
 
         // Untagged unions are deserialized according to the input's shape. Preserve that behavior by
@@ -848,11 +863,54 @@ impl<'a> ValueCoercer<'a> {
         }
 
         self.path.truncate(initial_len);
+        // The hint selects a diagnostic only after every candidate has failed.
+        // Replay the single matching layout without affecting the input or merge history.
+        if let Some(field) = discriminant
+            && let Some(field_value) = value.get(field)
+        {
+            let mut matching = schemas
+                .iter()
+                .filter(|schema| self.schema_matches_property_type(schema, field, field_value));
+            if let Some(schema) = matching.next()
+                && matching.next().is_none()
+            {
+                let mut candidate = value.clone();
+                let tree = self.tree.take();
+                let result = self.coerce_value(&mut candidate, schema);
+                self.tree = tree;
+                self.path.truncate(initial_len);
+                result?;
+            }
+        }
+
         CoerceSnafu {
             path: self.path.join("."),
             message: "No matching anyOf variant".to_owned(),
         }
         .fail()
+    }
+
+    fn schema_matches_property_type(&self, schema: &Value, field: &str, value: &Value) -> bool {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+            && let Some(schema) = self.definition(reference)
+        {
+            return self.schema_matches_property_type(schema, field, value);
+        }
+
+        schema
+            .get("properties")
+            .and_then(|properties| properties.get(field))
+            .is_some_and(|property| self.schema_matches_value_type(property, value))
+            || ["allOf", "anyOf", "oneOf"].iter().any(|keyword| {
+                schema
+                    .get(keyword)
+                    .and_then(Value::as_array)
+                    .is_some_and(|schemas| {
+                        schemas
+                            .iter()
+                            .any(|schema| self.schema_matches_property_type(schema, field, value))
+                    })
+            })
     }
 
     fn schema_matches_value_type(&self, schema: &Value, value: &Value) -> bool {

@@ -6,8 +6,7 @@ weight: 1
 
 [Advanced Package Tool][apt], or **APT**, is a free package manager that handles the installation and removal of software on [Debian], [Ubuntu], and other [Linux] distributions.
 
-Our APT repositories are provided by [Datadog]. This page covers installing and managing Vector
-through the [APT package repository][apt].
+The Vector APT repository is available at [apt.vector.dev](https://apt.vector.dev).
 
 ## Supported architectures
 
@@ -15,17 +14,19 @@ through the [APT package repository][apt].
 * ARM64
 * ARMv7
 
-**Signing key change notice:** On November 30, 2026, Vector's package repositories
-will switch to a new signing key. Existing installations must [add the new
-key](/deprecations/#package-repository-signing-key) before this date to continue
-receiving package updates.
+If your existing repository configuration trusts only the previous Datadog
+signing keys, [add the new key](/deprecations/#package-repository-signing-key)
+before updating Vector.
 
 ## Installation
 
 First, add the Vector repo:
 
 ```shell
-bash -c "$(curl -L https://setup.vector.dev)"
+curl -fsSL --proto '=https' --proto-redir '=https' \
+  https://install.datadoghq.com/vector/setup.sh \
+  -o vector-setup.sh &&
+bash vector-setup.sh
 ```
 
 Then you can install the `vector` package:
@@ -58,7 +59,6 @@ sudo apt remove vector
 {{< jump "/docs/administration/management" "apt-dpkg-rpm-yum-pacman" >}}
 
 [apt]: https://en.wikipedia.org/wiki/APT_(software)
-[datadog]: https://www.datadoghq.com/
 [debian]: https://debian.org
 [linux]: https://linux.org
 [ubuntu]: https://ubuntu.com

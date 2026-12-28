@@ -51,7 +51,7 @@ generated: components: transforms: throttle: configuration: {
 		required: false
 		type: string: {
 			examples: ["{{ message }}", "{{ hostname }}"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	threshold: {

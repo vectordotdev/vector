@@ -41,8 +41,7 @@ pub(crate) fn to_json_value(event: Event) -> vector_common::Result<serde_json::V
     <proto::EventWrapper as prost::Message>::decode(encoded.as_slice())
         .map_err(|error| format!("Error encoding native JSON event: {error}"))?;
 
-    // The generated event types and prost-reflect currently use different prost
-    // versions, so bridge between them through their shared wire representation.
+    // Bridge the generated event types to prost-reflect through their shared wire representation.
     let mut dynamic = DynamicMessage::decode(EVENT_WRAPPER_DESCRIPTOR.clone(), encoded.as_slice())
         .map_err(|error| format!("Error encoding native JSON event: {error}"))?;
     omit_deprecated_fields(&mut dynamic);
@@ -93,7 +92,7 @@ pub(crate) fn from_dynamic_message(message: &DynamicMessage) -> vector_common::R
     let bytes = prost_reflect::prost::Message::encode_to_vec(event);
     let event = <proto::EventWrapper as prost::Message>::decode(bytes.as_slice())
         .map_err(|error| format!("Error decoding native JSON event: {error}"))?;
-    validate_event_wrapper(&event)
+    validate_json_constraints(&event)
         .map_err(|error| format!("Error decoding native JSON event: {error}"))?;
     event
         .try_into()
@@ -105,8 +104,12 @@ pub(crate) fn descriptor() -> MessageDescriptor {
 }
 
 #[allow(deprecated)]
-fn validate_event_wrapper(wrapper: &proto::EventWrapper) -> Result<(), &'static str> {
-    let event = wrapper.event.as_ref().ok_or("wrapper is missing event")?;
+fn validate_json_constraints(wrapper: &proto::EventWrapper) -> Result<(), &'static str> {
+    // Core conversion rejects missing event/metric/sketch variants, invalid metric timestamps,
+    // and mismatched sketch bins. Check only the additional native JSON constraints here.
+    let Some(event) = wrapper.event.as_ref() else {
+        return Ok(());
+    };
 
     match event {
         proto::event_wrapper::Event::Log(log) => {
@@ -121,36 +124,30 @@ fn validate_event_wrapper(wrapper: &proto::EventWrapper) -> Result<(), &'static 
         }
         proto::event_wrapper::Event::Metric(metric) => {
             proto::metric::Kind::try_from(metric.kind).map_err(|_| "metric has invalid kind")?;
-            if let Some(timestamp) = &metric.timestamp {
-                validate_timestamp(timestamp.seconds, timestamp.nanos)?;
-            }
-            let value = metric.value.as_ref().ok_or("metric is missing value")?;
-            match value {
-                proto::metric::Value::Distribution1(distribution) => {
+            match metric.value.as_ref() {
+                Some(proto::metric::Value::Distribution1(distribution)) => {
                     validate_statistic_kind(distribution.statistic)?;
                     if distribution.values.len() != distribution.sample_rates.len() {
                         return Err("distribution values and sample rates have different lengths");
                     }
                 }
-                proto::metric::Value::Distribution2(distribution) => {
+                Some(proto::metric::Value::Distribution2(distribution)) => {
                     validate_statistic_kind(distribution.statistic)?;
                 }
-                proto::metric::Value::AggregatedHistogram1(histogram)
+                Some(proto::metric::Value::AggregatedHistogram1(histogram))
                     if histogram.buckets.len() != histogram.counts.len() =>
                 {
                     return Err("histogram buckets and counts have different lengths");
                 }
-                proto::metric::Value::AggregatedSummary1(summary)
+                Some(proto::metric::Value::AggregatedSummary1(summary))
                     if summary.quantiles.len() != summary.values.len() =>
                 {
                     return Err("summary quantiles and values have different lengths");
                 }
-                proto::metric::Value::Sketch(sketch) => {
-                    let sketch = sketch.sketch.as_ref().ok_or("sketch is missing value")?;
-                    let proto::sketch::Sketch::AgentDdSketch(sketch) = sketch;
-                    if sketch.k.len() != sketch.n.len() {
-                        return Err("sketch bin keys and counts have different lengths");
-                    }
+                Some(proto::metric::Value::Sketch(proto::Sketch {
+                    sketch: Some(proto::sketch::Sketch::AgentDdSketch(sketch)),
+                    ..
+                })) => {
                     if sketch.k.iter().any(|key| i16::try_from(*key).is_err()) {
                         return Err("sketch contains an out-of-range bin key");
                     }
@@ -209,6 +206,9 @@ fn validate_values<'a>(
 }
 
 fn validate_value(value: &proto::Value) -> Result<(), &'static str> {
+    // Core conversion tolerates missing kinds and unknown null enums, and can ignore legacy
+    // metadata when metadata_full is present. Validate the complete tree to retain JSON's
+    // stricter rejection of malformed values, including NaN and timestamps in ignored metadata.
     match value.kind.as_ref().ok_or("value is missing kind")? {
         proto::value::Kind::Timestamp(timestamp) => {
             validate_timestamp(timestamp.seconds, timestamp.nanos)
