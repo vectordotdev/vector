@@ -9,11 +9,11 @@ components: sources: windows_event_log: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon"]
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      true
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         true
 	}
 
 	features: {
@@ -112,7 +112,7 @@ components: sources: windows_event_log: {
 	how_it_works: {
 		read_existing_events: {
 			title: "Reading existing events"
-			body:  """
+			body: """
 				With the default `read_existing_events = false`, the source has been observed to
 				subscribe to all channels without error but never deliver an event and never
 				write a checkpoint file, while new events were demonstrably being written to

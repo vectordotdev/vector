@@ -6,7 +6,8 @@ use tracing::Instrument;
 
 use super::{
     create_buffer_v2_with_data_file_count_limit, create_buffer_v2_with_max_data_file_size,
-    create_buffer_v2_with_max_record_size_and_usage, read_next, read_next_some,
+    create_buffer_v2_with_max_record_size_and_usage, create_default_buffer_v2, read_next,
+    read_next_some,
 };
 use vector_common::finalization::{AddBatchNotifier, BatchNotifier, BatchStatus};
 
@@ -14,8 +15,9 @@ use crate::{
     assert_buffer_is_empty, assert_buffer_records, assert_buffer_size, assert_enough_bytes_written,
     assert_reader_writer_v2_file_positions,
     test::{SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
+    topology::channel::SenderAdapter,
     variants::disk_v2::{
-        TryWriteOutcome,
+        TryWriteOutcome, WriterError,
         common::align16,
         tests::{get_corrected_max_record_size, get_minimum_data_file_size_for_record_payload},
     },
@@ -131,7 +133,7 @@ async fn writer_waits_when_buffer_is_full() {
             let second_record = SizedRecord::new(second_write_size);
 
             let max_data_file_size = get_minimum_data_file_size_for_record_payload(&second_record);
-            let (mut writer, mut reader, ledger) =
+            let (mut writer, mut reader, ledger, _) =
                 create_buffer_v2_with_data_file_count_limit(data_dir, max_data_file_size, 2).await;
 
             assert_buffer_is_empty!(ledger);
@@ -446,7 +448,7 @@ async fn writer_try_write_returns_when_buffer_is_full() {
             let second_record = SizedRecord::new(write_size);
 
             let max_data_file_size = get_minimum_data_file_size_for_record_payload(&second_record);
-            let (mut writer, _, ledger) =
+            let (mut writer, _, ledger, _) =
                 create_buffer_v2_with_data_file_count_limit(data_dir, max_data_file_size, 2).await;
 
             assert_buffer_is_empty!(ledger);
@@ -471,6 +473,93 @@ async fn writer_try_write_returns_when_buffer_is_full() {
 }
 
 #[tokio::test]
+async fn blocked_write_is_dropped_when_reader_is_dropped() {
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            // The first record fills the buffer, so the second write waits for the reader.
+            let write_size = 96;
+            let first_record = SizedRecord::new(write_size);
+            let mut second_record = SizedRecord::new(write_size);
+            let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+            second_record.add_batch_notifier(batch);
+
+            let max_data_file_size = get_minimum_data_file_size_for_record_payload(&second_record);
+            let (writer, reader, _ledger, usage) =
+                create_buffer_v2_with_data_file_count_limit(data_dir, max_data_file_size, 2).await;
+            let mut sender = SenderAdapter::from(writer);
+            sender
+                .send(first_record)
+                .await
+                .expect("write should not fail");
+            sender.flush().await.expect("flush should not fail");
+
+            let mut blocked = spawn(sender.send(second_record));
+            assert_pending!(blocked.poll());
+
+            // Nothing can free space once the reader is gone, so the write gives up. It is
+            // reported as dropped rather than as an error, which would abort its upstream.
+            drop(reader);
+            let outcome = timeout(Duration::from_secs(1), blocked)
+                .await
+                .expect("blocked write should end once the reader is dropped")
+                .expect("a write to a closed reader should not error");
+            assert!(matches!(outcome, TryWriteOutcome::Dropped));
+
+            // The record is lost, and acknowledging sources are told so they can send it again.
+            tokio::task::yield_now().await;
+            assert_eq!(receiver.try_recv(), Ok(BatchStatus::Errored));
+            let snapshot = usage.snapshot();
+            assert_eq!(snapshot.received_event_count, 2);
+            assert_eq!(snapshot.dropped_event_count, 1);
+            assert_eq!(snapshot.dropped_event_count_intentional, 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn write_returns_error_if_reader_closes_after_wakeup() {
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (mut writer, reader, ledger) =
+                create_default_buffer_v2::<_, SizedRecord>(data_dir).await;
+            let mut record = SizedRecord::new(96);
+            let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+            record.add_batch_notifier(batch);
+
+            // Force the writer into the full-buffer wait without writing data. This lets the test
+            // free capacity and signal progress while keeping the writer paused until the reader is
+            // closed.
+            let max_capacity = ledger.config().max_buffer_size;
+            ledger.increment_total_buffer_size(max_capacity);
+            let mut blocked_write = spawn(writer.write_record(record));
+            assert_pending!(blocked_write.poll());
+
+            ledger.decrement_total_buffer_size(max_capacity);
+            ledger.notify_reader_waiters();
+            drop(reader);
+
+            let result = blocked_write.await;
+            assert!(
+                matches!(
+                    result,
+                    Err(WriterError::ReaderClosed { event_count: 1, .. })
+                ),
+                "unexpected write result: {result:?}"
+            );
+            assert_eq!(ledger.get_total_buffer_size(), 0);
+            tokio::task::yield_now().await;
+            assert_eq!(receiver.try_recv(), Ok(BatchStatus::Errored));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn writer_can_validate_last_write_when_buffer_is_full() {
     let _a = install_tracing_helpers();
     with_temp_dir(|dir| {
@@ -485,7 +574,7 @@ async fn writer_can_validate_last_write_when_buffer_is_full() {
             let second_record = SizedRecord::new(write_size);
 
             let max_data_file_size = get_minimum_data_file_size_for_record_payload(&second_record);
-            let (mut writer, _, ledger) = create_buffer_v2_with_data_file_count_limit(
+            let (mut writer, _, ledger, _) = create_buffer_v2_with_data_file_count_limit(
                 data_dir.clone(),
                 max_data_file_size,
                 2,
@@ -515,7 +604,7 @@ async fn writer_can_validate_last_write_when_buffer_is_full() {
             drop(writer);
             drop(ledger);
 
-            let (_, _, ledger) = create_buffer_v2_with_data_file_count_limit::<_, SizedRecord>(
+            let (_, _, ledger, _) = create_buffer_v2_with_data_file_count_limit::<_, SizedRecord>(
                 data_dir,
                 max_data_file_size,
                 2,

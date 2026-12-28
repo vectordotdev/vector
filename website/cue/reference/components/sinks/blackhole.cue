@@ -4,11 +4,11 @@ components: sinks: blackhole: {
 	title: "Blackhole"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -25,7 +25,7 @@ components: sinks: blackhole: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.blackhole.configuration

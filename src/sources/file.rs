@@ -29,10 +29,7 @@ use vrl::value::{Kind, Value};
 use super::util::{EncodingConfig, MultilineConfig};
 use crate::{
     SourceSender,
-    config::{
-        DataType, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-        log_schema,
-    },
+    config::{DataType, SourceConfig, SourceContext, SourceOutput, log_schema},
     encoding_transcode::{Decoder, Encoder},
     event::{BatchNotifier, BatchStatus, LogEvent},
     internal_events::{
@@ -135,6 +132,9 @@ pub struct FileConfig {
     /// [global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
     #[serde(default)]
     #[configurable(metadata(docs::examples = "/var/local/lib/vector/"))]
+    #[configurable(
+        deprecated = "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
+    )]
     #[configurable(metadata(docs::human_name = "Data Directory"))]
     pub data_dir: Option<PathBuf>,
 
@@ -219,9 +219,6 @@ pub struct FileConfig {
 
     #[serde(default)]
     pub encoding: Option<EncodingConfig>,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -377,7 +374,6 @@ impl Default for FileConfig {
             remove_after_secs: None,
             line_delimiter: default_line_delimiter(),
             encoding: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             internal_metrics: FileInternalMetricsConfig::default(),
             rotate_wait: default_rotate_wait(),
@@ -391,14 +387,8 @@ impl_generate_config_from_default!(FileConfig);
 #[typetag::serde(name = "file")]
 impl SourceConfig for FileConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
-        // add the source name as a subdir, so that multiple sources can
-        // operate within the same given data_dir (e.g. the global one)
-        // without the file servers' checkpointers interfering with each
-        // other
-        let data_dir = cx
-            .globals
-            // source are only global, name can be used for subdir
-            .resolve_and_make_data_subdir(self.data_dir.as_ref(), cx.key.id())?;
+        let data_dir =
+            super::util::resolve_checkpoint_data_dir(&cx.globals, self.data_dir.as_ref(), &cx.key)?;
 
         if let Some(ref config) = self.multiline {
             let _: line_agg::Config = config.try_into()?;
@@ -409,7 +399,7 @@ impl SourceConfig for FileConfig {
                 .with_context(|_| InvalidMessageStartIndicatorSnafu { indicator })?;
         }
 
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         let log_namespace = cx.log_namespace(self.log_namespace);
 

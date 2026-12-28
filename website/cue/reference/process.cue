@@ -6,14 +6,14 @@ process: {
 		description: string
 	}
 
-	#ExitCodes: [Name=string]: #ExitCode
+	#ExitCodes: [string]~(Name,_): #ExitCode
 
 	#Signal: {
 		description: string
 		name:        string
 	}
 
-	#Signals: [Name=string]: #Signal & {name: Name}
+	#Signals: [string]~(Name,_): #Signal & {name: Name}
 
 	exit_codes: {
 		description: string
