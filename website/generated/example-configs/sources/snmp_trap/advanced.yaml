@@ -1,0 +1,6 @@
+sources:
+  my_source_id:
+    type: snmp_trap
+    address: 0.0.0.0:162
+    communities:
+      - public

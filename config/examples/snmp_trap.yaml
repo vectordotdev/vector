@@ -1,0 +1,14 @@
+# Send a test trap with Net-SNMP:
+# snmptrap -v 2c -c public udp:127.0.0.1:1162 12345 1.3.6.1.6.3.1.1.5.3 1.3.6.1.2.1.2.2.1.1.7 i 7
+sources:
+  traps:
+    type: snmp_trap
+    address: "127.0.0.1:1162"
+    communities: ["public"]
+
+sinks:
+  console:
+    type: console
+    inputs: ["traps"]
+    encoding:
+      codec: json
