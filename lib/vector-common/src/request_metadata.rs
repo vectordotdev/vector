@@ -58,6 +58,15 @@ impl GroupedCountByteSize {
         }
     }
 
+    /// Returns the total number of events recorded across all tag groups.
+    #[must_use]
+    pub fn event_count(&self) -> usize {
+        match self {
+            Self::Tagged { sizes } => sizes.values().map(|size| size.0).sum(),
+            Self::Untagged { size } => size.0,
+        }
+    }
+
     /// Returns a `HashMap` of tags => event counts for when we are tracking by tags.
     /// Returns `None` if we are not tracking by tags.
     #[must_use]

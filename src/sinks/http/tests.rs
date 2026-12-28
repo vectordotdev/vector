@@ -1491,4 +1491,111 @@ mod otlp_native_traces {
         assert_eq!(span_ids, [GOOD_SPAN_ID.as_slice()]);
         assert_eq!(metric_total("component_sent_events_total"), 1.0);
     }
+
+    #[tokio::test]
+    async fn all_rejected_batch_with_length_delimited_framing_is_not_posted() {
+        init_test();
+        vector_lib::metrics::init_test();
+        Controller::get().unwrap().reset();
+
+        let (_guard, in_addr) = next_addr();
+        let config = indoc::formatdoc! {r#"
+            uri: "http://{in_addr}/v1/traces"
+            compression: none
+            encoding:
+              codec: otlp
+            framing:
+              method: length_delimited
+              length_delimited: {{}}
+        "#};
+        let config: HttpSinkConfig = serde_yaml::from_str(&config).unwrap();
+        let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+        let (rx, trigger, server) = build_test_server(in_addr);
+        let server = tokio::spawn(server);
+
+        let mut events = vec![rejected_trace(), rejected_trace()];
+        let mut receiver = BatchNotifier::apply_to(&mut events);
+        sink.run_events(events).await.unwrap();
+        drop(trigger);
+        server.await.unwrap().unwrap();
+
+        let requests: Vec<_> = rx.collect().await;
+        assert!(requests.is_empty(), "unexpected requests: {requests:?}");
+        assert_eq!(receiver.try_recv().unwrap(), BatchStatus::Delivered);
+        assert_eq!(metric_total("component_sent_events_total"), 0.0);
+        assert_eq!(metric_total("component_discarded_events_total"), 2.0);
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_http_400_counts_each_discard_once() {
+        init_test();
+        vector_lib::metrics::init_test();
+        Controller::get().unwrap().reset();
+
+        let (_guard, in_addr) = next_addr();
+        let config = indoc::formatdoc! {r#"
+            uri: "http://{in_addr}/v1/traces"
+            compression: none
+            encoding:
+              codec: otlp
+        "#};
+        let config: HttpSinkConfig = serde_yaml::from_str(&config).unwrap();
+        let (sink, _) = config.build(SinkContext::default()).await.unwrap();
+        let request_count = Arc::new(atomic::AtomicUsize::new(0));
+        let in_request_count = Arc::clone(&request_count);
+        let (_rx, trigger, server) = build_test_server_generic(in_addr, move || {
+            in_request_count.fetch_add(1, atomic::Ordering::Relaxed);
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::default())
+                .unwrap_or_else(|_| unreachable!())
+        });
+        let server = tokio::spawn(server);
+
+        let mut good = vec![good_trace()];
+        let mut good_ack = BatchNotifier::apply_to(&mut good);
+        let mut rejected = vec![rejected_trace()];
+        let mut rejected_ack = BatchNotifier::apply_to(&mut rejected);
+        let mut events = good;
+        events.extend(rejected);
+
+        sink.run_events(events).await.unwrap();
+        drop(trigger);
+        server.await.unwrap().unwrap();
+
+        assert_eq!(request_count.load(atomic::Ordering::Relaxed), 1);
+        assert_eq!(metric_total("component_sent_events_total"), 0.0);
+        assert_eq!(
+            metric_total("component_discarded_events_total"),
+            2.0,
+            "the codec counts the invalid span once and the 400 driver counts only the encoded span"
+        );
+        assert_eq!(good_ack.try_recv().unwrap(), BatchStatus::Rejected);
+        // Known Stage 2 limitation (RFC 25329): finalizers are extracted before encoding, so the
+        // rejected span's finalizer rides along on the batch request and also becomes Rejected on
+        // a 400. Stage 3/4 intake conversion resolves this when rejected traces are consumed
+        // before batching.
+        assert_eq!(rejected_ack.try_recv().unwrap(), BatchStatus::Rejected);
+    }
+
+    #[test]
+    fn grouped_native_otlp_logs_encoder_omits_rejected_trace_from_sent_count() {
+        let encoder = otlp_http_encoder().with_native_otlp_log_grouping(true);
+        let mut out = Vec::new();
+        let (written, byte_size) = encoder
+            .encode_input(vec![good_trace(), rejected_trace()], &mut out)
+            .expect("mixed batch encodes the good span");
+        assert!(written > 0);
+        assert_eq!(byte_size.event_count(), 1);
+
+        let request = ExportTraceServiceRequest::decode(out.as_slice()).unwrap();
+        let span_ids: Vec<_> = request
+            .resource_spans
+            .iter()
+            .flat_map(|resource_spans| &resource_spans.scope_spans)
+            .flat_map(|scope_spans| &scope_spans.spans)
+            .map(|span| span.span_id.as_slice())
+            .collect();
+        assert_eq!(span_ids, [GOOD_SPAN_ID.as_slice()]);
+    }
 }
