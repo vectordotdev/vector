@@ -102,6 +102,25 @@ jobs:
       component-validation: true
     secrets: inherit
 
+  test-typed-trace:
+    name: Test typed-trace
+    runs-on: ubuntu-24.04-8core
+    if: ${{ needs.changes.outputs.source == 'true' || needs.changes.outputs.test-yml == 'true' }}
+    needs: changes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          rust: true
+          cargo-nextest: true
+          protoc: true
+          cargo-cache: true
+      - name: Run typed-trace unit tests
+        run: |
+          cargo nextest run --locked -p opentelemetry-proto --features typed-trace
+          cargo nextest run --locked -p codecs --features opentelemetry,typed-trace -E 'test(otlp)'
+          cargo nextest run --locked -p vector --no-default-features --features "sinks-http,codecs-opentelemetry,typed-trace" -E 'test(otlp_native_traces)'
+
   test-tls-providers:
     name: Test Rustls providers (${{ matrix.name }})
     runs-on: ubuntu-24.04
@@ -277,6 +296,7 @@ jobs:
       - check-clippy
       - check-package-repositories
       - test
+      - test-typed-trace
       - test-tls-providers
       - check-scripts
       - check-events
