@@ -1724,7 +1724,7 @@ async fn fully_matched_duplicates_do_not_wait_twice_across_capacity_flushes() {
 async fn replay_cannot_hide_the_failure_of_an_unmatched_producer() {
     use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
 
-    for overflow in [false, true] {
+    for scenario in ["expired", "overflow", "new link"] {
         let mut config = ServiceGraphConfig::default();
         config.store.max_items = 3;
         config.store.ttl_ms = 100;
@@ -1740,7 +1740,15 @@ async fn replay_cannot_hide_the_failure_of_an_unmatched_producer() {
         }
         graph.record(&event(2, SpanKind::Producer, "other"), now);
 
-        let replay_at = if overflow {
+        let replay_at = if scenario == "new link" {
+            // The replay adds a producer that was live at admission but
+            // was never referenced by the original consumer.
+            graph.record(&producer, now);
+            let new_link = consumer.spans_mut()[0].links.pop().unwrap();
+            graph.record(&consumer, now + Duration::from_millis(1));
+            consumer.spans_mut()[0].links.push(new_link);
+            now + Duration::from_millis(2)
+        } else if scenario == "overflow" {
             // No slot for link 1. Free one in the same batch, so the
             // producer has the same timestamp without matching the consumer.
             graph.record(&event(4, SpanKind::Client, "client"), now);

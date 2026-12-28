@@ -99,6 +99,10 @@ components: transforms: service_graph: {
 				arrives during delivery shares the original result. When a replay
 				includes both endpoints, it follows the delivery of the replayed pairs.
 				A producer replayed alone follows its original fan-out until expiry.
+				For consumers still waiting on other links, Vector separately tracks
+				up to `store.max_items` recent matches. If a replay adds a link or
+				the match has left this history, Vector also waits for the replayed
+				producer's other deliveries, which can include unrelated failures.
 				Each span needs a resource with a nonempty `service.name`.
 
 				For each edge, Vector emits `traces_service_graph_request_total`,
