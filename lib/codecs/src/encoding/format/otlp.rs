@@ -688,6 +688,22 @@ mod tests {
                 buffer.is_empty(),
                 "framer must not emit a zero-length prefix for empty OTLP output"
             );
+
+            // Non-trace events that serialize to zero bytes (e.g. an empty `resourceLogs`
+            // envelope) must still be framed normally.
+            let mut empty_log = vector_core::event::LogEvent::default();
+            empty_log.insert(
+                event_path!(RESOURCE_LOGS_JSON_FIELD),
+                vrl::value::Value::Array(Vec::new()),
+            );
+            encoder
+                .encode(Event::Log(empty_log), &mut buffer)
+                .expect("empty resourceLogs envelope succeeds");
+            assert_eq!(
+                buffer.as_ref(),
+                &[0, 0, 0, 0],
+                "empty OTLP log envelope must keep its length-delimited frame"
+            );
         }
 
         #[test]

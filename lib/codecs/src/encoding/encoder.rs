@@ -405,11 +405,14 @@ impl tokio_util::codec::Encoder<Event> for Encoder<Framer> {
         let len = buffer.len();
         let mut payload = buffer.split_off(len);
 
+        #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
+        let is_trace = matches!(&event, Event::Trace(_));
+
         self.serialize_at_start(event, &mut payload)?;
 
         // Skip framing when an opted-in OTLP trace serialized to zero bytes.
         #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
-        if matches!(self.serializer, Serializer::Otlp(_)) && payload.is_empty() {
+        if is_trace && matches!(self.serializer, Serializer::Otlp(_)) && payload.is_empty() {
             buffer.unsplit(payload);
             return Ok(());
         }
