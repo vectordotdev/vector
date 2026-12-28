@@ -10,6 +10,7 @@ use crate::{
     },
     schema::Definition,
     source_sender::chunk_size_events,
+    utilization::UtilizationTracker,
 };
 
 mod outputs;
@@ -103,6 +104,19 @@ pub trait TaskTransform<T: EventContainer + 'static>: Send + 'static {
         self: Box<Self>,
         task: Pin<Box<dyn Stream<Item = T> + Send>>,
     ) -> Pin<Box<dyn Stream<Item = T> + Send>>;
+
+    /// Like [`Self::transform`], with a tracker to report work run outside the returned
+    /// stream's polls, e.g. on spawned tasks, as busy time in the `utilization` gauge.
+    ///
+    /// The topology calls this method. Transforms that hand work off while waiting for input
+    /// override it, and can implement `transform` by passing `UtilizationTracker::default()`.
+    fn transform_with_utilization(
+        self: Box<Self>,
+        task: Pin<Box<dyn Stream<Item = T> + Send>>,
+        _utilization: UtilizationTracker,
+    ) -> Pin<Box<dyn Stream<Item = T> + Send>> {
+        self.transform(task)
+    }
 
     /// Wrap the transform task to process and emit individual
     /// events. This is used to simplify testing task transforms.
@@ -254,12 +268,20 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
         self: Box<Self>,
         stream: Pin<Box<dyn Stream<Item = EventArray> + Send>>,
     ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
+        self.transform_with_utilization(stream, UtilizationTracker::default())
+    }
+
+    fn transform_with_utilization(
+        self: Box<Self>,
+        stream: Pin<Box<dyn Stream<Item = EventArray> + Send>>,
+        utilization: UtilizationTracker,
+    ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
         // This is an awful lot of boxes
         let stream = stream.flat_map(into_event_stream).boxed();
         // Regroup the events that are already ready into arrays, split on event type changes.
         // `ready_chunks` never waits for more events, so this adds no latency.
         Box::new(self.0)
-            .transform(stream)
+            .transform_with_utilization(stream, utilization)
             .ready_chunks(chunk_size_events())
             .flat_map(|events| futures::stream::iter(events_into_arrays(events, None)))
             .boxed()

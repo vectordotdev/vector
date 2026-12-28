@@ -4,7 +4,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -207,10 +207,24 @@ enum UtilizationTimerMessage {
 pub struct UtilizationComponentSender {
     component_key: ComponentKey,
     timer_tx: Sender<UtilizationTimerMessage>,
-    /// Last wait state successfully sent by [`Self::start_wait`] or [`Self::stop_wait`], shared
-    /// by all clones so that input and output sides of a component agree on it. They run in the
-    /// same task, so they never update it concurrently.
-    waiting: Arc<AtomicBool>,
+    /// Shared by all clones so that input and output sides of a component and its
+    /// [`BusyGuard`]s agree on it.
+    state: Arc<WaitState>,
+}
+
+/// The component is reported waiting when its own task waits and no [`BusyGuard`] is alive.
+///
+/// Guards may be dropped on other threads than the component's task. Two threads updating the
+/// state at once may send their messages out of order; the input's next interval tick resends
+/// the current state.
+#[derive(Default)]
+struct WaitState {
+    /// Last wait state successfully sent.
+    sent_waiting: AtomicBool,
+    /// Whether the component's own task waits, on input or on downstream.
+    task_waiting: AtomicBool,
+    /// Number of live [`BusyGuard`]s.
+    busy: AtomicUsize,
 }
 
 impl UtilizationComponentSender {
@@ -246,36 +260,60 @@ impl UtilizationComponentSender {
             .is_ok()
     }
 
-    /// Like [`Self::try_send_start_wait`], but only sends when not already waiting. A dropped
-    /// message is retried on the next call.
+    /// Records that the component's task has started waiting. The component is reported waiting
+    /// only once no [`BusyGuard`] is alive. Sends only on change; a dropped message is retried on
+    /// the next call.
     pub fn start_wait(&self) {
-        if !self.waiting.load(Ordering::Relaxed) {
-            self.resend_start_wait();
-        }
+        self.set_task_waiting(true, false);
     }
 
-    /// Sends `StartWait` even if already waiting, to correct the emitter's state. A dropped
-    /// message leaves the state unchanged.
+    /// Like [`Self::start_wait`], but sends the resulting state even if unchanged, to correct
+    /// the emitter's state. A dropped message leaves the state unchanged.
     fn resend_start_wait(&self) {
-        if self.try_send_start_wait() {
-            self.waiting.store(true, Ordering::Relaxed);
-        }
+        self.set_task_waiting(true, true);
     }
 
-    /// Sends `StopWait` even if not waiting, to correct the emitter's state. A dropped message
-    /// leaves the state unchanged.
+    /// Like [`Self::stop_wait`], but sends `StopWait` even if not waiting, to correct the
+    /// emitter's state. A dropped message leaves the state unchanged.
     fn resend_stop_wait(&self) {
-        if self.try_send_stop_wait() {
-            self.waiting.store(false, Ordering::Relaxed);
+        self.set_task_waiting(false, true);
+    }
+
+    /// Records that the component's task has stopped waiting. Sends only on change; a dropped
+    /// message is retried on the next call.
+    pub fn stop_wait(&self) {
+        self.set_task_waiting(false, false);
+    }
+
+    fn set_task_waiting(&self, waiting: bool, resend: bool) {
+        // SeqCst on `task_waiting` and `busy`: when the task starts waiting while the last guard
+        // drops, at least one side sees the other's update and sends `StartWait`.
+        if self.state.task_waiting.load(Ordering::Relaxed) != waiting {
+            self.state.task_waiting.store(waiting, Ordering::SeqCst);
+        }
+        self.sync(resend);
+    }
+
+    /// Sends the current wait state if it differs from the last one sent, or if `resend`.
+    fn sync(&self, resend: bool) {
+        let waiting = self.state.task_waiting.load(Ordering::SeqCst)
+            && self.state.busy.load(Ordering::SeqCst) == 0;
+        if resend || waiting != self.state.sent_waiting.load(Ordering::Relaxed) {
+            let sent = if waiting {
+                self.try_send_start_wait()
+            } else {
+                self.try_send_stop_wait()
+            };
+            if sent {
+                self.state.sent_waiting.store(waiting, Ordering::Relaxed);
+            }
         }
     }
 
-    /// Like [`Self::try_send_stop_wait`], but only sends when waiting. A dropped message is
-    /// retried on the next call.
-    pub fn stop_wait(&self) {
-        if self.waiting.load(Ordering::Relaxed) {
-            self.resend_stop_wait();
-        }
+    /// Returns a tracker for work this component runs outside its own task.
+    #[must_use]
+    pub fn tracker(&self) -> UtilizationTracker {
+        UtilizationTracker(Some(Arc::new(self.clone())))
     }
 
     /// Awaits `future`, recording the time it spends pending as wait time.
@@ -294,6 +332,41 @@ impl UtilizationComponentSender {
             }
         })
         .await
+    }
+}
+
+/// Reports work a component runs outside its own task, e.g. on spawned tasks, as busy time.
+///
+/// Without it, the `utilization` gauge only sees the component's task, which reads as waiting
+/// while it awaits input even if work it handed off is still running.
+///
+/// The default tracker is not attached to any component and records nothing.
+#[derive(Clone, Default)]
+pub struct UtilizationTracker(Option<Arc<UtilizationComponentSender>>);
+
+impl UtilizationTracker {
+    /// Marks the component busy until the returned guard is dropped, whatever its task does.
+    pub fn busy(&self) -> BusyGuard {
+        if let Some(sender) = &self.0
+            && sender.state.busy.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            sender.sync(false);
+        }
+        BusyGuard(self.0.clone())
+    }
+}
+
+/// Keeps a component busy while alive. See [`UtilizationTracker::busy`].
+#[must_use = "the component is busy only while the guard is alive"]
+pub struct BusyGuard(Option<Arc<UtilizationComponentSender>>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = &self.0
+            && sender.state.busy.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            sender.sync(false);
+        }
     }
 }
 
@@ -327,7 +400,7 @@ impl UtilizationRegistry {
         UtilizationComponentSender {
             timer_tx: self.timer_tx.clone(),
             component_key: key,
-            waiting: Arc::new(AtomicBool::new(false)),
+            state: Arc::default(),
         }
     }
 
@@ -775,6 +848,52 @@ mod tests {
         input_tx.send(LogEvent::default().into()).await.unwrap();
         assert_ready!(input.poll_next());
         assert!(!is_waiting(&mut emitter, &key));
+    }
+
+    /// Work tracked by [`BusyGuard`]s counts as busy while the input waits, until the last
+    /// guard drops. An interval tick while busy resends `StopWait`.
+    ///
+    /// Timeline:
+    ///   T=100..102  input waits, two guards alive  (2s work)
+    ///   T=102..103  input waits, one guard alive   (1s work)
+    ///   T=103..105  input waits, no guard          (2s wait)
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn test_busy_guard_defers_input_wait() {
+        use futures::channel::mpsc as futures_mpsc;
+        use tokio_test::{assert_pending, task::spawn};
+
+        MockClock::set_time(Duration::from_secs(100));
+
+        let (mut emitter, registry) = UtilizationEmitter::new();
+        let key = ComponentKey::from("test_transform");
+        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
+        let retiring = sender.clone();
+        let tracker = sender.tracker();
+
+        let (_input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
+        let mut input = spawn(Utilization::new(sender, key.clone(), input_rx));
+
+        let first = tracker.busy();
+        let second = tracker.busy();
+        assert_pending!(input.poll_next());
+        assert!(!is_waiting(&mut emitter, &key));
+
+        retiring.try_send_start_wait();
+        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
+        assert_pending!(input.poll_next());
+        assert!(!is_waiting(&mut emitter, &key));
+
+        MockClock::advance(Duration::from_secs(2));
+        drop(first);
+        assert!(!is_waiting(&mut emitter, &key));
+
+        MockClock::advance(Duration::from_secs(1));
+        drop(second);
+        assert!(is_waiting(&mut emitter, &key));
+
+        MockClock::advance(Duration::from_secs(2));
+        check_timer_utilization(&mut emitter, &key, 0.6, "0.6 (3s busy, 2s wait)");
     }
 
     fn is_waiting(emitter: &mut UtilizationEmitter, key: &ComponentKey) -> bool {
