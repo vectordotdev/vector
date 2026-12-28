@@ -101,11 +101,10 @@ impl OctetCountingDecoder {
 
         let space_pos = src.iter().position(|&b| b == b' ');
 
-        // If we are discarding, discard to the next newline.
-        let newline_pos = src.iter().position(|&b| b == b'\n');
-
-        match (state, newline_pos, space_pos) {
-            (State::Discarding(chars), _, _) if src.len() >= chars => {
+        // A valid length prefix takes precedence over newlines, even when the
+        // frame is incomplete. Only scan for a newline during error recovery.
+        match (state, space_pos) {
+            (State::Discarding(chars), _) if src.len() >= chars => {
                 // We have a certain number of chars to discard.
                 //
                 // There are enough chars in this frame to discard
@@ -116,7 +115,7 @@ impl OctetCountingDecoder {
                 )))
             }
 
-            (State::Discarding(chars), _, _) => {
+            (State::Discarding(chars), _) => {
                 // We have a certain number of chars to discard.
                 //
                 // There aren't enough in this frame so we need to discard the
@@ -126,26 +125,7 @@ impl OctetCountingDecoder {
                 Ok(None)
             }
 
-            (State::DiscardingToEol, Some(offset), _) => {
-                // When discarding we keep discarding to the next newline.
-                src.advance(offset + 1);
-                self.octet_decoding = None;
-                Err(LinesCodecError::Io(io::Error::other(
-                    "Frame length limit exceeded",
-                )))
-            }
-
-            (State::DiscardingToEol, None, _) => {
-                // There is no newline in this frame.
-                //
-                // Since we don't have a set number of chars we want to discard,
-                // we need to discard to the next newline. Advance as far as we
-                // can to discard the entire frame.
-                src.advance(src.len());
-                Ok(None)
-            }
-
-            (State::NotDiscarding, _, Some(space_pos)) if space_pos < self.other.max_length() => {
+            (State::NotDiscarding, Some(space_pos)) if space_pos < self.other.max_length() => {
                 // Everything looks good.
                 //
                 // We aren't discarding, we have a space that is not beyond our
@@ -197,30 +177,22 @@ impl OctetCountingDecoder {
                 }
             }
 
-            (State::NotDiscarding, Some(newline_pos), _) => {
-                // Beyond maximum length, advance to the newline.
-                src.advance(newline_pos + 1);
-                Err(LinesCodecError::Io(io::Error::other(
-                    "Frame length limit exceeded",
-                )))
-            }
+            (State::NotDiscarding | State::DiscardingToEol, _) => {
+                if let Some(offset) = src.iter().position(|&b| b == b'\n') {
+                    src.advance(offset + 1);
+                    if state == State::DiscardingToEol {
+                        self.octet_decoding = None;
+                    }
+                    return Err(LinesCodecError::Io(io::Error::other(
+                        "Frame length limit exceeded",
+                    )));
+                }
 
-            (State::NotDiscarding, None, _) if src.len() < self.other.max_length() => {
-                // We aren't discarding, but there is no useful character to
-                // tell us what to do next.
-                //
-                // We are still not beyond the max length, so just return `None`
-                // to indicate we need to wait for more data.
-                Ok(None)
-            }
-
-            (State::NotDiscarding, None, _) => {
-                // There is no newline in this frame and we have more data than
-                // we want to handle.
-                //
-                // Advance as far as we can to discard the entire frame.
-                self.octet_decoding = Some(State::DiscardingToEol);
-                src.advance(src.len());
+                // A partial prefix may still fit. Otherwise discard until a newline.
+                if state == State::DiscardingToEol || src.len() >= self.other.max_length() {
+                    self.octet_decoding = Some(State::DiscardingToEol);
+                    src.advance(src.len());
+                }
                 Ok(None)
             }
         }
@@ -396,6 +368,19 @@ mod tests {
             Ok(Some("abcdefghijklm3 nopqrstuvwxyz".into())),
             result.map_err(|_| false)
         );
+    }
+
+    #[test]
+    fn octet_decode_preserves_embedded_newlines_and_following_frames() {
+        let mut decoder = OctetCountingDecoder::new_with_max_length(16);
+        let mut buffer = BytesMut::from(&b"5 ab\n"[..]);
+        assert!(decoder.decode(&mut buffer).unwrap().is_none());
+
+        buffer.extend_from_slice(b"cd3 xyz<57>line\n");
+        for expected in [&b"ab\ncd"[..], b"xyz", b"<57>line"] {
+            assert_eq!(decoder.decode(&mut buffer).unwrap().unwrap(), expected);
+        }
+        assert!(buffer.is_empty());
     }
 
     #[test]
