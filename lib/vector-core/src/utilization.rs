@@ -3,8 +3,8 @@ use std::{
     future::poll_fn,
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -207,27 +207,19 @@ enum UtilizationTimerMessage {
 pub struct UtilizationComponentSender {
     component_key: ComponentKey,
     timer_tx: Sender<UtilizationTimerMessage>,
-    /// Shared by all clones so that input and output sides of a component and its
-    /// [`BusyGuard`]s agree on it.
-    state: Arc<WaitState>,
-}
-
-/// The component is reported waiting when its own task waits and no [`BusyGuard`] is alive.
-///
-/// Guards may be dropped on other threads than the component's task.
-#[derive(Default)]
-struct WaitState {
-    /// Serializes sends, so that a thread cannot send a state that another one has since changed.
-    send_lock: Mutex<()>,
-    /// Last wait state successfully sent. Only written under `send_lock`.
-    sent_waiting: AtomicBool,
-    /// Whether the component's own task waits, on input or on downstream.
-    task_waiting: AtomicBool,
-    /// Number of live [`BusyGuard`]s.
-    busy: AtomicUsize,
+    /// Last wait state successfully sent by [`Self::start_wait`] or [`Self::stop_wait`], shared
+    /// by all clones so that input and output sides of a component agree on it. They run in the
+    /// same task, so they never update it concurrently.
+    waiting: Arc<AtomicBool>,
 }
 
 impl UtilizationComponentSender {
+    /// Returns the key of the component this sender reports for.
+    #[must_use]
+    pub const fn component_key(&self) -> &ComponentKey {
+        &self.component_key
+    }
+
     /// Records that this component has started waiting.
     ///
     /// If the channel is full or closed, the message is dropped and logged at debug level.
@@ -260,80 +252,36 @@ impl UtilizationComponentSender {
             .is_ok()
     }
 
-    /// Records that the component's task has started waiting. The component is reported waiting
-    /// only once no [`BusyGuard`] is alive. Sends only on change; a dropped message is retried on
-    /// the next call.
-    pub fn start_wait(&self) {
-        self.set_task_waiting(true, false);
-    }
-
-    /// Like [`Self::start_wait`], but sends the resulting state even if unchanged, to correct
-    /// the emitter's state. A dropped message leaves the state unchanged.
-    fn resend_start_wait(&self) {
-        self.set_task_waiting(true, true);
-    }
-
-    /// Like [`Self::stop_wait`], but sends `StopWait` even if not waiting, to correct the
-    /// emitter's state. A dropped message leaves the state unchanged.
-    fn resend_stop_wait(&self) {
-        self.set_task_waiting(false, true);
-    }
-
-    /// Records that the component's task has stopped waiting. Sends only on change; a dropped
+    /// Like [`Self::try_send_start_wait`], but only sends when not already waiting. A dropped
     /// message is retried on the next call.
+    pub fn start_wait(&self) {
+        if !self.waiting.load(Ordering::Relaxed) {
+            self.resend_start_wait();
+        }
+    }
+
+    /// Sends `StartWait` even if already waiting, to correct the emitter's state. A dropped
+    /// message leaves the state unchanged.
+    fn resend_start_wait(&self) {
+        if self.try_send_start_wait() {
+            self.waiting.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Sends `StopWait` even if not waiting, to correct the emitter's state. A dropped message
+    /// leaves the state unchanged.
+    fn resend_stop_wait(&self) {
+        if self.try_send_stop_wait() {
+            self.waiting.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Like [`Self::try_send_stop_wait`], but only sends when waiting. A dropped message is
+    /// retried on the next call.
     pub fn stop_wait(&self) {
-        self.set_task_waiting(false, false);
-    }
-
-    fn set_task_waiting(&self, waiting: bool, resend: bool) {
-        if self.state.task_waiting.load(Ordering::Relaxed) != waiting {
-            self.state.task_waiting.store(waiting, Ordering::SeqCst);
+        if self.waiting.load(Ordering::Relaxed) {
+            self.resend_stop_wait();
         }
-        self.sync(resend);
-    }
-
-    fn should_wait(&self) -> bool {
-        self.state.task_waiting.load(Ordering::SeqCst)
-            && self.state.busy.load(Ordering::SeqCst) == 0
-    }
-
-    /// Sends the current wait state if it differs from the last one sent, or if `resend`.
-    ///
-    /// Callers update `task_waiting` or `busy` before calling this. All accesses are `SeqCst`, so
-    /// for an update racing with another thread's send, either the sender rereads the update
-    /// after its send, or the updater sees the new `sent_waiting` and takes the lock to correct
-    /// it.
-    fn sync(&self, mut resend: bool) {
-        if !resend && self.should_wait() == self.state.sent_waiting.load(Ordering::SeqCst) {
-            return;
-        }
-        let _lock = self
-            .state
-            .send_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        loop {
-            let waiting = self.should_wait();
-            if !resend && waiting == self.state.sent_waiting.load(Ordering::SeqCst) {
-                return;
-            }
-            let sent = if waiting {
-                self.try_send_start_wait()
-            } else {
-                self.try_send_stop_wait()
-            };
-            if !sent {
-                return;
-            }
-            self.state.sent_waiting.store(waiting, Ordering::SeqCst);
-            resend = false;
-        }
-    }
-
-    /// Returns a tracker for work this component runs outside its own task.
-    #[must_use]
-    pub fn tracker(&self) -> UtilizationTracker {
-        UtilizationTracker(Some(Arc::new(self.clone())))
     }
 
     /// Awaits `future`, recording the time it spends pending as wait time.
@@ -352,41 +300,6 @@ impl UtilizationComponentSender {
             }
         })
         .await
-    }
-}
-
-/// Reports work a component runs outside its own task, e.g. on spawned tasks, as busy time.
-///
-/// Without it, the `utilization` gauge only sees the component's task, which reads as waiting
-/// while it awaits input even if work it handed off is still running.
-///
-/// The default tracker is not attached to any component and records nothing.
-#[derive(Clone, Default)]
-pub struct UtilizationTracker(Option<Arc<UtilizationComponentSender>>);
-
-impl UtilizationTracker {
-    /// Marks the component busy until the returned guard is dropped, whatever its task does.
-    pub fn busy(&self) -> BusyGuard {
-        if let Some(sender) = &self.0
-            && sender.state.busy.fetch_add(1, Ordering::SeqCst) == 0
-        {
-            sender.sync(false);
-        }
-        BusyGuard(self.0.clone())
-    }
-}
-
-/// Keeps a component busy while alive. See [`UtilizationTracker::busy`].
-#[must_use = "the component is busy only while the guard is alive"]
-pub struct BusyGuard(Option<Arc<UtilizationComponentSender>>);
-
-impl Drop for BusyGuard {
-    fn drop(&mut self) {
-        if let Some(sender) = &self.0
-            && sender.state.busy.fetch_sub(1, Ordering::SeqCst) == 1
-        {
-            sender.sync(false);
-        }
     }
 }
 
@@ -420,7 +333,7 @@ impl UtilizationRegistry {
         UtilizationComponentSender {
             timer_tx: self.timer_tx.clone(),
             component_key: key,
-            state: Arc::default(),
+            waiting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -509,7 +422,41 @@ mod tests {
     use vector_common::{gauge, internal_event::GaugeName};
 
     use super::*;
-    use crate::event::{EventArray, LogEvent};
+    use crate::{
+        event::{EventArray, LogEvent},
+        transform::TaskTransform,
+    };
+
+    type ArrayStream = Pin<Box<dyn Stream<Item = EventArray> + Send>>;
+
+    /// Passes events through, taking 2s for each.
+    struct SlowPassthrough;
+
+    impl TaskTransform<EventArray> for SlowPassthrough {
+        fn transform(self: Box<Self>, task: ArrayStream) -> ArrayStream {
+            Box::pin(task.map(|events| {
+                MockClock::advance(Duration::from_secs(2));
+                events
+            }))
+        }
+    }
+
+    /// Reports its own utilization, here none at all.
+    struct SelfReporting;
+
+    impl TaskTransform<EventArray> for SelfReporting {
+        fn transform(self: Box<Self>, task: ArrayStream) -> ArrayStream {
+            task
+        }
+
+        fn transform_with_utilization(
+            self: Box<Self>,
+            task: ArrayStream,
+            _utilization: UtilizationComponentSender,
+        ) -> ArrayStream {
+            task
+        }
+    }
 
     /// Helper function to reset mock clock and create a timer at T=100
     fn setup_timer() -> Timer {
@@ -637,8 +584,9 @@ mod tests {
         assert_approx_eq(avg, 1.0, "near 1.0 (never waiting)");
     }
 
-    /// End-to-end test exercising the `Utilization` (input) wrapper and the
-    /// fanout send wait with a mock task transform, wired up the same way
+    /// End-to-end test exercising the default input measurement of
+    /// `TaskTransform::transform_with_utilization` and the fanout send wait
+    /// with a mock task transform, wired up the same way
     /// `build_task_transform` does in the builder.
     ///
     /// Pipeline: channel → Utilization(input) → transform → Fanout → 1-event buffer
@@ -680,13 +628,8 @@ mod tests {
         let (mut fanout, _control) = Fanout::new(key.clone());
         fanout.add(ComponentKey::from("downstream"), buffer_tx);
 
-        let input_wrapped = Utilization::new(sender, key.clone(), input_rx);
-        // Mock transform: passes events through, taking 2s for each.
-        let transform_output = input_wrapped
-            .map(|events| {
-                MockClock::advance(Duration::from_secs(2));
-                events
-            })
+        let transform_output = Box::new(SlowPassthrough)
+            .transform_with_utilization(Box::pin(input_rx), sender)
             .map(|events| (events, std::time::Instant::now()));
         let mut task = spawn(fanout.send_stream(transform_output, output_sender));
 
@@ -870,83 +813,22 @@ mod tests {
         assert!(!is_waiting(&mut emitter, &key));
     }
 
-    /// Work tracked by [`BusyGuard`]s counts as busy while the input waits, until the last
-    /// guard drops. An interval tick while busy resends `StopWait`.
-    ///
-    /// Timeline:
-    ///   T=100..102  input waits, two guards alive  (2s work)
-    ///   T=102..103  input waits, one guard alive   (1s work)
-    ///   T=103..105  input waits, no guard          (2s wait)
-    #[tokio::test(start_paused = true)]
-    #[serial]
-    async fn test_busy_guard_defers_input_wait() {
+    /// A task transform that reports its own utilization gets its input unmeasured.
+    #[tokio::test]
+    async fn test_self_reporting_task_transform_input_is_not_measured() {
         use futures::channel::mpsc as futures_mpsc;
         use tokio_test::{assert_pending, task::spawn};
 
-        MockClock::set_time(Duration::from_secs(100));
-
         let (mut emitter, registry) = UtilizationEmitter::new();
         let key = ComponentKey::from("test_transform");
-        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
-        let retiring = sender.clone();
-        let tracker = sender.tracker();
+        let sender = registry.add_component(key, gauge!(GaugeName::Utilization));
 
         let (_input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
-        let mut input = spawn(Utilization::new(sender, key.clone(), input_rx));
+        let mut output =
+            spawn(Box::new(SelfReporting).transform_with_utilization(Box::pin(input_rx), sender));
 
-        let first = tracker.busy();
-        let second = tracker.busy();
-        assert_pending!(input.poll_next());
-        assert!(!is_waiting(&mut emitter, &key));
-
-        retiring.try_send_start_wait();
-        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
-        assert_pending!(input.poll_next());
-        assert!(!is_waiting(&mut emitter, &key));
-
-        MockClock::advance(Duration::from_secs(2));
-        drop(first);
-        assert!(!is_waiting(&mut emitter, &key));
-
-        MockClock::advance(Duration::from_secs(1));
-        drop(second);
-        assert!(is_waiting(&mut emitter, &key));
-
-        MockClock::advance(Duration::from_secs(2));
-        check_timer_utilization(&mut emitter, &key, 0.6, "0.6 (3s busy, 2s wait)");
-    }
-
-    /// Guards taken and dropped concurrently on several threads leave the emitter in the
-    /// component's final state, in both directions.
-    #[test]
-    fn test_concurrent_guards_end_in_final_state() {
-        let (mut emitter, registry) = UtilizationEmitter::new();
-        let key = ComponentKey::from("test_transform");
-        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
-        let tracker = sender.tracker();
-        sender.start_wait();
-
-        for hold_last in [true, false] {
-            let held = std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..4)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            for _ in 0..100 {
-                                drop(tracker.busy());
-                            }
-                            hold_last.then(|| tracker.busy())
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|worker| worker.join().unwrap())
-                    .collect::<Vec<_>>()
-            });
-            assert_eq!(is_waiting(&mut emitter, &key), !hold_last);
-            drop(held);
-            assert!(is_waiting(&mut emitter, &key));
-        }
+        assert_pending!(output.poll_next());
+        assert!(emitter.timer_rx.try_recv().is_err());
     }
 
     fn is_waiting(emitter: &mut UtilizationEmitter, key: &ComponentKey) -> bool {

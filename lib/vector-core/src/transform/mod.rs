@@ -10,7 +10,7 @@ use crate::{
     },
     schema::Definition,
     source_sender::chunk_size_events,
-    utilization::UtilizationTracker,
+    utilization::{Utilization, UtilizationComponentSender},
 };
 
 mod outputs;
@@ -105,17 +105,23 @@ pub trait TaskTransform<T: EventContainer + 'static>: Send + 'static {
         task: Pin<Box<dyn Stream<Item = T> + Send>>,
     ) -> Pin<Box<dyn Stream<Item = T> + Send>>;
 
-    /// Like [`Self::transform`], with a tracker to report work run outside the returned
-    /// stream's polls, e.g. on spawned tasks, as busy time in the `utilization` gauge.
+    /// Like [`Self::transform`], with the transform's input not yet measured by `utilization`.
     ///
-    /// The topology calls this method. Transforms that hand work off while waiting for input
-    /// override it, and can implement `transform` by passing `UtilizationTracker::default()`.
+    /// The topology calls this method. By default, the time `task` is pending counts as wait
+    /// time, and the state is resent on an interval to correct late messages from an instance
+    /// retiring during a reload.
+    ///
+    /// Override it if the transform keeps working while its input is pending, e.g. on spawned
+    /// tasks. It then reports its own waits through `utilization` from the returned stream's
+    /// polls, e.g. by awaiting input with [`UtilizationComponentSender::wait_on`] only when no
+    /// work is in flight.
     fn transform_with_utilization(
         self: Box<Self>,
         task: Pin<Box<dyn Stream<Item = T> + Send>>,
-        _utilization: UtilizationTracker,
+        utilization: UtilizationComponentSender,
     ) -> Pin<Box<dyn Stream<Item = T> + Send>> {
-        self.transform(task)
+        let key = utilization.component_key().clone();
+        self.transform(Box::pin(Utilization::new(utilization, key, task)))
     }
 
     /// Wrap the transform task to process and emit individual
@@ -268,20 +274,12 @@ impl<T: TaskTransform<Event> + Send + 'static> TaskTransform<EventArray> for Wra
         self: Box<Self>,
         stream: Pin<Box<dyn Stream<Item = EventArray> + Send>>,
     ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
-        self.transform_with_utilization(stream, UtilizationTracker::default())
-    }
-
-    fn transform_with_utilization(
-        self: Box<Self>,
-        stream: Pin<Box<dyn Stream<Item = EventArray> + Send>>,
-        utilization: UtilizationTracker,
-    ) -> Pin<Box<dyn Stream<Item = EventArray> + Send>> {
         // This is an awful lot of boxes
         let stream = stream.flat_map(into_event_stream).boxed();
         // Regroup the events that are already ready into arrays, split on event type changes.
         // `ready_chunks` never waits for more events, so this adds no latency.
         Box::new(self.0)
-            .transform_with_utilization(stream, utilization)
+            .transform(stream)
             .ready_chunks(chunk_size_events())
             .flat_map(|events| futures::stream::iter(events_into_arrays(events, None)))
             .boxed()

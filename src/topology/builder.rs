@@ -916,11 +916,10 @@ impl<'a> Builder<'a> {
             .utilization_registry
             .add_component(key.clone(), gauge!(GaugeName::Utilization));
         let output_sender = sender.clone();
-        let utilization = sender.tracker();
-        let input_rx = Utilization::new(sender, key.clone(), input_rx.into_stream());
 
         let events_received = register(EventsReceived);
         let filtered = input_rx
+            .into_stream()
             .filter(move |events| ready(filter_events_type(events, input_type)))
             .inspect(move |events| {
                 events_received.emit(CountByteSize(
@@ -947,10 +946,10 @@ impl<'a> Builder<'a> {
             .collect();
 
         // The stream is built inside the task so that helper tasks spawned by
-        // the transform inherit the component's CPU counter.
+        // `transform()` inherit the component's CPU counter.
         let transform = async move {
             let stream = t
-                .transform_with_utilization(Box::pin(filtered), utilization)
+                .transform_with_utilization(Box::pin(filtered), sender)
                 .map(move |mut events| {
                     for event in events.iter_events_mut() {
                         update_runtime_schema_definition(event, &output_id, &schema_definition_map);
