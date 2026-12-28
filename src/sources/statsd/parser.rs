@@ -184,6 +184,18 @@ fn parse_direction(input: &str) -> Result<Option<f64>, ParseError> {
 }
 
 fn sanitize_key(key: &str, sanitize: bool) -> String {
+    // Keep punctuation and alphanumerics on the same fast path.
+    const ALLOWED: [bool; 128] = {
+        let mut table = [false; 128];
+        let mut byte = 0u8;
+        while byte < 128 {
+            table[byte as usize] =
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
+            byte += 1;
+        }
+        table
+    };
+
     if !sanitize {
         return key.to_owned();
     }
@@ -192,7 +204,7 @@ fn sanitize_key(key: &str, sanitize: bool) -> String {
     let mut in_whitespace = false;
     for c in key.chars() {
         match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.' => name.push(c),
+            c if c.is_ascii() && ALLOWED[c as usize] => name.push(c),
             '/' => name.push('-'),
             c if c.is_whitespace() => {
                 if !in_whitespace {
@@ -506,6 +518,16 @@ mod test {
         assert_eq!(
             "foo. @& bar_$!#.baz",
             sanitize_key("foo. @& bar_$!#.baz", false)
+        );
+    }
+
+    #[test]
+    fn sanitizing_printable_ascii() {
+        let key = (b'!'..=b'~').map(char::from).collect::<String>();
+        // The third character in the result is the slash converted to a hyphen.
+        assert_eq!(
+            sanitize_key(&key, true),
+            "-.-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
         );
     }
 
