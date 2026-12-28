@@ -884,6 +884,28 @@ components: sources: internal_metrics: {
 			default_namespace: "vector"
 			tags:              _internal_metrics_tags
 		}
+		prometheus_http_discovery_refreshes_total: {
+			description:       "The number of successful HTTP discovery refreshes for this target group."
+			type:              "counter"
+			default_namespace: "vector"
+			tags: _component_tags & {
+				group: {
+					description: "Zero-based position of the HTTP entry in the source's `targets` list."
+					required:    true
+				}
+			}
+		}
+		prometheus_http_discovery_targets: {
+			description:       "The number of distinct targets in the last successful response for this HTTP discovery group."
+			type:              "gauge"
+			default_namespace: "vector"
+			tags: _component_tags & {
+				group: {
+					description: "Zero-based position of the HTTP entry in the source's `targets` list."
+					required:    true
+				}
+			}
+		}
 		prometheus_kubernetes_service_discovery_targets_discovered: {
 			description:       "The number of scrape targets that the `prometheus_scrape` source currently discovers from Kubernetes Pods."
 			type:              "gauge"

@@ -134,10 +134,9 @@ generated: components: sources: prometheus_scrape: configuration: {
 	}
 	targets: {
 		description: """
-			Targets to scrape metrics from: fixed URLs, or Pods discovered automatically in Kubernetes.
+			Groups of targets to scrape metrics from.
 
-			Each entry in the list configures a target group. Supported types are
-			`static` (fixed URLs) and `kubernetes` (Pod annotation discovery).
+			Combine `static` URLs, `http` discovery endpoints, and one `kubernetes` Pod discovery group.
 
 			Exactly one of `endpoints` or `targets` must be set.
 			"""
@@ -149,6 +148,58 @@ generated: components: sources: prometheus_scrape: configuration: {
 			items: type: object: {
 				examples: [{static: urls: ["http://localhost:9090/metrics"]}]
 				options: {
+					http: {
+						description: "Discover scrape targets from a Prometheus HTTP service discovery endpoint."
+						required:    true
+						type: object: options: {
+							auth: {
+								description: """
+									Configuration of the authentication strategy for HTTP requests.
+
+									HTTP authentication should be used with HTTPS only, as the authentication credentials are passed as an
+									HTTP header without any additional encryption beyond what is provided by the transport itself.
+									"""
+								required: false
+								type:     _schemaDefinitions["core::option::Option<vector::http::Auth>"]
+							}
+							headers: {
+								description: "Headers sent only to the discovery service."
+								required:    false
+								type:        _schemaDefinitions["derived::46bb095c824810f857f5c4c8"]
+							}
+							proxy: {
+								description: "Overrides the source proxy settings for discovery requests."
+								required:    false
+								type:        _schemaDefinitions["vector_core::config::proxy::ProxyConfig"]
+							}
+							refresh_interval_secs: {
+								description: "Time between discovery requests. Must be positive."
+								required:    false
+								type: uint: {
+									default: 60
+									unit:    "seconds"
+								}
+							}
+							timeout_secs: {
+								description: "Timeout for the discovery request, including reading the response. Must be positive."
+								required:    false
+								type: uint: {
+									default: 5
+									unit:    "seconds"
+								}
+							}
+							tls: {
+								description: "TLS configuration."
+								required:    false
+								type:        _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsConfig>"]
+							}
+							url: {
+								description: "Absolute HTTP or HTTPS URL returning a JSON array of Prometheus target groups."
+								required:    true
+								type: string: examples: ["https://inventory.example.com/targets"]
+							}
+						}
+					}
 					kubernetes: {
 						description: "Kubernetes Pod auto-discovery via `prometheus.io/*` annotations."
 						required:    false

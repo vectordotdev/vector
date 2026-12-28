@@ -98,6 +98,77 @@ components: sources: prometheus_scrape: {
 				"""
 		}
 
+		http_service_discovery: {
+			title: "HTTP service discovery"
+			body: """
+				An `http` entry in `targets` polls a [Prometheus HTTP service discovery endpoint](https://prometheus.io/docs/prometheus/latest/http_sd/).
+				Each entry specifies exactly one of `static`, `http`, or `kubernetes`. You can combine
+				multiple HTTP endpoints, static URLs, and one Kubernetes Pod discovery group.
+
+				```yaml
+				sources:
+				  infrastructure_metrics:
+				    type: prometheus_scrape
+				    scrape_interval_secs: 15
+				    scrape_timeout_secs: 5
+				    targets:
+				      - static:
+				          urls: [http://localhost:9100/metrics]
+				      - http:
+				          url: https://inventory.example.com/api/v1/scrape-targets
+				          refresh_interval_secs: 60
+				          timeout_secs: 5
+				```
+
+				Vector sends a GET request at startup and refreshes each endpoint independently.
+				The `X-Prometheus-Refresh-Interval-Seconds` header reports the configured interval.
+				Static scrapes start immediately. Each scrape tick uses the latest complete response.
+				The service must return HTTP 200 with `Content-Type: application/json` (optionally with
+				parameters such as `charset=utf-8`) and an array of target groups like this one.
+
+				```json
+				[
+				  {
+				    "targets": ["server01.example.com:9100", "[2001:db8::1]:9100"],
+				    "labels": {"job": "node", "region": "us-east-1", "__scheme__": "https"}
+				  }
+				]
+				```
+
+				Each group requires a `targets` array of hosts with optional ports. Enclose IPv6
+				addresses in brackets. The optional `labels` object maps names to string values.
+				Vector uses HTTP and `/metrics` by default and supports these overrides.
+
+				| Label | Effect |
+				| --- | --- |
+				| `__scheme__` | Sets `http` or `https`. |
+				| `__metrics_path__` | Sets an absolute path without a query or fragment. |
+				| `__param_<name>` | Adds a URL-encoded query parameter. Vector appends source `query` values, including repeated keys. |
+
+				Vector ignores other `__` labels, including `__address__`. It does not run Prometheus
+				relabeling rules. Ordinary labels become metric tags. An explicit discovery label
+				takes precedence over a generated `instance_tag` or `endpoint_tag` of the same name.
+				With `honor_labels: true`, the exporter's value wins. Otherwise Vector moves a
+				conflicting exporter value to `exported_<name>` and applies the target label.
+
+				Vector scrapes each distinct combination of final URL and ordinary labels once per
+				tick across HTTP groups. Different jobs on the same URL get separate requests.
+				Static and Kubernetes targets are scheduled separately.
+
+				The response body is subject to Vector's `VECTOR_MAX_DECOMPRESSED_SIZE_BYTES` limit.
+				An empty array (`[]`) clears that endpoint's targets. Requests in progress can finish.
+				If a refresh fails or any target is invalid, Vector keeps that endpoint's previous
+				list and retries at the next refresh. Before the first success the list is empty.
+
+				**Use only trusted discovery services.** They can direct requests to any reachable
+				host, including over plaintext HTTP. Each discovered target receives the source's
+				scrape credentials and headers. Configure discovery `auth` (basic, bearer, or custom),
+				`headers`, and `tls` inside the `http` entry. These settings apply only to discovery.
+				Discovery inherits the source proxy settings unless overridden with `http.proxy`.
+				Keep secrets out of target URLs and labels, which may appear in telemetry.
+				"""
+		}
+
 		kubernetes_pod_discovery: {
 			title: "Kubernetes Pod discovery"
 			body: """
@@ -282,6 +353,8 @@ components: sources: prometheus_scrape: {
 	telemetry: metrics: {
 		http_client_responses_total:                                components.sources.internal_metrics.output.metrics.http_client_responses_total
 		http_client_response_rtt_seconds:                           components.sources.internal_metrics.output.metrics.http_client_response_rtt_seconds
+		prometheus_http_discovery_refreshes_total:                  components.sources.internal_metrics.output.metrics.prometheus_http_discovery_refreshes_total
+		prometheus_http_discovery_targets:                          components.sources.internal_metrics.output.metrics.prometheus_http_discovery_targets
 		prometheus_kubernetes_service_discovery_targets_discovered: components.sources.internal_metrics.output.metrics.prometheus_kubernetes_service_discovery_targets_discovered
 	}
 }

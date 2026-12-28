@@ -1,7 +1,7 @@
 #[cfg(feature = "sources-prometheus_scrape")]
 use std::borrow::Cow;
 
-#[cfg(all(feature = "sources-prometheus_scrape", feature = "kubernetes"))]
+#[cfg(feature = "sources-prometheus_scrape")]
 use vector_lib::internal_event::{GaugeName, LossyF64};
 #[cfg(feature = "sources-prometheus_scrape")]
 use vector_lib::prometheus::parser::ParserError;
@@ -155,6 +155,73 @@ impl InternalEvent for PrometheusKubernetesServiceDiscoveryWatcherError<'_> {
             CounterName::ComponentErrorsTotal,
             "error_type" => error_type::REQUEST_FAILED,
             "stage" => error_stage::RECEIVING,
+        )
+        .increment(1);
+    }
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct PrometheusHttpDiscoveryRefreshed {
+    pub group: usize,
+    pub count: usize,
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+impl InternalEvent for PrometheusHttpDiscoveryRefreshed {
+    fn emit(self) {
+        debug!(
+            message = "Refreshed Prometheus HTTP discovery targets.",
+            group = self.group,
+            count = self.count
+        );
+        counter!(CounterName::PrometheusHttpDiscoveryRefreshesTotal, "group" => self.group.to_string()).increment(1);
+        vector_lib::gauge!(GaugeName::PrometheusHttpDiscoveryTargets, "group" => self.group.to_string())
+            .set(LossyF64(self.count));
+    }
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+// Only fixed descriptions and numeric status codes may reach discovery logs.
+#[derive(Debug, snafu::Snafu)]
+pub(crate) enum HttpDiscoveryFailure {
+    #[snafu(display("{reason}"))]
+    Request { reason: &'static str },
+    #[snafu(display("expected HTTP 200, received {status}"))]
+    Status { status: http::StatusCode },
+    #[snafu(display("{reason}"))]
+    InvalidResponse { reason: &'static str },
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct PrometheusHttpDiscoveryError {
+    pub group: usize,
+    pub error: HttpDiscoveryFailure,
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+impl InternalEvent for PrometheusHttpDiscoveryError {
+    fn emit(self) {
+        let (error_type, stage) = match self.error {
+            HttpDiscoveryFailure::InvalidResponse { .. } => {
+                (error_type::PARSER_FAILED, error_stage::PROCESSING)
+            }
+            _ => (error_type::REQUEST_FAILED, error_stage::RECEIVING),
+        };
+        error!(
+            message = "Prometheus HTTP discovery failed. Keeping the previous targets.",
+            group = self.group,
+            error = %self.error,
+            error_type,
+            stage,
+            internal_log_rate_limit = true,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_type" => error_type,
+            "stage" => stage,
+            "group" => self.group.to_string(),
         )
         .increment(1);
     }

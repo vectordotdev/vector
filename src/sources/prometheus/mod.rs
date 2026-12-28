@@ -1,5 +1,8 @@
 pub(crate) mod parser;
 
+#[cfg(feature = "sources-prometheus_scrape")]
+mod http_service_discovery;
+
 #[cfg(all(feature = "sources-prometheus_scrape", feature = "kubernetes"))]
 pub(crate) mod kubernetes_service_discovery;
 #[cfg(feature = "sources-prometheus_pushgateway")]
