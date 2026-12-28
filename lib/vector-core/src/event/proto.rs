@@ -11,6 +11,7 @@ use crate::{event, metrics::AgentDDSketch};
 mod proto_event {
     include!(concat!(env!("OUT_DIR"), "/event.rs"));
 }
+
 pub(super) mod logs;
 
 /// Protobuf descriptors for the native event wire model and its imports.

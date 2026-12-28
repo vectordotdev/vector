@@ -1036,7 +1036,7 @@ fn eventarray_encode_recoverable_returns_oversized_array() {
 }
 
 #[test]
-fn direct_log_codec_matches_generated_code() {
+fn proto_logs_match_generated_code() {
     fn inner(logs: Vec<(Value, EventMetadata)>) {
         let logs: Vec<_> = logs
             .into_iter()
@@ -1056,7 +1056,7 @@ fn direct_log_codec_matches_generated_code() {
 }
 
 #[test]
-fn direct_log_decoder_limits_nesting() {
+fn proto_logs_decode_limits_nesting() {
     let encode = |levels| {
         let value = (0..levels).fold(Value::Null, |value, _| Value::Array(vec![value]));
         let log = LogEvent::from_parts(value, EventMetadata::default());
