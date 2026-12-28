@@ -48,6 +48,36 @@ impl Endpoint {
     }
 }
 
+/// Keep the most recent server inline. Only siblings need a queue.
+struct Servers {
+    latest: SpanId,
+    earlier: VecDeque<SpanId>,
+}
+
+impl Servers {
+    const fn new(latest: SpanId) -> Self {
+        Self {
+            latest,
+            earlier: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, span: SpanId) {
+        self.earlier.push_back(self.latest);
+        self.latest = span;
+    }
+
+    fn pop_earlier(&mut self) -> Option<SpanId> {
+        let expired = self.earlier.pop_front()?;
+        // A long-lived parent can outlast several bursts of siblings.
+        // Reclaim their storage geometrically to avoid copying on every expiry.
+        if self.earlier.len() <= self.earlier.capacity() / 4 {
+            self.earlier.shrink_to_fit();
+        }
+        Some(expired)
+    }
+}
+
 struct Pending {
     last_input: u64,
     received: Instant,
@@ -157,7 +187,7 @@ pub(super) struct Graph {
     pending: LruCache<Slot, Pending>,
     // Index children by parent only for matching. Each server has its own
     // slot, lifetime and acknowledgement, including those without a parent.
-    servers: HashMap<Id, VecDeque<SpanId>>,
+    servers: HashMap<Id, Servers>,
     consumers: HashMap<Id, HashSet<Id>>,
     extra_links: usize,
     // Bounded independently so remembering a match never displaces a span.
@@ -316,23 +346,12 @@ impl Graph {
 
     fn request(&mut self, id: Id, parent: Option<Id>, mut endpoint: Endpoint, now: Instant) {
         let client = endpoint.kind == SpanKind::Client;
-        let slot = if client {
-            Slot::Client(id)
-        } else {
-            Slot::Server(id)
-        };
-        if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
-            return;
-        }
-
         if client {
-            if let Some(mut servers) = self.servers.remove(&id) {
+            if let Some(servers) = self.servers.remove(&id) {
                 // Alloy uses the latest server's latency and labels, but a
                 // failure on any server makes the whole request a failure.
-                let last = servers.pop_back().expect("nonempty server index");
-                let server = self.take_server(id.0, last);
-                for other in servers {
+                let server = self.take_server(id.0, servers.latest);
+                for other in servers.earlier {
                     let sibling = self.take_server(id.0, other);
                     endpoint.failed |= sibling.failed;
                     endpoint.finalizers.merge(sibling.finalizers);
@@ -353,13 +372,26 @@ impl Graph {
             return;
         }
 
+        let slot = if client {
+            Slot::Client(id)
+        } else {
+            Slot::Server(id)
+        };
+        if let Some(pending) = self.pending.peek_mut(&slot) {
+            pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
+            return;
+        }
+
         if self.full() {
             self.unmatched(endpoint, true);
             return;
         }
         let parent = if client { None } else { parent };
         if let Some(parent) = parent {
-            self.servers.entry(parent).or_default().push_back(id.1);
+            self.servers
+                .entry(parent)
+                .and_modify(|servers| servers.push(id.1))
+                .or_insert_with(|| Servers::new(id.1));
         }
         self.pending.put(
             slot,
@@ -385,7 +417,7 @@ impl Graph {
 
     fn unindex(consumers: &mut HashMap<Id, HashSet<Id>>, producer: Id, consumer: Id) {
         let waiting = consumers.get_mut(&producer).expect("indexed producer");
-        waiting.remove(&consumer);
+        remove_link(waiting, &consumer);
         if waiting.is_empty() {
             consumers.remove(&producer);
         }
@@ -431,7 +463,7 @@ impl Graph {
                 });
                 *matched = true;
                 let previous_extra = remaining.len().saturating_sub(1);
-                remaining.remove(&id);
+                remove_link(remaining, &id);
                 // The parent is a fallback, never an additional producer.
                 // Whichever route matches first releases the other route.
                 if let Some(parent) = fallback.take() {
@@ -778,13 +810,12 @@ impl Graph {
                     // All deadlines use the same TTL and lookups never
                     // promote pending entries. Siblings expire in FIFO order.
                     let servers = self.servers.get_mut(&parent).expect("indexed server");
-                    let expired = servers.pop_front();
-                    debug_assert!(
-                        expired.is_some_and(|span| Slot::Server(Id(parent.0, span)) == slot)
-                    );
-                    if servers.is_empty() {
-                        self.servers.remove(&parent);
-                    }
+                    let expired = if let Some(span) = servers.pop_earlier() {
+                        span
+                    } else {
+                        self.servers.remove(&parent).expect("indexed server").latest
+                    };
+                    debug_assert!(Slot::Server(Id(parent.0, expired)) == slot);
                 }
                 endpoint
             }
@@ -830,6 +861,14 @@ impl Graph {
     }
 }
 
+// Both directions of the messaging index can outlive a burst of links.
+// Empty sets leave the store immediately, so only shrink surviving sets.
+fn remove_link(links: &mut HashSet<Id>, id: &Id) {
+    if links.remove(id) && !links.is_empty() && links.len() <= links.capacity() / 4 {
+        links.shrink_to_fit();
+    }
+}
+
 fn attribute(resource: &Resource, span: &Span, key: &str) -> Option<String> {
     let resource_value = resource
         .attributes
@@ -853,5 +892,40 @@ fn scalar(value: &AttrValue) -> Option<String> {
         AttrValue::Integer(value) => Some(value.to_string()),
         AttrValue::Float(value) if value.is_finite() => Some(value.to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_surviving_link_does_not_retain_the_original_fan_out() {
+        let trace = TraceId::new(1).unwrap();
+        let link = |id| Id(trace, SpanId::new(id).unwrap());
+        let mut links = (1..=1025).map(link).collect::<HashSet<_>>();
+        for id in 1..=1024 {
+            remove_link(&mut links, &link(id));
+        }
+        assert_eq!(links.len(), 1);
+        assert!(links.contains(&link(1025)));
+        assert!(links.capacity() <= 4);
+    }
+
+    #[test]
+    fn a_surviving_server_does_not_retain_a_burst_of_expired_siblings() {
+        let mut servers = Servers::new(SpanId::new(1).unwrap());
+        assert_eq!(servers.earlier.capacity(), 0);
+        for id in 2..=1025 {
+            servers.push(SpanId::new(id).unwrap());
+        }
+
+        for id in 1..=1024 {
+            assert_eq!(servers.pop_earlier(), SpanId::new(id).ok());
+            assert!(servers.earlier.capacity() <= 4 * servers.earlier.len().max(1));
+        }
+        assert_eq!(servers.latest, SpanId::new(1025).unwrap());
+        assert_eq!(servers.earlier.capacity(), 0);
+        assert_eq!(servers.pop_earlier(), None);
     }
 }
