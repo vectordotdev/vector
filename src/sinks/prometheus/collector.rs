@@ -34,6 +34,9 @@ fn contains_line_break(value: &str) -> bool {
 
 pub(super) trait MetricCollector {
     type Output;
+    type Tags<'a>;
+
+    fn prepare_tags(tags: Option<&MetricTags>) -> Self::Tags<'_>;
 
     fn new() -> Self;
 
@@ -45,7 +48,7 @@ pub(super) trait MetricCollector {
         name: &str,
         suffix: &str,
         value: f64,
-        tags: Option<&MetricTags>,
+        tags: &Self::Tags<'_>,
         extra: Option<(&str, String)>,
     );
 
@@ -77,6 +80,7 @@ pub(super) trait MetricCollector {
 
         if metric.kind() == MetricKind::Absolute {
             self.emit_metadata(metric.name(), name, metric.value());
+            let tags = &Self::prepare_tags(tags);
 
             match metric.value() {
                 MetricValue::Counter { value } | MetricValue::Gauge { value } => {
@@ -261,6 +265,19 @@ pub(super) struct StringCollector {
 
 impl MetricCollector for StringCollector {
     type Output = String;
+    type Tags<'a> = Option<Vec<String>>;
+
+    // Every sample of a histogram or summary shares these formatted labels.
+    fn prepare_tags(tags: Option<&MetricTags>) -> Self::Tags<'_> {
+        tags.map(|tags| {
+            let mut parts = tags
+                .iter_single()
+                .map(|(key, value)| Self::format_tag(key, value))
+                .collect::<Vec<_>>();
+            parts.sort();
+            parts
+        })
+    }
 
     fn new() -> Self {
         let processed = BTreeMap::new();
@@ -284,7 +301,7 @@ impl MetricCollector for StringCollector {
         name: &str,
         suffix: &str,
         value: f64,
-        tags: Option<&MetricTags>,
+        tags: &Self::Tags<'_>,
         extra: Option<(&str, String)>,
     ) {
         let result = self
@@ -294,7 +311,7 @@ impl MetricCollector for StringCollector {
 
         result.push_str(name);
         result.push_str(suffix);
-        Self::encode_tags(result, tags, extra);
+        Self::encode_tags(result, tags.as_deref(), extra);
         _ = match timestamp_millis {
             None => writeln!(result, " {value}"),
             Some(timestamp) => writeln!(result, " {value} {timestamp}"),
@@ -307,25 +324,26 @@ impl MetricCollector for StringCollector {
 }
 
 impl StringCollector {
-    fn encode_tags(result: &mut String, tags: Option<&MetricTags>, extra: Option<(&str, String)>) {
-        match (tags, extra) {
-            (None, None) => Ok(()),
-            (None, Some(tag)) => write!(result, "{{{}}}", Self::format_tag(tag.0, &tag.1)),
-            (Some(tags), ref tag) => {
-                let mut parts = tags
-                    .iter_single()
-                    .map(|(key, value)| Self::format_tag(key, value))
-                    .collect::<Vec<_>>();
-
-                if let Some((key, value)) = tag {
-                    parts.push(Self::format_tag(key, value));
-                }
-
-                parts.sort();
-                write!(result, "{{{}}}", parts.join(","))
-            }
+    fn encode_tags(result: &mut String, tags: Option<&[String]>, extra: Option<(&str, String)>) {
+        if tags.is_none() && extra.is_none() {
+            return;
         }
-        .ok();
+
+        let parts = tags.unwrap_or_default();
+        let extra = extra.map(|(key, value)| Self::format_tag(key, &value));
+        // Keep the same ordering as sorting all formatted labels together.
+        let pos = extra.as_ref().map_or(parts.len(), |label| {
+            parts.partition_point(|part| part <= label)
+        });
+        let (before, after) = parts.split_at(pos);
+        result.push('{');
+        let mut separator = "";
+        for part in before.iter().chain(extra.iter()).chain(after) {
+            result.push_str(separator);
+            result.push_str(part);
+            separator = ",";
+        }
+        result.push('}');
     }
 
     fn encode_header(name: &str, fullname: &str, value: &MetricValue) -> String {
@@ -412,6 +430,11 @@ impl TimeSeries {
 
 impl MetricCollector for TimeSeries {
     type Output = proto::WriteRequest;
+    type Tags<'a> = Option<&'a MetricTags>;
+
+    fn prepare_tags(tags: Option<&MetricTags>) -> Self::Tags<'_> {
+        tags
+    }
 
     fn new() -> Self {
         Self {
@@ -440,12 +463,12 @@ impl MetricCollector for TimeSeries {
         name: &str,
         suffix: &str,
         value: f64,
-        tags: Option<&MetricTags>,
+        tags: &Self::Tags<'_>,
         extra: Option<(&str, String)>,
     ) {
         let timestamp = timestamp_millis.unwrap_or_else(|| self.default_timestamp());
         self.buffer
-            .entry(Self::make_labels(tags, name, suffix, extra))
+            .entry(Self::make_labels(*tags, name, suffix, extra))
             .or_default()
             .push(proto::Sample { value, timestamp });
     }
@@ -871,6 +894,37 @@ mod tests {
         )
         .with_timestamp(Some(timestamp()));
         encode_one::<T>(Some("vector"), &[], &[], &metric)
+    }
+
+    #[test]
+    fn histogram_labels_are_sorted_per_sample() {
+        let mut histogram = VariableHistogram::new(&[1.0, 2.0]);
+        histogram.record_many(&[1.5]);
+        let metric = Metric::new(
+            "latency",
+            MetricKind::Absolute,
+            MetricValue::AggregatedHistogram {
+                buckets: histogram.buckets(),
+                count: histogram.count(),
+                sum: Some(histogram.sum()),
+            },
+        )
+        .with_tags(Some(
+            metric_tags!("le0" => "a", "zone" => "b\"c", "le" => "2"),
+        ));
+
+        assert_eq!(
+            encode_one::<StringCollector>(None, &[], &[], &metric),
+            indoc! {r#"
+                # HELP latency latency
+                # TYPE latency histogram
+                latency_bucket{le0="a",le="1",le="2",zone="b\"c"} 0
+                latency_bucket{le0="a",le="2",le="2",zone="b\"c"} 1
+                latency_bucket{le0="a",le="+Inf",le="2",zone="b\"c"} 1
+                latency_sum{le0="a",le="2",zone="b\"c"} 1.5
+                latency_count{le0="a",le="2",zone="b\"c"} 1
+            "#}
+        );
     }
 
     #[test]
