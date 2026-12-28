@@ -3,7 +3,7 @@ use std::{
     future::poll_fn,
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -214,12 +214,12 @@ pub struct UtilizationComponentSender {
 
 /// The component is reported waiting when its own task waits and no [`BusyGuard`] is alive.
 ///
-/// Guards may be dropped on other threads than the component's task. Two threads updating the
-/// state at once may send their messages out of order; the input's next interval tick resends
-/// the current state.
+/// Guards may be dropped on other threads than the component's task.
 #[derive(Default)]
 struct WaitState {
-    /// Last wait state successfully sent.
+    /// Serializes sends, so that a thread cannot send a state that another one has since changed.
+    send_lock: Mutex<()>,
+    /// Last wait state successfully sent. Only written under `send_lock`.
     sent_waiting: AtomicBool,
     /// Whether the component's own task waits, on input or on downstream.
     task_waiting: AtomicBool,
@@ -286,27 +286,47 @@ impl UtilizationComponentSender {
     }
 
     fn set_task_waiting(&self, waiting: bool, resend: bool) {
-        // SeqCst on `task_waiting` and `busy`: when the task starts waiting while the last guard
-        // drops, at least one side sees the other's update and sends `StartWait`.
         if self.state.task_waiting.load(Ordering::Relaxed) != waiting {
             self.state.task_waiting.store(waiting, Ordering::SeqCst);
         }
         self.sync(resend);
     }
 
+    fn should_wait(&self) -> bool {
+        self.state.task_waiting.load(Ordering::SeqCst)
+            && self.state.busy.load(Ordering::SeqCst) == 0
+    }
+
     /// Sends the current wait state if it differs from the last one sent, or if `resend`.
-    fn sync(&self, resend: bool) {
-        let waiting = self.state.task_waiting.load(Ordering::SeqCst)
-            && self.state.busy.load(Ordering::SeqCst) == 0;
-        if resend || waiting != self.state.sent_waiting.load(Ordering::Relaxed) {
+    ///
+    /// Callers update `task_waiting` or `busy` before calling this. All accesses are `SeqCst`, so
+    /// for an update racing with another thread's send, either the sender rereads the update
+    /// after its send, or the updater sees the new `sent_waiting` and takes the lock to correct
+    /// it.
+    fn sync(&self, mut resend: bool) {
+        if !resend && self.should_wait() == self.state.sent_waiting.load(Ordering::SeqCst) {
+            return;
+        }
+        let _lock = self
+            .state
+            .send_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let waiting = self.should_wait();
+            if !resend && waiting == self.state.sent_waiting.load(Ordering::SeqCst) {
+                return;
+            }
             let sent = if waiting {
                 self.try_send_start_wait()
             } else {
                 self.try_send_stop_wait()
             };
-            if sent {
-                self.state.sent_waiting.store(waiting, Ordering::Relaxed);
+            if !sent {
+                return;
             }
+            self.state.sent_waiting.store(waiting, Ordering::SeqCst);
+            resend = false;
         }
     }
 
@@ -894,6 +914,39 @@ mod tests {
 
         MockClock::advance(Duration::from_secs(2));
         check_timer_utilization(&mut emitter, &key, 0.6, "0.6 (3s busy, 2s wait)");
+    }
+
+    /// Guards taken and dropped concurrently on several threads leave the emitter in the
+    /// component's final state, in both directions.
+    #[test]
+    fn test_concurrent_guards_end_in_final_state() {
+        let (mut emitter, registry) = UtilizationEmitter::new();
+        let key = ComponentKey::from("test_transform");
+        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
+        let tracker = sender.tracker();
+        sender.start_wait();
+
+        for hold_last in [true, false] {
+            let held = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            for _ in 0..100 {
+                                drop(tracker.busy());
+                            }
+                            hold_last.then(|| tracker.busy())
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(is_waiting(&mut emitter, &key), !hold_last);
+            drop(held);
+            assert!(is_waiting(&mut emitter, &key));
+        }
     }
 
     fn is_waiting(emitter: &mut UtilizationEmitter, key: &ComponentKey) -> bool {
