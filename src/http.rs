@@ -392,6 +392,9 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 /// in the backlog), so retrying at once would spin. Errors on the listening socket itself are
 /// fatal, since retrying would only hide a listener that accepts nothing.
 ///
+/// This follows the accept loops of `axum::serve` and hyper 0.14's `AddrIncoming`, which skip
+/// connection errors and pause for one second on any other error.
+///
 /// TLS handshake errors never reach this point: the handshake runs in the connection task.
 #[derive(Debug, Eq, PartialEq)]
 enum AcceptErrorAction {
@@ -413,17 +416,40 @@ fn classify_accept_error(error: &TlsError) -> AcceptErrorAction {
     match source.kind() {
         std::io::ErrorKind::ConnectionRefused
         | std::io::ErrorKind::ConnectionAborted
-        | std::io::ErrorKind::ConnectionReset => AcceptErrorAction::Skip,
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::NetworkDown
+        | std::io::ErrorKind::HostUnreachable
+        | std::io::ErrorKind::NetworkUnreachable
+        // `EPERM`: a firewall rule rejected the connection.
+        | std::io::ErrorKind::PermissionDenied => AcceptErrorAction::Skip,
+        _ if is_peer_network_error(source) => AcceptErrorAction::Skip,
         _ if is_unusable_listener_error(source) => AcceptErrorAction::Fatal,
         _ => AcceptErrorAction::Backoff,
     }
+}
+
+/// Network errors pending on the new socket, which `accept(2)` reports for TCP and which should
+/// be retried at once. The ones with an `ErrorKind` are matched in `classify_accept_error`.
+#[cfg(unix)]
+fn is_peer_network_error(error: &std::io::Error) -> bool {
+    match error.raw_os_error() {
+        Some(libc::EPROTO | libc::ENOPROTOOPT | libc::EHOSTDOWN | libc::EOPNOTSUPP) => true,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(libc::ENONET) => true,
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+const fn is_peer_network_error(_error: &std::io::Error) -> bool {
+    false
 }
 
 #[cfg(unix)]
 fn is_unusable_listener_error(error: &std::io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP)
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL)
     )
 }
 
@@ -443,9 +469,10 @@ const fn is_unusable_listener_error(_error: &std::io::Error) -> bool {
 /// 16 MiB header list.
 ///
 /// Accept errors do not stop the server. Errors that concern a single connection (refused,
-/// aborted, reset, or rejected by the listener's IP allowlist) are skipped. Other errors, such as running out of file descriptors, pause
+/// aborted, reset, a network error on the new socket, or rejected by the listener's IP
+/// allowlist) are skipped. Other errors, such as running out of file descriptors, pause
 /// accepting for one second (`ACCEPT_ERROR_BACKOFF`) so that the server does not spin while the
-/// condition lasts. `shutdown` still interrupts this pause.
+/// condition lasts. `shutdown` still interrupts this pause. See `AcceptErrorAction`.
 ///
 /// # Errors
 ///
@@ -484,8 +511,12 @@ where
             stream = incoming.next() => match stream {
                 Some(Ok(stream)) => stream,
                 Some(Err(error)) => {
-                    emit(HttpServerAcceptError { error: &error });
-                    match classify_accept_error(&error) {
+                    let action = classify_accept_error(&error);
+                    // A fatal error is returned, and reported, by the caller.
+                    if action != AcceptErrorAction::Fatal {
+                        emit(HttpServerAcceptError { error: &error });
+                    }
+                    match action {
                         AcceptErrorAction::Skip => continue,
                         AcceptErrorAction::Fatal => return Err(error),
                         AcceptErrorAction::Backoff => {
@@ -912,6 +943,10 @@ mod tests {
             ErrorKind::ConnectionRefused,
             ErrorKind::ConnectionAborted,
             ErrorKind::ConnectionReset,
+            ErrorKind::NetworkDown,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::PermissionDenied,
         ] {
             let error = TlsError::IncomingListener {
                 source: kind.into(),
@@ -927,6 +962,24 @@ mod tests {
             AcceptErrorAction::Skip
         );
 
+        for code in [
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+            libc::EPERM,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            libc::ENONET,
+        ] {
+            let error = TlsError::IncomingListener {
+                source: Error::from_raw_os_error(code),
+            };
+            assert_eq!(classify_accept_error(&error), AcceptErrorAction::Skip);
+        }
+
         for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
             let error = TlsError::IncomingListener {
                 source: Error::from_raw_os_error(code),
@@ -934,7 +987,7 @@ mod tests {
             assert_eq!(classify_accept_error(&error), AcceptErrorAction::Backoff);
         }
 
-        for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL, libc::EOPNOTSUPP] {
+        for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL] {
             let error = TlsError::IncomingListener {
                 source: Error::from_raw_os_error(code),
             };
