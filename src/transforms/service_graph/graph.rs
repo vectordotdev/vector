@@ -8,7 +8,7 @@ use std::{
 use lru::LruCache;
 use tokio::{sync::Semaphore, time::Instant};
 use vector_lib::event::{
-    EventFinalizer, EventFinalizers,
+    EventFinalizers,
     typed_trace::{AttrValue, Resource, Span, SpanId, SpanKind, SpanStatus, TraceEvent, TraceId},
 };
 
@@ -47,6 +47,7 @@ impl Endpoint {
 }
 
 struct Pending {
+    last_input: u64,
     received: Instant,
     state: Waiting,
     // Unlike a per-pair receipt, this covers all outputs of one input.
@@ -54,10 +55,11 @@ struct Pending {
 }
 
 impl Pending {
-    fn follow(&mut self, retry: &EventFinalizers, waiters: &Arc<Semaphore>) {
-        if retry.is_empty() {
+    fn follow(&mut self, input: u64, retry: &EventFinalizers, waiters: &Arc<Semaphore>) {
+        if retry.is_empty() || self.last_input == input {
             return;
         }
+        self.last_input = input;
         let receipt = self.delivery.get_or_insert_with(|| {
             let endpoint = match &mut self.state {
                 Waiting::Request(endpoint) => endpoint,
@@ -67,7 +69,7 @@ impl Pending {
             };
             delivery::track(&mut endpoint.finalizers)
         });
-        delivery::follow(receipt.clone(), retry, waiters);
+        delivery::follow(std::iter::once(receipt.clone()), retry, waiters);
     }
 }
 
@@ -81,6 +83,8 @@ enum Waiting {
     // Store the endpoint only once, even when waiting on many producers.
     Consumer {
         endpoint: Arc<Endpoint>,
+        // The first slot also holds a fallback parent without allocating
+        // a set for the common parent-only consumer.
         remaining: HashSet<Id>,
         fallback: Option<Id>,
         overflow: bool,
@@ -89,18 +93,32 @@ enum Waiting {
 }
 
 /// Only retain references while a single fan-out is being drained.
-pub(super) struct Pair(Arc<Endpoint>, Arc<Endpoint>, Option<EventFinalizer>);
-
-struct Completion {
+pub(super) struct Pair {
+    client: Arc<Endpoint>,
+    server: Arc<Endpoint>,
+    key: (Id, Id),
     producer_arrival: Instant,
     via_parent: bool,
-    receipt: Option<delivery::Receipt>,
 }
 
-// The consumer's first slot includes a fixed-size fallback parent ID. Every
-// further link consumes a slot. A parent remains eligible even at capacity.
-fn extra_slots(candidates: usize, fallback: Option<Id>) -> usize {
-    candidates.saturating_sub(1 + usize::from(fallback.is_some()))
+struct Completion {
+    last_input: u64,
+    producer_arrival: Instant,
+    via_parent: bool,
+    receipt: delivery::Receipt,
+}
+
+impl Completion {
+    fn coalesce(&mut self, received: Instant, input: u64, replay: &mut delivery::Replay) -> bool {
+        if self.producer_arrival != received {
+            return false;
+        }
+        if self.last_input == input {
+            return true;
+        }
+        self.last_input = input;
+        replay.coalesce(&self.receipt)
+    }
 }
 
 pub(super) struct Graph {
@@ -114,6 +132,9 @@ pub(super) struct Graph {
     // Bounded independently so remembering a match never displaces a span.
     completed: LruCache<(Id, Id), Completion>,
     waiters: Arc<Semaphore>,
+    // All spans from one preserved event share the same finalizers.
+    // Register at most one waiter per endpoint or pair for that input.
+    input: u64,
     ttl: Duration,
     dimension_names: Vec<(Arc<str>, Arc<str>)>,
 }
@@ -140,9 +161,14 @@ impl Graph {
             consumers: HashMap::new(),
             extra_links: 0,
             completed: LruCache::unbounded(),
+            input: 0,
             waiters: Arc::new(Semaphore::new(super::metrics::MAX_FINALIZERS)),
             dimension_names,
         }
+    }
+
+    pub(super) const fn begin_input(&mut self) {
+        self.input = self.input.wrapping_add(1);
     }
 
     pub(super) fn record_span(
@@ -238,7 +264,7 @@ impl Graph {
         let slot = Slot::Request(id);
         if let Some(pending) = self.pending.peek_mut(&slot) {
             if matches!(&pending.state, Waiting::Request(other) if other.kind == endpoint.kind) {
-                pending.follow(&endpoint.finalizers, &self.waiters);
+                pending.follow(self.input, &endpoint.finalizers, &self.waiters);
                 return;
             }
             let Waiting::Request(other) = self.pending.pop(&slot).expect("present above").state
@@ -256,37 +282,12 @@ impl Graph {
             self.pending.put(
                 slot,
                 Pending {
+                    last_input: self.input,
                     received: now,
                     state: Waiting::Request(endpoint),
                     delivery: None,
                 },
             );
-        }
-    }
-
-    fn remember(
-        &mut self,
-        key: (Id, Id),
-        producer_arrival: Instant,
-        via_parent: bool,
-        pair: &mut Pair,
-    ) {
-        let acknowledged = !pair.0.finalizers.is_empty() || !pair.1.finalizers.is_empty();
-        let receipt = acknowledged.then(|| {
-            let (receipt, finalizer) = delivery::receipt();
-            pair.2 = Some(finalizer);
-            receipt
-        });
-        self.completed.put(
-            key,
-            Completion {
-                producer_arrival,
-                via_parent,
-                receipt,
-            },
-        );
-        if self.completed.len() > self.config.store.max_items {
-            self.completed.pop_lru();
         }
     }
 
@@ -301,11 +302,12 @@ impl Graph {
     fn producer(&mut self, id: Id, mut producer: Endpoint, now: Instant) -> Vec<Pair> {
         let slot = Slot::Producer(id);
         if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(&producer.finalizers, &self.waiters);
+            pending.follow(self.input, &producer.finalizers, &self.waiters);
             return Vec::new();
         }
-        let delivery =
-            (!producer.finalizers.is_empty()).then(|| delivery::track(&mut producer.finalizers));
+        // A later retry may need the outcome of earlier fan-out, even
+        // if the producer arrived before acknowledgements were enabled.
+        let delivery = Some(delivery::track(&mut producer.finalizers));
         let producer = Arc::new(producer);
         let mut pairs = Vec::new();
         if let Some(consumers) = self.consumers.remove(&id) {
@@ -323,10 +325,15 @@ impl Graph {
                 else {
                     unreachable!("consumer slot")
                 };
-                let mut pair = Pair(Arc::clone(&producer), Arc::clone(endpoint), None);
-                let via_parent = *fallback == Some(id);
+                pairs.push(Pair {
+                    client: Arc::clone(&producer),
+                    server: Arc::clone(endpoint),
+                    key: (id, consumer),
+                    producer_arrival: now,
+                    via_parent: *fallback == Some(id),
+                });
                 *matched = true;
-                let previous_extra = extra_slots(remaining.len(), *fallback);
+                let previous_extra = remaining.len().saturating_sub(1);
                 remaining.remove(&id);
                 // The parent is a fallback, never an additional producer.
                 // Whichever route matches first releases the other route.
@@ -336,16 +343,13 @@ impl Graph {
                             Self::unindex(&mut self.consumers, link, consumer);
                         }
                     } else {
-                        remaining.remove(&parent);
                         Self::unindex(&mut self.consumers, parent, consumer);
                     }
                 }
-                self.extra_links -= previous_extra - extra_slots(remaining.len(), *fallback);
+                self.extra_links -= previous_extra - remaining.len().saturating_sub(1);
                 if remaining.is_empty() {
                     self.pending.pop(&slot);
                 }
-                self.remember((id, consumer), now, via_parent, &mut pair);
-                pairs.push(pair);
             }
         }
         if self.full() {
@@ -354,6 +358,7 @@ impl Graph {
             self.pending.put(
                 slot,
                 Pending {
+                    last_input: self.input,
                     received: now,
                     delivery,
                     state: Waiting::Producer {
@@ -366,36 +371,40 @@ impl Graph {
         pairs
     }
 
+    // Replaying a consumer must not switch from its producer parent to
+    // a link that became available after that original parent match.
+    fn parent_won(&self, parent: Id, consumer: Id) -> bool {
+        self.completed
+            .peek(&(parent, consumer))
+            .is_some_and(|done| {
+                done.via_parent
+                    && self
+                        .pending
+                        .peek(&Slot::Producer(parent))
+                        .is_some_and(|entry| entry.received == done.producer_arrival)
+            })
+    }
+
     fn consumer(
         &mut self,
         links: impl Iterator<Item = Id>,
         parent: Option<Id>,
         id: Id,
-        endpoint: Endpoint,
+        mut endpoint: Endpoint,
         now: Instant,
     ) -> Vec<Pair> {
         let slot = Slot::Consumer(id);
         if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(&endpoint.finalizers, &self.waiters);
+            pending.follow(self.input, &endpoint.finalizers, &self.waiters);
             return Vec::new();
         }
-        // Replaying a consumer must not switch from its producer parent to
-        // a link that became available after that original parent match.
-        let parent_won = parent.is_some_and(|p| {
-            self.completed.peek(&(p, id)).is_some_and(|done| {
-                done.via_parent
-                    && self
-                        .pending
-                        .peek(&Slot::Producer(p))
-                        .is_some_and(|entry| entry.received == done.producer_arrival)
-            })
-        });
+        let parent_won = parent.is_some_and(|p| self.parent_won(p, id));
         let mut pairs = Vec::new();
-        let mut endpoint = endpoint;
-        let delivery =
-            (!endpoint.finalizers.is_empty()).then(|| delivery::track(&mut endpoint.finalizers));
+        let acknowledged = !endpoint.finalizers.is_empty();
+        let mut replay = delivery::Replay::default();
         let mut seen = HashSet::new();
         let multiple_links = links.size_hint().0 > 1;
+        let delivery = multiple_links.then(|| delivery::track(&mut endpoint.finalizers));
         let endpoint = Arc::new(endpoint);
         let mut remaining = HashSet::new();
         let mut matched = false;
@@ -433,37 +442,40 @@ impl Graph {
                 matched = true;
                 let received = *received;
                 let key = (producer, id);
-                let duplicate = self.completed.get(&key).is_some_and(|done| {
-                    done.producer_arrival == received
-                        && delivery::coalesce(
-                            done.receipt.as_ref(),
-                            &endpoint.finalizers,
-                            &self.waiters,
-                        )
-                });
+                let duplicate = self
+                    .completed
+                    .get_mut(&key)
+                    .is_some_and(|done| done.coalesce(received, self.input, &mut replay));
                 if !duplicate {
                     *used = true;
-                    let mut pair = Pair(Arc::clone(source), Arc::clone(&endpoint), None);
-                    self.remember(key, received, is_parent, &mut pair);
-                    pairs.push(pair);
+                    pairs.push(Pair {
+                        client: Arc::clone(source),
+                        server: Arc::clone(&endpoint),
+                        key,
+                        producer_arrival: received,
+                        via_parent: is_parent,
+                    });
                 }
-            } else if remaining.len() < available || (is_parent && available > 0) {
-                if is_parent {
-                    fallback = Some(producer);
-                }
+            } else if is_parent && available > 0 {
+                fallback = Some(producer);
+            } else if remaining.len() < available {
                 remaining.insert(producer);
             } else if !remaining.contains(&producer) {
                 overflow = true;
             }
         }
-        if !remaining.is_empty() {
-            self.extra_links += extra_slots(remaining.len(), fallback);
-            for &producer in &remaining {
+        if acknowledged || !remaining.is_empty() {
+            replay.follow(&endpoint.finalizers, &self.waiters);
+        }
+        if !remaining.is_empty() || fallback.is_some() {
+            self.extra_links += remaining.len().saturating_sub(1);
+            for &producer in remaining.iter().chain(&fallback) {
                 self.consumers.entry(producer).or_default().insert(id);
             }
             self.pending.put(
                 slot,
                 Pending {
+                    last_input: self.input,
                     received: now,
                     delivery,
                     state: Waiting::Consumer {
@@ -481,15 +493,28 @@ impl Graph {
         pairs
     }
 
-    pub(super) fn record_pair(&mut self, Pair(client, server, receipt): Pair) {
-        let mut client = Arc::unwrap_or_clone(client);
-        if let Some(finalizer) = receipt {
-            client.finalizers.add(finalizer);
+    pub(super) fn record_pair(&mut self, pair: Pair) {
+        let receipt = self
+            .pair(
+                Arc::unwrap_or_clone(pair.client),
+                Arc::unwrap_or_clone(pair.server),
+            )
+            .expect("messaging pairs have delivery receipts");
+        self.completed.put(
+            pair.key,
+            Completion {
+                last_input: self.input,
+                producer_arrival: pair.producer_arrival,
+                via_parent: pair.via_parent,
+                receipt,
+            },
+        );
+        if self.completed.len() > self.config.store.max_items {
+            self.completed.pop_lru();
         }
-        self.pair(client, Arc::unwrap_or_clone(server));
     }
 
-    fn pair(&mut self, mut client: Endpoint, server: Endpoint) {
+    fn pair(&mut self, mut client: Endpoint, server: Endpoint) -> Option<delivery::Receipt> {
         let connection = if client.kind == SpanKind::Producer {
             "messaging_system"
         } else {
@@ -498,7 +523,7 @@ impl Graph {
         client.failed |= server.failed;
         client.dimensions.extend(server.dimensions);
         client.finalizers.merge(server.finalizers);
-        self.complete(client, server.service, server.duration, connection, "");
+        self.complete(client, server.service, server.duration, connection, "")
     }
 
     fn complete(
@@ -508,7 +533,7 @@ impl Graph {
         peer_duration: Duration,
         connection: &'static str,
         virtual_side: &'static str,
-    ) {
+    ) -> Option<delivery::Receipt> {
         let (client, server, client_duration, server_duration) = if endpoint.outbound() {
             (endpoint.service, peer, endpoint.duration, peer_duration)
         } else {
@@ -528,7 +553,7 @@ impl Graph {
             client_duration,
             server_duration,
             endpoint.finalizers,
-        );
+        )
     }
 
     fn unmatched(&mut self, endpoint: Endpoint, dropped: bool) {
@@ -579,8 +604,8 @@ impl Graph {
                 let Slot::Consumer(consumer) = slot else {
                     unreachable!("consumer slot")
                 };
-                self.extra_links -= extra_slots(remaining.len(), fallback);
-                for producer in remaining {
+                self.extra_links -= remaining.len().saturating_sub(1);
+                for producer in remaining.into_iter().chain(fallback) {
                     Self::unindex(&mut self.consumers, producer, consumer);
                 }
                 if !matched {

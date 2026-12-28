@@ -2,12 +2,13 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use vector_lib::{
     event::{
-        EventFinalizers, EventMetadata, Metric, MetricKind, MetricTags, MetricValue, metric::Bucket,
+        EventFinalizer, EventFinalizers, EventMetadata, Metric, MetricKind, MetricTags,
+        MetricValue, metric::Bucket,
     },
     opentelemetry::metrics::exponential::{self, DurationHistogram},
 };
 
-use super::ServiceGraphConfig;
+use super::{ServiceGraphConfig, delivery};
 
 /// Dimensions are in config order, always client then server. Build the
 /// output tag map once per series per flush instead of once per request.
@@ -96,7 +97,8 @@ impl Histogram {
 }
 
 // Even a single hot series can retain many input acknowledgements during
-// a long flush interval. Limit the number of references held across series.
+// a long flush interval. Limit input references across series. Each messaging
+// series has one additional delivery observer, bounded by max_series.
 pub(super) const MAX_FINALIZERS: usize = 8192;
 
 #[derive(Default)]
@@ -107,6 +109,8 @@ struct Series {
     dropped: u64,
     unpaired: u64,
     finalizers: EventFinalizers,
+    // Pairs in a series are sent together, so they can share one outcome.
+    delivery: Option<(delivery::Receipt, EventFinalizer)>,
 }
 
 #[derive(Default)]
@@ -143,11 +147,18 @@ impl Metrics {
         client: Duration,
         server: Duration,
         finalizers: EventFinalizers,
-    ) {
+    ) -> Option<delivery::Receipt> {
+        let messaging = tags.connection == "messaging_system";
         let series = self.series(config, tags, finalizers);
         series.requests += 1;
         series.client.observe(client, config);
         series.server.observe(server, config);
+        // A source can enable acknowledgements while a producer is still
+        // cached. Keep the outcome even when the first input had no notifier.
+        messaging.then(|| {
+            let (receipt, _) = series.delivery.get_or_insert_with(delivery::receipt);
+            receipt.clone()
+        })
     }
 
     pub(super) fn unmatched(
@@ -177,7 +188,12 @@ impl Metrics {
         // capacity or shutdown, so use the actual time for the entire batch.
         self.finalizer_count = 0;
         let timestamp = chrono::Utc::now();
-        for (labels, series) in self.series.drain() {
+        for (labels, mut series) in self.series.drain() {
+            // Delay attaching the observer so identical input finalizers
+            // still compare equal during fan-out.
+            if let Some((_, observer)) = series.delivery {
+                series.finalizers.add(observer);
+            }
             let failed = labels.failed == Some(true);
             let tags = labels.into_tags();
             let metadata = EventMetadata::default().with_finalizers(series.finalizers);

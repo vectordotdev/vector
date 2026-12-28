@@ -242,6 +242,7 @@ impl TaskTransform<Event> for Graph {
                     }
                 }
                 if let Some(event) = event {
+                    self.begin_input();
                     match legacy_to_typed(event, &mut ConversionReporter) {
                         Ok(traces) => {
                             for trace in traces {
