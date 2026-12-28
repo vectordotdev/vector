@@ -114,7 +114,10 @@ pub trait TaskTransform<T: EventContainer + 'static>: Send + 'static {
     /// Override it if the transform keeps working while its input is pending, e.g. on spawned
     /// tasks. It then reports its own waits through `utilization` from the returned stream's
     /// polls, e.g. by awaiting input with [`UtilizationComponentSender::wait_on`] only when no
-    /// work is in flight.
+    /// work is in flight, and no interval resend happens unless it does one.
+    ///
+    /// Only [`Transform::task`] calls an override: [`Transform::event_task`] measures the input
+    /// of the array stream it adapts.
     fn transform_with_utilization(
         self: Box<Self>,
         task: Pin<Box<dyn Stream<Item = T> + Send>>,
