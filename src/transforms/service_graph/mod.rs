@@ -3,7 +3,7 @@
 use std::{collections::HashMap, pin::Pin, time::Duration};
 
 use async_stream::stream;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt as _};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use vector_lib::{
     configurable::configurable_component,

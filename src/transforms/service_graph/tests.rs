@@ -1,14 +1,37 @@
-use vector_lib::event::{
-    Metric, MetricKind, MetricValue, TraceEvent as LegacyTrace, TraceLayout,
-    typed_trace::{Span, SpanId, SpanKind, SpanStatus, TraceEvent, TraceId},
-};
-use vector_lib::opentelemetry::{
-    metrics::metric_event_to_export_request,
-    proto::metrics::v1::{AggregationTemporality, ExponentialHistogramDataPoint, metric::Data},
+use bytes::Bytes;
+use futures::FutureExt as _;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use vector_lib::{
+    ByteSizeOf as _,
+    buffers::encoding::Encodable as _,
+    event::{
+        BatchNotifier, BatchStatus, EventArray, EventMetadata, EventStatus, Metric, MetricKind,
+        MetricValue, TraceEvent as LegacyTrace, TraceLayout,
+        metric::MetricSketch,
+        typed_trace::{
+            Attributes, DroppedCount, OtlpSpanFlags, Span, SpanId, SpanKind, SpanLink, SpanStatus,
+            TraceEvent, TraceId, TraceState,
+        },
+    },
+    metrics::AgentDDSketch,
+    opentelemetry::{
+        metrics::metric_event_to_export_request,
+        proto::{
+            common::v1::{AnyValue, KeyValue, any_value},
+            metrics::v1::{AggregationTemporality, ExponentialHistogramDataPoint, metric::Data},
+            resource::v1::Resource,
+            trace::v1::{ResourceSpans, ScopeSpans, Span as WireSpan},
+        },
+    },
 };
 use vrl::value::Value;
 
 use super::*;
+use crate::{
+    sinks::util::buffer::metrics::MetricSet, test_util::components::assert_transform_compliance,
+    transforms::test::create_topology,
+};
 
 const REQUESTS: &str = "traces_service_graph_request_total";
 const FAILED: &str = "traces_service_graph_request_failed_total";
@@ -301,8 +324,6 @@ fn a_root_server_and_its_child_expire_independently_in_either_order() {
 
 #[tokio::test]
 async fn a_replayed_root_with_a_parent_still_follows_the_virtual_edge() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     let mut graph = Graph::new(ServiceGraphConfig::default());
     let now = Instant::now();
     let mut server = event(1, SpanKind::Server, "api");
@@ -364,8 +385,6 @@ fn a_replayed_client_cannot_turn_a_pending_request_into_a_database_call() {
 
 #[test]
 fn sibling_servers_use_the_last_latency_and_report_any_failure_to_all_inputs() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     let now = Instant::now();
     for error_first in [true, false] {
         let mut graph = Graph::new(ServiceGraphConfig::default());
@@ -435,11 +454,6 @@ fn duplicate_servers_share_a_deadline_but_siblings_keep_their_own() {
 }
 
 fn flattened() -> Event {
-    use vector_lib::opentelemetry::proto::{
-        common::v1::{AnyValue, KeyValue, any_value},
-        resource::v1::Resource,
-        trace::v1::{ResourceSpans, ScopeSpans, Span as WireSpan},
-    };
     ResourceSpans {
         resource: Some(Resource {
             attributes: vec![KeyValue {
@@ -473,7 +487,6 @@ fn preserved() -> Event {
 }
 
 fn server_span() -> vrl::value::ObjectMap {
-    use bytes::Bytes;
     vrl::objectmap! {
         "traceId" => Value::Bytes(Bytes::copy_from_slice(&1_u128.to_be_bytes())),
         "spanId" => Value::Bytes(Bytes::copy_from_slice(&2_u64.to_be_bytes())),
@@ -573,9 +586,6 @@ fn consumer_and_producer_ttls_start_at_their_own_arrivals() {
 }
 
 fn linked_consumer(trace: u128) -> TraceEvent {
-    use vector_lib::event::typed_trace::{
-        Attributes, DroppedCount, OtlpSpanFlags, SpanLink, TraceState,
-    };
     let mut consumer = event(trace, SpanKind::Consumer, "worker");
     consumer.spans_mut()[0].parent_span_id = None;
     consumer.spans_mut()[0].links.push(SpanLink {
@@ -639,8 +649,6 @@ async fn idle_input_expires_and_flushes_without_waiting_for_shutdown() {
 
 #[tokio::test]
 async fn both_inputs_wait_for_all_metrics_and_observe_delivery_errors() {
-    use crate::event::{BatchNotifier, BatchStatus, EventStatus};
-
     let (client, mut client_rx) = BatchNotifier::new_with_receiver();
     let (server, mut server_rx) = BatchNotifier::new_with_receiver();
     let input = futures::stream::iter([
@@ -996,7 +1004,6 @@ fn missing_links_count_a_consumer_once_and_release_all_slots() {
 
 #[test]
 fn adaptive_increments_merge_across_flushes_and_survive_disk_buffer_encoding() {
-    use vector_lib::{ByteSizeOf, buffers::encoding::Encodable, event::EventArray};
     let mut graph = Graph::new(ServiceGraphConfig {
         exponential_histogram_max_size: 32,
         ..Default::default()
@@ -1067,7 +1074,6 @@ fn redistributing_counts_invalidates_the_adaptive_snapshot() {
 
 #[test]
 fn overflow_reaches_datadog_sketches_and_otlp_in_both_modes() {
-    use vector_lib::{event::metric::MetricSketch, metrics::AgentDDSketch};
     for size in [0, 32] {
         let mut graph = Graph::new(ServiceGraphConfig {
             exponential_histogram_max_size: size,
@@ -1114,7 +1120,6 @@ fn overflow_reaches_datadog_sketches_and_otlp_in_both_modes() {
 
 #[test]
 fn a_hot_acknowledged_series_flushes_early_and_reports_failure_to_every_input() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
     let mut graph = Graph::new(ServiceGraphConfig::default());
     let now = Instant::now();
     let mut receivers = Vec::new();
@@ -1149,11 +1154,6 @@ fn a_hot_acknowledged_series_flushes_early_and_reports_failure_to_every_input() 
 
 #[tokio::test]
 async fn trace_inputs_and_metric_outputs_work_in_a_vector_topology() {
-    use crate::{
-        test_util::components::assert_transform_compliance, transforms::test::create_topology,
-    };
-    use tokio::sync::mpsc;
-    use tokio_stream::wrappers::ReceiverStream;
     Box::pin(assert_transform_compliance(async {
         let config = ServiceGraphConfig {
             metrics_flush_interval_ms: 0,
@@ -1209,10 +1209,7 @@ async fn malformed_span_and_unsupported_layout_do_not_discard_valid_siblings() {
         .metadata_mut()
         .set_trace_layout(TraceLayout::Datadog);
     let mut invalid = server_span();
-    invalid.insert(
-        "spanId".into(),
-        Value::Bytes(bytes::Bytes::from_static(&[0; 8])),
-    );
+    invalid.insert("spanId".into(), Value::Bytes(Bytes::from_static(&[0; 8])));
     let batch = preserved_batch(vec![Value::Object(invalid), Value::Object(server_span())]);
     let graph = Box::new(Graph::new(ServiceGraphConfig::default()));
     let input = futures::stream::iter([unrelated, flattened(), batch]).boxed();
@@ -1229,8 +1226,6 @@ async fn malformed_span_and_unsupported_layout_do_not_discard_valid_siblings() {
 
 #[tokio::test]
 async fn capacity_flushes_a_single_preserved_trace_before_the_next_input() {
-    use futures::FutureExt;
-
     let graph = Box::new(Graph::new(ServiceGraphConfig {
         max_series: 1,
         ..Default::default()
@@ -1240,7 +1235,7 @@ async fn capacity_flushes_a_single_preserved_trace_before_the_next_input() {
             let mut span = server_span();
             span.insert(
                 "spanId".into(),
-                Value::Bytes(bytes::Bytes::copy_from_slice(&id.to_be_bytes())),
+                Value::Bytes(Bytes::copy_from_slice(&id.to_be_bytes())),
             );
             span.insert("kind".into(), Value::Integer(3));
             let db = vrl::objectmap! {
@@ -1430,8 +1425,6 @@ fn a_partially_tracked_consumer_counts_as_one_capacity_drop_unless_matched() {
 
 #[tokio::test]
 async fn consumer_retries_follow_in_flight_delivery_and_replace_failed_metrics() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     for producer_first in [true, false] {
         // Simulate a source reload enabling acknowledgements after the first pair.
         for initially_acknowledged in [false, true] {
@@ -1488,7 +1481,6 @@ async fn consumer_retries_follow_in_flight_delivery_and_replace_failed_metrics()
 
 #[tokio::test]
 async fn pending_duplicates_wait_for_the_original_endpoint_delivery() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
     for kind in [SpanKind::Producer, SpanKind::Consumer, SpanKind::Client] {
         let mut graph = Graph::new(ServiceGraphConfig::default());
         let now = Instant::now();
@@ -1520,7 +1512,6 @@ async fn pending_duplicates_wait_for_the_original_endpoint_delivery() {
 
 #[tokio::test]
 async fn repeated_links_in_one_acknowledged_consumer_are_not_retries() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
     let mut graph = Graph::new(ServiceGraphConfig::default());
     let now = Instant::now();
     graph.record(&event(1, SpanKind::Producer, "queue"), now);
@@ -1541,8 +1532,6 @@ async fn repeated_links_in_one_acknowledged_consumer_are_not_retries() {
 
 #[tokio::test]
 async fn copies_in_one_preserved_event_share_the_same_acknowledgement() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     for producer_first in [true, false] {
         let mut graph = Graph::new(ServiceGraphConfig::default());
         let now = Instant::now();
@@ -1576,8 +1565,6 @@ async fn copies_in_one_preserved_event_share_the_same_acknowledgement() {
 
 #[tokio::test]
 async fn a_multi_link_retry_waits_once_per_in_flight_series() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     // Each pair contributes a producer and a consumer observer. Cross the
     // early flush threshold so a retry has to follow two deliveries.
     let mut config = ServiceGraphConfig::default();
@@ -1613,8 +1600,6 @@ async fn a_multi_link_retry_waits_once_per_in_flight_series() {
 
 #[tokio::test]
 async fn distinct_consumers_in_one_replay_share_their_series_delivery() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     for (producer_first, outcome, expected) in [
         (true, EventStatus::Delivered, BatchStatus::Delivered),
         (false, EventStatus::Delivered, BatchStatus::Delivered),
@@ -1660,8 +1645,6 @@ async fn distinct_consumers_in_one_replay_share_their_series_delivery() {
 
 #[tokio::test]
 async fn replaying_both_endpoints_observes_the_replacement_delivery() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     for (producer_first, evict) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut config = ServiceGraphConfig::default();
         config.store.max_items = 1;
@@ -1704,8 +1687,6 @@ async fn replaying_both_endpoints_observes_the_replacement_delivery() {
 
 #[tokio::test]
 async fn flattened_retries_share_only_their_own_batch_delivery() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     for producer_first in [true, false] {
         // The producer-only batch sees both attempts. Rejection takes
         // precedence over an earlier transient error in Vector.
@@ -1763,8 +1744,6 @@ async fn flattened_retries_share_only_their_own_batch_delivery() {
 
 #[tokio::test]
 async fn replay_replaces_every_failed_series_even_after_tokio_would_yield() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     // A spawned task has a cooperative budget. Exceed it in a single poll.
     tokio::spawn(async {
         let mut graph = Graph::new(ServiceGraphConfig::default());
@@ -1802,8 +1781,6 @@ async fn replay_replaces_every_failed_series_even_after_tokio_would_yield() {
 
 #[test]
 fn absolute_latency_uses_one_otlp_histogram_type_across_flushes() {
-    use crate::sinks::util::buffer::metrics::MetricSet;
-
     let mut graph = Graph::new(ServiceGraphConfig {
         exponential_histogram_max_size: 32,
         ..Default::default()
@@ -1835,8 +1812,6 @@ fn absolute_latency_uses_one_otlp_histogram_type_across_flushes() {
 
 #[tokio::test]
 async fn replay_of_a_partly_matched_consumer_ignores_unrelated_failures() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     for producer_first in [true, false] {
         let mut config = ServiceGraphConfig::default();
         config.store.max_items = 3;
@@ -1895,8 +1870,6 @@ async fn replay_of_a_partly_matched_consumer_ignores_unrelated_failures() {
 
 #[tokio::test]
 async fn a_duplicate_that_gets_a_store_slot_keeps_the_first_delivery_outcome() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     let mut config = ServiceGraphConfig::default();
     config.store.max_items = 2;
     let mut graph = Graph::new(config);
@@ -1944,8 +1917,6 @@ async fn a_duplicate_that_gets_a_store_slot_keeps_the_first_delivery_outcome() {
 
 #[tokio::test]
 async fn fully_matched_duplicates_do_not_wait_twice_across_capacity_flushes() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     let mut graph = Graph::new(ServiceGraphConfig {
         max_series: 1,
         ..Default::default()
@@ -1980,8 +1951,6 @@ async fn fully_matched_duplicates_do_not_wait_twice_across_capacity_flushes() {
 
 #[tokio::test]
 async fn replay_cannot_hide_the_failure_of_an_unmatched_producer() {
-    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
-
     for scenario in ["expired", "overflow", "new link"] {
         let mut config = ServiceGraphConfig::default();
         config.store.max_items = 3;

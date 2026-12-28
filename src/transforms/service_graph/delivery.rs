@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use futures::{FutureExt, future::Shared};
+use futures::{FutureExt as _, future::Shared};
 use lru::LruCache;
 use tokio::sync::{Semaphore, oneshot};
 use vector_lib::event::{

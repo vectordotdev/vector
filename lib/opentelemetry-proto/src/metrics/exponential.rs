@@ -248,8 +248,6 @@ mod tests {
 
     #[test]
     fn inconsistent_duration_sum_cannot_bypass_explicit_validation() {
-        use vector_core::event::MetricKind;
-
         let mut histogram = DurationHistogram::new(32);
         histogram.observe(Duration::from_secs(2));
         let buckets = vec![Bucket {
