@@ -199,9 +199,8 @@ impl TagCardinalityLimit {
         let Some((metric_namespace, metric_name)) = metric_key else {
             return self.apply_global_per_tag(tag_key);
         };
-        let Some((_, per_metric)) = self.config.per_metric_limits.iter().find(|(name, cfg)| {
-            *name == metric_name && (cfg.namespace.is_none() || cfg.namespace == *metric_namespace)
-        }) else {
+        let Some(per_metric) = self.per_metric_override(metric_namespace.as_deref(), metric_name)
+        else {
             return self.apply_global_per_tag(tag_key);
         };
 
@@ -249,6 +248,17 @@ impl TagCardinalityLimit {
         })
     }
 
+    /// Looks up the `per_metric_limits` entry that applies to this metric, if any.
+    ///
+    /// `per_metric_limits` is keyed by metric name, so this is an O(1) lookup. An entry with
+    /// `namespace: None` matches every namespace; otherwise the namespace must match exactly.
+    fn per_metric_override(&self, namespace: Option<&str>, name: &str) -> Option<&PerMetricConfig> {
+        self.config
+            .per_metric_limits
+            .get(name)
+            .filter(|cfg| cfg.namespace.is_none() || cfg.namespace.as_deref() == namespace)
+    }
+
     /// Apply the top-level `per_tag_limits` (if any) on top of the global `Inner`.
     /// Used for metrics that do not match any `per_metric_limits` entry.
     fn apply_global_per_tag(&self, tag_key: &str) -> TagSettings {
@@ -270,11 +280,8 @@ impl TagCardinalityLimit {
     /// Returns the `limit_exceeded_action` that applies to this metric. Decided once per event:
     /// per-metric override if any, else global.
     fn metric_action(&self, metric_key: Option<&MetricId>) -> LimitExceededAction {
-        if let Some(id) = metric_key
-            && let Some((_, pmc)) =
-                self.config.per_metric_limits.iter().find(|(name, c)| {
-                    **name == id.1 && (c.namespace.is_none() || c.namespace == id.0)
-                })
+        if let Some((namespace, name)) = metric_key
+            && let Some(pmc) = self.per_metric_override(namespace.as_deref(), name)
         {
             return pmc.config.limit_exceeded_action;
         }
@@ -466,11 +473,9 @@ impl TagCardinalityLimit {
         let metric_key = match self.config.tracking_scope {
             TrackingScope::PerMetric => Some((metric_namespace, metric_name.clone())),
             TrackingScope::Global => {
-                let has_per_metric_config =
-                    self.config.per_metric_limits.iter().any(|(name, config)| {
-                        *name == metric_name
-                            && (config.namespace.is_none() || config.namespace == metric_namespace)
-                    });
+                let has_per_metric_config = self
+                    .per_metric_override(metric_namespace.as_deref(), &metric_name)
+                    .is_some();
                 if has_per_metric_config {
                     Some((metric_namespace, metric_name.clone()))
                 } else {
