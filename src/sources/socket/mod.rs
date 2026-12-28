@@ -1937,13 +1937,17 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_datagram_permissions() {
-        let in_path = tempfile::tempdir().unwrap().keep().join("unix_test");
+        let dir = tempfile::tempdir().unwrap();
+        let in_path = dir.path().join("unix #test");
         let (tx, _) = SourceSender::new_test();
 
-        let mut config = UnixConfig::new(in_path.clone());
-        config.socket_file_mode = Some(0o555);
-        let mode = Mode::UnixDatagram(config.into());
-        let server = SocketConfig { mode }
+        let yaml = format!(
+            "mode: unix_datagram\npath: {}\nsocket_file_mode: 0o555",
+            serde_json::to_string(&in_path).unwrap()
+        );
+        let config: SocketConfig =
+            crate::config::load(yaml.as_bytes(), crate::config::Format::Yaml).unwrap();
+        let server = config
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
@@ -2082,13 +2086,17 @@ mod test {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_stream_permissions() {
-        let in_path = tempfile::tempdir().unwrap().keep().join("unix_test");
+        let dir = tempfile::tempdir().unwrap();
+        let in_path = dir.path().join("unix #test");
         let (tx, _) = SourceSender::new_test();
 
-        let mut config = UnixConfig::new(in_path.clone());
-        config.socket_file_mode = Some(0o421);
-        let mode = Mode::UnixStream(config.into());
-        let server = SocketConfig { mode }
+        let yaml = format!(
+            "mode: unix_stream\npath: {}\nsocket_file_mode: 0o421",
+            serde_json::to_string(&in_path).unwrap()
+        );
+        let config: SocketConfig =
+            crate::config::load(yaml.as_bytes(), crate::config::Format::Yaml).unwrap();
+        let server = config
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
