@@ -2,18 +2,12 @@ use std::{
     error, fmt,
     num::{ParseFloatError, ParseIntError},
     str::Utf8Error,
-    sync::LazyLock,
 };
-
-use regex::Regex;
 
 use crate::{
     event::metric::{Metric, MetricKind, MetricTags, MetricValue, StatisticKind},
     sources::{statsd::ConversionUnit, util::extract_tag_key_and_value},
 };
-
-static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
-static NONALPHANUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-zA-Z_\-0-9\.]").unwrap());
 
 #[derive(Clone)]
 pub struct Parser {
@@ -190,14 +184,32 @@ fn parse_direction(input: &str) -> Result<Option<f64>, ParseError> {
 }
 
 fn sanitize_key(key: &str, sanitize: bool) -> String {
-    if sanitize {
-        let s = key.replace('/', "'-");
-        let s = WHITESPACE.replace_all(&s, "_");
-        let s = NONALPHANUM.replace_all(&s, "");
-        s.into()
-    } else {
-        key.to_owned()
+    if !sanitize {
+        return key.to_owned();
     }
+
+    let mut name = String::with_capacity(key.len());
+    let mut in_whitespace = false;
+    for c in key.chars() {
+        match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.' => name.push(c),
+            '/' => name.push('-'),
+            c if c.is_whitespace() => {
+                if !in_whitespace {
+                    name.push('_');
+                }
+                in_whitespace = true;
+                continue;
+            }
+            _ => {}
+        }
+        // Even discarded characters separate runs of whitespace.
+        in_whitespace = false;
+    }
+    // A long run of whitespace can shrink to a single byte. Avoid retaining
+    // the entire input allocation for the lifetime of the metric.
+    name.shrink_to_fit();
+    name
 }
 
 fn sanitize_sampling(sampling: f64) -> f64 {
@@ -486,6 +498,7 @@ mod test {
 
     #[test]
     fn sanitizing_keys() {
+        assert_eq!("a__b-c", sanitize_key("a \t@ \u{2003}b/éc", true));
         assert_eq!("foo-bar-baz", sanitize_key("foo/bar/baz", true));
         assert_eq!("foo/bar/baz", sanitize_key("foo/bar/baz", false));
         assert_eq!("foo_bar_baz", sanitize_key("foo bar  baz", true));
