@@ -419,9 +419,9 @@ fn classify_accept_error(error: &TlsError) -> AcceptErrorAction {
         | std::io::ErrorKind::ConnectionReset
         | std::io::ErrorKind::NetworkDown
         | std::io::ErrorKind::HostUnreachable
-        | std::io::ErrorKind::NetworkUnreachable
-        // `EPERM`: a firewall rule rejected the connection.
-        | std::io::ErrorKind::PermissionDenied => AcceptErrorAction::Skip,
+        | std::io::ErrorKind::NetworkUnreachable => AcceptErrorAction::Skip,
+        // `EACCES`/`EPERM` can come from a security module denying accept before the connection
+        // is dequeued, so the next accept would fail the same way: back off (the default arm).
         _ if is_peer_network_error(source) => AcceptErrorAction::Skip,
         _ if is_unusable_listener_error(source) => AcceptErrorAction::Fatal,
         _ => AcceptErrorAction::Backoff,
@@ -946,7 +946,6 @@ mod tests {
             ErrorKind::NetworkDown,
             ErrorKind::HostUnreachable,
             ErrorKind::NetworkUnreachable,
-            ErrorKind::PermissionDenied,
         ] {
             let error = TlsError::IncomingListener {
                 source: kind.into(),
@@ -970,7 +969,6 @@ mod tests {
             libc::EHOSTUNREACH,
             libc::EOPNOTSUPP,
             libc::ENETUNREACH,
-            libc::EPERM,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             libc::ENONET,
         ] {
@@ -980,7 +978,14 @@ mod tests {
             assert_eq!(classify_accept_error(&error), AcceptErrorAction::Skip);
         }
 
-        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EACCES,
+            libc::EPERM,
+        ] {
             let error = TlsError::IncomingListener {
                 source: Error::from_raw_os_error(code),
             };
