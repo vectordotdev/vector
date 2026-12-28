@@ -1497,3 +1497,116 @@ async fn distinct_consumers_in_one_replay_share_their_series_delivery() {
         assert_eq!(rx.await, expected);
     }
 }
+
+#[tokio::test]
+async fn replaying_both_endpoints_observes_the_replacement_delivery() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    for (producer_first, evict) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut config = ServiceGraphConfig::default();
+        config.store.max_items = 1;
+        let mut graph = Graph::new(config);
+        let now = Instant::now();
+        let mut trace = event(1, SpanKind::Producer, "queue");
+        let consumer = event(1, SpanKind::Consumer, "queue");
+        trace.spans_mut().push(consumer.spans()[0].clone());
+        if !producer_first {
+            trace.spans_mut().reverse();
+        }
+        graph.record(&trace, now);
+        graph.metrics.flush();
+        counter(&graph, REQUESTS, 1.0);
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Errored);
+        }
+
+        if evict {
+            graph.record(&linked_consumer(3), now);
+            graph.metrics.flush();
+            for metric in graph.metrics.ready.drain(..) {
+                metric.metadata().update_status(EventStatus::Delivered);
+            }
+        }
+
+        let (batch, mut rx) = BatchNotifier::new_with_receiver();
+        *trace.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+        graph.record(&trace, now);
+        drop((trace, batch));
+        graph.finish();
+        counter(&graph, REQUESTS, 1.0);
+        assert!(rx.try_recv().is_err());
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Delivered);
+        }
+        assert_eq!(rx.await, BatchStatus::Delivered);
+    }
+}
+
+#[test]
+fn absolute_latency_uses_one_otlp_histogram_type_across_flushes() {
+    use crate::sinks::util::buffer::metrics::MetricSet;
+
+    let mut graph = Graph::new(ServiceGraphConfig {
+        exponential_histogram_max_size: 32,
+        ..Default::default()
+    });
+    let mut set = MetricSet::default();
+    for (seconds, sum) in [(1, 1.0), (2, 3.0)] {
+        let mut client = event(1, SpanKind::Client, "shop");
+        client.spans_mut()[0].duration = Duration::from_secs(seconds);
+        let now = Instant::now();
+        graph.record(&client, now);
+        graph.record(&event(1, SpanKind::Server, "store"), now);
+        graph.metrics.flush();
+        let absolute = set.make_absolute(metric(&graph, CLIENT).clone()).unwrap();
+        let request = metric_event_to_export_request(absolute).unwrap();
+        let output = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+        assert_eq!(output.unit, "s");
+        let Some(Data::Histogram(histogram)) = &output.data else {
+            panic!("expected an explicit cumulative histogram");
+        };
+        assert_eq!(
+            histogram.aggregation_temporality,
+            AggregationTemporality::Cumulative as i32
+        );
+        assert_eq!(histogram.data_points[0].count, seconds);
+        assert_eq!(histogram.data_points[0].sum, Some(sum));
+        graph.metrics.ready.clear();
+    }
+}
+
+#[tokio::test]
+async fn replay_of_a_partly_matched_consumer_ignores_unrelated_failures() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let now = Instant::now();
+    let mut producer = event(1, SpanKind::Producer, "queue");
+    graph.record(&producer, now);
+    graph.record(&linked_consumer(2), now);
+    graph.metrics.flush();
+    for metric in graph.metrics.ready.drain(..) {
+        metric.metadata().update_status(EventStatus::Errored);
+    }
+
+    let mut consumer = linked_consumer(1);
+    let links = &mut consumer.spans_mut()[0].links;
+    let mut missing = links[0].clone();
+    missing.trace_id = TraceId::new(3).unwrap();
+    links.push(missing);
+    graph.record(&consumer, now);
+    graph.metrics.flush();
+    for metric in graph.metrics.ready.drain(..) {
+        metric.metadata().update_status(EventStatus::Delivered);
+    }
+
+    producer.spans_mut().push(consumer.spans()[0].clone());
+    let (batch, mut rx) = BatchNotifier::new_with_receiver();
+    *producer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+    graph.record(&producer, now);
+    drop((producer, batch));
+    assert!(rx.try_recv().is_err());
+    graph.finish();
+    assert_eq!(graph.metrics.ready.len(), 0);
+    assert_eq!(rx.await, BatchStatus::Delivered);
+}

@@ -48,7 +48,7 @@ generated: components: transforms: service_graph: configuration: {
 	metrics_flush_interval_ms: {
 		description: "Interval between metric flushes, in milliseconds. Zero flushes after each input event."
 		required:    false
-		type: uint: default: 60000
+		type: uint: default: 15000
 	}
 	store: {
 		description: "Limit and retention period for spans waiting for a peer."

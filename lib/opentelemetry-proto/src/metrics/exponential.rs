@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use vector_core::event::{EventMetadata, Metric, MetricValue, metric::Bucket, proto};
+use vector_core::event::{EventMetadata, Metric, MetricKind, MetricValue, metric::Bucket, proto};
 
 use crate::proto::metrics::v1::{
     ExponentialHistogramDataPoint, exponential_histogram_data_point::Buckets,
@@ -159,6 +159,11 @@ fn bucket_index(seconds: f64, scale: i32) -> i32 {
 /// Metadata can outlive a transform that edits the value. Fall back to the
 /// ordinary histogram encoder unless the complete layout and totals still fit.
 pub(super) fn data_point(metric: &Metric) -> Option<ExponentialHistogramDataPoint> {
+    // The snapshot describes one increment. A cumulative series must use
+    // fixed buckets from its first observation, even while the totals match.
+    if metric.kind() != MetricKind::Incremental {
+        return None;
+    }
     let MetricValue::AggregatedHistogram {
         buckets,
         count,

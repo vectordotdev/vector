@@ -62,6 +62,10 @@ impl Replay {
         self.0.insert(previous.clone());
     }
 
+    pub(super) fn remove(&mut self, receipt: &Receipt) {
+        self.0.remove(receipt);
+    }
+
     pub(super) fn merge(&mut self, other: Self) {
         self.0.extend(other.0);
     }

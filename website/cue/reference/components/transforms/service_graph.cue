@@ -96,7 +96,9 @@ components: transforms: service_graph: {
 				pairs to avoid counting repeated deliveries. Replays after eviction or
 				expiration can still count again. With acknowledgements enabled,
 				retries of a failed pair can produce new metrics. A duplicate that
-				arrives during delivery shares the original result.
+				arrives during delivery shares the original result. When a replay
+				includes both endpoints, it follows the delivery of the replayed pairs.
+				A producer replayed alone follows its original fan-out until expiry.
 				Each span needs a resource with a nonempty `service.name`.
 
 				For each edge, Vector emits `traces_service_graph_request_total`,
@@ -109,10 +111,11 @@ components: transforms: service_graph: {
 
 				Each histogram tracks zero durations separately and merges adjacent
 				buckets when the positive range grows beyond the configured limit.
-				OTLP exports use native exponential histograms. Vector also records
-				each observation in fixed buckets so Prometheus can add increments
-				across flushes. These buckets include overflow for Datadog sketches.
-				If a transform edits the distribution, OTLP uses the fixed buckets.
+				Send increments directly to OTLP to retain exponential histograms.
+				Vector also records fixed buckets, including overflow, for other sinks.
+				OTLP uses those buckets after conversion to cumulative metrics or
+				changes to the distribution. Leave exponential histograms disabled
+				when aggregating increments downstream to keep the OTLP type stable.
 				Memory for adaptive counts grows with the number of active label
 				sets and the bucket limit. Start with 160 buckets and avoid dimensions
 				with many unique values, such as request IDs.
@@ -128,9 +131,23 @@ components: transforms: service_graph: {
 
 				With end-to-end acknowledgements, a sender can wait for span expiration,
 				the next expiration scan, the next flush and sink delivery. The default
-				flush interval is 60 seconds. Choose intervals that fit your exporter's
+				flush interval is 15 seconds. Choose intervals that fit your exporter's
 				timeout. A sender that waits before sending the peer span can prevent
 				the spans from matching.
+				"""
+		}
+		prometheus: {
+			title: "Exporting to Prometheus"
+			body: """
+				Keep `metrics_flush_interval_ms` well below the Prometheus exporter's
+				`flush_period_secs` so a delayed flush does not reset a counter or
+				histogram. The default intervals are 15 and 60 seconds, respectively.
+
+				Dimension names preserve punctuation. For Prometheus text output,
+				use label names containing letters, digits and underscores. For example,
+				rename `client_http.method` to `client_http_method` on the Prometheus
+				branch with a `remap` transform. Check for an existing destination tag
+				before renaming it. Apply the same rule to server dimensions.
 				"""
 		}
 		expiration: {

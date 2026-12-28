@@ -55,6 +55,16 @@ struct Pending {
 }
 
 impl Pending {
+    // A batch containing both endpoints follows those pairs. The producer's
+    // lifetime result also includes unrelated consumers and earlier failures.
+    // If the producer came first remove its wait, otherwise prevent it.
+    fn follow_pairs(&mut self, input: u64, batch: &mut delivery::Replay) {
+        self.last_input = input;
+        if let Some(receipt) = &self.delivery {
+            batch.remove(receipt);
+        }
+    }
+
     fn follow(&mut self, input: u64, retry: &EventFinalizers, replay: &mut delivery::Replay) {
         if retry.is_empty() || self.last_input == input {
             return;
@@ -404,6 +414,28 @@ impl Graph {
             })
     }
 
+    // A consumer still waiting for some links already has an observer
+    // covering its own matched outputs. Only suppress the wider producer
+    // receipt for links known to have matched this live producer.
+    fn follow_matched_links(&mut self, consumer: Id, links: impl Iterator<Item = Id>) {
+        for id in links {
+            if let Some(done) = self.completed.peek(&(id, consumer))
+                && let Some(producer) = self.pending.peek_mut(&Slot::Producer(id))
+                && done.producer_arrival == producer.received
+            {
+                producer.follow_pairs(self.input, &mut self.replay);
+            }
+        }
+    }
+
+    fn waiting_producer(pending: &mut Pending) -> Arc<Endpoint> {
+        let Waiting::Producer { endpoint, matched } = &mut pending.state else {
+            unreachable!("producer slot")
+        };
+        *matched = true;
+        Arc::clone(endpoint)
+    }
+
     fn consumer(
         &mut self,
         links: impl Iterator<Item = Id>,
@@ -413,13 +445,16 @@ impl Graph {
         now: Instant,
     ) -> Vec<Pair> {
         let slot = Slot::Consumer(id);
+        let acknowledged = !endpoint.finalizers.is_empty();
         if let Some(pending) = self.pending.peek_mut(&slot) {
             pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
+            if acknowledged && matches!(pending.state, Waiting::Consumer { matched: true, .. }) {
+                self.follow_matched_links(id, links);
+            }
             return Vec::new();
         }
         let parent_won = parent.is_some_and(|p| self.parent_won(p, id));
         let mut pairs = Vec::new();
-        let acknowledged = !endpoint.finalizers.is_empty();
         let mut replay = delivery::Replay::default();
         let mut seen = HashSet::new();
         let multiple_links = links.size_hint().0 > 1;
@@ -440,16 +475,7 @@ impl Graph {
             if is_parent && (matched || remaining.contains(&producer)) {
                 continue;
             }
-            if let Some(Pending {
-                received,
-                state:
-                    Waiting::Producer {
-                        endpoint: source,
-                        matched: used,
-                    },
-                ..
-            }) = self.pending.peek_mut(&Slot::Producer(producer))
-            {
+            if let Some(pending) = self.pending.peek_mut(&Slot::Producer(producer)) {
                 // At most one delivery waiter per live producer, even for
                 // repeated links inside a single span.
                 if multiple_links && !seen.insert(producer) {
@@ -459,19 +485,20 @@ impl Graph {
                     remaining.clear();
                 }
                 matched = true;
-                let received = *received;
+                if acknowledged {
+                    pending.follow_pairs(self.input, &mut self.replay);
+                }
                 let key = (producer, id);
                 let duplicate = self
                     .completed
                     .get_mut(&key)
-                    .is_some_and(|done| done.coalesce(received, self.input, &mut replay));
+                    .is_some_and(|done| done.coalesce(pending.received, self.input, &mut replay));
                 if !duplicate {
-                    *used = true;
                     pairs.push(Pair {
-                        client: Arc::clone(source),
+                        client: Self::waiting_producer(pending),
                         server: Arc::clone(&endpoint),
                         key,
-                        producer_arrival: received,
+                        producer_arrival: pending.received,
                         via_parent: is_parent,
                     });
                 }

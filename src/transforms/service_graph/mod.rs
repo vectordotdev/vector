@@ -110,7 +110,7 @@ impl Default for ServiceGraphConfig {
             ],
             virtual_node_extra_label: false,
             store_expiration_loop_ms: 2000,
-            metrics_flush_interval_ms: 60_000,
+            metrics_flush_interval_ms: 15_000,
             max_series: 10_000,
         }
     }
