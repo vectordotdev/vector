@@ -296,6 +296,14 @@ impl Encoder<Framer> {
         Ok(())
     }
 
+    /// Forwards to [`OtlpSerializer::set_allow_empty_trace_output`].
+    #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
+    pub const fn set_allow_empty_otlp_trace_output(&mut self, allow: bool) {
+        if let Serializer::Otlp(serializer) = &mut self.serializer {
+            serializer.set_allow_empty_trace_output(allow);
+        }
+    }
+
     /// Get the framer.
     #[must_use]
     pub const fn framer(&self) -> &Framer {
@@ -398,6 +406,13 @@ impl tokio_util::codec::Encoder<Event> for Encoder<Framer> {
         let mut payload = buffer.split_off(len);
 
         self.serialize_at_start(event, &mut payload)?;
+
+        // Skip framing when an opted-in OTLP trace serialized to zero bytes.
+        #[cfg(all(feature = "opentelemetry", feature = "typed-trace"))]
+        if matches!(self.serializer, Serializer::Otlp(_)) && payload.is_empty() {
+            buffer.unsplit(payload);
+            return Ok(());
+        }
 
         // Frame the serialized event.
         self.framer.encode((), &mut payload).map_err(|error| {
