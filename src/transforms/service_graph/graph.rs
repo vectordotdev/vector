@@ -124,14 +124,14 @@ impl Completion {
             return false;
         }
         if self.last_input == input {
-            // A slot may have opened since the first copy. If this copy
-            // starts waiting for more links, its observer must also cover
-            // the original match. Replay deduplicates shared receipts.
-            replay.wait_for(&self.receipt);
             return true;
         }
+        if !replay.coalesce(&self.receipt) {
+            // The new attempt will replace this receipt in record_pair.
+            return false;
+        }
         self.last_input = input;
-        replay.coalesce(&self.receipt)
+        true
     }
 }
 
@@ -432,6 +432,24 @@ impl Graph {
         }
     }
 
+    // A later copy can gain a slot while the input is being drained. Only
+    // that new pending endpoint needs to inherit the earlier matches. Fully
+    // matched copies already share the original input's finalizers.
+    fn inherit_matches(
+        &self,
+        consumer: Id,
+        producers: &HashSet<Id>,
+        replay: &mut delivery::Replay,
+    ) {
+        for &producer in producers {
+            if let Some(done) = self.completed.peek(&(producer, consumer))
+                && done.last_input == self.input
+            {
+                replay.wait_for(&done.receipt);
+            }
+        }
+    }
+
     fn waiting_producer(pending: &mut Pending) -> Arc<Endpoint> {
         let Waiting::Producer { endpoint, matched } = &mut pending.state else {
             unreachable!("producer slot")
@@ -515,8 +533,7 @@ impl Graph {
             }
         }
         if !remaining.is_empty() {
-            // This endpoint has its own observer. A later retry of the
-            // pending links must also see its earlier delivery outcomes.
+            self.inherit_matches(id, &seen, &mut replay);
             replay.follow(&endpoint.finalizers, &self.waiters);
         } else if acknowledged {
             self.replay.merge(replay);

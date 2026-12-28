@@ -1659,3 +1659,39 @@ async fn a_duplicate_that_gets_a_store_slot_keeps_the_first_delivery_outcome() {
     assert_eq!(graph.metrics.ready.len(), 0);
     assert_eq!(rx.await, BatchStatus::Errored);
 }
+
+#[tokio::test]
+async fn fully_matched_duplicates_do_not_wait_twice_across_capacity_flushes() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    let mut graph = Graph::new(ServiceGraphConfig {
+        max_series: 1,
+        ..Default::default()
+    });
+    let now = Instant::now();
+    graph.record(&event(1, SpanKind::Producer, "queue"), now);
+    let (batch, rx) = BatchNotifier::new_with_receiver();
+    let mut input = linked_consumer(2);
+    *input.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+    let spans = input.spans_mut();
+    let mut consumer = spans.pop().unwrap();
+    // Alternating status forces a new series and delivery on every pair.
+    for idx in 0..=metrics::MAX_FINALIZERS {
+        consumer.span_id = SpanId::new(idx as u64 + 2).unwrap();
+        consumer.status = if idx % 2 == 0 {
+            SpanStatus::Error(String::new())
+        } else {
+            SpanStatus::default()
+        };
+        spans.extend([consumer.clone(), consumer.clone()]);
+    }
+    let available = graph.available_waiters();
+    graph.record(&input, now);
+    drop((input, batch));
+    assert_eq!(graph.available_waiters(), available);
+    graph.finish();
+    for metric in graph.metrics.ready.drain(..) {
+        metric.metadata().update_status(EventStatus::Delivered);
+    }
+    assert_eq!(rx.await, BatchStatus::Delivered);
+}
