@@ -98,7 +98,9 @@ enum Waiting {
         remaining: HashSet<Id>,
         fallback: Option<Id>,
         overflow: bool,
-        matched: bool,
+        // The first possible expiry of a matched producer is one TTL
+        // after this time. No per-link delivery history is needed.
+        oldest_match: Option<Instant>,
     },
 }
 
@@ -352,7 +354,7 @@ impl Graph {
                     endpoint,
                     remaining,
                     fallback,
-                    matched,
+                    oldest_match,
                     ..
                 } = &mut pending.state
                 else {
@@ -365,7 +367,7 @@ impl Graph {
                     producer_arrival: now,
                     via_parent: *fallback == Some(id),
                 });
-                *matched = true;
+                oldest_match.get_or_insert(now);
                 let previous_extra = remaining.len().saturating_sub(1);
                 remaining.remove(&id);
                 // The parent is a fallback, never an additional producer.
@@ -418,14 +420,28 @@ impl Graph {
             })
     }
 
-    // A consumer still waiting for some links already has an observer
-    // covering its own matched outputs. Only suppress the wider producer
-    // receipt for links known to have matched this live producer.
-    fn follow_matched_links(&mut self, consumer: Id, links: impl Iterator<Item = Id>) {
+    // A pending consumer's delivery covers the links it matched, even
+    // after their pair receipts leave the cache. Until the oldest match
+    // expires, every live link must have matched unless the store overflowed.
+    // Otherwise require a producer that predates the consumer or a receipt
+    // from this generation of the producer.
+    fn follow_matched_links(
+        &mut self,
+        consumer: Id,
+        arrival: Instant,
+        all_live_links_matched: bool,
+        links: impl Iterator<Item = Id>,
+    ) {
         for id in links {
-            if let Some(done) = self.completed.peek(&(id, consumer))
-                && let Some(producer) = self.pending.peek_mut(&Slot::Producer(id))
-                && done.producer_arrival == producer.received
+            let Some(producer) = self.pending.peek_mut(&Slot::Producer(id)) else {
+                continue;
+            };
+            if all_live_links_matched
+                || producer.received < arrival
+                || self
+                    .completed
+                    .peek(&(id, consumer))
+                    .is_some_and(|done| done.producer_arrival == producer.received)
             {
                 producer.follow_pairs(self.input, &mut self.replay);
             }
@@ -470,8 +486,16 @@ impl Graph {
         let acknowledged = !endpoint.finalizers.is_empty();
         if let Some(pending) = self.pending.peek_mut(&slot) {
             pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
-            if acknowledged && matches!(pending.state, Waiting::Consumer { matched: true, .. }) {
-                self.follow_matched_links(id, links);
+            if acknowledged
+                && let Waiting::Consumer {
+                    oldest_match: Some(oldest),
+                    overflow,
+                    ..
+                } = pending.state
+            {
+                let arrival = pending.received;
+                let all_live_links_matched = !overflow && now.duration_since(oldest) < self.ttl;
+                self.follow_matched_links(id, arrival, all_live_links_matched, links);
             }
             return Vec::new();
         }
@@ -483,7 +507,7 @@ impl Graph {
         let delivery = multiple_links.then(|| delivery::track(&mut endpoint.finalizers));
         let endpoint = Arc::new(endpoint);
         let mut remaining = HashSet::new();
-        let mut matched = false;
+        let mut oldest_match: Option<Instant> = None;
         let mut overflow = false;
         let available = self.config.store.max_items - self.pending.len() - self.extra_links;
         let mut fallback = None;
@@ -494,7 +518,7 @@ impl Graph {
             .map(|id| (id, false))
             .chain(parent.map(|id| (id, true)))
         {
-            if is_parent && (matched || remaining.contains(&producer)) {
+            if is_parent && (oldest_match.is_some() || remaining.contains(&producer)) {
                 continue;
             }
             if let Some(pending) = self.pending.peek_mut(&Slot::Producer(producer)) {
@@ -506,7 +530,7 @@ impl Graph {
                 if is_parent {
                     remaining.clear();
                 }
-                matched = true;
+                oldest_match = Some(oldest_match.unwrap_or(now).min(pending.received));
                 if acknowledged {
                     pending.follow_pairs(self.input, &mut self.replay);
                 }
@@ -554,11 +578,11 @@ impl Graph {
                         remaining,
                         fallback,
                         overflow,
-                        matched,
+                        oldest_match,
                     },
                 },
             );
-        } else if !matched {
+        } else if oldest_match.is_none() {
             self.unmatched(Arc::unwrap_or_clone(endpoint), overflow);
         }
         pairs
@@ -668,7 +692,7 @@ impl Graph {
             Waiting::Consumer {
                 endpoint,
                 remaining,
-                matched,
+                oldest_match,
                 fallback,
                 overflow,
             } => {
@@ -679,7 +703,7 @@ impl Graph {
                 for producer in remaining.into_iter().chain(fallback) {
                     Self::unindex(&mut self.consumers, producer, consumer);
                 }
-                if !matched {
+                if oldest_match.is_none() {
                     self.unmatched(Arc::unwrap_or_clone(endpoint), overflow);
                 }
                 return true;

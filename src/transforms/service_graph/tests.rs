@@ -1579,36 +1579,60 @@ fn absolute_latency_uses_one_otlp_histogram_type_across_flushes() {
 async fn replay_of_a_partly_matched_consumer_ignores_unrelated_failures() {
     use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
 
-    let mut graph = Graph::new(ServiceGraphConfig::default());
-    let now = Instant::now();
-    let mut producer = event(1, SpanKind::Producer, "queue");
-    graph.record(&producer, now);
-    graph.record(&linked_consumer(2), now);
-    graph.metrics.flush();
-    for metric in graph.metrics.ready.drain(..) {
-        metric.metadata().update_status(EventStatus::Errored);
-    }
+    for producer_first in [true, false] {
+        let mut config = ServiceGraphConfig::default();
+        config.store.max_items = 3;
+        let mut graph = Graph::new(config);
+        let now = Instant::now();
+        let later = now + Duration::from_millis(1);
+        let last = later + Duration::from_millis(1);
+        let mut producer = event(1, SpanKind::Producer, "queue");
+        let mut consumer = linked_consumer(1);
+        let links = &mut consumer.spans_mut()[0].links;
+        for id in [2, 3] {
+            let mut link = links[0].clone();
+            link.trace_id = TraceId::new(id).unwrap();
+            links.push(link);
+        }
+        graph.record(&event(2, SpanKind::Producer, "other"), now);
 
-    let mut consumer = linked_consumer(1);
-    let links = &mut consumer.spans_mut()[0].links;
-    let mut missing = links[0].clone();
-    missing.trace_id = TraceId::new(3).unwrap();
-    links.push(missing);
-    graph.record(&consumer, now);
-    graph.metrics.flush();
-    for metric in graph.metrics.ready.drain(..) {
-        metric.metadata().update_status(EventStatus::Delivered);
-    }
+        if producer_first {
+            graph.record(&producer, later);
+            graph.record(&consumer, last);
+        } else {
+            graph.record(&consumer, later);
+            graph.record(&producer, last);
+        }
+        graph.metrics.flush();
+        assert_eq!(graph.metrics.ready.len(), 6);
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Delivered);
+        }
 
-    producer.spans_mut().push(consumer.spans()[0].clone());
-    let (batch, mut rx) = BatchNotifier::new_with_receiver();
-    *producer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
-    graph.record(&producer, now);
-    drop((producer, batch));
-    assert!(rx.try_recv().is_err());
-    graph.finish();
-    assert_eq!(graph.metrics.ready.len(), 0);
-    assert_eq!(rx.await, BatchStatus::Delivered);
+        // Unrelated failures evict the completed pair while the consumer
+        // still waits on its other link.
+        for id in [4, 5, 6] {
+            graph.record(&linked_consumer(id), last);
+        }
+        graph.metrics.flush();
+        counter(&graph, REQUESTS, 3.0);
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Errored);
+        }
+
+        producer.spans_mut().push(consumer.spans()[0].clone());
+        if !producer_first {
+            producer.spans_mut().reverse();
+        }
+        let (batch, mut rx) = BatchNotifier::new_with_receiver();
+        *producer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+        graph.record(&producer, last);
+        drop((producer, batch));
+        assert!(rx.try_recv().is_err());
+        graph.finish();
+        assert_eq!(graph.metrics.ready.len(), 0);
+        assert_eq!(rx.await, BatchStatus::Delivered);
+    }
 }
 
 #[tokio::test]
@@ -1694,4 +1718,59 @@ async fn fully_matched_duplicates_do_not_wait_twice_across_capacity_flushes() {
         metric.metadata().update_status(EventStatus::Delivered);
     }
     assert_eq!(rx.await, BatchStatus::Delivered);
+}
+
+#[tokio::test]
+async fn replay_cannot_hide_the_failure_of_an_unmatched_producer() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    for overflow in [false, true] {
+        let mut config = ServiceGraphConfig::default();
+        config.store.max_items = 3;
+        config.store.ttl_ms = 100;
+        let mut graph = Graph::new(config);
+        let now = Instant::now();
+        let mut producer = event(1, SpanKind::Producer, "queue");
+        let mut consumer = linked_consumer(1);
+        let links = &mut consumer.spans_mut()[0].links;
+        for id in [2, 3] {
+            let mut link = links[0].clone();
+            link.trace_id = TraceId::new(id).unwrap();
+            links.insert(0, link);
+        }
+        graph.record(&event(2, SpanKind::Producer, "other"), now);
+
+        let replay_at = if overflow {
+            // No slot for link 1. Free one in the same batch, so the
+            // producer has the same timestamp without matching the consumer.
+            graph.record(&event(4, SpanKind::Client, "client"), now);
+            graph.record(&consumer, now);
+            graph.record(&event(4, SpanKind::Server, "server"), now);
+            now
+        } else {
+            // Both producers expire just before the consumer. Reusing
+            // the ID must not reuse the old pair's successful receipt.
+            graph.record(&producer, now);
+            graph.record(&consumer, now + Duration::from_millis(1));
+            now + Duration::from_millis(100)
+        };
+        graph.metrics.flush();
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Delivered);
+        }
+
+        graph.record(&producer, replay_at);
+        producer.spans_mut().push(consumer.spans()[0].clone());
+        let (batch, mut rx) = BatchNotifier::new_with_receiver();
+        *producer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+        graph.record(&producer, replay_at);
+        drop((producer, batch));
+        graph.finish();
+        counter(&graph, UNPAIRED, 1.0);
+        assert!(rx.try_recv().is_err());
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Rejected);
+        }
+        assert_eq!(rx.await, BatchStatus::Rejected);
+    }
 }
