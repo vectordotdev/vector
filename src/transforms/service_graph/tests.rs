@@ -274,6 +274,103 @@ fn root_server_creates_user_but_messaging_does_not_create_virtual_nodes() {
     );
 }
 
+#[test]
+fn a_root_server_and_its_child_expire_independently_in_either_order() {
+    let now = Instant::now();
+    let mut root = event(1, SpanKind::Server, "root");
+    root.spans_mut()[0].span_id = SpanId::new(1).unwrap();
+    root.spans_mut()[0].parent_span_id = None;
+    let child = event(1, SpanKind::Server, "child");
+    for (first, second) in [(&root, &child), (&child, &root)] {
+        let mut graph = Graph::new(ServiceGraphConfig::default());
+        graph.record(first, now);
+        graph.record(second, now);
+        graph.finish();
+        counter(&graph, REQUESTS, 1.0);
+        counter(&graph, UNPAIRED, 1.0);
+        assert_eq!(
+            metric(&graph, REQUESTS).tag_value("server").as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            metric(&graph, UNPAIRED).tag_value("server").as_deref(),
+            Some("child")
+        );
+    }
+}
+
+#[test]
+fn sibling_servers_use_the_last_latency_and_report_any_failure_to_all_inputs() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    let now = Instant::now();
+    for error_first in [true, false] {
+        let mut graph = Graph::new(ServiceGraphConfig::default());
+        let mut failed = event(1, SpanKind::Server, "failed");
+        failed.spans_mut()[0].status = SpanStatus::Error("failed".into());
+        let mut ok = event(1, SpanKind::Server, "ok");
+        ok.spans_mut()[0].span_id = SpanId::new(3).unwrap();
+        ok.spans_mut()[0].duration = Duration::from_millis(20);
+        let (first, last, label, latency) = if error_first {
+            (failed, ok, "ok", 0.020)
+        } else {
+            (ok, failed, "failed", 0.005)
+        };
+        let mut receivers = Vec::new();
+        for mut trace in [first, last, event(1, SpanKind::Client, "client")] {
+            let (batch, rx) = BatchNotifier::new_with_receiver();
+            *trace.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+            graph.record(&trace, now);
+            receivers.push(rx);
+        }
+        graph.finish();
+        counter(&graph, REQUESTS, 1.0);
+        counter(&graph, FAILED, 1.0);
+        assert_eq!(
+            metric(&graph, REQUESTS).tag_value("server").as_deref(),
+            Some(label)
+        );
+        let MetricValue::AggregatedHistogram { count, sum, .. } = metric(&graph, SERVER).value()
+        else {
+            panic!("expected a histogram");
+        };
+        assert_eq!((*count, *sum), (1, Some(latency)));
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Errored);
+        }
+        for mut rx in receivers {
+            assert_eq!(rx.try_recv(), Ok(BatchStatus::Errored));
+        }
+    }
+}
+
+#[test]
+fn duplicate_servers_share_a_deadline_but_siblings_keep_their_own() {
+    let mut graph = Graph::new(ServiceGraphConfig::default());
+    let start = Instant::now();
+    let first = event(1, SpanKind::Server, "first");
+    let mut second = event(1, SpanKind::Server, "second");
+    second.spans_mut()[0].span_id = SpanId::new(3).unwrap();
+    graph.record(&first, start);
+    graph.record(&second, start + Duration::from_secs(1));
+    graph.record(&first, start + Duration::from_secs(1));
+    graph.record(
+        &event(1, SpanKind::Client, "shop"),
+        start + Duration::from_secs(2),
+    );
+    graph.finish();
+    counter(&graph, UNPAIRED, 1.0);
+    counter(&graph, REQUESTS, 1.0);
+    assert_eq!(
+        metric(&graph, UNPAIRED).tag_value("server").as_deref(),
+        Some("first")
+    );
+    assert_eq!(
+        metric(&graph, REQUESTS).tag_value("server").as_deref(),
+        Some("second")
+    );
+}
+
 fn flattened() -> Event {
     use vector_lib::opentelemetry::proto::{
         common::v1::{AnyValue, KeyValue, any_value},
@@ -1540,6 +1637,104 @@ async fn replaying_both_endpoints_observes_the_replacement_delivery() {
         }
         assert_eq!(rx.await, BatchStatus::Delivered);
     }
+}
+
+#[tokio::test]
+async fn flattened_retries_share_only_their_own_batch_delivery() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    for producer_first in [true, false] {
+        // The producer-only batch sees both attempts. Rejection takes
+        // precedence over an earlier transient error in Vector.
+        for (status, expected, producer_only) in [
+            (
+                EventStatus::Delivered,
+                BatchStatus::Delivered,
+                BatchStatus::Errored,
+            ),
+            (
+                EventStatus::Rejected,
+                BatchStatus::Rejected,
+                BatchStatus::Rejected,
+            ),
+        ] {
+            let mut graph = Graph::new(ServiceGraphConfig::default());
+            let now = Instant::now();
+            let mut producer = event(1, SpanKind::Producer, "queue");
+            let mut consumer = event(1, SpanKind::Consumer, "worker");
+            graph.record(&producer, now);
+            graph.record(&consumer, now);
+            graph.metrics.flush();
+            for metric in graph.metrics.ready.drain(..) {
+                metric.metadata().update_status(EventStatus::Errored);
+            }
+
+            let (batch, mut rx) = BatchNotifier::new_with_receiver();
+            *producer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+            *consumer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+            let (first, last) = if producer_first {
+                (producer, consumer)
+            } else {
+                (consumer, producer)
+            };
+            graph.record(&first, now);
+
+            // An interleaved producer-only retry still needs the original result.
+            let (other, other_rx) = BatchNotifier::new_with_receiver();
+            let mut alone = event(1, SpanKind::Producer, "queue");
+            *alone.metadata_mut() = EventMetadata::default().with_batch_notifier(&other);
+            graph.record(&alone, now);
+            graph.record(&last, now);
+            drop((batch, first, last, other, alone));
+            graph.finish();
+            counter(&graph, REQUESTS, 1.0);
+            assert!(rx.try_recv().is_err());
+            for metric in graph.metrics.ready.drain(..) {
+                metric.metadata().update_status(status);
+            }
+            assert_eq!(rx.await, expected);
+            assert_eq!(other_rx.await, producer_only);
+        }
+    }
+}
+
+#[tokio::test]
+async fn replay_replaces_every_failed_series_even_after_tokio_would_yield() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    // A spawned task has a cooperative budget. Exceed it in a single poll.
+    tokio::spawn(async {
+        let mut graph = Graph::new(ServiceGraphConfig::default());
+        let now = Instant::now();
+        let mut consumer = linked_consumer(201);
+        let links = &mut consumer.spans_mut()[0].links;
+        for id in 1..=200 {
+            graph.record(&event(id, SpanKind::Producer, &format!("queue{id}")), now);
+            if id > 1 {
+                let mut link = links[0].clone();
+                link.trace_id = TraceId::new(id).unwrap();
+                links.push(link);
+            }
+        }
+        graph.record(&consumer, now);
+        graph.metrics.flush();
+        assert_eq!(graph.metrics.ready.len(), 600);
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Errored);
+        }
+        let (batch, rx) = BatchNotifier::new_with_receiver();
+        *consumer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+        graph.record(&consumer, now);
+        drop((batch, consumer));
+        graph.finish();
+        assert_eq!(graph.metrics.ready.len(), 600);
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(EventStatus::Delivered);
+        }
+        assert_eq!(rx.await, BatchStatus::Delivered);
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

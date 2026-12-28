@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -11,6 +11,7 @@ use vector_lib::event::{
     EventFinalizers,
     typed_trace::{AttrValue, Resource, Span, SpanId, SpanKind, SpanStatus, TraceEvent, TraceId},
 };
+use vector_lib::finalization::BatchId;
 
 use super::{
     ServiceGraphConfig, delivery,
@@ -23,7 +24,8 @@ struct Id(TraceId, SpanId);
 /// One slot per pending endpoint. A linked consumer can wait on several producers.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Slot {
-    Request(Id),
+    Client(Id),
+    Server(Id),
     Producer(Id),
     Consumer(Id),
 }
@@ -58,10 +60,19 @@ impl Pending {
     // A batch containing both endpoints follows those pairs. The producer's
     // lifetime result also includes unrelated consumers and earlier failures.
     // If the producer came first remove its wait, otherwise prevent it.
-    fn follow_pairs(&mut self, input: u64, batch: &mut delivery::Replay) {
+    fn follow_pairs(
+        &mut self,
+        input: u64,
+        replay: &mut delivery::Replay,
+        batches: &mut delivery::ProducerBatches,
+        batch: Option<&BatchId>,
+    ) {
         self.last_input = input;
         if let Some(receipt) = &self.delivery {
-            batch.remove(receipt);
+            replay.remove(receipt);
+            if let Some(batch) = batch {
+                batches.paired(receipt, batch);
+            }
         }
     }
 
@@ -72,7 +83,7 @@ impl Pending {
         self.last_input = input;
         let receipt = self.delivery.get_or_insert_with(|| {
             let endpoint = match &mut self.state {
-                Waiting::Request(endpoint) => endpoint,
+                Waiting::Request { endpoint, .. } => endpoint,
                 Waiting::Producer { endpoint, .. } | Waiting::Consumer { endpoint, .. } => {
                     Arc::make_mut(endpoint)
                 }
@@ -84,7 +95,10 @@ impl Pending {
 }
 
 enum Waiting {
-    Request(Endpoint),
+    Request {
+        endpoint: Endpoint,
+        parent: Option<Id>,
+    },
     // Producers remain available for fan-out until their own deadline.
     Producer {
         endpoint: Arc<Endpoint>,
@@ -141,6 +155,9 @@ pub(super) struct Graph {
     // All slots have the same TTL. Only peek (never promote) on lookup so
     // arrival order is also expiration order, even for duplicate spans.
     pending: LruCache<Slot, Pending>,
+    // Index children by parent only for matching. Each server has its own
+    // slot, lifetime and acknowledgement, including those without a parent.
+    servers: HashMap<Id, VecDeque<SpanId>>,
     consumers: HashMap<Id, HashSet<Id>>,
     extra_links: usize,
     // Bounded independently so remembering a match never displaces a span.
@@ -150,6 +167,7 @@ pub(super) struct Graph {
     // identity so reused span IDs cannot inherit an earlier match.
     partial_matches: LruCache<(delivery::Receipt, delivery::Receipt), ()>,
     waiters: Arc<Semaphore>,
+    batches: delivery::ProducerBatches,
     // All spans from one preserved event share the same finalizers.
     // Register at most one waiter per endpoint or pair for that input.
     input: u64,
@@ -185,6 +203,7 @@ impl Graph {
             // Enforce max_items explicitly so a full store rejects new spans
             // instead of silently evicting existing ones. Allocate on demand.
             pending: LruCache::unbounded(),
+            servers: HashMap::new(),
             consumers: HashMap::new(),
             extra_links: 0,
             completed: LruCache::unbounded(),
@@ -192,6 +211,7 @@ impl Graph {
             input: 0,
             replay: delivery::Replay::default(),
             waiters: Arc::new(Semaphore::new(max_waiters)),
+            batches: delivery::ProducerBatches::new(max_waiters),
             dimension_names,
         }
     }
@@ -284,11 +304,7 @@ impl Graph {
                 self.consumer(links, parent, id, endpoint, now)
             }
             _ => {
-                self.request(
-                    if outbound { id } else { parent.unwrap_or(id) },
-                    endpoint,
-                    now,
-                );
+                self.request(id, parent, endpoint, now);
                 Vec::new()
             }
         }
@@ -298,35 +314,73 @@ impl Graph {
         self.pending.len() + self.extra_links >= self.config.store.max_items
     }
 
-    fn request(&mut self, id: Id, endpoint: Endpoint, now: Instant) {
-        let slot = Slot::Request(id);
+    fn request(&mut self, id: Id, parent: Option<Id>, mut endpoint: Endpoint, now: Instant) {
+        let client = endpoint.kind == SpanKind::Client;
+        let slot = if client {
+            Slot::Client(id)
+        } else {
+            Slot::Server(id)
+        };
         if let Some(pending) = self.pending.peek_mut(&slot) {
-            if matches!(&pending.state, Waiting::Request(other) if other.kind == endpoint.kind) {
-                pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
+            pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
+            return;
+        }
+
+        if client {
+            if let Some(mut servers) = self.servers.remove(&id) {
+                // Alloy uses the latest server's latency and labels, but a
+                // failure on any server makes the whole request a failure.
+                let last = servers.pop_back().expect("nonempty server index");
+                let server = self.take_server(id.0, last);
+                for other in servers {
+                    let sibling = self.take_server(id.0, other);
+                    endpoint.failed |= sibling.failed;
+                    endpoint.finalizers.merge(sibling.finalizers);
+                }
+                self.pair(endpoint, server);
                 return;
             }
-            let Waiting::Request(other) = self.pending.pop(&slot).expect("present above").state
+        } else if let Some(parent) = parent
+            && let Some(pending) = self.pending.pop(&Slot::Client(parent))
+        {
+            let Waiting::Request {
+                endpoint: client, ..
+            } = pending.state
             else {
-                unreachable!("request slot")
+                unreachable!("client slot")
             };
-            if endpoint.outbound() {
-                self.pair(endpoint, other);
-            } else {
-                self.pair(other, endpoint);
-            }
-        } else if self.full() {
-            self.unmatched(endpoint, true);
-        } else {
-            self.pending.put(
-                slot,
-                Pending {
-                    last_input: self.input,
-                    received: now,
-                    state: Waiting::Request(endpoint),
-                    delivery: None,
-                },
-            );
+            self.pair(client, endpoint);
+            return;
         }
+
+        if self.full() {
+            self.unmatched(endpoint, true);
+            return;
+        }
+        let parent = if client { None } else { parent };
+        if let Some(parent) = parent {
+            self.servers.entry(parent).or_default().push_back(id.1);
+        }
+        self.pending.put(
+            slot,
+            Pending {
+                last_input: self.input,
+                received: now,
+                state: Waiting::Request { endpoint, parent },
+                delivery: None,
+            },
+        );
+    }
+
+    fn take_server(&mut self, trace: TraceId, span: SpanId) -> Endpoint {
+        let pending = self
+            .pending
+            .pop(&Slot::Server(Id(trace, span)))
+            .expect("indexed server");
+        let Waiting::Request { endpoint, .. } = pending.state else {
+            unreachable!("server slot")
+        };
+        endpoint
     }
 
     fn unindex(consumers: &mut HashMap<Id, HashSet<Id>>, producer: Id, consumer: Id) {
@@ -340,7 +394,12 @@ impl Graph {
     fn producer(&mut self, id: Id, mut producer: Endpoint, now: Instant) -> Vec<Pair> {
         let slot = Slot::Producer(id);
         if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(self.input, &producer.finalizers, &mut self.replay);
+            if !producer.finalizers.is_empty() && pending.last_input != self.input {
+                pending.last_input = self.input;
+                let receipt = pending.delivery.as_ref().expect("producer receipt");
+                self.batches
+                    .follow(receipt, producer.finalizers.batch_id(), &mut self.replay);
+            }
             return Vec::new();
         }
         // A later retry may need the outcome of earlier fan-out, even
@@ -438,6 +497,7 @@ impl Graph {
     fn follow_matched_links(
         &mut self,
         consumer: &delivery::Receipt,
+        batch: Option<&BatchId>,
         links: impl Iterator<Item = Id>,
     ) {
         for id in links {
@@ -448,7 +508,7 @@ impl Graph {
                     .get(&(receipt.clone(), consumer.clone()))
                     .is_some()
             {
-                producer.follow_pairs(self.input, &mut self.replay);
+                producer.follow_pairs(self.input, &mut self.replay, &mut self.batches, batch);
             }
         }
     }
@@ -485,26 +545,40 @@ impl Graph {
         Arc::clone(endpoint)
     }
 
+    fn follow_pending_consumer(
+        &mut self,
+        slot: Slot,
+        links: &mut impl Iterator<Item = Id>,
+        finalizers: &EventFinalizers,
+    ) -> bool {
+        let Some(pending) = self.pending.peek_mut(&slot) else {
+            return false;
+        };
+        pending.follow(self.input, finalizers, &mut self.replay);
+        if !finalizers.is_empty()
+            && matches!(pending.state, Waiting::Consumer { matched: true, .. })
+            && let Some(delivery) = pending.delivery.clone()
+        {
+            self.follow_matched_links(&delivery, finalizers.batch_id().as_ref(), links);
+        }
+        true
+    }
+
     fn consumer(
         &mut self,
-        links: impl Iterator<Item = Id>,
+        mut links: impl Iterator<Item = Id>,
         parent: Option<Id>,
         id: Id,
         mut endpoint: Endpoint,
         now: Instant,
     ) -> Vec<Pair> {
         let slot = Slot::Consumer(id);
-        let acknowledged = !endpoint.finalizers.is_empty();
-        if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
-            if acknowledged
-                && matches!(pending.state, Waiting::Consumer { matched: true, .. })
-                && let Some(delivery) = pending.delivery.clone()
-            {
-                self.follow_matched_links(&delivery, links);
-            }
+        if self.follow_pending_consumer(slot, &mut links, &endpoint.finalizers) {
             return Vec::new();
         }
+        let acknowledged = !endpoint.finalizers.is_empty();
+        // Capture the source batch before adding private delivery observers.
+        let batch = endpoint.finalizers.batch_id();
         let parent_won = parent.is_some_and(|p| self.parent_won(p, id));
         let mut pairs = Vec::new();
         let mut replay = delivery::Replay::default();
@@ -538,7 +612,12 @@ impl Graph {
                 }
                 matched = true;
                 if acknowledged {
-                    pending.follow_pairs(self.input, &mut self.replay);
+                    pending.follow_pairs(
+                        self.input,
+                        &mut self.replay,
+                        &mut self.batches,
+                        batch.as_ref(),
+                    );
                 }
                 let key = (producer, id);
                 let duplicate = self
@@ -694,7 +773,21 @@ impl Graph {
         }
         let (slot, pending) = self.pending.pop_lru().expect("nonempty store");
         let mut endpoint = match pending.state {
-            Waiting::Request(endpoint) => endpoint,
+            Waiting::Request { endpoint, parent } => {
+                if let Some(parent) = parent {
+                    // All deadlines use the same TTL and lookups never
+                    // promote pending entries. Siblings expire in FIFO order.
+                    let servers = self.servers.get_mut(&parent).expect("indexed server");
+                    let expired = servers.pop_front();
+                    debug_assert!(
+                        expired.is_some_and(|span| Slot::Server(Id(parent.0, span)) == slot)
+                    );
+                    if servers.is_empty() {
+                        self.servers.remove(&parent);
+                    }
+                }
+                endpoint
+            }
             Waiting::Producer { matched: true, .. } => return true,
             Waiting::Producer { endpoint, .. } => Arc::unwrap_or_clone(endpoint),
             Waiting::Consumer {

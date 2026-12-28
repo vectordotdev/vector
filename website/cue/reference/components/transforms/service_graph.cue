@@ -86,6 +86,13 @@ components: transforms: service_graph: {
 			title: "Matching spans"
 			body: """
 				Vector matches a server span to its client by trace ID and parent span ID.
+				A root server is independent of its children. If several distinct
+				server spans arrive before the same client, the last server supplies
+				the labels and latency for one request. An error on any of those
+				spans marks the request as failed. Without a client, each server
+				expires separately. If the client arrives first, it pairs with the
+				first matching server.
+
 				A consumer can match several producers through links. If no link
 				matches, the parent is also eligible. The first matching route
 				wins, so the parent never adds a second request to a linked edge.
@@ -97,8 +104,11 @@ components: transforms: service_graph: {
 				expiration can still count again. With acknowledgements enabled,
 				retries of a failed pair can produce new metrics. A duplicate that
 				arrives during delivery shares the original result. When a replay
-				includes both endpoints, it follows the delivery of the replayed pairs.
-				A producer replayed alone follows its original fan-out until expiry.
+				includes both endpoints in one event or source batch, it follows
+				the delivery of the replayed pairs. A producer replayed alone
+				follows its original fan-out until expiry. Vector also uses this
+				conservative behavior if it cannot identify a shared batch or if
+				the batch has left its bounded history.
 				For consumers still waiting on other links, Vector separately tracks
 				up to `store.max_items` recent matches. If a replay adds a link or
 				the match has left this history, Vector also waits for the replayed
