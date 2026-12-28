@@ -763,6 +763,7 @@ sources-logs = [
   "sources-pulsar",
   "sources-file_descriptor",
   "sources-redis",
+  "sources-snmp_trap",
   "sources-socket",
   "sources-splunk_hec",
   "sources-stdin",
@@ -846,6 +847,7 @@ sources-prometheus_remote_write = ["sinks-prometheus", "sources-utils-http", "ve
 sources-prometheus_pushgateway = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-pulsar = ["dep:pulsar"]
 sources-redis = ["dep:redis"]
+sources-snmp_trap = ["dep:hex", "hex/alloc"]
 sources-socket = ["sources-utils-net", "tokio-util/net"]
 sources-splunk_hec = ["dep:roaring", "sources-utils-http-encoding"]
 sources-statsd = ["sources-utils-net", "tokio-util/net"]
