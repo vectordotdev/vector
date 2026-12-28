@@ -331,15 +331,16 @@ impl Bufferable for EventArray {
         check_event_array_nesting_cost(&self).map_err(EncodeFailure::Other)?;
 
         if let Self::Logs(logs) = &self {
-            let encoded = proto::logs::encode(logs);
-            if encoded.len() > buffer.remaining_mut() {
-                return Err(EncodeFailure::TooLarge {
-                    required_len: encoded.len(),
+            return match proto::logs::encode(logs, buffer.remaining_mut()) {
+                Ok(encoded) => {
+                    buffer.put_slice(&encoded);
+                    Ok(())
+                }
+                Err(required_len) => Err(EncodeFailure::TooLarge {
                     value: self,
-                });
-            }
-            buffer.put_slice(&encoded);
-            return Ok(());
+                    required_len,
+                }),
+            };
         }
 
         let array = proto::EventArray::from(self);
