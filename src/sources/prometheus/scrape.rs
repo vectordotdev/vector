@@ -3,16 +3,15 @@ use std::path::PathBuf;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use futures::{Stream, StreamExt as _, future, stream};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, response::Parts, uri::Scheme};
 use serde_with::serde_as;
-use snafu::ResultExt;
+use snafu::ResultExt as _;
+use tokio_stream::wrappers::IntervalStream;
 use vector_lib::{
     config::LogNamespace, configurable::configurable_component, event::Event, internal_event::emit,
     shutdown::ShutdownSignal,
 };
-
-use futures::{Stream, StreamExt, future, stream};
-use tokio_stream::wrappers::IntervalStream;
 
 #[cfg(feature = "kubernetes")]
 use super::kubernetes_service_discovery::{self, KubernetesScrapeConfig};

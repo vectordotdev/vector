@@ -408,12 +408,14 @@ fn valid_address(authority: &Authority) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::test_util::http::spawn_blackhole_http_server;
     use http::Response;
     use http_body_util::Full;
     use serde_json::json;
     use tokio::sync::{mpsc, oneshot};
+    use vector_lib::{event::MetricValue, metrics};
+
+    use super::*;
+    use crate::test_util::http::spawn_blackhole_http_server;
 
     #[test]
     fn discovery_defaults_and_validation() {
@@ -480,8 +482,6 @@ mod tests {
 
     #[test]
     fn registration_resets_cached_count_without_recording_a_refresh() {
-        use vector_lib::{event::MetricValue, metrics};
-
         metrics::init_test();
         let controller = metrics::Controller::get().unwrap();
         controller.reset();
@@ -498,6 +498,43 @@ mod tests {
             value("prometheus_http_discovery_refreshes_total"),
             &MetricValue::Counter { value: 1.0 }
         );
+    }
+
+    #[test]
+    fn discovery_errors_distinguish_failed_requests_from_invalid_responses() {
+        metrics::init_test();
+        let controller = metrics::Controller::get().unwrap();
+        controller.reset();
+        for error in [
+            Failure::Request {
+                reason: "request timed out",
+            },
+            Failure::Status {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+            },
+            Failure::InvalidResponse {
+                reason: "invalid target group JSON",
+            },
+        ] {
+            emit(PrometheusHttpDiscoveryError { group: 2, error });
+        }
+
+        let metrics = controller.capture_metrics();
+        for (kind, stage, value) in [
+            ("request_failed", "receiving", 2.0),
+            ("parser_failed", "processing", 1.0),
+        ] {
+            let metric = metrics
+                .iter()
+                .find(|m| {
+                    m.name() == "component_errors_total"
+                        && m.tag_value("group").as_deref() == Some("2")
+                        && m.tag_value("error_type").as_deref() == Some(kind)
+                        && m.tag_value("stage").as_deref() == Some(stage)
+                })
+                .unwrap();
+            assert_eq!(metric.value(), &MetricValue::Counter { value });
+        }
     }
 
     #[test]

@@ -212,26 +212,40 @@ pub(crate) struct PrometheusHttpDiscoveryError {
 #[cfg(feature = "sources-prometheus_scrape")]
 impl InternalEvent for PrometheusHttpDiscoveryError {
     fn emit(self) {
-        let (error_type, stage) = match self.error {
+        match self.error {
             HttpDiscoveryFailure::InvalidResponse { .. } => {
-                (error_type::PARSER_FAILED, error_stage::PROCESSING)
+                error!(
+                    message = "Invalid Prometheus HTTP discovery response. Keeping the previous targets.",
+                    group = self.group,
+                    error = %self.error,
+                    error_type = error_type::PARSER_FAILED,
+                    stage = error_stage::PROCESSING,
+                    internal_log_rate_limit = true,
+                );
+                counter!(
+                    CounterName::ComponentErrorsTotal,
+                    "error_type" => error_type::PARSER_FAILED,
+                    "stage" => error_stage::PROCESSING,
+                    "group" => self.group.to_string(),
+                )
             }
-            _ => (error_type::REQUEST_FAILED, error_stage::RECEIVING),
-        };
-        error!(
-            message = "Prometheus HTTP discovery failed. Keeping the previous targets.",
-            group = self.group,
-            error = %self.error,
-            error_type,
-            stage,
-            internal_log_rate_limit = true,
-        );
-        counter!(
-            CounterName::ComponentErrorsTotal,
-            "error_type" => error_type,
-            "stage" => stage,
-            "group" => self.group.to_string(),
-        )
+            HttpDiscoveryFailure::Request { .. } | HttpDiscoveryFailure::Status { .. } => {
+                error!(
+                    message = "Prometheus HTTP discovery request failed. Keeping the previous targets.",
+                    group = self.group,
+                    error = %self.error,
+                    error_type = error_type::REQUEST_FAILED,
+                    stage = error_stage::RECEIVING,
+                    internal_log_rate_limit = true,
+                );
+                counter!(
+                    CounterName::ComponentErrorsTotal,
+                    "error_type" => error_type::REQUEST_FAILED,
+                    "stage" => error_stage::RECEIVING,
+                    "group" => self.group.to_string(),
+                )
+            }
+        }
         .increment(1);
     }
 }
