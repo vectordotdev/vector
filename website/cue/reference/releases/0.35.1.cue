@@ -14,7 +14,7 @@ releases: "0.35.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http provider"]
 			description: """
 				The HTTP server-based sources that support the new

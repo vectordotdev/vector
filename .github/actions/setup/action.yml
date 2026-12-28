@@ -84,6 +84,10 @@ inputs:
     required: false
     default: false
     description: "Install cargo-llvm-cov for code coverage."
+  cargo-fuzz:
+    required: false
+    default: false
+    description: "Install cargo-fuzz and the nightly Rust toolchain."
   dd-rust-license-tool:
     required: false
     default: false
@@ -137,6 +141,7 @@ runs:
                    "${{ inputs.cargo-msrv }}" \
                    "${{ inputs.cargo-hack }}" \
                    "${{ inputs.cargo-llvm-cov }}" \
+                   "${{ inputs.cargo-fuzz }}" \
                    "${{ inputs.dd-rust-license-tool }}" \
                    "${{ inputs.wasm-pack }}" \
                    "${{ inputs.vdev }}"; do
@@ -203,6 +208,7 @@ runs:
           ~/.cargo/bin/cargo-msrv
           ~/.cargo/bin/cargo-hack
           ~/.cargo/bin/cargo-llvm-cov
+          ~/.cargo/bin/cargo-fuzz
           ~/.cargo/bin/dd-rust-license-tool
           ~/.cargo/bin/wasm-pack
         key: ${{ runner.os }}-cargo-binaries-${{ hashFiles('scripts/environment/*.sh') }}
@@ -238,6 +244,7 @@ runs:
         [[ "${{ inputs.cargo-msrv }}" == "true" ]] && mods+=("cargo-msrv")
         [[ "${{ inputs.cargo-hack }}" == "true" ]] && mods+=("cargo-hack")
         [[ "${{ inputs.cargo-llvm-cov }}" == "true" ]] && mods+=("cargo-llvm-cov")
+        [[ "${{ inputs.cargo-fuzz }}" == "true" ]] && mods+=("cargo-fuzz")
         [[ "${{ inputs.dd-rust-license-tool }}" == "true" ]] && mods+=("dd-rust-license-tool")
         [[ "${{ inputs.wasm-pack }}" == "true" ]] && mods+=("wasm-pack")
         [[ "${{ inputs.vdev }}" == "true" ]] && mods+=("vdev")
@@ -266,7 +273,7 @@ runs:
     # a user-supplied ref and must not poison the shared cache.
     - name: Cache Cargo + target/
       if: ${{ inputs.cargo-cache == 'true' && env.NEEDS_RUST == 'true' }}
-      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         prefix-key: "v1-vector"
         shared-key: "workspace"

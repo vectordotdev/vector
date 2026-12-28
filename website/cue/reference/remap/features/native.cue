@@ -1,5 +1,5 @@
 remap: features: native: {
-	title:       "Vector & Rust native"
+	title: "Vector & Rust native"
 	description: """
 		Like Vector, VRL is built with [Rust](\(urls.rust)). Its programs are compiled to an internal
 		representation and executed by native Rust code, bringing Rust's safety and performance characteristics
@@ -16,7 +16,7 @@ remap: features: native: {
 
 	characteristics: {
 		lack_of_gc: {
-			title:       "Lack of garbage collection"
+			title: "Lack of garbage collection"
 			description: """
 				Rust's [affine type system](\(urls.affine_type_system)) avoids the need for garbage collection, making
 				VRL exceptionally fast, memory efficient, and memory safe. Memory is precisely allocated and freed,

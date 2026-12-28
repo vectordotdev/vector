@@ -1,0 +1,39 @@
+<div class="blog-byline mt-5 text-base font-normal text-gray-500 dark:text-gray-300">
+  {{ with .Params.authors }}
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+      {{ range . }}
+        {{ $handle := . }}
+        {{ $displayName := $handle }}
+        {{ $profile := try (resources.GetRemote (printf "https://api.github.com/users/%s" $handle)) }}
+        {{ with $profile.Value }}
+          {{ $data := . | transform.Unmarshal }}
+          {{ with $data.name }}
+            {{ $displayName = printf "%s (%s)" . $handle }}
+          {{ end }}
+        {{ end }}
+        <a href="{{ printf "https://github.com/%s" $handle }}" class="flex items-center gap-2 hover:text-secondary" rel="noopener" target="_blank">
+          <img
+            class="h-5 w-5 shrink-0 rounded-full ring-1 ring-white dark:ring-dark"
+            src="{{ printf "https://github.com/%s.png" $handle }}"
+            alt="Author avatar for {{ $handle }}"
+          />
+          <span>{{ $displayName }}</span>
+        </a>
+      {{ end }}
+    </div>
+  {{ end }}
+  <div class="flex shrink-0 items-center gap-2 whitespace-nowrap">
+    {{ if .Params.authors }}
+      <span aria-hidden="true" class="hidden md:inline">
+        &middot;
+      </span>
+    {{ end }}
+    <time datetime="{{ .Date | dateFormat "2006-01-02" }}">
+      {{ .Date | dateFormat "January 2, 2006" }}
+    </time>
+    <span aria-hidden="true">
+      &middot;
+    </span>
+    <span>{{ .ReadingTime }} min read</span>
+  </div>
+</div>

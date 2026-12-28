@@ -1,6 +1,6 @@
 package metadata
 
-components: sources: [Name=string]: {
+components: sources: [string]~(Name,_): {
 	kind: "source"
 
 	features: _
@@ -21,9 +21,9 @@ components: sources: [Name=string]: {
 						description: "The directory used to persist file checkpoint positions. By default, the global `data_dir` option is used. Please make sure the Vector project has write permissions to this dir."
 						required:    false
 						type: string: {
-							default: null
+							default:  null
 							examples: ["/var/lib/vector"]
-							syntax: "file_system_path"
+							syntax:   "file_system_path"
 						}
 					}
 				}
@@ -40,7 +40,7 @@ components: sources: [Name=string]: {
 							sort:        3
 							type: string: {
 								examples: ["^[\\s]+", "\\\\$", "^(INFO|ERROR) ", ";$"]
-								syntax: "regex"
+								syntax:   "regex"
 							}
 						}
 						mode: {
@@ -62,7 +62,7 @@ components: sources: [Name=string]: {
 							sort:        1
 							type: string: {
 								examples: ["^[^\\s]", "\\\\$", "^(INFO|ERROR) ", "[^;]$"]
-								syntax: "regex"
+								syntax:   "regex"
 							}
 						}
 						timeout_ms: {
@@ -71,7 +71,7 @@ components: sources: [Name=string]: {
 							sort:        4
 							type: uint: {
 								examples: [1_000, 600_000]
-								unit: "milliseconds"
+								unit:     "milliseconds"
 							}
 						}
 					}
@@ -114,9 +114,9 @@ components: sources: [Name=string]: {
 										description: "The maximum frame length limit. Any frames longer than `max_length` bytes will be discarded entirely."
 										required:    false
 										type: uint: {
-											default: null
+											default:  null
 											examples: [65535, 102400]
-											unit: "bytes"
+											unit:     "bytes"
 										}
 									}
 								}
@@ -130,9 +130,9 @@ components: sources: [Name=string]: {
 										description: "The maximum frame length limit. Any frames longer than `max_length` bytes will be discarded entirely."
 										required:    false
 										type: uint: {
-											default: null
+											default:  null
 											examples: [65535, 102400]
-											unit: "bytes"
+											unit:     "bytes"
 										}
 									}
 								}
@@ -146,9 +146,9 @@ components: sources: [Name=string]: {
 										description: "The maximum frame length limit. Any frames longer than `max_length` bytes will be discarded entirely."
 										required:    false
 										type: uint: {
-											default: null
+											default:  null
 											examples: [65535, 102400]
-											unit: "bytes"
+											unit:     "bytes"
 										}
 									}
 								}
@@ -227,7 +227,7 @@ components: sources: [Name=string]: {
 								description: "Encoding of the source messages. Takes one of the encoding [label strings](\(urls.encoding_charset_labels)) defined as part of the [Encoding Standard](\(urls.encoding_standard)). When set, the messages are transcoded from the specified encoding to UTF-8, which is the encoding vector assumes internally for string-like data. Enable this transcoding operation if you need your data to be in UTF-8 for further processing. At the time of transcoding, any malformed sequences (that can't be mapped to UTF-8) will be replaced with [replacement character](\(urls.unicode_replacement_character)) and warnings will be logged."
 								required:    false
 								type: string: {
-									default: null
+									default:  null
 									examples: ["utf-16le", "utf-16be"]
 								}
 							}
@@ -239,12 +239,14 @@ components: sources: [Name=string]: {
 			if features.collect != _|_ {
 				if features.collect.tls != _|_ {
 					if features.collect.tls.enabled {
-						tls: configuration._tls_connect & {_args: {
-							can_verify_certificate: features.collect.tls.can_verify_certificate
-							can_verify_hostname:    features.collect.tls.can_verify_hostname
-							enabled_default:        features.collect.tls.enabled_default
-							enabled_by_scheme:      features.collect.tls.enabled_by_scheme
-						}}
+						tls: (configuration._tls_connect & {
+							_args: {
+								can_verify_certificate: features.collect.tls.can_verify_certificate...
+								can_verify_hostname:    features.collect.tls.can_verify_hostname...
+								enabled_default:        features.collect.tls.enabled_default...
+								enabled_by_scheme:      features.collect.tls.enabled_by_scheme...
+							}
+						})...
 					}
 				}
 			}
@@ -255,9 +257,9 @@ components: sources: [Name=string]: {
 						description: "Configures the receive buffer size using the `SO_RCVBUF` option on the socket."
 						required:    false
 						type: uint: {
-							default: null
+							default:  null
 							examples: [65536]
-							unit: "bytes"
+							unit:     "bytes"
 						}
 						if features.receive.receive_buffer_bytes.relevant_when != _|_ {
 							relevant_when: features.receive.receive_buffer_bytes.relevant_when
@@ -286,19 +288,21 @@ components: sources: [Name=string]: {
 				}
 
 				if features.receive.tls.enabled {
-					tls: configuration._tls_accept & {_args: {
-						can_verify_certificate:  features.receive.tls.can_verify_certificate
-						can_add_client_metadata: features.receive.tls.can_add_client_metadata
-						enabled_default:         features.receive.tls.enabled_default
-						enabled_by_scheme:       false
-					}}
+					tls: (configuration._tls_accept & {
+						_args: {
+							can_verify_certificate:  features.receive.tls.can_verify_certificate...
+							can_add_client_metadata: features.receive.tls.can_add_client_metadata...
+							enabled_default:         features.receive.tls.enabled_default...
+							enabled_by_scheme:       false
+						}
+					})...
 				}
 			}
 		}
 	}
 
 	output: {
-		logs?: [Name=string]: {
+		logs?: [string]~(Name,_): {
 			fields: {
 				_current_timestamp: {
 					description: string | *"The exact time the event was ingested into Vector."
@@ -331,7 +335,7 @@ components: sources: [Name=string]: {
 								description: "The subject from the client TLS certificate. Only added if `tls.client_metadata_key` is set. Key name depends on configured `client_metadata_key`"
 								required:    false
 								type: string: {
-									default: null
+									default:  null
 									examples: ["CN=localhost,OU=Vector,O=Datadog,L=New York,ST=New York,C=US"]
 								}
 							}
@@ -339,7 +343,7 @@ components: sources: [Name=string]: {
 								description: "The Subject Alternative Names (SANs) from the client TLS certificate, as a comma-separated list. Each SAN is prefixed with its type (for example `DNS:example.com`, `email:admin@example.com`, `URI:https://example.com`, or `IP Address:127.0.0.1`) to match the output of `openssl x509 -text`. Only added if `tls.client_metadata_key` is set and the client certificate contains SANs. Key name depends on configured `client_metadata_key`"
 								required:    false
 								type: string: {
-									default: null
+									default:  null
 									examples: ["DNS:localhost,IP Address:127.0.0.1"]
 								}
 							}
@@ -353,7 +357,7 @@ components: sources: [Name=string]: {
 	how_it_works: {
 		_tls: {
 			title: "Transport Layer Security (TLS)"
-			body:  """
+			body: """
 				Vector uses [OpenSSL](\(urls.openssl)) for TLS protocols due to OpenSSL's maturity. You can
 				enable and adjust TLS behavior via the `tls.*` options and/or via an
 				[OpenSSL configuration file](\(urls.openssl_conf)). The file location defaults to
@@ -379,8 +383,8 @@ components: sources: [Name=string]: {
 
 		context: {
 			title: "Context"
-			body:  """
-				By default, the `\( Name )` source augments events with helpful
+			body: """
+				By default, the `\(Name)` source augments events with helpful
 				context keys.
 				"""
 		}
@@ -388,14 +392,14 @@ components: sources: [Name=string]: {
 		if features.collect != _|_ {
 			if features.collect.tls != _|_ {
 				if features.collect.tls.enabled {
-					tls: _tls
+					tls: _tls...
 				}
 			}
 		}
 
 		if features.receive != _|_ {
 			if features.receive.tls.enabled {
-				tls: _tls
+				tls: _tls...
 			}
 		}
 	}

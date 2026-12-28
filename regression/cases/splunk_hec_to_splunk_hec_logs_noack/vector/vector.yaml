@@ -10,7 +10,8 @@ sources:
 
   splunk_hec:
     type: "splunk_hec"
-    acknowledgements: false
+    acknowledgements:
+      enabled: false
     address: "0.0.0.0:8282"
 
 ##

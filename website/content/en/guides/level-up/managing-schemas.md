@@ -163,7 +163,8 @@ transforms:
 
 sinks:
   console:
-    healthcheck: true
+    healthcheck:
+      enabled: true
     inputs: ["not_gdpr", "gdpr_stripped"]
     type: "console"
     encoding:

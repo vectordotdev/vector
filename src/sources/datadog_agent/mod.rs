@@ -49,8 +49,7 @@ use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::ErrorMessage,
     config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput, log_schema,
+        DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput, log_schema,
     },
     event::Event,
     http::{KeepaliveConfig, MaxConnectionAgeLayer, build_http_trace_layer, serve},
@@ -169,9 +168,6 @@ pub struct DatadogAgentConfig {
     #[serde(default = "default_decoding")]
     decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     #[serde(default)]
     keepalive: KeepaliveConfig,
 
@@ -248,7 +244,6 @@ impl GenerateConfig for DatadogAgentConfig {
             store_api_key: true,
             framing: default_framing_message_based(),
             decoding: default_decoding(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             enabled_data_types: None,
             disable_logs: None,
             disable_metrics: None,
@@ -316,7 +311,7 @@ impl SourceConfig for DatadogAgentConfig {
             .await?
             .with_keepalive(self.keepalive.tcp_keepalive);
         let handler = RequestHandler {
-            acknowledgements: cx.do_acknowledgements(self.acknowledgements),
+            acknowledgements: cx.acknowledgements,
             multiple_outputs: self.multiple_outputs,
             out: cx.out,
         };
