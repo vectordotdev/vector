@@ -350,7 +350,6 @@ fn parse_targets(body: &[u8], query: &QueryParameters) -> Result<HashSet<Target>
         let mut hasher = DefaultHasher::new();
         (&scheme, path, &tags).hash(&mut hasher);
         let group_hash = hasher.finish();
-        snapshot.reserve(targets.len());
         for address in targets {
             let invalid = "invalid target address, expected host[:port]";
             let authority: Authority = address.parse().map_err(|_| invalid)?;
@@ -469,6 +468,36 @@ mod tests {
             assert!(targets.iter().any(|target| target.uri == url
                 && target.tags.as_ref() == [(key.to_owned(), value.to_owned())]));
         }
+    }
+
+    #[test]
+    fn duplicates_do_not_inflate_the_cached_snapshot() {
+        let body = json!([{"targets": vec!["host:9100"; 5000]}]).to_string();
+        let targets = parse_targets(body.as_bytes(), &QueryParameters::new()).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert!(targets.capacity() < 5000);
+    }
+
+    #[test]
+    fn registration_resets_cached_count_without_recording_a_refresh() {
+        use vector_lib::{event::MetricValue, metrics};
+
+        metrics::init_test();
+        let controller = metrics::Controller::get().unwrap();
+        controller.reset();
+        register(PrometheusHttpDiscoveryRefreshed { group: 0 }).emit(Count(7));
+        let _replacement = register(PrometheusHttpDiscoveryRefreshed { group: 0 });
+
+        let metrics = controller.capture_metrics();
+        let value = |name: &str| metrics.iter().find(|m| m.name() == name).unwrap().value();
+        assert_eq!(
+            value("prometheus_http_discovery_targets"),
+            &MetricValue::Gauge { value: 0.0 }
+        );
+        assert_eq!(
+            value("prometheus_http_discovery_refreshes_total"),
+            &MetricValue::Counter { value: 1.0 }
+        );
     }
 
     #[test]

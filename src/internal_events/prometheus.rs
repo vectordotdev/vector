@@ -166,8 +166,17 @@ registered_event! {
         group: usize,
     } => {
         group: usize = self.group,
-        refreshes: metrics::Counter = counter!(CounterName::PrometheusHttpDiscoveryRefreshesTotal, "group" => self.group.to_string()),
-        targets: metrics::Gauge = vector_lib::gauge!(GaugeName::PrometheusHttpDiscoveryTargets, "group" => self.group.to_string()),
+        refreshes: metrics::Counter = counter!(
+            CounterName::PrometheusHttpDiscoveryRefreshesTotal, "group" => self.group.to_string()
+        ),
+        targets: metrics::Gauge = {
+            let gauge = vector_lib::gauge!(
+                GaugeName::PrometheusHttpDiscoveryTargets, "group" => self.group.to_string()
+            );
+            // A reload can reuse this group index with a new, empty snapshot.
+            gauge.set(0.0);
+            gauge
+        },
     }
 
     fn emit(&self, count: Count) {
