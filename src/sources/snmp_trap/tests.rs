@@ -287,6 +287,26 @@ proptest! {
 }
 
 #[tokio::test]
+async fn receive_buffer_is_configured_before_the_source_runs() {
+    use socket2::SockRef;
+
+    // The OS may clamp or double the requested size. Compare two local sockets.
+    let size = 32 * 1024;
+    let reference = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    net::set_receive_buffer_size(&reference, size).unwrap();
+    let config = SnmpTrapConfig {
+        address: "127.0.0.1:0".parse().unwrap(),
+        receive_buffer_bytes: Some(size),
+        ..Default::default()
+    };
+    let socket = config.bind_socket().unwrap();
+    assert_eq!(
+        SockRef::from(&socket).recv_buffer_size().unwrap(),
+        SockRef::from(&reference).recv_buffer_size().unwrap(),
+    );
+}
+
+#[tokio::test]
 async fn bind_conflicts_fail_at_build_time() {
     let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = occupied.local_addr().unwrap();

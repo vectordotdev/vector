@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use chrono::Utc;
+use socket2::{Domain, Socket, Type};
 use tokio::net::UdpSocket;
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
@@ -98,6 +99,23 @@ fn communities_example() -> Vec<String> {
 }
 
 impl SnmpTrapConfig {
+    fn bind_socket(&self) -> std::io::Result<UdpSocket> {
+        let socket = Socket::new(
+            Domain::for_address(self.address),
+            Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        // Traps can queue as soon as bind succeeds, before the source is polled.
+        if let Some(size) = self.receive_buffer_bytes
+            && let Err(error) = net::set_receive_buffer_size(&socket, size)
+        {
+            warn!(message = "Failed configuring receive buffer size on UDP socket.", %error);
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&self.address.into())?;
+        UdpSocket::from_std(socket.into())
+    }
+
     fn host_key(&self) -> Option<OwnedTargetPath> {
         match &self.host_key {
             Some(host_key) => host_key.path.clone().map(OwnedTargetPath::event),
@@ -257,7 +275,7 @@ impl SourceConfig for SnmpTrapConfig {
             self.validate_legacy_keys(&Self::payload_schema(namespace))?;
         }
         // Bind while building so that address conflicts fail the configuration load.
-        let socket = UdpSocket::bind(self.address).await.inspect_err(|error| {
+        let socket = self.bind_socket().inspect_err(|error| {
             emit(SocketBindError {
                 mode: SocketMode::Udp,
                 error,
@@ -293,11 +311,6 @@ async fn run(
 ) -> Result<(), super::SourceError> {
     let namespace = cx.log_namespace(config.log_namespace);
     let host_key = config.host_key().map(|key| key.path);
-    if let Some(size) = config.receive_buffer_bytes
-        && let Err(error) = net::set_receive_buffer_size(&socket, size)
-    {
-        warn!(message = "Failed configuring receive buffer size on UDP socket.", %error);
-    }
 
     info!(message = "Listening for SNMP traps.", addr = %config.address, r#type = "udp");
     let bytes_received = register(BytesReceived::from(Protocol::UDP));
