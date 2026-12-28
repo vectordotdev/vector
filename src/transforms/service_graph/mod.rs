@@ -243,6 +243,7 @@ impl TaskTransform<Event> for Graph {
                 }
                 if let Some(event) = event {
                     self.begin_input();
+                    let finalizers = event.metadata().finalizers().clone();
                     match legacy_to_typed(event, &mut ConversionReporter) {
                         Ok(traces) => {
                             for trace in traces {
@@ -266,6 +267,7 @@ impl TaskTransform<Event> for Graph {
                                     }
                                 }
                             }
+                            self.finish_input(&finalizers);
                         }
                         Err(_) => emit(ServiceGraphConversionError {
                             error_code: "invalid_trace_layout",

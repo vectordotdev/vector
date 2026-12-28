@@ -55,7 +55,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn follow(&mut self, input: u64, retry: &EventFinalizers, waiters: &Arc<Semaphore>) {
+    fn follow(&mut self, input: u64, retry: &EventFinalizers, replay: &mut delivery::Replay) {
         if retry.is_empty() || self.last_input == input {
             return;
         }
@@ -69,7 +69,7 @@ impl Pending {
             };
             delivery::track(&mut endpoint.finalizers)
         });
-        delivery::follow(std::iter::once(receipt.clone()), retry, waiters);
+        replay.wait_for(receipt);
     }
 }
 
@@ -135,6 +135,7 @@ pub(super) struct Graph {
     // All spans from one preserved event share the same finalizers.
     // Register at most one waiter per endpoint or pair for that input.
     input: u64,
+    replay: delivery::Replay,
     ttl: Duration,
     dimension_names: Vec<(Arc<str>, Arc<str>)>,
 }
@@ -151,6 +152,14 @@ impl Graph {
                 )
             })
             .collect();
+        // A single preserved input can replay the entire pending store and
+        // the completed-pair cache. Bound concurrent waits while allowing
+        // one such replay even when the operator configures a larger store.
+        let max_waiters = config
+            .store
+            .max_items
+            .saturating_mul(2)
+            .clamp(super::metrics::MAX_FINALIZERS, Semaphore::MAX_PERMITS);
         Self {
             ttl: Duration::from_millis(config.store.ttl_ms),
             config,
@@ -162,13 +171,23 @@ impl Graph {
             extra_links: 0,
             completed: LruCache::unbounded(),
             input: 0,
-            waiters: Arc::new(Semaphore::new(super::metrics::MAX_FINALIZERS)),
+            replay: delivery::Replay::default(),
+            waiters: Arc::new(Semaphore::new(max_waiters)),
             dimension_names,
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn available_waiters(&self) -> usize {
+        self.waiters.available_permits()
+    }
+
     pub(super) const fn begin_input(&mut self) {
         self.input = self.input.wrapping_add(1);
+    }
+
+    pub(super) fn finish_input(&mut self, finalizers: &EventFinalizers) {
+        self.replay.follow(finalizers, &self.waiters);
     }
 
     pub(super) fn record_span(
@@ -264,7 +283,7 @@ impl Graph {
         let slot = Slot::Request(id);
         if let Some(pending) = self.pending.peek_mut(&slot) {
             if matches!(&pending.state, Waiting::Request(other) if other.kind == endpoint.kind) {
-                pending.follow(self.input, &endpoint.finalizers, &self.waiters);
+                pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
                 return;
             }
             let Waiting::Request(other) = self.pending.pop(&slot).expect("present above").state
@@ -302,7 +321,7 @@ impl Graph {
     fn producer(&mut self, id: Id, mut producer: Endpoint, now: Instant) -> Vec<Pair> {
         let slot = Slot::Producer(id);
         if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(self.input, &producer.finalizers, &self.waiters);
+            pending.follow(self.input, &producer.finalizers, &mut self.replay);
             return Vec::new();
         }
         // A later retry may need the outcome of earlier fan-out, even
@@ -395,7 +414,7 @@ impl Graph {
     ) -> Vec<Pair> {
         let slot = Slot::Consumer(id);
         if let Some(pending) = self.pending.peek_mut(&slot) {
-            pending.follow(self.input, &endpoint.finalizers, &self.waiters);
+            pending.follow(self.input, &endpoint.finalizers, &mut self.replay);
             return Vec::new();
         }
         let parent_won = parent.is_some_and(|p| self.parent_won(p, id));
@@ -464,8 +483,12 @@ impl Graph {
                 overflow = true;
             }
         }
-        if acknowledged || !remaining.is_empty() {
+        if !remaining.is_empty() {
+            // This endpoint has its own observer. A later retry of the
+            // pending links must also see its earlier delivery outcomes.
             replay.follow(&endpoint.finalizers, &self.waiters);
+        } else if acknowledged {
+            self.replay.merge(replay);
         }
         if !remaining.is_empty() || fallback.is_some() {
             self.extra_links += remaining.len().saturating_sub(1);

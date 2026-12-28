@@ -26,6 +26,7 @@ impl Graph {
                 self.record_pair(pair);
             }
         }
+        self.finish_input(trace.metadata().finalizers());
     }
 
     fn expire(&mut self, now: Instant) {
@@ -1448,4 +1449,51 @@ async fn a_multi_link_retry_waits_once_per_in_flight_series() {
         metric.metadata().update_status(EventStatus::Delivered);
     }
     assert_eq!(rx.await, BatchStatus::Delivered);
+}
+
+#[tokio::test]
+async fn distinct_consumers_in_one_replay_share_their_series_delivery() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    for (producer_first, outcome, expected) in [
+        (true, EventStatus::Delivered, BatchStatus::Delivered),
+        (false, EventStatus::Delivered, BatchStatus::Delivered),
+        (true, EventStatus::Rejected, BatchStatus::Rejected),
+        (false, EventStatus::Rejected, BatchStatus::Rejected),
+    ] {
+        let mut config = ServiceGraphConfig::default();
+        config.store.max_items = metrics::MAX_FINALIZERS + 2;
+        let mut graph = Graph::new(config);
+        let now = Instant::now();
+        let producer = event(1, SpanKind::Producer, "queue");
+        if producer_first {
+            graph.record(&producer, now);
+        }
+        let mut consumers = linked_consumer(2);
+        let spans = consumers.spans_mut();
+        spans.resize(metrics::MAX_FINALIZERS + 1, spans[0].clone());
+        for (idx, span) in spans.iter_mut().enumerate() {
+            span.span_id = SpanId::new(idx as u64 + 2).unwrap();
+        }
+        graph.record(&consumers, now);
+        graph.metrics.flush();
+        let available = graph.available_waiters();
+        let (batch, mut rx) = BatchNotifier::new_with_receiver();
+        *consumers.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+        graph.record(&consumers, now);
+        drop((consumers, batch));
+        if producer_first {
+            // Every consumer replays the very same in-flight delivery.
+            assert_eq!(graph.metrics.ready.len(), 3);
+            assert_eq!(graph.available_waiters(), available - 1);
+        } else {
+            graph.record(&producer, now);
+        }
+        graph.finish();
+        assert!(rx.try_recv().is_err());
+        for metric in graph.metrics.ready.drain(..) {
+            metric.metadata().update_status(outcome);
+        }
+        assert_eq!(rx.await, expected);
+    }
 }

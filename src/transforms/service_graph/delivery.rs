@@ -43,7 +43,8 @@ pub(super) fn track(finalizers: &mut EventFinalizers) -> Receipt {
     receipt
 }
 
-/// Multiple links on one replay can refer to the same in-flight metrics.
+/// Links and distinct consumers in a preserved event can all refer to
+/// the same delivery. Retain one receipt for each distinct series flush.
 #[derive(Default)]
 pub(super) struct Replay(HashSet<Receipt>);
 
@@ -53,40 +54,42 @@ impl Replay {
             // A failed attempt must produce a new set of metrics.
             return status == BatchStatus::Delivered;
         }
-        self.0.insert(previous.clone());
+        self.wait_for(previous);
         true
     }
 
-    pub(super) fn follow(self, retry: &EventFinalizers, waiters: &Arc<Semaphore>) {
-        if !self.0.is_empty() {
-            follow(self.0.into_iter(), retry, waiters);
-        }
+    pub(super) fn wait_for(&mut self, previous: &Receipt) {
+        self.0.insert(previous.clone());
     }
-}
 
-// Never block input on delivery: the original edge may be waiting for the
-// next flush. Bound both the receipts and the duplicate finalizers retained.
-pub(super) fn follow(
-    previous: impl ExactSizeIterator<Item = Receipt> + Send + 'static,
-    retry: &EventFinalizers,
-    waiters: &Arc<Semaphore>,
-) {
-    let permit = u32::try_from(retry.len().max(previous.len()))
-        .ok()
-        .and_then(|n| Arc::clone(waiters).try_acquire_many_owned(n).ok());
-    let Some(permit) = permit else {
-        retry.update_status(EventStatus::Errored);
-        return;
-    };
-    let retry = retry.clone();
-    drop(vector_lib::spawn_in_current_span(async move {
-        let _permit = permit;
-        for receipt in previous {
-            retry.update_status(match receipt.0.await {
-                BatchStatus::Delivered => EventStatus::Delivered,
-                BatchStatus::Errored => EventStatus::Errored,
-                BatchStatus::Rejected => EventStatus::Rejected,
-            });
+    pub(super) fn merge(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    // Never block input on delivery: the original edge may be waiting for
+    // the next flush. Keep just one copy of the source finalizers per replay.
+    pub(super) fn follow(&mut self, retry: &EventFinalizers, waiters: &Arc<Semaphore>) {
+        if self.0.is_empty() {
+            return;
         }
-    }));
+        let receipts = std::mem::take(self).0.into_iter();
+        let permit = u32::try_from(retry.len().max(receipts.len()))
+            .ok()
+            .and_then(|n| Arc::clone(waiters).try_acquire_many_owned(n).ok());
+        let Some(permit) = permit else {
+            retry.update_status(EventStatus::Errored);
+            return;
+        };
+        let retry = retry.clone();
+        drop(vector_lib::spawn_in_current_span(async move {
+            let _permit = permit;
+            for receipt in receipts {
+                retry.update_status(match receipt.0.await {
+                    BatchStatus::Delivered => EventStatus::Delivered,
+                    BatchStatus::Errored => EventStatus::Errored,
+                    BatchStatus::Rejected => EventStatus::Rejected,
+                });
+            }
+        }));
+    }
 }
