@@ -141,13 +141,14 @@ pub struct AwsS3Config {
 
     tls_options: Option<TlsConfig>,
 
-    // Client timeout configuration for S3 operations, such as `GetObject`. Unset by default,
-    // which means no timeout. These only cover the request up to the response headers; stalls
-    // while downloading an object body are handled by the AWS SDK's stalled stream protection.
+    // Client timeout configuration for S3 operations, such as `GetObject`. When none are set,
+    // the AWS SDK's defaults apply. These only cover the request up to the response headers;
+    // stalls while downloading an object body are handled by the AWS SDK's stalled stream
+    // protection. Not an `Option`: serde discards errors from a flattened `Option`, which
+    // would silently accept invalid values.
     #[serde(default)]
     #[serde(flatten)]
-    #[derivative(Default)]
-    timeout: Option<AwsTimeout>,
+    timeout: AwsTimeout,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -274,7 +275,8 @@ impl AwsS3Config {
             self.region.endpoint(),
             proxy,
             self.tls_options.as_ref(),
-            self.timeout.as_ref(),
+            // An empty timeout configuration would disable the SDK's default connect timeout.
+            (!self.timeout.is_empty()).then_some(&self.timeout),
         )
         .await
     }
@@ -484,10 +486,7 @@ mod test {
     #[test]
     fn s3_timeout_config() {
         let config: AwsS3Config = serde_yaml::from_str("{}").unwrap();
-        let timeout = config.timeout.unwrap_or_default();
-        assert_eq!(timeout.connect_timeout(), None);
-        assert_eq!(timeout.read_timeout(), None);
-        assert_eq!(timeout.operation_timeout(), None);
+        assert!(config.timeout.is_empty());
 
         let config: AwsS3Config = serde_yaml::from_str(indoc::indoc! {r"
             region: us-east-1
@@ -502,7 +501,7 @@ mod test {
         "})
         .unwrap();
 
-        let s3 = config.timeout.expect("s3 timeout should be set");
+        let s3 = config.timeout;
         assert_eq!(s3.connect_timeout(), Some(5));
         assert_eq!(s3.read_timeout(), Some(30));
         assert_eq!(s3.operation_timeout(), Some(60));
@@ -518,6 +517,43 @@ mod test {
 
         // Unknown top-level keys are still rejected alongside the flattened fields.
         assert!(serde_yaml::from_str::<AwsS3Config>("read_timeout_secs: 30").is_err());
+
+        // Invalid values are rejected rather than silently dropped.
+        assert!(serde_yaml::from_str::<AwsS3Config>("read_timeout_seconds: -1").is_err());
+        assert!(serde_yaml::from_str::<AwsS3Config>("connect_timeout_seconds: soon").is_err());
+    }
+
+    #[tokio::test]
+    async fn s3_client_keeps_sdk_default_timeouts_when_unset() {
+        let config: AwsS3Config = serde_yaml::from_str(indoc::indoc! {r"
+            region: us-east-1
+            auth:
+              access_key_id: AKIAIOSFODNN7EXAMPLE
+              secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        "})
+        .unwrap();
+        let client = config
+            .create_s3_client(&ProxyConfig::default())
+            .await
+            .unwrap();
+        // No client-level timeout config, so the SDK's defaults (such as its connect
+        // timeout) are not overridden.
+        assert!(client.config().timeout_config().is_none());
+
+        let config: AwsS3Config = serde_yaml::from_str(indoc::indoc! {r"
+            region: us-east-1
+            read_timeout_seconds: 30
+            auth:
+              access_key_id: AKIAIOSFODNN7EXAMPLE
+              secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+        "})
+        .unwrap();
+        let client = config
+            .create_s3_client(&ProxyConfig::default())
+            .await
+            .unwrap();
+        let timeouts = client.config().timeout_config().expect("timeouts are set");
+        assert_eq!(timeouts.read_timeout(), Some(Duration::from_secs(30)));
     }
 
     /// Starts a TCP server that accepts connections but never responds, and returns its
