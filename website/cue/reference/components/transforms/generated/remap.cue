@@ -43,8 +43,8 @@ generated: components: transforms: remap: configuration: {
 
 			Exactly one of `source`, `file`, or `files` must be set.
 			"""
-		required: false
-		required_one_of: ["source", "file", "files"]
+		required:              false
+		required_one_of:       ["source", "file", "files"]
 		required_one_of_group: "program"
 		type: string: {}
 	}
@@ -58,8 +58,8 @@ generated: components: transforms: remap: configuration: {
 
 			Exactly one of `source`, `file`, or `files` must be set.
 			"""
-		required: false
-		required_one_of: ["source", "file", "files"]
+		required:              false
+		required_one_of:       ["source", "file", "files"]
 		required_one_of_group: "program"
 		type: array: items: type: string: {}
 	}
@@ -118,17 +118,19 @@ generated: components: transforms: remap: configuration: {
 
 			Exactly one of `source`, `file`, or `files` must be set.
 			"""
-		required: false
-		required_one_of: ["source", "file", "files"]
+		required:              false
+		required_one_of:       ["source", "file", "files"]
 		required_one_of_group: "program"
 		type: string: {
-			examples: ["""
-				. = parse_json!(.message)
-				.new_field = "new value"
-				.status = to_int!(.status)
-				.duration = parse_duration!(.duration, "s")
-				.new_name = del(.old_name)
-				"""]
+			examples: [
+				"""
+					. = parse_json!(.message)
+					.new_field = "new value"
+					.status = to_int!(.status)
+					.duration = parse_duration!(.duration, "s")
+					.new_name = del(.old_name)
+					"""
+			]
 			syntax: "vrl_program"
 		}
 	}

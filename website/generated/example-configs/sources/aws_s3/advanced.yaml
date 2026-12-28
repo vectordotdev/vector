@@ -2,7 +2,10 @@ sources:
   my_source_id:
     type: aws_s3
     compression: auto
+    connect_timeout_seconds: 20
     endpoint: http://127.0.0.0:5000/path/to/service
     force_path_style: true
+    operation_timeout_seconds: 20
+    read_timeout_seconds: 20
     region: us-east-1
     request_payer: requester

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use azure_core::credentials::TokenCredential;
-
 use http::uri::PathAndQuery;
 
 use vector_lib::{configurable::configurable_component, schema};
@@ -98,7 +97,7 @@ pub struct AzureLogsIngestionConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -137,15 +136,14 @@ impl AzureLogsIngestionConfig {
         token_scope: String,
         timestamp_field: String,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
-        let endpoint = endpoint.into_uri();
-        let protocol = get_http_scheme_from_uri(&endpoint).to_string();
+        let protocol = get_http_scheme_from_uri(endpoint.as_uri()).to_string();
 
         let tls_settings = TlsSettings::from_options(self.tls.as_ref())?;
-        let client = HttpClient::new(Some(tls_settings), &cx.proxy)?;
+        let client = HttpClient::new(tls_settings.into(), &cx.proxy)?;
 
         let service = AzureLogsIngestionService::new(
             client,
-            endpoint,
+            endpoint.into_uri(),
             validated.path_and_query.clone(),
             credential,
             token_scope,

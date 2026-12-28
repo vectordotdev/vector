@@ -19,7 +19,7 @@ components: transforms: filter: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.filter.configuration

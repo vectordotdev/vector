@@ -23,7 +23,7 @@ services: apache_http: {
 		vector: metrics: {
 			setup: [
 				{
-					title:       "Enable the Apache Status Module"
+					title: "Enable the Apache Status Module"
 					description: """
 						Enable the [Apache Status module](\(urls.apache_mod_status))
 						in your Apache config.
@@ -41,7 +41,7 @@ services: apache_http: {
 						"""
 				},
 				{
-					title:       "Optionally enable ExtendedStatus"
+					title: "Optionally enable ExtendedStatus"
 					description: """
 						Optionally enable [`ExtendedStatus` option](\(urls.apache_extended_status))
 						for more detailed metrics.

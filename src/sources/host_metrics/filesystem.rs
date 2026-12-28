@@ -1,13 +1,15 @@
 use futures::StreamExt;
 use heim::units::information::byte;
-#[cfg(not(windows))]
-use heim::units::ratio::ratio;
-#[cfg(unix)]
-use nix::sys::statvfs::statvfs;
-use vector_lib::{configurable::configurable_component, internal_event::GaugeName, metric_tags};
+use vector_lib::{
+    configurable::configurable_component, internal_event::GaugeName, internal_event::emit,
+    metric_tags,
+};
 
 use super::{FilterList, HostMetrics, default_all_devices, example_devices, filter_result};
 use crate::internal_events::{HostMetricsScrapeDetailError, HostMetricsScrapeFilesystemError};
+
+#[cfg(unix)]
+use super::unix;
 
 /// Options for the filesystem metrics collector.
 #[configurable_component]
@@ -52,9 +54,8 @@ impl HostMetrics {
         reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
     )]
     #[allow(
-        clippy::cast_lossless,
         clippy::cast_precision_loss,
-        reason = "Native inode counter widths differ across platforms; preserve conversion of filesystem counters to floating-point metrics. https://github.com/vectordotdev/vector/issues/23659"
+        reason = "Preserve conversion of filesystem byte counts to floating-point metrics. https://github.com/vectordotdev/vector/issues/23659"
     )]
     pub async fn filesystem_metrics(&self, output: &mut super::MetricsBuffer) {
         output.name = "filesystem";
@@ -96,7 +97,7 @@ impl HostMetrics {
                         heim::disk::usage(partition.mount_point())
                             .await
                             .map_err(|error| {
-                                emit!(HostMetricsScrapeFilesystemError {
+                                emit(HostMetricsScrapeFilesystemError {
                                     message: "Failed to load partitions info.",
                                     mount_point: partition
                                         .mount_point()
@@ -135,44 +136,14 @@ impl HostMetrics {
                         usage.used().get::<byte>() as f64,
                         tags.clone(),
                     );
-                    #[cfg(not(windows))]
-                    output.gauge(
-                        GaugeName::FilesystemUsedRatio,
-                        f64::from(usage.ratio().get::<ratio>()),
-                        tags.clone(),
-                    );
-
-                    // inode metrics via a second statvfs call - heim's Usage wraps
-                    // libc::statvfs internally but doesn't expose inode fields
-                    // (f_files, f_ffree). the kernel caches statvfs for local
-                    // filesystems so the overhead is negligible, but network mounts
-                    // may pay a small extra cost.
                     #[cfg(unix)]
-                    if let Ok(stat) = statvfs(partition.mount_point()) {
-                        let inodes_total = stat.files() as f64;
-                        let inodes_free = stat.files_free() as f64;
-                        let inodes_used = (inodes_total - inodes_free).max(0.0);
-                        let inodes_used_ratio = if inodes_total > 0.0 {
-                            inodes_used / inodes_total
-                        } else {
-                            0.0
-                        };
-
-                        output.gauge(GaugeName::FilesystemInodesTotal, inodes_total, tags.clone());
-                        output.gauge(GaugeName::FilesystemInodesFree, inodes_free, tags.clone());
-                        output.gauge(GaugeName::FilesystemInodesUsed, inodes_used, tags.clone());
-                        output.gauge(
-                            GaugeName::FilesystemInodesUsedRatio,
-                            inodes_used_ratio,
-                            tags,
-                        );
-                    }
+                    unix::record_filesystem_metrics(output, &partition, &usage, tags);
                     #[cfg(windows)]
                     drop(tags);
                 }
             }
             Err(error) => {
-                emit!(HostMetricsScrapeDetailError {
+                emit(HostMetricsScrapeDetailError {
                     message: "Failed to load partitions info.",
                     error,
                 });
@@ -199,7 +170,7 @@ mod tests {
             .filesystem_metrics(&mut buffer)
             .await;
         let metrics = buffer.into_metrics();
-        assert!(!metrics.is_empty());
+        assert_ne!(metrics, [] as [vector_lib::event::Metric; 0]);
         assert!(all_gauges(&metrics));
 
         // Base metrics (these are always present)

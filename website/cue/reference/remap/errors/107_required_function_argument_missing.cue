@@ -1,7 +1,7 @@
 package metadata
 
 remap: errors: "107": {
-	title:       "Required function argument missing"
+	title: "Required function argument missing"
 	description: """
 		A [function call expression](\(urls.vrl_expressions)#regular-expression) fails to pass
 		a required argument.

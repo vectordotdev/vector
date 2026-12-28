@@ -7,7 +7,7 @@ _schemaDefinitions: "vector::transforms::tag_cardinality_limit::config::PerTagCo
 			Only valid in `probabilistic` mode; setting this in `exact` mode is a configuration error.
 			Inherits from the enclosing config when unset.
 			"""
-		relevant_when: "mode = \"limit_override\""
+		relevant_when: #"mode = "limit_override""#
 		required:      false
 		type: uint: {}
 	}
@@ -27,7 +27,7 @@ _schemaDefinitions: "vector::transforms::tag_cardinality_limit::config::PerTagCo
 	}
 	value_limit: {
 		description:   "Maximum number of distinct values to accept for this tag key."
-		relevant_when: "mode = \"limit_override\""
+		relevant_when: #"mode = "limit_override""#
 		required:      true
 		type: uint: {}
 	}

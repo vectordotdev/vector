@@ -4,6 +4,7 @@ permissions:
   contents: read # Restrictive default
 
 on:
+  # Select the branch to build in Run workflow.
   workflow_dispatch: {}
 
 jobs:
@@ -12,8 +13,8 @@ jobs:
       contents: write # Required to create/update releases and tags
       packages: write # Required to push container images to GHCR
       id-token: write # Required to publish release artifacts with AWS OIDC
+      attestations: write # Required by the reusable publish workflow's release job.
     uses: ./.github/workflows/publish.yml
     with:
-      git_ref: ${{ github.ref }}
       channel: custom
     secrets: inherit
