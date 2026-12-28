@@ -124,6 +124,10 @@ impl Completion {
             return false;
         }
         if self.last_input == input {
+            // A slot may have opened since the first copy. If this copy
+            // starts waiting for more links, its observer must also cover
+            // the original match. Replay deduplicates shared receipts.
+            replay.wait_for(&self.receipt);
             return true;
         }
         self.last_input = input;

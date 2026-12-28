@@ -1610,3 +1610,52 @@ async fn replay_of_a_partly_matched_consumer_ignores_unrelated_failures() {
     assert_eq!(graph.metrics.ready.len(), 0);
     assert_eq!(rx.await, BatchStatus::Delivered);
 }
+
+#[tokio::test]
+async fn a_duplicate_that_gets_a_store_slot_keeps_the_first_delivery_outcome() {
+    use vector_lib::event::{BatchNotifier, BatchStatus, EventMetadata, EventStatus};
+
+    let mut config = ServiceGraphConfig::default();
+    config.store.max_items = 2;
+    let mut graph = Graph::new(config);
+    let now = Instant::now();
+    let mut producer = event(1, SpanKind::Producer, "queue");
+    graph.record(&producer, now);
+    let mut client = event(1, SpanKind::Client, "api");
+    client.spans_mut()[0].span_id = SpanId::new(3).unwrap();
+    graph.record(&client, now);
+
+    // The first copy matches the producer but cannot wait for a second link.
+    // A server frees a slot, so the second copy can wait for the missing link.
+    let mut input = linked_consumer(1);
+    let links = &mut input.spans_mut()[0].links;
+    let mut missing = links[0].clone();
+    missing.trace_id = TraceId::new(2).unwrap();
+    links.push(missing);
+    let consumer = input.spans()[0].clone();
+    let mut server = event(1, SpanKind::Server, "worker").spans()[0].clone();
+    server.span_id = SpanId::new(4).unwrap();
+    server.parent_span_id = SpanId::new(3).ok();
+    input.spans_mut().extend([server, consumer.clone()]);
+    graph.record(&input, now);
+    graph.metrics.flush();
+    assert_eq!(graph.metrics.ready.len(), 6);
+    for metric in graph.metrics.ready.drain(..) {
+        let failed = metric.tag_value("client").as_deref() == Some("queue");
+        metric.metadata().update_status(if failed {
+            EventStatus::Errored
+        } else {
+            EventStatus::Delivered
+        });
+    }
+
+    let (batch, mut rx) = BatchNotifier::new_with_receiver();
+    *producer.metadata_mut() = EventMetadata::default().with_batch_notifier(&batch);
+    producer.spans_mut().push(consumer);
+    graph.record(&producer, now);
+    drop((producer, batch));
+    assert!(rx.try_recv().is_err());
+    graph.finish();
+    assert_eq!(graph.metrics.ready.len(), 0);
+    assert_eq!(rx.await, BatchStatus::Errored);
+}
