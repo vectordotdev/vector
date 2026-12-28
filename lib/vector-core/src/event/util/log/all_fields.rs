@@ -1,5 +1,6 @@
 use std::{fmt::Write as _, iter, slice};
 
+use chrono::{DateTime, Utc};
 use serde::{Serialize, Serializer};
 use vrl::path::PathPrefix;
 
@@ -160,19 +161,25 @@ impl<'a> FieldsIter<'a> {
             }
         }
     }
-}
 
-impl<'a> Iterator for FieldsIter<'a> {
-    type Item = (KeyString, &'a Value);
+    /// Visit timestamp leaves without formatting paths for other values.
+    pub fn timestamps(mut self) -> impl Iterator<Item = (KeyString, &'a DateTime<Utc>)> {
+        iter::from_fn(move || self.next_matching(Value::as_timestamp))
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_matching<T>(
+        &mut self,
+        mut f: impl FnMut(&'a Value) -> Option<T>,
+    ) -> Option<(KeyString, T)> {
         loop {
             match self.stack.last_mut() {
                 None => return None,
                 Some(LeafIter::Map(map_iter)) => match map_iter.next() {
                     None => self.pop(),
                     Some((key, value)) => {
-                        if let Some(scalar_value) = self.push(value, PathComponent::Key(key)) {
+                        if let Some(scalar_value) =
+                            self.push(value, PathComponent::Key(key)).and_then(&mut f)
+                        {
                             return Some((self.make_path(PathComponent::Key(key)), scalar_value));
                         }
                     }
@@ -180,7 +187,10 @@ impl<'a> Iterator for FieldsIter<'a> {
                 Some(LeafIter::Array(array_iter)) => match array_iter.next() {
                     None => self.pop(),
                     Some((index, value)) => {
-                        if let Some(scalar_value) = self.push(value, PathComponent::Index(index)) {
+                        if let Some(scalar_value) = self
+                            .push(value, PathComponent::Index(index))
+                            .and_then(&mut f)
+                        {
                             return Some((
                                 self.make_path(PathComponent::Index(index)),
                                 scalar_value,
@@ -189,12 +199,23 @@ impl<'a> Iterator for FieldsIter<'a> {
                     }
                 },
                 Some(LeafIter::Root((value, visited))) => {
-                    let result = (!*visited).then(|| ("message".into(), *value));
+                    let result = (!*visited)
+                        .then_some(*value)
+                        .and_then(f)
+                        .map(|value| ("message".into(), value));
                     *visited = true;
                     break result;
                 }
             }
         }
+    }
+}
+
+impl<'a> Iterator for FieldsIter<'a> {
+    type Item = (KeyString, &'a Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_matching(Some)
     }
 }
 
@@ -213,6 +234,28 @@ mod test {
     use similar_asserts::assert_eq;
 
     use super::{super::test::fields_from_json, *};
+
+    #[test]
+    fn timestamps_follow_the_same_paths_as_all_fields() {
+        let ts = DateTime::from_timestamp(42, 0).unwrap();
+        let mut fields = fields_from_json(json!({
+            "a.b": [false, {"id": 7}, 8],
+            "empty": [],
+            "other": {"message": "hello"}
+        }));
+        fields.insert(
+            "times".into(),
+            Value::Array(vec![Value::Null, Value::Timestamp(ts)]),
+        );
+        fields.insert("last.update".into(), Value::Timestamp(ts));
+        let expected: Vec<_> = all_fields(&fields)
+            .filter_map(|(key, value)| value.as_timestamp().map(|ts| (key, ts)))
+            .collect();
+        assert_eq!(
+            all_fields(&fields).timestamps().collect::<Vec<_>>(),
+            expected
+        );
+    }
 
     #[test]
     fn keys_simple() {

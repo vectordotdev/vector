@@ -6,7 +6,7 @@ use ordered_float::NotNan;
 use serde::{Deserialize, Deserializer};
 use vector_config::configurable_component;
 use vector_core::{
-    event::{Event, LogEvent, MaybeAsLogMut},
+    event::{Event, LogEvent, MaybeAsLogMut, util::log::all_fields},
     schema::meaning,
     serde::is_default,
 };
@@ -184,12 +184,10 @@ impl Transformer {
         F: Fn(&DateTime<Utc>) -> T,
         T: Into<Value>,
     {
-        if log.value().is_object() {
+        if let Some(fields) = log.as_map() {
             let mut unix_timestamps = Vec::new();
-            for (k, v) in log.all_event_fields().expect("must be an object") {
-                if let Value::Timestamp(ts) = v {
-                    unix_timestamps.push((k, extract(ts).into()));
-                }
+            for (k, ts) in all_fields(fields).timestamps() {
+                unix_timestamps.push((k, extract(ts).into()));
             }
             for (k, v) in unix_timestamps {
                 log.parse_path_and_insert(k, v)
@@ -435,6 +433,29 @@ mod tests {
                 assert_eq!(&expected, actual);
             }
         }
+    }
+
+    #[test]
+    fn formats_nested_timestamps_without_changing_other_fields() {
+        let ts = DateTime::from_timestamp(42, 123_000_000).unwrap();
+        let mut log = LogEvent::default();
+        log.insert(
+            event_path!("a.b", "items"),
+            Value::Array(vec![Value::from("keep"), Value::Timestamp(ts)]),
+        );
+        log.insert(event_path!("other"), "untouched");
+        log.insert(lookup::metadata_path!("received"), Value::Timestamp(ts));
+        let mut expected = log.clone();
+        expected.insert(event_path!("a.b", "items", 1), 42_123);
+
+        let mut event = Event::Log(log);
+        let transformer = Transformer::new(None, None, Some(TimestampFormat::UnixMs)).unwrap();
+        transformer.transform(&mut event);
+        assert_eq!(event.as_log().value(), expected.value());
+        assert_eq!(
+            event.as_log().metadata().value(),
+            expected.metadata().value()
+        );
     }
 
     #[test]
