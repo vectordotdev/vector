@@ -10,7 +10,7 @@ generated: components: sinks: vector: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	address: {
 		deprecated:         true
@@ -32,8 +32,8 @@ generated: components: sinks: vector: configuration: {
 
 			Exactly one of `address` or `routing` must be set.
 			"""
-		required: false
-		required_one_of: ["address", "routing"]
+		required:              false
+		required_one_of:       ["address", "routing"]
 		required_one_of_group: "address_or_routing"
 		type: string: examples: ["http://127.0.0.1:6000", "https://somehost:6000"]
 	}
@@ -145,8 +145,8 @@ generated: components: sinks: vector: configuration: {
 
 			Exactly one of `address` or `routing` must be set.
 			"""
-		required: false
-		required_one_of: ["address", "routing"]
+		required:              false
+		required_one_of:       ["address", "routing"]
 		required_one_of_group: "address_or_routing"
 		type: object: options: {
 			endpoints: {
@@ -189,35 +189,35 @@ generated: components: sinks: vector: configuration: {
 					default: "load_balance"
 					enum: {
 						failover: """
-															Use one endpoint at a time. When the active endpoint fails, continue
-															through the configured endpoints from the next endpoint.
+							Use one endpoint at a time. When the active endpoint fails, continue
+							through the configured endpoints from the next endpoint.
 
-															This mode keeps using the last successful endpoint until it fails. Use
-															`failover_primary` instead when retriable failures should re-check the
-															first configured endpoint before trying secondary endpoints.
+							This mode keeps using the last successful endpoint until it fails. Use
+							`failover_primary` instead when retriable failures should re-check the
+							first configured endpoint before trying secondary endpoints.
 
-															Requests are serialized for this strategy, regardless of the configured
-															request concurrency, to preserve one active endpoint at a time.
-															"""
+							Requests are serialized for this strategy, regardless of the configured
+							request concurrency, to preserve one active endpoint at a time.
+							"""
 						failover_primary: """
-															Use one endpoint at a time. When the active endpoint fails, retry from
-															the configured endpoint order so the sink can return to its configured
-															primary endpoint.
+							Use one endpoint at a time. When the active endpoint fails, retry from
+							the configured endpoint order so the sink can return to its configured
+							primary endpoint.
 
-															This is useful when receiver-side connection recycling, such as
-															`max_connection_age_secs`, should converge the sink back to the first
-															configured endpoint when it is available.
+							This is useful when receiver-side connection recycling, such as
+							`max_connection_age_secs`, should converge the sink back to the first
+							configured endpoint when it is available.
 
-															Requests are serialized for this strategy, regardless of the configured
-															request concurrency, to preserve one active endpoint at a time.
-															"""
+							Requests are serialized for this strategy, regardless of the configured
+							request concurrency, to preserve one active endpoint at a time.
+							"""
 						load_balance: """
-															Distribute requests across healthy endpoints using Vector's existing
-															Tower distributed service. Endpoint health is tracked using
-															`routing.health`, and unhealthy endpoints are backed off and probed
-															according to that configuration. This mode does not preserve a single
-															active endpoint or prefer the first configured endpoint.
-															"""
+							Distribute requests across healthy endpoints using Vector's existing
+							Tower distributed service. Endpoint health is tracked using
+							`routing.health`, and unhealthy endpoints are backed off and probed
+							according to that configuration. This mode does not preserve a single
+							active endpoint or prefer the first configured endpoint.
+							"""
 					}
 				}
 			}

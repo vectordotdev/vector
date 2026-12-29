@@ -1,7 +1,7 @@
 package metadata
 
 remap: errors: "104": {
-	title:       "Unnecessary error assignment"
+	title: "Unnecessary error assignment"
 	description: """
 		The left-hand side of an [assignment expression](\(urls.vrl_expressions)#regular-expression)
 		needlessly handles errors even though the right-hand side _can't_ fail.

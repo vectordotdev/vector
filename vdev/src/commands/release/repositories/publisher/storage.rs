@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use aws_sdk_s3::{
     Client,
     config::{Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig},
+    operation::get_object::GetObjectOutput,
     primitives::ByteStream,
     types::{ChecksumMode, ServerSideEncryption},
 };
@@ -81,7 +82,8 @@ pub(super) trait Store {
 }
 pub(super) struct S3Store {
     runtime: tokio::runtime::Runtime,
-    client: Client,
+    reader: Client,
+    writer: Client,
     bucket: String,
     live: String,
     pub owner: String,
@@ -129,7 +131,7 @@ impl S3Store {
                 .http_client(http_client)
                 .region(Region::new(config.region.clone()))
                 .credentials_provider(credentials)
-                .retry_config(RetryConfig::disabled())
+                .retry_config(RetryConfig::standard().with_max_attempts(3))
                 .timeout_config(
                     TimeoutConfig::builder()
                         .connect_timeout(Duration::from_secs(10))
@@ -139,8 +141,9 @@ impl S3Store {
                 )
                 .load(),
         );
-        let identity =
-            runtime.block_on(aws_sdk_sts::Client::new(&sdk).get_caller_identity().send())?;
+        let identity = runtime
+            .block_on(aws_sdk_sts::Client::new(&sdk).get_caller_identity().send())
+            .context("STS GetCallerIdentity")?;
         let role = role_arn.rsplit('/').next().context("Invalid role")?;
         let owner = identity.arn().context("Missing caller ARN")?.to_owned();
         ensure!(
@@ -151,12 +154,14 @@ impl S3Store {
                 )),
             "Wrong AWS account or role"
         );
-        let policy = runtime.block_on(
-            aws_sdk_iam::Client::new(&sdk)
-                .get_role()
-                .role_name(role)
-                .send(),
-        )?;
+        let policy = runtime
+            .block_on(
+                aws_sdk_iam::Client::new(&sdk)
+                    .get_role()
+                    .role_name(role)
+                    .send(),
+            )
+            .context("IAM GetRole")?;
         ensure!(
             policy
                 .role()
@@ -166,19 +171,32 @@ impl S3Store {
             "Role exceeds the one-hour recovery bound"
         );
         let clock = ServerClock(Arc::new(Mutex::new(None)));
-        let client = Client::from_conf(
-            aws_sdk_s3::config::Builder::from(&sdk)
-                .interceptor(clock.clone())
-                .build(),
-        );
+        let s3_config = aws_sdk_s3::config::Builder::from(&sdk).interceptor(clock.clone());
+        let reader = Client::from_conf(s3_config.clone().build());
+        // A write with an unknown outcome must be reconciled before retrying.
+        let writer = Client::from_conf(s3_config.retry_config(RetryConfig::disabled()).build());
         Ok(Self {
             runtime,
-            client,
+            reader,
+            writer,
             bucket: config.bucket.clone(),
             live: config.live_prefix.clone(),
             owner,
             clock,
         })
+    }
+
+    fn get(&self, key: &str) -> Result<GetObjectOutput> {
+        self.runtime
+            .block_on(
+                self.reader
+                    .get_object()
+                    .bucket(&self.bucket)
+                    .key(key)
+                    .checksum_mode(ChecksumMode::Enabled)
+                    .send(),
+            )
+            .with_context(|| format!("S3 GetObject for {key}"))
     }
 }
 impl Store for S3Store {
@@ -227,7 +245,7 @@ impl Store for S3Store {
     }
     fn head(&self, key: &str) -> Result<Option<Head>> {
         let result = self.runtime.block_on(
-            self.client
+            self.reader
                 .head_object()
                 .bucket(&self.bucket)
                 .key(key)
@@ -242,19 +260,22 @@ impl Store for S3Store {
                     return Ok(None);
                 }
                 if status == Some(403) {
-                    let listed = self.runtime.block_on(
-                        self.client
-                            .list_objects_v2()
-                            .bucket(&self.bucket)
-                            .prefix(key)
-                            .max_keys(1)
-                            .send(),
-                    )?;
+                    let listed = self
+                        .runtime
+                        .block_on(
+                            self.reader
+                                .list_objects_v2()
+                                .bucket(&self.bucket)
+                                .prefix(key)
+                                .max_keys(1)
+                                .send(),
+                        )
+                        .with_context(|| format!("S3 ListObjectsV2 for {key}"))?;
                     if listed.contents().iter().all(|o| o.key() != Some(key)) {
                         return Ok(None);
                     }
                 }
-                return Err(error.into());
+                return Err(error).with_context(|| format!("S3 HeadObject for {key}"));
             }
         };
         Ok(Some(Head {
@@ -267,14 +288,7 @@ impl Store for S3Store {
         }))
     }
     fn read(&self, key: &str) -> Result<(Vec<u8>, Head)> {
-        let output = self.runtime.block_on(
-            self.client
-                .get_object()
-                .bucket(&self.bucket)
-                .key(key)
-                .checksum_mode(ChecksumMode::Enabled)
-                .send(),
-        )?;
+        let output = self.get(key)?;
         let head = Head {
             entry: checksum(output.checksum_sha256(), output.content_length())?,
             etag: output.e_tag().context("Missing ETag")?.to_owned(),
@@ -297,14 +311,7 @@ impl Store for S3Store {
     }
     fn download(&self, key: &str, destination: &Path, limit: u64) -> Result<Entry> {
         ensure!(!destination.is_symlink(), "Invalid download destination");
-        let output = self.runtime.block_on(
-            self.client
-                .get_object()
-                .bucket(&self.bucket)
-                .key(key)
-                .checksum_mode(ChecksumMode::Enabled)
-                .send(),
-        )?;
+        let output = self.get(key)?;
         let expected = checksum(output.checksum_sha256(), output.content_length())?;
         ensure!(expected.size <= limit, "S3 object grew before download");
         let mut target = fs::File::create(destination)?;
@@ -340,7 +347,7 @@ impl Store for S3Store {
             Body::File(path) => self.runtime.block_on(ByteStream::from_path(path))?,
         };
         let mut request = self
-            .client
+            .writer
             .put_object()
             .bucket(&self.bucket)
             .key(key)
@@ -367,7 +374,10 @@ impl Store for S3Store {
         } else {
             request.if_none_match("*")
         };
-        let output = self.runtime.block_on(request.send())?;
+        let output = self
+            .runtime
+            .block_on(request.send())
+            .with_context(|| format!("S3 PutObject for {key}"))?;
         Ok(Head {
             entry: entry.clone(),
             etag: output.e_tag().context("Missing ETag")?.to_owned(),

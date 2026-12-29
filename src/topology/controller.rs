@@ -1,13 +1,14 @@
 use std::sync::Arc;
+use vector_lib::internal_event::emit;
 
 use futures_util::FutureExt as _;
 use tokio::sync::{Mutex, MutexGuard};
+use vector_lib::extra_context::ExtraContext;
 
 #[cfg(feature = "api")]
 use crate::api;
 use crate::{
     config,
-    extra_context::ExtraContext,
     internal_events::{VectorRecoveryError, VectorReloadError, VectorReloaded},
     signal::ShutdownError,
     topology::{ReloadError, RunningTopology},
@@ -61,7 +62,8 @@ impl std::fmt::Debug for TopologyController {
 #[derive(Clone, Debug)]
 pub enum ReloadOutcome {
     MissingApiKey,
-    Success,
+    /// Carries the diff applied by the reload.
+    Success(Box<config::ConfigDiff>),
     RolledBack,
     FatalError(ShutdownError),
 }
@@ -112,11 +114,11 @@ impl TopologyController {
             .reload_config_and_respawn(new_config, self.extra_context.clone())
             .await
         {
-            Ok(()) => {
-                emit!(VectorReloaded {
-                    config_paths: &self.config_paths
+            Ok(diff) => {
+                emit(VectorReloaded {
+                    config_paths: &self.config_paths,
                 });
-                ReloadOutcome::Success
+                ReloadOutcome::Success(Box::new(diff))
             }
             Err(ReloadError::GlobalOptionsChanged { changed_fields }) => {
                 error!(
@@ -124,7 +126,7 @@ impl TopologyController {
                     changed_fields = %changed_fields.join(", "),
                     internal_log_rate_limit = false,
                 );
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "global_options_changed",
                 });
                 ReloadOutcome::RolledBack
@@ -135,22 +137,22 @@ impl TopologyController {
                     error = %source,
                     internal_log_rate_limit = false,
                 );
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "global_diff_failed",
                 });
                 ReloadOutcome::RolledBack
             }
             Err(ReloadError::TopologyBuildFailed) => {
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "topology_build_failed",
                 });
                 ReloadOutcome::RolledBack
             }
             Err(ReloadError::FailedToRestore) => {
-                emit!(VectorReloadError {
+                emit(VectorReloadError {
                     reason: "restore_failed",
                 });
-                emit!(VectorRecoveryError);
+                emit(VectorRecoveryError);
                 ReloadOutcome::FatalError(ShutdownError::ReloadFailedToRestore)
             }
         }

@@ -155,12 +155,16 @@ on:
         value: ${{ jobs.e2e_tests.outputs.datadog-logs }}
       e2e-datadog-metrics:
         value: ${{ jobs.e2e_tests.outputs.datadog-metrics }}
+      e2e-datadog-traces:
+        value: ${{ jobs.e2e_tests.outputs.datadog-traces }}
       e2e-opentelemetry-logs:
         value: ${{ jobs.e2e_tests.outputs.opentelemetry-logs }}
       e2e-opentelemetry-metrics:
         value: ${{ jobs.e2e_tests.outputs.opentelemetry-metrics }}
       e2e-opentelemetry-traces:
         value: ${{ jobs.e2e_tests.outputs.opentelemetry-traces }}
+      e2e-opentelemetry-traces-multiservice:
+        value: ${{ jobs.e2e_tests.outputs.opentelemetry-traces-multiservice }}
       int-tests-any:
         value: ${{ jobs.int_tests.outputs.any }}
       e2e-tests-any:
@@ -243,7 +247,7 @@ jobs:
               - ".github/workflows/deny.yml"
             deprecations:
               - 'deprecation.d/**'
-              - 'website/data/deprecations.json'
+              - 'website/content/en/deprecations/enacted/**'
               - "vdev/Cargo.toml"
               - ".github/workflows/deprecation.yaml"
               - ".github/workflows/changes.yml"
@@ -295,15 +299,16 @@ jobs:
               - "Cargo.toml"
               - "Cargo.lock"
               - "rust-toolchain.toml"
-              - ".github/actions/package-repository-tools/**"
+              - "scripts/environment/prepare.sh"
               - ".github/workflows/package-repositories*.yml"
               - ".github/workflows/vdev_publish.yml"
               - ".github/workflows/changes.yml"
             k8s:
+              - "src/sources/kubernetes_events/**"
               - "src/sources/kubernetes_logs/**"
               - "lib/k8s-e2e-tests/**"
               - "lib/k8s-test-framework/**"
-              - "scripts/test-e2e-kubernetes.sh"
+              - "vdev/src/commands/e2e/kubernetes.rs"
               - "scripts/build-docker.sh"
               - "scripts/deploy-chart-test.sh"
               - ".github/workflows/k8s_e2e.yml"
@@ -351,6 +356,15 @@ jobs:
               - ".github/actions/setup/**"
             cross-yml:
               - ".github/workflows/cross.yml"
+              - "Cross.toml"
+              - "Makefile"
+              - "scripts/cross/**"
+              - "scripts/environment/Dockerfile.musl"
+              - "vdev/src/commands/build/linux.rs"
+              - "vdev/src/commands/build/mod.rs"
+              - "tests/data/native-release-smoke.yaml"
+              - "scripts/environment/download.sh"
+              - "scripts/environment/install-protoc.sh"
               - ".github/workflows/changes.yml"
             unit_mac-yml:
               - ".github/workflows/unit_mac.yml"
@@ -373,6 +387,8 @@ jobs:
             website_tests:
               - "website/**"
               - "!website/cue/**"
+              # Mounted into the website as content; see website/config.toml.
+              - "deprecation.d/**"
               - ".github/workflows/website-tests.yml"
               - ".github/actions/install-vrl-doc-builder/**"
               - ".github/workflows/changes.yml"
@@ -516,9 +532,11 @@ jobs:
     outputs:
       datadog-logs: ${{ steps.filter.outputs.datadog-logs }}
       datadog-metrics: ${{ steps.filter.outputs.datadog-metrics }}
+      datadog-traces: ${{ steps.filter.outputs.datadog-traces }}
       opentelemetry-logs: ${{ steps.filter.outputs.opentelemetry-logs }}
       opentelemetry-metrics: ${{ steps.filter.outputs.opentelemetry-metrics }}
       opentelemetry-traces: ${{ steps.filter.outputs.opentelemetry-traces }}
+      opentelemetry-traces-multiservice: ${{ steps.filter.outputs.opentelemetry-traces-multiservice }}
       opentelemetry-metrics-native: ${{ steps.filter.outputs.opentelemetry-metrics-native }}
       any: ${{ steps.detect-changes.outputs.any }}
     steps:
@@ -551,9 +569,11 @@ jobs:
           {
             "datadog-logs": ${{ steps.filter.outputs.datadog-logs }},
             "datadog-metrics": ${{ steps.filter.outputs.datadog-metrics }},
+            "datadog-traces": ${{ steps.filter.outputs.datadog-traces }},
             "opentelemetry-logs": ${{ steps.filter.outputs.opentelemetry-logs }},
             "opentelemetry-metrics": ${{ steps.filter.outputs.opentelemetry-metrics }},
             "opentelemetry-traces": ${{ steps.filter.outputs.opentelemetry-traces }},
+            "opentelemetry-traces-multiservice": ${{ steps.filter.outputs.opentelemetry-traces-multiservice }},
             "opentelemetry-metrics-native": ${{ steps.filter.outputs.opentelemetry-metrics-native }}
           }
           EOF

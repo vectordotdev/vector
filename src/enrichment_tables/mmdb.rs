@@ -4,7 +4,7 @@
 //! [maxmind]: https://maxmind.com
 use std::{fs, net::IpAddr, path::PathBuf, sync::Arc, time::SystemTime};
 
-use maxminddb::Reader;
+use maxminddb::{MaxMindDbError, Reader};
 use vector_lib::{
     configurable::configurable_component,
     enrichment::{Case, Condition, Error, IndexHandle, Table},
@@ -33,6 +33,10 @@ impl GenerateConfig for MmdbConfig {
 }
 
 impl EnrichmentTableConfig for MmdbConfig {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Preserve the async trait interface and when its body runs"
+    )]
     async fn build(
         &self,
         _: &crate::config::GlobalOptions,
@@ -52,11 +56,12 @@ pub struct Mmdb {
 
 impl Mmdb {
     /// Creates a new Mmdb struct from the provided config.
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(
-        clippy::missing_errors_doc,
-        reason = "Audit and document the existing error contracts separately from lint enforcement."
-    )]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database file cannot be opened or parsed, a test lookup against
+    /// the database fails or its result cannot be decoded, or the file's modification time
+    /// cannot be read.
     pub fn new(config: MmdbConfig) -> crate::Result<Self> {
         let dbreader = Arc::new(Reader::open_readfile(&config.path)?);
 
@@ -74,8 +79,28 @@ impl Mmdb {
         }
     }
 
-    fn lookup(&self, ip: IpAddr, select: Option<&[String]>) -> Option<ObjectMap> {
-        let data = self.dbreader.lookup(ip).ok()?.decode().ok()??;
+    fn lookup(&self, ip: IpAddr, select: Option<&[String]>) -> Result<Option<ObjectMap>, Error> {
+        let result = match self.dbreader.lookup(ip) {
+            Ok(result) => result,
+            // Looking up an IPv6 address in an IPv4-only database returns InvalidInput;
+            // treat that as a miss rather than a runtime error.
+            Err(MaxMindDbError::InvalidInput { .. }) => return Ok(None),
+            Err(error) => {
+                return Err(Error::FailedToDecodeValue {
+                    details: error.to_string(),
+                });
+            }
+        };
+
+        let Some(data) =
+            result
+                .decode::<ObjectMap>()
+                .map_err(|error| Error::FailedToDecodeValue {
+                    details: error.to_string(),
+                })?
+        else {
+            return Ok(None);
+        };
 
         if let Some(fields) = select {
             let mut filtered = Value::from(ObjectMap::new());
@@ -93,9 +118,9 @@ impl Mmdb {
                     data_value.remove(&field_path, false).unwrap_or(Value::Null),
                 );
             }
-            filtered.into_object()
+            Ok(filtered.into_object())
         } else {
-            Some(data)
+            Ok(Some(data))
         }
     }
 }
@@ -142,7 +167,7 @@ impl Table for Mmdb {
                     .parse::<IpAddr>()
                     .map_err(|source| Error::InvalidAddress { source })?;
                 Ok(self
-                    .lookup(ip, select)
+                    .lookup(ip, select)?
                     .map(|values| vec![values])
                     .unwrap_or_default())
             }
@@ -173,7 +198,7 @@ impl Table for Mmdb {
     fn needs_reload(&self) -> bool {
         matches!(fs::metadata(&self.config.path)
             .and_then(|metadata| metadata.modified()),
-            Ok(modified) if modified > self.last_modified)
+            Ok(modified) if modified != self.last_modified)
     }
 }
 
@@ -185,9 +210,40 @@ impl std::fmt::Debug for Mmdb {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use vrl::value::Value;
 
     use super::*;
+
+    #[test]
+    fn needs_reload_on_mtime_change_in_either_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.mmdb");
+        fs::copy("tests/data/GeoIP2-City-Test.mmdb", &path).unwrap();
+
+        let table = Mmdb::new(MmdbConfig { path: path.clone() }).unwrap();
+        assert!(!table.needs_reload());
+
+        let set_mtime = |time: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(time))
+                .unwrap();
+        };
+        let loaded = table.last_modified;
+
+        // wall clock stepped backwards before the file was rewritten
+        set_mtime(loaded - Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded + Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded);
+        assert!(!table.needs_reload());
+    }
 
     #[test]
     fn city_partial_lookup() {
@@ -290,6 +346,111 @@ mod tests {
         );
 
         assert_eq!(values, expected);
+    }
+
+    fn build_ipv4_mmdb(database_type: &str, data_section: &[u8], root_offset: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // 1-node 24-bit search tree: left (0.0.0.0/1) = no data (1), right (128.0.0.0/1) = root.
+        let right = u32::try_from(1 + 16 + root_offset).unwrap();
+        buf.extend_from_slice(&[0x00, 0x00, 0x01]);
+        buf.extend_from_slice(&right.to_be_bytes()[1..]);
+        // 16-byte data section separator.
+        buf.extend_from_slice(&[0u8; 16]);
+        buf.extend_from_slice(data_section);
+        // Metadata marker and map.
+        buf.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            assert!(s.len() < 29);
+            b.push(0x40 | u8::try_from(s.len()).unwrap());
+            b.extend_from_slice(s.as_bytes());
+        };
+        buf.push(0xE8); // 8-entry map
+        push_str(&mut buf, "node_count");
+        buf.extend_from_slice(&[0xC1, 1]); // uint32(1)
+        push_str(&mut buf, "record_size");
+        buf.extend_from_slice(&[0xA1, 24]); // uint16(24)
+        push_str(&mut buf, "ip_version");
+        buf.extend_from_slice(&[0xA1, 4]); // uint16(4)
+        push_str(&mut buf, "database_type");
+        push_str(&mut buf, database_type);
+        push_str(&mut buf, "binary_format_major_version");
+        buf.extend_from_slice(&[0xA1, 2]); // uint16(2)
+        push_str(&mut buf, "binary_format_minor_version");
+        buf.push(0xA0); // uint16(0)
+        push_str(&mut buf, "build_epoch");
+        buf.extend_from_slice(&[0x00, 0x02]); // uint64(0)
+        push_str(&mut buf, "description");
+        buf.push(0xE0); // empty map
+        buf
+    }
+
+    #[test]
+    fn decode_limit_error_is_reported_and_ipv6_in_ipv4_db_is_miss() {
+        // Build a 17-level pointer-doubling array (2^17 = 131,072 > 65,536 values).
+        let mut data = Vec::new();
+        // Leaf: 2-element array [1u16, 1u16].
+        let mut prev_offset = data.len();
+        data.extend_from_slice(&[0x02, 0x04, 0xA1, 1, 0xA1, 1]);
+        let encode_ptr = |off: usize| -> [u8; 2] {
+            assert!(off < 2048);
+            [
+                0x20 | u8::try_from(off >> 8).unwrap(),
+                u8::try_from(off & 0xff).unwrap(),
+            ]
+        };
+        for _ in 0..16 {
+            let ptr = encode_ptr(prev_offset);
+            prev_offset = data.len();
+            data.extend_from_slice(&[0x02, 0x04, ptr[0], ptr[1], ptr[0], ptr[1]]);
+        }
+        // Root map: {"data": ptr(prev_offset)}.
+        let root_offset = data.len();
+        data.push(0xE1); // 1-entry map
+        data.push(0x44); // 4-byte UTF-8 string
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&encode_ptr(prev_offset));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bomb.mmdb");
+        fs::write(&path, build_ipv4_mmdb("custom", &data, root_offset)).unwrap();
+
+        let table = Mmdb::new(MmdbConfig { path }).unwrap();
+
+        let condition = [Condition::Equals {
+            field: "ip",
+            value: "128.0.0.1".into(),
+        }];
+        let err = table
+            .find_table_rows(Case::Insensitive, &condition, None, None, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FailedToDecodeValue { ref details } if details.contains("resource limit exceeded")),
+            "expected resource limit decode error, got: {err:?}"
+        );
+
+        let row_err = table
+            .find_table_row(
+                Case::Insensitive,
+                &condition,
+                Some(&["data".to_string()]),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(row_err, Error::FailedToDecodeValue { ref details } if details.contains("resource limit exceeded")),
+            "expected resource limit decode error from find_table_row, got: {row_err:?}"
+        );
+
+        // IPv6 lookup in an IPv4-only DB returns a miss, not an error.
+        let ipv6_condition = [Condition::Equals {
+            field: "ip",
+            value: "::1".into(),
+        }];
+        let rows = table
+            .find_table_rows(Case::Insensitive, &ipv6_condition, None, None, None)
+            .unwrap();
+        assert_eq!(rows, Vec::<ObjectMap>::new());
     }
 
     fn find(ip: &str, database: &str) -> Option<ObjectMap> {

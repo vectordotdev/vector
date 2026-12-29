@@ -14,7 +14,7 @@ releases: "0.34.2": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_agent source"]
 			description: """
 				The Datadog Agent source now correctly responds to the empty payload request that
@@ -23,7 +23,7 @@ releases: "0.34.2": {
 			pr_numbers: [19093]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				The `protobuf` encoder added in v0.34.0 now correctly receives and encodes log

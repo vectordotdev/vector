@@ -1,4 +1,3 @@
-use crate::config::SourceAcknowledgementsConfig;
 use crate::http::KeepaliveConfig;
 use crate::sources::util::grpc::GrpcKeepaliveConfig;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,7 +63,6 @@ async fn receive_logs_legacy_namespace() {
                 keepalive: KeepaliveConfig::default(),
                 headers: vec![],
             },
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: Option::default(),
@@ -168,7 +166,6 @@ async fn receive_trace() {
                 keepalive: KeepaliveConfig::default(),
                 headers: vec![],
             },
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: Option::default(),
@@ -282,7 +279,6 @@ async fn receive_metric() {
                 keepalive: KeepaliveConfig::default(),
                 headers: vec![],
             },
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: Option::default(),

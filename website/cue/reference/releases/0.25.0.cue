@@ -41,7 +41,7 @@ releases: "0.25.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: datadog_metrics"]
 			description: """
 				The `datadog_metrics` sink now correctly aggregates counters emitted for the same
@@ -51,7 +51,7 @@ releases: "0.25.0": {
 			pr_numbers: [13960]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sources", "transforms", "sinks", "observability"]
 			description: """
 				All components were audited to ensure compliance with the [component
@@ -72,18 +72,18 @@ releases: "0.25.0": {
 			]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				A [`chunks`](https://vrl.dev/functions#chunks) function was added to VRL to enable
 				breaking up a text field into multiple chunks of equal or lesser length.
 				"""
-			pr_numbers: [13794]
+			pr_numbers:   [13794]
 			contributors: ["briankung"]
 		},
 		{
-			type: "chore"
-			scopes: ["vrl", "vrl: parser"]
+			type:     "chore"
+			scopes:   ["vrl", "vrl: parser"]
 			breaking: true
 			description: """
 				The deprecated `%` operator was removed from VRL in-lieu of the new
@@ -96,7 +96,7 @@ releases: "0.25.0": {
 			pr_numbers: [14111, 14011]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["source: http_client"]
 			description: """
 				A new [`http_client` source](/docs/reference/configuration/sources/http_client) has
@@ -107,18 +107,18 @@ releases: "0.25.0": {
 			pr_numbers: [13793]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sink: file"]
 			description: """
 				The [`file` sink](/docs/reference/configuration/sinks/file) has added support for
 				zstandard compressed output.
 				"""
 			contributors: ["hdhoang"]
-			pr_numbers: [14037]
+			pr_numbers:   [14037]
 		},
 		{
-			type: "fix"
-			scopes: ["source: internal_metrics"]
+			type:     "fix"
+			scopes:   ["source: internal_metrics"]
 			breaking: true
 			description: """
 				The `internal_metrics` source now defaults to setting the `host` tag as this
@@ -132,7 +132,7 @@ releases: "0.25.0": {
 			pr_numbers: [14111, 14011]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl", "vrl: stdlib", "config"]
 			description: """
 				Event metadata fields can now be referred to in VRL and configuration options that
@@ -153,8 +153,8 @@ releases: "0.25.0": {
 			pr_numbers: [14128, 14097, 14264]
 		},
 		{
-			type: "chore"
-			scopes: ["source: vector", "sink: vector"]
+			type:     "chore"
+			scopes:   ["source: vector", "sink: vector"]
 			breaking: true
 			description: """
 				The long deprecated `v1` protocol of the `vector` source and sink (indicated by
@@ -167,7 +167,7 @@ releases: "0.25.0": {
 			pr_numbers: [14296, 14315]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["transform: lua"]
 			description: """
 				The [`lua` transform](/docs/reference/configuration/transforms/lua) can now load
@@ -177,17 +177,17 @@ releases: "0.25.0": {
 			pr_numbers: [14326]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				The [`parse_key_value`](https://vrl.dev/functions#parse_key_value) function now
 				handles duplicate keys by grouping the values into an array.
 				"""
 			contributors: ["ktff"]
-			pr_numbers: [14248]
+			pr_numbers:   [14248]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sink: prometheus_remote_write"]
 			description: """
 				The [`prometheus_remote_write`
@@ -196,21 +196,21 @@ releases: "0.25.0": {
 				Prometheus](https://docs.aws.amazon.com/prometheus/latest/userguide/what-is-Amazon-Managed-Service-Prometheus.html)
 				by using AWS request signing.
 				"""
-			pr_numbers: [14150]
+			pr_numbers:   [14150]
 			contributors: ["notchairmk"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: honeycomb"]
 			description: """
 				The [`honeycomb` sink](/docs/reference/configuration/sinks/honeycomb) now uses the
 				correct timestamp field name.
 				"""
-			pr_numbers: [14417]
+			pr_numbers:   [14417]
 			contributors: ["McSick"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["observability"]
 			description: """
 				The internal log rate limiting that Vector does to avoid flooding its output during
@@ -221,7 +221,7 @@ releases: "0.25.0": {
 			pr_numbers: [14381, 14458]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				The [`del`](https://vrl.dev/functions#del) function now has an optional `compact`
@@ -231,7 +231,7 @@ releases: "0.25.0": {
 			pr_numbers: [14314]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["source: amqp", "sink: amqp"]
 			description: """
 				A new `amqp` [source](/docs/reference/configuration/sources/amqp) and
@@ -240,10 +240,10 @@ releases: "0.25.0": {
 				0.9.1 protocol, including RabbitMQ.
 				"""
 			contributors: ["dbcfd"]
-			pr_numbers: [7120]
+			pr_numbers:   [7120]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				A new [`build_info` internal
@@ -254,18 +254,18 @@ releases: "0.25.0": {
 			pr_numbers: [14497]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sink: pulsar"]
 			description: """
 				The [`pulsar` sink](/docs/reference/configuration/sinks/pulsar) now supports
 				configuring which field name to use as the partition key in Pulsar via
 				`partition_key_field`.
 				"""
-			pr_numbers: [14491]
+			pr_numbers:   [14491]
 			contributors: ["miton18"]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				A [`keys`](https://vrl.dev/functions#keys) and
@@ -275,70 +275,70 @@ releases: "0.25.0": {
 			pr_numbers: [14441]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sink: prometheus_exporter"]
 			description: """
 				The [`prometheus_exporter` sink](/docs/reference/configuration/sinks/prometheus_exporter) now supports
 				configuring HTTP basic auth credentials to restrict access.
 				"""
-			pr_numbers: [14461]
+			pr_numbers:   [14461]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				The `parse_xml` VRL function avoids a panic due to certain invalid XML.
 				"""
-			pr_numbers: [14479]
+			pr_numbers:   [14479]
 			contributors: ["Zettroke"]
 		},
 		{
 			type:     "chore"
 			breaking: true
-			scopes: ["source: vector"]
+			scopes:   ["source: vector"]
 			description: """
 				The unused `shutdown_timeout_secs` option on the `vector` source was removed. Please
 				see the [upgrade
 				guide](/highlights/2022-10-04-0-25-0-upgrade-guide#shutdown-timeout-secs) for
 				more details.
 				"""
-			pr_numbers: [14479]
+			pr_numbers:   [14479]
 			contributors: ["Zettroke"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sink: clickhouse"]
 			description: """
 				The `clickhouse` sink now fills in unprovided URL parts with defaults, for example
 				by prefixing `http://` if only an address and port are provided.
 				"""
-			pr_numbers: [14557]
+			pr_numbers:   [14557]
 			contributors: ["zamazan4ik"]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sink: elasticsearch"]
 			description: """
 				The `elasticsearch` sink can now be configured to send data to multiple
 				Elasticsearch instances via the new `endpoints` parameter.
 				"""
 			contributors: ["ktff"]
-			pr_numbers: [14088]
+			pr_numbers:   [14088]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["source: aws_s3"]
 			description: """
 				The `aws_s3` source now ignores the `s3:TestEvent` SQS messages that AWS sends when
 				wiring up S3 bucket notifications. Previously, Vector would error when consuming
 				these events.
 				"""
-			pr_numbers: [14572]
+			pr_numbers:   [14572]
 			contributors: ["bencord0"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["source: syslog"]
 			description: """
 				The `syslog` source no longer panics when parsing invalid dates, instead it logs an
@@ -347,7 +347,7 @@ releases: "0.25.0": {
 			pr_numbers: [14666]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				A [`parse_cef`](https://vrl.dev/functions#parse_cef) VRL function was added for
@@ -355,10 +355,10 @@ releases: "0.25.0": {
 				(CEF)](https://www.protect724.hpe.com/docs/DOC-1072).
 				"""
 			contributors: ["ktff"]
-			pr_numbers: [14382]
+			pr_numbers:   [14382]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["source: stdin"]
 			description: """
 				Using  `vector validate` with a configuration that includes the `stdin` source no
@@ -367,8 +367,8 @@ releases: "0.25.0": {
 			pr_numbers: [14665]
 		},
 		{
-			type: "feat"
-			scopes: ["sink: loki"]
+			type:     "feat"
+			scopes:   ["sink: loki"]
 			breaking: true
 			description: """
 				The `loki` sink now supports sending data to Loki via its native snappy-compressed
@@ -380,10 +380,10 @@ releases: "0.25.0": {
 				more details.
 				"""
 			contributors: ["xdatcloud"]
-			pr_numbers: [12927]
+			pr_numbers:   [12927]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["source: mongodb_metrics"]
 			description: """
 				The `mongodb_metrics` source no longer requires that the fetched statistics have
@@ -391,21 +391,21 @@ releases: "0.25.0": {
 				not returned by MongoDB 6.
 				"""
 			contributors: ["KernelErr"]
-			pr_numbers: [14612]
+			pr_numbers:   [14612]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["source: file_descriptor", "source: stdin"]
 			description: """
 				The `file_descriptor` and `stdin` sources no longer assume inputs are always logs so
 				that the source can be used to ingest metrics and traces via the `native` and
 				`native_json` codecs.
 				"""
-			pr_numbers: [14778]
+			pr_numbers:   [14778]
 			contributors: ["vimalk78"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL now correctly handles assignment to `.tags` for metrics. Previously it would
@@ -414,7 +414,7 @@ releases: "0.25.0": {
 			pr_numbers: [14756]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["transform: lua"]
 			description: """
 				Version 1 of the `lua` transform API has been officially deprecated and will be
@@ -425,7 +425,7 @@ releases: "0.25.0": {
 			pr_numbers: [14735]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["log_to_metric transform"]
 			description: """
 				Pre-compile the configuration field templates for the `log_to_metric` transform.

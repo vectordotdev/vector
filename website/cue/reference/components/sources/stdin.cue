@@ -4,11 +4,11 @@ components: sources: stdin: {
 	title: "STDIN"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -31,7 +31,7 @@ components: sources: stdin: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -69,9 +69,9 @@ components: sources: stdin: {
 			_line: """
 				2019-02-13T19:48:34+00:00 [info] Started GET "/" for 127.0.0.1
 				"""
-			title: "STDIN line"
+			title:         "STDIN line"
 			configuration: {}
-			input: _line
+			input:         _line
 			output: log: {
 				timestamp:   _values.current_timestamp
 				message:     _line

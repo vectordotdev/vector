@@ -61,6 +61,8 @@ pub enum Error {
     InvalidUtfInColumn { source: std::str::Utf8Error },
     #[snafu(display("Failed to encode value: {details}"))]
     FailedToEncodeValue { details: String },
+    #[snafu(display("Failed to decode value: {details}"))]
+    FailedToDecodeValue { details: String },
     #[snafu(display("Only one condition is allowed"))]
     OnlyOneConditionAllowed,
     #[snafu(display("Only equality condition is allowed"))]
