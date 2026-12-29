@@ -11,7 +11,6 @@ use vector_lib::{
     },
     configurable::configurable_component,
     event::LogEvent,
-    internal_event::emit,
 };
 use vrl::value::Kind;
 
@@ -23,7 +22,6 @@ use crate::{
         AcknowledgementsConfig, DataType, GenerateConfig, Input, SinkConfig, SinkContext,
         ValidatedSink,
     },
-    internal_events::TemplateRenderingError,
     schema,
     sinks::util::{tcp::TcpSinkConfig, udp::UdpSinkConfig},
     template::UnconfinedTemplate,
@@ -91,28 +89,19 @@ pub struct SyslogHeaderConfig {
 
 impl SyslogHeaderRenderer for SyslogHeaderConfig {
     fn render<'a>(&self, log: &'a LogEvent) -> SyslogHeader<'a> {
-        let render = |field, template: &Option<UnconfinedTemplate>| {
-            template
-                .as_ref()?
-                .render_string(log)
-                .map_err(|error| {
-                    emit(TemplateRenderingError {
-                        error,
-                        field: Some(field),
-                        drop_event: false,
-                    });
-                })
-                .ok()
-        };
+        // These headers are optional. Fall back just like a missing codec path.
+        // Logging here can feed the same missing field back through internal_logs.
+        let render =
+            |template: &Option<UnconfinedTemplate>| template.as_ref()?.render_string(log).ok();
 
         SyslogHeader {
             rfc: self.rfc,
-            facility: render("facility", &self.facility).map(|s| Cow::Owned(s.into())),
-            severity: render("severity", &self.severity).map(|s| Cow::Owned(s.into())),
-            app_name: render("app_name", &self.app_name),
-            proc_id: render("proc_id", &self.proc_id),
+            facility: render(&self.facility).map(|s| Cow::Owned(s.into())),
+            severity: render(&self.severity).map(|s| Cow::Owned(s.into())),
+            app_name: render(&self.app_name),
+            proc_id: render(&self.proc_id),
             msg_id: match self.rfc {
-                SyslogRFC::Rfc5424 => render("msg_id", &self.msg_id),
+                SyslogRFC::Rfc5424 => render(&self.msg_id),
                 SyslogRFC::Rfc3164 => None,
             },
         }
@@ -435,6 +424,25 @@ mod tests {
         let line = std::str::from_utf8(&output).unwrap();
         assert!(line.starts_with("<134>1 "), "{line}");
         assert!(line.ends_with(" vector - - - second"), "{line}");
+    }
+
+    #[test]
+    fn missing_header_fields_do_not_feed_back_into_internal_logs() {
+        let headers = SyslogHeaderConfig {
+            severity: Some(UnconfinedTemplate::try_from("{{ .severity }}").unwrap()),
+            ..Default::default()
+        };
+        let logs = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.reopen().unwrap())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let log = LogEvent::from("internal log without a severity field");
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(headers.render(&log).severity.is_none());
+        });
+        let output = std::fs::read_to_string(logs.path()).unwrap();
+        assert!(output.is_empty(), "unexpected internal log: {output}");
     }
 
     #[test]
