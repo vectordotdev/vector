@@ -26,7 +26,8 @@ use tokio::{
 use tokio_stream::wrappers::IntervalStream;
 use vector_common::{id::ComponentKey, shutdown::ShutdownSignal, stats};
 
-const UTILIZATION_EMITTER_DURATION: Duration = Duration::from_secs(5);
+/// Period of `utilization` gauge updates.
+pub const UTILIZATION_EMITTER_DURATION: Duration = Duration::from_secs(5);
 
 /// Stream wrappers used to approximate component utilization from poll timing.
 ///
@@ -256,7 +257,7 @@ impl UtilizationComponentSender {
 
     /// Sends `StartWait` even if already waiting, to correct the emitter's state. A dropped
     /// message leaves the state unchanged.
-    fn resend_start_wait(&self) {
+    pub fn resend_start_wait(&self) {
         if self.try_send_start_wait() {
             self.waiting.store(true, Ordering::Relaxed);
         }
@@ -264,7 +265,7 @@ impl UtilizationComponentSender {
 
     /// Sends `StopWait` even if not waiting, to correct the emitter's state. A dropped message
     /// leaves the state unchanged.
-    fn resend_stop_wait(&self) {
+    pub fn resend_stop_wait(&self) {
         if self.try_send_stop_wait() {
             self.waiting.store(false, Ordering::Relaxed);
         }
@@ -359,6 +360,15 @@ impl UtilizationEmitter {
             },
             UtilizationRegistry { timers, timer_tx },
         )
+    }
+
+    /// Drains the messages sent so far and returns their wait states in order, `true` for
+    /// `StartWait`.
+    #[cfg(any(test, feature = "test"))]
+    pub fn take_wait_states(&mut self) -> Vec<bool> {
+        std::iter::from_fn(|| self.timer_rx.try_recv().ok())
+            .map(|message| matches!(message, UtilizationTimerMessage::StartWait(..)))
+            .collect()
     }
 
     fn handle_message(&self, message: UtilizationTimerMessage) {

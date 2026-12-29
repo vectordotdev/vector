@@ -16,7 +16,7 @@ use stream_cancel::{StreamExt as StreamCancelExt, Trigger, Tripwire};
 use tokio::{
     select,
     sync::{Mutex as AsyncMutex, mpsc::UnboundedSender, oneshot},
-    time::timeout,
+    time::{self as tokio_time, Interval, MissedTickBehavior, timeout},
 };
 use tracing::{Instrument, Span};
 use vector_lib::{
@@ -43,7 +43,8 @@ use vector_lib::{
     spawn_named,
     transform::update_runtime_schema_definition,
     utilization::{
-        Utilization, UtilizationComponentSender, UtilizationEmitter, UtilizationRegistry,
+        UTILIZATION_EMITTER_DURATION, Utilization, UtilizationComponentSender, UtilizationEmitter,
+        UtilizationRegistry,
     },
 };
 use vector_lib::{gauge, internal_event::GaugeName};
@@ -1289,6 +1290,31 @@ impl TransformNode {
     }
 }
 
+/// Resends a runner's wait state, to correct a late message from an instance with the same key
+/// retiring during a reload. It resends `StopWait` since the runner is running when it ticks; the
+/// next pending wait sends `StartWait` again.
+fn utilization_resend_interval() -> Interval {
+    let mut interval = tokio_time::interval_at(
+        tokio_time::Instant::now() + UTILIZATION_EMITTER_DURATION,
+        UTILIZATION_EMITTER_DURATION,
+    );
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
+
+/// Awaits `future`, recording the time it spends pending as wait time if `idle`.
+async fn wait_on_if<F: Future>(
+    timer_tx: &UtilizationComponentSender,
+    idle: bool,
+    future: F,
+) -> F::Output {
+    if idle {
+        timer_tx.wait_on(future).await
+    } else {
+        future.await
+    }
+}
+
 struct Runner {
     transform: Arc<dyn ErasedSyncTransform>,
     input_rx: Option<BufferReceiver<EventArray>>,
@@ -1320,8 +1346,6 @@ impl Runner {
     }
 
     fn on_events_received(&mut self, events: &EventArray) {
-        self.timer_tx.try_send_stop_wait();
-
         self.events_received.emit(CountByteSize(
             events.len(),
             events.estimated_json_encoded_size_of(),
@@ -1329,10 +1353,9 @@ impl Runner {
     }
 
     async fn send_outputs(&mut self, outputs_buf: &mut TransformOutputsBuf) -> crate::Result<()> {
-        self.timer_tx.try_send_start_wait();
         let now = Instant::now();
         outputs_buf.for_each_array_mut(|array| self.latency_recorder.on_send(array, now));
-        self.outputs.send(outputs_buf).await
+        self.timer_tx.wait_on(self.outputs.send(outputs_buf)).await
     }
 
     async fn run_inline(mut self) -> TaskResult {
@@ -1349,16 +1372,17 @@ impl Runner {
             .into_stream()
             .filter(move |events| ready(filter_events_type(events, self.input_type)));
 
-        self.timer_tx.try_send_start_wait();
+        let mut resend = utilization_resend_interval();
         let mut control_channels_open = true;
         loop {
             tokio::select! {
                 biased;
 
+                _ = resend.tick() => self.timer_tx.resend_stop_wait(),
                 open = self.outputs.recv_control_message(), if control_channels_open => {
                     control_channels_open = open;
                 }
-                events = input_rx.next() => {
+                events = self.timer_tx.wait_on(input_rx.next()) => {
                     let Some(events) = events else {
                         break;
                     };
@@ -1389,11 +1413,15 @@ impl Runner {
         let mut shutting_down = false;
         let mut control_channels_open = true;
 
-        self.timer_tx.try_send_start_wait();
+        let mut resend = utilization_resend_interval();
         loop {
+            // Waiting for input counts as wait time only with no transform invocation in flight.
+            let idle = in_flight.is_empty();
             tokio::select! {
                 biased;
 
+                // Disabled once input ends, so that the `else` branch can end the loop.
+                _ = resend.tick(), if !shutting_down => self.timer_tx.resend_stop_wait(),
                 result = in_flight.next(), if !in_flight.is_empty() => {
                     match result {
                         Some(Ok(mut outputs_buf)) => {
@@ -1410,7 +1438,7 @@ impl Runner {
                     control_channels_open = open;
                 }
 
-                input_arrays = input_rx.next(), if in_flight.len() < *TRANSFORM_CONCURRENCY_LIMIT && !shutting_down => {
+                input_arrays = wait_on_if(&self.timer_tx, idle, input_rx.next()), if in_flight.len() < *TRANSFORM_CONCURRENCY_LIMIT && !shutting_down => {
                     if let Some(input_arrays) = input_arrays {
                         let mut len = 0;
                         for events in &input_arrays {
@@ -1439,5 +1467,125 @@ impl Runner {
         }
 
         Ok(TaskOutput::Transform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_test::task::spawn;
+    use vector_lib::{
+        event::{Event, LogEvent},
+        transform::{FunctionTransform, OutputBuffer},
+    };
+
+    use super::*;
+
+    struct Passthrough;
+
+    impl FunctionTransform for Passthrough {
+        fn transform(&self, output: &mut OutputBuffer, event: Event) {
+            output.push(event);
+        }
+    }
+
+    /// A runner over a passthrough transform with no connected sink, so its sends never block.
+    fn runner() -> (
+        Runner,
+        BufferSender<EventArray>,
+        UtilizationEmitter,
+        UtilizationComponentSender,
+    ) {
+        let key = ComponentKey::from("test_transform");
+        let (emitter, registry) = UtilizationEmitter::new();
+        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
+        let (input_tx, input_rx) = TopologyBuilder::standalone_memory(
+            NonZeroUsize::new(10).unwrap(),
+            WhenFull::Block,
+            &Span::current(),
+            None,
+            None,
+        );
+        let Transform::Synchronous(transform) = Transform::stateless(Passthrough) else {
+            unreachable!("stateless transforms are synchronous");
+        };
+        let (outputs, _controls) = TransformOutputs::new(
+            vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
+            &key,
+        );
+        let runner = Runner::new(
+            transform,
+            input_rx,
+            sender.clone(),
+            DataType::all_bits(),
+            outputs,
+            LatencyRecorder::new(None),
+        );
+        (runner, input_tx, emitter, sender)
+    }
+
+    async fn send_event(input_tx: &mut BufferSender<EventArray>) {
+        input_tx
+            .send(LogEvent::default().into(), None)
+            .await
+            .unwrap();
+    }
+
+    /// Ready input and sends that complete at once send no utilization messages.
+    #[tokio::test]
+    async fn test_inline_runner_reports_only_pending_waits() {
+        let (runner, mut input_tx, mut emitter, _) = runner();
+        for _ in 0..3 {
+            send_event(&mut input_tx).await;
+        }
+
+        let mut task = spawn(runner.run_inline());
+        assert!(task.poll().is_pending());
+        assert_eq!(emitter.take_wait_states(), [true]);
+    }
+
+    /// Waiting for input counts as wait time only once no invocation is in flight.
+    #[tokio::test]
+    async fn test_concurrent_runner_is_busy_while_invocations_are_in_flight() {
+        let (runner, mut input_tx, mut emitter, _) = runner();
+        let mut task = spawn(runner.run_concurrently());
+        assert!(task.poll().is_pending());
+
+        // Spawned invocations do not run until this task yields.
+        for _ in 0..2 {
+            send_event(&mut input_tx).await;
+            assert!(task.poll().is_pending());
+        }
+        assert_eq!(emitter.take_wait_states(), [true, false]);
+
+        tokio::task::yield_now().await;
+        assert!(task.poll().is_pending());
+        assert_eq!(emitter.take_wait_states(), [true]);
+    }
+
+    /// The resend interval does not keep a runner alive once its input ends.
+    #[tokio::test(start_paused = true)]
+    async fn test_concurrent_runner_ends_with_its_input() {
+        let (runner, input_tx, _emitter, _) = runner();
+        let mut task = spawn(runner.run_concurrently());
+        assert!(task.poll().is_pending());
+
+        drop(input_tx);
+        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
+        assert!(task.poll().is_ready());
+    }
+
+    /// An idle runner resends its state on an interval, so a late `StopWait` from another instance
+    /// with the same key, e.g. one retiring during a reload, does not leave it marked busy.
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_runner_reasserts_wait_on_tick() {
+        let (runner, _input_tx, mut emitter, retiring) = runner();
+        let mut task = spawn(runner.run_inline());
+        assert!(task.poll().is_pending());
+
+        retiring.try_send_stop_wait();
+        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
+        assert!(task.is_woken());
+        assert!(task.poll().is_pending());
+        assert_eq!(emitter.take_wait_states(), [true, false, false, true]);
     }
 }
