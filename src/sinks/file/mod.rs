@@ -31,6 +31,8 @@ use vector_lib::{
     finalization::EventFinalizers,
     internal_event::{CountByteSize, EventsSent, InternalEventHandle as _, Output, Registered},
     json_size::JsonSize,
+    partition::{PartitionDecision, Partitioner},
+    sink::PreparationError,
     stream::BatcherSettings,
 };
 
@@ -46,11 +48,11 @@ use crate::{
         FilePathOutsideBaseDirError, TemplateRenderingError,
     },
     sinks::util::{
-        BatchConfig, RealtimeSizeBasedDefaultBatchSettings, StreamSink,
+        BatchConfig, RealtimeSizeBasedDefaultBatchSettings, SinkBuilderExt, StreamSink,
         path_confinement::{ConfineError, PathConfinement},
         timezone_to_offset,
     },
-    template::{ConfinementConfig, UnconfinedTemplate},
+    template::{ConfinementConfig, TemplateRenderingError as TemplateError, UnconfinedTemplate},
 };
 
 mod bytes_path;
@@ -479,121 +481,6 @@ pub struct FileSink {
     confinement: Option<PathConfinement>,
 }
 
-/// Per-path pending batches and their flush deadlines. Each batch holds
-/// `(events, generation, bytes)`; `bytes` tracks size without rescanning. A
-/// deadline is queued only for a pending fresh batch, so one flushed at its
-/// item/byte limit leaves no heap entry behind.
-struct PendingBatches {
-    buffers: std::collections::HashMap<Bytes, (Vec<Event>, u64, usize)>,
-    generation: u64,
-    deadlines: std::collections::BinaryHeap<std::cmp::Reverse<(tokio::time::Instant, Bytes, u64)>>,
-    timeout: Duration,
-}
-
-impl PendingBatches {
-    fn new(timeout: Duration) -> Self {
-        Self {
-            buffers: std::collections::HashMap::new(),
-            generation: 0,
-            deadlines: std::collections::BinaryHeap::new(),
-            timeout,
-        }
-    }
-
-    /// Queues one event, returning the batches to flush now: an old full batch
-    /// replaced by this event, and the fresh batch if it already hits its limit.
-    fn push(
-        &mut self,
-        path: Bytes,
-        event: Event,
-        event_size: usize,
-        size_limit: usize,
-        item_limit: usize,
-    ) -> Vec<(Bytes, Vec<Event>)> {
-        let mut flush = Vec::new();
-        let fresh = if let Some((events, _generation, bytes)) = self.buffers.get_mut(&path) {
-            if *bytes + event_size > size_limit || events.len() >= item_limit {
-                // Buffer full — flush old batch and start fresh with this event.
-                let (old_events, _old_generation, _old_bytes) = self.buffers.remove(&path).unwrap();
-                flush.push((path.clone(), old_events));
-                let generation = self.generation;
-                self.generation = self.generation.wrapping_add(1);
-                self.buffers
-                    .insert(path.clone(), (vec![event], generation, event_size));
-                true
-            } else {
-                *bytes += event_size;
-                events.push(event);
-                false
-            }
-        } else {
-            let generation = self.generation;
-            self.generation = self.generation.wrapping_add(1);
-            self.buffers
-                .insert(path.clone(), (vec![event], generation, event_size));
-            true
-        };
-
-        // Flush at the item/byte limit; only pending fresh batches queue a deadline.
-        let full = self
-            .buffers
-            .get(&path)
-            .is_some_and(|(events, _, bytes)| *bytes >= size_limit || events.len() >= item_limit);
-        if full {
-            let (events, _generation, _bytes) = self.buffers.remove(&path).unwrap();
-            flush.push((path, events));
-        } else if fresh {
-            let generation = self.buffers.get(&path).unwrap().1;
-            let deadline = tokio::time::Instant::now() + self.timeout;
-            self.deadlines
-                .push(std::cmp::Reverse((deadline, path, generation)));
-        }
-        flush
-    }
-
-    /// Pops deadline entries that fired or must be drained to satisfy the buffer
-    /// cap, returning the batches ready to flush. Stale entries whose generation
-    /// no longer matches the current buffer are dropped.
-    fn pop_ready(&mut self, now: tokio::time::Instant, cap: usize) -> Vec<(Bytes, Vec<Event>)> {
-        let mut ready = Vec::new();
-        while self
-            .deadlines
-            .peek()
-            .is_some_and(|std::cmp::Reverse((d, _, _))| *d <= now || self.buffers.len() > cap)
-        {
-            let std::cmp::Reverse((_, path, generation)) = match self.deadlines.pop() {
-                Some(e) => e,
-                None => break,
-            };
-            if let Some((events, current_generation, bytes)) = self.buffers.remove(&path) {
-                if current_generation == generation {
-                    ready.push((path, events));
-                } else {
-                    self.buffers
-                        .insert(path, (events, current_generation, bytes));
-                }
-            }
-        }
-        ready
-    }
-
-    fn take(&mut self, path: &Bytes) -> Option<(Vec<Event>, u64, usize)> {
-        self.buffers.remove(path)
-    }
-
-    /// Returns all remaining batches and clears the pending buffers.
-    fn take_all(&mut self) -> Vec<(Bytes, Vec<Event>)> {
-        std::mem::take(&mut self.buffers)
-            .into_iter()
-            .map(|(path, (events, _, _))| (path, events))
-            .collect()
-    }
-
-    fn next_deadline(&self) -> Option<tokio::time::Instant> {
-        self.deadlines.peek().map(|&std::cmp::Reverse((d, _, _))| d)
-    }
-}
-
 impl FileSink {
     /// Creates a file sink from its configuration.
     ///
@@ -647,7 +534,10 @@ impl FileSink {
             path: config.path.clone().with_tz_offset(offset),
             transformer: validated.transformer.clone(),
             encoder,
-            idle_timeout: config.idle_timeout,
+            // A batch can wait this long before it resets the deadline of its file.
+            idle_timeout: config
+                .idle_timeout
+                .saturating_add(validated.batch_settings.timeout),
             batch_settings: validated.batch_settings,
             files: ExpiringHashMap::default(),
             compression: config.compression,
@@ -665,143 +555,57 @@ impl FileSink {
     }
 
     async fn run(&mut self, input: BoxStream<'_, Event>) -> crate::Result<()> {
-        let partitioner = FilePathPartitioner {
-            path: self.path.clone(),
-        };
-        let batch_settings = self.batch_settings;
-        let mut pending = PendingBatches::new(batch_settings.timeout);
-
-        tokio::pin!(input);
+        let settings = self.batch_settings;
+        let mut batches =
+            input.batched_partitioned(PathPartitioner(self.path.clone()), settings.timeout, |_| {
+                settings.as_byte_size_config()
+            });
 
         loop {
-            let input_next = input.next();
-
-            let next_timer_deadline = pending.next_deadline();
-
             tokio::select! {
-                event = input_next => {
-                    match event {
-                        Some(event) => {
-                            let path = match partitioner.partition(&event) {
-                                Some(raw_path) => {
-                                    if let Some(ref confinement) = self.confinement {
-                                        match confinement.confine(&bytes_to_path(&raw_path)) {
-                                            Ok(confined) => {
-                                                #[cfg(unix)]
-                                                {
-                                                    use std::os::unix::ffi::OsStrExt;
-                                                    Bytes::copy_from_slice(
-                                                        confined.as_os_str().as_bytes(),
-                                                    )
-                                                }
-                                                #[cfg(not(unix))]
-                                                {
-                                                    Bytes::from(
-                                                        confined
-                                                            .to_string_lossy()
-                                                            .as_bytes()
-                                                            .to_vec(),
-                                                    )
-                                                }
-                                            }
-                                            Err(error) => {
-                                                let rendered = bytes_to_path(&raw_path);
-                                                let base = confinement.base_dir().to_path_buf();
-                                                emit(FilePathOutsideBaseDirError {
-                                                    path: &rendered,
-                                                    base_dir: &base,
-                                                    error,
-                                                    dropped_events: 1,
-                                                });
-                                                event.metadata()
-                                                    .update_status(EventStatus::Errored);
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        raw_path
-                                    }
-                                }
-                                None => {
-                                    event.metadata().update_status(EventStatus::Errored);
-                                    continue;
-                                }
-                            };
-                            let event_size = event.estimated_json_encoded_size_of().get();
-                            for (path, events) in pending.push(
-                                path,
-                                event,
-                                event_size,
-                                batch_settings.size_limit,
-                                batch_settings.item_limit,
-                            ) {
-                                self.process_batch(path, events).await;
-                            }
-                            // Bound active-buffer memory under high-cardinality templates.
-                            // Also flush expired buffers inline.
-                            for (path, events) in
-                                pending.pop_ready(tokio::time::Instant::now(), 1000)
-                            {
-                                self.process_batch(path, events).await;
+                batch = batches.next() => match batch {
+                    Some(Ok((path, events))) => self.process_batch(path, events).await,
+                    // The partitioner has already reported the event.
+                    Some(Err(_)) => {}
+                    None => {
+                        // If we got `None` - terminate the processing.
+                        debug!(message = "Receiver exhausted, terminating the processing loop.");
+
+                        // Close all the open files.
+                        debug!(message = "Closing all the open files.");
+                        for (path, file) in self.files.iter_mut() {
+                            if let Err(error) = file.close().await {
+                                emit(FileIoError {
+                                    error,
+                                    code: "failed_closing_file",
+                                    message: "Failed to close file.",
+                                    path,
+                                    dropped_events: 0,
+                                });
+                            } else{
+                                trace!(message = "Successfully closed file.", path = ?path);
                             }
                         }
-                        None => {
-                            // Stream exhausted — flush all remaining buffers, then close files.
-                            debug!(message = "Receiver exhausted, flushing remaining buffers.");
-                            for (path, events) in pending.take_all() {
-                                self.process_batch(path, events).await;
-                            }
-                            debug!(message = "Closing all the open files.");
-                            for (path, file) in self.files.iter_mut() {
-                                if let Err(error) = file.close().await {
-                                    emit(FileIoError {
-                                        error,
-                                        code: "failed_closing_file",
-                                        message: "Failed to close file.",
-                                        path,
-                                        dropped_events: 0,
-                                    });
-                                } else {
-                                    trace!(message = "Successfully closed file.", path = ?path);
-                                }
-                            }
-                            emit(FileOpen { count: 0 });
-                            break;
-                        }
+
+                        emit(FileOpen {
+                            count: 0
+                        });
+
+                        break;
                     }
-                }
+                },
                 result = self.files.next_expired(), if !self.files.is_empty() => {
                     match result {
+                        // We do not poll map when it's empty, so we should
+                        // never reach this branch.
                         None => unreachable!(),
-                        Some((expired_file, expired_path)) => {
-                            let path = expired_path.get_ref().clone();
-                            if let Some((events, _generation, _bytes)) = pending.take(&path) {
-                                // Keep the file open so after-close truncation
-                                // can't erase earlier output; keep the original
-                                // deadline so `should_truncate` sees the true mtime.
-                                self.files
-                                    .insert_at(path.clone(), expired_file, expired_path.deadline().into_std());
-                                self.process_batch(path, events).await;
-                            } else {
-                                self.close_file(expired_file, expired_path).await;
-                            }
+                        Some((expired_file, path)) => {
+                            // We got an expired file. All we really want is to
+                            // flush and close it.
+                            self.close_file(expired_file, path).await;
                         }
                     }
                 }
-                _ = async {
-                    tokio::time::sleep_until(
-                        next_timer_deadline
-                            .unwrap_or_else(|| {
-                                tokio::time::Instant::now()
-                                    + std::time::Duration::from_secs(3600)
-                            }),
-                    ).await;
-                }, if next_timer_deadline.is_some() => {}
-            }
-
-            // Flush any expired buffers after every wake-up.
-            for (path, events) in pending.pop_ready(tokio::time::Instant::now(), usize::MAX) {
-                self.process_batch(path, events).await;
             }
         }
 
@@ -809,6 +613,25 @@ impl FileSink {
     }
 
     async fn process_batch(&mut self, path: Bytes, mut events: Vec<Event>) {
+        let path = match self.confinement.as_ref() {
+            Some(confinement) => {
+                let rendered = bytes_to_path(&path);
+                match confinement.confine(&rendered) {
+                    Ok(normalized) => path_to_bytes(&normalized),
+                    Err(error) => {
+                        emit(FilePathOutsideBaseDirError {
+                            path: &rendered,
+                            base_dir: confinement.base_dir(),
+                            error,
+                            dropped_events: events.len(),
+                        });
+                        events.take_finalizers().update_status(EventStatus::Errored);
+                        return;
+                    }
+                }
+            }
+            None => path,
+        };
         let next_deadline = self.deadline_at();
         trace!(message = "Computed next deadline.", next_deadline = ?next_deadline, path = ?path);
 
@@ -865,7 +688,7 @@ impl FileSink {
                 let outfile = OutFile::new(file, compression);
                 self.files.insert_at(path.clone(), outfile, next_deadline);
                 emit(FileOpen {
-                    count: self.files.len()
+                    count: self.files.len(),
                 });
                 self.files.get_mut(&path).unwrap()
             }
@@ -1144,6 +967,17 @@ fn bytes_to_path(b: &Bytes) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(b).as_ref())
 }
 
+#[cfg(unix)]
+fn path_to_bytes(p: &Path) -> Bytes {
+    use std::os::unix::ffi::OsStrExt;
+    Bytes::copy_from_slice(p.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn path_to_bytes(p: &Path) -> Bytes {
+    Bytes::from(p.to_string_lossy().into_owned().into_bytes())
+}
+
 /// Errors produced by `open_file`. Routed at the call site so that
 /// confinement failures emit `FilePathOutsideBaseDirError` (INTENTIONAL drop)
 /// instead of the generic `FileIoError` (UNINTENTIONAL).
@@ -1364,23 +1198,29 @@ async fn open_file(
     opts.open(open_path).await.map_err(OpenError::Io)
 }
 
-struct FilePathPartitioner {
-    path: UnconfinedTemplate,
-}
+struct PathPartitioner(UnconfinedTemplate);
 
-impl FilePathPartitioner {
-    fn partition(&self, event: &Event) -> Option<Bytes> {
-        match self.path.render(event) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
+impl Partitioner for PathPartitioner {
+    type Item = Event;
+    type Key = Bytes;
+    type Error = TemplateError;
+
+    fn partition(
+        &self,
+        event: &Event,
+    ) -> Result<PartitionDecision<Bytes>, PreparationError<TemplateError>> {
+        self.0
+            .render(event)
+            .map(PartitionDecision::Route)
+            .map_err(|error| {
                 emit(TemplateRenderingError {
-                    error,
+                    error: error.clone(),
                     field: Some("path"),
                     drop_event: true,
                 });
-                None
-            }
-        }
+                // `Transient` keeps reporting these events as errored, as before batching.
+                PreparationError::Transient(error)
+            })
     }
 }
 
@@ -1492,33 +1332,6 @@ mod tests {
         let output = lines_from_file(template);
         for (input, output) in input.into_iter().zip(output) {
             assert_eq!(input, output);
-        }
-    }
-
-    // Regression: a batch flushed at its item/byte limit must not queue a
-    // deadline; `max_events: 1` would otherwise grow the heap by one entry per
-    // event until the timeout catches up.
-    #[tokio::test]
-    async fn immediate_flush_queues_no_deadline() {
-        let mut pending = PendingBatches::new(Duration::from_secs(60));
-        // Every event is its own full batch: flushed immediately, never queued.
-        let (size_limit, item_limit) = (10_000_000, 1);
-        for i in 0..100 {
-            let event = Event::Log(LogEvent::from(format!("line {i}")));
-            let flushed = pending.push(
-                Bytes::from_static(b"/out.log"),
-                event,
-                1,
-                size_limit,
-                item_limit,
-            );
-            assert_eq!(flushed.len(), 1, "each event is its own batch");
-            assert_eq!(flushed[0].1.len(), 1);
-            assert!(pending.buffers.is_empty());
-            assert!(
-                pending.deadlines.is_empty(),
-                "no deadline may be queued for an immediately flushed batch"
-            );
         }
     }
 
