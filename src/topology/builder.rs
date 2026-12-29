@@ -1292,6 +1292,9 @@ impl TransformNode {
 
 /// Resends a runner's wait state, to correct a late message from an instance with the same key
 /// retiring during a reload.
+///
+/// Runners poll it last, so only before parking: the last message of a retiring instance is a
+/// `StopWait`, which only an idle runner needs to correct.
 fn utilization_resend_interval() -> Interval {
     let mut interval = tokio_time::interval_at(
         tokio_time::Instant::now() + UTILIZATION_EMITTER_DURATION,
@@ -1380,7 +1383,6 @@ impl Runner {
             tokio::select! {
                 biased;
 
-                _ = resend.tick() => self.timer_tx.resend(),
                 open = self.outputs.recv_control_message(), if control_channels_open => {
                     control_channels_open = open;
                 }
@@ -1394,6 +1396,7 @@ impl Runner {
                         .await
                         .map_err(TaskError::wrapped)?;
                 }
+                _ = resend.tick() => self.timer_tx.resend(),
             }
         }
 
@@ -1422,8 +1425,6 @@ impl Runner {
             tokio::select! {
                 biased;
 
-                // Disabled once input ends, so that the `else` branch can end the loop.
-                _ = resend.tick(), if !shutting_down => self.timer_tx.resend(),
                 result = in_flight.next(), if !in_flight.is_empty() => {
                     match result {
                         Some(Ok(mut outputs_buf)) => {
@@ -1459,6 +1460,9 @@ impl Runner {
                         shutting_down = true;
                     }
                 }
+
+                // Disabled once input ends, so that the `else` branch can end the loop.
+                _ = resend.tick(), if !shutting_down => self.timer_tx.resend(),
 
                 else => {
                     if shutting_down {
