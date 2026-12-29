@@ -205,11 +205,8 @@ impl CsvSerializer {
                 .build(),
         );
 
-        let internal_buffer = if config.csv.capacity < 1 {
-            vec![0; 1]
-        } else {
-            vec![0; config.csv.capacity]
-        };
+        // The writer needs room for two bytes at once, for an escaped quote or an empty record.
+        let internal_buffer = vec![0; config.csv.capacity.max(2)];
 
         Self {
             writer,
@@ -286,15 +283,18 @@ impl Encoder<Event> for CsvSerializer {
         }
 
         // finish current event (potentially add closing quotes)
-        loop {
-            let (res, bytes_written) =
-                writer.finish(&mut self.internal_buffer[used_buffer_bytes..]);
-            used_buffer_bytes += bytes_written;
-            match res {
-                WriteResult::InputEmpty => break,
-                WriteResult::OutputFull => {
-                    buffer.extend_from_slice(&self.internal_buffer[..used_buffer_bytes]);
-                    used_buffer_bytes = 0;
+        // With `never` there is nothing to close, and `finish` would write quotes for an empty record.
+        if !matches!(writer.get_quote_style(), csv_core::QuoteStyle::Never) {
+            loop {
+                let (res, bytes_written) =
+                    writer.finish(&mut self.internal_buffer[used_buffer_bytes..]);
+                used_buffer_bytes += bytes_written;
+                match res {
+                    WriteResult::InputEmpty => break,
+                    WriteResult::OutputFull => {
+                        buffer.extend_from_slice(&self.internal_buffer[..used_buffer_bytes]);
+                        used_buffer_bytes = 0;
+                    }
                 }
             }
         }
@@ -634,5 +634,42 @@ mod tests {
         serializer.encode(second, &mut bytes).unwrap();
 
         assert_eq!(bytes.freeze(), b"foo,1\n\"a,\"\"b\"\"\nc\",2".as_slice());
+    }
+
+    #[test]
+    fn tiny_capacity_does_not_stall() {
+        for capacity in [0, 1] {
+            let (fields, empty) = make_event_with_fields(vec![("field1", "")]);
+            let (_, quote) = make_event_with_fields(vec![("field1", "a\"b")]);
+            let config = CsvSerializerConfig::new(CsvSerializerOptions {
+                capacity,
+                fields,
+                ..Default::default()
+            });
+            let mut serializer = config.build().unwrap();
+            let mut bytes = BytesMut::new();
+
+            serializer.encode(empty, &mut bytes).unwrap();
+            bytes.extend_from_slice(b"\n");
+            serializer.encode(quote, &mut bytes).unwrap();
+
+            assert_eq!(bytes.freeze(), b"\"\"\n\"a\"\"b\"".as_slice());
+        }
+    }
+
+    #[test]
+    fn never_quote_style_leaves_empty_record_unquoted() {
+        let (fields, event) = make_event_with_fields(vec![("field1", "")]);
+        let config = CsvSerializerConfig::new(CsvSerializerOptions {
+            fields,
+            quote_style: QuoteStyle::Never,
+            ..Default::default()
+        });
+        let mut serializer = config.build().unwrap();
+        let mut bytes = BytesMut::new();
+
+        serializer.encode(event, &mut bytes).unwrap();
+
+        assert!(bytes.is_empty());
     }
 }
