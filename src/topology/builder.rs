@@ -43,8 +43,7 @@ use vector_lib::{
     spawn_named,
     transform::update_runtime_schema_definition,
     utilization::{
-        OutputUtilization, Utilization, UtilizationComponentSender, UtilizationEmitter,
-        UtilizationRegistry,
+        Utilization, UtilizationComponentSender, UtilizationEmitter, UtilizationRegistry,
     },
 };
 use vector_lib::{gauge, internal_event::GaugeName};
@@ -965,11 +964,9 @@ impl<'a> Builder<'a> {
                         events.estimated_json_encoded_size_of(),
                     ));
                 });
-            let stream = OutputUtilization::new(output_sender, stream);
-
             debug!("Task transform starting.");
 
-            match fanout.send_stream(stream).await {
+            match fanout.send_stream(stream, output_sender).await {
                 Ok(()) => {
                     debug!("Task transform finished normally.");
                     Ok(TaskOutput::Transform)

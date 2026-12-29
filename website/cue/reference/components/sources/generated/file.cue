@@ -2,6 +2,8 @@ package metadata
 
 generated: components: sources: file: configuration: {
 	data_dir: {
+		deprecated:         true
+		deprecated_message: "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
 		description: """
 			The directory used to persist file checkpoint positions.
 

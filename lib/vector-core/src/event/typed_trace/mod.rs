@@ -13,6 +13,7 @@ mod datadog;
 mod enums;
 mod flags;
 mod ids;
+pub mod proto;
 mod span;
 #[cfg(test)]
 mod tests;

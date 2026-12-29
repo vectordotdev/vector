@@ -132,6 +132,9 @@ pub struct WindowsEventLogConfig {
     #[serde(default)]
     #[configurable(metadata(docs::examples = "/var/lib/vector"))]
     #[configurable(metadata(docs::examples = "C:\\ProgramData\\vector"))]
+    #[configurable(
+        deprecated = "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
+    )]
     #[configurable(metadata(docs::human_name = "Data Directory"))]
     pub data_dir: Option<PathBuf>,
 
