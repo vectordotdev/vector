@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
-    future::ready,
+    future::{poll_fn, ready},
     num::NonZeroUsize,
+    pin::pin,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1305,6 +1306,21 @@ async fn wait_on_if<F: Future>(
     }
 }
 
+/// Awaits `future`, marking the runner waiting while it is pending. The runner stays marked
+/// waiting once it completes, so that waiting for input right after counts as the same wait span;
+/// whatever resumes work marks the runner busy again.
+async fn wait_on_send<F: Future>(timer_tx: &UtilizationComponentSender, future: F) -> F::Output {
+    let mut future = pin!(future);
+    poll_fn(|cx| {
+        let poll = future.as_mut().poll(cx);
+        if poll.is_pending() {
+            timer_tx.start_wait();
+        }
+        poll
+    })
+    .await
+}
+
 struct Runner {
     transform: Arc<dyn ErasedSyncTransform>,
     input_rx: Option<BufferReceiver<EventArray>>,
@@ -1345,7 +1361,7 @@ impl Runner {
     async fn send_outputs(&mut self, outputs_buf: &mut TransformOutputsBuf) -> crate::Result<()> {
         let now = Instant::now();
         outputs_buf.for_each_array_mut(|array| self.latency_recorder.on_send(array, now));
-        self.timer_tx.wait_on(self.outputs.send(outputs_buf)).await
+        wait_on_send(&self.timer_tx, self.outputs.send(outputs_buf)).await
     }
 
     async fn run_inline(mut self) -> TaskResult {
@@ -1412,6 +1428,9 @@ impl Runner {
                         Some(Ok(mut outputs_buf)) => {
                             self.send_outputs(&mut outputs_buf).await
                                 .map_err(TaskError::wrapped)?;
+                            if !in_flight.is_empty() {
+                                self.timer_tx.stop_wait();
+                            }
                         }
                         Some(Err(error)) => return Err(TaskError::from(error)),
                         None => unreachable!("bad poll"),
@@ -1473,8 +1492,14 @@ mod tests {
         }
     }
 
-    /// A runner over a passthrough transform with no connected sink, so its sends never block.
-    fn runner() -> (Runner, BufferSender<EventArray>, UtilizationEmitter) {
+    /// A runner over a passthrough transform with no connected sink, so its sends never block
+    /// until one is added through the returned control channel.
+    fn runner() -> (
+        Runner,
+        BufferSender<EventArray>,
+        UtilizationEmitter,
+        fanout::ControlChannel,
+    ) {
         let key = ComponentKey::from("test_transform");
         let (emitter, registry) = UtilizationEmitter::new();
         let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
@@ -1488,7 +1513,7 @@ mod tests {
         let Transform::Synchronous(transform) = Transform::stateless(Passthrough) else {
             unreachable!("stateless transforms are synchronous");
         };
-        let (outputs, _controls) = TransformOutputs::new(
+        let (outputs, mut controls) = TransformOutputs::new(
             vec![TransformOutput::new(DataType::all_bits(), HashMap::new())],
             &key,
         );
@@ -1500,7 +1525,8 @@ mod tests {
             outputs,
             LatencyRecorder::new(None),
         );
-        (runner, input_tx, emitter)
+        let control = controls.remove(&None).expect("primary output");
+        (runner, input_tx, emitter, control)
     }
 
     async fn send_event(input_tx: &mut BufferSender<EventArray>) {
@@ -1513,7 +1539,7 @@ mod tests {
     /// Ready input and sends that complete at once send no utilization messages.
     #[tokio::test]
     async fn test_inline_runner_reports_only_pending_waits() {
-        let (runner, mut input_tx, mut emitter) = runner();
+        let (runner, mut input_tx, mut emitter, _control) = runner();
         for _ in 0..3 {
             send_event(&mut input_tx).await;
         }
@@ -1526,7 +1552,7 @@ mod tests {
     /// Waiting for input counts as wait time only once no invocation is in flight.
     #[tokio::test]
     async fn test_concurrent_runner_is_busy_while_invocations_are_in_flight() {
-        let (runner, mut input_tx, mut emitter) = runner();
+        let (runner, mut input_tx, mut emitter, _control) = runner();
         let mut task = spawn(runner.run_concurrently());
         assert!(task.poll().is_pending());
 
@@ -1540,5 +1566,41 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(task.poll().is_pending());
         assert_eq!(emitter.take_wait_states(), [true]);
+    }
+
+    /// A blocked send followed by waiting for input counts as one wait span.
+    #[tokio::test]
+    async fn test_inline_runner_merges_send_and_input_waits() {
+        let (runner, mut input_tx, mut emitter, control) = runner();
+        let (sink_tx, sink_rx) = TopologyBuilder::standalone_memory(
+            NonZeroUsize::new(1).unwrap(),
+            WhenFull::Block,
+            &Span::current(),
+            None,
+            None,
+        );
+        control
+            .send(fanout::ControlMessage::Add(
+                ComponentKey::from("sink"),
+                sink_tx,
+            ))
+            .unwrap();
+        for _ in 0..2 {
+            send_event(&mut input_tx).await;
+        }
+
+        // The second event fills the one-slot sink buffer.
+        let mut task = spawn(runner.run_inline());
+        assert!(task.poll().is_pending());
+        assert_eq!(emitter.take_wait_states(), [true]);
+
+        let mut sink_rx = sink_rx.into_stream();
+        assert!(sink_rx.next().await.is_some());
+        assert!(task.poll().is_pending());
+        assert_eq!(emitter.take_wait_states(), Vec::<bool>::new());
+
+        send_event(&mut input_tx).await;
+        assert!(task.poll().is_pending());
+        assert_eq!(emitter.take_wait_states(), [false, true]);
     }
 }
