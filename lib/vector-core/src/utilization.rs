@@ -257,7 +257,7 @@ impl UtilizationComponentSender {
 
     /// Sends `StartWait` even if already waiting, to correct the emitter's state. A dropped
     /// message leaves the state unchanged.
-    pub fn resend_start_wait(&self) {
+    fn resend_start_wait(&self) {
         if self.try_send_start_wait() {
             self.waiting.store(true, Ordering::Relaxed);
         }
@@ -265,9 +265,19 @@ impl UtilizationComponentSender {
 
     /// Sends `StopWait` even if not waiting, to correct the emitter's state. A dropped message
     /// leaves the state unchanged.
-    pub fn resend_stop_wait(&self) {
+    fn resend_stop_wait(&self) {
         if self.try_send_stop_wait() {
             self.waiting.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Resends the last state sent, to correct the emitter's state, e.g. after a late message from
+    /// another instance with the same key. A dropped message leaves the state unchanged.
+    pub fn resend(&self) {
+        if self.waiting.load(Ordering::Relaxed) {
+            self.resend_start_wait();
+        } else {
+            self.resend_stop_wait();
         }
     }
 

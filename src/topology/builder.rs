@@ -1291,8 +1291,7 @@ impl TransformNode {
 }
 
 /// Resends a runner's wait state, to correct a late message from an instance with the same key
-/// retiring during a reload. It resends `StopWait` since the runner is running when it ticks; the
-/// next pending wait sends `StartWait` again.
+/// retiring during a reload.
 fn utilization_resend_interval() -> Interval {
     let mut interval = tokio_time::interval_at(
         tokio_time::Instant::now() + UTILIZATION_EMITTER_DURATION,
@@ -1378,7 +1377,7 @@ impl Runner {
             tokio::select! {
                 biased;
 
-                _ = resend.tick() => self.timer_tx.resend_stop_wait(),
+                _ = resend.tick() => self.timer_tx.resend(),
                 open = self.outputs.recv_control_message(), if control_channels_open => {
                     control_channels_open = open;
                 }
@@ -1421,7 +1420,7 @@ impl Runner {
                 biased;
 
                 // Disabled once input ends, so that the `else` branch can end the loop.
-                _ = resend.tick(), if !shutting_down => self.timer_tx.resend_stop_wait(),
+                _ = resend.tick(), if !shutting_down => self.timer_tx.resend(),
                 result = in_flight.next(), if !in_flight.is_empty() => {
                     match result {
                         Some(Ok(mut outputs_buf)) => {
@@ -1586,6 +1585,6 @@ mod tests {
         tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
         assert!(task.is_woken());
         assert!(task.poll().is_pending());
-        assert_eq!(emitter.take_wait_states(), [true, false, false, true]);
+        assert_eq!(emitter.take_wait_states(), [true, false, true]);
     }
 }
