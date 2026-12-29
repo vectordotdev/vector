@@ -4,7 +4,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -21,13 +21,12 @@ use metrics::Gauge;
 use pin_project::pin_project;
 use tokio::{
     sync::mpsc::{Receiver, Sender, channel},
-    time::{self, interval, interval_at},
+    time::interval,
 };
 use tokio_stream::wrappers::IntervalStream;
 use vector_common::{id::ComponentKey, shutdown::ShutdownSignal, stats};
 
-/// Period of `utilization` gauge updates.
-pub const UTILIZATION_EMITTER_DURATION: Duration = Duration::from_secs(5);
+const UTILIZATION_EMITTER_DURATION: Duration = Duration::from_secs(5);
 
 /// Stream wrappers used to approximate component utilization from poll timing.
 ///
@@ -36,7 +35,6 @@ pub const UTILIZATION_EMITTER_DURATION: Duration = Duration::from_secs(5);
 ///
 #[pin_project]
 pub struct Utilization<S> {
-    intervals: IntervalStream,
     timer_tx: UtilizationComponentSender,
     component_key: ComponentKey,
     inner: S,
@@ -54,10 +52,6 @@ impl<S> Utilization<S> {
         inner: S,
     ) -> Self {
         Self {
-            intervals: IntervalStream::new(interval_at(
-                time::Instant::now() + UTILIZATION_EMITTER_DURATION,
-                UTILIZATION_EMITTER_DURATION,
-            )),
             timer_tx,
             component_key,
             inner,
@@ -67,7 +61,7 @@ impl<S> Utilization<S> {
     /// Consumes this wrapper and returns the inner stream.
     ///
     /// This can't be constant because destructors can't be run in a const context, and we're
-    /// discarding `IntervalStream`/`Timer` when we call this.
+    /// discarding the sender when we call this.
     #[must_use]
     pub fn into_inner(self) -> S {
         self.inner
@@ -88,29 +82,20 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         // Measures the time the inner stream spends pending. Nothing is sent
         // when it is ready right away.
-        //
-        // On each interval tick the current state is resent even if unchanged:
-        // another instance with the same component key, e.g. one retiring
-        // during a reload, may have sent a late message that contradicts it.
-        // The interval also wakes an idle component for this.
         let this = self.project();
-        // Poll until pending so that the next tick is armed and wakes this task.
-        let mut tick = false;
-        while this.intervals.poll_next_unpin(cx).is_ready() {
-            tick = true;
-        }
         let result = this.inner.poll_next_unpin(cx);
-        match (result.is_pending(), tick) {
-            (true, true) => this.timer_tx.resend_start_wait(),
-            (true, false) => this.timer_tx.start_wait(),
-            (false, true) => this.timer_tx.resend_stop_wait(),
-            (false, false) => this.timer_tx.stop_wait(),
+        if result.is_pending() {
+            this.timer_tx.start_wait();
+        } else {
+            this.timer_tx.stop_wait();
         }
         result
     }
 }
 
 pub(crate) struct Timer {
+    /// Identifies the component instance whose messages this timer accepts.
+    generation: u64,
     overall_start: Instant,
     span_start: Instant,
     waiting: bool,
@@ -130,8 +115,13 @@ pub(crate) struct Timer {
 /// to be of uniform length and used to aggregate span data into time-weighted
 /// averages.
 impl Timer {
-    pub(crate) fn new(gauge: Gauge, #[cfg(debug_assertions)] component_id: Arc<str>) -> Self {
+    pub(crate) fn new(
+        gauge: Gauge,
+        generation: u64,
+        #[cfg(debug_assertions)] component_id: Arc<str>,
+    ) -> Self {
         Self {
+            generation,
             overall_start: Instant::now(),
             span_start: Instant::now(),
             waiting: false,
@@ -200,13 +190,14 @@ impl Timer {
 
 #[derive(Debug)]
 enum UtilizationTimerMessage {
-    StartWait(ComponentKey, Instant),
-    StopWait(ComponentKey, Instant),
+    StartWait(ComponentKey, u64, Instant),
+    StopWait(ComponentKey, u64, Instant),
 }
 
 #[derive(Clone)]
 pub struct UtilizationComponentSender {
     component_key: ComponentKey,
+    generation: u64,
     timer_tx: Sender<UtilizationTimerMessage>,
     /// Last wait state successfully sent by [`Self::start_wait`] or [`Self::stop_wait`], shared
     /// by all clones so that input and output sides of a component agree on it. They run in the
@@ -223,6 +214,7 @@ impl UtilizationComponentSender {
         self.timer_tx
             .try_send(UtilizationTimerMessage::StartWait(
                 self.component_key.clone(),
+                self.generation,
                 Instant::now(),
             ))
             .inspect_err(|err| {
@@ -239,6 +231,7 @@ impl UtilizationComponentSender {
         self.timer_tx
             .try_send(UtilizationTimerMessage::StopWait(
                 self.component_key.clone(),
+                self.generation,
                 Instant::now(),
             ))
             .inspect_err(|err| {
@@ -250,42 +243,16 @@ impl UtilizationComponentSender {
     /// Like [`Self::try_send_start_wait`], but only sends when not already waiting. A dropped
     /// message is retried on the next call.
     pub fn start_wait(&self) {
-        if !self.waiting.load(Ordering::Relaxed) {
-            self.resend_start_wait();
-        }
-    }
-
-    /// Sends `StartWait` even if already waiting, to correct the emitter's state. A dropped
-    /// message leaves the state unchanged.
-    fn resend_start_wait(&self) {
-        if self.try_send_start_wait() {
+        if !self.waiting.load(Ordering::Relaxed) && self.try_send_start_wait() {
             self.waiting.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Sends `StopWait` even if not waiting, to correct the emitter's state. A dropped message
-    /// leaves the state unchanged.
-    fn resend_stop_wait(&self) {
-        if self.try_send_stop_wait() {
-            self.waiting.store(false, Ordering::Relaxed);
-        }
-    }
-
-    /// Resends the last state sent, to correct the emitter's state, e.g. after a late message from
-    /// another instance with the same key. A dropped message leaves the state unchanged.
-    pub fn resend(&self) {
-        if self.waiting.load(Ordering::Relaxed) {
-            self.resend_start_wait();
-        } else {
-            self.resend_stop_wait();
         }
     }
 
     /// Like [`Self::try_send_stop_wait`], but only sends when waiting. A dropped message is
     /// retried on the next call.
     pub fn stop_wait(&self) {
-        if self.waiting.load(Ordering::Relaxed) {
-            self.resend_stop_wait();
+        if self.waiting.load(Ordering::Relaxed) && self.try_send_stop_wait() {
+            self.waiting.store(false, Ordering::Relaxed);
         }
     }
 
@@ -315,22 +282,27 @@ impl UtilizationComponentSender {
 pub struct UtilizationRegistry {
     timers: Arc<Mutex<HashMap<ComponentKey, Timer>>>,
     timer_tx: Sender<UtilizationTimerMessage>,
+    next_generation: Arc<AtomicU64>,
 }
 
 impl UtilizationRegistry {
     /// Adds a new component to this utilization metric emitter.
     ///
     /// Returns a sender which can be used to send utilization information back to the emitter.
+    /// Adding a key again, e.g. for a component changed during a reload, makes the emitter ignore
+    /// late messages from the previous instance's senders.
     ///
     /// # Panics
     ///
     /// Panics if the timer mutex is poisoned.
     #[must_use]
     pub fn add_component(&self, key: ComponentKey, gauge: Gauge) -> UtilizationComponentSender {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         self.timers.lock().expect("mutex poisoned").insert(
             key.clone(),
             Timer::new(
                 gauge,
+                generation,
                 #[cfg(debug_assertions)]
                 key.id().into(),
             ),
@@ -338,6 +310,7 @@ impl UtilizationRegistry {
         UtilizationComponentSender {
             timer_tx: self.timer_tx.clone(),
             component_key: key,
+            generation,
             waiting: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -368,7 +341,11 @@ impl UtilizationEmitter {
                 timers: Arc::clone(&timers),
                 timer_rx,
             },
-            UtilizationRegistry { timers, timer_tx },
+            UtilizationRegistry {
+                timers,
+                timer_tx,
+                next_generation: Arc::default(),
+            },
         )
     }
 
@@ -383,17 +360,19 @@ impl UtilizationEmitter {
 
     fn handle_message(&self, message: UtilizationTimerMessage) {
         let mut timers = self.timers.lock().expect("mutex poisoned");
-        // Timer could be removed in the registry while message is still in the queue
-        match message {
-            UtilizationTimerMessage::StartWait(key, at) => {
-                if let Some(timer) = timers.get_mut(&key) {
-                    timer.start_wait(at);
-                }
-            }
-            UtilizationTimerMessage::StopWait(key, at) => {
-                if let Some(timer) = timers.get_mut(&key) {
-                    timer.stop_wait(at);
-                }
+        // The timer may have been removed, or replaced by a newer instance's, while the message
+        // was queued.
+        let (key, generation, at, waiting) = match message {
+            UtilizationTimerMessage::StartWait(key, generation, at) => (key, generation, at, true),
+            UtilizationTimerMessage::StopWait(key, generation, at) => (key, generation, at, false),
+        };
+        if let Some(timer) = timers.get_mut(&key)
+            && timer.generation == generation
+        {
+            if waiting {
+                timer.start_wait(at);
+            } else {
+                timer.stop_wait(at);
             }
         }
     }
@@ -445,6 +424,7 @@ mod tests {
 
         Timer::new(
             gauge!(GaugeName::iter().next().unwrap()),
+            0,
             #[cfg(debug_assertions)]
             "test_component".into(),
         )
@@ -714,87 +694,18 @@ mod tests {
         assert!(emitter.timer_rx.try_recv().is_err());
     }
 
-    /// An idle input is woken by its interval and resends `StartWait`, so a
-    /// late `StopWait` from another instance with the same key, e.g. one
-    /// retiring during a reload, does not leave the component marked busy.
-    #[tokio::test(start_paused = true)]
-    #[serial]
-    async fn test_idle_input_reasserts_wait_on_tick() {
-        use futures::channel::mpsc as futures_mpsc;
-        use tokio_test::{assert_pending, task::spawn};
-
-        let (mut emitter, registry) = UtilizationEmitter::new();
-        let key = ComponentKey::from("test_sink");
-        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
-        let retiring = sender.clone();
-
-        let (_input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
-        let mut input = spawn(Utilization::new(sender, key.clone(), input_rx));
-
-        assert_pending!(input.poll_next());
-        assert!(is_waiting(&mut emitter, &key));
-
-        for _ in 0..2 {
-            retiring.try_send_stop_wait();
-            assert!(!is_waiting(&mut emitter, &key));
-
-            tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
-            assert!(input.is_woken());
-            assert_pending!(input.poll_next());
-            assert!(is_waiting(&mut emitter, &key));
-        }
-    }
-
-    /// A resent `StartWait` dropped because the channel is full keeps the
-    /// component waiting, so a later `stop_wait` still sends `StopWait`.
+    /// Messages from a previous instance with the same key, e.g. one retiring during a reload,
+    /// are ignored.
     #[test]
-    fn test_dropped_resend_keeps_wait_state() {
+    fn test_retired_instance_messages_are_ignored() {
         let (mut emitter, registry) = UtilizationEmitter::new();
-        let sender = registry.add_component(
-            ComponentKey::from("test_component"),
-            gauge!(GaugeName::Utilization),
-        );
+        let key = ComponentKey::from("test_component");
+        let retired = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
+        let current = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
 
-        sender.start_wait();
-        while sender.try_send_start_wait() {}
-        sender.resend_start_wait();
-
-        while emitter.timer_rx.try_recv().is_ok() {}
-        sender.stop_wait();
-        assert!(matches!(
-            emitter.timer_rx.try_recv(),
-            Ok(UtilizationTimerMessage::StopWait(..))
-        ));
-    }
-
-    /// A busy input resends `StopWait` on its interval tick, so a late
-    /// `StartWait` from another instance with the same key does not leave the
-    /// component marked idle.
-    #[tokio::test(start_paused = true)]
-    #[serial]
-    async fn test_busy_input_reasserts_stop_on_tick() {
-        use futures::{SinkExt, channel::mpsc as futures_mpsc};
-        use tokio_test::{assert_ready, task::spawn};
-
-        let (mut emitter, registry) = UtilizationEmitter::new();
-        let key = ComponentKey::from("test_sink");
-        let sender = registry.add_component(key.clone(), gauge!(GaugeName::Utilization));
-        let retiring = sender.clone();
-
-        let (mut input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
-        let mut input = spawn(Utilization::new(sender, key.clone(), input_rx));
-
-        retiring.try_send_start_wait();
+        current.start_wait();
+        retired.try_send_stop_wait();
         assert!(is_waiting(&mut emitter, &key));
-
-        input_tx.send(LogEvent::default().into()).await.unwrap();
-        assert_ready!(input.poll_next());
-        assert!(is_waiting(&mut emitter, &key));
-
-        tokio::time::advance(UTILIZATION_EMITTER_DURATION).await;
-        input_tx.send(LogEvent::default().into()).await.unwrap();
-        assert_ready!(input.poll_next());
-        assert!(!is_waiting(&mut emitter, &key));
     }
 
     fn is_waiting(emitter: &mut UtilizationEmitter, key: &ComponentKey) -> bool {
