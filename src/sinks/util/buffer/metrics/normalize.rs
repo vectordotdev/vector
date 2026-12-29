@@ -1031,18 +1031,21 @@ mod tests {
     // instead of being treated as a fresh series.
     #[test]
     fn expired_entry_is_not_reused_as_stale_baseline_before_sweep() {
-        use std::{thread, time::Duration};
-
-        let ttl = Duration::from_millis(50);
+        let ttl = Duration::from_secs(60);
         let mut set = MetricSet::with_policies(None, Some(TtlPolicy::new(ttl)));
 
         // First absolute sample seeds the baseline at 100; nothing is emitted yet.
-        let out = set.make_incremental(counter("hits", 100.0, MetricKind::Absolute));
+        let seed = counter("hits", 100.0, MetricKind::Absolute);
+        let series = seed.series().clone();
+        let out = set.make_incremental(seed);
         assert_eq!(out, None);
 
-        // Let the entry exceed its TTL. `cleanup_interval` (>= 10s) has not elapsed, so the
+        // Backdate the entry past its TTL. `cleanup_interval` (>= 10s) has not elapsed, so the
         // stale entry is still physically present in the cache at this point.
-        thread::sleep(ttl + Duration::from_millis(50));
+        let stale = Instant::now()
+            .checked_sub(ttl + Duration::from_secs(1))
+            .expect("system uptime should exceed 61s");
+        set.inner.get_mut(&series).unwrap().timestamp = Some(stale);
 
         // A fresh absolute sample arrives for the same series, with a *larger* value than the
         // stale baseline. This is deliberately an increase, not a decrease: `MetricValue::subtract`
@@ -1066,16 +1069,19 @@ mod tests {
     // not be accumulated onto the old value.
     #[test]
     fn expired_entry_is_not_added_to_in_incremental_to_absolute() {
-        use std::{thread, time::Duration};
-
-        let ttl = Duration::from_millis(50);
+        let ttl = Duration::from_secs(60);
         let mut set = MetricSet::with_policies(None, Some(TtlPolicy::new(ttl)));
 
         // First incremental sample becomes the baseline, emitted as absolute 10.0.
-        let out = set.make_absolute(counter("hits", 10.0, MetricKind::Incremental));
+        let seed = counter("hits", 10.0, MetricKind::Incremental);
+        let series = seed.series().clone();
+        let out = set.make_absolute(seed);
         assert_eq!(out.unwrap().value(), &MetricValue::Counter { value: 10.0 });
 
-        thread::sleep(ttl + Duration::from_millis(50));
+        let stale = Instant::now()
+            .checked_sub(ttl + Duration::from_secs(1))
+            .expect("system uptime should exceed 61s");
+        set.inner.get_mut(&series).unwrap().timestamp = Some(stale);
 
         // Reusing the stale baseline (10.0) here would wrongly emit 10.0 + 2.0 = 12.0. It must
         // instead be treated as a fresh series and emitted as-is.
