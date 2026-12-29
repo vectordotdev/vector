@@ -123,12 +123,10 @@ pub struct FileSinkConfig {
     #[serde(default)]
     pub truncate: FileTruncateConfig,
 
-    /// Controls how events are batched per destination file before writing.
+    /// Controls how events are batched per file before they are written.
     ///
-    /// Events sharing the same rendered path are accumulated into a single buffer and written
-    /// with one syscall per batch, reducing overhead when routing to many partitions
-    /// (for example, one file per Kafka topic). The default timeout is 1 second; raising it
-    /// increases throughput at the cost of end-to-end latency.
+    /// The events of a batch are written, and acknowledged, together. With compression,
+    /// each batch is one gzip member or zstd frame, so larger batches compress better.
     #[serde(default)]
     pub batch: BatchConfig<RealtimeSizeBasedDefaultBatchSettings>,
 }

@@ -1,12 +1,6 @@
-The `file` sink now batches events per destination path before writing. Events sharing the
-same rendered path are accumulated into a single buffer and flushed with one write syscall
-per batch, rather than one syscall per event.
-
-This significantly reduces overhead when routing to many partitions — for example, writing
-one file per Kafka topic with a path template like `/data/topics/{{ _topic }}/events.log`.
-Throughput on a single file improves ~10x; high-partition workloads (64 topics) improve ~13%.
-
-Batching is controlled by the new `batch` configuration block:
+The `file` sink now batches events per file and writes each batch at once instead of
+writing every event separately. This reduces the overhead of writing many events to
+a file. Batching is controlled by the new `batch` option:
 
 ```yaml
 sinks:
@@ -14,10 +8,16 @@ sinks:
     type: file
     path: /data/topics/{{ _topic }}/events.log
     batch:
-      max_bytes: 10000000   # 10 MB (default)
-      timeout_secs: 1       # maximum batch age in seconds (default)
+      max_bytes: 10000000 # default
+      timeout_secs: 1 # default
 ```
+
+Events are now written, and acknowledged, up to `batch.timeout_secs` after the sink
+receives them, and only once the write has succeeded. With `compression`, each batch is
+written as one complete gzip member or zstd frame: a file can be read while the sink
+still has it open, but small batches compress less well. Files stay open for
+`batch.timeout_secs` longer than `idle_timeout_secs`.
 
 Issue: https://github.com/vectordotdev/vector/issues/20394
 
-authors: mbergman
+authors: FotoVerite scMarkus
