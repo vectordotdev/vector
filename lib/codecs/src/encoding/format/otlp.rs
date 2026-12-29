@@ -545,6 +545,9 @@ mod tests {
         use vector_core::event::{TraceEvent, TraceLayout};
 
         use super::*;
+        use crate::encoding::{
+            Encoder as CodecEncoder, Framer, LengthDelimitedEncoder, Serializer,
+        };
 
         const TRACE_ID: [u8; 16] = [1; 16];
         const SPAN_ID: [u8; 8] = [2; 8];
@@ -642,8 +645,6 @@ mod tests {
 
         #[test]
         fn trace_with_only_rejected_spans_errors_by_default_and_counts_discard_once() {
-            use crate::encoding::{Encoder as CodecEncoder, Serializer};
-
             let mut encoder =
                 CodecEncoder::<()>::new(Serializer::Otlp(OtlpSerializer::new().unwrap()));
             let mut buffer = BytesMut::new();
@@ -670,10 +671,6 @@ mod tests {
 
         #[test]
         fn length_delimited_framing_is_skipped_when_opted_in_trace_encodes_nothing() {
-            use crate::encoding::{
-                Encoder as CodecEncoder, Framer, LengthDelimitedEncoder, Serializer,
-            };
-
             let mut encoder = CodecEncoder::<Framer>::new(
                 Framer::LengthDelimited(LengthDelimitedEncoder::default()),
                 Serializer::Otlp(OtlpSerializer::new().unwrap()),

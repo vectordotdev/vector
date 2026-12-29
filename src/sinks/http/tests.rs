@@ -1315,7 +1315,7 @@ mod otlp_native_traces {
             BytesEncoder, Encoder as CodecEncoder, Framer, Serializer, Transformer,
             format::OtlpSerializerConfig,
         },
-        event::MetricValue,
+        event::{MetricValue, TraceEvent, TraceLayout},
         metrics::Controller,
         opentelemetry::proto::{
             collector::trace::v1::ExportTraceServiceRequest,
@@ -1434,8 +1434,6 @@ mod otlp_native_traces {
 
     #[test]
     fn datadog_trace_error_keeps_codec_message() {
-        use vector_lib::event::{TraceEvent, TraceLayout};
-
         let mut trace = TraceEvent::default();
         trace.insert(event_path!("spans"), vrl::value::Value::Array(Vec::new()));
         trace.metadata_mut().set_trace_layout(TraceLayout::Datadog);
