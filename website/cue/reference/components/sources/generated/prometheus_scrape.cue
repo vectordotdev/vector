@@ -15,7 +15,8 @@ generated: components: sources: prometheus_scrape: configuration: {
 		description: """
 			The tag name added to each event representing the scraped instance's endpoint.
 
-			The tag value is the endpoint of the scraped instance.
+			The tag value is the endpoint of the scraped instance. For a Unix socket, it is
+			`unix:<socket_path>:<metrics_path>`, plus any query parameters.
 			"""
 		required: false
 		type: string: {}
@@ -31,7 +32,28 @@ generated: components: sources: prometheus_scrape: configuration: {
 		required_one_of_group: "targets"
 		type: array: {
 			default: []
-			items: type: string: examples: ["http://localhost:9090/metrics"]
+			items: type: {
+				object: options: {
+					metrics_path: {
+						description: """
+							The HTTP path to scrape.
+
+							A leading `/` is added if missing.
+							"""
+						required: false
+						type: string: {
+							default:  "/metrics"
+							examples: ["/metrics"]
+						}
+					}
+					socket_path: {
+						description: "The Unix socket path."
+						required:    true
+						type: string: examples: ["/path/to/socket"]
+					}
+				}
+				string: examples: ["http://localhost:9090/metrics"]
+			}
 		}
 	}
 	headers: {
@@ -64,9 +86,10 @@ generated: components: sources: prometheus_scrape: configuration: {
 	}
 	instance_tag: {
 		description: """
-			The tag name added to each event representing the scraped instance's `host:port`.
+			The tag name added to each event representing the scraped instance.
 
-			The tag value is the host and port of the scraped instance.
+			The tag value is the host and port of the scraped instance, or the socket path for a Unix
+			socket.
 			"""
 		required: false
 		type: string: {}

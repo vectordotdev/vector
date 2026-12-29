@@ -613,9 +613,11 @@ impl SourceConfig for WindowsEventLogConfig {
 
         #[cfg(windows)]
         {
-            let data_dir = _cx
-                .globals
-                .resolve_and_make_data_subdir(self.data_dir.as_ref(), _cx.key.id())?;
+            let data_dir = super::util::resolve_checkpoint_data_dir(
+                &_cx.globals,
+                self.data_dir.as_ref(),
+                &_cx.key,
+            )?;
 
             let acknowledgements = _cx.acknowledgements;
 

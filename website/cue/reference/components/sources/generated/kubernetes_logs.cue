@@ -12,6 +12,8 @@ generated: components: sources: kubernetes_logs: configuration: {
 		type: bool: default: true
 	}
 	data_dir: {
+		deprecated:         true
+		deprecated_message: "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
 		description: """
 			The directory used to persist file checkpoint positions.
 
