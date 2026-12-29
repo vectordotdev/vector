@@ -177,6 +177,9 @@ pub struct JournaldConfig {
     /// [global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
     #[serde(default)]
     #[configurable(metadata(docs::examples = "/var/lib/vector"))]
+    #[configurable(
+        deprecated = "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
+    )]
     #[configurable(metadata(docs::human_name = "Data Directory"))]
     pub data_dir: Option<PathBuf>,
 
@@ -353,10 +356,8 @@ impl SourceConfig for JournaldConfig {
             );
         }
 
-        let data_dir = cx
-            .globals
-            // source are only global, name can be used for subdir
-            .resolve_and_make_data_subdir(self.data_dir.as_ref(), cx.key.id())?;
+        let data_dir =
+            super::util::resolve_checkpoint_data_dir(&cx.globals, self.data_dir.as_ref(), &cx.key)?;
 
         if let Some(unit) = self
             .include_units
