@@ -39,6 +39,7 @@ mod samplerate {
         honeycomb::encoder::HoneycombEncoder, util::encoding::Encoder as SinkEncoder,
     };
     use vector_lib::lookup::lookup_v2::OptionalTargetPath;
+    use vrl::event_path;
 
     fn make_encoder(samplerate_field: Option<&str>) -> HoneycombEncoder {
         HoneycombEncoder {
@@ -59,8 +60,8 @@ mod samplerate {
         let encoder = make_encoder(Some("rate"));
 
         let mut log = LogEvent::default();
-        log.insert("rate", 5);
-        log.insert("message", "hello");
+        log.insert(event_path!("rate"), 5);
+        log.insert(event_path!("message"), "hello");
 
         let mut buf = Cursor::new(Vec::new());
         encoder
@@ -84,8 +85,8 @@ mod samplerate {
         let encoder = make_encoder(None);
 
         let mut log = LogEvent::default();
-        log.insert("rate", 5);
-        log.insert("message", "hello");
+        log.insert(event_path!("rate"), 5);
+        log.insert(event_path!("message"), "hello");
 
         let mut buf = Cursor::new(Vec::new());
         encoder
@@ -106,7 +107,7 @@ mod samplerate {
         let encoder = make_encoder(Some("rate"));
 
         let mut log = LogEvent::default();
-        log.insert("message", "hello");
+        log.insert(event_path!("message"), "hello");
 
         let mut buf = Cursor::new(Vec::new());
         encoder
@@ -125,8 +126,8 @@ mod samplerate {
         let encoder = make_encoder(Some("rate"));
 
         let mut log = LogEvent::default();
-        log.insert("rate", "not-a-number");
-        log.insert("message", "hello");
+        log.insert(event_path!("rate"), "not-a-number");
+        log.insert(event_path!("message"), "hello");
 
         let mut buf = Cursor::new(Vec::new());
         encoder
@@ -148,8 +149,8 @@ mod samplerate {
 
         // Zero is invalid (samplerate means "1 in N", N must be > 0)
         let mut log = LogEvent::default();
-        log.insert("rate", 0);
-        log.insert("message", "hello");
+        log.insert(event_path!("rate"), 0);
+        log.insert(event_path!("message"), "hello");
 
         let mut buf = Cursor::new(Vec::new());
         encoder
@@ -165,8 +166,8 @@ mod samplerate {
 
         // Negative is also invalid
         let mut log = LogEvent::default();
-        log.insert("rate", -5);
-        log.insert("message", "hello");
+        log.insert(event_path!("rate"), -5);
+        log.insert(event_path!("message"), "hello");
 
         let mut buf = Cursor::new(Vec::new());
         encoder
@@ -185,15 +186,15 @@ mod samplerate {
         let encoder = make_encoder(Some("rate"));
 
         let mut log1 = LogEvent::default();
-        log1.insert("rate", 10);
-        log1.insert("message", "with rate");
+        log1.insert(event_path!("rate"), 10);
+        log1.insert(event_path!("message"), "with rate");
 
         let mut log2 = LogEvent::default();
-        log2.insert("message", "no rate");
+        log2.insert(event_path!("message"), "no rate");
 
         let mut log3 = LogEvent::default();
-        log3.insert("rate", "invalid");
-        log3.insert("message", "invalid rate");
+        log3.insert(event_path!("rate"), "invalid");
+        log3.insert(event_path!("message"), "invalid rate");
 
         let mut buf = Cursor::new(Vec::new());
         encoder
@@ -216,5 +217,47 @@ mod samplerate {
         // Third event: non-integer, so no samplerate; field still removed from data
         assert!(output[2].get("samplerate").is_none());
         assert!(output[2]["data"].get("rate").is_none());
+    }
+
+    #[test]
+    fn encode_event_samplerate_from_sample_transform() {
+        let encoder = make_encoder(Some("sample_rate"));
+
+        // The `sample` transform inserts the rate as a string
+        let mut log = LogEvent::from("hello");
+        log.insert(event_path!("sample_rate"), "25");
+
+        let mut buf = Cursor::new(Vec::new());
+        encoder
+            .encode_input(vec![Event::Log(log)], &mut buf)
+            .unwrap();
+
+        let output = decode_output(buf.get_ref());
+        assert_eq!(output[0]["samplerate"], serde_json::json!(25));
+        assert!(output[0]["data"].get("sample_rate").is_none());
+    }
+
+    #[test]
+    fn encode_event_samplerate_field_excluded_by_encoding() {
+        let encoder = HoneycombEncoder {
+            transformer: Transformer::new(Some(vec!["message".into()]), None, None)
+                .expect("transformer should be valid"),
+            ..make_encoder(Some("rate"))
+        };
+
+        let mut log = LogEvent::from("hello");
+        log.insert(event_path!("rate"), 5);
+        log.insert(event_path!("other"), "value");
+
+        let mut buf = Cursor::new(Vec::new());
+        encoder
+            .encode_input(vec![Event::Log(log)], &mut buf)
+            .unwrap();
+
+        let output = decode_output(buf.get_ref());
+        assert_eq!(output[0]["samplerate"], serde_json::json!(5));
+        assert!(output[0]["data"].get("message").is_some());
+        assert!(output[0]["data"].get("rate").is_none());
+        assert!(output[0]["data"].get("other").is_none());
     }
 }
