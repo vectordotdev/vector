@@ -86,10 +86,6 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             body.put_u8(b'[');
         }
 
-        let mut events = events.into_iter().map(|mut event| {
-            self.transformer.transform(&mut event);
-            event
-        });
         // An OTLP trace whose spans were all rejected encodes to nothing, and the codec
         // already counted its spans as discarded. Other codecs can also write zero bytes
         // without reporting a discard, so they stay in the sent count.
@@ -98,9 +94,16 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             encoder.set_allow_empty_otlp_trace_output(true);
         }
         let skip_empty_otlp = cfg!(feature = "typed-trace") && self.is_otlp();
+        let has_traces = self.group_native_otlp_logs
+            && skip_empty_otlp
+            && events.iter().any(|event| matches!(event, Event::Trace(_)));
+        let mut events = events.into_iter().map(|mut event| {
+            self.transformer.transform(&mut event);
+            event
+        });
         encoder
             .encode_batch_with(n_events, |encoder| {
-                if self.group_native_otlp_logs && skip_empty_otlp {
+                if has_traces {
                     // Encode non-trace events through `encode_batch_into` so adjacent native logs
                     // still group, while measuring `Event::Trace` individually so rejected traces
                     // that write zero bytes are omitted from the sent and metadata event counts.
