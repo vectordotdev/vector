@@ -542,7 +542,6 @@ mod tests {
             resource::v1::Resource,
             trace::v1::{ResourceSpans, ScopeSpans, Span},
         };
-        use vector_core::event::{TraceEvent, TraceLayout};
 
         use super::*;
         use crate::encoding::{
@@ -731,24 +730,6 @@ mod tests {
                 "a delivered span is not a discarded event: {metrics:?}"
             );
         }
-
-        #[test]
-        fn datadog_trace_is_an_error() {
-            let mut trace = TraceEvent::default();
-            trace.insert(event_path!("spans"), vrl::value::Value::Array(Vec::new()));
-            trace.metadata_mut().set_trace_layout(TraceLayout::Datadog);
-
-            let mut buffer = BytesMut::new();
-            let error = OtlpSerializer::new()
-                .unwrap()
-                .encode(Event::Trace(trace), &mut buffer)
-                .expect_err("a Datadog trace is not an OTLP layout");
-            assert!(
-                error.to_string().contains("not a recognized OTLP layout"),
-                "{error}"
-            );
-            assert!(buffer.is_empty());
-        }
     }
 }
 
@@ -930,6 +911,15 @@ mod typed_trace_tests {
         event.metadata_mut().set_trace_layout(TraceLayout::Datadog);
         event.insert(event_path!("trace_id"), Value::from("1"));
 
-        assert!(encode(event).is_err());
+        let mut buffer = BytesMut::new();
+        let error = OtlpSerializer::new()
+            .unwrap()
+            .encode(Event::Trace(event), &mut buffer)
+            .expect_err("a Datadog trace is not an OTLP layout");
+        assert!(
+            error.to_string().contains("not a recognized OTLP layout"),
+            "{error}"
+        );
+        assert!(buffer.is_empty());
     }
 }
