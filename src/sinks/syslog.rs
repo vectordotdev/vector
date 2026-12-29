@@ -98,10 +98,10 @@ impl SyslogHeaderRenderer for SyslogHeaderConfig {
             rfc: self.rfc,
             facility: render(&self.facility).map(|s| Cow::Owned(s.into())),
             severity: render(&self.severity).map(|s| Cow::Owned(s.into())),
-            app_name: render(&self.app_name),
-            proc_id: render(&self.proc_id),
+            app_name: render(&self.app_name).map(Cow::Owned),
+            proc_id: render(&self.proc_id).map(Cow::Owned),
             msg_id: match self.rfc {
-                SyslogRFC::Rfc5424 => render(&self.msg_id),
+                SyslogRFC::Rfc5424 => render(&self.msg_id).map(Cow::Owned),
                 SyslogRFC::Rfc3164 => None,
             },
         }

@@ -80,11 +80,11 @@ pub struct SyslogHeader<'a> {
     /// Severity name or code.
     pub severity: Option<Cow<'a, Value>>,
     /// Application name.
-    pub app_name: Option<String>,
+    pub app_name: Option<Cow<'a, str>>,
     /// Process identifier.
-    pub proc_id: Option<String>,
+    pub proc_id: Option<Cow<'a, str>>,
     /// Message identifier.
-    pub msg_id: Option<String>,
+    pub msg_id: Option<Cow<'a, str>>,
 }
 
 /// Resolves header fields from codec paths or sink-specific templates.
@@ -96,7 +96,7 @@ pub trait SyslogHeaderRenderer: Debug + Send + Sync {
 impl SyslogHeaderRenderer for SyslogSerializerOptions {
     fn render<'a>(&self, log: &'a LogEvent) -> SyslogHeader<'a> {
         let get = |path: &Option<ConfigTargetPath>| path.as_ref().and_then(|p| log.get(p));
-        let text = |path| get(path).map(|v| v.to_string_lossy().into_owned());
+        let text = |path| get(path).map(Value::to_string_lossy);
         SyslogHeader {
             rfc: self.rfc,
             facility: get(&self.facility).map(Cow::Borrowed),
@@ -172,18 +172,15 @@ impl<'a> ConfigDecanter<'a> {
         }
     }
 
-    fn decant_config(&self, header: SyslogHeader<'_>) -> SyslogMessage {
+    fn decant_config(&self, header: SyslogHeader<'a>) -> SyslogMessage<'a> {
         let mut app_name = header.app_name.unwrap_or_else(|| {
             self.log
                 .get_by_meaning("service")
-                .map_or_else(|| "vector".to_owned(), |v| v.to_string_lossy().into_owned())
+                .map_or(Cow::Borrowed("vector"), Value::to_string_lossy)
         });
         let mut proc_id = header.proc_id;
         let mut msg_id = header.msg_id;
-        let hostname = self
-            .log
-            .get_host()
-            .map(|v| v.to_string_lossy().into_owned());
+        let hostname = self.log.get_host().map(Value::to_string_lossy);
 
         match header.rfc {
             SyslogRFC::Rfc3164 => {
@@ -192,13 +189,13 @@ impl<'a> ConfigDecanter<'a> {
                 // most receivers. RFC 3164 has no NILVALUE, so an app_name
                 // that is empty after sanitization falls back to the default.
                 app_name = sanitize_printusascii_field(app_name, RFC3164_TAG_MAX_LENGTH)
-                    .unwrap_or_else(|| "vector".to_owned());
+                    .unwrap_or(Cow::Borrowed("vector"));
                 proc_id = proc_id
                     .and_then(|pid| sanitize_printusascii_field(pid, RFC3164_TAG_MAX_LENGTH));
             }
             SyslogRFC::Rfc5424 => {
                 app_name = sanitize_printusascii_field(app_name, APP_NAME_MAX_LENGTH)
-                    .unwrap_or_else(|| NIL_VALUE.to_owned());
+                    .unwrap_or(Cow::Borrowed(NIL_VALUE));
                 proc_id =
                     proc_id.and_then(|pid| sanitize_printusascii_field(pid, PROC_ID_MAX_LENGTH));
                 msg_id = msg_id.and_then(|mid| sanitize_printusascii_field(mid, MSG_ID_MAX_LENGTH));
@@ -273,10 +270,10 @@ impl<'a> ConfigDecanter<'a> {
         Utc::now()
     }
 
-    fn get_payload(&self) -> String {
+    fn get_payload(&self) -> Cow<'a, str> {
         self.log
             .get_message()
-            .map_or_else(String::new, |v| v.to_string_lossy().into_owned())
+            .map_or(Cow::Borrowed(""), Value::to_string_lossy)
     }
 }
 
@@ -313,18 +310,20 @@ where
 /// Sanitize a PRINTUSASCII header field, replacing spaces and control
 /// characters with underscores and returning `None` for empty fields.
 #[inline]
-fn sanitize_printusascii_field(s: String, max_chars: usize) -> Option<String> {
-    let mut sanitized = match sanitize_with(&s, |c| c.is_ascii_graphic(), '_') {
-        Cow::Borrowed(_) => s, // Already clean, reuse the caller's allocation
-        Cow::Owned(owned) => owned,
-    };
-    truncate_chars(&mut sanitized, max_chars);
-
-    if sanitized.is_empty() {
-        None
-    } else {
-        Some(sanitized)
+fn sanitize_printusascii_field(s: Cow<'_, str>, max_chars: usize) -> Option<Cow<'_, str>> {
+    if s.is_empty() {
+        return None;
     }
+    // After sanitization every character is a single ASCII byte.
+    let mut clean = match sanitize_with(&s, |c| c.is_ascii_graphic(), '_') {
+        Cow::Borrowed(_) => s,
+        Cow::Owned(owned) => Cow::Owned(owned),
+    };
+    match &mut clean {
+        Cow::Borrowed(text) => *text = text.get(..max_chars).unwrap_or(text),
+        Cow::Owned(text) => text.truncate(max_chars),
+    }
+    Some(clean)
 }
 
 fn is_sd_name_char(c: char) -> bool {
@@ -620,17 +619,17 @@ pub enum SyslogRFC {
 }
 
 #[derive(Default, Debug)]
-struct SyslogMessage {
+struct SyslogMessage<'a> {
     rfc: SyslogRFC,
     pri: Pri,
     timestamp: DateTime<Utc>,
-    hostname: Option<String>,
-    tag: Tag,
+    hostname: Option<Cow<'a, str>>,
+    tag: Tag<'a>,
     structured_data: Option<StructuredData>,
-    message: String,
+    message: Cow<'a, str>,
 }
 
-impl SyslogMessage {
+impl SyslogMessage<'_> {
     fn encode(&self) -> String {
         let mut result = String::with_capacity(256);
 
@@ -694,13 +693,13 @@ impl SyslogMessage {
 }
 
 #[derive(Default, Debug)]
-struct Tag {
-    app_name: String,
-    proc_id: Option<String>,
-    msg_id: Option<String>,
+struct Tag<'a> {
+    app_name: Cow<'a, str>,
+    proc_id: Option<Cow<'a, str>>,
+    msg_id: Option<Cow<'a, str>>,
 }
 
-impl Tag {
+impl Tag<'_> {
     fn write_rfc_3164(&self, output: &mut String) {
         // The sanitized fields are ASCII. Keep the entire [proc_id] suffix
         // only when it leaves room for at least one app character and ':'.
@@ -710,7 +709,7 @@ impl Tag {
             .filter(|pid| pid.len() + "[]:".len() < RFC3164_TAG_MAX_LENGTH);
         let suffix_len = proc_id.map_or(1, |pid| pid.len() + "[]:".len());
         let limit = RFC3164_TAG_MAX_LENGTH - suffix_len;
-        output.extend(self.app_name.chars().take(limit));
+        output.push_str(self.app_name.get(..limit).unwrap_or(&self.app_name));
         if let Some(pid) = proc_id {
             output.push('[');
             output.push_str(pid);
@@ -1228,6 +1227,17 @@ mod tests {
     }
 
     #[test]
+    fn header_truncation_borrows_clean_text_and_sanitizes_before_slicing() {
+        assert!(matches!(
+            sanitize_printusascii_field(Cow::Borrowed("abcdef"), 3),
+            Some(Cow::Borrowed("abc"))
+        ));
+        for text in [Cow::Borrowed("ab😀d"), Cow::Owned("ab😀d".to_owned())] {
+            assert_eq!(sanitize_printusascii_field(text, 3).as_deref(), Some("ab_"));
+        }
+    }
+
+    #[test]
     fn test_rfc5424_header_field_sanitization() {
         let config = toml::from_str::<SyslogSerializerConfig>(
             r#"
@@ -1336,8 +1346,8 @@ mod tests {
         let longest = format!("a[{}]:", "7".repeat(28));
         for (length, expected) in [(28, longest.as_str()), (29, "app:")] {
             let tag = Tag {
-                app_name: "app".to_owned(),
-                proc_id: Some("7".repeat(length)),
+                app_name: "app".into(),
+                proc_id: Some("7".repeat(length).into()),
                 msg_id: None,
             };
             let mut output = String::new();
