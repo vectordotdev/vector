@@ -1,7 +1,8 @@
 //! Polling of a single SNMP agent.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt, iter,
     time::Duration,
 };
 
@@ -9,10 +10,11 @@ use chrono::{DateTime, Utc};
 use snafu::Snafu;
 use snmp2::{AsyncSession, Oid};
 use tokio::time::timeout;
+use vector_lib::sensitive_string::SensitiveString;
 
 use super::{
     config::{Conversion, MetricTypeOverride, SnmpVersion},
-    convert::{Datum, format_oid},
+    convert::{Datum, NumericOid, format_oid},
 };
 use crate::event::metric::{Metric, MetricKind, MetricTags, MetricValue};
 
@@ -25,14 +27,26 @@ const MAX_OIDS_PER_GET: usize = 32;
 const ERROR_STATUS_NO_SUCH_NAME: u32 = 2;
 
 /// Connection and protocol settings shared by all agents of a source.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct SessionSettings {
     pub version: SnmpVersion,
-    pub community: Vec<u8>,
+    pub community: SensitiveString,
     pub security: Option<snmp2::v3::Security>,
     pub timeout: Duration,
     pub retries: u32,
     pub max_repetitions: u32,
+}
+
+impl fmt::Debug for SessionSettings {
+    /// Leaves out the credentials. `snmp2::v3::Security` would print its passwords.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionSettings")
+            .field("version", &self.version)
+            .field("timeout", &self.timeout)
+            .field("retries", &self.retries)
+            .field("max_repetitions", &self.max_repetitions)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The validated set of values to collect from each agent.
@@ -48,7 +62,7 @@ pub(super) struct PollPlan {
 #[derive(Clone, Debug)]
 pub(super) struct PlannedField {
     pub name: String,
-    pub oid: Vec<u64>,
+    pub oid: NumericOid,
     pub is_tag: bool,
     pub conversion: Option<Conversion>,
     pub scale: Option<f64>,
@@ -79,17 +93,22 @@ pub(super) enum PollError {
 
     #[snafu(display("Agent returned OIDs out of order while walking {root}."))]
     WalkNotIncreasing { root: String },
-
-    #[snafu(display("OID {oid} cannot be encoded."))]
-    InvalidOid { oid: String },
 }
 
 impl PollError {
-    /// Whether retrying the request on a fresh session may succeed.
-    const fn is_transient(&self) -> bool {
+    /// Whether the request got no response at all.
+    const fn is_no_response(&self) -> bool {
+        matches!(self, Self::Timeout { .. } | Self::Connect { .. })
+    }
+
+    /// Whether the agent's engine boots or time changed. The session has already been updated to
+    /// match, so the request only needs to be sent again.
+    const fn is_engine_resync(&self) -> bool {
         matches!(
             self,
-            Self::Timeout { .. } | Self::Connect { .. } | Self::Protocol { .. }
+            Self::Protocol {
+                source: snmp2::Error::AuthUpdated
+            }
         )
     }
 }
@@ -109,20 +128,46 @@ pub(super) struct PollOutcome {
     pub bytes: usize,
     /// Whether at least one request got a response.
     pub reachable: bool,
+    /// Whether the poll was cut short because the agent did not respond at all.
+    unresponsive: bool,
     pub request_errors: Vec<PollError>,
     pub value_errors: Vec<ValueError>,
 }
 
+impl PollOutcome {
+    fn record_response(&mut self, response: &Response) {
+        self.reachable = true;
+        self.bytes += response.bytes;
+    }
+
+    /// Records a request that failed after all of its retries.
+    ///
+    /// If nothing has been received from the agent yet, further requests would only wait for the
+    /// same timeouts. An agent that did answer earlier may just be slow in one part of its MIB.
+    fn record_failure(&mut self, error: PollError) {
+        self.unresponsive |= !self.reachable && error.is_no_response();
+        self.request_errors.push(error);
+    }
+}
+
+/// The values of the scalar fields, keyed by OID.
+#[derive(Default)]
+struct Scalars {
+    values: HashMap<NumericOid, Datum>,
+    /// OIDs whose request failed, so it is unknown whether the agent has a value for them.
+    failed: HashSet<NumericOid>,
+}
+
 enum Request<'a> {
-    Get(&'a [Vec<u64>]),
-    GetNext(&'a [u64]),
-    GetBulk(&'a [u64]),
+    Get(&'a [NumericOid]),
+    GetNext(&'a NumericOid),
+    GetBulk(&'a NumericOid),
 }
 
 struct Response {
     error_status: u32,
     error_index: u32,
-    varbinds: Vec<(Vec<u64>, Datum)>,
+    varbinds: Vec<(NumericOid, Datum)>,
     bytes: usize,
 }
 
@@ -153,10 +198,10 @@ impl Agent {
         }
     }
 
-    /// Polls every field and table in the plan.
+    /// Polls every field and table in the plan, and reports whether the agent is up.
     ///
-    /// Failures of individual requests are collected in the outcome instead of aborting the poll.
-    /// A failed table is skipped entirely, so that rows never miss their tag columns.
+    /// Failures of individual requests are collected in the outcome instead of aborting the poll,
+    /// unless the agent does not respond at all.
     pub(super) async fn poll(&mut self, plan: &PollPlan) -> PollOutcome {
         let mut outcome = PollOutcome::default();
         let endpoint = self.endpoint.clone();
@@ -166,92 +211,94 @@ impl Agent {
             endpoint: &endpoint,
         };
 
-        let scalar_values = self.fetch_scalars(plan, &mut outcome).await;
-        let mut scalar_tags = MetricTags::default();
-        let mut inheritable = BTreeMap::new();
-        let mut scalar_metrics = Vec::new();
-        for field in &plan.fields {
-            // Several fields may share an OID, such as a raw and a scaled copy of one value.
-            let Some(datum) = scalar_values.get(&field.oid).cloned() else {
-                continue;
-            };
-            match resolve(field, datum) {
-                Ok(Resolved::Tag(value)) => {
-                    scalar_tags.replace(field.name.clone(), value.clone());
-                    inheritable.insert(field.name.as_str(), value);
-                }
-                Ok(Resolved::Value(value)) => scalar_metrics.push((field.name.clone(), value)),
-                Ok(Resolved::Absent) => {}
-                Err(reason) => outcome.value_errors.push(ValueError {
-                    field: field.name.clone(),
-                    reason,
-                }),
-            }
+        let scalars = self.fetch_scalars(plan, &mut outcome).await;
+        let (scalar_tags, scalar_values) = resolve_scalars(plan, &scalars, &mut outcome);
+        // Tags that the agent may well have, but whose request failed. Metrics that should carry
+        // one of them are skipped, because without it they would form new series.
+        let unknown_tags: HashSet<&str> = plan
+            .fields
+            .iter()
+            .filter(|field| field.is_tag && scalars.failed.contains(&field.oid))
+            .map(|field| field.name.as_str())
+            .collect();
+
+        // Every scalar metric carries every scalar tag.
+        if unknown_tags.is_empty() {
+            let tags = builder.base_tags(scalar_tags.iter_single());
+            outcome.metrics.extend(
+                scalar_values
+                    .into_iter()
+                    .map(|(name, value)| builder.metric(name, value, tags.clone())),
+            );
         }
-        let tags = builder.base_tags(&scalar_tags);
-        outcome.metrics.extend(
-            scalar_metrics
-                .into_iter()
-                .map(|(name, value)| builder.metric(name, value, tags.clone())),
-        );
 
         for table in &plan.tables {
-            self.poll_table(table, &builder, &inheritable, &mut outcome)
+            if outcome.unresponsive {
+                break;
+            }
+            if table
+                .inherit_tags
+                .iter()
+                .any(|tag| unknown_tags.contains(tag.as_str()))
+            {
+                continue;
+            }
+            self.poll_table(table, &builder, &scalar_tags, &mut outcome)
                 .await;
         }
 
+        outcome.metrics.push(builder.up(outcome.reachable));
         outcome
     }
 
-    /// Fetches all scalar fields with GET requests, keyed by OID.
-    async fn fetch_scalars(
-        &mut self,
-        plan: &PollPlan,
-        outcome: &mut PollOutcome,
-    ) -> HashMap<Vec<u64>, Datum> {
-        let mut values = HashMap::new();
-        let field_oids: Vec<Vec<u64>> = plan.fields.iter().map(|f| f.oid.clone()).collect();
-        for chunk in field_oids.chunks(MAX_OIDS_PER_GET) {
-            let mut chunk = chunk.to_vec();
-            while !chunk.is_empty() {
-                let response = self.request(Request::Get(&chunk)).await;
-                if let Ok(response) = &response {
-                    outcome.reachable = true;
-                    outcome.bytes += response.bytes;
+    /// Fetches all scalar fields with GET requests.
+    async fn fetch_scalars(&mut self, plan: &PollPlan, outcome: &mut PollOutcome) -> Scalars {
+        let mut scalars = Scalars::default();
+        let oids: Vec<NumericOid> = plan.fields.iter().map(|field| field.oid.clone()).collect();
+        for chunk in oids.chunks(MAX_OIDS_PER_GET) {
+            match self.get(chunk.to_vec(), outcome).await {
+                Ok(values) => scalars.values.extend(values),
+                Err(error) => {
+                    outcome.record_failure(error);
+                    scalars.failed.extend(chunk.iter().cloned());
                 }
-                match response {
-                    // SNMPv1 agents fail the whole request when one OID does not exist, and point
-                    // at it with the error index. Drop that OID and ask again for the others.
-                    Ok(response)
-                        if response.error_status == ERROR_STATUS_NO_SUCH_NAME
-                            && (1..=chunk.len()).contains(&(response.error_index as usize)) =>
-                    {
-                        chunk.remove(response.error_index as usize - 1);
-                    }
-                    Ok(response) if response.error_status != 0 => {
-                        outcome.request_errors.push(PollError::ErrorStatus {
-                            status: response.error_status,
-                            index: response.error_index,
-                        });
-                        break;
-                    }
-                    Ok(response) => {
-                        values.extend(
-                            response
-                                .varbinds
-                                .into_iter()
-                                .filter(|(oid, _)| chunk.contains(oid)),
-                        );
-                        break;
-                    }
-                    Err(error) => {
-                        outcome.request_errors.push(error);
-                        break;
-                    }
+            }
+            if outcome.unresponsive {
+                break;
+            }
+        }
+        scalars
+    }
+
+    /// Fetches the values of `oids`, leaving out those that do not exist.
+    async fn get(
+        &mut self,
+        mut oids: Vec<NumericOid>,
+        outcome: &mut PollOutcome,
+    ) -> Result<Vec<(NumericOid, Datum)>, PollError> {
+        while !oids.is_empty() {
+            let mut response = self.request(Request::Get(&oids)).await?;
+            outcome.record_response(&response);
+            let error_index = response.error_index as usize;
+            match response.error_status {
+                0 => {
+                    response.varbinds.retain(|(oid, _)| oids.contains(oid));
+                    return Ok(response.varbinds);
+                }
+                // SNMPv1 agents fail the whole request when one OID does not exist, and point at it
+                // with the error index. Drop that OID and ask again for the others.
+                ERROR_STATUS_NO_SUCH_NAME if (1..=oids.len()).contains(&error_index) => {
+                    oids.remove(error_index - 1);
+                }
+                status => {
+                    return Err(PollError::ErrorStatus {
+                        status,
+                        index: response.error_index,
+                    });
                 }
             }
         }
-        values
+        Ok(Vec::new())
     }
 
     /// Walks every column of a table and emits one metric per row and value column.
@@ -261,32 +308,29 @@ impl Agent {
         &mut self,
         table: &PlannedTable,
         builder: &MetricBuilder<'_>,
-        inheritable: &BTreeMap<&str, String>,
+        scalar_tags: &MetricTags,
         outcome: &mut PollOutcome,
     ) {
         let mut rows: BTreeMap<Vec<u64>, Vec<(&PlannedField, Datum)>> = BTreeMap::new();
         for column in &table.columns {
             match self.walk(&column.oid, outcome).await {
-                Ok(varbinds) => {
-                    for (oid, datum) in varbinds {
-                        let index = oid[column.oid.len()..].to_vec();
+                Ok(cells) => {
+                    for (index, datum) in cells {
                         rows.entry(index).or_default().push((column, datum));
                     }
                 }
                 Err(error) => {
-                    outcome.request_errors.push(error);
+                    outcome.record_failure(error);
                     return;
                 }
             }
         }
 
-        let mut inherited = MetricTags::default();
-        for name in &table.inherit_tags {
-            if let Some(value) = inheritable.get(name.as_str()) {
-                inherited.replace(name.clone(), value.clone());
-            }
-        }
-        let base = builder.base_tags(&inherited);
+        let inherited = table
+            .inherit_tags
+            .iter()
+            .filter_map(|name| Some((name.as_str(), scalar_tags.get(name)?)));
+        let base = builder.base_tags(inherited);
 
         for (index, cells) in rows {
             let mut tags = base.clone();
@@ -319,17 +363,18 @@ impl Agent {
         }
     }
 
-    /// Walks the subtree under `root`, returning every varbind inside it.
+    /// Walks the subtree under `root`, returning the index below `root` and value of every varbind
+    /// inside it.
     ///
     /// Every response is recorded in `outcome` as it arrives, so a walk that fails part-way still
     /// shows that the agent answered.
     async fn walk(
         &mut self,
-        root: &[u64],
+        root: &NumericOid,
         outcome: &mut PollOutcome,
     ) -> Result<Vec<(Vec<u64>, Datum)>, PollError> {
-        let mut out = Vec::new();
-        let mut cursor = root.to_vec();
+        let mut cells = Vec::new();
+        let mut cursor = root.clone();
         let use_bulk = self.settings.version != SnmpVersion::V1;
 
         loop {
@@ -339,11 +384,10 @@ impl Agent {
                 Request::GetNext(&cursor)
             };
             let response = self.request(request).await?;
-            outcome.reachable = true;
-            outcome.bytes += response.bytes;
+            outcome.record_response(&response);
             if response.error_status == ERROR_STATUS_NO_SUCH_NAME && !use_bulk {
                 // SNMPv1 end of MIB.
-                break;
+                return Ok(cells);
             }
             if response.error_status != 0 {
                 return Err(PollError::ErrorStatus {
@@ -352,58 +396,49 @@ impl Agent {
                 });
             }
             if response.varbinds.is_empty() {
-                break;
+                return Ok(cells);
             }
 
-            let mut done = false;
             for (oid, datum) in response.varbinds {
-                if datum == Datum::EndOfMibView || !oid.starts_with(root) || oid.len() == root.len()
-                {
-                    done = true;
-                    break;
-                }
-                if oid <= cursor {
+                let index = match oid.index_under(root) {
+                    Some(index) if datum != Datum::EndOfMibView => index.to_vec(),
+                    _ => return Ok(cells),
+                };
+                if oid.arcs() <= cursor.arcs() {
                     return Err(PollError::WalkNotIncreasing {
-                        root: format_oid(root),
+                        root: format_oid(root.arcs()),
                     });
                 }
-                cursor.clone_from(&oid);
-                out.push((oid, datum));
-            }
-            if done {
-                break;
+                cells.push((index, datum));
+                cursor = oid;
             }
         }
-
-        Ok(out)
     }
 
-    /// Sends a request, retrying transient failures on a fresh session.
+    /// Sends a request, retrying failures on a fresh session.
     async fn request(&mut self, request: Request<'_>) -> Result<Response, PollError> {
-        let attempts = self.settings.retries.saturating_add(1);
-        let mut last_error = None;
-        for _ in 0..attempts {
-            match self.attempt(&request).await {
+        let mut retries_left = self.settings.retries;
+        let mut resynced = false;
+        loop {
+            let error = match self.attempt(&request).await {
                 Ok(response) => return Ok(response),
-                // The agent's engine boots or time changed and the security context was updated.
-                // The session stays valid and the request can be sent again right away.
-                Err(PollError::Protocol {
-                    source: snmp2::Error::AuthUpdated,
-                }) => {
-                    last_error = Some(PollError::Protocol {
-                        source: snmp2::Error::AuthUpdated,
-                    });
-                }
-                Err(error) if error.is_transient() => {
-                    // Drop the session so a late response to this request cannot be mistaken for
-                    // the response to the next one.
-                    self.session = None;
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(error),
+                Err(error) => error,
+            };
+            // Resynchronizing is a normal part of SNMPv3, so it does not use up a retry. It is
+            // allowed once per session, so an agent that keeps asking for it cannot loop forever.
+            if error.is_engine_resync() && !resynced {
+                resynced = true;
+                continue;
             }
+            // Drop the session so a late response to this request cannot be mistaken for the
+            // response to the next one.
+            self.session = None;
+            resynced = false;
+            if retries_left == 0 {
+                return Err(error);
+            }
+            retries_left -= 1;
         }
-        Err(last_error.expect("at least one attempt is made"))
     }
 
     async fn attempt(&mut self, request: &Request<'_>) -> Result<Response, PollError> {
@@ -413,18 +448,12 @@ impl Agent {
             let session = self.session().await?;
             let pdu = match request {
                 Request::Get(oids) => {
-                    let oids = oids
-                        .iter()
-                        .map(|oid| to_asn_oid(oid))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let refs: Vec<&Oid<'_>> = oids.iter().collect();
-                    session.get_many(&refs).await
+                    let oids: Vec<&Oid<'_>> = oids.iter().map(NumericOid::encoded).collect();
+                    session.get_many(&oids).await
                 }
-                Request::GetNext(oid) => session.getnext(&to_asn_oid(oid)?).await,
+                Request::GetNext(oid) => session.getnext(oid.encoded()).await,
                 Request::GetBulk(oid) => {
-                    session
-                        .getbulk(&[&to_asn_oid(oid)?], 0, max_repetitions)
-                        .await
+                    session.getbulk(&[oid.encoded()], 0, max_repetitions).await
                 }
             }
             .map_err(|source| PollError::Protocol { source })?;
@@ -434,9 +463,8 @@ impl Agent {
             for (oid, value) in pdu.varbinds {
                 let datum = Datum::from_value(&value);
                 bytes += oid.as_bytes().len() + datum.wire_len();
-                // OIDs with arcs that do not fit in a u64 cannot match a configured OID.
-                if let Some(arcs) = oid.iter() {
-                    varbinds.push((arcs.collect(), datum));
+                if let Some(oid) = NumericOid::from_encoded(&oid) {
+                    varbinds.push((oid, datum));
                 }
             }
             Ok(Response {
@@ -453,17 +481,14 @@ impl Agent {
     async fn session(&mut self) -> Result<&mut AsyncSession, PollError> {
         if self.session.is_none() {
             let destination = (self.host.as_str(), self.port);
+            let community = self.settings.community.inner().as_bytes();
             let request_id = self.next_request_id;
             // Start each new session at a different request ID, so a stale datagram addressed to a
             // previous session can never validate.
             self.next_request_id = self.next_request_id.wrapping_add(1 << 20);
             let session = match self.settings.version {
-                SnmpVersion::V1 => {
-                    AsyncSession::new_v1(destination, &self.settings.community, request_id).await
-                }
-                SnmpVersion::V2c => {
-                    AsyncSession::new_v2c(destination, &self.settings.community, request_id).await
-                }
+                SnmpVersion::V1 => AsyncSession::new_v1(destination, community, request_id).await,
+                SnmpVersion::V2c => AsyncSession::new_v2c(destination, community, request_id).await,
                 SnmpVersion::V3 => {
                     let security = self
                         .settings
@@ -484,10 +509,32 @@ impl Agent {
     }
 }
 
-fn to_asn_oid(arcs: &[u64]) -> Result<Oid<'static>, PollError> {
-    Oid::from(arcs).map_err(|_| PollError::InvalidOid {
-        oid: format_oid(arcs),
-    })
+/// Splits the scalar fields into tags and named metric values.
+fn resolve_scalars(
+    plan: &PollPlan,
+    scalars: &Scalars,
+    outcome: &mut PollOutcome,
+) -> (MetricTags, Vec<(String, MetricValue)>) {
+    let mut tags = MetricTags::default();
+    let mut values = Vec::new();
+    for field in &plan.fields {
+        // Several fields may share an OID, such as a raw and a scaled copy of one value.
+        let Some(datum) = scalars.values.get(&field.oid).cloned() else {
+            continue;
+        };
+        match resolve(field, datum) {
+            Ok(Resolved::Tag(value)) => {
+                tags.replace(field.name.clone(), value);
+            }
+            Ok(Resolved::Value(value)) => values.push((field.name.clone(), value)),
+            Ok(Resolved::Absent) => {}
+            Err(reason) => outcome.value_errors.push(ValueError {
+                field: field.name.clone(),
+                reason,
+            }),
+        }
+    }
+    (tags, values)
 }
 
 enum Resolved {
@@ -512,25 +559,23 @@ fn resolve(field: &PlannedField, datum: Datum) -> Result<Resolved, String> {
             .map_or(Resolved::Absent, Resolved::Tag));
     }
 
-    match datum {
-        Datum::Number { value, counter } => {
-            let value = field.scale.map_or(value, |scale| value * scale);
-            let counter = match field.metric_type {
-                Some(MetricTypeOverride::Counter) => true,
-                Some(MetricTypeOverride::Gauge) => false,
-                None => counter,
-            };
-            Ok(Resolved::Value(if counter {
-                MetricValue::Counter { value }
-            } else {
-                MetricValue::Gauge { value }
-            }))
-        }
-        other => Err(format!(
+    let Some((value, is_counter)) = datum.as_number() else {
+        return Err(format!(
             "expected a number but got {}; set `is_tag` or use the `int` or `float` conversion",
-            other.describe()
-        )),
-    }
+            datum.describe()
+        ));
+    };
+    let value = field.scale.map_or(value, |scale| value * scale);
+    let is_counter = match field.metric_type {
+        Some(MetricTypeOverride::Counter) => true,
+        Some(MetricTypeOverride::Gauge) => false,
+        None => is_counter,
+    };
+    Ok(Resolved::Value(if is_counter {
+        MetricValue::Counter { value }
+    } else {
+        MetricValue::Gauge { value }
+    }))
 }
 
 struct MetricBuilder<'a> {
@@ -541,7 +586,7 @@ struct MetricBuilder<'a> {
 
 impl MetricBuilder<'_> {
     /// Combines static tags, the endpoint tag and `extra`, in increasing order of precedence.
-    fn base_tags(&self, extra: &MetricTags) -> MetricTags {
+    fn base_tags<'t>(&self, extra: impl IntoIterator<Item = (&'t str, &'t str)>) -> MetricTags {
         let mut tags = MetricTags::default();
         for (key, value) in &self.plan.static_tags {
             tags.replace(key.clone(), value.clone());
@@ -549,7 +594,7 @@ impl MetricBuilder<'_> {
         if let Some(endpoint_tag) = &self.plan.endpoint_tag {
             tags.replace(endpoint_tag.clone(), self.endpoint.to_string());
         }
-        for (key, value) in extra.iter_single() {
+        for (key, value) in extra {
             tags.replace(key.to_string(), value.to_string());
         }
         tags
@@ -563,25 +608,15 @@ impl MetricBuilder<'_> {
     }
 
     /// The `up` gauge, reporting whether the agent responded during this poll.
-    pub(super) fn up(&self, reachable: bool) -> Metric {
+    fn up(&self, reachable: bool) -> Metric {
         self.metric(
             "up".to_string(),
             MetricValue::Gauge {
                 value: if reachable { 1.0 } else { 0.0 },
             },
-            self.base_tags(&MetricTags::default()),
+            self.base_tags(iter::empty()),
         )
     }
-}
-
-/// Builds the `up` metric for an agent.
-pub(super) fn up_metric(plan: &PollPlan, endpoint: &str, reachable: bool) -> Metric {
-    MetricBuilder {
-        plan,
-        timestamp: Utc::now(),
-        endpoint,
-    }
-    .up(reachable)
 }
 
 #[cfg(test)]
@@ -591,7 +626,7 @@ mod tests {
     fn field(name: &str) -> PlannedField {
         PlannedField {
             name: name.to_string(),
-            oid: vec![1, 3, 6, 1],
+            oid: NumericOid::parse("1.3.6.1").expect("OID should parse"),
             is_tag: false,
             conversion: None,
             scale: None,
@@ -608,8 +643,8 @@ mod tests {
 
     #[test]
     fn resolves_counter_and_gauge() {
-        let datum = Datum::Number {
-            value: 10.0,
+        let datum = Datum::Integer {
+            value: 10,
             counter: true,
         };
         assert_eq!(
@@ -629,8 +664,8 @@ mod tests {
     fn applies_scale() {
         let mut scaled = field("temperature");
         scaled.scale = Some(0.1);
-        let datum = Datum::Number {
-            value: 235.0,
+        let datum = Datum::Integer {
+            value: 235,
             counter: false,
         };
         match value(resolve(&scaled, datum)) {
@@ -671,11 +706,32 @@ mod tests {
             fields: vec![],
             tables: vec![],
         };
-        let metric = up_metric(&plan, "10.0.0.1", true);
+        let metric = MetricBuilder {
+            plan: &plan,
+            timestamp: Utc::now(),
+            endpoint: "10.0.0.1",
+        }
+        .up(true);
         assert_eq!(metric.name(), "up");
         assert_eq!(metric.namespace(), Some("snmp"));
         assert_eq!(metric.tag_value("endpoint").as_deref(), Some("10.0.0.1"));
         assert_eq!(metric.tag_value("site").as_deref(), Some("dc1"));
         assert_eq!(metric.value(), &MetricValue::Gauge { value: 1.0 });
+    }
+
+    #[test]
+    fn session_settings_debug_hides_credentials() {
+        let settings = SessionSettings {
+            version: SnmpVersion::V3,
+            community: "community-secret".to_string().into(),
+            security: Some(snmp2::v3::Security::new(b"user", b"auth-secret")),
+            timeout: Duration::from_secs(1),
+            retries: 0,
+            max_repetitions: 10,
+        };
+        assert_eq!(
+            format!("{settings:?}"),
+            "SessionSettings { version: V3, timeout: 1s, retries: 0, max_repetitions: 10, .. }"
+        );
     }
 }

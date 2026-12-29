@@ -8,17 +8,22 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
-use tokio::net::UdpSocket;
+use tokio::{
+    net::UdpSocket,
+    time::{Instant, advance},
+};
 use vector_lib::EstimatedJsonEncodedSizeOf;
 
 use super::{
     SnmpConfig,
     config::{BuildError, parse_endpoint},
+    next_poll, poll_timer,
+    poller::{PollError, PollOutcome},
 };
 use crate::{
     SourceSender,
     config::{SourceConfig, SourceContext},
-    event::{Event, MetricValue},
+    event::{Event, Metric, MetricValue},
     shutdown::ShutdownSignal,
     test_util::components::{
         COMPONENT_ERROR_TAGS, PULL_SOURCE_TAGS, run_and_assert_source_compliance,
@@ -87,17 +92,14 @@ tables:
     assert_eq!(config.scrape_interval, Duration::from_secs(30));
     assert_eq!(config.scrape_timeout, Duration::from_millis(2500));
 
-    let plan = config.plan().expect("plan should be valid");
+    let (agents, plan) = config.prepare().expect("config should be valid");
+    assert_eq!(agents.len(), 2);
     assert_eq!(plan.namespace.as_deref(), Some("network"));
     assert_eq!(plan.endpoint_tag.as_deref(), Some("device"));
     assert_eq!(plan.fields.len(), 3);
-    assert_eq!(plan.fields[1].oid, vec![1, 3, 6, 1, 2, 1, 1, 5, 0]);
+    assert_eq!(plan.fields[1].oid.arcs(), [1, 3, 6, 1, 2, 1, 1, 5, 0]);
     assert_eq!(plan.tables[0].index_tag.as_deref(), Some("index"));
     assert_eq!(plan.tables[0].columns.len(), 4);
-
-    config
-        .session_settings()
-        .expect("session settings should be valid");
 }
 
 #[test]
@@ -114,21 +116,19 @@ fields:
     assert!(result.is_err());
 }
 
-fn plan_error(yaml: &str) -> BuildError {
-    parse(yaml).plan().expect_err("plan should be rejected")
-}
-
-fn session_error(yaml: &str) -> BuildError {
+/// Returns the error that rejects a config. `Agent` has no `Debug`, so `expect_err` cannot be used.
+fn config_error(yaml: &str) -> BuildError {
     parse(yaml)
-        .session_settings()
-        .expect_err("session settings should be rejected")
+        .prepare()
+        .err()
+        .expect("config should be rejected")
 }
 
 #[test]
 fn rejects_invalid_plans() {
-    assert_eq!(plan_error("endpoints: [a]"), BuildError::NothingToCollect);
+    assert_eq!(config_error("endpoints: [a]"), BuildError::NothingToCollect);
 
-    let error = plan_error(
+    let error = config_error(
         r#"
 endpoints: [a]
 fields: [{ name: x, oid: "sysUpTime.0" }]
@@ -136,7 +136,7 @@ fields: [{ name: x, oid: "sysUpTime.0" }]
     );
     assert!(matches!(error, BuildError::InvalidField { ref path, .. } if path == "fields[0].oid"));
 
-    let error = plan_error(
+    let error = config_error(
         r"
 endpoints: [a]
 fields: [{ name: mac, oid: 1.3.6.1, conversion: hwaddr }]
@@ -146,7 +146,7 @@ fields: [{ name: mac, oid: 1.3.6.1, conversion: hwaddr }]
         matches!(error, BuildError::InvalidField { ref path, .. } if path == "fields[0].conversion")
     );
 
-    let error = plan_error(
+    let error = config_error(
         r"
 endpoints: [a]
 fields: [{ name: n, oid: 1.3.6.1, is_tag: true, scale: 2.0 }]
@@ -156,7 +156,7 @@ fields: [{ name: n, oid: 1.3.6.1, is_tag: true, scale: 2.0 }]
         matches!(error, BuildError::InvalidField { ref path, .. } if path == "fields[0].scale")
     );
 
-    let error = plan_error(
+    let error = config_error(
         r"
 endpoints: [a]
 fields: [{ name: uptime, oid: 1.3.6.1 }]
@@ -168,7 +168,7 @@ tables:
     );
     assert!(matches!(error, BuildError::InvalidTable { .. }));
 
-    let error = plan_error(
+    let error = config_error(
         r"
 endpoints: [a]
 tables: [{ name: t, columns: [] }]
@@ -182,43 +182,101 @@ fn rejects_invalid_security() {
     const FIELDS: &str = "fields: [{ name: u, oid: 1.3.6.1 }]\n";
 
     assert_eq!(
-        session_error(&format!("endpoints: [a]\nversion: v3\n{FIELDS}")),
+        config_error(&format!("endpoints: [a]\nversion: v3\n{FIELDS}")),
         BuildError::MissingUsm
     );
     assert_eq!(
-        session_error(&format!(
+        config_error(&format!(
             "endpoints: [a]\nversion: v2c\nusm: {{ username: u }}\n{FIELDS}"
         )),
         BuildError::UnexpectedUsm
     );
+    assert_eq!(
+        config_error(&format!(
+            "endpoints: [a]\nversion: v3\ncommunity: c\nusm: {{ username: u, security_level: no_auth_no_priv }}\n{FIELDS}"
+        )),
+        BuildError::UnexpectedCommunity
+    );
     assert!(matches!(
-        session_error(&format!(
+        config_error(&format!(
             "endpoints: [a]\nversion: v3\nusm: {{ username: u, security_level: auth_no_priv }}\n{FIELDS}"
         )),
         BuildError::InvalidUsm { .. }
     ));
     assert!(matches!(
-        session_error(&format!(
+        config_error(&format!(
             "endpoints: [a]\nversion: v3\nusm: {{ username: u, security_level: no_auth_no_priv, auth_protocol: md5 }}\n{FIELDS}"
         )),
         BuildError::InvalidUsm { .. }
     ));
     assert!(matches!(
-        session_error(&format!(
+        config_error(&format!(
             "endpoints: [a]\nversion: v3\nusm: {{ username: u, security_level: auth_priv, auth_protocol: sha1, auth_password: p }}\n{FIELDS}"
         )),
         BuildError::InvalidUsm { .. }
     ));
-    assert_eq!(
-        session_error(&format!("endpoints: [a]\nmax_repetitions: 0\n{FIELDS}")),
-        BuildError::ZeroMaxRepetitions
-    );
 
-    parse(&format!(
+    let no_auth = parse(&format!(
         "endpoints: [a]\nversion: v3\nusm: {{ username: u, security_level: no_auth_no_priv }}\n{FIELDS}"
-    ))
-    .session_settings()
-    .expect("no_auth_no_priv needs no passwords");
+    ));
+    assert!(
+        no_auth.prepare().is_ok(),
+        "no_auth_no_priv needs no passwords"
+    );
+}
+
+#[test]
+fn requires_key_extension_for_short_digests() {
+    let prepare = |auth: &str, privacy: &str, extra: &str| {
+        parse(&format!(
+            "endpoints: [a]\nversion: v3\nfields: [{{ name: u, oid: 1.3.6.1 }}]\nusm: {{ username: u, security_level: auth_priv, auth_protocol: {auth}, auth_password: p, privacy_protocol: {privacy}, privacy_password: p{extra} }}"
+        ))
+        .prepare()
+        .map(|_| ())
+    };
+
+    for (auth, privacy) in [("sha1", "aes256"), ("md5", "aes192"), ("sha224", "aes256")] {
+        let error = prepare(auth, privacy, "").expect_err("key_extension should be required");
+        assert!(
+            error.to_string().contains("`key_extension` is required"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            prepare(auth, privacy, ", key_extension: blumenthal"),
+            Ok(())
+        );
+    }
+    assert_eq!(prepare("sha1", "aes128", ""), Ok(()));
+    assert_eq!(prepare("sha256", "aes256", ""), Ok(()));
+}
+
+#[test]
+fn rejects_zero_and_empty_options() {
+    const FIELDS: &str = "fields: [{ name: u, oid: 1.3.6.1 }]\n";
+
+    for option in [
+        "scrape_interval_secs",
+        "scrape_timeout_secs",
+        "max_repetitions",
+    ] {
+        assert_eq!(
+            config_error(&format!("endpoints: [a]\n{option}: 0\n{FIELDS}")),
+            BuildError::Zero { option }
+        );
+    }
+    assert_eq!(
+        config_error(&format!("endpoints: []\n{FIELDS}")),
+        BuildError::NoEndpoints
+    );
+}
+
+#[test]
+fn reports_config_errors_during_validation() {
+    let config = parse("endpoints: [a]");
+    assert_eq!(
+        config.validate_structure(),
+        Err(vec![BuildError::NothingToCollect.to_string()])
+    );
 }
 
 #[test]
@@ -550,15 +608,29 @@ tables:
     ))
 }
 
-fn find<'a>(events: &'a [Event], name: &str, index: Option<&str>) -> &'a crate::event::Metric {
-    events
-        .iter()
-        .map(Event::as_metric)
+/// Finds a metric by name and, for table metrics, by the value of its `index` tag.
+pub(super) fn find<'a>(
+    metrics: impl IntoIterator<Item = &'a Metric>,
+    name: &str,
+    index: Option<&str>,
+) -> &'a Metric {
+    metrics
+        .into_iter()
         .find(|metric| {
             metric.name() == name
                 && index.is_none_or(|index| metric.tag_value("index").as_deref() == Some(index))
         })
         .unwrap_or_else(|| panic!("metric {name} with index {index:?} not found"))
+}
+
+/// Polls the only agent of a config once.
+async fn poll_once(config: &SnmpConfig) -> PollOutcome {
+    let (mut agents, plan) = config.prepare().expect("config should be valid");
+    agents[0].poll(&plan).await
+}
+
+fn metric_names(outcome: &PollOutcome) -> Vec<&str> {
+    outcome.metrics.iter().map(Metric::name).collect()
 }
 
 async fn assert_collects(version: &str) {
@@ -573,10 +645,10 @@ async fn assert_collects(version: &str) {
     // One poll: uptime, temperature, 2 rows x 2 value columns, and `up`.
     assert_eq!(events.len(), 7, "{events:#?}");
 
-    let up = find(&events, "up", None);
+    let up = find(events.iter().map(Event::as_metric), "up", None);
     assert_eq!(up.value(), &MetricValue::Gauge { value: 1.0 });
 
-    let uptime = find(&events, "uptime", None);
+    let uptime = find(events.iter().map(Event::as_metric), "uptime", None);
     assert_eq!(uptime.namespace(), Some("snmp"));
     assert_eq!(uptime.value(), &MetricValue::Gauge { value: 123_456.0 });
     assert_eq!(uptime.tag_value("sys_name").as_deref(), Some("router1"));
@@ -586,12 +658,16 @@ async fn assert_collects(version: &str) {
         Some(format!("udp://{address}").as_str())
     );
 
-    match find(&events, "temperature", None).value() {
+    match find(events.iter().map(Event::as_metric), "temperature", None).value() {
         MetricValue::Gauge { value } => assert!((value - 23.5).abs() < 1e-9),
         other => panic!("unexpected temperature {other:?}"),
     }
 
-    let in_octets = find(&events, "interface_in_octets", Some("2"));
+    let in_octets = find(
+        events.iter().map(Event::as_metric),
+        "interface_in_octets",
+        Some("2"),
+    );
     assert_eq!(in_octets.value(), &MetricValue::Counter { value: 5000.0 });
     assert_eq!(in_octets.tag_value("descr").as_deref(), Some("eth0"));
     assert_eq!(
@@ -600,7 +676,11 @@ async fn assert_collects(version: &str) {
     );
     assert_eq!(in_octets.tag_value("sys_name").as_deref(), Some("router1"));
 
-    let status = find(&events, "interface_oper_status", Some("1"));
+    let status = find(
+        events.iter().map(Event::as_metric),
+        "interface_oper_status",
+        Some("1"),
+    );
     assert_eq!(status.value(), &MetricValue::Gauge { value: 1.0 });
     assert_eq!(status.tag_value("descr").as_deref(), Some("lo"));
     assert_eq!(
@@ -690,14 +770,93 @@ tables:
     }
 }
 
-#[test]
-fn rejects_zero_scrape_interval() {
-    assert_eq!(
-        session_error(
-            "endpoints: [a]\nscrape_interval_secs: 0\nfields: [{ name: u, oid: 1.3.6.1 }]\n"
-        ),
-        BuildError::ZeroScrapeInterval
+#[tokio::test]
+async fn stops_polling_an_unresponsive_agent() {
+    let address = spawn_agent(b"other").await;
+    let mut config = agent_config(address, "v2c");
+    config.scrape_timeout = Duration::from_millis(50);
+    config.retries = 1;
+
+    let outcome = poll_once(&config).await;
+
+    // The config needs one GET and four table walks, but only the GET is tried.
+    assert!(
+        matches!(outcome.request_errors[..], [PollError::Timeout { .. }]),
+        "{:?}",
+        outcome.request_errors
     );
+    assert!(!outcome.reachable);
+    assert_eq!(metric_names(&outcome), ["up"]);
+}
+
+#[tokio::test]
+async fn skips_tables_with_unknown_inherited_tags() {
+    let address = spawn_agent(b"secret").await;
+    // The agent answers the GET with an error, so it is unknown whether `failing` has a value.
+    let config = parse(&format!(
+        r#"
+endpoints: ["udp://{address}"]
+community: secret
+fields:
+  - name: failing
+    oid: 1.3.6.1.4.1.66666.1
+    is_tag: true
+tables:
+  - name: inherits
+    inherit_tags: [failing]
+    columns: [{{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}]
+  - name: independent
+    columns: [{{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}]
+"#
+    ));
+
+    let outcome = poll_once(&config).await;
+
+    assert!(outcome.reachable);
+    assert_eq!(
+        metric_names(&outcome),
+        ["independent_status", "independent_status", "up"]
+    );
+}
+
+#[tokio::test]
+async fn skips_scalars_with_unknown_tags() {
+    let address = spawn_agent(b"secret").await;
+    // The failing tag fills up the first GET request, and `uptime` is fetched by the second one.
+    let failing = "\n  - { name: failing, oid: 1.3.6.1.4.1.66666.1, is_tag: true }".repeat(32);
+    let config = parse(&format!(
+        r#"
+endpoints: ["udp://{address}"]
+community: secret
+fields:{failing}
+  - name: uptime
+    oid: 1.3.6.1.2.1.1.3.0
+"#
+    ));
+
+    let outcome = poll_once(&config).await;
+
+    assert_eq!(outcome.request_errors.len(), 1);
+    assert_eq!(metric_names(&outcome), ["up"]);
+}
+
+#[tokio::test]
+async fn keeps_metrics_when_a_tag_does_not_exist() {
+    let address = spawn_agent(b"secret").await;
+    let config = parse(&format!(
+        r#"
+endpoints: ["udp://{address}"]
+community: secret
+fields:
+  - name: uptime
+    oid: 1.3.6.1.2.1.1.3.0
+  - name: missing
+    oid: 1.3.6.1.4.1.1.2.0
+    is_tag: true
+"#
+    ));
+
+    assert_eq!(metric_names(&poll_once(&config).await), ["uptime", "up"]);
 }
 
 #[tokio::test]
@@ -719,10 +878,10 @@ fields:
         run_and_assert_source_compliance(config, Duration::from_secs(1), &PULL_SOURCE_TAGS).await;
 
     assert_eq!(
-        find(&events, "uptime", None).value(),
+        find(events.iter().map(Event::as_metric), "uptime", None).value(),
         &MetricValue::Gauge { value: 123_456.0 }
     );
-    match find(&events, "uptime_seconds", None).value() {
+    match find(events.iter().map(Event::as_metric), "uptime_seconds", None).value() {
         MetricValue::Gauge { value } => assert!((value - 1_234.56).abs() < 1e-9),
         other => panic!("unexpected value {other:?}"),
     }
@@ -759,27 +918,43 @@ async fn slow_agent_does_not_delay_others() {
     let silent = spawn_agent(b"other").await;
     let mut config = agent_config(fast, "v2c");
     config.endpoints.push(format!("udp://{silent}"));
+    config.scrape_interval = Duration::from_millis(100);
     config.scrape_timeout = Duration::from_secs(5);
     config.retries = 0;
 
     let events =
         run_and_assert_source_compliance(config, Duration::from_secs(1), &PULL_SOURCE_TAGS).await;
 
-    // The fast agent's full poll arrives long before the silent agent's first timeout.
+    // The fast agent is polled again and again before the silent agent's first timeout.
     let fast_endpoint = format!("udp://{fast}");
-    assert_eq!(events.len(), 7, "{events:#?}");
     for event in &events {
         assert_eq!(
             event.as_metric().tag_value("endpoint").as_deref(),
             Some(fast_endpoint.as_str())
         );
     }
+    let polls = events
+        .iter()
+        .filter(|event| event.as_metric().name() == "up")
+        .count();
+    assert!(polls >= 3, "expected several polls, got {polls}");
 }
 
-#[tokio::test]
-async fn poll_timer_skips_missed_ticks() {
-    assert_eq!(
-        super::poll_timer(Duration::from_secs(1)).missed_tick_behavior(),
-        tokio::time::MissedTickBehavior::Skip
-    );
+#[tokio::test(start_paused = true)]
+async fn polls_stay_aligned_after_an_overrun() {
+    let start = Instant::now();
+    let mut timer = poll_timer(Duration::from_secs(1));
+
+    // A quick poll is followed by the next tick.
+    next_poll(&mut timer).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+
+    // A poll that ends at 3.2s has missed the ticks at 2s and 3s. The next poll waits for 4s
+    // instead of starting right away.
+    advance(Duration::from_millis(2_200)).await;
+    next_poll(&mut timer).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+
+    next_poll(&mut timer).await;
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
 }

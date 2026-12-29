@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::SnmpConfig;
+use super::{SnmpConfig, tests::find};
 use crate::{
     event::{Event, Metric, MetricValue},
     test_util::components::{
@@ -98,16 +98,6 @@ async fn collect(config: SnmpConfig) -> Vec<Metric> {
         .into_iter()
         .map(Event::into_metric)
         .collect()
-}
-
-fn find<'a>(metrics: &'a [Metric], name: &str, index: Option<&str>) -> &'a Metric {
-    metrics
-        .iter()
-        .find(|metric| {
-            metric.name() == name
-                && index.is_none_or(|index| metric.tag_value("index").as_deref() == Some(index))
-        })
-        .unwrap_or_else(|| panic!("metric {name} with index {index:?} not found in {metrics:#?}"))
 }
 
 fn assert_gauge(metric: &Metric, expected: f64) {
@@ -282,6 +272,18 @@ async fn collects_with_v3_aes256_reeder_key_extension() {
         "username: aes256reeder\nsecurity_level: auth_priv\nauth_protocol: sha1\nauth_password: {AUTH_PASSWORD}\nprivacy_protocol: aes256\nprivacy_password: {PRIVACY_PASSWORD}\nkey_extension: reeder"
     )))
     .await;
+
+    assert_device(&metrics);
+}
+
+#[tokio::test]
+async fn collects_with_v3_without_retries() {
+    // Synchronizing with the agent's engine must not count as a failed attempt.
+    let mut config = v3_config(&format!(
+        "username: sha256aes\nsecurity_level: auth_priv\nauth_protocol: sha256\nauth_password: {AUTH_PASSWORD}\nprivacy_protocol: aes128\nprivacy_password: {PRIVACY_PASSWORD}"
+    ));
+    config.retries = 0;
+    let metrics = collect(config).await;
 
     assert_device(&metrics);
 }

@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
 };
 
-use snmp2::Value;
+use snmp2::{Oid, Value};
 
 use super::config::Conversion;
 
@@ -15,8 +15,12 @@ use super::config::Conversion;
 /// type before the next request is sent.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Datum {
-    /// A numeric value. `counter` is true when the SNMP type is monotonic (Counter32 or Counter64).
-    Number { value: f64, counter: bool },
+    /// An integer, kept exact so that large values survive being used as tags. `counter` is true
+    /// when the SNMP type is monotonic (Counter32 or Counter64).
+    Integer { value: i128, counter: bool },
+
+    /// A finite number with a fractional part, parsed from text by a conversion.
+    Float(f64),
 
     /// Raw bytes from an OCTET STRING or Opaque value.
     Bytes(Vec<u8>),
@@ -33,16 +37,12 @@ pub(super) enum Datum {
 
 impl Datum {
     pub(super) fn from_value(value: &Value<'_>) -> Self {
-        #[allow(
-            clippy::cast_precision_loss,
-            reason = "SNMP integers are converted to f64 metric values, matching other Vector metric sources."
-        )]
         match value {
-            Value::Boolean(b) => Self::gauge(f64::from(u8::from(*b))),
-            Value::Integer(n) => Self::gauge(*n as f64),
-            Value::Unsigned32(n) | Value::Timeticks(n) => Self::gauge(f64::from(*n)),
-            Value::Counter32(n) => Self::counter(f64::from(*n)),
-            Value::Counter64(n) => Self::counter(*n as f64),
+            Value::Boolean(b) => Self::gauge(*b),
+            Value::Integer(n) => Self::gauge(*n),
+            Value::Unsigned32(n) | Value::Timeticks(n) => Self::gauge(*n),
+            Value::Counter32(n) => Self::counter(*n),
+            Value::Counter64(n) => Self::counter(*n),
             Value::OctetString(bytes) | Value::Opaque(bytes) => Self::Bytes(bytes.to_vec()),
             Value::IpAddress(ip) => Self::Text(Ipv4Addr::from(*ip).to_string()),
             Value::ObjectIdentifier(oid) => Self::Text(oid.iter().map_or_else(
@@ -56,24 +56,37 @@ impl Datum {
         }
     }
 
-    const fn gauge(value: f64) -> Self {
-        Self::Number {
-            value,
+    fn gauge(value: impl Into<i128>) -> Self {
+        Self::Integer {
+            value: value.into(),
             counter: false,
         }
     }
 
-    const fn counter(value: f64) -> Self {
-        Self::Number {
-            value,
+    fn counter(value: impl Into<i128>) -> Self {
+        Self::Integer {
+            value: value.into(),
             counter: true,
+        }
+    }
+
+    /// Returns the numeric value and whether it is a counter, or `None` if this is not a number.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "SNMP integers are converted to f64 metric values, matching other Vector metric sources."
+    )]
+    pub(super) const fn as_number(&self) -> Option<(f64, bool)> {
+        match self {
+            Self::Integer { value, counter } => Some((*value as f64, *counter)),
+            Self::Float(value) => Some((*value, false)),
+            _ => None,
         }
     }
 
     /// Approximate number of payload bytes this value occupied on the wire.
     pub(super) const fn wire_len(&self) -> usize {
         match self {
-            Self::Number { .. } => 8,
+            Self::Integer { .. } | Self::Float(_) => 8,
             Self::Bytes(bytes) => bytes.len(),
             Self::Text(text) => text.len(),
             Self::Missing | Self::EndOfMibView => 0,
@@ -115,25 +128,23 @@ impl Datum {
                     other.describe()
                 )),
             },
-            Conversion::Int => self.parse_number().map(|value| Self::gauge(value.trunc())),
-            Conversion::Float => self.parse_number().map(Self::gauge),
+            Conversion::Int => Ok(match self.into_number()? {
+                Self::Float(value) => Self::Float(value.trunc()),
+                integer => integer,
+            }),
+            Conversion::Float => self.into_number(),
         }
     }
 
-    fn parse_number(self) -> Result<f64, String> {
+    /// Parses text as a number. Values that are already numbers are returned unchanged, so counters
+    /// stay counters.
+    fn into_number(self) -> Result<Self, String> {
         match self {
-            Self::Number { value, .. } => Ok(value),
-            Self::Bytes(bytes) => {
-                let text = std::str::from_utf8(trim_nul(&bytes))
-                    .map_err(|_| "octet string is not valid UTF-8".to_string())?;
-                text.trim()
-                    .parse::<f64>()
-                    .map_err(|_| format!("cannot parse {text:?} as a number"))
-            }
-            Self::Text(text) => text
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| format!("cannot parse {text:?} as a number")),
+            Self::Integer { .. } | Self::Float(_) => Ok(self),
+            Self::Bytes(bytes) => std::str::from_utf8(trim_nul(&bytes))
+                .map_err(|_| "octet string is not valid UTF-8".to_string())
+                .and_then(parse_number),
+            Self::Text(text) => parse_number(&text),
             other => Err(format!("expected a number, got {}", other.describe())),
         }
     }
@@ -141,7 +152,8 @@ impl Datum {
     /// Renders the value as a tag value.
     pub(super) fn into_tag_value(self) -> Option<String> {
         match self {
-            Self::Number { value, .. } => Some(format_number(value)),
+            Self::Integer { value, .. } => Some(value.to_string()),
+            Self::Float(value) => Some(value.to_string()),
             Self::Bytes(bytes) => Some(render_bytes(&bytes)),
             Self::Text(text) => Some(text),
             Self::Missing | Self::EndOfMibView => None,
@@ -150,7 +162,7 @@ impl Datum {
 
     pub(super) const fn describe(&self) -> &'static str {
         match self {
-            Self::Number { .. } => "a number",
+            Self::Integer { .. } | Self::Float(_) => "a number",
             Self::Bytes(_) => "an octet string",
             Self::Text(_) => "a text value",
             Self::Missing => "no value",
@@ -194,18 +206,89 @@ fn format_hwaddr(bytes: &[u8]) -> String {
     out
 }
 
-/// Formats a number for use as a tag, without a trailing `.0` for integral values.
-fn format_number(value: f64) -> String {
-    const MAX_EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
-    if value.fract() == 0.0 && value.abs() < MAX_EXACT {
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "The value is integral and within the exactly representable range."
-        )]
-        let integer = value as i64;
-        integer.to_string()
-    } else {
-        value.to_string()
+/// Parses text as a number.
+///
+/// `f64` parsing also accepts `nan` and `inf`, which sensors use for "no reading" and which are not
+/// meaningful metric values, so those are rejected.
+fn parse_number(text: &str) -> Result<Datum, String> {
+    let trimmed = text.trim();
+    if let Ok(value) = trimmed.parse::<i128>() {
+        return Ok(Datum::gauge(value));
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(Datum::Float)
+        .ok_or_else(|| format!("cannot parse {text:?} as a number"))
+}
+
+/// An absolute OID, held both as numbers for comparisons and in the encoded form that requests need.
+///
+/// Encoding happens once, when the value is created, so building a request cannot fail.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct NumericOid {
+    arcs: Vec<u64>,
+    encoded: Oid<'static>,
+}
+
+impl NumericOid {
+    /// Parses an OID in dotted numeric form. One leading dot is accepted.
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
+        let arcs = trimmed
+            .strip_prefix('.')
+            .unwrap_or(trimmed)
+            .split('.')
+            .map(|arc| {
+                // `u32::from_str` also accepts a leading `+`, which is not valid in an OID.
+                if !arc.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("invalid OID {text:?}: {arc:?} is not a number"));
+                }
+                // SNMP limits every sub-identifier to 32 bits.
+                arc.parse::<u32>().map(u64::from).map_err(|_| {
+                    format!("invalid OID {text:?}: {arc:?} is not a 32-bit unsigned number")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if arcs.len() < 2 {
+            return Err(format!(
+                "invalid OID {text:?}: at least two numbers are required"
+            ));
+        }
+        // The encoder does not support second numbers above 39 under `2`, such as `2.999`. SNMP
+        // objects all live under `1.3.6.1`.
+        if arcs[0] > 2 || arcs[1] > 39 {
+            return Err(format!("invalid OID {text:?}: unsupported leading numbers"));
+        }
+        let encoded =
+            Oid::from(&arcs).map_err(|_| format!("invalid OID {text:?}: it cannot be encoded"))?;
+        Ok(Self { arcs, encoded })
+    }
+
+    /// Copies an OID out of a response. Returns `None` if one of its numbers does not fit in 64
+    /// bits, in which case it cannot be related to any configured OID.
+    pub(super) fn from_encoded(oid: &Oid<'_>) -> Option<Self> {
+        let arcs = oid.iter()?.collect();
+        Some(Self {
+            arcs,
+            encoded: oid.to_owned(),
+        })
+    }
+
+    pub(super) fn arcs(&self) -> &[u64] {
+        &self.arcs
+    }
+
+    pub(super) const fn encoded(&self) -> &Oid<'static> {
+        &self.encoded
+    }
+
+    /// Returns the part of this OID below `root`, or `None` if it is not inside that subtree.
+    pub(super) fn index_under(&self, root: &Self) -> Option<&[u64]> {
+        self.arcs
+            .strip_prefix(root.arcs())
+            .filter(|index| !index.is_empty())
     }
 }
 
@@ -221,30 +304,6 @@ pub(super) fn format_oid(arcs: &[u64]) -> String {
     out
 }
 
-/// Parses an OID in dotted numeric form. A leading dot is accepted.
-pub(super) fn parse_oid(text: &str) -> Result<Vec<u64>, String> {
-    let trimmed = text.trim().trim_start_matches('.');
-    if trimmed.is_empty() {
-        return Err("OID is empty".to_string());
-    }
-    let arcs = trimmed
-        .split('.')
-        .map(|arc| {
-            arc.parse::<u64>()
-                .map_err(|_| format!("invalid OID {text:?}: {arc:?} is not a number"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if arcs.len() < 2 {
-        return Err(format!(
-            "invalid OID {text:?}: at least two arcs are required"
-        ));
-    }
-    if arcs[0] > 2 || (arcs[0] < 2 && arcs[1] > 39) {
-        return Err(format!("invalid OID {text:?}: invalid leading arcs"));
-    }
-    Ok(arcs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,31 +312,25 @@ mod tests {
     fn maps_snmp_types() {
         assert_eq!(
             Datum::from_value(&Value::Counter64(42)),
-            Datum::Number {
-                value: 42.0,
+            Datum::Integer {
+                value: 42,
                 counter: true
             }
         );
         assert_eq!(
             Datum::from_value(&Value::Counter32(7)),
-            Datum::Number {
-                value: 7.0,
-                counter: true
-            }
+            Datum::counter(7u32)
         );
         assert_eq!(
             Datum::from_value(&Value::Integer(-3)),
-            Datum::Number {
-                value: -3.0,
+            Datum::Integer {
+                value: -3,
                 counter: false
             }
         );
         assert_eq!(
             Datum::from_value(&Value::Timeticks(100)),
-            Datum::Number {
-                value: 100.0,
-                counter: false
-            }
+            Datum::gauge(100u32)
         );
         assert_eq!(
             Datum::from_value(&Value::IpAddress([10, 0, 0, 1])),
@@ -311,7 +364,7 @@ mod tests {
             datum.convert(Conversion::Hwaddr),
             Ok(Datum::Text("00:1a:2b:3c:4d:5e".into()))
         );
-        assert!(Datum::gauge(1.0).convert(Conversion::Hwaddr).is_err());
+        assert!(Datum::gauge(1).convert(Conversion::Hwaddr).is_err());
         assert_eq!(
             Datum::Bytes(vec![]).convert(Conversion::Hwaddr),
             Ok(Datum::Missing)
@@ -347,45 +400,98 @@ mod tests {
 
     #[test]
     fn converts_numbers() {
+        let bytes = |text: &str| Datum::Bytes(text.as_bytes().to_vec());
+
         assert_eq!(
-            Datum::Bytes(b" 42.5 ".to_vec()).convert(Conversion::Float),
-            Ok(Datum::gauge(42.5))
-        );
-        assert_eq!(
-            Datum::Bytes(b"42.9\0".to_vec()).convert(Conversion::Int),
-            Ok(Datum::gauge(42.0))
+            bytes(" 42.5 ").convert(Conversion::Float),
+            Ok(Datum::Float(42.5))
         );
         assert_eq!(
-            Datum::counter(5.0).convert(Conversion::Float),
-            Ok(Datum::gauge(5.0))
+            bytes("42.9\0").convert(Conversion::Int),
+            Ok(Datum::Float(42.0))
         );
-        assert!(
-            Datum::Bytes(b"abc".to_vec())
-                .convert(Conversion::Float)
-                .is_err()
-        );
+        assert_eq!(bytes("42").convert(Conversion::Int), Ok(Datum::gauge(42)));
+        for text in ["abc", "", "nan", "inf", "-infinity"] {
+            assert!(
+                bytes(text).convert(Conversion::Float).is_err(),
+                "{text:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_conversions_keep_counters() {
+        for conversion in [Conversion::Int, Conversion::Float] {
+            assert_eq!(
+                Datum::counter(5u32).convert(conversion),
+                Ok(Datum::counter(5u32))
+            );
+        }
     }
 
     #[test]
     fn formats_tag_values() {
-        assert_eq!(Datum::gauge(3.0).into_tag_value(), Some("3".into()));
-        assert_eq!(Datum::gauge(2.5).into_tag_value(), Some("2.5".into()));
+        assert_eq!(Datum::gauge(-3).into_tag_value(), Some("-3".into()));
+        assert_eq!(Datum::Float(2.5).into_tag_value(), Some("2.5".into()));
+        assert_eq!(Datum::Float(42.0).into_tag_value(), Some("42".into()));
         assert_eq!(Datum::Missing.into_tag_value(), None);
+        // Neither value is exactly representable as an f64.
+        for value in [9_007_199_254_740_993, u64::MAX] {
+            assert_eq!(
+                Datum::counter(value).into_tag_value(),
+                Some(value.to_string())
+            );
+        }
+    }
+
+    fn oid(text: &str) -> NumericOid {
+        NumericOid::parse(text).expect("OID should parse")
     }
 
     #[test]
     fn parses_oids() {
+        assert_eq!(oid("1.3.6.1.2.1.1.3.0").arcs(), [1, 3, 6, 1, 2, 1, 1, 3, 0]);
+        assert_eq!(oid(".1.3.6").arcs(), [1, 3, 6]);
+        assert_eq!(oid("1.3.4294967295").arcs(), [1, 3, 4_294_967_295]);
+        for text in [
+            "",
+            ".",
+            "1",
+            "..1.3",
+            "1..3",
+            "1.3.",
+            "1.3.x",
+            "1.+3",
+            "1.-3",
+            "1.3.4294967296",
+            "3.1",
+            "1.40",
+            "2.999.1",
+            "sysUpTime.0",
+        ] {
+            assert!(
+                NumericOid::parse(text).is_err(),
+                "{text:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn copies_encoded_oids() {
+        let parsed = oid("1.3.6.1.2.1.2.2.1.10.300");
         assert_eq!(
-            parse_oid("1.3.6.1.2.1.1.3.0"),
-            Ok(vec![1, 3, 6, 1, 2, 1, 1, 3, 0])
+            NumericOid::from_encoded(parsed.encoded()),
+            Some(parsed.clone())
         );
-        assert_eq!(parse_oid(".1.3.6"), Ok(vec![1, 3, 6]));
-        assert!(parse_oid("").is_err());
-        assert!(parse_oid("1").is_err());
-        assert!(parse_oid("1.3.x").is_err());
-        assert!(parse_oid("3.1").is_err());
-        assert!(parse_oid("1.40").is_err());
-        assert!(parse_oid("sysUpTime.0").is_err());
+    }
+
+    #[test]
+    fn finds_index_under_root() {
+        let root = oid("1.3.6.1");
+        assert_eq!(oid("1.3.6.1.7.8").index_under(&root), Some(&[7, 8][..]));
+        assert_eq!(root.index_under(&root), None);
+        assert_eq!(oid("1.3.6.10").index_under(&root), None);
+        assert_eq!(oid("1.3").index_under(&root), None);
     }
 
     #[test]

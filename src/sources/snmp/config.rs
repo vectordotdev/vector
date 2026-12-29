@@ -9,10 +9,13 @@ use vector_lib::{
 };
 
 use super::{
-    convert::parse_oid,
+    convert::NumericOid,
     poller::{Agent, PlannedField, PlannedTable, PollPlan, SessionSettings},
 };
 use crate::config::{SourceConfig, SourceContext, SourceOutput};
+
+const DEFAULT_PORT: u16 = 161;
+const DEFAULT_COMMUNITY: &str = "public";
 
 /// Configuration for the `snmp` source.
 #[serde_as]
@@ -49,7 +52,10 @@ pub struct SnmpConfig {
     #[configurable(metadata(docs::human_name = "Scrape Timeout"))]
     pub scrape_timeout: Duration,
 
-    /// The number of times a failed request is retried before the agent is considered unreachable.
+    /// The number of times a failed request is retried.
+    ///
+    /// If the agent does not respond to the first request of a poll or to any of its retries, it is
+    /// considered unreachable, and the rest of the poll is skipped.
     #[serde(default = "default_retries")]
     pub retries: u32,
 
@@ -59,10 +65,9 @@ pub struct SnmpConfig {
 
     /// The community string used to authenticate with the agents.
     ///
-    /// Only used with SNMP versions `v1` and `v2c`.
-    #[serde(default = "default_community")]
+    /// Only allowed with SNMP versions `v1` and `v2c`. By default, `public` is used.
     #[configurable(metadata(docs::examples = "public"))]
-    pub community: SensitiveString,
+    pub community: Option<SensitiveString>,
 
     /// The maximum number of variable bindings to request in each GETBULK request while walking a
     /// table.
@@ -172,8 +177,9 @@ pub struct UsmConfig {
     /// The method used to extend a localized privacy key when it is shorter than the privacy
     /// protocol requires.
     ///
-    /// This only applies to `aes192` and `aes256` with an authentication protocol whose digest is
-    /// too short. Agents differ in which method they implement, so set this to match the agent.
+    /// Required for `aes192` with `md5` or `sha1`, and for `aes256` with `md5`, `sha1`, or `sha224`.
+    /// It has no effect with other protocols. Agents differ in which method they implement, so set
+    /// this to match the agent.
     pub key_extension: Option<KeyExtension>,
 }
 
@@ -307,10 +313,11 @@ pub enum Conversion {
     /// An empty octet string produces no tag. Only allowed for tags.
     Ipaddr,
 
-    /// Parses the value as a number and truncates it to an integer.
+    /// Parses text as a number and truncates it to an integer. Values that are already integers are
+    /// unchanged.
     Int,
 
-    /// Parses the value as a floating-point number.
+    /// Parses text as a floating-point number. Values that are already numbers are unchanged.
     Float,
 }
 
@@ -363,10 +370,6 @@ const fn default_retries() -> u32 {
     3
 }
 
-fn default_community() -> SensitiveString {
-    "public".to_string().into()
-}
-
 const fn default_max_repetitions() -> u32 {
     10
 }
@@ -399,7 +402,7 @@ impl Default for SnmpConfig {
             scrape_timeout: default_scrape_timeout(),
             retries: default_retries(),
             version: SnmpVersion::default(),
-            community: default_community(),
+            community: None,
             max_repetitions: default_max_repetitions(),
             usm: None,
             namespace: default_namespace(),
@@ -425,6 +428,9 @@ pub(super) enum BuildError {
     #[snafu(display("At least one field or table must be configured."))]
     NothingToCollect,
 
+    #[snafu(display("At least one endpoint must be configured."))]
+    NoEndpoints,
+
     #[snafu(display("Invalid endpoint {endpoint:?}: {reason}"))]
     InvalidEndpoint { endpoint: String, reason: String },
 
@@ -440,32 +446,28 @@ pub(super) enum BuildError {
     #[snafu(display("`usm` is only allowed when `version` is `v3`."))]
     UnexpectedUsm,
 
+    #[snafu(display("`community` is not allowed when `version` is `v3`. Set `usm` instead."))]
+    UnexpectedCommunity,
+
     #[snafu(display("Invalid `usm`: {reason}"))]
     InvalidUsm { reason: String },
 
-    #[snafu(display("`max_repetitions` must be greater than zero."))]
-    ZeroMaxRepetitions,
-
-    #[snafu(display("`scrape_interval_secs` must be greater than zero."))]
-    ZeroScrapeInterval,
+    #[snafu(display("`{option}` must be greater than zero."))]
+    Zero { option: &'static str },
 }
 
 #[async_trait::async_trait]
 #[typetag::serde(name = "snmp")]
 impl SourceConfig for SnmpConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<crate::sources::Source> {
-        let plan = self.plan()?;
-        let session = self.session_settings()?;
-        let agents = self
-            .endpoints
-            .iter()
-            .map(|endpoint| {
-                let (host, port) = parse_endpoint(endpoint)?;
-                Ok(Agent::new(endpoint.clone(), host, port, session.clone()))
-            })
-            .collect::<Result<Vec<_>, BuildError>>()?;
-
+        let (agents, plan) = self.prepare()?;
         Ok(super::run(agents, plan, self.scrape_interval, cx))
+    }
+
+    fn validate_structure(&self) -> Result<(), Vec<String>> {
+        self.prepare()
+            .map(|_| ())
+            .map_err(|error| vec![error.to_string()])
     }
 
     fn outputs(&self, _global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -478,22 +480,50 @@ impl SourceConfig for SnmpConfig {
 }
 
 impl SnmpConfig {
-    pub(super) fn session_settings(&self) -> Result<SessionSettings, BuildError> {
-        if self.scrape_interval.is_zero() {
-            return Err(BuildError::ZeroScrapeInterval);
+    /// Validates the whole configuration and turns it into the agents to poll and what to collect.
+    pub(super) fn prepare(&self) -> Result<(Vec<Agent>, PollPlan), BuildError> {
+        for (option, is_zero) in [
+            ("scrape_interval_secs", self.scrape_interval.is_zero()),
+            ("scrape_timeout_secs", self.scrape_timeout.is_zero()),
+            ("max_repetitions", self.max_repetitions == 0),
+        ] {
+            if is_zero {
+                return Err(BuildError::Zero { option });
+            }
         }
-        if self.max_repetitions == 0 {
-            return Err(BuildError::ZeroMaxRepetitions);
+        if self.endpoints.is_empty() {
+            return Err(BuildError::NoEndpoints);
         }
+
+        let plan = self.plan()?;
+        let settings = self.session_settings()?;
+        let agents = self
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                let (host, port) = parse_endpoint(endpoint)?;
+                Ok(Agent::new(endpoint.clone(), host, port, settings.clone()))
+            })
+            .collect::<Result<Vec<_>, BuildError>>()?;
+        Ok((agents, plan))
+    }
+
+    fn session_settings(&self) -> Result<SessionSettings, BuildError> {
         let security = match (self.version, &self.usm) {
+            (SnmpVersion::V3, _) if self.community.is_some() => {
+                return Err(BuildError::UnexpectedCommunity);
+            }
             (SnmpVersion::V3, None) => return Err(BuildError::MissingUsm),
-            (SnmpVersion::V1 | SnmpVersion::V2c, Some(_)) => return Err(BuildError::UnexpectedUsm),
             (SnmpVersion::V3, Some(usm)) => Some(usm.security()?),
+            (SnmpVersion::V1 | SnmpVersion::V2c, Some(_)) => return Err(BuildError::UnexpectedUsm),
             (SnmpVersion::V1 | SnmpVersion::V2c, None) => None,
         };
         Ok(SessionSettings {
             version: self.version,
-            community: self.community.inner().as_bytes().to_vec(),
+            community: self
+                .community
+                .clone()
+                .unwrap_or_else(|| DEFAULT_COMMUNITY.to_string().into()),
             security,
             timeout: self.scrape_timeout,
             retries: self.retries,
@@ -501,7 +531,7 @@ impl SnmpConfig {
         })
     }
 
-    pub(super) fn plan(&self) -> Result<PollPlan, BuildError> {
+    fn plan(&self) -> Result<PollPlan, BuildError> {
         if self.fields.is_empty() && self.tables.is_empty() {
             return Err(BuildError::NothingToCollect);
         }
@@ -583,7 +613,7 @@ fn plan_field(field: &FieldConfig, path: &str) -> Result<PlannedField, BuildErro
     if field.name.is_empty() {
         return Err(invalid("name", "must not be empty"));
     }
-    let oid = parse_oid(&field.oid).map_err(|reason| invalid("oid", &reason))?;
+    let oid = NumericOid::parse(&field.oid).map_err(|reason| invalid("oid", &reason))?;
 
     if field.is_tag {
         if field.scale.is_some() {
@@ -641,41 +671,52 @@ impl UsmConfig {
             ));
         }
 
-        let auth_password = if needs_auth {
-            self.auth_password
+        // The passwords are validated here because the crate only uses them when it connects.
+        let password = |password: &Option<SensitiveString>, reason: &str| {
+            password
                 .as_ref()
                 .map(|password| password.inner().as_bytes().to_vec())
                 .filter(|password| !password.is_empty())
-                .ok_or_else(|| invalid("`auth_password` is required for this security level"))?
+                .ok_or_else(|| invalid(reason))
+        };
+
+        let auth_password = if needs_auth {
+            password(
+                &self.auth_password,
+                "`auth_password` is required for this security level",
+            )?
         } else {
             Vec::new()
         };
-
         let mut security = snmp2::v3::Security::new(self.username.as_bytes(), &auth_password);
 
-        security = if needs_auth {
+        if needs_auth {
             let protocol = self
                 .auth_protocol
-                .ok_or_else(|| invalid("`auth_protocol` is required for this security level"))?;
-            security.with_auth_protocol(protocol.into())
-        } else {
-            security.with_auth(snmp2::v3::Auth::NoAuthNoPriv)
-        };
+                .ok_or_else(|| invalid("`auth_protocol` is required for this security level"))?
+                .into();
+            security = security.with_auth_protocol(protocol);
 
-        if needs_priv {
-            let cipher = self
-                .privacy_protocol
-                .ok_or_else(|| invalid("`privacy_protocol` is required with `auth_priv`"))?;
-            let privacy_password = self
-                .privacy_password
-                .as_ref()
-                .map(|password| password.inner().as_bytes().to_vec())
-                .filter(|password| !password.is_empty())
-                .ok_or_else(|| invalid("`privacy_password` is required with `auth_priv`"))?;
-            security = security.with_auth(snmp2::v3::Auth::AuthPriv {
-                cipher: cipher.into(),
-                privacy_password,
-            });
+            if needs_priv {
+                let cipher: snmp2::v3::Cipher = self
+                    .privacy_protocol
+                    .ok_or_else(|| invalid("`privacy_protocol` is required with `auth_priv`"))?
+                    .into();
+                if self.key_extension.is_none() && cipher.priv_key_needs_extension(&protocol) {
+                    return Err(invalid(
+                        "`key_extension` is required for this combination of `auth_protocol` and `privacy_protocol`",
+                    ));
+                }
+                security = security.with_auth(snmp2::v3::Auth::AuthPriv {
+                    cipher,
+                    privacy_password: password(
+                        &self.privacy_password,
+                        "`privacy_password` is required with `auth_priv`",
+                    )?,
+                });
+            }
+        } else {
+            security = security.with_auth(snmp2::v3::Auth::NoAuthNoPriv);
         }
 
         if let Some(context_name) = &self.context_name {
@@ -721,8 +762,6 @@ impl From<KeyExtension> for snmp2::v3::KeyExtension {
         }
     }
 }
-
-const DEFAULT_PORT: u16 = 161;
 
 /// Splits an endpoint into a host and a port.
 ///

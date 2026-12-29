@@ -4,11 +4,11 @@ components: sources: snmp: {
 	title: "SNMP"
 
 	classes: {
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "daemon"]
-		development:   "beta"
-		egress_method: "batch"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -53,13 +53,19 @@ components: sources: snmp: {
 		polling: {
 			title: "Polling"
 			body:  """
-				On every scrape interval, the source polls all endpoints concurrently.
+				The source polls every endpoint on its own timer, once per scrape interval, so a slow
+				or unreachable agent does not delay the others. If a poll takes longer than the
+				interval, the next one starts at the following multiple of the interval.
+
 				Scalar `fields` are fetched with GET requests. Each table column is walked
 				with GETBULK requests for SNMP `v2c` and `v3`, and with GETNEXT requests for `v1`.
 
-				Each request is retried up to `retries` times on a new session when it times out.
-				A table is skipped for a poll if any of its columns cannot be walked, so that rows
-				never miss their tag columns.
+				A failed request is retried up to `retries` times on a new session. If the agent does
+				not respond to the first request of a poll at all, the rest of the poll is skipped.
+
+				Metrics are not sent with incomplete tags. If a table column cannot be walked, the
+				table is skipped for that poll. If the request for a scalar tag fails, the scalar
+				metrics and the tables that inherit the tag are skipped.
 				"""
 		}
 		metric_names: {
@@ -83,7 +89,8 @@ components: sources: snmp: {
 				this.
 
 				Metric values must be numeric. Octet strings can be used as tags, or converted to
-				numbers with the `int` and `float` conversions. Printable UTF-8 octet strings are
+				numbers with the `int` and `float` conversions, which reject text such as `nan` that
+				is not a finite number. Printable UTF-8 octet strings are
 				used as is, and any other octet strings are hex-encoded, so they can be decoded in
 				a `remap` transform with `decode_base16`. Use the `hwaddr` and `ipaddr`
 				conversions to format hardware and IP addresses.

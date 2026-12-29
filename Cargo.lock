@@ -30,6 +30,17 @@ dependencies = [
 
 [[package]]
 name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+dependencies = [
+ "cfg-if",
+ "cipher 0.4.4",
+ "cpufeatures 0.2.11",
+]
+
+[[package]]
+name = "aes"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1fc76eaeac4c9164506c466d4ffdd8ec9d0c5bf57ee97177c4d8eceb3a0e138"
@@ -46,7 +57,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f60ec3717e40f849d065676ef76a0fbd76ed6c300b18cc70a9a3bde80d7c8e8"
 dependencies = [
  "aead 0.6.1",
- "aes",
+ "aes 0.9.1",
  "cipher 0.5.2",
  "cmac",
  "ctr",
@@ -6298,7 +6309,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bec07f44720541a5492bc9940cdde1584a246b836a15dd1142c815970a265224"
 dependencies = [
- "aes",
+ "aes 0.9.1",
 ]
 
 [[package]]
@@ -11590,7 +11601,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6fdb5fe8bca010de3e115b5bc079de1360bfd8257aae90c66979326eecee97a"
 dependencies = [
- "aes 0.8.3",
+ "aes 0.8.4",
  "asn1-rs",
  "cbc 0.1.2",
  "cfb-mode 0.8.2",
@@ -14155,7 +14166,7 @@ name = "vrl"
 version = "0.40.0"
 source = "git+https://github.com/vectordotdev/vrl.git?branch=main#e1d7a780df2cac3eb53a279f5586cd1f694ef972"
 dependencies = [
- "aes",
+ "aes 0.9.1",
  "aes-siv",
  "arbitrary",
  "arrayvec",
