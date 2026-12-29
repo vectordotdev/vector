@@ -133,7 +133,7 @@ releases: "0.40.0": {
 				      delimiter: "\n"
 				```
 				"""
-			breaking: true
+			breaking:     true
 			contributors: ["jorgehermo9"]
 		},
 		{

@@ -1,7 +1,7 @@
 package metadata
 
 remap: errors: "105": {
-	title:       "Undefined function"
+	title: "Undefined function"
 	description: """
 		A [function call expression](\(urls.vrl_expressions)#regular-expression) invokes an
 		unknown function.

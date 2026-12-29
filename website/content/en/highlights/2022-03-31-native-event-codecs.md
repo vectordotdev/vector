@@ -10,9 +10,54 @@ badges:
   type: "announcement"
 ---
 
+{{< info title="Vector 0.63.0 and later" >}}
+`native_json` now writes Protobuf JSON (ProtoJSON) with a top-level `event` field.
+The decoder still accepts the original format. See the
+[current examples](#native-json-protojson). For rolling upgrades, see the
+[0.63.0 release notes](/releases/0.63.0/).
+{{< /info >}}
+
 We have added new experimental `native` and `native_json` codecs that allow
 users to provide Vector with data directly in its native format. This allows
 simpler, more efficient configuration of some often-requested use cases.
+
+## Native JSON in Vector 0.63.0 and later {#native-json-protojson}
+
+Send these examples to a source configured with `decoding.codec: native_json`.
+
+This example log contains the message `hello world` as base64 in `rawBytes` and
+an RFC 3339 timestamp in a typed `timestamp` value.
+
+```json
+{
+  "event": {
+    "log": {
+      "value": {
+        "map": {
+          "fields": {
+            "message": { "rawBytes": "aGVsbG8gd29ybGQ=" },
+            "timestamp": { "timestamp": "2019-10-12T07:20:50.520Z" }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+An incremental counter uses the same envelope.
+
+```json
+{
+  "event": {
+    "metric": {
+      "name": "my_metric",
+      "kind": "Incremental",
+      "counter": { "value": 42 }
+    }
+  }
+}
+```
 
 ## Sending metrics to generic sources
 
@@ -33,7 +78,8 @@ sources:
       codec: "native_json"
 ```
 
-If `scrape.sh` contained:
+The following examples use the original JSON format. For example, `scrape.sh`
+could emit counters with random values:
 
 ```bash
 #!/usr/bin/env bash
@@ -52,8 +98,7 @@ echo $RANDOM | jq --raw-input --compact-output \
 
 Vector would read in counters with random values.
 
-Logs are just simple JSON objects, but it is typical to include a `message` and
-a `timestamp` key like:
+In the original format, a log with a `message` and `timestamp` looks like this:
 
 ```json
 {
@@ -64,15 +109,9 @@ a `timestamp` key like:
 }
 ```
 
-The specific JSON schema here is subject to change, but you can find an initial
-[CUE schema][cue schema]. The protobuf schema for the `native` codec is the
-same used in the `vector` source and sink, and the definition can be found in the
-[proto schema][proto schema].
-
-We will be providing more thorough guidance for using each as the feature
-matures. One current limitation of the JSON-based native codec is that timestamp
-fields within log messages will be converted to strings. This is partially due
-to limitations with JSON itself, but we are exploring workarounds.
+The [legacy CUE schema][cue schema] describes these examples. The original
+format stores log timestamps as plain strings. The binary `native` codec uses
+the same [Protobuf schema][proto schema] as the `vector` source and sink.
 
 ## Sending events between Vector instances
 
@@ -112,5 +151,5 @@ Note that the new `native` encoding option is not yet documented on sinks as we
 are waiting until it is fully rolled out to document and announce the feature;
 however, is available on `kafka` and some other sinks.
 
-[cue schema]: https://github.com/vectordotdev/vector/blob/master/lib/codecs/tests/data/native_encoding/schema.cue
+[cue schema]: https://github.com/vectordotdev/vector/blob/v0.22.0/lib/codecs/tests/data/native_encoding/schema.cue
 [proto schema]: https://github.com/vectordotdev/vector/blob/master/lib/vector-core/proto/event.proto

@@ -10,7 +10,7 @@ generated: components: sinks: aws_cloudwatch_metrics: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Configuration of the authentication strategy for interacting with AWS services."
@@ -115,15 +115,15 @@ generated: components: sinks: aws_cloudwatch_metrics: configuration: {
 						default: "adaptive"
 						enum: {
 							adaptive: """
-															Concurrency is managed by Vector's [Adaptive Request Concurrency][arc] feature.
+								Concurrency is managed by Vector's [Adaptive Request Concurrency][arc] feature.
 
-															[arc]: https://vector.dev/docs/architecture/arc/
-															"""
+								[arc]: https://vector.dev/docs/architecture/arc/
+								"""
 							none: """
-															A fixed concurrency of 1.
+								A fixed concurrency of 1.
 
-															Only one request can be outstanding at any given time.
-															"""
+								Only one request can be outstanding at any given time.
+								"""
 						}
 					}
 					uint: {}
@@ -172,15 +172,15 @@ generated: components: sinks: aws_cloudwatch_metrics: configuration: {
 					default: "Full"
 					enum: {
 						Full: """
-															Full jitter.
+							Full jitter.
 
-															The random delay is anywhere from 0 up to the maximum current delay calculated by the backoff
-															strategy.
+							The random delay is anywhere from 0 up to the maximum current delay calculated by the backoff
+							strategy.
 
-															Incorporating full jitter into your backoff strategy can greatly reduce the likelihood
-															of creating accidental denial of service (`DoS`) conditions against your own systems when
-															many clients are recovering from a failure state.
-															"""
+							Incorporating full jitter into your backoff strategy can greatly reduce the likelihood
+							of creating accidental denial of service (`DoS`) conditions against your own systems when
+							many clients are recovering from a failure state.
+							"""
 						None: "No jitter."
 					}
 				}

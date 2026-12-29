@@ -1,6 +1,7 @@
 use bytes::{BufMut, BytesMut};
 use syslog::{Facility, Formatter3164, LogFormat, Severity};
 use vector_lib::configurable::configurable_component;
+use vector_lib::internal_event::emit;
 use vrl::value::Kind;
 
 use crate::{
@@ -43,7 +44,7 @@ pub struct PapertrailConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
@@ -123,7 +124,7 @@ impl ValidatedSink for PapertrailConfig {
     async fn build(
         &self,
         validated: &ValidatedPapertrail,
-        _cx: SinkContext,
+        cx: SinkContext,
     ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
         let ValidatedPapertrail {
             address,
@@ -147,6 +148,7 @@ impl ValidatedSink for PapertrailConfig {
                 transformer,
                 encoder,
             },
+            cx.input_detach,
         )
     }
 }
@@ -176,7 +178,7 @@ impl tokio_util::codec::Encoder<Event> for PapertrailEncoder {
             .process
             .render_string(&event)
             .map_err(|error| {
-                emit!(TemplateRenderingError {
+                emit(TemplateRenderingError {
                     error,
                     field: Some("process"),
                     drop_event: false,

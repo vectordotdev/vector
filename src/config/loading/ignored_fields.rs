@@ -13,6 +13,7 @@ use std::{
 use jsonschema::Validator;
 use serde_json::{Map, Value};
 use vector_config::{
+    component::{SinkDescription, SourceDescription, TransformDescription},
     constants::{METADATA, SERDE_ALIASES, SERDE_VARIANT_ALIASES},
     schema::generate_root_schema,
 };
@@ -24,7 +25,7 @@ const CLOSED_OBJECT: &str = "x-vector-closed-object";
 const OPEN_OBJECT: &str = "x-vector-open-object";
 const IGNORED_FIELD: &str = "x-vector-ignored-field";
 const SERDE_IGNORED: &str = "serde::ignored";
-const SERDE_OPTIONAL_TAG: &str = "serde::optional_tag";
+pub(super) const SERDE_OPTIONAL_TAG: &str = "serde::optional_tag";
 
 static VALIDATOR: LazyLock<Option<Validator>> = LazyLock::new(|| {
     let result = generate_root_schema::<ConfigBuilder>()
@@ -44,15 +45,44 @@ static VALIDATOR: LazyLock<Option<Validator>> = LazyLock::new(|| {
 });
 
 pub(super) fn find(map: &Map<String, Value>, hint: Option<ComponentHint>) -> Vec<String> {
-    let Some(validator) = VALIDATOR.as_ref() else {
-        return Vec::new();
-    };
     let value = match hint {
         Some(ComponentHint::Test) => serde_json::json!({"tests": map.values().collect::<Vec<_>>()}),
         Some(hint) => serde_json::json!({hint.as_component_field(): map}),
         None => Value::Object(map.clone()),
     };
+    // The schema only describes component types registered with a schema, so a configuration
+    // using any other type can never match it. Checking first avoids building the validator,
+    // which is expensive.
+    if let Some(component_type) = component_type_without_schema(&value) {
+        debug!(
+            component_type,
+            "Skipped ignored-field diagnostics because the configuration uses a component type without a schema."
+        );
+        return Vec::new();
+    }
+    let Some(validator) = VALIDATOR.as_ref() else {
+        return Vec::new();
+    };
     ignored_paths(validator, &value)
+}
+
+/// Returns the first source, transform, or sink type that has no schema, either because it does not
+/// exist or because it is only registered for deserialization.
+pub(super) fn component_type_without_schema(value: &Value) -> Option<&str> {
+    type SchemaTypes = fn() -> Vec<&'static str>;
+    let kinds: [(&str, SchemaTypes); 3] = [
+        ("sources", SourceDescription::types),
+        ("transforms", TransformDescription::types),
+        ("sinks", SinkDescription::types),
+    ];
+    kinds.into_iter().find_map(|(field, types_with_schema)| {
+        let components = value.get(field)?.as_object()?;
+        let with_schema = types_with_schema();
+        components
+            .values()
+            .filter_map(|component| component.get("type")?.as_str())
+            .find(|component_type| with_schema.binary_search(component_type).is_err())
+    })
 }
 
 pub(super) fn warnings(paths: &[String]) -> Vec<String> {
@@ -210,7 +240,7 @@ fn prepare_schema(schema: &mut Value) {
     prepare_subschemas(object);
 }
 
-fn make_tag_optional(schema: &mut Map<String, Value>, tag: &str) {
+pub(super) fn make_tag_optional(schema: &mut Map<String, Value>, tag: &str) {
     if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
         required.retain(|name| name.as_str() != Some(tag));
     }

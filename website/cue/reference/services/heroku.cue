@@ -45,7 +45,7 @@ services: heroku: {
 				detour: url: urls.aws_elb_https
 			},
 			{
-				title:       "Setup a Heroku log drain"
+				title: "Setup a Heroku log drain"
 				description: """
 					Using your exposed Vector HTTP address, create a [Heroku log drain](\(urls.heroku_http_log_drain))
 					that points to your Vector instance's address:
