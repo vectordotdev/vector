@@ -226,15 +226,18 @@ impl Encoder<Event> for CsvSerializer {
         let log = event.into_log();
 
         let mut used_buffer_bytes = 0;
+
+        // writer.state is persisted across `finish`, so we start with a fresh clone.
+        let mut writer = Writer::clone(&self.writer);
+
         for (fields_written, field) in self.fields.iter().enumerate() {
             let field_value = log.get(field);
 
             // write field delimiter
             if fields_written > 0 {
                 loop {
-                    let (res, bytes_written) = self
-                        .writer
-                        .delimiter(&mut self.internal_buffer[used_buffer_bytes..]);
+                    let (res, bytes_written) =
+                        writer.delimiter(&mut self.internal_buffer[used_buffer_bytes..]);
                     used_buffer_bytes += bytes_written;
                     match res {
                         WriteResult::InputEmpty => {
@@ -266,9 +269,8 @@ impl Encoder<Event> for CsvSerializer {
             let mut field_value = field_value.as_bytes();
             // write field_value to internal buffer
             loop {
-                let (res, bytes_read, bytes_written) = self
-                    .writer
-                    .field(field_value, &mut self.internal_buffer[used_buffer_bytes..]);
+                let (res, bytes_read, bytes_written) =
+                    writer.field(field_value, &mut self.internal_buffer[used_buffer_bytes..]);
 
                 field_value = &field_value[bytes_read..];
                 used_buffer_bytes += bytes_written;
@@ -285,9 +287,8 @@ impl Encoder<Event> for CsvSerializer {
 
         // finish current event (potentially add closing quotes)
         loop {
-            let (res, bytes_written) = self
-                .writer
-                .finish(&mut self.internal_buffer[used_buffer_bytes..]);
+            let (res, bytes_written) =
+                writer.finish(&mut self.internal_buffer[used_buffer_bytes..]);
             used_buffer_bytes += bytes_written;
             match res {
                 WriteResult::InputEmpty => break,
@@ -615,5 +616,23 @@ mod tests {
         serializer.encode(event2, &mut bytes).unwrap();
 
         assert_eq!(bytes.freeze(), b"\"foo,\"\"\nbar\"".as_slice());
+    }
+
+    #[test]
+    fn quoting_is_independent_of_previous_event() {
+        let (fields, first) = make_event_with_fields(vec![("field1", "foo"), ("field2", "1")]);
+        let (_, second) = make_event_with_fields(vec![("field1", "a,\"b\"\nc"), ("field2", "2")]);
+        let config = CsvSerializerConfig::new(CsvSerializerOptions {
+            fields,
+            ..Default::default()
+        });
+        let mut serializer = config.build().unwrap();
+        let mut bytes = BytesMut::new();
+
+        serializer.encode(first, &mut bytes).unwrap();
+        bytes.extend_from_slice(b"\n");
+        serializer.encode(second, &mut bytes).unwrap();
+
+        assert_eq!(bytes.freeze(), b"foo,1\n\"a,\"\"b\"\"\nc\",2".as_slice());
     }
 }
