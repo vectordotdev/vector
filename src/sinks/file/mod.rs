@@ -162,7 +162,7 @@ impl GenerateConfig for FileSinkConfig {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         })
         .unwrap()
     }
@@ -935,7 +935,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _events) = random_lines_with_stream(100, 64, None);
@@ -965,7 +965,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _) = random_lines_with_stream(100, 64, None);
@@ -995,7 +995,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _) = random_lines_with_stream(100, 64, None);
@@ -1035,7 +1035,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (mut input, _events) = random_events_with_stream(32, 8, None);
@@ -1147,7 +1147,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (mut input, _events) = random_lines_with_stream(10, 64, None);
@@ -1190,141 +1190,48 @@ mod tests {
         sink_handle.await.unwrap();
     }
 
-    // A pending batch keeps the file open; otherwise after-close truncation
-    // erases earlier output before the batch flushes.
-    #[tokio::test]
-    async fn pending_batch_keeps_file_open() {
-        trace_init();
+    /// Sends "first", waits for it to be written, then sends "second" and stops the
+    /// sink 2.5 seconds later. A batch takes longer to flush (3 s) than
+    /// `idle_timeout_secs` (1 s), so the file must stay open for "second".
+    async fn lines_written_across_idle_timeout(truncate: FileTruncateConfig) -> Vec<String> {
+        let path = temp_file();
+        let mut config = base_config(path.to_str().unwrap());
+        config.idle_timeout = Duration::from_secs(1);
+        config.batch.timeout_secs = Some(3.0);
+        config.truncate = truncate;
+        let mut sink = FileSink::new(&config, &SinkContext::default()).unwrap();
+        let (mut tx, rx) = futures::channel::mpsc::channel(0);
+        let handle = tokio::spawn(async move { sink.run(rx.boxed()).await.unwrap() });
 
-        let template = temp_file();
-        // batch timeout (5s) exceeds idle_timeout (1s).
-        let batch = serde_json::from_value::<BatchConfig<RealtimeSizeBasedDefaultBatchSettings>>(
-            serde_json::json!({ "timeout_secs": 5.0, "max_bytes": 10_000_000 }),
-        )
-        .unwrap();
-        let config = FileSinkConfig {
-            path: template.clone().try_into().unwrap(),
-            idle_timeout: Duration::from_secs(1),
-            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
-            compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
-            internal_metrics: FileInternalMetricsConfig {
-                include_file_tag: true,
-            },
-            truncate: FileTruncateConfig {
-                after_close_time_secs: Some(NonZeroU64::new(1).unwrap()),
-                after_modified_time_secs: None,
-                after_secs: None,
-            },
-            base_dir: None,
-            confinement: ConfinementConfig::default(),
-            batch,
-        };
-
-        let (mut tx, rx) = futures::channel::mpsc::channel::<Event>(0);
-        let sink_handle = tokio::spawn(async move {
-            let sink = FileSink::new(&config, &SinkContext::default()).unwrap();
-            VectorSink::from_event_streamsink(sink)
-                .run(Box::pin(rx.map(Into::into)))
-                .await
-                .expect("Running sink failed");
-        });
-
-        tx.send(Event::Log(LogEvent::from("first"))).await.unwrap();
-        // Wait for the first batch to flush and open the file.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(contents) = tokio::fs::read_to_string(&template).await
-                    && contents.contains("first")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("first batch did not flush in time");
-
-        // Queue a second event, then let the file exceed its idle deadline.
-        // The sleep must age the mtime past the whole-second truncation check.
-        tx.send(Event::Log(LogEvent::from("second"))).await.unwrap();
+        assert_eq!(send(&mut tx, "first").await, BatchStatus::Delivered);
+        tx.send(LogEvent::from("second").into()).await.unwrap();
+        // Truncation compares whole seconds, so let more than two pass.
         tokio::time::sleep(Duration::from_millis(2500)).await;
-
         drop(tx);
-        sink_handle.await.unwrap();
+        handle.await.unwrap();
 
-        let output = lines_from_file(template);
-        assert_eq!(output, vec!["first".to_owned(), "second".to_owned()]);
+        lines_from_file(path)
     }
 
-    // Regression: keep the file's original deadline when flushing a pending
-    // batch on idle expiry so `after_modified_time_secs` truncates stale output.
     #[tokio::test]
-    async fn expired_pending_batch_truncates_stale_output() {
-        trace_init();
-
-        let template = temp_file();
-        // batch timeout (5s) > idle_timeout (2s), so "fresh" is still pending
-        // when the file's idle deadline fires.
-        let batch = serde_json::from_value::<BatchConfig<RealtimeSizeBasedDefaultBatchSettings>>(
-            serde_json::json!({ "timeout_secs": 5.0, "max_bytes": 10_000_000 }),
-        )
-        .unwrap();
-        let config = FileSinkConfig {
-            path: template.clone().try_into().unwrap(),
-            idle_timeout: Duration::from_secs(2),
-            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
-            compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
-            internal_metrics: FileInternalMetricsConfig {
-                include_file_tag: true,
-            },
-            truncate: FileTruncateConfig {
-                after_close_time_secs: None,
-                // idle_timeout (2s) > 1s, so the stale write ages past the threshold.
-                after_modified_time_secs: Some(NonZeroU64::new(1).unwrap()),
-                after_secs: None,
-            },
-            base_dir: None,
-            confinement: ConfinementConfig::default(),
-            batch,
-        };
-
-        let (mut tx, rx) = futures::channel::mpsc::channel::<Event>(0);
-        let sink_handle = tokio::spawn(async move {
-            let sink = FileSink::new(&config, &SinkContext::default()).unwrap();
-            VectorSink::from_event_streamsink(sink)
-                .run(Box::pin(rx.map(Into::into)))
-                .await
-                .expect("Running sink failed");
-        });
-
-        tx.send(Event::Log(LogEvent::from("stale"))).await.unwrap();
-        // Wait for the first batch to flush and open the file.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(contents) = tokio::fs::read_to_string(&template).await
-                    && contents.contains("stale")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+    async fn pending_batch_keeps_file_open() {
+        // A file closed while a batch is pending would be truncated on reopen.
+        let lines = lines_written_across_idle_timeout(FileTruncateConfig {
+            after_close_time_secs: NonZeroU64::new(1),
+            ..Default::default()
         })
-        .await
-        .expect("first batch did not flush in time");
+        .await;
+        assert_eq!(lines, ["first", "second"]);
+    }
 
-        // Sleep past the idle deadline so the stale write is old enough to truncate.
-        tx.send(Event::Log(LogEvent::from("fresh"))).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-
-        drop(tx);
-        sink_handle.await.unwrap();
-
-        let output = lines_from_file(template);
-        assert_eq!(output, vec!["fresh".to_owned()]);
+    #[tokio::test]
+    async fn pending_batch_truncates_stale_output() {
+        let lines = lines_written_across_idle_timeout(FileTruncateConfig {
+            after_modified_time_secs: NonZeroU64::new(1),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(lines, ["second"]);
     }
 
     #[tokio::test]
@@ -1344,7 +1251,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _events) = random_metrics_with_stream(100, None, None);
@@ -1378,7 +1285,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let metric_count = 3;
@@ -1434,7 +1341,7 @@ mod tests {
             truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _events) = random_lines_with_stream(100, 64, None);
@@ -1640,9 +1547,9 @@ mod tests {
     #[test]
     #[serial]
     fn open_time_confinement_rejection_counts_whole_batch() {
-        trace_init();
         use tempfile::tempdir;
 
+        trace_init();
         let before = discarded_intentional_count();
         // A current-thread runtime keeps counter increments in this thread's registry.
         let current_thread = tokio::runtime::Builder::new_current_thread()
@@ -1667,7 +1574,7 @@ mod tests {
                 VectorSink::from_event_streamsink(sink)
                     .run(rx)
                     .await
-                    .expect("running file sink failed")
+                    .expect("running file sink failed");
             });
 
             // Wait for the first open, which caches the canonicalized base.
@@ -1774,11 +1681,10 @@ mod tests {
                     && m.tags()
                         .is_some_and(|t| t.get("intentional") == Some("true"))
             })
-            .map(|m| match m.value() {
+            .map_or(0.0, |m| match m.value() {
                 MetricValue::Counter { value } => *value,
                 other => panic!("expected counter for discarded events, got {other:?}"),
             })
-            .unwrap_or(0.0)
     }
 
     #[cfg(unix)]
