@@ -72,6 +72,14 @@ Integration tests are not run by default when running `make test`. Instead, they
 For most development needs, use `cargo vdev integration run <test-name>`, which handles the full lifecycle (start, test, stop) automatically. You can find the list of available integration tests using `cargo vdev int show`.
 
 
+### Shared Compose files
+
+Integration and E2E Compose files can share local services with top-level `include` entries.
+vdev follows string paths and single-path objects recursively, including `project_directory`
+for bind-mount preparation. Include paths must be literal local paths: interpolation, remote
+includes, multi-file paths, and override merging are not supported. Duplicate service, volume,
+and network names are rejected. The selected Compose provider must also support `include`.
+
 ## Coverage publishing
 
 The Coverage workflow runs the workspace unit/component/CLI/API suites and all integration
