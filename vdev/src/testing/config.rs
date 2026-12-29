@@ -157,8 +157,8 @@ enum ComposeInclude {
 }
 
 impl ComposeConfig {
-    /// Load local Compose includes recursively. Only single-file paths are supported;
-    /// duplicate resource names are rejected rather than merged or overridden.
+    /// Load local Compose includes recursively. Only literal single-file paths are supported;
+    /// include-path interpolation is not supported, and duplicate resources are rejected.
     pub fn parse(path: &Path) -> Result<Self> {
         Self::parse_includes(path, None, &mut Vec::new())
     }
@@ -195,13 +195,13 @@ impl ComposeConfig {
                 ComposeInclude::Short(path) => (path, None),
                 ComposeInclude::Long {
                     path,
-                    project_directory,
+                    project_directory: directory,
                 } => (
                     path,
-                    project_directory.map(|directory| parent.join(directory)),
+                    directory.map(|directory| project_directory.join(directory)),
                 ),
             };
-            let include_path = parent.join(include_path);
+            let include_path = project_directory.join(include_path);
             Self::parse_includes(&include_path, include_project_directory.as_deref(), stack)
                 .and_then(|included| file.config.merge(included))
                 .with_context(|| {
@@ -581,6 +581,40 @@ mod tests {
             config.services["producer"].project_directory.as_deref(),
             Some(directory.path().join("fixtures").as_path())
         );
+    }
+
+    #[test]
+    fn resolves_nested_includes_against_effective_project_directory() {
+        for (include, child_directory) in [
+            ("child.yaml", "fixtures"),
+            ("{path: child.yaml}", "fixtures"),
+            (
+                "{path: child.yaml, project_directory: data}",
+                "fixtures/data",
+            ),
+        ] {
+            let directory = compose_fixture(&[
+                (
+                    "compose.yaml",
+                    "include: [{path: common/compose.yaml, project_directory: fixtures}]",
+                ),
+                (
+                    "common/compose.yaml",
+                    &format!("include: [{include}]\nservices: {{producer: {{}}}}"),
+                ),
+                ("fixtures/child.yaml", "services: {child: {}}"),
+            ]);
+            let config = ComposeConfig::parse(&directory.path().join("compose.yaml")).unwrap();
+            assert_eq!(config.services.len(), 2);
+            assert_eq!(
+                config.services["producer"].project_directory.as_deref(),
+                Some(directory.path().join("fixtures").as_path())
+            );
+            assert_eq!(
+                config.services["child"].project_directory.as_deref(),
+                Some(directory.path().join(child_directory).as_path())
+            );
+        }
     }
 
     #[test]
