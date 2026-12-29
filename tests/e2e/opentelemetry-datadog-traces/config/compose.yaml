@@ -1,0 +1,137 @@
+# Adapted from OpenTelemetry Demo 3.1.0 compose.yaml and compose.full.yaml.
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+include:
+  - ../../opentelemetry-common/demo/compose.yaml
+services:
+  load-generator:
+    image: ghcr.io/open-telemetry/demo:3.1.0-load-generator
+    depends_on:
+      flagd:
+        condition: service_started
+        required: true
+      frontend:
+        condition: service_healthy
+        required: true
+      accounting:
+        condition: service_started
+      fraud-detection:
+        condition: service_started
+    logging:
+      driver: json-file
+      options:
+        max-file: "2"
+        max-size: 5m
+    mem_limit: "1572864000"
+    environment:
+      - FLAGD_HOST=flagd
+      - FLAGD_OFREP_PORT=8016
+      - FLAGD_PORT=8013
+      - LOCUST_AUTOSTART=false
+      - LOCUST_BROWSER_TRAFFIC_ENABLED=false
+      - LOCUST_BROWSER_USER_WEIGHT=1
+      - LOCUST_HEADLESS=true
+      - LOCUST_HOST=http://frontend:8080
+      - LOCUST_HTTP_USER_WEIGHT=9
+      - LOCUST_WEB_HOST=0.0.0.0
+      - LOCUST_WEB_PORT=8089
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      - OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION=explicit_bucket_histogram
+      - OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative
+      - OTEL_RESOURCE_ATTRIBUTES=service.namespace=opentelemetry-demo,service.version=3.1.0,service.criticality=low
+      - OTEL_SERVICE_NAME=load-generator
+      - PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+      - OTEL_BSP_SCHEDULE_DELAY=1000
+      - OTEL_TRACES_SAMPLER=always_on
+    labels:
+      vector.otel-demo.producer: "true"
+    command:
+      - "-f"
+      - "/usr/src/app/scenario.py"
+      - "--headless"
+      - "--users=1"
+      - "--spawn-rate=1"
+      # Safety limit. The scenario exits after three shopping rounds.
+      - "--run-time=15m"
+      - "--stop-timeout=15"
+      - DemoUser
+    volumes:
+      - "../data/scenario.py:/usr/src/app/scenario.py:ro"
+      - opentelemetry_datadog_traces_evidence:/output/opentelemetry-datadog-traces
+  prepare-output:
+    image: alpine:3.20
+    command:
+      - sh
+      - "-c"
+      - rm -rf /output/opentelemetry-datadog-traces/* && mkdir -p /output/opentelemetry-datadog-traces
+    volumes:
+      - opentelemetry_datadog_traces_evidence:/output/opentelemetry-datadog-traces
+  fakeintake-agent:
+    image: docker.io/datadog/fakeintake@sha256:bd5f58f1fdd7b45f25fd4b8c522b6705b0f805c1d0651e43cc3bcfdb1354334c
+  fakeintake-vector:
+    image: docker.io/datadog/fakeintake@sha256:bd5f58f1fdd7b45f25fd4b8c522b6705b0f805c1d0651e43cc3bcfdb1354334c
+  datadog-agent:
+    image: docker.io/datadog/agent:${CONFIG_AGENT_VERSION}
+    environment:
+      - DD_API_KEY=DEADBEEF
+    depends_on:
+      - fakeintake-agent
+    volumes:
+      - "../data/agent.yaml:/etc/datadog-agent/datadog.yaml:ro"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8126/info"]
+      interval: 1s
+      timeout: 1s
+      retries: 120
+  vector:
+    image: "${CONFIG_VECTOR_IMAGE}"
+    command:
+      - vector
+      - "--config"
+      - "/etc/vector/vector.yaml"
+    environment:
+      - VECTOR_LOG=${VECTOR_LOG:-info}
+    depends_on:
+      prepare-output:
+        condition: service_completed_successfully
+      fakeintake-vector:
+        condition: service_started
+    volumes:
+      - "../data/vector.yaml:/etc/vector/vector.yaml:ro"
+  otel-collector:
+    build:
+      context: "../../../.."
+      dockerfile: tests/e2e/opentelemetry-common/collector.Dockerfile
+      args:
+        COLLECTOR_IMAGE: otel/opentelemetry-collector-contrib:0.159.0@sha256:1f2c54a30e713fac6b3ae77a1ec84010c2007e29ced8ec666214fc2f6739c1cc
+    command:
+      - "--config=/etc/otelcol-contrib/config.yaml"
+    depends_on:
+      prepare-output:
+        condition: service_completed_successfully
+      vector:
+        condition: service_started
+      datadog-agent:
+        condition: service_healthy
+    volumes:
+      - "../data/collector-source.yaml:/etc/otelcol-contrib/config.yaml:ro"
+      - opentelemetry_datadog_traces_evidence:/output/opentelemetry-datadog-traces
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O /dev/null http://localhost:13133/
+      interval: 1s
+      timeout: 1s
+      retries: 120
+  # Stays running after the lifecycle stops every other service, so vdev still sees the
+  # environment as up and `vdev e2e test` can be rerun against the captures.
+  demo-ready:
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+volumes:
+  opentelemetry_datadog_traces_evidence:
+    external: true
+networks:
+  default:
+    name: "${VECTOR_NETWORK}"
+    external: true

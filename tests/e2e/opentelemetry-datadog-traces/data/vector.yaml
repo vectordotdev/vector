@@ -1,0 +1,17 @@
+sources:
+  otel:
+    type: opentelemetry
+    grpc:
+      address: 0.0.0.0:4317
+    http:
+      address: 0.0.0.0:4318
+    use_otlp_decoding: true
+
+sinks:
+  fakeintake:
+    inputs: [otel.traces]
+    type: datadog_traces
+    default_api_key: unused
+    endpoint: http://fakeintake-vector:80
+    batch:
+      timeout_secs: 1

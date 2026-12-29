@@ -8,12 +8,10 @@ use std::{
     path::Path,
 };
 
-use base64::{Engine, prelude::BASE64_STANDARD};
 use datadog_proto::trace::{AgentPayload, Span, TraceChunk, TracerPayload};
 use prost::Message;
 use serde::Serialize;
 use similar_asserts::SimpleDiff;
-use vector_common::decompression::CappedDecoder;
 
 use super::*;
 
@@ -37,30 +35,6 @@ const REQUIRED_SERVICES: &[&str] = &[
     "inventory",
     "inventory-db",
 ];
-
-fn decode_payloads(response: &FakeIntakeResponseRaw) -> Result<Vec<AgentPayload>, String> {
-    response
-        .payloads
-        .iter()
-        .map(|payload| {
-            let body = BASE64_STANDARD
-                .decode(&payload.data)
-                .map_err(|error| format!("invalid base64 payload: {error}"))?;
-            let body = match payload.encoding.as_str() {
-                "" | "identity" => body,
-                "gzip" => CappedDecoder::gzip(body.as_slice())
-                    .decompress()
-                    .map_err(|error| format!("invalid gzip payload: {error}"))?,
-                "zstd" => CappedDecoder::zstd(body.as_slice())
-                    .and_then(CappedDecoder::decompress)
-                    .map_err(|error| format!("invalid zstd payload: {error}"))?,
-                encoding => return Err(format!("unsupported payload encoding: {encoding}")),
-            };
-            AgentPayload::decode(body.as_slice())
-                .map_err(|error| format!("invalid AgentPayload: {error}"))
-        })
-        .collect()
-}
 
 const TRACE_ID_HIGH_TAG: &str = "_dd.p.tid";
 
@@ -610,7 +584,7 @@ fn truncate(text: &str, max_bytes: usize) -> String {
 
 async fn captured_payloads(base: &str) -> Vec<AgentPayload> {
     let response = get_fakeintake_payloads::<FakeIntakeResponseRaw>(base, TRACES_ENDPOINT).await;
-    decode_payloads(&response).unwrap_or_else(|error| panic!("{base}: {error}"))
+    decode_agent_payloads(&response).unwrap_or_else(|error| panic!("{base}: {error}"))
 }
 
 #[tokio::test]

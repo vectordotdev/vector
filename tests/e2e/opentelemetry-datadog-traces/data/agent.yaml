@@ -1,0 +1,46 @@
+api_key: DEADBEEF
+hostname: datadog-agent
+log_level: warn
+
+# Disable everything except APM and OTLP trace ingest.
+inventories_configuration_enabled: false
+enable_metadata_collection: false
+enable_gohai: false
+cloud_provider_metadata: []
+logs_enabled: false
+use_dogstatsd: false
+process_config:
+  container_collection:
+    enabled: false
+  process_discovery:
+    enabled: false
+
+# Required per https://github.com/DataDog/datadog-agent/tree/main/test/fakeintake#docker
+dd_url: http://fakeintake-agent:80
+
+otlp_config:
+  receiver:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+  traces:
+    enabled: true
+  metrics:
+    enabled: false
+  logs:
+    enabled: false
+
+apm_config:
+  enabled: true
+  apm_non_local_traffic: true
+  apm_dd_url: http://fakeintake-agent:80
+  # Agent 7.84+ converts traces to indexed payloads (`idxTracerPayloads`) by default.
+  # Disable conversion so fakeintake-agent receives standard `tracerPayloads` matching
+  # Vector's `datadog_traces` sink output.
+  features:
+    - disable-convert-traces
+  # Keep every workload trace; the scenario is far below these limits anyway.
+  max_traces_per_second: 100000
+  errors_per_second: 100000
+  trace_writer:
+    flush_period_seconds: 1
