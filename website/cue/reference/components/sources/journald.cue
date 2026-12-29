@@ -4,11 +4,11 @@ components: sources: journald: {
 	title: "Journald"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -83,7 +83,7 @@ components: sources: journald: {
 					description: "Any Journald field"
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["/usr/sbin/ntpd", "c36e9ea52800a19d214cb71b53263a28"]
 					}
 				}
@@ -133,7 +133,7 @@ components: sources: journald: {
 	how_it_works: {
 		communication_strategy: {
 			title: "Communication Strategy"
-			body:  """
+			body: """
 				To ensure the `journald` source works across all platforms, Vector interacts
 				with the systemd journal via the `journalctl` command. This is accomplished by
 				spawning a [subprocess](\(urls.rust_subprocess)) that Vector interacts

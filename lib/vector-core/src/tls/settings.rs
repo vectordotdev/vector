@@ -914,7 +914,7 @@ mod test {
         let mut listener = server.bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        for trust_private_ca in [false, true] {
+        for trust_private_ca in [true, false] {
             let options = TlsConfig {
                 ca_file: trust_private_ca.then(|| TEST_PEM_CA_PATH.into()),
                 ..Default::default()

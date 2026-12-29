@@ -12,7 +12,7 @@ releases: "0.29.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["transforms"]
 			description: """
 				Certain configurations containing a chain of at least two `remap` transforms no

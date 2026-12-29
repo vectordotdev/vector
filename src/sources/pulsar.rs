@@ -19,7 +19,7 @@ use vector_lib::{
         Decoder, DecoderFramedRead, DecodingConfig, StreamDecodingError,
         decoding::{DeserializerConfig, FramingConfig},
     },
-    config::{LegacyKey, LogNamespace, SourceAcknowledgementsConfig, SourceOutput},
+    config::{LegacyKey, LogNamespace, SourceOutput},
     configurable::configurable_component,
     event::Event,
     finalization::BatchStatus,
@@ -91,9 +91,6 @@ pub struct PulsarSourceConfig {
     #[serde(default = "default_decoding")]
     #[derivative(Default(value = "default_decoding()"))]
     decoding: DeserializerConfig,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -208,7 +205,7 @@ impl SourceConfig for PulsarSourceConfig {
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         Ok(crate::sources::opaque_source(pulsar_source(
             consumer,
@@ -653,7 +650,6 @@ mod integration_tests {
             dead_letter_queue_policy: None,
             framing: FramingConfig::Bytes,
             decoding: DeserializerConfig::Bytes,
-            acknowledgements: acknowledgements.into(),
             log_namespace: None,
             tls: tls.clone(),
         };

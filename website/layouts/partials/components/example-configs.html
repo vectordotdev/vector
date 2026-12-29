@@ -26,9 +26,9 @@
 
   {{ range $levels }}
   {{ $example := index $examples . }}
-  <div x-show="level === '{{ . }}'" class="mt-1.5">
+  <div{{ if ne . "minimal" }} x-cloak{{ end }} x-show="level === '{{ . }}'" class="mt-1.5">
     {{ range $format, $v := $example }}
-    <div x-show="$store.global.format === '{{ $format }}'">
+    <div{{ if ne $format "yaml" }} x-cloak{{ end }} x-show="$store.global.format === '{{ $format }}'">
       {{ highlight $v $format "" }}
     </div>
     {{ end }}

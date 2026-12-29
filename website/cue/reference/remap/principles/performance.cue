@@ -1,5 +1,5 @@
 remap: principles: performance: {
-	title:       "Performance"
+	title: "Performance"
 	description: """
 		VRL is implemented in [Rust](\(urls.rust)). Programs are compiled to an internal representation when
 		Vector loads its configuration and executed by the VRL runtime for each event. Compile-time correctness

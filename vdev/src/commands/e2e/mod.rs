@@ -1,4 +1,5 @@
 mod ci_paths;
+mod kubernetes;
 mod run;
 mod show;
 mod start;
@@ -18,4 +19,5 @@ These test setups are organized into a set of integrations, located in subdirect
     test,
     run,
     ci_paths,
+    kubernetes,
 }

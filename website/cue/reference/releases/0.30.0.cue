@@ -18,7 +18,7 @@ releases: "0.30.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["disk buffers"]
 			description: """
 				Disk buffers now recover from partial writes that can occur during unclean shutdowns.
@@ -26,7 +26,7 @@ releases: "0.30.0": {
 			pr_numbers: [17099]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["pulsar sink"]
 			description: """
 				The `pulsar` sink supports a few new features:
@@ -38,10 +38,10 @@ releases: "0.30.0": {
 				This brings functionality in-line with that which is supported by the `kafka` sink.
 				"""
 			contributors: ["addisonj"]
-			pr_numbers: [14345]
+			pr_numbers:   [14345]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source supports a new `use_apiserver_cache` option to have
@@ -50,39 +50,39 @@ releases: "0.30.0": {
 				exchange for a chance of receiving stale data.
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [17095]
+			pr_numbers:   [17095]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["appsignal sink"]
 			description: """
 				The `appsignal` sink now allows configuration of TLS options via the `tls` config
 				field. This brings it in-line with other sinks that support TLS.
 				"""
 			contributors: ["tombruijn"]
-			pr_numbers: [17122]
+			pr_numbers:   [17122]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["influxdb_logs sink"]
 			description: """
 				The `influxdb_logs` sink now correctly encodes logs when `tags` are present.
 				"""
 			contributors: ["juvenn"]
-			pr_numbers: [17029]
+			pr_numbers:   [17029]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["loki sink"]
 			description: """
 				The `loki` sink now warns when added `labels` collide via wildcard
 				expansion.
 				"""
 			contributors: ["hargut"]
-			pr_numbers: [17052]
+			pr_numbers:   [17052]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["socket source"]
 			description: """
 				The deprecated `max_length` option of the `socket` source was removed. Please see
@@ -90,31 +90,31 @@ releases: "0.30.0": {
 				guide](/highlights/2023-05-22-0-30-0-upgrade-guide#socket-source-max-length) for
 				more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [17162]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["amqp sink"]
 			description: """
 				The `amqp` sink now allows configuration of the `content_encoding` and
 				`content_type` message properties via the new `properties` configuration option.
 				"""
 			contributors: ["arouene"]
-			pr_numbers: [17174]
+			pr_numbers:   [17174]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["docker_logs source"]
 			description: """
 				The `docker_logs` source now supports usage of the `tcp://` scheme for the `host`
 				option. The connection is the same as-if the `http://` scheme was used.
 				"""
 			contributors: ["OrangeFlag"]
-			pr_numbers: [17124]
+			pr_numbers:   [17124]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["releasing"]
 			description: """
 				Vector's distroless libc docker images (tags ending in `-distroless-libc`) are now
@@ -122,10 +122,10 @@ releases: "0.30.0": {
 				images (tags ending in `-debian`).
 				"""
 			contributors: ["SIPR-octo"]
-			pr_numbers: [17160]
+			pr_numbers:   [17160]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_s3 source", "aws_s3 sink"]
 			description: """
 				The `aws_s3` source and `aws_s3` sink now have full support for codecs and can
@@ -135,17 +135,17 @@ releases: "0.30.0": {
 			pr_numbers: [17098]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["elasticsearch sink"]
 			description: """
 				The `elasticsearch` sink now uses the correct API to automatically determine the
 				version of the downstream Elasticsearch instance (when `api_version = "auto"`).
 				"""
 			contributors: ["syedriko"]
-			pr_numbers: [17227]
+			pr_numbers:   [17227]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["tag_cardinality_limit transform", "observability"]
 			description: """
 				The `tag_cardinality_limit` now includes the `metric_name` field on logs it produces
@@ -154,7 +154,7 @@ releases: "0.30.0": {
 			pr_numbers: [17295]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp_stackdriver_metrics sink"]
 			description: """
 				The `gcp_stackdriver_metrics` sink now correctly refreshes the authentication token before it expires.
@@ -162,7 +162,7 @@ releases: "0.30.0": {
 			pr_numbers: [17297]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http sink"]
 			description: """
 				HTTP-based sinks now log the underlying error if an unexpected error condition is
@@ -171,7 +171,7 @@ releases: "0.30.0": {
 			pr_numbers: [17327]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Vector's internal logs were updated to use "suppress" rather than "rate-limit" in
@@ -181,7 +181,7 @@ releases: "0.30.0": {
 			pr_numbers: [17394]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kafka source"]
 			description: """
 				The `kafka` source now attempts to send any pending acknowledgements to the Kafka
@@ -190,7 +190,7 @@ releases: "0.30.0": {
 			pr_numbers: [17380]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now allow configuring `auth.region` without any of the other

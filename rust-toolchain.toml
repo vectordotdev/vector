@@ -1,3 +1,4 @@
 [toolchain]
+# Update the Rust base image tag and index digest in tests/e2e/Dockerfile too.
 channel = "1.100.0"
 profile = "default"

@@ -37,7 +37,7 @@ fn generate_sink_config(url: &str, subject: &str) -> NatsSinkConfig {
         tls: None,
         auth: None,
         request: TowerRequestConfig::default(),
-        jetstream: false.into(),
+        jetstream: JetStreamConfig::default(),
         confinement: crate::template::ConfinementConfig::default(),
     }
 }

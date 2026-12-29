@@ -17,7 +17,14 @@ generated: components: sources: docker_logs: configuration: {
 			`//./pipe/docker_engine` on Windows) is used.
 			"""
 		required: false
-		type: string: examples: ["http://localhost:2375", "https://localhost:2376", "unix:///var/run/docker.sock", "npipe:////./pipe/docker_engine", "/var/run/docker.sock", "//./pipe/docker_engine"]
+		type: string: examples: [
+			"http://localhost:2375",
+			"https://localhost:2376",
+			"unix:///var/run/docker.sock",
+			"npipe:////./pipe/docker_engine",
+			"/var/run/docker.sock",
+			"//./pipe/docker_engine",
+		]
 	}
 	exclude_containers: {
 		description: """
@@ -78,7 +85,10 @@ generated: components: sources: docker_logs: configuration: {
 			Labels should follow the syntax described in the [Docker object labels](https://docs.docker.com/config/labels-custom-metadata/) documentation.
 			"""
 		required: false
-		type: array: items: type: string: examples: ["org.opencontainers.image.vendor=Vector", "com.mycorp.internal.animal=fish"]
+		type: array: items: type: string: examples: [
+			"org.opencontainers.image.vendor=Vector",
+			"com.mycorp.internal.animal=fish",
+		]
 	}
 	multiline: {
 		description: """

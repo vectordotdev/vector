@@ -14,10 +14,7 @@ use vrl::value::{Kind, kind::Collection};
 
 use crate::{
     codecs::DecodingConfig,
-    config::{
-        GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext,
-        SourceOutput,
-    },
+    config::{GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
     http::{KeepaliveConfig, MaxConnectionAgeLayer, build_http_trace_layer, serve},
     serde::{default_decoding, default_framing_message_based},
     sources::http_server::{build_param_matcher, remove_duplicates},
@@ -83,9 +80,6 @@ pub struct AwsKinesisFirehoseConfig {
 
     #[serde(default = "default_decoding")]
     decoding: DeserializerConfig,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -159,7 +153,7 @@ impl SourceConfig for AwsKinesisFirehoseConfig {
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
 
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         if self.access_key.is_some() {
             warn!("DEPRECATION `access_key`, use `access_keys` instead.");
@@ -281,7 +275,6 @@ impl GenerateConfig for AwsKinesisFirehoseConfig {
             record_compression: Compression::default(),
             framing: default_framing_message_based(),
             decoding: default_decoding(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             keepalive: KeepaliveConfig::default(),
             common_attributes: vec![],
@@ -380,7 +373,8 @@ mod tests {
         let status = if delivered { Delivered } else { Rejected };
         let (sender, recv) = SourceSender::new_test_finalize(status);
         let (port_guard, address) = next_addr();
-        let cx = SourceContext::new_test(sender, None);
+        let mut cx = SourceContext::new_test(sender, None);
+        cx.acknowledgements = true;
         tokio::spawn(async move {
             AwsKinesisFirehoseConfig {
                 address,
@@ -391,7 +385,6 @@ mod tests {
                 record_compression,
                 framing: default_framing_message_based(),
                 decoding: default_decoding(),
-                acknowledgements: true.into(),
                 log_namespace: Some(log_namespace),
                 keepalive: KeepaliveConfig::default(),
                 common_attributes,
