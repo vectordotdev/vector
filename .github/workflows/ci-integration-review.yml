@@ -316,6 +316,7 @@ jobs:
           mkdir -p target/otel-traces-multiservice-evidence
           git rev-parse HEAD > target/otel-traces-multiservice-evidence/revision.txt
           cp -R tests/e2e/opentelemetry-traces-multiservice/config tests/e2e/opentelemetry-traces-multiservice/data target/otel-traces-multiservice-evidence/
+          cp -R tests/e2e/opentelemetry-common/demo target/otel-traces-multiservice-evidence/
           if docker volume inspect opentelemetry_traces_multiservice_evidence >/dev/null 2>&1; then
             docker run --rm \
               -v opentelemetry_traces_multiservice_evidence:/output/opentelemetry-traces-multiservice:ro \
@@ -380,6 +381,7 @@ jobs:
           mkdir -p target/otel-datadog-traces-evidence
           git rev-parse HEAD > target/otel-datadog-traces-evidence/revision.txt
           cp -R tests/e2e/opentelemetry-datadog-traces/config tests/e2e/opentelemetry-datadog-traces/data target/otel-datadog-traces-evidence/
+          cp -R tests/e2e/opentelemetry-common/demo target/otel-datadog-traces-evidence/
           if docker volume inspect opentelemetry_datadog_traces_evidence >/dev/null 2>&1; then
             docker run --rm \
               -v opentelemetry_datadog_traces_evidence:/output/opentelemetry-datadog-traces:ro \

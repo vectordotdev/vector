@@ -26,7 +26,7 @@ lifecycle:
     # Allow asynchronous Kafka consumers to process the final checkout.
     - sleep_secs: 5
     - stop:
-        labels: [vector.otel-datadog-traces.producer=true]
+        labels: [vector.otel-demo.producer=true]
         timeout_secs: 30
         # Demo services do not all exit 0 on SIGTERM.
         require_success: false

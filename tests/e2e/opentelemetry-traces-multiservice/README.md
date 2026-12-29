@@ -54,16 +54,23 @@ span count before the output Collector stops. An unclean Vector exit fails the r
 Rust reads the finalized files, so retries do not need a fresh environment.
 The idle `demo-ready` container keeps the environment active until harness cleanup.
 
+The [suite Compose file](config/compose.yaml) includes the
+[shared Demo services](../opentelemetry-common/demo/compose.yaml). Their
+[database initialization](../opentelemetry-common/demo/init.sql) and
+[product-catalog OTel configuration](../opentelemetry-common/demo/otel-config.yml)
+live alongside that definition; the load generator and pipeline remain suite-specific.
+
 [scenario.py](data/scenario.py) runs one simulated shopper through three rounds of ad,
 recommendation, cart, and multi-item checkout requests. Checkout also exercises
 the Kafka accounting and fraud-detection consumers.
 
-[demo.flagd.json](data/demo.flagd.json) uses the Demo's default flags except
+[demo.flagd.json](../opentelemetry-common/demo/demo.flagd.json)
+uses the Demo's default flags except
 `cartFailure: 100%`. This generates cart-emptying error spans while checkout
 continues to email and Kafka. The flag sends the cart service to `badhost:1234`,
-which [compose.yaml](config/compose.yaml) resolves to loopback so the cart
-client's 30 connect retries are refused immediately instead of stalling each
-checkout for one to two minutes.
+which the [shared Compose file](../opentelemetry-common/demo/compose.yaml)
+resolves to loopback so the cart client's 30 connect retries are refused immediately
+instead of stalling each checkout for one to two minutes.
 
 The [ingress Collector](data/collector-source.yaml) writes `input.jsonl` and
 forwards traces to Vector. The [matrix](config/test.yaml) runs each transport

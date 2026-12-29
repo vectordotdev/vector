@@ -5,6 +5,13 @@ This manual E2E test validates RFC 25329 cross-format trace routing from the
 using the 14-service [OpenTelemetry Demo 3.1.0](https://github.com/open-telemetry/opentelemetry-demo/tree/3.1.0)
 workload and a live Datadog Agent (`7.84.6`) OTLP ingest side-by-side.
 
+The [suite Compose file](config/compose.yaml) includes the
+[shared Demo services](../opentelemetry-common/demo/compose.yaml), which use the shared
+[feature flags](../opentelemetry-common/demo/demo.flagd.json),
+[database initialization](../opentelemetry-common/demo/init.sql), and
+[product-catalog OTel configuration](../opentelemetry-common/demo/otel-config.yml).
+The load generator's [scenario](data/scenario.py) and the pipeline remain suite-specific.
+
 ## Pipeline
 
 ```mermaid
