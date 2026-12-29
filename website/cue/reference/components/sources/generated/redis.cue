@@ -61,7 +61,7 @@ generated: components: sources: redis: configuration: {
 					"""
 				required: false
 				type: uint: {
-					default: 1
+					default:  1
 					examples: [100]
 				}
 			}
