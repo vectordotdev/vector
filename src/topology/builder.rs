@@ -1301,7 +1301,8 @@ fn utilization_resend_interval() -> Interval {
     interval
 }
 
-/// Awaits `future`, recording the time it spends pending as wait time if `idle`.
+/// Awaits `future`, recording the time it spends pending as wait time if `idle`, as busy time
+/// otherwise.
 async fn wait_on_if<F: Future>(
     timer_tx: &UtilizationComponentSender,
     idle: bool,
@@ -1310,6 +1311,8 @@ async fn wait_on_if<F: Future>(
     if idle {
         timer_tx.wait_on(future).await
     } else {
+        // Retries a `StopWait` dropped when the work in flight started.
+        timer_tx.stop_wait();
         future.await
     }
 }
