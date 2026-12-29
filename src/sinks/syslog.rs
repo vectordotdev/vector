@@ -1,11 +1,17 @@
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use bytes::BytesMut;
 use vector_lib::{
     codecs::{
-        NewlineDelimitedEncoder, SyslogSerializerConfig, SyslogSerializerOptions, encoding::Framer,
+        NewlineDelimitedEncoder, SyslogSerializer,
+        encoding::{
+            Framer,
+            format::{SyslogHeader, SyslogHeaderRenderer, SyslogRFC},
+        },
     },
     configurable::configurable_component,
+    event::LogEvent,
+    internal_event::emit,
 };
 use vrl::value::Kind;
 
@@ -17,8 +23,10 @@ use crate::{
         AcknowledgementsConfig, DataType, GenerateConfig, Input, SinkConfig, SinkContext,
         ValidatedSink,
     },
+    internal_events::TemplateRenderingError,
     schema,
     sinks::util::{tcp::TcpSinkConfig, udp::UdpSinkConfig},
+    template::UnconfinedTemplate,
 };
 
 /// Configuration for the `syslog` sink.
@@ -33,14 +41,10 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct SyslogSinkConfig {
     #[serde(flatten)]
-    pub mode: Mode,
+    pub headers: SyslogHeaderConfig,
 
-    /// Syslog encoding options.
-    ///
-    /// Controls the RFC format, facility, severity, and field mappings for the syslog output.
-    #[serde(default)]
-    #[configurable(metadata(docs::examples = "syslog_options_example()"))]
-    pub syslog: SyslogSerializerOptions,
+    #[serde(flatten)]
+    pub mode: Mode,
 
     #[serde(
         default,
@@ -48,6 +52,71 @@ pub struct SyslogSinkConfig {
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
+}
+
+/// Header fields for the syslog sink.
+#[configurable_component]
+#[derive(Clone, Debug, Default)]
+#[serde(default)]
+pub struct SyslogHeaderConfig {
+    /// RFC to use for formatting.
+    #[configurable(metadata(docs::examples = "rfc5424"))]
+    pub rfc: SyslogRFC,
+
+    /// Facility name or code (0–23). Defaults to `user` for missing or invalid values.
+    #[configurable(metadata(docs::templateable))]
+    #[configurable(metadata(docs::examples = "{{ .facility }}"))]
+    pub facility: Option<UnconfinedTemplate>,
+
+    /// Severity name or code (0–7). Defaults to `informational` for missing or invalid values.
+    #[configurable(metadata(docs::templateable))]
+    #[configurable(metadata(docs::examples = "{{ .severity }}"))]
+    pub severity: Option<UnconfinedTemplate>,
+
+    /// Application name. Falls back to the event's semantic `service` field, then to `vector`.
+    #[configurable(metadata(docs::templateable))]
+    #[configurable(metadata(docs::examples = "vector"))]
+    pub app_name: Option<UnconfinedTemplate>,
+
+    /// Process identifier. Omitted when unavailable.
+    #[configurable(metadata(docs::templateable))]
+    #[configurable(metadata(docs::examples = "{{ .proc_id }}"))]
+    pub proc_id: Option<UnconfinedTemplate>,
+
+    /// Message identifier for RFC 5424. Ignored for RFC 3164.
+    #[configurable(metadata(docs::templateable))]
+    #[configurable(metadata(docs::examples = "{{ .msg_id }}"))]
+    pub msg_id: Option<UnconfinedTemplate>,
+}
+
+impl SyslogHeaderRenderer for SyslogHeaderConfig {
+    fn render<'a>(&self, log: &'a LogEvent) -> SyslogHeader<'a> {
+        let render = |field, template: &Option<UnconfinedTemplate>| {
+            template
+                .as_ref()?
+                .render_string(log)
+                .map_err(|error| {
+                    emit(TemplateRenderingError {
+                        error,
+                        field: Some(field),
+                        drop_event: false,
+                    });
+                })
+                .ok()
+        };
+
+        SyslogHeader {
+            rfc: self.rfc,
+            facility: render("facility", &self.facility).map(|s| Cow::Owned(s.into())),
+            severity: render("severity", &self.severity).map(|s| Cow::Owned(s.into())),
+            app_name: render("app_name", &self.app_name),
+            proc_id: render("proc_id", &self.proc_id),
+            msg_id: match self.rfc {
+                SyslogRFC::Rfc5424 => render("msg_id", &self.msg_id),
+                SyslogRFC::Rfc3164 => None,
+            },
+        }
+    }
 }
 
 /// Syslog sink mode.
@@ -70,6 +139,7 @@ pub enum Mode {
 /// TCP configuration.
 #[configurable_component]
 #[derive(Clone, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct TcpMode {
     #[serde(flatten)]
     pub config: TcpSinkConfig,
@@ -99,18 +169,6 @@ pub struct UnixMode {
     #[serde(default)]
     #[configurable(metadata(docs::examples = "framing_example()"))]
     pub framing: SyslogFramingConfig,
-}
-
-fn syslog_options_example() -> SyslogSerializerOptions {
-    serde_json::from_value(serde_json::json!({
-        "rfc": "rfc5424",
-        "facility": ".facility",
-        "severity": ".severity",
-        "app_name": ".app_name",
-        "proc_id": ".proc_id",
-        "msg_id": ".msg_id",
-    }))
-    .expect("syslog options example should deserialize")
 }
 
 const fn framing_example() -> SyslogFramingConfig {
@@ -200,20 +258,15 @@ impl GenerateConfig for SyslogSinkConfig {
         serde_yaml::from_str(indoc::indoc! {
             r#"address: "127.0.0.1:514"
             mode: tcp
-            syslog:
-              rfc: rfc5424"#,
+            rfc: rfc5424"#,
         })
         .unwrap()
     }
 }
 
 impl SyslogSinkConfig {
-    fn build_serializer(&self) -> vector_lib::codecs::SyslogSerializer {
-        SyslogSerializerConfig {
-            syslog: self.syslog.clone(),
-        }
-        .build()
-        .with_source_structured_data()
+    fn build_serializer(&self) -> SyslogSerializer {
+        SyslogSerializer::with_headers(self.headers.clone()).with_source_structured_data()
     }
 }
 
@@ -324,7 +377,7 @@ mod tests {
         time::{sleep, timeout},
     };
     use tokio_stream::wrappers::TcpListenerStream;
-    use tokio_util::codec::{FramedRead, LinesCodec};
+    use tokio_util::codec::{Encoder as _, FramedRead, LinesCodec};
     use vector_lib::{
         config::LogNamespace,
         event::{BatchNotifier, BatchStatus, Event, LogEvent},
@@ -347,6 +400,54 @@ mod tests {
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<SyslogSinkConfig>();
+    }
+
+    #[test]
+    fn flat_headers_render_per_event_and_fall_back_when_missing() {
+        let config: SyslogSinkConfig = serde_yaml::from_str(
+            r#"
+            mode: udp
+            address: 127.0.0.1:514
+            facility: local0
+            severity: "{{ .level }}"
+            app_name: "{{ .app }}"
+            proc_id: "{{ .pid }}"
+            msg_id: "id-{{ .id }}"
+            "#,
+        )
+        .unwrap();
+        let mut serializer = config.build_serializer();
+        let mut output = BytesMut::new();
+        let mut log = LogEvent::from("first");
+        log.insert(event_path!("level"), 3);
+        log.insert(event_path!("app"), "my app");
+        log.insert(event_path!("pid"), 123);
+        log.insert(event_path!("id"), "abc");
+        serializer.encode(Event::Log(log), &mut output).unwrap();
+        let line = std::str::from_utf8(&output).unwrap();
+        assert!(line.starts_with("<131>1 "), "{line}");
+        assert!(line.ends_with(" my_app 123 id-abc - first"), "{line}");
+
+        output.clear();
+        serializer
+            .encode(Event::Log(LogEvent::from("second")), &mut output)
+            .unwrap();
+        let line = std::str::from_utf8(&output).unwrap();
+        assert!(line.starts_with("<134>1 "), "{line}");
+        assert!(line.ends_with(" vector - - - second"), "{line}");
+    }
+
+    #[test]
+    fn rejects_nested_syslog_options() {
+        for mode in ["tcp", "udp"] {
+            let config = serde_json::json!({
+                "mode": mode,
+                "address": "127.0.0.1:514",
+                "syslog": {"rfc": "rfc3164"}
+            });
+            let error = serde_json::from_value::<SyslogSinkConfig>(config).unwrap_err();
+            assert!(error.to_string().contains("syslog"), "{error}");
+        }
     }
 
     #[test]
@@ -457,7 +558,7 @@ mod tests {
                 config: TcpSinkConfig::from_address(addr.to_string()),
                 framing: SyslogFramingConfig::default(),
             }),
-            syslog: SyslogSerializerOptions::default(),
+            headers: SyslogHeaderConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
         };
 
@@ -504,7 +605,7 @@ mod tests {
             r#"
             mode = "tcp"
             address = "{addr}"
-            syslog.rfc = "rfc3164"
+            rfc = "rfc3164"
             "#,
         ))
         .expect("config should parse");
@@ -538,8 +639,7 @@ mod tests {
         );
     }
 
-    /// Verifies that custom syslog field paths (`app_name`, `facility`) are
-    /// correctly wired through to the serializer output.
+    /// Verifies that literal values and templates reach the TCP receiver.
     #[tokio::test]
     async fn tcp_syslog_custom_fields() {
         trace_init();
@@ -551,18 +651,18 @@ mod tests {
             r#"
             mode = "tcp"
             address = "{addr}"
-            syslog.rfc = "rfc5424"
-            syslog.app_name = ".my_app"
-            syslog.facility = ".syslog_facility"
-            syslog.severity = ".syslog_severity"
+            rfc = "rfc5424"
+            app_name = "myservice"
+            proc_id = "worker-{{{{ .pid }}}}"
+            msg_id = "audit"
+            facility = "{{{{ .syslog_facility }}}}"
+            severity = "{{{{ .syslog_severity }}}}"
             "#,
         ))
         .expect("config should parse");
 
         let mut event = Event::Log(LogEvent::from("custom fields test"));
-        event
-            .as_mut_log()
-            .insert(event_path!("my_app"), "myservice");
+        event.as_mut_log().insert(event_path!("pid"), 42);
         event
             .as_mut_log()
             .insert(event_path!("syslog_facility"), "local0");
@@ -587,8 +687,8 @@ mod tests {
             "Custom facility and severity did not produce expected PRI: {line}"
         );
         assert!(
-            line.contains("myservice"),
-            "Custom app_name not found in output: {line}"
+            line.contains(" myservice worker-42 audit - "),
+            "Custom headers not found in output: {line}"
         );
         assert!(
             line.contains("custom fields test"),
@@ -610,7 +710,7 @@ mod tests {
                 config: TcpSinkConfig::from_address(addr.to_string()),
                 framing: SyslogFramingConfig::default(),
             }),
-            syslog: SyslogSerializerOptions::default(),
+            headers: SyslogHeaderConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
         };
 
@@ -650,7 +750,7 @@ mod tests {
         let framing = SyslogFramingConfig {
             method: SyslogFramingMethod::OctetCounting,
         };
-        let serializer = SyslogSerializerConfig::default().build();
+        let serializer = vector_lib::codecs::SyslogSerializerConfig::default().build();
         let mut encoder = Encoder::<Framer>::new(framing.build(), serializer.into());
         let mut output = BytesMut::new();
         let messages = ["first", "line one\n第二行", "last"];
@@ -680,7 +780,7 @@ mod tests {
             mode = "tcp"
             address = "{addr}"
             framing.method = "octet_counting"
-            syslog.rfc = "rfc5424"
+            rfc = "rfc5424"
             "#,
         ))
         .expect("config should parse");
@@ -820,7 +920,7 @@ mod tests {
             mode: Mode::Udp(UdpMode {
                 config: UdpSinkConfig::from_address(addr.to_string()),
             }),
-            syslog: SyslogSerializerOptions::default(),
+            headers: SyslogHeaderConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
         };
 
@@ -872,7 +972,7 @@ mod tests {
                 config: UnixSinkConfig::new(out_path),
                 framing: SyslogFramingConfig::default(),
             }),
-            syslog: SyslogSerializerOptions::default(),
+            headers: SyslogHeaderConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
         };
 
@@ -915,7 +1015,7 @@ mod tests {
                 config: TcpSinkConfig::from_address(addr.to_string()),
                 framing: SyslogFramingConfig::default(),
             }),
-            syslog: SyslogSerializerOptions::default(),
+            headers: SyslogHeaderConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
         };
 
@@ -956,7 +1056,7 @@ mod tests {
             mode: Mode::Udp(UdpMode {
                 config: UdpSinkConfig::from_address(addr.to_string()),
             }),
-            syslog: SyslogSerializerOptions::default(),
+            headers: SyslogHeaderConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
         };
 
@@ -999,7 +1099,7 @@ mod tests {
                 config: TcpSinkConfig::new(addr.to_string(), None, None, Some(16 * 1024)),
                 framing: SyslogFramingConfig::default(),
             }),
-            syslog: SyslogSerializerOptions::default(),
+            headers: SyslogHeaderConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
         };
 

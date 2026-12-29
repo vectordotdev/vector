@@ -1,4 +1,9 @@
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt::{Debug, Write as _},
+    sync::Arc,
+};
 
 use bytes::{BufMut as _, BytesMut};
 use chrono::{DateTime, SecondsFormat, SubsecRound as _, Utc};
@@ -66,10 +71,47 @@ pub struct SyslogSerializerOptions {
     msg_id: Option<ConfigTargetPath>,
 }
 
+/// Header values before RFC-specific sanitization and defaulting.
+pub struct SyslogHeader<'a> {
+    /// Wire format for this message.
+    pub rfc: SyslogRFC,
+    /// Facility name or code.
+    pub facility: Option<Cow<'a, Value>>,
+    /// Severity name or code.
+    pub severity: Option<Cow<'a, Value>>,
+    /// Application name.
+    pub app_name: Option<String>,
+    /// Process identifier.
+    pub proc_id: Option<String>,
+    /// Message identifier.
+    pub msg_id: Option<String>,
+}
+
+/// Resolves header fields from codec paths or sink-specific templates.
+pub trait SyslogHeaderRenderer: Debug + Send + Sync {
+    /// Resolve the configured values for one log event.
+    fn render<'a>(&self, log: &'a LogEvent) -> SyslogHeader<'a>;
+}
+
+impl SyslogHeaderRenderer for SyslogSerializerOptions {
+    fn render<'a>(&self, log: &'a LogEvent) -> SyslogHeader<'a> {
+        let get = |path: &Option<ConfigTargetPath>| path.as_ref().and_then(|p| log.get(p));
+        let text = |path| get(path).map(|v| v.to_string_lossy().into_owned());
+        SyslogHeader {
+            rfc: self.rfc,
+            facility: get(&self.facility).map(Cow::Borrowed),
+            severity: get(&self.severity).map(Cow::Borrowed),
+            app_name: text(&self.app_name),
+            proc_id: text(&self.proc_id),
+            msg_id: text(&self.msg_id),
+        }
+    }
+}
+
 /// Serializer that converts an `Event` to bytes using the Syslog format.
 #[derive(Debug, Clone)]
 pub struct SyslogSerializer {
-    config: SyslogSerializerConfig,
+    headers: Arc<dyn SyslogHeaderRenderer>,
     use_source_structured_data: bool,
 }
 
@@ -77,8 +119,14 @@ impl SyslogSerializer {
     /// Creates a new `SyslogSerializer`.
     #[must_use]
     pub fn new(conf: &SyslogSerializerConfig) -> Self {
+        Self::with_headers(conf.syslog.clone())
+    }
+
+    /// Create a serializer with a custom header renderer.
+    #[must_use]
+    pub fn with_headers(headers: impl SyslogHeaderRenderer + 'static) -> Self {
         Self {
-            config: conf.clone(),
+            headers: Arc::new(headers),
             use_source_structured_data: false,
         }
     }
@@ -101,9 +149,10 @@ impl Encoder<Event> for SyslogSerializer {
             return Err("Syslog serializer only supports log events.".into());
         };
 
-        let syslog_message = ConfigDecanter::new(&log_event, self.use_source_structured_data)
-            .decant_config(&self.config.syslog);
-        let encoded = syslog_message.encode(&self.config.syslog.rfc);
+        let header = self.headers.render(&log_event);
+        let syslog_message =
+            ConfigDecanter::new(&log_event, self.use_source_structured_data).decant_config(header);
+        let encoded = syslog_message.encode();
         buffer.put_slice(encoded.as_bytes());
 
         Ok(())
@@ -123,20 +172,20 @@ impl<'a> ConfigDecanter<'a> {
         }
     }
 
-    fn decant_config(&self, config: &SyslogSerializerOptions) -> SyslogMessage {
-        let mut app_name = self.get_value(config.app_name.as_ref()).unwrap_or_else(|| {
+    fn decant_config(&self, header: SyslogHeader<'_>) -> SyslogMessage {
+        let mut app_name = header.app_name.unwrap_or_else(|| {
             self.log
                 .get_by_meaning("service")
                 .map_or_else(|| "vector".to_owned(), |v| v.to_string_lossy().into_owned())
         });
-        let mut proc_id = self.get_value(config.proc_id.as_ref());
-        let mut msg_id = self.get_value(config.msg_id.as_ref());
+        let mut proc_id = header.proc_id;
+        let mut msg_id = header.msg_id;
         let hostname = self
             .log
             .get_host()
             .map(|v| v.to_string_lossy().into_owned());
 
-        match config.rfc {
+        match header.rfc {
             SyslogRFC::Rfc3164 => {
                 // RFC 3164: the TAG (app_name and proc_id) must be printable
                 // US-ASCII without spaces, since a space terminates the TAG on
@@ -159,9 +208,18 @@ impl<'a> ConfigDecanter<'a> {
             hostname.and_then(|host| sanitize_printusascii_field(host, HOSTNAME_MAX_LENGTH));
 
         SyslogMessage {
+            rfc: header.rfc,
             pri: Pri {
-                facility: self.get_facility(config),
-                severity: self.get_severity(config),
+                facility: header
+                    .facility
+                    .as_deref()
+                    .and_then(parse_facility)
+                    .unwrap_or_default(),
+                severity: header
+                    .severity
+                    .as_deref()
+                    .and_then(parse_severity)
+                    .unwrap_or_default(),
             },
             timestamp: self.get_timestamp(),
             hostname,
@@ -170,17 +228,12 @@ impl<'a> ConfigDecanter<'a> {
                 proc_id,
                 msg_id,
             },
-            structured_data: self.get_structured_data(&config.rfc),
+            structured_data: self.get_structured_data(header.rfc),
             message: self.get_payload(),
         }
     }
 
-    fn get_value(&self, path: Option<&ConfigTargetPath>) -> Option<String> {
-        path.and_then(|p| self.log.get(p))
-            .map(|v| v.to_string_lossy().into_owned())
-    }
-
-    fn get_structured_data(&self, rfc: &SyslogRFC) -> Option<StructuredData> {
+    fn get_structured_data(&self, rfc: SyslogRFC) -> Option<StructuredData> {
         let fields = self.log.get(event_path!("structured_data"));
         match rfc {
             SyslogRFC::Rfc3164 => {
@@ -224,27 +277,6 @@ impl<'a> ConfigDecanter<'a> {
         self.log
             .get_message()
             .map_or_else(String::new, |v| v.to_string_lossy().into_owned())
-    }
-
-    fn get_facility(&self, config: &SyslogSerializerOptions) -> Facility {
-        config.facility.as_ref().map_or(Facility::User, |path| {
-            self.log
-                .get(path)
-                .and_then(parse_facility)
-                .unwrap_or(Facility::User)
-        })
-    }
-
-    fn get_severity(&self, config: &SyslogSerializerOptions) -> Severity {
-        config
-            .severity
-            .as_ref()
-            .map_or(Severity::Informational, |path| {
-                self.log
-                    .get(path)
-                    .and_then(parse_severity)
-                    .unwrap_or(Severity::Informational)
-            })
     }
 }
 
@@ -577,7 +609,7 @@ fn parse_severity(value: &Value) -> Option<Severity> {
 
 /// The syslog RFC standard to use for formatting.
 #[configurable_component]
-#[derive(PartialEq, Clone, Debug, Default)]
+#[derive(PartialEq, Clone, Copy, Debug, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SyslogRFC {
     /// The legacy RFC3164 syslog format.
@@ -589,6 +621,7 @@ pub enum SyslogRFC {
 
 #[derive(Default, Debug)]
 struct SyslogMessage {
+    rfc: SyslogRFC,
     pri: Pri,
     timestamp: DateTime<Utc>,
     hostname: Option<String>,
@@ -598,17 +631,17 @@ struct SyslogMessage {
 }
 
 impl SyslogMessage {
-    fn encode(&self, rfc: &SyslogRFC) -> String {
+    fn encode(&self) -> String {
         let mut result = String::with_capacity(256);
 
         write!(result, "<{}>", self.pri.prival()).expect("write to String never fails");
 
-        if *rfc == SyslogRFC::Rfc5424 {
+        if self.rfc == SyslogRFC::Rfc5424 {
             result.push_str(SYSLOG_V1);
             result.push(' ');
         }
 
-        match rfc {
+        match self.rfc {
             SyslogRFC::Rfc3164 => {
                 write!(result, "{} ", self.timestamp.format("%b %e %H:%M:%S"))
                     .expect("write to String never fails");
@@ -627,7 +660,7 @@ impl SyslogMessage {
         result.push_str(self.hostname.as_deref().unwrap_or(NIL_VALUE));
         result.push(' ');
 
-        match rfc {
+        match self.rfc {
             SyslogRFC::Rfc3164 => {
                 self.tag.write_rfc_3164(&mut result);
 
@@ -1020,8 +1053,8 @@ mod tests {
     fn only_rfc5424_prepares_structured_data() {
         let log = create_test_log();
         let decanter = ConfigDecanter::new(&log, false);
-        assert!(decanter.get_structured_data(&SyslogRFC::Rfc3164).is_none());
-        let data = decanter.get_structured_data(&SyslogRFC::Rfc5424).unwrap();
+        assert!(decanter.get_structured_data(SyslogRFC::Rfc3164).is_none());
+        let data = decanter.get_structured_data(SyslogRFC::Rfc5424).unwrap();
         assert_eq!(data.elements["metrics"]["retries"], "3");
     }
 
@@ -1112,8 +1145,9 @@ mod tests {
         let config = toml::from_str::<SyslogSerializerOptions>(options).unwrap();
         let log = create_simple_log();
         let decanter = ConfigDecanter::new(&log, false);
-        assert_eq!(decanter.get_facility(&config), Facility::User);
-        assert_eq!(decanter.get_severity(&config), Severity::Informational);
+        let message = decanter.decant_config(config.render(&log));
+        assert_eq!(message.pri.facility, Facility::User);
+        assert_eq!(message.pri.severity, Severity::Informational);
     }
 
     #[test]
@@ -1186,7 +1220,7 @@ mod tests {
         .unwrap();
 
         let decanter = ConfigDecanter::new(&log, false);
-        let message = decanter.decant_config(&config.syslog);
+        let message = decanter.decant_config(config.syslog.render(&log));
 
         assert_eq!(message.tag.app_name.len(), 48);
         assert_eq!(message.tag.proc_id.unwrap().len(), 128);
@@ -1603,7 +1637,7 @@ mod tests {
             log.insert(event_path!("structured_data"), field);
             let mut output = String::new();
             ConfigDecanter::new(&log, true)
-                .get_structured_data(&SyslogRFC::Rfc5424)
+                .get_structured_data(SyslogRFC::Rfc5424)
                 .unwrap_or_default()
                 .write_to(&mut output);
             assert_eq!(output, expected);
@@ -1620,7 +1654,7 @@ mod tests {
         log.insert(event_path!("source_type"), "syslog");
         let has_data = |log: &LogEvent, rfc| {
             ConfigDecanter::new(log, true)
-                .get_structured_data(&rfc)
+                .get_structured_data(rfc)
                 .is_some()
         };
         assert!(!has_data(&log, SyslogRFC::Rfc5424));

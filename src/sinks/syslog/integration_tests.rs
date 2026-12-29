@@ -6,6 +6,7 @@ use std::{
 };
 
 use futures::stream;
+use serde_json::json;
 use tokio::time::{sleep, timeout};
 use vector_lib::{
     codecs::{SyslogDeserializerConfig, decoding::format::Deserializer as _},
@@ -40,22 +41,22 @@ fn syslog_tcp_octet_address() -> String {
     std::env::var("SYSLOG_TCP_OCTET_ADDRESS").unwrap_or_else(|_| "rsyslog:5516".to_owned())
 }
 
+fn config_with_templates(mut config: serde_json::Value) -> SyslogSinkConfig {
+    config["app_name"] = json!("{{ .app }}");
+    config["facility"] = json!("{{ .facility }}");
+    config["severity"] = json!("{{ .severity }}");
+    serde_json::from_value(config).expect("config should parse")
+}
+
 fn rsyslog_octet_config() -> SyslogSinkConfig {
-    toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        framing.method = "octet_counting"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.proc_id = ".pid"
-        syslog.msg_id = ".mid"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_tcp_octet_address(),
-    ))
-    .expect("config should parse")
+    config_with_templates(json!({
+        "mode": "tcp",
+        "address": syslog_tcp_octet_address(),
+        "framing": {"method": "octet_counting"},
+        "rfc": "rfc5424",
+        "proc_id": "{{ .pid }}",
+        "msg_id": "{{ .mid }}",
+    }))
 }
 
 fn syslog_ng_tcp_tls_address() -> String {
@@ -211,18 +212,11 @@ async fn udp_rfc3164_reaches_rsyslog() {
     wait_for_rsyslog().await;
 
     let message = format!("udp-rfc3164-{}", random_string(12));
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "udp"
-        address = "{}"
-        syslog.rfc = "rfc3164"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_udp_address(),
-    ))
-    .expect("config should parse");
+    let config = config_with_templates(json!({
+        "mode": "udp",
+        "address": syslog_udp_address(),
+        "rfc": "rfc3164",
+    }));
 
     run_sink(config, log_event(&message, "local0", "notice")).await;
 
@@ -236,18 +230,11 @@ async fn udp_rfc5424_reaches_rsyslog() {
     wait_for_rsyslog().await;
 
     let message = format!("udp-rfc5424-{}", random_string(12));
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "udp"
-        address = "{}"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_udp_address(),
-    ))
-    .expect("config should parse");
+    let config = config_with_templates(json!({
+        "mode": "udp",
+        "address": syslog_udp_address(),
+        "rfc": "rfc5424",
+    }));
 
     run_sink(config, log_event(&message, "local0", "info")).await;
 
@@ -261,18 +248,11 @@ async fn tcp_newline_rfc3164_reaches_rsyslog() {
     wait_for_rsyslog().await;
 
     let message = format!("tcp-newline-rfc3164-{}", random_string(12));
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        syslog.rfc = "rfc3164"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_tcp_line_address(),
-    ))
-    .expect("config should parse");
+    let config = config_with_templates(json!({
+        "mode": "tcp",
+        "address": syslog_tcp_line_address(),
+        "rfc": "rfc3164",
+    }));
 
     run_sink(config, log_event(&message, "local1", "warning")).await;
 
@@ -286,18 +266,11 @@ async fn tcp_newline_rfc5424_reaches_rsyslog() {
     wait_for_rsyslog().await;
 
     let message = format!("tcp-newline-rfc5424-{}", random_string(12));
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_tcp_line_address(),
-    ))
-    .expect("config should parse");
+    let config = config_with_templates(json!({
+        "mode": "tcp",
+        "address": syslog_tcp_line_address(),
+        "rfc": "rfc5424",
+    }));
 
     run_sink(config, log_event(&message, "local1", "err")).await;
 
@@ -471,23 +444,17 @@ async fn tcp_tls_octet_counting_rfc5424_to_syslog_ng() {
     let message = format!("tcp-tls-rfc5424-{}", random_string(12));
     // Resolve the Docker service by its network name and verify the name
     // on the shared test certificate. Keep both client verification defaults.
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        tls.enabled = true
-        tls.ca_file = "{}"
-        tls.server_name = "localhost"
-        framing.method = "octet_counting"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_ng_tcp_tls_address(),
-        tls::TEST_PEM_INTERMEDIATE_CA_PATH,
-    ))
-    .expect("TLS config should parse");
+    let config = config_with_templates(json!({
+        "mode": "tcp",
+        "address": syslog_ng_tcp_tls_address(),
+        "rfc": "rfc5424",
+        "framing": {"method": "octet_counting"},
+        "tls": {
+            "enabled": true,
+            "ca_file": tls::TEST_PEM_INTERMEDIATE_CA_PATH,
+            "server_name": "localhost",
+        },
+    }));
 
     run_sink(config, log_event(&message, "local3", "warning")).await;
 
@@ -501,18 +468,11 @@ async fn udp_rfc5424_reaches_syslog_ng() {
     wait_for_syslog_ng().await;
 
     let message = format!("syslog-ng-udp-{}", random_string(12));
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "udp"
-        address = "{}"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_ng_udp_address(),
-    ))
-    .expect("config should parse");
+    let config = config_with_templates(json!({
+        "mode": "udp",
+        "address": syslog_ng_udp_address(),
+        "rfc": "rfc5424",
+    }));
 
     run_sink(config, log_event(&message, "local4", "info")).await;
 
@@ -526,19 +486,12 @@ async fn tcp_octet_counting_rfc5424_reaches_syslog_ng() {
     wait_for_syslog_ng().await;
 
     let message = format!("syslog-ng-tcp-octet-{}", random_string(12));
-    let config: SyslogSinkConfig = toml::from_str(&format!(
-        r#"
-        mode = "tcp"
-        address = "{}"
-        framing.method = "octet_counting"
-        syslog.rfc = "rfc5424"
-        syslog.app_name = ".app"
-        syslog.facility = ".facility"
-        syslog.severity = ".severity"
-        "#,
-        syslog_ng_tcp_octet_address(),
-    ))
-    .expect("config should parse");
+    let config = config_with_templates(json!({
+        "mode": "tcp",
+        "address": syslog_ng_tcp_octet_address(),
+        "rfc": "rfc5424",
+        "framing": {"method": "octet_counting"},
+    }));
 
     run_sink(config, log_event(&message, "local5", "notice")).await;
 

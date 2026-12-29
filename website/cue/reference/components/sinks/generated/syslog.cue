@@ -24,6 +24,24 @@ generated: components: sinks: syslog: configuration: {
 		required:      true
 		type: string: examples: ["192.0.2.1:5000", "logs.example.com:5000"]
 	}
+	app_name: {
+		description: "Application name. Falls back to the event's semantic `service` field, then to `vector`."
+		required:    false
+		type: string: {
+			examples: [
+				"vector"
+			]
+			syntax: "template"
+		}
+	}
+	facility: {
+		description: "Facility name or code (0–23). Defaults to `user` for missing or invalid values."
+		required:    false
+		type: string: {
+			examples: ["{{ .facility }}"]
+			syntax:   "template"
+		}
+	}
 	framing: {
 		description: """
 			Stream framing configuration.
@@ -73,6 +91,14 @@ generated: components: sinks: syslog: configuration: {
 			unix_stream: "Send over a Unix domain socket (UDS), in stream mode."
 		}
 	}
+	msg_id: {
+		description: "Message identifier for RFC 5424. Ignored for RFC 3164."
+		required:    false
+		type: string: {
+			examples: ["{{ .msg_id }}"]
+			syntax:   "template"
+		}
+	}
 	path: {
 		description: """
 			The Unix socket path.
@@ -82,6 +108,26 @@ generated: components: sinks: syslog: configuration: {
 		relevant_when: #"mode = "unix_stream""#
 		required:      true
 		type: string: examples: ["/path/to/socket"]
+	}
+	proc_id: {
+		description: "Process identifier. Omitted when unavailable."
+		required:    false
+		type: string: {
+			examples: ["{{ .proc_id }}"]
+			syntax:   "template"
+		}
+	}
+	rfc: {
+		description: "RFC to use for formatting."
+		required:    false
+		type: string: {
+			default: "rfc5424"
+			enum: {
+				rfc3164: "The legacy RFC3164 syslog format."
+				rfc5424: "The modern RFC5424 syslog format."
+			}
+			examples: ["rfc5424"]
+		}
 	}
 	send_buffer_bytes: {
 		description: """
@@ -98,65 +144,12 @@ generated: components: sinks: syslog: configuration: {
 			unit: "bytes"
 		}
 	}
-	syslog: {
-		description: """
-			Syslog encoding options.
-
-			Controls the RFC format, facility, severity, and field mappings for the syslog output.
-			"""
-		required: false
-		type: object: {
-			examples: [{
-				app_name: ".app_name"
-				facility: ".facility"
-				msg_id:   ".msg_id"
-				proc_id:  ".proc_id"
-				rfc:      "rfc5424"
-				severity: ".severity"
-			}]
-			options: {
-				app_name: {
-					description: """
-						Path to a field in the event to use for the app name.
-
-						If not provided, the encoder checks for a semantic "service" field.
-						If that is also missing, it defaults to "vector".
-						"""
-					required: false
-					type: string: {}
-				}
-				facility: {
-					description: #"Path to a field in the event to use for the facility. Defaults to "user"."#
-					required:    false
-					type: string: {}
-				}
-				msg_id: {
-					description: "Path to a field in the event to use for the msg ID."
-					required:    false
-					type: string: {}
-				}
-				proc_id: {
-					description: "Path to a field in the event to use for the proc ID."
-					required:    false
-					type: string: {}
-				}
-				rfc: {
-					description: "RFC to use for formatting."
-					required:    false
-					type: string: {
-						default: "rfc5424"
-						enum: {
-							rfc3164: "The legacy RFC3164 syslog format."
-							rfc5424: "The modern RFC5424 syslog format."
-						}
-					}
-				}
-				severity: {
-					description: #"Path to a field in the event to use for the severity. Defaults to "informational"."#
-					required:    false
-					type: string: {}
-				}
-			}
+	severity: {
+		description: "Severity name or code (0–7). Defaults to `informational` for missing or invalid values."
+		required:    false
+		type: string: {
+			examples: ["{{ .severity }}"]
+			syntax:   "template"
 		}
 	}
 	tls: {

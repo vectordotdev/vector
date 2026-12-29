@@ -54,7 +54,7 @@ components: sinks: syslog: {
 		warnings: [
 			"""
 				For RFC 5425 syslog over TLS compliance, configure `mode = "tcp"`,
-				`tls.enabled = true`, `syslog.rfc = "rfc5424"`, and
+				`tls.enabled = true`, `rfc = "rfc5424"`, and
 				`framing.method = "octet_counting"`. The default
 				`newline_delimited` framing is not RFC 5425 compliant.
 				""",
@@ -106,17 +106,19 @@ components: sinks: syslog: {
 				type:    "syslog"
 				mode:    "udp"
 				address: "syslog.example.com:514"
-				syslog: rfc: "rfc5424"
+				rfc:     "rfc5424"
 			}
 		},
 		{
-			title: "TCP RFC 5424 with octet-counting"
+			title: "TCP RFC 5424 with octet-counting and templated severity"
 			configuration: {
 				type:    "syslog"
 				mode:    "tcp"
 				address: "syslog.example.com:514"
 				framing: method: "octet_counting"
-				syslog: rfc:     "rfc5424"
+				rfc:      "rfc5424"
+				app_name: "vector"
+				severity: "{{ .severity }}"
 			}
 		},
 		{
@@ -126,8 +128,8 @@ components: sinks: syslog: {
 				mode:    "tcp"
 				address: "syslog.example.com:6514"
 				framing: method: "octet_counting"
-				syslog: rfc:     "rfc5424"
-				tls: enabled:    true
+				rfc: "rfc5424"
+				tls: enabled: true
 			}
 		},
 	]

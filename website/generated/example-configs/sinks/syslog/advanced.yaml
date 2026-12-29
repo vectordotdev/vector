@@ -4,14 +4,13 @@ sinks:
     inputs:
       - my-source-or-transform-id
     address: 192.0.2.1:5000
+    app_name: vector
+    facility: "{{ .facility }}"
     framing:
       method: octet_counting
     mode: tcp
+    msg_id: "{{ .msg_id }}"
+    proc_id: "{{ .proc_id }}"
+    rfc: rfc5424
     send_buffer_bytes: 65536
-    syslog:
-      app_name: .app_name
-      facility: .facility
-      msg_id: .msg_id
-      proc_id: .proc_id
-      rfc: rfc5424
-      severity: .severity
+    severity: "{{ .severity }}"
