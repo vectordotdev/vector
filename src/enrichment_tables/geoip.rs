@@ -145,10 +145,10 @@ impl Geoip {
     pub fn new(config: GeoipConfig) -> crate::Result<Self> {
         let dbreader = Arc::new(Reader::open_readfile(&config.path)?);
         let dbkind =
-            DatabaseKind::try_from(dbreader.metadata.database_type.as_str()).map_err(|()| {
+            DatabaseKind::try_from(dbreader.metadata().database_type.as_str()).map_err(|()| {
                 format!(
                     "Unsupported MMDB database type ({}). Use `mmdb` enrichment table instead.",
-                    dbreader.metadata.database_type
+                    dbreader.metadata().database_type
                 )
             })?;
 
