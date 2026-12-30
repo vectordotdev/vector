@@ -74,7 +74,15 @@ impl ConfinedTemplate {
         event: impl Into<EventRef<'a>>,
     ) -> Result<String, TemplateRenderingError> {
         let rendered = self.inner.render_string(event)?;
-        self.check_confinement(&rendered)?;
+        if let Some(checker) = &self.checker {
+            checker
+                .confine_rendered(&rendered)
+                .map_err(|e| TemplateRenderingError::Confined {
+                    rendered_preview: confined_preview(&rendered),
+                    rendered_len: rendered.len(),
+                    message: e.to_string(),
+                })?;
+        }
         Ok(rendered)
     }
 

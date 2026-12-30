@@ -1,9 +1,9 @@
 use crate::serde::parse_unsigned_integer_literal;
 
-use super::parsing::{parse_template, render_metric_field, render_timestamp};
+use super::parsing::{parse_template, render_parts};
 use super::{
-    ConfigurableNumber, ConfigurableString, Cow, EventRef, FixedOffset, Hash, NumberClass, Part,
-    TemplateParseError, TemplateRenderingError, TryFrom, UnsignedIntTemplate, Value,
+    Arc, ConfigurableNumber, ConfigurableString, Cow, EventRef, FixedOffset, Hash, NumberClass,
+    Part, TemplateParseError, TemplateRenderingError, TryFrom, UnsignedIntTemplate,
     configurable_component, fmt,
 };
 
@@ -40,7 +40,7 @@ impl TryFrom<UnsignedIntTemplateSource> for UnsignedIntTemplate {
         match src {
             UnsignedIntTemplateSource::Number(num) => Ok(UnsignedIntTemplate {
                 src: UnsignedIntTemplateSource::Number(num),
-                parts: Vec::new(),
+                parts: Arc::from([]),
                 tz_offset: None,
             }),
             UnsignedIntTemplateSource::String(s) => UnsignedIntTemplate::try_from(s),
@@ -74,7 +74,7 @@ impl From<u64> for UnsignedIntTemplate {
     fn from(num: u64) -> UnsignedIntTemplate {
         UnsignedIntTemplate {
             src: UnsignedIntTemplateSource::Number(num),
-            parts: Vec::new(),
+            parts: Arc::from([]),
             tz_offset: None,
         }
     }
@@ -92,7 +92,7 @@ impl TryFrom<Cow<'_, str>> for UnsignedIntTemplate {
                 match parse_unsigned_integer_literal(&src) {
                     Some(num) => Ok(UnsignedIntTemplate {
                         src: UnsignedIntTemplateSource::Number(num),
-                        parts,
+                        parts: Arc::from(parts),
                         tz_offset: None,
                     }),
                     None => Err(TemplateParseError::InvalidNumericTemplate {
@@ -101,7 +101,7 @@ impl TryFrom<Cow<'_, str>> for UnsignedIntTemplate {
                 }
             } else {
                 Ok(UnsignedIntTemplate {
-                    parts,
+                    parts: Arc::from(parts),
                     src: UnsignedIntTemplateSource::String(src.into_owned()),
                     tz_offset: None,
                 })
@@ -155,43 +155,9 @@ impl UnsignedIntTemplate {
     }
 
     fn render_event(&self, event: EventRef<'_>) -> Result<u64, TemplateRenderingError> {
-        let mut missing_keys = Vec::new();
-        let mut out = String::with_capacity(20);
-        for part in &self.parts {
-            match part {
-                Part::Literal(lit) => out.push_str(lit),
-                Part::Reference(key) => {
-                    out.push_str(
-                        &match event {
-                            EventRef::Log(log) => log
-                                .parse_path_and_get_value(key)
-                                .ok()
-                                .and_then(|v| v.map(Value::to_string_lossy)),
-                            EventRef::Metric(metric) => {
-                                render_metric_field(key, metric).map(Cow::Borrowed)
-                            }
-                            EventRef::Trace(trace) => trace
-                                .parse_path_and_get_value(key)
-                                .ok()
-                                .and_then(|v| v.map(Value::to_string_lossy)),
-                        }
-                        .unwrap_or_else(|| {
-                            missing_keys.push(key.to_owned());
-                            Cow::Borrowed("")
-                        }),
-                    );
-                }
-                Part::Strftime(items) => {
-                    out.push_str(&render_timestamp(items, event, self.tz_offset));
-                }
-            }
-        }
-        if missing_keys.is_empty() {
-            out.parse::<u64>()
-                .map_err(|_| TemplateRenderingError::NotNumeric { input: out })
-        } else {
-            Err(TemplateRenderingError::MissingKeys { missing_keys })
-        }
+        let out = render_parts(&self.parts, 20, self.tz_offset, event)?;
+        out.parse::<u64>()
+            .map_err(|_| TemplateRenderingError::NotNumeric { input: out })
     }
 
     /// Returns the names of the fields that are rendered in this template.
@@ -202,7 +168,7 @@ impl UnsignedIntTemplate {
             .iter()
             .filter_map(|part| {
                 if let Part::Reference(r) = part {
-                    Some(r.to_owned())
+                    Some(r.key.as_ref().to_owned())
                 } else {
                     None
                 }

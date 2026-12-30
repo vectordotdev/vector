@@ -6,7 +6,14 @@ mod parsing;
 mod unconfined;
 mod unsigned;
 
-use std::{borrow::Cow, convert::TryFrom, fmt, hash::Hash, path::PathBuf, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    convert::TryFrom,
+    fmt,
+    hash::{Hash, Hasher},
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 
 use bytes::Bytes;
 use chrono::{
@@ -21,7 +28,7 @@ use snafu::Snafu;
 use tracing::warn;
 use vector_lib::{
     configurable::{ConfigurableNumber, ConfigurableString, NumberClass, configurable_component},
-    lookup::lookup_v2::parse_target_path,
+    lookup::lookup_v2::{OwnedTargetPath, parse_target_path},
 };
 
 use crate::{
@@ -104,6 +111,23 @@ pub fn confined_preview(rendered: &str) -> String {
     rendered.get(..end).unwrap_or("").to_string()
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct TemplateInner {
+    src: Box<str>,
+    parts: Box<[Part]>,
+    is_static: bool,
+    reserve_size: usize,
+}
+
+static EMPTY_TEMPLATE_INNER: LazyLock<Arc<TemplateInner>> = LazyLock::new(|| {
+    Arc::new(TemplateInner {
+        src: Box::from(""),
+        parts: Box::new([]),
+        is_static: true,
+        reserve_size: 0,
+    })
+});
+
 /// A templated field.
 ///
 /// In many cases, components can be configured so that part of the component's functionality can be
@@ -112,23 +136,40 @@ pub fn confined_preview(rendered: &str) -> String {
 /// event that is used as the input data when rendering the template.
 #[configurable_component]
 #[configurable(metadata(docs::templateable))]
-#[derive(Clone, Default, Display, PartialEq, Eq, Hash)]
-#[display("{src}")]
+#[derive(Clone, Display)]
+#[display("{}", self.inner.src)]
 #[serde(try_from = "String", into = "String")]
 pub struct UnconfinedTemplate {
-    src: String,
-
     #[serde(skip)]
-    parts: Vec<Part>,
-
-    #[serde(skip)]
-    is_static: bool,
-
-    #[serde(skip)]
-    reserve_size: usize,
+    inner: Arc<TemplateInner>,
 
     #[serde(skip)]
     tz_offset: Option<FixedOffset>,
+}
+
+impl Default for UnconfinedTemplate {
+    fn default() -> Self {
+        Self {
+            inner: Arc::clone(&EMPTY_TEMPLATE_INNER),
+            tz_offset: None,
+        }
+    }
+}
+
+impl PartialEq for UnconfinedTemplate {
+    fn eq(&self, other: &Self) -> bool {
+        self.tz_offset == other.tz_offset
+            && (Arc::ptr_eq(&self.inner, &other.inner) || self.inner.src == other.inner.src)
+    }
+}
+
+impl Eq for UnconfinedTemplate {}
+
+impl Hash for UnconfinedTemplate {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.inner.src.hash(state);
+        self.tz_offset.hash(state);
+    }
 }
 
 /// A template that has passed through confinement via [`Template::confine`].
@@ -144,7 +185,7 @@ pub struct UnconfinedTemplate {
 #[display("{inner}")]
 pub struct ConfinedTemplate {
     inner: UnconfinedTemplate,
-    checker: Option<ConfinementChecker>,
+    checker: Option<Arc<ConfinementChecker>>,
 }
 
 /// A template confined via [`UriTemplate::confine`], for HTTP/HTTPS URI fields.
@@ -200,7 +241,7 @@ pub struct UnsignedIntTemplate {
     src: UnsignedIntTemplateSource,
 
     #[serde(skip)]
-    parts: Vec<Part>,
+    parts: Arc<[Part]>,
 
     #[serde(skip)]
     tz_offset: Option<FixedOffset>,

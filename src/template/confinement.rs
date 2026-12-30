@@ -209,7 +209,7 @@ impl ConfinementChecker {
                 if prefix == "/" {
                     return Err(BuildError::DerivedBaseIsRoot { prefix });
                 }
-                Ok(Some(Self::Prefix(PrefixChecker { base: prefix })))
+                Ok(Some(Self::Prefix(PrefixChecker::from_prefix(&prefix))))
             }
             None => Ok(None),
         }
@@ -286,7 +286,7 @@ impl ConfinementChecker {
     }
 
     pub(crate) fn confine(&self, rendered: &str) -> Result<(), ConfineError> {
-        if rendered.contains('\0') {
+        if rendered.as_bytes().contains(&0) {
             return Err(ConfineError::NulByte);
         }
         if rendered.len() > MAX_RENDERED_PATH_LEN {
@@ -300,7 +300,134 @@ impl ConfinementChecker {
             Self::Uri(c) => c.confine(rendered),
         }
     }
+
+    /// Fast-path confinement for values produced directly by rendering the
+    /// template this checker was built from.
+    ///
+    /// Because the template emitted its static literal prefix verbatim at byte 0,
+    /// scheme/authority/prefix invariants are already satisfied by construction;
+    /// this validates length, NUL bytes, path characters, encoded separators, and
+    /// traversal segments in a single zero-allocation pass.
+    pub(crate) fn confine_rendered(&self, rendered: &str) -> Result<(), ConfineError> {
+        if rendered.len() > MAX_RENDERED_PATH_LEN {
+            return Err(ConfineError::TooLong {
+                len: rendered.len(),
+                max: MAX_RENDERED_PATH_LEN,
+            });
+        }
+        let result = match self {
+            Self::Prefix(c) => c.confine_rendered(rendered),
+            Self::Uri(c) => c.confine_rendered(rendered),
+        };
+        debug_assert_eq!(
+            result.is_ok(),
+            self.confine(rendered).is_ok(),
+            "confine_rendered diverged from confine for {rendered:?}"
+        );
+        result
+    }
 }
+
+/// Returns `true` if `bytes` contains any `/`-delimited segment equal to `..`.
+#[inline]
+const fn has_dotdot_segment(bytes: &[u8]) -> bool {
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            if i - seg_start == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.' {
+                return true;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    bytes.len() - seg_start == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.'
+}
+
+/// Returns `true` if a single `/`-delimited URI path segment is `..` or one of
+/// its percent-encoded forms (`.%2e`, `%2e.`, `%2e%2e`, ASCII case-insensitive).
+#[inline]
+fn is_dotdot_uri_segment(seg: &[u8]) -> bool {
+    match seg.len() {
+        2 => seg == b"..",
+        4 => {
+            (seg[0] == b'.'
+                && seg[1] == b'%'
+                && seg[2] == b'2'
+                && (seg[3] == b'e' || seg[3] == b'E'))
+                || (seg[0] == b'%'
+                    && seg[1] == b'2'
+                    && (seg[2] == b'e' || seg[2] == b'E')
+                    && seg[3] == b'.')
+        }
+        6 => {
+            seg[0] == b'%'
+                && seg[1] == b'2'
+                && (seg[2] == b'e' || seg[2] == b'E')
+                && seg[3] == b'%'
+                && seg[4] == b'2'
+                && (seg[5] == b'e' || seg[5] == b'E')
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `bytes[pos..]` starts with `%2f`, `%5c`, or `%25`
+/// (ASCII case-insensitive), assuming `bytes[pos] == b'%'`.
+#[inline]
+const fn is_forbidden_percent_escape(bytes: &[u8], pos: usize) -> bool {
+    if pos + 2 >= bytes.len() {
+        return false;
+    }
+    let h1 = bytes[pos + 1];
+    let h2 = bytes[pos + 2];
+    (h1 == b'2' && (h2 == b'f' || h2 == b'F' || h2 == b'5'))
+        || (h1 == b'5' && (h2 == b'c' || h2 == b'C'))
+}
+
+/// Returns `true` if `path` contains a URI dot-dot segment, raw `\`, or a
+/// forbidden percent escape (`%2f`, `%5c`, `%25`). Zero allocations.
+#[inline]
+fn has_forbidden_uri_path_content(path: &[u8]) -> bool {
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < path.len() {
+        match path[i] {
+            b'\\' => return true,
+            b'%' if is_forbidden_percent_escape(path, i) => return true,
+            b'/' => {
+                if is_dotdot_uri_segment(&path[seg_start..i]) {
+                    return true;
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    is_dotdot_uri_segment(&path[seg_start..])
+}
+
+/// Lookup table matching `http::Uri`'s `PATH_MAP` for valid ASCII path bytes,
+/// with `?`, `#`, `\`, `\0`, and non-ASCII (`>= 0x80`) excluded.
+const fn build_confined_uri_path_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        #[expect(clippy::cast_possible_truncation, reason = "loop index is 0..256")]
+        let b = i as u8;
+        let valid = matches!(
+            b,
+            0x21 | b'"' | 0x24..=0x3B | 0x3D | 0x40..=0x5B | 0x5D..=0x5F | 0x61..=0x7E
+        );
+        table[i] = valid as u8;
+        i += 1;
+    }
+    table
+}
+
+static CONFINED_URI_PATH_VALID: [u8; 256] = build_confined_uri_path_table();
 
 /// Confinement for non-URI templates (Kafka topics, Redis keys, tenant IDs, …).
 ///
@@ -308,23 +435,73 @@ impl ConfinementChecker {
 /// prefix and contains no `..` path segments.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PrefixChecker {
-    base: String,
+    base: Box<str>,
+    /// Byte offset of the start of the last `/`-delimited segment inside `base`,
+    /// so rendered-path checks can skip verified leading prefix segments while
+    /// still checking any segment that spans the prefix/dynamic boundary.
+    check_start: usize,
+    /// True if `base` itself contains a NUL byte or a `..` segment.
+    prefix_dirty: bool,
 }
 
 impl PrefixChecker {
+    fn from_prefix(prefix: &str) -> Self {
+        let prefix_dirty = prefix.as_bytes().contains(&0) || has_dotdot_segment(prefix.as_bytes());
+        let check_start = prefix.rfind('/').map_or(0, |pos| pos + 1);
+        Self {
+            base: prefix.into(),
+            check_start,
+            prefix_dirty,
+        }
+    }
+
     pub(crate) fn confine(&self, rendered: &str) -> Result<(), ConfineError> {
         // Reject `..` segments: on filesystem-like protocols (e.g. WebHDFS) a
         // value like `safe/../../escape` passes `starts_with("safe/")` but
         // resolves outside the namespace root on the server.
-        if rendered.split('/').any(|seg| seg == "..") {
+        if has_dotdot_segment(rendered.as_bytes()) {
             return Err(ConfineError::DotDotSegment {
                 rendered: rendered.to_string(),
             });
         }
-        if !rendered.starts_with(&self.base) {
+        if !rendered.starts_with(self.base.as_ref()) {
             return Err(ConfineError::OutsideBase {
                 rendered: rendered.to_string(),
-                base: self.base.clone(),
+                base: self.base.as_ref().to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn confine_rendered(&self, rendered: &str) -> Result<(), ConfineError> {
+        let bytes = rendered.as_bytes();
+        let scan_from = if self.prefix_dirty {
+            0
+        } else {
+            self.check_start
+        };
+        let tail = bytes.get(scan_from..).unwrap_or(bytes);
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while i < tail.len() {
+            match tail[i] {
+                0 => return Err(ConfineError::NulByte),
+                b'/' => {
+                    if i - seg_start == 2 && tail[seg_start] == b'.' && tail[seg_start + 1] == b'.'
+                    {
+                        return Err(ConfineError::DotDotSegment {
+                            rendered: rendered.to_string(),
+                        });
+                    }
+                    seg_start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if tail.len() - seg_start == 2 && tail[seg_start] == b'.' && tail[seg_start + 1] == b'.' {
+            return Err(ConfineError::DotDotSegment {
+                rendered: rendered.to_string(),
             });
         }
         Ok(())
@@ -368,11 +545,17 @@ impl PrefixChecker {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct UriChecker {
     /// Lowercased scheme, e.g. `"https"`.
-    scheme: String,
+    scheme: Box<str>,
     /// Lowercased authority (host + optional port), e.g. `"api.internal"`.
-    authority: String,
+    authority: Box<str>,
     /// Static path portion from the template prefix, e.g. `"/ingest/"`.
-    path_prefix: String,
+    path_prefix: Box<str>,
+    /// Byte offset of the `/` closing the authority in the static prefix.
+    path_start: usize,
+    /// Byte offset of the last `/` segment start in the static path prefix.
+    check_start: usize,
+    /// True if the static prefix path itself already contains a dot-dot segment.
+    prefix_has_dotdot: bool,
 }
 
 impl UriChecker {
@@ -435,15 +618,15 @@ impl UriChecker {
 
     pub(crate) fn from_prefix(prefix: &str) -> Result<Self, BuildError> {
         let (uri, scheme, authority) = Self::parse_http_uri(prefix)?;
-        let path = uri.path().to_ascii_lowercase();
+        let path_bytes = uri.path().as_bytes();
         // Reject encoded path separators, encoded percents, and raw
         // backslashes in the operator-authored prefix. Any of these would
         // cause every rendered URI to fail the render-time check, silently
         // dropping all events; detect at build time instead.
-        if path.contains("%2f")
-            || path.contains("%5c")
-            || path.contains("%25")
-            || uri.path().contains('\\')
+        if path_bytes
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b == b'\\' || (b == b'%' && is_forbidden_percent_escape(path_bytes, i)))
         {
             return Err(BuildError::EncodedSeparatorInUriPrefix {
                 prefix: prefix.to_string(),
@@ -459,15 +642,30 @@ impl UriChecker {
             .ok_or_else(|| BuildError::NoStaticUriAuthority {
                 prefix: prefix.to_string(),
             })?;
-        if !after_scheme.contains('/') {
+        let Some(rel_slash) = after_scheme.find('/') else {
             return Err(BuildError::PartialUriAuthority {
                 prefix: prefix.to_string(),
             });
-        }
+        };
+        let path_start = (prefix.len() - after_scheme.len()) + rel_slash;
+        #[expect(
+            clippy::string_slice,
+            reason = "path_start is the byte index of an ASCII `/` inside prefix"
+        )]
+        let check_start = prefix[path_start..]
+            .rfind('/')
+            .map_or(path_start, |pos| path_start + pos + 1);
+        let prefix_has_dotdot = uri
+            .path()
+            .split('/')
+            .any(|seg| is_dotdot_uri_segment(seg.as_bytes()));
         Ok(Self {
-            scheme,
-            authority,
-            path_prefix: uri.path().to_string(),
+            scheme: scheme.into_boxed_str(),
+            authority: authority.into_boxed_str(),
+            path_prefix: uri.path().into(),
+            path_start,
+            check_start,
+            prefix_has_dotdot,
         })
     }
 
@@ -480,7 +678,7 @@ impl UriChecker {
         //      `https://api.internal/base/ok#evil`
         //    and the parser discards `/ingest` (never checked).
         //    Checking the raw string catches this before truncation.
-        if rendered.contains('#') {
+        if rendered.as_bytes().contains(&b'#') {
             return Err(ConfineError::OutsideBase {
                 rendered: rendered.to_string(),
                 base: format!("{}://{}{}", self.scheme, self.authority, self.path_prefix),
@@ -495,62 +693,38 @@ impl UriChecker {
 
         // 2. Authority check: scheme + host must exactly match the base.
         //    Catches @-userinfo injection and host-extension attacks.
-        //    Scheme/authority are normalized to lowercase; path-prefix is case-sensitive.
-        let actual_scheme = uri.scheme_str().unwrap_or("").to_ascii_lowercase();
-        let actual_authority = uri
-            .authority()
-            .map(|a| a.as_str().to_ascii_lowercase())
-            .unwrap_or_default();
-        if actual_scheme != self.scheme || actual_authority != self.authority {
+        //    Scheme/authority are compared case-insensitively without allocating;
+        //    path-prefix is case-sensitive.
+        let actual_scheme = uri.scheme_str().unwrap_or("");
+        let actual_authority = uri.authority().map_or("", http::uri::Authority::as_str);
+        if !actual_scheme.eq_ignore_ascii_case(&self.scheme)
+            || !actual_authority.eq_ignore_ascii_case(&self.authority)
+        {
             return Err(ConfineError::UriAuthorityMismatch {
                 rendered: rendered.to_string(),
                 expected: format!("{}://{}", self.scheme, self.authority),
-                actual: format!("{actual_scheme}://{actual_authority}"),
+                actual: format!(
+                    "{}://{}",
+                    actual_scheme.to_ascii_lowercase(),
+                    actual_authority.to_ascii_lowercase()
+                ),
             });
         }
 
         // 3. Path-prefix check: catches path escape when the template includes
         //    a static path (e.g. `https://api.internal/ingest/{{ tenant }}`).
         let path = uri.path();
-        if !path.starts_with(&self.path_prefix) {
+        if !path.starts_with(self.path_prefix.as_ref()) {
             return Err(ConfineError::OutsideBase {
                 rendered: rendered.to_string(),
                 base: format!("{}://{}{}", self.scheme, self.authority, self.path_prefix),
             });
         }
 
-        // 4. Dot-dot segment check: catches within-prefix path traversal.
-        //    Also rejects percent-encoded variants that some servers decode
-        //    before resolving the path (e.g. `/ingest/%2e%2e/admin`).
-        for segment in path.split('/') {
-            if segment == ".."
-                || segment.eq_ignore_ascii_case("%2e%2e")
-                || segment.eq_ignore_ascii_case(".%2e")
-                || segment.eq_ignore_ascii_case("%2e.")
-            {
-                return Err(ConfineError::DotDotSegment {
-                    rendered: rendered.to_string(),
-                });
-            }
-        }
-
-        // 5. Reject encoded path separators, raw backslashes, and encoded
-        //    percent signs.
-        //    `%2f` (encoded `/`) and `%5c` (encoded `\`) are decoded by many
-        //    servers before path normalization, turning an otherwise-safe
-        //    segment into a traversal vector.  Raw `\` is accepted by
-        //    `http::Uri` but treated as a path separator by Windows/IIS,
-        //    allowing `/ingest/..\admin` to escape the prefix on those hosts.
-        //    `%25` is the encoded form of `%`; a proxy that decodes once
-        //    turns `%252e%252e%252fadmin` into `%2e%2e%2fadmin`, which a
-        //    second decoder resolves to `../admin`. Rejecting `%25` closes
-        //    the double-encoding bypass.
-        let path_lc = path.to_ascii_lowercase();
-        if path_lc.contains("%2f")
-            || path_lc.contains("%5c")
-            || path_lc.contains("%25")
-            || path.contains('\\')
-        {
+        // 4 & 5. Single zero-alloc pass checking dot-dot segments (`..`, `.%2e`,
+        //    `%2e.`, `%2e%2e`), encoded path separators (`%2f`, `%5c`), double
+        //    encoding (`%25`), and raw backslashes (`\`).
+        if has_forbidden_uri_path_content(path.as_bytes()) {
             return Err(ConfineError::DotDotSegment {
                 rendered: rendered.to_string(),
             });
@@ -568,6 +742,66 @@ impl UriChecker {
             });
         }
 
+        Ok(())
+    }
+
+    /// Zero-allocation confinement for URIs rendered directly by the template
+    /// this checker was built from.
+    ///
+    /// At build time, `from_prefix` verified that the static prefix is an ASCII
+    /// `http(s)://authority/path_prefix` with authority closed by `/` at
+    /// `path_start` and no `?`, `#`, `\`, `%2f`, `%5c`, or `%25`. Validating
+    /// every byte from `check_start` (or `path_start` if the static prefix
+    /// itself contains a dot-dot segment) against `CONFINED_URI_PATH_VALID`,
+    /// forbidden percent escapes, and dot-dot segments is equivalent to
+    /// `confine` without re-parsing `http::Uri`.
+    fn confine_rendered(&self, rendered: &str) -> Result<(), ConfineError> {
+        let bytes = rendered.as_bytes();
+        let scan_from = if self.prefix_has_dotdot {
+            self.path_start
+        } else {
+            self.check_start
+        };
+        let tail = bytes.get(scan_from..).unwrap_or(bytes);
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while i < tail.len() {
+            let b = tail[i];
+            if CONFINED_URI_PATH_VALID[b as usize] == 0 {
+                return Err(match b {
+                    0 => ConfineError::NulByte,
+                    b'#' | b'?' => ConfineError::OutsideBase {
+                        rendered: rendered.to_string(),
+                        base: format!("{}://{}{}", self.scheme, self.authority, self.path_prefix),
+                    },
+                    b'\\' => ConfineError::DotDotSegment {
+                        rendered: rendered.to_string(),
+                    },
+                    _ => ConfineError::UriParseFailed {
+                        rendered: rendered.to_string(),
+                    },
+                });
+            }
+            if b == b'%' && is_forbidden_percent_escape(tail, i) {
+                return Err(ConfineError::DotDotSegment {
+                    rendered: rendered.to_string(),
+                });
+            }
+            if b == b'/' {
+                if is_dotdot_uri_segment(&tail[seg_start..i]) {
+                    return Err(ConfineError::DotDotSegment {
+                        rendered: rendered.to_string(),
+                    });
+                }
+                seg_start = i + 1;
+            }
+            i += 1;
+        }
+        if is_dotdot_uri_segment(&tail[seg_start..]) {
+            return Err(ConfineError::DotDotSegment {
+                rendered: rendered.to_string(),
+            });
+        }
         Ok(())
     }
 }
