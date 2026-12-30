@@ -162,7 +162,12 @@ impl DatadogTracesConversionError<'_> {
             ),
             TraceConversionIssue::ClampedTimestamp => (
                 "timestamp_clamped",
-                "A timestamp or duration was clamped to the Datadog field domain.",
+                "A timestamp was clamped to the Datadog field domain.",
+                String::new(),
+            ),
+            TraceConversionIssue::ClampedDuration => (
+                "duration_clamped",
+                "A duration was clamped to the Datadog field domain.",
                 String::new(),
             ),
         }
@@ -284,6 +289,7 @@ mod tests {
                 "reversed_span_timestamps",
             ),
             (TraceConversionIssue::ClampedTimestamp, "timestamp_clamped"),
+            (TraceConversionIssue::ClampedDuration, "duration_clamped"),
         ];
 
         for (issue, error_code) in cases {
