@@ -250,16 +250,17 @@ impl Graph {
     }
 
     pub(super) fn check_for_cycles(&self) -> Result<(), String> {
-        // find all sinks
-        let sinks = self
-            .nodes
-            .iter()
-            .filter_map(|(name, node)| (node.kind == ComponentKind::Sink).then_some(name));
+        // Start from the sinks, then from any component that doesn't reach one.
+        let mut roots = self.nodes.iter().collect::<Vec<_>>();
+        roots.sort_by_key(|(name, node)| (node.kind != ComponentKind::Sink, *name));
+        let mut visited: HashSet<ComponentKey> = HashSet::new();
 
-        // run DFS from each sink while keep tracking the current stack to detect cycles
-        for s in sinks {
+        // run DFS from each root while keep tracking the current stack to detect cycles
+        for (s, _) in roots {
+            if visited.contains(s) {
+                continue;
+            }
             let mut traversal: VecDeque<ComponentKey> = VecDeque::new();
-            let mut visited: HashSet<ComponentKey> = HashSet::new();
             let mut stack: IndexSet<ComponentKey> = IndexSet::new();
 
             traversal.push_back(s.to_owned());
@@ -283,9 +284,10 @@ impl Graph {
                         traversal.push_back(input.component);
                     } else if stack.contains(&input.component) {
                         // we reached the node while it is on the current stack - it's a cycle
+                        let start = stack.get_index_of(&input.component).unwrap_or_default();
                         let path = stack
                             .iter()
-                            .skip(1) // skip the sink
+                            .skip(start) // only the cycle
                             .rev()
                             .map(std::string::ToString::to_string)
                             .collect::<Vec<_>>();
@@ -654,6 +656,21 @@ mod test {
         graph.add_sink("out", DataType::Log, vec!["three"]);
 
         graph.check_for_cycles().unwrap();
+    }
+
+    #[test]
+    fn detects_cycles_that_reach_no_sink() {
+        let mut graph = Graph::default();
+        graph.add_source("in", DataType::Log);
+        graph.add_transform("one", DataType::Log, DataType::Log, vec!["in"]);
+        graph.add_transform("two", DataType::Log, DataType::Log, vec!["one", "three"]);
+        graph.add_transform("three", DataType::Log, DataType::Log, vec!["two"]);
+        graph.add_sink("out", DataType::Log, vec!["in"]);
+
+        assert_eq!(
+            Err("Cyclic dependency detected in the chain [ three -> two -> three ]".into()),
+            graph.check_for_cycles()
+        );
     }
 
     #[test]
