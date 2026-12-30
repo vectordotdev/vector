@@ -52,7 +52,7 @@ jobs:
       - name: Run Windows Event Log integration tests
         run: make test-integration-windows-event-log
 
-      - name: Run Windows service integration tests
+      - name: Run Windows service integration tests (needs Admin)
         run: make test-integration-windows-service
 
   test-integration-windows:
