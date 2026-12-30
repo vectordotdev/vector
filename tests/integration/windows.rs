@@ -163,15 +163,22 @@ mod service {
                     }
                 }
 
-                // If the service is still stuck (for example in START_PENDING),
-                // terminate the process so DeleteService can remove the entry.
-                if status.current_state != ServiceState::Stopped
-                    && let Some(pid) = status.process_id
-                    && pid != 0
-                {
-                    _ = Command::new("taskkill.exe")
-                        .args(["/F", "/PID", &pid.to_string()])
-                        .status();
+                // If the service is still stuck (for example in START_PENDING or STOP_PENDING),
+                // terminate the process so DeleteService can remove the entry. `windows-service`
+                // 0.8.x only populates `process_id` for `ServiceState::Running`, so fall back to
+                // filtering by service name for pending states.
+                if status.current_state != ServiceState::Stopped {
+                    if let Some(pid) = status.process_id
+                        && pid != 0
+                    {
+                        _ = Command::new("taskkill.exe")
+                            .args(["/F", "/PID", &pid.to_string()])
+                            .status();
+                    } else {
+                        _ = Command::new("taskkill.exe")
+                            .args(["/F", "/FI", &format!("SERVICES eq {}", self.name)])
+                            .status();
+                    }
                 }
             }
 

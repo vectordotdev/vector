@@ -32,6 +32,8 @@ jobs:
               - "scripts/environment/download.sh"
               - "scripts/environment/install-protoc.sh"
               - "tests/integration/windows.rs"
+              - "src/app.rs"
+              - "Makefile"
               - ".github/workflows/integration_windows.yml"
 
   run-test-integration-windows:
