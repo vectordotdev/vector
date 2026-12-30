@@ -46,6 +46,8 @@ jobs:
 
       - uses: ./.github/actions/dd-token
         if: ${{ inputs.upload_test_results }}
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         with:

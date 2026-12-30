@@ -158,8 +158,8 @@ impl SourceConfig for SocketConfig {
                     config.receive_buffer_bytes(),
                     config.max_connection_duration_secs(),
                     config.tls_handshake_timeout_secs(),
+                    false,
                     cx,
-                    false.into(),
                     config.connection_limit,
                     config.permit_origin.map(Into::into),
                     SocketConfig::NAME,
@@ -950,7 +950,9 @@ mod test {
         let encoder = Serializer {
             bytes: message_bytes,
         };
-        let (sink, _healthcheck) = sink_config.build(Transformer::default(), encoder).unwrap();
+        let (sink, _healthcheck) = sink_config
+            .build(Transformer::default(), encoder, None)
+            .unwrap();
 
         tokio::spawn(async move {
             let input = stream::repeat_with(|| LogEvent::default().into()).boxed();

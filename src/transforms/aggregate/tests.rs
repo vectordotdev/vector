@@ -36,7 +36,7 @@ fn generate_config() {
 fn rejects_zero_interval_ms() {
     let result = Aggregate::new(&event_time_config(0, AggregationMode::Auto));
 
-    let err = result.expect_err("zero interval_ms must not be accepted");
+    let err = result.err().expect("zero interval_ms must not be accepted");
     assert!(
         err.to_string().contains("interval_ms"),
         "error should mention interval_ms",
@@ -65,7 +65,9 @@ fn validates_millisecond_fields_fit_i64() {
     ];
 
     for (config, field) in invalid_configs {
-        let error = Aggregate::new(&config).expect_err("u64::MAX must not be accepted");
+        let error = Aggregate::new(&config)
+            .err()
+            .expect("u64::MAX must not be accepted");
         assert!(
             error.to_string().contains(field),
             "error should mention {field}, got: {error}"
@@ -1486,7 +1488,9 @@ fn event_time_block_parses_documented_literals() {
     "#,
     )
     .unwrap();
-    let err = Aggregate::new(&cfg).expect_err("`metric_types` requires the `forward` strategy");
+    let err = Aggregate::new(&cfg)
+        .err()
+        .expect("`metric_types` requires the `forward` strategy");
     assert!(err.to_string().contains("metric_types"), "{err}");
 }
 

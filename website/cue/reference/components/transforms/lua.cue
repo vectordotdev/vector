@@ -27,12 +27,12 @@ components: transforms: lua: {
 		requirements: []
 		warnings: [
 			"""
-			The `lua` transform is ~60% slower than the [`remap` transform](\(urls.vector_remap_transform)); we
-			recommend that you use the `remap` transform whenever possible. The `lua` transform is
-			designed solely for edge cases not covered by the `remap` transform and not as a go-to option. If the
-			`remap` transform doesn't cover your use case, please [open an issue](\(urls.new_feature_request)) and let
-			us know.
-			""",
+				The `lua` transform is ~60% slower than the [`remap` transform](\(urls.vector_remap_transform)); we
+				recommend that you use the `remap` transform whenever possible. The `lua` transform is
+				designed solely for edge cases not covered by the `remap` transform and not as a go-to option. If the
+				`remap` transform doesn't cover your use case, please [open an issue](\(urls.new_feature_request)) and let
+				us know.
+				""",
 		]
 	}
 
@@ -268,7 +268,7 @@ components: transforms: lua: {
 	how_it_works: {
 		event_data_model: {
 			title: "Event Data Model"
-			body:  """
+			body: """
 				The `process` hook takes an `event` as its first argument.
 				Events are represented as [tables](\(urls.lua_table)) in Lua
 				and follow Vector's data model exactly. Please refer to
@@ -278,7 +278,7 @@ components: transforms: lua: {
 			sub_sections: [
 				{
 					title: "Type Mappings"
-					body:  """
+					body: """
 						The correspondence between Vector's [data types](\(urls.vector_log_data_types)) and Lua data type is summarized
 						by the following table:
 
@@ -298,7 +298,7 @@ components: transforms: lua: {
 		}
 		learning_lua: {
 			title: "Learning Lua"
-			body:  """
+			body: """
 				In order to write non-trivial transforms in Lua, one has to have
 				basic understanding of Lua. Because Lua is an easy to learn
 				language, reading a few first chapters of
@@ -308,7 +308,7 @@ components: transforms: lua: {
 		}
 		search_dirs: {
 			title: "Search Directories"
-			body:  """
+			body: """
 				Vector provides a `search_dirs` option that allows you to specify
 				absolute paths that will be searched when using the
 				[Lua `require` function](\(urls.lua_require)). If this option is not

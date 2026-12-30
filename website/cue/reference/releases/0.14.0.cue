@@ -28,7 +28,7 @@ releases: "0.14.0": {
 				"""
 		},
 		{
-			title:       "Kubernetes aggregator role"
+			title: "Kubernetes aggregator role"
 			description: """
 				We are hard at work at expanding the ability to run Vector as an [aggregator in
 				Kubernetes](\(urls.vector_aggregator_role)). This will allow you to build end-to-end observability

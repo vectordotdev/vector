@@ -49,7 +49,7 @@ generated: components: sources: http_client: configuration: {
 		required: false
 		type: object: {
 			examples: [{
-				Accept: ["text/plain", "text/html"]
+				Accept:               ["text/plain", "text/html"]
 				"X-My-Custom-Header": ["a", "vector", "of", "values"]
 			}]
 			options: "*": {

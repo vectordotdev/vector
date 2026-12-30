@@ -4,33 +4,33 @@ releases: "0.17.0": {
 	date: "2021-10-05"
 
 	description: """
-	The Vector team is pleased to announce version 0.17.0!
+		The Vector team is pleased to announce version 0.17.0!
 
-	Be sure to check out the [upgrade guide](/highlights/2021-10-08-0-17-upgrade-guide) for breaking changes in this release.
+		Be sure to check out the [upgrade guide](/highlights/2021-10-08-0-17-upgrade-guide) for breaking changes in this release.
 
-	This release includes:
+		This release includes:
 
-	* One new component:
-		* [`splunk_hec_metrics` sink](\(urls.vector_splunk_hec_metrics_sink)) for sending metrics to Splunk
-	* [Adaptive Concurrency](/highlights/2021-10-06-arc-default) enabled by default to maximize throughput for HTTP-based sinks
-	* An enhancement to the [`host_metrics`](\(urls.vector_host_metrics_source)) to fetch memory and CPU metrics for cgroups
-	* New VRL functions: [find](\(urls.vrl_functions)/#find), [unique](\(urls.vrl_functions)/#unique), and, a set of functions for dynamically looking up event fields, [get](\(urls.vrl_functions)/#get), [set](\(urls.vrl_functions)/#set), and [remove](\(urls.vrl_functions)/#remove).
+		* One new component:
+			* [`splunk_hec_metrics` sink](\(urls.vector_splunk_hec_metrics_sink)) for sending metrics to Splunk
+		* [Adaptive Concurrency](/highlights/2021-10-06-arc-default) enabled by default to maximize throughput for HTTP-based sinks
+		* An enhancement to the [`host_metrics`](\(urls.vector_host_metrics_source)) to fetch memory and CPU metrics for cgroups
+		* New VRL functions: [find](\(urls.vrl_functions)/#find), [unique](\(urls.vrl_functions)/#unique), and, a set of functions for dynamically looking up event fields, [get](\(urls.vrl_functions)/#get), [set](\(urls.vrl_functions)/#set), and [remove](\(urls.vrl_functions)/#remove).
 
-	It also contains a number of additional enhancements and bug fixes. Check out the
-	[highlights](/releases/0.17.0#highlights) and [changelog](/releases/0.17.0#changelog) for more details.
+		It also contains a number of additional enhancements and bug fixes. Check out the
+		[highlights](/releases/0.17.0#highlights) and [changelog](/releases/0.17.0#changelog) for more details.
 
-	## Known issues
+		## Known issues
 
-	- `events_out_total` and `processed_events_total` ceased being published by
-	  sources and transforms. This will be fixed in a subsequent release, but
-	  these metrics have also been replaced by `component_sent_events_total`
-	  which is being implemented for all components.
-	"""
+		- `events_out_total` and `processed_events_total` ceased being published by
+		  sources and transforms. This will be fixed in a subsequent release, but
+		  these metrics have also been replaced by `component_sent_events_total`
+		  which is being implemented for all components.
+		"""
 
 	whats_next: [
 
 		{
-			title:       "Component metric standardization"
+			title: "Component metric standardization"
 			description: """
 				We are in the process of ensuring that all Vector components report a consistent set of metrics to make
 				it easier to monitor the performance of Vector.  These metrics are outlined in this new [instrumentation
@@ -38,7 +38,7 @@ releases: "0.17.0": {
 				"""
 		},
 		{
-			title:       "VRL iteration support"
+			title: "VRL iteration support"
 			description: """
 				A common request from users when the incoming log event shape is unknown, to be able to iterate over the
 				keys and values in those log events. We recently published an [RFC](\(urls.vector_rfc_8381)) for this and

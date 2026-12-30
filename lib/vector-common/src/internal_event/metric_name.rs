@@ -24,7 +24,6 @@ pub enum CounterName {
     BufferErrorsTotal,
     // Internal events from src/internal_events/
     AggregateEventsRecordedTotal,
-    AggregateFailedUpdates,
     AggregateFailedUpdatesTotal,
     AggregateFlushesTotal,
     ApiStartedTotal,
@@ -99,15 +98,12 @@ pub enum CounterName {
     SqsS3EventRecordIgnoredTotal,
     ComponentAllocatedBytesTotal,
     ComponentDeallocatedBytesTotal,
-    MemoryEnrichmentTableFailedInsertions,
     MemoryEnrichmentTableFailedInsertionsTotal,
-    MemoryEnrichmentTableFailedReads,
     MemoryEnrichmentTableFailedReadsTotal,
     MemoryEnrichmentTableFlushesTotal,
     MemoryEnrichmentTableInsertionsTotal,
     MemoryEnrichmentTableReadsTotal,
     MemoryEnrichmentTableRemovedTotal,
-    MemoryEnrichmentTableTtlExpirations,
     MemoryEnrichmentTableTtlExpirationsTotal,
     ComponentCpuUsageNsTotal,
     DatadogLogsEventsTruncatedTotal,
@@ -395,7 +391,6 @@ impl CounterName {
             Self::BufferDiscardedBytesTotal => "buffer_discarded_bytes_total",
             Self::BufferErrorsTotal => "buffer_errors_total",
             Self::AggregateEventsRecordedTotal => "aggregate_events_recorded_total",
-            Self::AggregateFailedUpdates => "aggregate_failed_updates",
             Self::AggregateFailedUpdatesTotal => "aggregate_failed_updates_total",
             Self::AggregateFlushesTotal => "aggregate_flushes_total",
             Self::ApiStartedTotal => "api_started_total",
@@ -478,13 +473,9 @@ impl CounterName {
             Self::SqsS3EventRecordIgnoredTotal => "sqs_s3_event_record_ignored_total",
             Self::ComponentAllocatedBytesTotal => "component_allocated_bytes_total",
             Self::ComponentDeallocatedBytesTotal => "component_deallocated_bytes_total",
-            Self::MemoryEnrichmentTableFailedInsertions => {
-                "memory_enrichment_table_failed_insertions"
-            }
             Self::MemoryEnrichmentTableFailedInsertionsTotal => {
                 "memory_enrichment_table_failed_insertions_total"
             }
-            Self::MemoryEnrichmentTableFailedReads => "memory_enrichment_table_failed_reads",
             Self::MemoryEnrichmentTableFailedReadsTotal => {
                 "memory_enrichment_table_failed_reads_total"
             }
@@ -494,7 +485,6 @@ impl CounterName {
             }
             Self::MemoryEnrichmentTableReadsTotal => "memory_enrichment_table_reads_total",
             Self::MemoryEnrichmentTableRemovedTotal => "memory_enrichment_table_removed_total",
-            Self::MemoryEnrichmentTableTtlExpirations => "memory_enrichment_table_ttl_expirations",
             Self::MemoryEnrichmentTableTtlExpirationsTotal => {
                 "memory_enrichment_table_ttl_expirations_total"
             }
@@ -543,34 +533,18 @@ pub fn all_metrics() -> impl Iterator<Item = (&'static str, InternalMetricKind)>
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use strum::IntoEnumIterator;
 
     use super::CounterName;
 
     #[test]
-    fn counters_end_in_total_except_deprecated() {
-        // Deprecated legacy aliases of `_total` successors, still emitted for
-        // backward compatibility.
-        let mut exempt = HashSet::from([
-            "memory_enrichment_table_failed_insertions",
-            "memory_enrichment_table_failed_reads",
-            "memory_enrichment_table_ttl_expirations",
-            "aggregate_failed_updates",
-        ]);
-
+    fn counters_end_in_total() {
         for variant in CounterName::iter() {
             let name = CounterName::as_str(variant);
-            if name.ends_with("_total") {
-                continue;
-            }
             assert!(
-                exempt.remove(name),
-                "counter `{name}` must end in `_total` or be listed as exempt"
+                name.ends_with("_total"),
+                "counter `{name}` must end in `_total`"
             );
         }
-
-        assert!(exempt.is_empty(), "exempt counters not emitted: {exempt:?}");
     }
 }

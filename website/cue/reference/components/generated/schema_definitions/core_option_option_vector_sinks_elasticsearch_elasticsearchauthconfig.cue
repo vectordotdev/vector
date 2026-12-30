@@ -3,7 +3,7 @@ package metadata
 _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::ElasticsearchAuthConfig>": object: options: {
 	access_key_id: {
 		description:   "The AWS access key ID."
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      true
 		type: string: examples: ["AKIAIOSFODNN7EXAMPLE"]
 	}
@@ -13,13 +13,13 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 
 			[iam_role]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles.html
 			"""
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      true
 		type: string: examples: ["arn:aws:iam::123456789098:role/my_role"]
 	}
 	credentials_file: {
 		description:   "Path to the credentials file."
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      true
 		type: string: examples: ["/my/aws/credentials"]
 	}
@@ -29,13 +29,13 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 
 			[external_id]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-user_externalid.html
 			"""
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      false
 		type: string: examples: ["randomEXAMPLEidString"]
 	}
 	imds: {
 		description:   "Configuration for authenticating with AWS through IMDS."
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      false
 		type:          _schemaDefinitions["vector::aws::auth::ImdsAuthentication"]
 	}
@@ -45,7 +45,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 
 			Relevant when the default credentials chain or `assume_role` is used.
 			"""
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      false
 		type: uint: {
 			examples: [
@@ -56,7 +56,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 	}
 	password: {
 		description:   "Basic authentication password."
-		relevant_when: "strategy = \"basic\""
+		relevant_when: #"strategy = "basic""#
 		required:      true
 		type: string: examples: ["${ELASTICSEARCH_PASSWORD}", "password"]
 	}
@@ -66,7 +66,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 
 			Used to select AWS credentials from a provided credentials file.
 			"""
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      false
 		type: string: {
 			default: "default"
@@ -84,7 +84,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 
 			[aws_region]: https://docs.aws.amazon.com/general/latest/gr/rande.html#regional-endpoints
 			"""
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      false
 		type: string: examples: [
 			"us-west-2"
@@ -92,7 +92,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 	}
 	secret_access_key: {
 		description:   "The AWS secret access key."
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      true
 		type: string: examples: ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]
 	}
@@ -105,7 +105,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 
 			[role_session_name]: https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html
 			"""
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      false
 		type: string: examples: ["vector-indexer-role"]
 	}
@@ -114,7 +114,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 			The AWS session token.
 			See [AWS temporary credentials](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_use-resources.html)
 			"""
-		relevant_when: "strategy = \"aws\""
+		relevant_when: #"strategy = "aws""#
 		required:      false
 		type: string: examples: ["AQoDYXdz...AQoDYXdz..."]
 	}
@@ -132,7 +132,7 @@ _schemaDefinitions: "core::option::Option<vector::sinks::elasticsearch::Elastics
 	}
 	user: {
 		description:   "Basic authentication username."
-		relevant_when: "strategy = \"basic\""
+		relevant_when: #"strategy = "basic""#
 		required:      true
 		type: string: examples: ["${ELASTICSEARCH_USERNAME}", "username"]
 	}

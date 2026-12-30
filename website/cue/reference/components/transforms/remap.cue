@@ -29,7 +29,7 @@ components: transforms: "remap": {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.remap.configuration
@@ -73,7 +73,7 @@ components: transforms: "remap": {
 	how_it_works: {
 		remap_language: {
 			title: "Vector Remap Language"
-			body:  #"""
+			body: #"""
 				The Vector Remap Language (VRL) is a restrictive, fast, and safe language we
 				designed specifically for mapping observability data. It avoids the need to
 				chain together many fundamental Vector transforms to accomplish rudimentary
@@ -88,7 +88,7 @@ components: transforms: "remap": {
 		}
 		event_data_model: {
 			title: "Event Data Model"
-			body:  """
+			body: """
 				You can use the remap transform to handle all event types (log, metric, trace).
 				The `remap` transform cannot convert from one event type to another, the input type must match the output type.
 				For example, a log event can only be remap-ed and outputted as a log event and cannot be converted to a metric.
@@ -121,9 +121,9 @@ components: transforms: "remap": {
 				`aggregated_summary` | Read | `.aggregated_summary.quantiles`, an array of `{quantile, value}` objects, plus `.aggregated_summary.count` and `.aggregated_summary.sum`.
 				`sketch` | Read | Summary statistics only: `.sketch.count`, `.sketch.min`, `.sketch.max`, `.sketch.sum`, and `.sketch.avg`.
 
-				It's important to note that if you try to perform a disallowed action, such as deleting the `type`
-				field using `del(.type)`, Vector doesn't abort the VRL program or throw an error. Instead, it ignores
-				the disallowed action.
+				If a program makes a metric edit that Vector can't apply, such as deleting the `name` field with `del(.name)`,
+				Vector ignores that edit, applies the rest, and doesn't throw an error. This behavior is deprecated. For migration
+				steps, see the [ignored metric edits deprecation notice](/deprecations/#remap-ignored-metric-edits).
 				"""
 		}
 		metric_values: {
@@ -176,7 +176,7 @@ components: transforms: "remap": {
 		}
 		lazy_event_mutation: {
 			title: "Lazy Event Mutation"
-			body:  #"""
+			body: #"""
 				When you make changes to an event through VRL's path assignment syntax, the change
 				isn't immediately applied to the actual event. If the program fails to run to
 				completion, any changes made until that point are dropped and the event is kept in

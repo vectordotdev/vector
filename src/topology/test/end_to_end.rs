@@ -76,11 +76,11 @@ async fn http_to_http(status: StatusCode, response: StatusCode) {
 [sources.in]
 type = "http_server"
 address = "{address1}"
-acknowledgements.enabled = true
 
 [sinks.out]
 type = "http"
 inputs = ["in"]
+acknowledgements.enabled = true
 encoding.codec = "json"
 uri = "{sink_uri}"
 "#,
@@ -152,14 +152,14 @@ sources:
   in:
     type: http_server
     address: "{address}"
-    acknowledgements:
-      enabled: true
     decoding:
       codec: json
 sinks:
   out:
     type: http
     inputs: [in]
+    acknowledgements:
+      enabled: true
     uri: "{sink_base}/{{{{ route }}}}"
     encoding:
       codec: json

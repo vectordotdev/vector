@@ -13,7 +13,7 @@ releases: "0.24.2": {
 		"""
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now properly encodes rate metrics received from the
@@ -22,7 +22,7 @@ releases: "0.24.2": {
 			pr_numbers: [14741]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				The `expire_metrics_secs` setting is now correctly applied to expire timeseries not
@@ -31,7 +31,7 @@ releases: "0.24.2": {
 			pr_numbers: [14741]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Options that take a field name (like the global `timestamp_key` option) can now be
@@ -40,7 +40,7 @@ releases: "0.24.2": {
 			pr_numbers: [14421]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL now longer returns an incorrect invalid type error for closures ("block returns

@@ -13,7 +13,7 @@ releases: "0.32.2": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				AWS components again allow use of `assume_role` for authentication without an

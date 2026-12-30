@@ -10,7 +10,7 @@ remap: {
 		characteristics: remap.#Characteristics
 	}
 
-	concepts: [Name=string]: #Concept & {
+	concepts: [string]~(Name,_): #Concept & {
 		name: Name
 	}
 }
