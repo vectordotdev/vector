@@ -37,7 +37,7 @@ components: sources: snmp: {
 
 	support: {
 		requirements: [
-			"OIDs must be configured in dotted numeric form. MIB names are not resolved.",
+			"OIDs must be numeric. MIB names, such as `sysUpTime`, are not supported.",
 		]
 
 		warnings: []
@@ -49,63 +49,116 @@ components: sources: snmp: {
 
 	configuration: generated.components.sources.snmp.configuration
 
+	examples: [
+		{
+			title: "Collect uptime and interface traffic"
+			configuration: {
+				endpoints: ["udp://192.168.1.1:161"]
+				community: "public"
+				fields: [
+					{
+						name:   "sys_name"
+						oid:    "1.3.6.1.2.1.1.5.0"
+						is_tag: true
+					},
+					{
+						name:  "uptime_seconds"
+						oid:   "1.3.6.1.2.1.1.3.0"
+						scale: 0.01
+					},
+				]
+				tables: [
+					{
+						name: "interface"
+						inherit_tags: ["sys_name"]
+						columns: [
+							{
+								name:   "name"
+								oid:    "1.3.6.1.2.1.31.1.1.1.1"
+								is_tag: true
+							},
+							{
+								name: "in_octets"
+								oid:  "1.3.6.1.2.1.31.1.1.1.6"
+							},
+						]
+					},
+				]
+			}
+			input: ""
+			output: [
+				{
+					metric: {
+						kind:      "absolute"
+						name:      "uptime_seconds"
+						namespace: "snmp"
+						tags: {
+							endpoint: "udp://192.168.1.1:161"
+							sys_name: "router1"
+						}
+						gauge: value: 86400.0
+					}
+				},
+				{
+					metric: {
+						kind:      "absolute"
+						name:      "interface_in_octets"
+						namespace: "snmp"
+						tags: {
+							endpoint: "udp://192.168.1.1:161"
+							index:    "1"
+							name:     "eth0"
+							sys_name: "router1"
+						}
+						counter: value: 5000.0
+					}
+				},
+				{
+					metric: {
+						kind:      "absolute"
+						name:      "up"
+						namespace: "snmp"
+						tags: endpoint: "udp://192.168.1.1:161"
+						gauge: value: 1.0
+					}
+				},
+			]
+		},
+	]
+
 	how_it_works: {
-		polling: {
-			title: "Polling"
+		unreachable_devices: {
+			title: "Unreachable devices"
 			body: """
-				The source polls every endpoint on its own timer, once per scrape interval, so a slow
-				or unreachable agent does not delay the others. If a poll takes longer than the
-				interval, the next one starts at the following multiple of the interval.
-
-				Scalar `fields` are fetched with GET requests. Each table column is walked
-				with GETBULK requests for SNMP `v2c` and `v3`, and with GETNEXT requests for `v1`.
-
-				A failed request is retried up to `retries` times on a new session. If the agent does
-				not respond to the first request of a poll at all, the rest of the poll is skipped.
-
-				Metrics are not sent with incomplete tags. If a table column cannot be walked, the
-				table is skipped for that poll. If the request for a scalar tag fails, the scalar
-				metrics and the tables that inherit the tag are skipped.
+				After each poll, the `up` metric shows whether the device responded: `1` if it did, or
+				`0` if it did not. A slow or unreachable device does not delay the others.
 				"""
 		}
-		metric_names: {
-			title: "Metric names and tags"
+		text_values: {
+			title: "Text values"
 			body: """
-				A scalar field produces a metric named after the field. A table column produces a
-				metric named after the table and the column, joined with an underscore, such as
-				`interface_in_octets`. Every metric uses the configured `namespace`.
-
-				Fields and columns with `is_tag` set become tags instead of metrics. Scalar tags
-				are added to every scalar metric, and to table metrics whose table lists them in
-				`inherit_tags`. Table tag columns are added to the metrics of the same row, along
-				with the row index in the tag set by `index_tag`.
+				Metric values must be numbers. To use a text value, such as an interface name, set
+				`is_tag` to add it as a tag. If a device reports a number as text, set `conversion` to
+				`int` or `float`.
 				"""
 		}
-		value_types: {
-			title: "Value types"
+		missing_metrics: {
+			title: "Missing metrics"
 			body: """
-				`Counter32` and `Counter64` values become counters. `Integer`, `Gauge32`,
-				`Unsigned32`, and `TimeTicks` values become gauges. Set `metric_type` to override
-				this.
-
-				Metric values must be numeric. Octet strings can be used as tags, or converted to
-				numbers with the `int` and `float` conversions, which reject text such as `nan` that
-				is not a finite number. Printable UTF-8 octet strings are
-				used as is, and any other octet strings are hex-encoded, so they can be decoded in
-				a `remap` transform with `decode_base16`. Use the `hwaddr` and `ipaddr`
-				conversions to format hardware and IP addresses.
+				If a request for a tag or a table column fails, the metrics that depend on it are
+				skipped until the next poll. This avoids sending metrics with missing tags.
 				"""
 		}
 	}
 
 	output: metrics: {
 		up: {
-			description:       "Whether the agent responded to at least one request during the poll."
+			description:       "Whether the device responded during the last poll: `1` if it did, `0` if it did not."
 			type:              "gauge"
 			default_namespace: "snmp"
 			tags: {
 				endpoint: {
-					description: "The endpoint of the agent, as configured. The tag name is set by `endpoint_tag`."
+					description: "The device the metric came from. Set `endpoint_tag` to rename this tag."
 					required:    false
 					examples:    ["udp://192.168.1.1:161"]
 				}

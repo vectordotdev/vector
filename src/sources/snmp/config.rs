@@ -21,16 +21,14 @@ const DEFAULT_COMMUNITY: &str = "public";
 #[serde_as]
 #[configurable_component(source(
     "snmp",
-    "Collect metrics from network devices and other agents using SNMP."
+    "Collect metrics from routers, switches, and other devices using SNMP."
 ))]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SnmpConfig {
-    /// SNMP agents to poll.
+    /// The devices to poll.
     ///
-    /// Each endpoint is a host name or IP address with an optional port, optionally prefixed with
-    /// `udp://`. The port defaults to `161`. Only UDP is supported. Credentials such as
-    /// `public@host` are rejected: set them in `community` or `usm`.
+    /// Each endpoint is a host name or IP address, with an optional port. The default port is `161`.
     #[configurable(metadata(docs::examples = "udp://192.168.1.1:161"))]
     #[configurable(metadata(docs::examples = "10.0.0.2"))]
     #[configurable(metadata(docs::examples = "[2001:db8::1]:1161"))]
@@ -43,41 +41,35 @@ pub struct SnmpConfig {
     #[configurable(metadata(docs::human_name = "Scrape Interval"))]
     pub scrape_interval: Duration,
 
-    /// The timeout for each SNMP request.
-    ///
-    /// A request that times out is retried up to `retries` times.
+    /// The time to wait for a response before a request is retried.
     #[serde(default = "default_scrape_timeout")]
     #[serde_as(as = "serde_with::DurationSecondsWithFrac<f64>")]
     #[serde(rename = "scrape_timeout_secs")]
     #[configurable(metadata(docs::human_name = "Scrape Timeout"))]
     pub scrape_timeout: Duration,
 
-    /// The number of times a failed request is retried.
-    ///
-    /// If the agent does not respond to the first request of a poll or to any of its retries, it is
-    /// considered unreachable, and the rest of the poll is skipped.
+    /// The number of times to retry a failed request.
     #[serde(default = "default_retries")]
     pub retries: u32,
 
-    /// The SNMP protocol version to use.
+    /// The SNMP version to use.
     #[serde(default)]
     pub version: SnmpVersion,
 
-    /// The community string used to authenticate with the agents.
+    /// The community string to use with SNMP `v1` and `v2c`.
     ///
-    /// Only allowed with SNMP versions `v1` and `v2c`. By default, `public` is used.
+    /// Defaults to `public`. Not allowed with `v3`.
     #[configurable(metadata(docs::examples = "public"))]
     pub community: Option<SensitiveString>,
 
-    /// The maximum number of variable bindings to request in each GETBULK request while walking a
-    /// table.
+    /// The number of values to request at a time when reading a table.
     ///
-    /// Only used with SNMP versions `v2c` and `v3`. Version `v1` walks tables with GETNEXT, which
-    /// returns one variable binding per request.
+    /// Higher values read large tables with fewer requests. Use a lower value if a device has trouble
+    /// with large responses. This has no effect with SNMP `v1`.
     #[serde(default = "default_max_repetitions")]
     pub max_repetitions: u32,
 
-    /// `SNMPv3` security settings.
+    /// Required when `version` is `v3`. Not allowed with other versions.
     pub usm: Option<UsmConfig>,
 
     /// The namespace for the metrics emitted by the source.
@@ -86,14 +78,14 @@ pub struct SnmpConfig {
     #[serde(default = "default_namespace")]
     pub namespace: String,
 
-    /// The name of the tag that holds the endpoint of the polled agent.
+    /// The name of the tag that shows which device a metric came from.
     ///
-    /// The tag value is the endpoint exactly as configured. If set to an empty string, the tag is
+    /// The tag value is the endpoint, as written in `endpoints`. If set to an empty string, the tag is
     /// not added.
     #[serde(default = "default_endpoint_tag")]
     pub endpoint_tag: String,
 
-    /// Tags added to every metric emitted by the source.
+    /// Tags to add to every metric.
     #[serde(default)]
     #[configurable(metadata(
         docs::additional_props_description = "A tag name and its value.",
@@ -101,43 +93,38 @@ pub struct SnmpConfig {
     ))]
     pub tags: BTreeMap<String, String>,
 
-    /// Scalar values to fetch with SNMP GET.
+    /// Single values to collect from each device, such as its name or uptime.
     ///
-    /// Each value is emitted as a metric named after the field, unless the field is a tag.
-    /// Fields marked as tags are added to every scalar metric from the same agent, and to table
-    /// metrics that list them in `inherit_tags`.
+    /// Set `fields`, `tables`, or both.
     #[serde(default)]
-    #[configurable(required_one_of = "fields_or_tables")]
     pub fields: Vec<FieldConfig>,
 
-    /// Tables to walk.
+    /// Tables to collect from each device, such as its network interfaces.
     ///
-    /// Each table row produces one metric per non-tag column. Metric names are the table name and
-    /// the column name joined with an underscore.
+    /// Each table row produces one metric for every column that is not a tag.
+    ///
+    /// Set `fields`, `tables`, or both.
     #[serde(default)]
-    #[configurable(required_one_of = "fields_or_tables")]
     pub tables: Vec<TableConfig>,
 }
 
-/// SNMP protocol version.
+/// SNMP version.
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum SnmpVersion {
-    /// SNMP version 1.
+    /// SNMP v1.
     V1,
 
-    /// SNMP version 2c.
+    /// SNMP v2c.
     #[default]
     V2c,
 
-    /// SNMP version 3, using the User-based Security Model configured in `usm`.
+    /// SNMP v3. Requires `usm`.
     V3,
 }
 
-/// User-based Security Model (USM) settings for SNMP version 3.
-///
-/// Required when `version` is `v3`, and rejected otherwise.
+/// Security settings for SNMP `v3`.
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -146,7 +133,7 @@ pub struct UsmConfig {
     #[configurable(metadata(docs::examples = "monitor"))]
     pub username: String,
 
-    /// The security level.
+    /// Whether to use authentication and encryption.
     #[serde(default)]
     pub security_level: SecurityLevel,
 
@@ -161,31 +148,29 @@ pub struct UsmConfig {
     #[configurable(metadata(docs::examples = "${SNMP_AUTH_PASSWORD}"))]
     pub auth_password: Option<SensitiveString>,
 
-    /// The privacy (encryption) protocol.
+    /// The encryption protocol.
     ///
     /// Required when `security_level` is `auth_priv`.
     pub privacy_protocol: Option<PrivacyProtocol>,
 
-    /// The privacy (encryption) password.
+    /// The encryption password.
     ///
     /// Required when `security_level` is `auth_priv`.
     #[configurable(metadata(docs::examples = "${SNMP_PRIV_PASSWORD}"))]
     pub privacy_password: Option<SensitiveString>,
 
-    /// The context name.
+    /// The context name. Only needed if the device requires one.
     #[configurable(metadata(docs::examples = "vlan-10"))]
     pub context_name: Option<String>,
 
-    /// The method used to extend a localized privacy key when it is shorter than the privacy
-    /// protocol requires.
+    /// The method for extending an encryption key that is too short for the encryption protocol.
     ///
     /// Required for `aes192` with `md5` or `sha1`, and for `aes256` with `md5`, `sha1`, or `sha224`.
-    /// It has no effect with other protocols. Agents differ in which method they implement, so set
-    /// this to match the agent.
+    /// Set it to the method your device uses.
     pub key_extension: Option<KeyExtension>,
 }
 
-/// `SNMPv3` security level.
+/// SNMP v3 security level.
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -205,100 +190,97 @@ pub enum SecurityLevel {
     AuthPriv,
 }
 
-/// `SNMPv3` authentication protocol.
+/// SNMP v3 authentication protocol.
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthProtocol {
-    /// HMAC-MD5-96.
+    /// MD5.
     Md5,
 
-    /// HMAC-SHA-96.
+    /// SHA-1.
     Sha1,
 
-    /// HMAC-SHA-224.
+    /// SHA-224.
     Sha224,
 
-    /// HMAC-SHA-256.
+    /// SHA-256.
     Sha256,
 
-    /// HMAC-SHA-384.
+    /// SHA-384.
     Sha384,
 
-    /// HMAC-SHA-512.
+    /// SHA-512.
     Sha512,
 }
 
-/// `SNMPv3` privacy protocol.
+/// SNMP v3 encryption protocol.
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum PrivacyProtocol {
-    /// DES in CBC mode.
+    /// DES.
     Des,
 
-    /// AES-128 in CFB mode.
+    /// AES-128.
     Aes128,
 
-    /// AES-192 in CFB mode.
+    /// AES-192.
     Aes192,
 
-    /// AES-256 in CFB mode.
+    /// AES-256.
     Aes256,
 }
 
-/// Privacy key extension method.
+/// Encryption key extension method.
 #[configurable_component]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyExtension {
-    /// The method from draft-blumenthal-aes-usm-04, used by Net-SNMP and most agents.
+    /// The Blumenthal method, used by Net-SNMP and most devices.
     Blumenthal,
 
-    /// The method from draft-reeder-snmpv3-usm-3desede-00, used by some Cisco devices.
+    /// The Reeder method, used by some Cisco devices.
     Reeder,
 }
 
-/// A value fetched from an agent.
+/// A value to collect.
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct FieldConfig {
     /// The name of the metric or tag.
     ///
-    /// For table columns, the metric name is prefixed with the table name.
+    /// Metrics from a table column also start with the table name, such as `interface_in_octets`.
     #[configurable(metadata(docs::examples = "uptime"))]
     pub name: String,
 
-    /// The object identifier in dotted numeric form.
+    /// The numeric OID of the value.
     ///
-    /// For scalar fields, this is the full OID of the instance, usually ending in `.0`.
-    /// For table columns, this is the OID of the column, and each row's index is the remainder
-    /// of the OIDs returned by the walk.
+    /// For a single value, use the full OID, which usually ends in `.0`. For a table column, use the
+    /// OID of the column.
     #[configurable(metadata(docs::examples = "1.3.6.1.2.1.1.3.0"))]
     pub oid: String,
 
-    /// Whether the value is used as a tag instead of being emitted as a metric.
+    /// Whether to use the value as a tag instead of a metric.
     #[serde(default)]
     pub is_tag: bool,
 
-    /// Converts the value before it is used.
+    /// How to convert the value.
     ///
-    /// Without a conversion, octet strings that are printable UTF-8 text are used as is, and any
-    /// other octet strings are hex-encoded.
+    /// By default, text is used as is, and binary data is hex-encoded.
     pub conversion: Option<Conversion>,
 
-    /// A factor that the value is multiplied by after any conversion.
+    /// A number to multiply the value by.
     ///
-    /// Use it for agents that report values in scaled units, such as hundredths of a second.
-    /// Not allowed for tags.
+    /// For example, use `0.01` to convert hundredths of a second to seconds. Not allowed for tags.
     #[configurable(metadata(docs::examples = 0.01))]
     pub scale: Option<f64>,
 
-    /// Overrides the metric type derived from the SNMP type.
+    /// The type of metric to emit.
     ///
-    /// By default, `Counter32` and `Counter64` values become counters and all other numeric values
-    /// become gauges. Not allowed for tags.
+    /// By default, SNMP counters become counters, and all other numbers become gauges. Not allowed for
+    /// tags.
     pub metric_type: Option<MetricTypeOverride>,
 }
 
@@ -307,19 +289,16 @@ pub struct FieldConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Conversion {
-    /// Formats an octet string as a colon-separated hardware address, such as
-    /// `00:1a:2b:3c:4d:5e`. An empty octet string produces no tag. Only allowed for tags.
+    /// Formats binary data as a MAC address, such as `00:1a:2b:3c:4d:5e`. Only allowed for tags.
     Hwaddr,
 
-    /// Formats a 4-byte or 16-byte octet string as an IPv4 or IPv6 address.
-    /// An empty octet string produces no tag. Only allowed for tags.
+    /// Formats binary data as an IPv4 or IPv6 address. Only allowed for tags.
     Ipaddr,
 
-    /// Parses text as a number and truncates it to an integer. Values that are already integers are
-    /// unchanged.
+    /// Converts text to a whole number, dropping any fraction.
     Int,
 
-    /// Parses text as a floating-point number. Values that are already numbers are unchanged.
+    /// Converts text to a decimal number.
     Float,
 }
 
@@ -328,35 +307,39 @@ pub enum Conversion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum MetricTypeOverride {
-    /// A monotonically increasing counter.
+    /// A counter, for values that only increase.
     Counter,
 
     /// A gauge.
     Gauge,
 }
 
-/// A table to walk.
+/// A table to collect.
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct TableConfig {
-    /// The name of the table, used as the prefix of its metric names.
+    /// The name of the table.
+    ///
+    /// Metric names start with the table name.
     #[configurable(metadata(docs::examples = "interface"))]
     pub name: String,
 
-    /// The name of the tag that holds the row index.
+    /// The name of the tag that shows which table row a metric came from.
     ///
-    /// The index is the part of each returned OID after the column OID, in dotted form.
-    /// If set to an empty string, the tag is not added.
+    /// The tag value is the SNMP index of the row, such as an interface number. If set to an empty
+    /// string, the tag is not added.
     #[serde(default = "default_index_tag")]
     pub index_tag: String,
 
-    /// Names of scalar fields marked as tags to add to every metric of this table.
+    /// Tags from `fields` to add to the metrics of this table.
+    ///
+    /// List the names of fields that have `is_tag` set.
     #[serde(default)]
     #[configurable(metadata(docs::examples = "inherit_tags_example()"))]
     pub inherit_tags: Vec<String>,
 
-    /// The columns to walk.
+    /// The columns to collect.
     pub columns: Vec<FieldConfig>,
 }
 

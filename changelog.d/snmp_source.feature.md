@@ -1,3 +1,3 @@
-Added a new `snmp` source that polls SNMP agents (v1, v2c, and v3) for scalar values and tables and emits them as metrics.
+Added a new `snmp` source that collects metrics from routers, switches, and other devices using SNMP v1, v2c, and v3.
 
 authors: meirdev

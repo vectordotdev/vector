@@ -1,6 +1,6 @@
 ---
 title: SNMP
-description: Collect metrics from network devices and other agents using [SNMP](https://en.wikipedia.org/wiki/Simple_Network_Management_Protocol)
+description: Collect metrics from routers, switches, and other devices using [SNMP](https://en.wikipedia.org/wiki/Simple_Network_Management_Protocol)
 component_kind: source
 layout: component
 tags: ["snmp", "network", "component", "source", "metrics"]
