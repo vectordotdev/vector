@@ -47,7 +47,18 @@ components: sources: snmp: {
 		platform_name: null
 	}
 
-	configuration: generated.components.sources.snmp.configuration
+	configuration: generated.components.sources.snmp.configuration & {
+		// At least one is required, and both can be set. This makes the generated examples include
+		// `fields`. It is not set in the Rust code, where it would make the two mutually exclusive.
+		fields: {
+			required_one_of:       ["fields", "tables"]
+			required_one_of_group: "fields or tables"
+		}
+		tables: {
+			required_one_of:       ["fields", "tables"]
+			required_one_of_group: "fields or tables"
+		}
+	}
 
 	examples: [
 		{
@@ -145,8 +156,8 @@ components: sources: snmp: {
 		missing_metrics: {
 			title: "Missing metrics"
 			body: """
-				If a request for a tag or a table column fails, the metrics that depend on it are
-				skipped until the next poll. This avoids sending metrics with missing tags.
+				If a tag or a table column cannot be read or converted, the metrics that depend on it
+				are skipped until the next poll. This avoids sending metrics with missing tags.
 				"""
 		}
 	}

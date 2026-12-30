@@ -186,8 +186,11 @@ pub(super) struct Agent {
     next_request_id: i32,
     /// The address used by the latest session.
     address: Option<SocketAddr>,
-    /// Whether `address` has responded and should be used again for the next session.
-    address_responds: bool,
+    /// Whether the next session should use another of the host's addresses.
+    try_next_address: bool,
+    /// Whether the agent has responded during the current poll. From then on the poll stays on the
+    /// same address, because the host's addresses may belong to different agents.
+    responded: bool,
 }
 
 impl Agent {
@@ -205,7 +208,8 @@ impl Agent {
             session: None,
             next_request_id: 1,
             address: None,
-            address_responds: false,
+            try_next_address: false,
+            responded: false,
         }
     }
 
@@ -214,6 +218,7 @@ impl Agent {
     /// Failures of individual requests are collected in the outcome instead of aborting the poll,
     /// unless the agent does not respond at all.
     pub(super) async fn poll(&mut self, plan: &PollPlan) -> PollOutcome {
+        self.responded = false;
         let mut outcome = PollOutcome::default();
         let endpoint = self.endpoint.clone();
         let builder = MetricBuilder {
@@ -223,15 +228,11 @@ impl Agent {
         };
 
         let scalars = self.fetch_scalars(plan, &mut outcome).await;
-        let (scalar_tags, scalar_values) = resolve_scalars(plan, &scalars, &mut outcome);
-        // Tags that the agent may well have, but whose request failed. Metrics that should carry
-        // one of them are skipped, because without it they would form new series.
-        let unknown_tags: HashSet<&str> = plan
-            .fields
-            .iter()
-            .filter(|field| field.is_tag && scalars.failed.contains(&field.oid))
-            .map(|field| field.name.as_str())
-            .collect();
+        let ResolvedScalars {
+            tags: scalar_tags,
+            values: scalar_values,
+            unknown_tags,
+        } = resolve_scalars(plan, &scalars, &mut outcome);
 
         // Every scalar metric carries every scalar tag.
         if unknown_tags.is_empty() {
@@ -358,6 +359,7 @@ impl Agent {
                 tags.replace(index_tag.clone(), index.iter().join("."));
             }
             let mut values = Vec::new();
+            let mut has_unknown_tag = false;
             for (column, datum) in cells {
                 match resolve(column, datum) {
                     Ok(Resolved::Tag(value)) => {
@@ -365,11 +367,17 @@ impl Agent {
                     }
                     Ok(Resolved::Value(value)) => values.push((column, value)),
                     Ok(Resolved::Absent) => {}
-                    Err(reason) => outcome.value_errors.push(ValueError {
-                        field: format!("{}.{}", table.name, column.name),
-                        reason,
-                    }),
+                    Err(reason) => {
+                        has_unknown_tag |= column.is_tag;
+                        outcome.value_errors.push(ValueError {
+                            field: format!("{}.{}", table.name, column.name),
+                            reason,
+                        });
+                    }
                 }
+            }
+            if has_unknown_tag {
+                continue;
             }
             outcome
                 .metrics
@@ -442,7 +450,7 @@ impl Agent {
         loop {
             let error = match self.attempt(&request).await {
                 Ok(response) => {
-                    self.address_responds = true;
+                    self.responded = true;
                     return Ok(response);
                 }
                 Err(error) => error,
@@ -457,9 +465,8 @@ impl Agent {
             // response to the next one.
             self.session = None;
             resynced = false;
+            self.try_next_address = !self.responded;
             if retries_left == 0 {
-                // The host may have moved to another of its addresses.
-                self.address_responds = false;
                 return Err(error);
             }
             retries_left -= 1;
@@ -505,14 +512,23 @@ impl Agent {
 
     async fn session(&mut self) -> Result<&mut AsyncSession, PollError> {
         if self.session.is_none() {
-            let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
-                .await
-                .map_err(|source| PollError::Connect { source })?
-                .collect();
-            let destination = select_address(&addresses, self.address, self.address_responds)
-                .ok_or_else(|| PollError::Connect {
-                    source: io::Error::new(io::ErrorKind::NotFound, "host has no addresses"),
-                })?;
+            let destination = match self.address {
+                Some(address) if self.responded => address,
+                current => {
+                    let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
+                        .await
+                        .map_err(|source| PollError::Connect { source })?
+                        .collect();
+                    select_address(&addresses, current, self.try_next_address).ok_or_else(|| {
+                        PollError::Connect {
+                            source: io::Error::new(
+                                io::ErrorKind::NotFound,
+                                "host has no addresses",
+                            ),
+                        }
+                    })?
+                }
+            };
             self.address = Some(destination);
             let community = self.settings.community.inner().as_bytes();
             let request_id = self.next_request_id;
@@ -542,52 +558,68 @@ impl Agent {
     }
 }
 
-/// Picks the address for a new session.
+/// Picks the address for a new session: `current`, or the one after it if `try_next` is set.
 ///
 /// A host can have addresses that the agent does not listen on, such as an IPv6 address for an
-/// IPv4-only agent. An address that responds is kept, otherwise the next one is tried.
+/// IPv4-only agent.
 fn select_address(
     addresses: &[SocketAddr],
     current: Option<SocketAddr>,
-    responds: bool,
+    try_next: bool,
 ) -> Option<SocketAddr> {
     let position = addresses
         .iter()
         .position(|address| Some(*address) == current);
     match position {
-        Some(position) if responds => addresses.get(position),
-        Some(position) => addresses.get(position + 1).or_else(|| addresses.first()),
+        Some(position) if try_next => addresses.get(position + 1).or_else(|| addresses.first()),
+        Some(position) => addresses.get(position),
         None => addresses.first(),
     }
     .copied()
 }
 
+#[derive(Default)]
+struct ResolvedScalars<'a> {
+    tags: MetricTags,
+    values: Vec<(String, MetricValue)>,
+    /// Tags whose request or conversion failed. Metrics that should carry one of them are skipped,
+    /// because without it they would form new series.
+    unknown_tags: HashSet<&'a str>,
+}
+
 /// Splits the scalar fields into tags and named metric values.
-fn resolve_scalars(
-    plan: &PollPlan,
+fn resolve_scalars<'a>(
+    plan: &'a PollPlan,
     scalars: &Scalars,
     outcome: &mut PollOutcome,
-) -> (MetricTags, Vec<(String, MetricValue)>) {
-    let mut tags = MetricTags::default();
-    let mut values = Vec::new();
+) -> ResolvedScalars<'a> {
+    let mut resolved = ResolvedScalars::default();
     for field in &plan.fields {
         // Several fields may share an OID, such as a raw and a scaled copy of one value.
         let Some(datum) = scalars.values.get(&field.oid).cloned() else {
+            if field.is_tag && scalars.failed.contains(&field.oid) {
+                resolved.unknown_tags.insert(&field.name);
+            }
             continue;
         };
         match resolve(field, datum) {
             Ok(Resolved::Tag(value)) => {
-                tags.replace(field.name.clone(), value);
+                resolved.tags.replace(field.name.clone(), value);
             }
-            Ok(Resolved::Value(value)) => values.push((field.name.clone(), value)),
+            Ok(Resolved::Value(value)) => resolved.values.push((field.name.clone(), value)),
             Ok(Resolved::Absent) => {}
-            Err(reason) => outcome.value_errors.push(ValueError {
-                field: field.name.clone(),
-                reason,
-            }),
+            Err(reason) => {
+                if field.is_tag {
+                    resolved.unknown_tags.insert(&field.name);
+                }
+                outcome.value_errors.push(ValueError {
+                    field: field.name.clone(),
+                    reason,
+                });
+            }
         }
     }
-    (tags, values)
+    resolved
 }
 
 enum Resolved {
@@ -701,12 +733,42 @@ mod tests {
         let addresses = [first, second];
 
         assert_eq!(select_address(&addresses, None, false), Some(first));
-        assert_eq!(select_address(&addresses, Some(first), true), Some(first));
-        assert_eq!(select_address(&addresses, Some(first), false), Some(second));
-        assert_eq!(select_address(&addresses, Some(second), false), Some(first));
+        assert_eq!(select_address(&addresses, Some(first), false), Some(first));
+        assert_eq!(select_address(&addresses, Some(first), true), Some(second));
+        assert_eq!(select_address(&addresses, Some(second), true), Some(first));
         // The host no longer resolves to the address that was in use.
-        assert_eq!(select_address(&addresses, Some(other), true), Some(first));
+        assert_eq!(select_address(&addresses, Some(other), false), Some(first));
         assert_eq!(select_address(&[], None, false), None);
+    }
+
+    #[tokio::test]
+    async fn stays_on_the_address_that_responded() {
+        // Nothing listens on the port, so every request fails.
+        let resolved = SocketAddr::from(([127, 0, 0, 1], 1));
+        let responding = SocketAddr::from(([127, 0, 0, 2], 1));
+        let settings = SessionSettings {
+            version: SnmpVersion::V2c,
+            community: "public".to_string().into(),
+            security: None,
+            timeout: Duration::from_millis(100),
+            retries: 0,
+            max_repetitions: 10,
+        };
+        let mut agent = Agent::new(String::new(), "127.0.0.1".to_string(), 1, settings);
+        let oids = [NumericOid::parse("1.3.6.1").expect("OID should parse")];
+
+        // Once the agent has responded, the poll keeps its address, whatever the host resolves to.
+        agent.address = Some(responding);
+        agent.responded = true;
+        assert!(agent.request(Request::Get(&oids)).await.is_err());
+        assert_eq!(agent.address, Some(responding));
+        assert!(!agent.try_next_address);
+
+        // Without a response, the next attempt moves on.
+        agent.responded = false;
+        assert!(agent.request(Request::Get(&oids)).await.is_err());
+        assert_eq!(agent.address, Some(resolved));
+        assert!(agent.try_next_address);
     }
 
     #[test]

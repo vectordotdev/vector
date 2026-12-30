@@ -14,8 +14,6 @@ sources:
     retries: 3
     scrape_interval_secs: 15
     scrape_timeout_secs: 5.0
-    tables:
-      - name: interface
     tags:
       site: dc1
     version: v2c

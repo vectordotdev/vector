@@ -799,6 +799,43 @@ fields:{failing}
 }
 
 #[tokio::test]
+async fn skips_metrics_when_a_tag_cannot_be_converted() {
+    let address = spawn_agent(b"secret").await;
+    // `sysName` and the name of every interface are text, so they cannot become numbers.
+    let config = parse(&format!(
+        r#"
+endpoints: ["udp://{address}"]
+community: secret
+fields:
+  - name: uptime
+    oid: 1.3.6.1.2.1.1.3.0
+  - name: sys_name
+    oid: 1.3.6.1.2.1.1.5.0
+    is_tag: true
+    conversion: int
+tables:
+  - name: inherits
+    inherit_tags: [sys_name]
+    columns: [{{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}]
+  - name: bad_column
+    columns:
+      - {{ name: descr, oid: 1.3.6.1.2.1.2.2.1.2, is_tag: true, conversion: int }}
+      - {{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}
+  - name: independent
+    columns: [{{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}]
+"#
+    ));
+
+    let outcome = poll_once(&config).await;
+    assert_eq!(
+        metric_names(&outcome),
+        ["independent_status", "independent_status", "up"]
+    );
+    // One error for the scalar, and one for each of the two rows.
+    assert_eq!(outcome.value_errors.len(), 3);
+}
+
+#[tokio::test]
 async fn keeps_metrics_when_a_tag_does_not_exist() {
     let address = spawn_agent(b"secret").await;
     let config = parse(&format!(
