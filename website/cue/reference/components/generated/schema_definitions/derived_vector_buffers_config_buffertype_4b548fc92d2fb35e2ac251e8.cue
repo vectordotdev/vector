@@ -1,6 +1,6 @@
 package metadata
 
-_schemaDefinitions: "derived::vector_buffers::config::BufferType::6c60e9549d874ce4350c077a": object: options: {
+_schemaDefinitions: "derived::vector_buffers::config::BufferType::4b548fc92d2fb35e2ac251e8": object: options: {
 	max_events: {
 		description:   "The maximum number of events allowed in the buffer."
 		relevant_when: "type = \"memory\""
@@ -58,6 +58,19 @@ _schemaDefinitions: "derived::vector_buffers::config::BufferType::6c60e9549d874c
 					The event will be intentionally dropped. This mode is typically used when performance is the
 					highest priority, and it is preferable to temporarily lose events rather than cause a
 					slowdown in the acceptance/consumption of events.
+					"""
+				reject: """
+					Drops the event and signals the failure back to the source.
+
+					Like `drop_newest`, the event is dropped instead of waiting for free space in the buffer.
+					Unlike `drop_newest`, the dropped event is acknowledged as errored rather than delivered, so a
+					source with acknowledgements enabled reports the failure to its client. For example, the
+					`http_server` source returns `500 Internal Server Error` rather than its configured success
+					code. As buffer pressure is transient, clients should treat this as a retriable error and back
+					off.
+
+					This applies to both `disk` and `memory` buffers. It differs from `drop_newest`, which remains
+					best-effort and acknowledges dropped events as delivered.
 					"""
 			}
 		}
