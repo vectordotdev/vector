@@ -1,6 +1,5 @@
 //! Implementation of the `http` sink.
 
-use std::collections::BTreeMap;
 use vector_lib::internal_event::emit;
 
 use crate::sinks::util::partitioner::render_partition_value;
@@ -11,8 +10,8 @@ use crate::template::ConfinedUriTemplate;
 
 pub(super) struct HttpSink<S> {
     service: S,
-    uri: ConfinedUriTemplate,
-    headers: BTreeMap<String, ConfinedTemplate>,
+    uri: Option<ConfinedUriTemplate>,
+    headers: Box<[ConfinedTemplate]>,
     batch_settings: BatcherSettings,
     request_builder: HttpRequestBuilder,
 }
@@ -27,8 +26,8 @@ where
     /// Creates a new `HttpSink`.
     pub(super) const fn new(
         service: S,
-        uri: ConfinedUriTemplate,
-        headers: BTreeMap<String, ConfinedTemplate>,
+        uri: Option<ConfinedUriTemplate>,
+        headers: Box<[ConfinedTemplate]>,
         batch_settings: BatcherSettings,
         request_builder: HttpRequestBuilder,
     ) -> Self {
@@ -94,17 +93,21 @@ where
 
 #[derive(Eq, PartialEq, Clone, Debug, Hash)]
 pub(super) struct PartitionKey {
-    pub uri: String,
-    pub headers: BTreeMap<String, String>,
+    /// Rendered URI for dynamic URI templates, or `None` when the sink uses a
+    /// pre-parsed static URI.
+    pub uri: Option<String>,
+    /// Rendered templated header values in the same order as
+    /// `HttpSinkRequestBuilder::template_header_names`.
+    pub headers: Box<[String]>,
 }
 
 struct KeyPartitioner {
-    uri: ConfinedUriTemplate,
-    headers: BTreeMap<String, ConfinedTemplate>,
+    uri: Option<ConfinedUriTemplate>,
+    headers: Box<[ConfinedTemplate]>,
 }
 
 impl KeyPartitioner {
-    const fn new(uri: ConfinedUriTemplate, headers: BTreeMap<String, ConfinedTemplate>) -> Self {
+    const fn new(uri: Option<ConfinedUriTemplate>, headers: Box<[ConfinedTemplate]>) -> Self {
         Self { uri, headers }
     }
 }
@@ -118,21 +121,32 @@ impl Partitioner for KeyPartitioner {
         &self,
         event: &Self::Item,
     ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
-        let PartitionDecision::Route(uri) =
-            render_partition_value(self.uri.render_string(event), "uri")?
-        else {
-            return Ok(PartitionDecision::Discard);
+        let uri = match &self.uri {
+            Some(uri_template) => {
+                let PartitionDecision::Route(uri) =
+                    render_partition_value(uri_template.render_string(event), "uri")?
+                else {
+                    return Ok(PartitionDecision::Discard);
+                };
+                Some(uri)
+            }
+            None => None,
         };
 
-        let mut headers = BTreeMap::new();
-        for (name, template) in &self.headers {
-            let PartitionDecision::Route(value) =
-                render_partition_value(template.render_string(event), "headers")?
-            else {
-                return Ok(PartitionDecision::Discard);
-            };
-            headers.insert(name.clone(), value);
-        }
+        let headers = if self.headers.is_empty() {
+            Box::new([])
+        } else {
+            let mut values = Vec::with_capacity(self.headers.len());
+            for template in &self.headers {
+                let PartitionDecision::Route(value) =
+                    render_partition_value(template.render_string(event), "headers")?
+                else {
+                    return Ok(PartitionDecision::Discard);
+                };
+                values.push(value);
+            }
+            values.into_boxed_slice()
+        };
 
         Ok(PartitionDecision::Route(PartitionKey { uri, headers }))
     }

@@ -25,7 +25,9 @@ use crate::{
 pub(super) struct HttpSinkRequestBuilder {
     method: HttpMethod,
     auth: Option<Auth>,
+    static_uri: Option<(http::Uri, Option<Auth>)>,
     static_headers: Vec<(HeaderName, HeaderValue)>,
+    template_header_names: Vec<HeaderName>,
     content_type: Option<String>,
     content_encoding: Option<String>,
 }
@@ -34,18 +36,22 @@ impl HttpSinkRequestBuilder {
     /// Creates a new `HttpSinkRequestBuilder`.
     ///
     /// `static_headers` are inserted in order, so a later entry replaces an earlier one with the
-    /// same name.
+    /// same name. `template_header_names` matches the order of `PartitionKey::headers`.
     pub(super) const fn new(
         method: HttpMethod,
         auth: Option<Auth>,
+        static_uri: Option<(http::Uri, Option<Auth>)>,
         static_headers: Vec<(HeaderName, HeaderValue)>,
+        template_header_names: Vec<HeaderName>,
         content_type: Option<String>,
         content_encoding: Option<String>,
     ) -> Self {
         Self {
             method,
             auth,
+            static_uri,
             static_headers,
+            template_header_names,
             content_type,
             content_encoding,
         }
@@ -58,12 +64,20 @@ impl HttpServiceRequestBuilder<PartitionKey> for HttpSinkRequestBuilder {
         mut request: HttpRequest<PartitionKey>,
     ) -> Result<Request<Bytes>, crate::Error> {
         let metadata = request.get_additional_metadata();
-        let uri_serde = UriSerde::from_str(&metadata.uri)?;
-
-        let auth = self.auth.choose_one(&uri_serde.auth)?;
+        let (uri, auth) = match (&metadata.uri, &self.static_uri) {
+            (Some(rendered_uri), _) => {
+                let uri_serde = UriSerde::from_str(rendered_uri)?;
+                let auth = self.auth.choose_one(&uri_serde.auth)?;
+                (uri_serde.uri, auth)
+            }
+            (None, Some((uri, auth))) => (uri.clone(), auth.clone()),
+            (None, None) => {
+                return Err("Missing static URI in HttpSinkRequestBuilder".into());
+            }
+        };
 
         let method: Method = self.method.into();
-        let mut builder = Request::builder().method(method).uri(uri_serde.uri);
+        let mut builder = Request::builder().method(method).uri(uri);
 
         if let Some(content_type) = &self.content_type {
             builder = builder.header(CONTENT_TYPE, content_type);
@@ -84,12 +98,10 @@ impl HttpServiceRequestBuilder<PartitionKey> for HttpSinkRequestBuilder {
         }
 
         // Template headers from the partition key
-        for (name, value) in &metadata.headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|e| format!("Invalid header name '{name}': {e}"))?;
+        for (header_name, value) in self.template_header_names.iter().zip(&metadata.headers) {
             let header_value = HeaderValue::from_bytes(value.as_bytes())
                 .map_err(|e| format!("Invalid header value '{value}': {e}"))?;
-            headers.insert(header_name, header_value);
+            headers.insert(header_name.clone(), header_value);
         }
 
         // The request building should not have errors at this point
