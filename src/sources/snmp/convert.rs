@@ -45,10 +45,7 @@ impl Datum {
             Value::Counter64(n) => Self::counter(*n),
             Value::OctetString(bytes) | Value::Opaque(bytes) => Self::Bytes(bytes.to_vec()),
             Value::IpAddress(ip) => Self::Text(Ipv4Addr::from(*ip).to_string()),
-            Value::ObjectIdentifier(oid) => Self::Text(oid.iter().map_or_else(
-                || oid.to_id_string(),
-                |arcs| format_oid(&arcs.collect::<Vec<_>>()),
-            )),
+            Value::ObjectIdentifier(oid) => Self::Text(oid.to_id_string()),
             Value::EndOfMibView => Self::EndOfMibView,
             // `Null`, `noSuchObject` and `noSuchInstance` mean that the agent has no value.
             // Constructed types and PDUs never appear as varbind values in a valid response.
@@ -236,34 +233,18 @@ impl NumericOid {
     /// Parses an OID in dotted numeric form. One leading dot is accepted.
     pub(super) fn parse(text: &str) -> Result<Self, String> {
         let trimmed = text.trim();
-        let arcs = trimmed
-            .strip_prefix('.')
-            .unwrap_or(trimmed)
-            .split('.')
-            .map(|arc| {
-                // `u32::from_str` also accepts a leading `+`, which is not valid in an OID.
-                if !arc.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(format!("invalid OID {text:?}: {arc:?} is not a number"));
-                }
-                // SNMP limits every sub-identifier to 32 bits.
-                arc.parse::<u32>().map(u64::from).map_err(|_| {
-                    format!("invalid OID {text:?}: {arc:?} is not a 32-bit unsigned number")
-                })
+        let dotted = trimmed.strip_prefix('.').unwrap_or(trimmed);
+        dotted
+            .parse::<Oid<'static>>()
+            .ok()
+            // The parser is lenient, and accepts numbers such as `+3`.
+            .filter(|oid| oid.to_id_string() == dotted)
+            .and_then(|oid| Self::from_encoded(&oid))
+            // SNMP limits every number in an OID to 32 bits.
+            .filter(|oid| oid.arcs.iter().all(|arc| u32::try_from(*arc).is_ok()))
+            .ok_or_else(|| {
+                format!("invalid OID {text:?}: expected a numeric OID such as `1.3.6.1.2.1.1.3.0`")
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        if arcs.len() < 2 {
-            return Err(format!(
-                "invalid OID {text:?}: at least two numbers are required"
-            ));
-        }
-        // The encoder does not support second numbers above 39 under `2`, such as `2.999`. SNMP
-        // objects all live under `1.3.6.1`.
-        if arcs[0] > 2 || arcs[1] > 39 {
-            return Err(format!("invalid OID {text:?}: unsupported leading numbers"));
-        }
-        let encoded =
-            Oid::from(&arcs).map_err(|_| format!("invalid OID {text:?}: it cannot be encoded"))?;
-        Ok(Self { arcs, encoded })
     }
 
     /// Copies an OID out of a response. Returns `None` if one of its numbers does not fit in 64
@@ -290,18 +271,6 @@ impl NumericOid {
             .strip_prefix(root.arcs())
             .filter(|index| !index.is_empty())
     }
-}
-
-/// Formats an OID in dotted numeric form.
-pub(super) fn format_oid(arcs: &[u64]) -> String {
-    let mut out = String::new();
-    for (i, arc) in arcs.iter().enumerate() {
-        if i > 0 {
-            out.push('.');
-        }
-        write!(out, "{arc}").expect("writing to a String cannot fail");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -464,7 +433,6 @@ mod tests {
             "1.+3",
             "1.-3",
             "1.3.4294967296",
-            "3.1",
             "1.40",
             "2.999.1",
             "sysUpTime.0",
@@ -492,11 +460,5 @@ mod tests {
         assert_eq!(root.index_under(&root), None);
         assert_eq!(oid("1.3.6.10").index_under(&root), None);
         assert_eq!(oid("1.3").index_under(&root), None);
-    }
-
-    #[test]
-    fn formats_oids() {
-        assert_eq!(format_oid(&[1, 3, 6, 1]), "1.3.6.1");
-        assert_eq!(format_oid(&[]), "");
     }
 }

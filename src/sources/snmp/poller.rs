@@ -7,14 +7,18 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use itertools::Itertools as _;
 use snafu::Snafu;
-use snmp2::{AsyncSession, Oid};
+use snmp2::{
+    AsyncSession, Oid,
+    snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME},
+};
 use tokio::time::timeout;
 use vector_lib::sensitive_string::SensitiveString;
 
 use super::{
     config::{Conversion, MetricTypeOverride, SnmpVersion},
-    convert::{Datum, NumericOid, format_oid},
+    convert::{Datum, NumericOid},
 };
 use crate::event::metric::{Metric, MetricKind, MetricTags, MetricValue};
 
@@ -22,9 +26,6 @@ use crate::event::metric::{Metric, MetricKind, MetricTags, MetricValue};
 ///
 /// Many agents reject or truncate large requests, so scalar fields are fetched in chunks.
 const MAX_OIDS_PER_GET: usize = 32;
-
-/// SNMP `noSuchName` error status, returned by v1 agents at the end of a GETNEXT walk.
-const ERROR_STATUS_NO_SUCH_NAME: u32 = 2;
 
 /// Connection and protocol settings shared by all agents of a source.
 #[derive(Clone)]
@@ -281,13 +282,13 @@ impl Agent {
             outcome.record_response(&response);
             let error_index = response.error_index as usize;
             match response.error_status {
-                0 => {
+                ERRSTATUS_NOERROR => {
                     response.varbinds.retain(|(oid, _)| oids.contains(oid));
                     return Ok(response.varbinds);
                 }
                 // SNMPv1 agents fail the whole request when one OID does not exist, and point at it
                 // with the error index. Drop that OID and ask again for the others.
-                ERROR_STATUS_NO_SUCH_NAME if (1..=oids.len()).contains(&error_index) => {
+                ERRSTATUS_NOSUCHNAME if (1..=oids.len()).contains(&error_index) => {
                     oids.remove(error_index - 1);
                 }
                 status => {
@@ -335,7 +336,7 @@ impl Agent {
         for (index, cells) in rows {
             let mut tags = base.clone();
             if let Some(index_tag) = &table.index_tag {
-                tags.replace(index_tag.clone(), format_oid(&index));
+                tags.replace(index_tag.clone(), index.iter().join("."));
             }
             let mut values = Vec::new();
             for (column, datum) in cells {
@@ -385,11 +386,11 @@ impl Agent {
             };
             let response = self.request(request).await?;
             outcome.record_response(&response);
-            if response.error_status == ERROR_STATUS_NO_SUCH_NAME && !use_bulk {
+            if response.error_status == ERRSTATUS_NOSUCHNAME && !use_bulk {
                 // SNMPv1 end of MIB.
                 return Ok(cells);
             }
-            if response.error_status != 0 {
+            if response.error_status != ERRSTATUS_NOERROR {
                 return Err(PollError::ErrorStatus {
                     status: response.error_status,
                     index: response.error_index,
@@ -406,7 +407,7 @@ impl Agent {
                 };
                 if oid.arcs() <= cursor.arcs() {
                     return Err(PollError::WalkNotIncreasing {
-                        root: format_oid(root.arcs()),
+                        root: root.encoded().to_id_string(),
                     });
                 }
                 cells.push((index, datum));

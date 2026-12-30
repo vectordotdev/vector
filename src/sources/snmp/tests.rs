@@ -6,8 +6,14 @@
     reason = "The fake agent encodes small, known values."
 )]
 
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    ops::Bound::{Excluded, Unbounded},
+    time::Duration,
+};
 
+use snmp2::{MessageType, Oid, Pdu, Value, Version, asn1, snmp};
 use tokio::{
     net::UdpSocket,
     time::{Instant, advance},
@@ -320,16 +326,7 @@ fn parses_endpoints() {
 
 // A minimal SNMP agent for end-to-end tests.
 
-#[derive(Clone)]
-enum TestValue {
-    Integer(i64),
-    Octets(Vec<u8>),
-    Counter32(u32),
-    Counter64(u64),
-    Timeticks(u32),
-}
-
-type Mib = BTreeMap<Vec<u64>, TestValue>;
+type Mib = BTreeMap<Vec<u64>, Value<'static>>;
 
 fn oid(text: &str) -> Vec<u64> {
     text.split('.').map(|arc| arc.parse().unwrap()).collect()
@@ -337,218 +334,142 @@ fn oid(text: &str) -> Vec<u64> {
 
 fn test_mib() -> Mib {
     let mut mib = Mib::new();
-    mib.insert(oid("1.3.6.1.2.1.1.3.0"), TestValue::Timeticks(123_456));
-    mib.insert(
-        oid("1.3.6.1.2.1.1.5.0"),
-        TestValue::Octets(b"router1".to_vec()),
-    );
-    mib.insert(oid("1.3.6.1.4.1.1.1.0"), TestValue::Integer(235));
+    mib.insert(oid("1.3.6.1.2.1.1.3.0"), Value::Timeticks(123_456));
+    mib.insert(oid("1.3.6.1.2.1.1.5.0"), Value::OctetString(b"router1"));
+    mib.insert(oid("1.3.6.1.4.1.1.1.0"), Value::Integer(235));
     for (index, name, mac, octets, status) in [
-        (1, "lo", [0u8; 6], 1000u64, 1i64),
-        (2, "eth0", [0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e], 5000, 2),
+        (1, "lo", &[0; 6], 1000, 1),
+        (2, "eth0", &[0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e], 5000, 2),
     ] {
         mib.insert(
             oid(&format!("1.3.6.1.2.1.2.2.1.2.{index}")),
-            TestValue::Octets(name.as_bytes().to_vec()),
+            Value::OctetString(name.as_bytes()),
         );
         mib.insert(
             oid(&format!("1.3.6.1.2.1.2.2.1.6.{index}")),
-            TestValue::Octets(mac.to_vec()),
+            Value::OctetString(mac),
         );
         mib.insert(
             oid(&format!("1.3.6.1.2.1.2.2.1.8.{index}")),
-            TestValue::Integer(status),
+            Value::Integer(status),
         );
         mib.insert(
             oid(&format!("1.3.6.1.2.1.31.1.1.1.6.{index}")),
-            TestValue::Counter64(octets),
+            Value::Counter64(octets),
         );
     }
-    mib.insert(oid("1.3.6.1.2.1.2.2.1.10.1"), TestValue::Counter32(1));
+    mib.insert(oid("1.3.6.1.2.1.2.2.1.10.1"), Value::Counter32(1));
     mib
 }
 
-fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    let len = content.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else {
-        let bytes = len.to_be_bytes();
-        let skip = bytes.iter().take_while(|b| **b == 0).count();
-        out.push(0x80 | (bytes.len() - skip) as u8);
-        out.extend_from_slice(&bytes[skip..]);
+/// Encodes one variable binding, which `snmp2` can only do as part of a whole message.
+///
+/// Everything the fake agent serves is short enough for one-byte lengths. Integers are written at
+/// full width, and `Pdu::to_bytes` shortens them when it encodes the message.
+fn encode_varbind(oid: &[u64], value: &Value<'_>) -> Vec<u8> {
+    fn field(tag: u8, content: &[u8]) -> Vec<u8> {
+        let len = u8::try_from(content.len()).expect("length should fit in one byte");
+        assert!(len < 0x80, "length should fit in one byte");
+        [&[tag, len], content].concat()
     }
-    out.extend_from_slice(content);
-    out
-}
 
-fn encode_signed(tag: u8, value: i64) -> Vec<u8> {
-    let bytes = value.to_be_bytes();
-    let mut start = 0;
-    while start < 7
-        && ((bytes[start] == 0 && bytes[start + 1] & 0x80 == 0)
-            || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0))
-    {
-        start += 1;
-    }
-    tlv(tag, &bytes[start..])
-}
-
-fn encode_unsigned(tag: u8, value: u64) -> Vec<u8> {
-    let bytes = value.to_be_bytes();
-    let start = bytes.iter().take_while(|b| **b == 0).count().min(7);
-    let mut content = Vec::new();
-    if bytes[start] & 0x80 != 0 {
-        content.push(0);
-    }
-    content.extend_from_slice(&bytes[start..]);
-    tlv(tag, &content)
-}
-
-fn encode_oid(arcs: &[u64]) -> Vec<u8> {
-    let mut content = vec![(arcs[0] * 40 + arcs[1]) as u8];
-    for &arc in &arcs[2..] {
-        let mut chunk = vec![(arc & 0x7f) as u8];
-        let mut rest = arc >> 7;
-        while rest > 0 {
-            chunk.push(((rest & 0x7f) as u8) | 0x80);
-            rest >>= 7;
-        }
-        chunk.reverse();
-        content.extend(chunk);
-    }
-    tlv(0x06, &content)
-}
-
-enum Reply<'a> {
-    Value(&'a TestValue),
-    EndOfMibView,
-    NoSuchObject,
-}
-
-fn encode_varbind(oid: &[u64], reply: Reply<'_>) -> Vec<u8> {
-    let value = match reply {
-        Reply::Value(TestValue::Integer(n)) => encode_signed(0x02, *n),
-        Reply::Value(TestValue::Octets(bytes)) => tlv(0x04, bytes),
-        Reply::Value(TestValue::Counter32(n)) => encode_unsigned(0x41, u64::from(*n)),
-        Reply::Value(TestValue::Timeticks(n)) => encode_unsigned(0x43, u64::from(*n)),
-        Reply::Value(TestValue::Counter64(n)) => encode_unsigned(0x46, *n),
-        Reply::EndOfMibView => tlv(0x82, &[]),
-        Reply::NoSuchObject => tlv(0x80, &[]),
+    let oid = Oid::from(oid).expect("OID should be valid");
+    let value = match value {
+        Value::Integer(n) => field(asn1::TYPE_INTEGER, &n.to_be_bytes()),
+        Value::OctetString(bytes) => field(asn1::TYPE_OCTETSTRING, bytes),
+        Value::Counter32(n) => field(snmp::TYPE_COUNTER32, &i64::from(*n).to_be_bytes()),
+        Value::Timeticks(n) => field(snmp::TYPE_TIMETICKS, &i64::from(*n).to_be_bytes()),
+        Value::Counter64(n) => field(snmp::TYPE_COUNTER64, &n.to_be_bytes()),
+        Value::EndOfMibView => field(snmp::SNMP_ENDOFMIBVIEW, &[]),
+        Value::NoSuchObject => field(snmp::SNMP_NOSUCHOBJECT, &[]),
+        other => panic!("the fake agent cannot encode {other:?}"),
     };
-    let mut content = encode_oid(oid);
-    content.extend(value);
-    tlv(0x30, &content)
+    let name = field(asn1::TYPE_OBJECTIDENTIFIER, oid.as_bytes());
+    field(asn1::TYPE_SEQUENCE, &[name, value].concat())
 }
 
 fn encode_response(
-    version: i64,
-    community: &[u8],
-    request_id: i32,
-    error_status: i64,
-    error_index: i64,
-    varbinds: &[Vec<u8>],
+    request: &Pdu<'_>,
+    error_status: u32,
+    error_index: u32,
+    varbinds: &[u8],
 ) -> Vec<u8> {
-    let mut pdu = encode_signed(0x02, i64::from(request_id));
-    pdu.extend(encode_signed(0x02, error_status));
-    pdu.extend(encode_signed(0x02, error_index));
-    pdu.extend(tlv(0x30, &varbinds.concat()));
-
-    let mut message = encode_signed(0x02, version);
-    message.extend(tlv(0x04, community));
-    message.extend(tlv(0xa2, &pdu));
-    tlv(0x30, &message)
+    let mut response = request.clone();
+    response.message_type = MessageType::Response;
+    response.error_status = error_status;
+    response.error_index = error_index;
+    response.varbinds = snmp2::Varbinds::from_bytes(varbinds);
+    response.to_bytes().expect("response should encode")
 }
 
 /// OIDs under this prefix make the fake agent answer with an error status.
 const ERROR_SUBTREE: &[u64] = &[1, 3, 6, 1, 4, 1, 66666];
 
+/// Finds the first object after `oid`.
+fn next_object<'a>(mib: &'a Mib, oid: &[u64]) -> Option<(&'a Vec<u64>, &'a Value<'static>)> {
+    mib.range::<[u64], _>((Excluded(oid), Unbounded)).next()
+}
+
 /// Builds the response to one request, or `None` to stay silent.
 fn answer(mib: &Mib, community: &[u8], request: &[u8]) -> Option<Vec<u8>> {
-    let pdu = snmp2::Pdu::from_bytes(request).ok()?;
+    let pdu = Pdu::from_bytes(request).ok()?;
     if pdu.community != community {
         return None;
     }
-    let version = pdu.version().ok()? as i64;
+    let is_v1 = pdu.version().ok()? == Version::V1;
     let requested: Vec<Vec<u64>> = pdu
         .varbinds
         .clone()
         .map(|(oid, _)| oid.iter().unwrap().collect())
         .collect();
 
-    // Requests under this subtree get a `genErr` (5) response, like a failing agent subsystem.
+    // Requests under this subtree fail, like a broken agent subsystem.
     if requested.iter().any(|oid| oid.starts_with(ERROR_SUBTREE)) {
-        return Some(encode_response(version, community, pdu.req_id, 5, 1, &[]));
+        return Some(encode_response(&pdu, snmp::ERRSTATUS_GENERR, 1, &[]));
     }
 
     let mut varbinds = Vec::new();
-    let mut error_status = 0;
     match pdu.message_type {
-        snmp2::MessageType::GetRequest => {
-            for (i, oid) in requested.iter().enumerate() {
-                varbinds.push(match mib.get(oid) {
-                    Some(value) => encode_varbind(oid, Reply::Value(value)),
+        MessageType::GetRequest => {
+            for (position, oid) in (1..).zip(&requested) {
+                match mib.get(oid) {
+                    Some(value) => varbinds.extend(encode_varbind(oid, value)),
                     // SNMPv1 fails the whole request and points at the first unknown OID.
-                    None if version == 0 => {
-                        return Some(encode_response(
-                            version,
-                            community,
-                            pdu.req_id,
-                            2,
-                            i as i64 + 1,
-                            &[],
-                        ));
+                    None if is_v1 => {
+                        let status = snmp::ERRSTATUS_NOSUCHNAME;
+                        return Some(encode_response(&pdu, status, position, &[]));
                     }
-                    None => encode_varbind(oid, Reply::NoSuchObject),
-                });
-            }
-        }
-        snmp2::MessageType::GetNextRequest => {
-            for oid in &requested {
-                match mib
-                    .range::<Vec<u64>, _>((
-                        std::ops::Bound::Excluded(oid.clone()),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next()
-                {
-                    Some((next, value)) => varbinds.push(encode_varbind(next, Reply::Value(value))),
-                    None if version == 0 => error_status = 2,
-                    None => varbinds.push(encode_varbind(oid, Reply::EndOfMibView)),
+                    None => varbinds.extend(encode_varbind(oid, &Value::NoSuchObject)),
                 }
             }
         }
-        snmp2::MessageType::GetBulkRequest => {
+        MessageType::GetNextRequest => {
+            for (position, oid) in (1..).zip(&requested) {
+                match next_object(mib, oid) {
+                    Some((next, value)) => varbinds.extend(encode_varbind(next, value)),
+                    None if is_v1 => {
+                        let status = snmp::ERRSTATUS_NOSUCHNAME;
+                        return Some(encode_response(&pdu, status, position, &[]));
+                    }
+                    None => varbinds.extend(encode_varbind(oid, &Value::EndOfMibView)),
+                }
+            }
+        }
+        MessageType::GetBulkRequest => {
+            let mut cursor = &requested[0];
             // For GETBULK, the error index field carries max-repetitions.
-            let max_repetitions = pdu.error_index as usize;
-            let mut cursor = requested[0].clone();
-            for _ in 0..max_repetitions {
-                let next = mib
-                    .range::<Vec<u64>, _>((
-                        std::ops::Bound::Excluded(cursor.clone()),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .next();
-                if let Some((next, value)) = next {
-                    varbinds.push(encode_varbind(next, Reply::Value(value)));
-                    cursor.clone_from(next);
-                } else {
-                    varbinds.push(encode_varbind(&cursor, Reply::EndOfMibView));
+            for _ in 0..pdu.error_index {
+                let Some((next, value)) = next_object(mib, cursor) else {
+                    varbinds.extend(encode_varbind(cursor, &Value::EndOfMibView));
                     break;
-                }
+                };
+                varbinds.extend(encode_varbind(next, value));
+                cursor = next;
             }
         }
         _ => return None,
     }
-    Some(encode_response(
-        version,
-        community,
-        pdu.req_id,
-        error_status,
-        0,
-        &varbinds,
-    ))
+    Some(encode_response(&pdu, snmp::ERRSTATUS_NOERROR, 0, &varbinds))
 }
 
 async fn spawn_agent(community: &'static [u8]) -> SocketAddr {
