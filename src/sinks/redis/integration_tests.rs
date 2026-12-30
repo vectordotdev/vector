@@ -527,7 +527,8 @@ async fn redis_sink_channel_data_volume_tags() {
 async fn redis_sink_string() {
     trace_init();
 
-    let key = Template::try_from(format!("test-{}-{{{{num}}}}", random_string(10)))
+    let key_prefix = format!("test-{}", random_string(10));
+    let key = Template::try_from(format!("{key_prefix}-{{{{num}}}}"))
         .expect("should not fail to create key template");
     debug!("Test key name: {key}.");
     let mut rng = rand::rng();
@@ -548,14 +549,15 @@ async fn redis_sink_string() {
         },
         sentinel_service: None,
         sentinel_connect: None,
-        acknowledgements: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     let mut events: Vec<Event> = Vec::new();
     for i in 0..num_events {
         let s: String = i.to_string();
         let mut e = LogEvent::from(s);
-        e.insert("num", i);
+        e.insert(vrl::event_path!("num"), i);
         events.push(e.into());
     }
     let input = stream::iter(events.clone().into_iter().map(Into::into));
@@ -582,7 +584,7 @@ async fn redis_sink_string() {
     for i in 0..num_events {
         let e = events.get(i).unwrap().as_log();
         let s = serde_json::to_string(e).unwrap_or_default();
-        let val: String = conn.get(key.render(e).unwrap().to_vec()).await.unwrap();
+        let val: String = conn.get(format!("{key_prefix}-{i}")).await.unwrap();
         assert_eq!(val, s);
     }
 }
