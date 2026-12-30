@@ -80,6 +80,12 @@
   transform: rotate(90deg);
 }
 
+/* Unlayered so this overrides toc.sass's `.prose *:focus { outline: none }`. */
+.prose .disclosure-details > summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
 /* Height is animated by below.js. */
 .disclosure-content {
   overflow: hidden;
