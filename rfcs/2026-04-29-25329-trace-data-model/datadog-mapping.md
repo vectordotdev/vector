@@ -635,13 +635,13 @@ rate. Wire `0` is reserved for an explicit `AutoReject`.
 When `Span.datadog.span_type` is `None` on Datadog egress (the normal case for OTLP-sourced
 spans), the sink derives the wire `Span.type` from `Span.kind` and `Span.attributes`,
 following the Datadog Agent's
-[`SpanKind2Type`](https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/transform/otelutil.go)
+[`GetOTelSpanType`](https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/transform/otelutil.go)
 logic. Per the deferral above, the individual kind-to-type cases track that upstream
 reference and are not fixed by this document.
 
 If `Span.datadog.span_type` is `Some(v)`, the value is emitted as-is (Datadog-sourced spans
 carry it directly). Datadog-sourced spans always carry `span_type`, so the
-`SpanKind2Type` derivation never fires on a pure `Datadog -> Vector -> Datadog` round
+`GetOTelSpanType` derivation never fires on a pure `Datadog -> Vector -> Datadog` round
 trip even though `Span.kind` may be set (see "`Span.kind`").
 
 When `Span.datadog.resource_name` is `None` on Datadog egress (the normal case for OTLP-sourced
@@ -823,7 +823,7 @@ equivalence under Vector's typed mapping, not exact reproduction of every field 
 Datadog Agent OTLP converter would place on the wire. Current Agent `main`, as linked in
 the Glossary, is the reference for these derivations:
 
-- The `Span.type` derivation (`SpanKind2Type` logic) and the `Span.resource` derivation
+- The `Span.type` derivation (`GetOTelSpanType` logic) and the `Span.resource` derivation
   (attribute-key lookup with `Span.name` fallback) follow the upstream Agent code.
 - The `TracerPayload` semantic-convention key set defining which `Resource.attributes`
   keys populate which `TracerPayload` scalar fields is similarly upstream-tracking.
