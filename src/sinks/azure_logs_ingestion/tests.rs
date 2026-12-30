@@ -213,9 +213,74 @@ fn insert_timestamp_kv(log: &mut LogEvent) -> (String, String) {
 
 #[tokio::test]
 async fn correct_request() {
+    assert_correct_request(Compression::None).await;
+}
+
+#[tokio::test]
+async fn correct_gzip_request() {
+    assert_correct_request(Compression::gzip_default()).await;
+}
+
+#[tokio::test]
+async fn gzip_response_reports_uncompressed_size() {
+    use std::io::Write;
+
+    use super::service::{AzureLogsIngestionRequest, AzureLogsIngestionService, request_path};
+    use crate::{config::ProxyConfig, http::HttpClient, tls::MaybeTlsSettings};
+
+    let uncompressed = "repeated log ".repeat(100);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(uncompressed.as_bytes()).unwrap();
+    let body = Bytes::from(encoder.finish().unwrap());
+    let wire_size = body.len();
+    assert!(wire_size < uncompressed.len());
+
+    let endpoint = spawn_blackhole_http_server(move |request| async move {
+        assert_eq!(request.headers()["content-encoding"], "gzip");
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), wire_size);
+        Ok(Response::builder()
+            .status(204)
+            .body(Full::default())
+            .unwrap())
+    })
+    .await;
+    let client = HttpClient::new(
+        MaybeTlsSettings::from_config(None, false).unwrap(),
+        &ProxyConfig::default(),
+    )
+    .unwrap();
+    let mut service = AzureLogsIngestionService::new(
+        client,
+        endpoint,
+        request_path("dcr-test", "Custom-UnitTest").unwrap(),
+        std::sync::Arc::new(create_mock_credential()),
+        "mock-scope".into(),
+    )
+    .unwrap();
+    let response = service
+        .call(AzureLogsIngestionRequest {
+            body,
+            compression: Compression::gzip_default(),
+            finalizers: EventFinalizers::default(),
+            metadata: RequestMetadata::new(
+                1,
+                uncompressed.len(),
+                uncompressed.len(),
+                wire_size,
+                GroupedCountByteSize::default(),
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.event_status(), EventStatus::Delivered);
+    assert_eq!(response.bytes_sent(), Some(uncompressed.len()));
+}
+
+async fn assert_correct_request(compression: Compression) {
     let credential = std::sync::Arc::new(create_mock_credential());
 
-    let config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
+    let mut config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
             endpoint: "http://localhost:9001"
             dcr_immutable_id: dcr-00000000000000000000000000000000
             stream_name: Custom-UnitTest
@@ -226,6 +291,8 @@ async fn correct_request() {
               azure_client_secret: mock-client-secret
         "#})
     .unwrap();
+
+    config.compression = compression.try_into().unwrap();
 
     let mut log1 = [("message", "hello")].iter().copied().collect::<LogEvent>();
     let (_timestamp_key1, timestamp_value1) = insert_timestamp_kv(&mut log1);
@@ -274,7 +341,7 @@ async fn correct_request() {
         .await
         .expect("failed to collect body")
         .to_bytes();
-    let body_json: serde_json::Value = serde_json::from_slice(&body_bytes[..]).unwrap();
+    let body_json = decode_request_body(&parts.headers, &body_bytes, compression);
     let expected_json = serde_json::json!([
         {
             "TimeGenerated": timestamp_value1,
@@ -288,6 +355,21 @@ async fn correct_request() {
     assert_eq!(body_json, expected_json);
 
     healthcheck.await.expect("Healthcheck failed");
+    let healthcheck_request = endpoint_rx.recv().await.unwrap();
+    assert!(
+        !healthcheck_request
+            .headers()
+            .contains_key("Content-Encoding")
+    );
+    assert_eq!(
+        healthcheck_request
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+        "[]"
+    );
 
     let headers = parts.headers;
     let authorization = headers.get("Authorization").unwrap();
@@ -297,6 +379,34 @@ async fn correct_request() {
         &parts.uri.path_and_query().unwrap().to_string(),
         "/dataCollectionRules/dcr-00000000000000000000000000000000/streams/Custom-UnitTest?api-version=2023-01-01"
     );
+}
+
+fn decode_request_body(
+    headers: &http::HeaderMap,
+    body_bytes: &[u8],
+    compression: Compression,
+) -> serde_json::Value {
+    assert_eq!(headers.get("Content-Type").unwrap(), "application/json");
+    assert_eq!(
+        headers
+            .get("Content-Length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        body_bytes.len()
+    );
+    let decoded = if compression.is_compressed() {
+        assert_eq!(headers.get("Content-Encoding").unwrap(), "gzip");
+        vector_common::decompression::CappedDecoder::gzip(body_bytes)
+            .decompress()
+            .unwrap()
+    } else {
+        assert!(!headers.contains_key("Content-Encoding"));
+        body_bytes.to_vec()
+    };
+    serde_json::from_slice(&decoded).unwrap()
 }
 
 #[tokio::test]

@@ -158,7 +158,7 @@ cross-image-%:
 	@if [ -n "$(CROSS_DIGEST_$*)" ]; then \
 		$(CONTAINER_TOOL) build \
 			--build-arg TARGET=$* \
-			--build-arg CROSS_DIGEST=$(CROSS_DIGEST_$*) \
+			--build-arg CROSS_SHA256=$(patsubst sha256:%,%,$(CROSS_DIGEST_$*)) \
 			--file scripts/cross/Dockerfile \
 			--tag vector-cross-env:$* \
 			. ; \
@@ -187,7 +187,11 @@ target/%/vector: export PAIR =$(subst /, ,$(@:target/%/vector=%))
 target/%/vector: export TRIPLE ?=$(word 1,${PAIR})
 target/%/vector: export PROFILE ?=$(word 2,${PAIR})
 target/%/vector: export CFLAGS += -g0 -O3
-ifeq ($(NATIVE),true)
+# Publish stages a verified musl binary before invoking the standard packaging targets.
+ifeq ($(PREBUILT),true)
+target/%/vector: CARGO_HANDLES_FRESHNESS
+	@test -x "$@" || { echo "Expected a prebuilt executable at $@" >&2; exit 1; }
+else ifeq ($(NATIVE),true)
 target/%/vector: CARGO_HANDLES_FRESHNESS
 	cargo build \
 		$(if $(findstring release,$(PROFILE)),--release,) \

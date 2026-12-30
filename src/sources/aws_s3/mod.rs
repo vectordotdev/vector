@@ -326,7 +326,7 @@ impl AwsS3Config {
                     &SqsClientBuilder {},
                     &self.auth,
                     region.clone(),
-                    endpoint,
+                    sqs.endpoint_or(endpoint),
                     proxy,
                     sqs.tls_options.as_ref(),
                     sqs.timeout.as_ref(),

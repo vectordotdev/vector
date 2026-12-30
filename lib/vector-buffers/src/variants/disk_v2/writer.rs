@@ -35,7 +35,7 @@ use super::{
 
 use crate::{
     Bufferable,
-    encoding::{AsMetadata, Encodable},
+    encoding::{AsMetadata, Encodable, EncodeFailure},
     variants::disk_v2::{
         io::AsyncFile,
         reader::{ReadToken, ReaderError, RecordReader, decode_record_payload},
@@ -66,6 +66,15 @@ where
     /// buffer to the limit.
     #[snafu(display("record too large: encoded length is {encoded_len}, limit is {limit}"))]
     RecordTooLarge { encoded_len: usize, limit: usize },
+
+    /// The record attempting to be written was too large, and the encoder handed it back so that
+    /// it can be split.
+    #[snafu(display("record too large: encoded length is {encoded_len}, limit is {limit}"))]
+    ReturnedRecordTooLarge {
+        record: T,
+        encoded_len: usize,
+        limit: usize,
+    },
 
     /// The data file did not have enough remaining space to write the record.
     ///
@@ -136,6 +145,14 @@ where
     ///
     /// Empty records are not supported.
     EmptyRecord,
+
+    /// The reader was dropped while the writer waited for it to free space or finish a data file.
+    ///
+    /// Nothing can make that progress once the reader is gone. The error carries the count and
+    /// size of the unwritten events, whose finalizers are resolved as `Errored` so that
+    /// acknowledging sources can retry.
+    #[snafu(display("buffer reader closed while the writer was waiting for it"))]
+    ReaderClosed { event_count: u64, byte_size: u64 },
 }
 
 impl<T> WriterError<T>
@@ -146,8 +163,9 @@ where
     /// it is retried — as opposed to a transient, environmental, or buffer-wide failure.
     ///
     /// This covers size violations: the record exceeds the maximum record size
-    /// (`RecordTooLarge`), or the encoder bailed the moment it overflowed the size-limited buffer
-    /// (`FailedToEncode`). Both are permanent regardless of retries.
+    /// (`RecordTooLarge`, or `ReturnedRecordTooLarge` for a single event), or the encoder bailed
+    /// the moment it overflowed the size-limited buffer (`FailedToEncode`). Both are permanent
+    /// regardless of retries.
     ///
     /// These records are dropped (finalizers resolved as `Delivered`) rather than retried forever
     /// or escalated into a fatal error that tears down the whole buffer/topology. All other errors
@@ -157,7 +175,9 @@ where
     fn is_unwritable_record(&self) -> bool {
         matches!(
             self,
-            Self::RecordTooLarge { .. } | Self::FailedToEncode { .. }
+            Self::RecordTooLarge { .. }
+                | Self::ReturnedRecordTooLarge { .. }
+                | Self::FailedToEncode { .. }
         )
     }
 }
@@ -198,6 +218,16 @@ impl<T: Bufferable + PartialEq> PartialEq for WriterError<T> {
                     event_count: r_event_count,
                 },
             ) => l_encoded_len == r_encoded_len && l_event_count == r_event_count,
+            (
+                Self::ReaderClosed {
+                    event_count: l_count,
+                    byte_size: l_size,
+                },
+                Self::ReaderClosed {
+                    event_count: r_count,
+                    byte_size: r_size,
+                },
+            ) => l_count == r_count && l_size == r_size,
             (
                 Self::FailedToSerialize { reason: l_reason },
                 Self::FailedToSerialize { reason: r_reason },
@@ -252,6 +282,10 @@ pub enum TryWriteOutcome<T> {
     /// Its finalizers have already been resolved as [`EventStatus::Dropped`] (equivalent to
     /// `BatchStatus::Delivered`), so acking sources ack/checkpoint rather than redelivering
     /// a record that can never be written.
+    ///
+    /// The buffer's sender also reports a write that failed with [`WriterError::ReaderClosed`]
+    /// as dropped. The unwritten events' finalizers are resolved as [`EventStatus::Errored`]
+    /// instead, so acking sources can send them again.
     Dropped,
 }
 
@@ -399,12 +433,13 @@ impl<W: AsyncWrite + Unpin> TrackingBufWriter<W> {
             return Ok(());
         }
 
-        let result = self.inner.write_all(&self.buf[..]).await;
+        self.inner.write_all(&self.buf[..]).await?;
         let events = mem::take(&mut self.unflushed_events) as u64;
         let bytes = self.buf.len() as u64;
         self.buf.clear();
+        self.track_handed_off(events, bytes);
 
-        result.map(|()| self.track_handed_off(events, bytes))
+        Ok(())
     }
 
     fn track_handed_off(&mut self, events: u64, bytes: u64) {
@@ -593,11 +628,24 @@ where
         // C'est la vie.
         let encode_result = {
             let mut encode_buf = (&mut self.encode_buf).limit(self.max_record_size);
-            record.encode(&mut encode_buf)
+            record.encode_recoverable(&mut encode_buf)
         };
-        let encoded_len = encode_result
-            .map(|()| self.encode_buf.len())
-            .context(FailedToEncodeSnafu)?;
+        let encoded_len = match encode_result {
+            Ok(()) => self.encode_buf.len(),
+            Err(EncodeFailure::TooLarge {
+                value,
+                required_len,
+            }) => {
+                return Err(WriterError::ReturnedRecordTooLarge {
+                    record: value,
+                    encoded_len: required_len,
+                    limit: self.max_record_size,
+                });
+            }
+            Err(EncodeFailure::Other(source)) => {
+                return Err(WriterError::FailedToEncode { source });
+            }
+        };
         if encoded_len > self.max_record_size {
             return Err(WriterError::RecordTooLarge {
                 encoded_len,
@@ -1120,7 +1168,7 @@ where
         let previous_writer_file_id = self.ledger.get_current_writer_file_id();
         self.reset();
         self.ledger.state().increment_writer_file_id();
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
         self.reconcile_current_data_file_with_checkpoint().await?;
         self.ledger.flush().context(IoSnafu)?;
 
@@ -1349,7 +1397,7 @@ where
             current_writer_data_file = ?self.ledger.get_current_writer_data_file_path(),
             "Validating last written record in current data file."
         );
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
 
         // If our current file is empty, there's no sense doing this check.
         if self.data_file_size == 0 {
@@ -1513,7 +1561,7 @@ where
 
         self.reset();
         self.mark_for_skip();
-        self.ensure_ready_for_write().await.context(IoSnafu)?;
+        self.ensure_ready_for_write().await?;
         self.ledger.flush().context(IoSnafu)?;
 
         debug!(
@@ -1541,12 +1589,36 @@ where
         self.ledger.track_dropped(event_count, byte_size);
     }
 
+    /// Waits for the reader to make progress.
+    ///
+    /// # Errors
+    ///
+    /// If the reader is gone, so that it never will, `WriterError::ReaderClosed` is returned.
+    /// Its counts are placeholders; write paths replace them with the unwritten pieces' counts.
+    async fn wait_for_reader(&self) -> Result<(), WriterError<T>> {
+        if self.ledger.is_reader_closed() {
+            return Err(WriterError::ReaderClosed {
+                event_count: 0,
+                byte_size: 0,
+            });
+        }
+        self.ledger.wait_for_reader().await;
+        if self.ledger.is_reader_closed() {
+            Err(WriterError::ReaderClosed {
+                event_count: 0,
+                byte_size: 0,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// Ensures this writer is ready to attempt writer the next record.
     #[instrument(skip(self), level = "debug")]
     // The inline antithesis assertion block pushes this over the line limit. Its
     // source lines count even when the feature is off, so the allow is unconditional.
     #[allow(clippy::too_many_lines)]
-    async fn ensure_ready_for_write(&mut self) -> io::Result<()> {
+    async fn ensure_ready_for_write(&mut self) -> Result<(), WriterError<T>> {
         // Check the overall size of the buffer and figure out if we can write.
         loop {
             // If we haven't yet exceeded the maximum buffer size, then we can proceed. Likewise, if
@@ -1579,7 +1651,7 @@ where
                 );
             }
 
-            self.ledger.wait_for_reader().await;
+            self.wait_for_reader().await?;
         }
 
         // If we already have an open writer, and we have no more space in the data file to write,
@@ -1676,7 +1748,7 @@ where
                         }
                     }
                     // Legitimate I/O error with the operation, bubble this up.
-                    _ => return Err(e),
+                    _ => return Err(e.into()),
                 },
             };
 
@@ -1736,7 +1808,7 @@ where
 
             // Wait until the reader signals progress and try again.
             debug!("Target data file is still present and not yet processed. Waiting for reader.");
-            self.ledger.wait_for_reader().await;
+            self.wait_for_reader().await?;
         }
     }
 
@@ -1750,28 +1822,44 @@ where
     ///
     /// If an error occurred while writing the record, an error variant will be returned describing
     /// the error.
+    ///
+    /// A record that is too large is split and written as several records. If the buffer fills up
+    /// partway through, the unwritten pieces are returned together as [`TryWriteOutcome::Full`].
     pub async fn try_write_record(
         &mut self,
         record: T,
     ) -> Result<TryWriteOutcome<T>, WriterError<T>> {
-        self.try_write_record_inner(record)
-            .await
-            .map(|inner| match inner {
-                // A zero-byte write is the sentinel for a silently dropped oversized record.
-                Ok(0) => TryWriteOutcome::Dropped,
-                Ok(_) => TryWriteOutcome::Written,
-                Err(record) => TryWriteOutcome::Full(record),
-            })
+        let mut unwritten = UnwrittenPieces::new(record);
+        let mut outcome = TryWriteOutcome::Dropped;
+        while let Some(record) = unwritten.pop() {
+            match self.try_write_record_inner(record).await? {
+                WriteAttempt::Written(_) => outcome = TryWriteOutcome::Written,
+                WriteAttempt::Dropped => {}
+                WriteAttempt::Split(pieces) => unwritten.pending.extend(pieces),
+                WriteAttempt::ReaderClosed(record) => {
+                    unwritten.next = Some(record);
+                    return Err(unwritten.reader_closed());
+                }
+                WriteAttempt::Full(mut rest) => {
+                    while let Some(piece) = unwritten.pop() {
+                        rest.append(piece);
+                    }
+                    return Ok(TryWriteOutcome::Full(rest));
+                }
+            }
+        }
+        Ok(outcome)
     }
 
     #[instrument(skip_all, level = "debug")]
+    #[allow(clippy::too_many_lines)]
     async fn try_write_record_inner(
         &mut self,
         mut record: T,
-    ) -> Result<Result<usize, T>, WriterError<T>> {
+    ) -> Result<WriteAttempt<T>, WriterError<T>> {
         // If the buffer is already full, we definitely can't complete this write.
         if self.is_buffer_full() {
-            return Ok(Err(record));
+            return Ok(WriteAttempt::Full(record));
         }
 
         let record_events: NonZeroUsize = record
@@ -1793,7 +1881,15 @@ where
             // Make sure we have an open data file to write to, which might also be us opening the
             // next data file because our first attempt at writing had to finalize a data file that
             // was already full.
-            self.ensure_ready_for_write().await.context(IoSnafu)?;
+            if let Err(error) = self.ensure_ready_for_write().await {
+                return match error {
+                    WriterError::ReaderClosed { .. } => {
+                        record.merge_finalizer_groups(record_finalizers.into_inner());
+                        Ok(WriteAttempt::ReaderClosed(record))
+                    }
+                    error => Err(error),
+                };
+            }
 
             let writer = self
                 .writer
@@ -1822,6 +1918,20 @@ where
                             "Current data file reached maximum size. Rolling to the next data file."
                         );
                     }
+                    WriterError::ReturnedRecordTooLarge {
+                        record: mut returned,
+                        encoded_len,
+                        limit,
+                    } if returned.event_count() > 1 => {
+                        // Split the record so that only events too large on their own are dropped.
+                        // The finalizers go back on first so that each piece carries its own.
+                        returned.merge_finalizer_groups(record_finalizers.into_inner());
+                        return Ok(WriteAttempt::Split(split_oversized_record(
+                            returned,
+                            encoded_len,
+                            limit,
+                        )));
+                    }
                     e if e.is_unwritable_record() => {
                         // The record can never be written regardless of retries — either it
                         // exceeds the maximum record size or the rkyv wrapper serialization
@@ -1843,7 +1953,10 @@ where
                         // rare encode-failure case, and it avoids an `O(events)` `size_of()` on the
                         // hot write path just to report a value consumed only when a record drops.
                         let encoded_len = match &e {
-                            WriterError::RecordTooLarge { encoded_len, .. } => *encoded_len,
+                            WriterError::RecordTooLarge { encoded_len, .. }
+                            | WriterError::ReturnedRecordTooLarge { encoded_len, .. } => {
+                                *encoded_len
+                            }
                             _ => self.config.max_record_size,
                         };
                         error!(
@@ -1858,7 +1971,7 @@ where
                             record_events.get() as u64,
                             encoded_len as u64,
                         );
-                        return Ok(Ok(0));
+                        return Ok(WriteAttempt::Dropped);
                     }
                     e => return Err(e),
                 },
@@ -1897,7 +2010,7 @@ where
             // be resolved only when the returned record is eventually written or dropped.
             let mut record = writer.recover_archived_record(&token)?;
             record.merge_finalizer_groups(record_finalizers.into_inner());
-            return Ok(Err(record));
+            return Ok(WriteAttempt::Full(record));
         };
 
         // Track our write since things appear to have succeeded. This only updates our internal
@@ -1938,7 +2051,7 @@ where
             "Wrote record."
         );
 
-        Ok(Ok(bytes_written))
+        Ok(WriteAttempt::Written(bytes_written))
     }
 
     /// Writes a record.
@@ -1950,17 +2063,33 @@ where
     ///
     /// If an error occurred while writing the record, an error variant will be returned describing
     /// the error.
+    ///
+    /// A record that is too large is split and written as several records.
     #[instrument(skip_all, level = "debug")]
-    pub async fn write_record(&mut self, mut record: T) -> Result<usize, WriterError<T>> {
-        loop {
+    pub async fn write_record(&mut self, record: T) -> Result<usize, WriterError<T>> {
+        let mut unwritten = UnwrittenPieces::new(record);
+        let mut bytes_written = 0;
+        while let Some(record) = unwritten.pop() {
             match self.try_write_record_inner(record).await? {
-                Ok(bytes_written) => return Ok(bytes_written),
-                Err(old_record) => {
-                    record = old_record;
-                    self.ledger.wait_for_reader().await;
+                WriteAttempt::Written(written) => bytes_written += written,
+                WriteAttempt::Dropped => {}
+                WriteAttempt::Split(pieces) => unwritten.pending.extend(pieces),
+                WriteAttempt::ReaderClosed(record) => {
+                    unwritten.next = Some(record);
+                    return Err(unwritten.reader_closed());
+                }
+                WriteAttempt::Full(record) => {
+                    // Returning the record to `unwritten` on failure marks its finalizers as
+                    // errored as it is dropped, so an acknowledging source can send it again.
+                    unwritten.next = Some(record);
+                    self.wait_for_reader().await.map_err(|error| match error {
+                        WriterError::ReaderClosed { .. } => unwritten.reader_closed(),
+                        error => error,
+                    })?;
                 }
             }
         }
+        Ok(bytes_written)
     }
 
     /// Writes a record, preserving whether the blocking write completed by dropping an unwritable
@@ -2050,6 +2179,84 @@ where
         if self.ledger.mark_writer_done() {
             debug!("Writer marked as closed.");
             self.ledger.notify_writer_waiters();
+        }
+    }
+}
+
+enum WriteAttempt<T> {
+    Written(usize),
+    Dropped,
+    Full(T),
+    /// The reader closed while waiting to write this record.
+    ReaderClosed(T),
+    /// The record was too large and was split into these pieces, last piece first.
+    Split(Vec<T>),
+}
+
+/// Splits a record that encodes to `encoded_len` bytes into pieces of at most `max_record_size`
+/// bytes, assuming events of similar size, returned last piece first.
+///
+/// A piece that is still too large is split again when it is written.
+pub(super) fn split_oversized_record<T: Bufferable>(
+    mut record: T,
+    encoded_len: usize,
+    max_record_size: usize,
+) -> Vec<T> {
+    let event_count = record.event_count();
+    let piece_count = encoded_len.div_ceil(max_record_size).clamp(2, event_count);
+    let mut pieces: Vec<T> = (1..piece_count)
+        .rev()
+        .map(|piece| {
+            record
+                .split_off(event_count * piece / piece_count)
+                .expect("records returned as too large must be splittable")
+        })
+        .collect();
+    pieces.push(record);
+    pieces
+}
+
+/// The pieces of a record that are still to be written, next piece first. Pieces left when this is
+/// dropped, because the write failed or was cancelled, are marked as errored so that their events
+/// are not acknowledged.
+struct UnwrittenPieces<T: Bufferable> {
+    next: Option<T>,
+    pending: Vec<T>,
+}
+
+impl<T: Bufferable> UnwrittenPieces<T> {
+    const fn new(record: T) -> Self {
+        Self {
+            next: Some(record),
+            pending: Vec::new(),
+        }
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        self.next.take().or_else(|| self.pending.pop())
+    }
+
+    /// Counts only the pieces still held here; dropping them resolves their finalizers as errored.
+    fn reader_closed(&self) -> WriterError<T> {
+        let mut event_count = 0;
+        let mut byte_size = 0;
+        for piece in self.next.iter().chain(&self.pending) {
+            event_count += piece.event_count() as u64;
+            byte_size += piece.size_of() as u64;
+        }
+        WriterError::ReaderClosed {
+            event_count,
+            byte_size,
+        }
+    }
+}
+
+impl<T: Bufferable> Drop for UnwrittenPieces<T> {
+    fn drop(&mut self) {
+        while let Some(mut piece) = self.pop() {
+            piece
+                .take_finalizer_groups()
+                .update_status(EventStatus::Errored);
         }
     }
 }

@@ -52,11 +52,15 @@ env:
   PROFILE: debug
 
 jobs:
+  check-secrets:
+    if: startsWith(github.event.review.body, '/ci-run-integration') || startsWith(github.event.review.body, '/ci-run-e2e') || contains(github.event.review.body, '/ci-run-all')
+    uses: ./.github/workflows/check-fork-secrets.yml
+
   prep-pr:
     name: (PR review) Signal pending to PR
+    needs: check-secrets
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    if: startsWith(github.event.review.body, '/ci-run-integration') || startsWith(github.event.review.body, '/ci-run-e2e') || contains(github.event.review.body, '/ci-run-all')
     permissions:
       statuses: write # Required to set commit status to pending
     steps:
@@ -170,6 +174,8 @@ jobs:
 
       - uses: ./.github/actions/dd-token
         if: steps.run_condition.outputs.should_run == 'true'
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         if: steps.run_condition.outputs.should_run == 'true'
@@ -250,6 +256,8 @@ jobs:
 
       - uses: ./.github/actions/dd-token
         if: steps.run_condition.outputs.should_run == 'true'
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         if: steps.run_condition.outputs.should_run == 'true'
@@ -291,6 +299,8 @@ jobs:
           ref: ${{ github.event.review.commit_id }}
 
       - uses: ./.github/actions/dd-token
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - uses: ./.github/actions/setup
         with:
@@ -309,42 +319,20 @@ jobs:
           set -o pipefail
           vdev e2e run opentelemetry-traces-multiservice --always-show-logs 2>&1 | tee target/otel-traces-multiservice-evidence/runner.log
 
-      - name: Collect multiservice trace evidence
+      - name: Collect and upload multiservice trace evidence
         if: always()
-        run: |
-          mkdir -p target/otel-traces-multiservice-evidence
-          git rev-parse HEAD > target/otel-traces-multiservice-evidence/revision.txt
-          cp -R tests/e2e/opentelemetry-traces-multiservice/config tests/e2e/opentelemetry-traces-multiservice/data target/otel-traces-multiservice-evidence/
-          if docker volume inspect opentelemetry_traces_multiservice_evidence >/dev/null 2>&1; then
-            docker run --rm \
-              -v opentelemetry_traces_multiservice_evidence:/output/opentelemetry-traces-multiservice:ro \
-              -v "$PWD/target/otel-traces-multiservice-evidence:/evidence" \
-              alpine:3.20 sh -c 'if [ -d /output/opentelemetry-traces-multiservice ]; then cp -R /output/opentelemetry-traces-multiservice/. /evidence/; fi'
-          fi
-          summaries=(target/otel-traces-multiservice-evidence/*/summary.md)
-          if [ -f "${summaries[0]}" ]; then
-            cat "${summaries[@]}" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'Multiservice trace test did not produce a validation summary. See runner.log and the failed job steps.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload multiservice trace evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: otel-traces-multiservice-${{ github.event.review.commit_id }}
-          path: target/otel-traces-multiservice-evidence/
-          retention-days: 14
+        uses: ./.github/actions/collect-e2e-evidence
 
   update-pr-status:
     name: Signal result to PR
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs:
+      - check-secrets
       - integration-tests
       - e2e-tests
       - otel-traces-multiservice
-    if: always() && (startsWith(github.event.review.body, '/ci-run-integration') || contains(github.event.review.body, '/ci-run-all') || contains(github.event.review.body, '/ci-run-e2e'))
+    if: always() && needs.check-secrets.result == 'success'
     permissions:
       statuses: write # Required to set final commit status
     env:

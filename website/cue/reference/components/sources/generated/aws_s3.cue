@@ -230,6 +230,11 @@ generated: components: sources: aws_s3: configuration: {
 				required: false
 				type: bool: default: true
 			}
+			endpoint: {
+				description: "Custom endpoint for SQS API requests. Defaults to the top-level `endpoint` if set."
+				required:    false
+				type: string: examples: ["http://localhost:9324"]
+			}
 			max_number_of_messages: {
 				description: """
 					Maximum number of messages to poll from SQS in a batch
@@ -266,6 +271,12 @@ generated: components: sources: aws_s3: configuration: {
 
 					Generally, this should not be changed unless instructed to do so, as if messages are available,
 					they are always consumed, regardless of the value of `poll_secs`.
+
+					Maps to the SQS `ReceiveMessage` `WaitTimeSeconds` parameter, which is
+					[capped at 20 seconds by AWS][aws_docs]. Values above 20 are rejected by AWS and result in
+					silent ingestion failure, so this field is constrained to the same range.
+
+					[aws_docs]: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
 					"""
 				required: false
 				type: uint: {

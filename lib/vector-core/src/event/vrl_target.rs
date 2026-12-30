@@ -637,6 +637,14 @@ impl Target for VrlTarget {
                 .remove(&target_path.path, compact)),
         }
     }
+
+    fn event_type(&self) -> Option<&'static str> {
+        Some(match self {
+            VrlTarget::LogEvent(..) => "log",
+            VrlTarget::Metric { .. } => "metric",
+            VrlTarget::Trace(..) => "trace",
+        })
+    }
 }
 
 impl SecretTarget for VrlTarget {
@@ -1869,6 +1877,69 @@ mod test {
                 "tags", "foo", "flork"
             )))
         );
+    }
+
+    #[test]
+    fn event_type() {
+        let info = ProgramInfo {
+            fallible: false,
+            abortable: false,
+            target_queries: vec![],
+            target_assignments: vec![],
+        };
+        let metric = Metric::new(
+            "requests",
+            MetricKind::Absolute,
+            MetricValue::Counter { value: 1.0 },
+        );
+        for (event, expected) in [
+            (Event::Log(LogEvent::default()), "log"),
+            (Event::Metric(metric), "metric"),
+            (Event::Trace(TraceEvent::default()), "trace"),
+        ] {
+            let target = VrlTarget::new(event, &info, MetricTagMode::Single);
+            assert_eq!(target.event_type(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn event_type_ignores_edits() {
+        let info = ProgramInfo {
+            fallible: false,
+            abortable: false,
+            target_queries: vec![],
+            target_assignments: vec![],
+        };
+        let type_path = OwnedTargetPath::event(owned_value_path!("type"));
+
+        let mut log = VrlTarget::new(
+            Event::Log(LogEvent::default()),
+            &info,
+            MetricTagMode::Single,
+        );
+        log.target_insert(
+            &OwnedTargetPath::event_root(),
+            Value::Object(objectmap! {"type" => "metric"}),
+        )
+        .unwrap();
+        assert_eq!(
+            log.target_get(&type_path).unwrap(),
+            Some(&Value::from("metric"))
+        );
+        assert_eq!(log.event_type(), Some("log"));
+
+        let counter = Metric::new(
+            "requests",
+            MetricKind::Absolute,
+            MetricValue::Counter { value: 1.0 },
+        );
+        let (metric, result) = set_type(counter, Value::from("gauge"));
+        result.unwrap();
+        assert_eq!(
+            metric.target_get(&type_path).unwrap(),
+            Some(&Value::from("gauge"))
+        );
+        assert_eq!(metric.event_type(), Some("metric"));
     }
 
     /// A program that sets `.type` and reads the value of either type afterwards.
