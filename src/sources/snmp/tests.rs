@@ -1,11 +1,3 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::needless_pass_by_value,
-    clippy::cast_precision_loss,
-    reason = "The fake agent encodes small, known values."
-)]
-
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -660,7 +652,7 @@ async fn reports_unreachable_agent() {
     assert_eq!(
         event_bytes.value(),
         &MetricValue::Counter {
-            value: expected as f64
+            value: f64::from(u32::try_from(expected).expect("size should fit in 32 bits"))
         }
     );
 }
