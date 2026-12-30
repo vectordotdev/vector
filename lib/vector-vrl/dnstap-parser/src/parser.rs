@@ -1056,14 +1056,11 @@ impl DnstapParser {
 
 /// Parse a dnstap socket address (`query_address`/`response_address`) into an [`IpAddr`].
 ///
-/// The dnstap spec says an `INET` (IPv4) address is 4 octets and an `INET6` address is
-/// 16 octets, but in practice some producers (notably `CoreDNS`, which relies on Go's
-/// `net.IP`) emit the client address as a 16-byte IPv4-mapped IPv6 value (`::ffff:a.b.c.d`)
-/// while still reporting `socket_family = INET`. The previous logic keyed the address
-/// width off `socket_family` alone and so truncated such buffers to their first 4 (zero)
-/// bytes, rendering the address as `0.0.0.0` (issue #25181). We now detect the mapped form
-/// and unwrap it to IPv4 so the real client IP is preserved. Returns `None` when the buffer
-/// is too short for the indicated family (callers map that to a parse error).
+/// The dnstap spec defines `INET` (IPv4) addresses as 4 octets and `INET6` addresses as
+/// 16 octets. Some producers (such as `CoreDNS`, via Go's `net.IP`) emit a 16-byte
+/// IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) while reporting `socket_family = INET`,
+/// so those are unwrapped to IPv4. Returns `None` when the buffer is too short for the
+/// indicated family.
 fn parse_dnstap_address(socket_family: i32, address: &[u8]) -> Option<IpAddr> {
     if socket_family == SocketFamily::Inet as i32 {
         // Some producers send a 16-byte IPv4-mapped IPv6 address even when socket_family
